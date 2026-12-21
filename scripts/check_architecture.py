@@ -51,6 +51,342 @@ REQUIRED_CONNECTOR_SLA_FIELDS = (
 FAIL_CLOSED_MODE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 ASCII_DIAGRAM_TOKENS = ("-->", "->", "┌", "+---")
+ADR_CATALOG_REL_PATH = "docs/adr/README.md"
+ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
+ADR_FILENAME_RE = re.compile(r"^ADR-(\d+)(?:-.+)?\.md$")
+ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
+ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
+ADR_STATUS_LINE_RE = re.compile(r"^\s*(?:\*\*)?Status(?:\*\*)?\s*:\s*(.+?)\s*$", re.IGNORECASE)
+ADR_SCOPE_DIRS = {
+    "ADR": "docs/adr",
+    "GLOBAL": "docs/adr",
+    "SQL": "storage/sql/docs/adr",
+    "P2P": "p2p/docs/adr",
+    "VERIF": "verification/docs/ADR",
+    "GOV": "governance/arkhe-governance/docs",
+    "PIX": "integration/arkhe-pix/docs/adr",
+    "KYA": "integration/arkhe-kya/docs/adr",
+    "ENT": "arkhe-enterprise/specs/adr",
+}
+VALID_ADR_STATUSES = frozenset(
+    {
+        "proposto",
+        "aceito",
+        "depreciado",
+        "substituído",
+        "substituido",
+        "proposed",
+        "accepted",
+        "deprecated",
+        "superseded",
+    }
+)
+REQUIRED_ADR_SECTION_MATCHERS = (
+    ("Contexto", ("contexto", "context")),
+    ("Decisão", ("decisão", "decisao", "decision")),
+    (
+        "Alternativas Rejeitadas",
+        ("alternativas rejeitadas", "alternativas", "rejected alternatives"),
+    ),
+    ("Consequências", ("consequências", "consequencias", "consequences")),
+    (
+        "Validação e Testes Consumidores",
+        ("validação", "validacao", "testes consumidores", "validation"),
+    ),
+)
+# Historical and MANIFEST.sha256-sealed ADRs predating the MADR template (ADR-021).
+# These are still validated for catalog indexing, existence, and ID uniqueness,
+# but are exempt from retroactive section/header rewrites so sealed hashes remain intact.
+LEGACY_EXEMPT_ADRS = frozenset(
+    {
+        "docs/adr/ADR-004-invariant-resolver.md",
+        "docs/adr/ADR-005-ontology-snapshot.md",
+        "docs/adr/ADR-006-resolution-bindings.md",
+        "docs/adr/ADR-007-verified-path.md",
+        "docs/adr/ADR-008-presentation-and-state.md",
+        "docs/adr/ADR-009-onboarding-preview-before-commit.md",
+        "docs/adr/ADR-010-kya-brasil-consume-or-mirror.md",
+        "docs/adr/ADR-011-receipt-not-settlement.md",
+        "docs/adr/ADR-012-pix-txid-as-evidence.md",
+        "docs/adr/ADR-013-pinned-signer-poc.md",
+        "docs/adr/ADR-014-afir-as-default.md",
+        "docs/adr/ADR-015-omninode-for-weights.md",
+        "docs/adr/ADR-016-mobile-mmr-strongbox.md",
+        "docs/adr/ADR-017-bft-limits.md",
+        "docs/adr/ADR-018-journal-persistence.md",
+        "docs/adr/ADR-019-cloud-evidence-adapters.md",
+        "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",
+        "docs/adr/ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md",
+        "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md",
+        "docs/adr/ADR-023-runtime-role-nosuperuser-nobypassrls.md",
+        "docs/adr/ADR-024-partitioning-deferred.md",
+        "docs/adr/ADR-025-mmr-checkpoint.md",
+        "docs/adr/ADR-026-cqrs-materialized-views.md",
+        "docs/adr/ADR-027-mcp-as-primary-surface.md",
+        "docs/adr/ADR-028-cosign-as-container-bridge.md",
+        "docs/adr/ADR-029-wormgraph-as-substrate.md",
+        "docs/adr/ADR-030-golden-vectors-independence.md",
+    }
+)
+
+
+def _normalize_adr_status_token(raw_value):
+    """Extract the leading status keyword from a Status: header or catalog cell."""
+    cleaned = raw_value.strip().strip("*_`").strip()
+    if not cleaned:
+        return ""
+    token = re.split(r"[\s(\.,;:/—–-]+", cleaned, maxsplit=1)[0]
+    return token.lower()
+
+
+def parse_adr_catalog(readme_text):
+    """Parse scoped ADR index entries from Markdown table rows in docs/adr/README.md."""
+    entries = []
+    for lineno, raw_line in enumerate(readme_text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) < 5:
+            continue
+        id_match = ADR_SCOPED_ID_RE.match(cells[0])
+        if not id_match:
+            continue
+        scope, num_str = id_match.group(1), id_match.group(2)
+        path_cell = cells[4].strip()
+        link_match = ADR_MARKDOWN_LINK_RE.match(path_cell)
+        rel_path = link_match.group(1).strip().strip("`") if link_match else path_cell.strip("`")
+        entries.append(
+            {
+                "scoped_id": f"{scope}-{num_str}",
+                "scope": scope,
+                "num_str": num_str,
+                "num": int(num_str),
+                "title": cells[1],
+                "status": cells[2],
+                "date": cells[3],
+                "path": rel_path,
+                "line": lineno,
+            }
+        )
+    return entries
+
+
+def discover_adr_files(root=ROOT):
+    """Discover all ADR-*.md files in the repository, skipping build/vendor/evidence trees."""
+    skip_names = {
+        ".git",
+        "target",
+        "node_modules",
+        "__pycache__",
+        "pkg",
+        "dist",
+        ".angular",
+        ".venv",
+    }
+    root_resolved = Path(root).resolve()
+    evidence_dir = (root_resolved / "docs/evidence").resolve()
+    found = []
+    for directory, dirs, files in os.walk(root_resolved):
+        current = Path(directory).resolve()
+        if current == evidence_dir:
+            dirs[:] = []
+            continue
+        dirs[:] = [
+            d
+            for d in sorted(dirs)
+            if d not in skip_names and (current / d).resolve() != evidence_dir
+        ]
+        for name in sorted(files):
+            if ADR_FILENAME_RE.match(name):
+                found.append((current / name).relative_to(root_resolved).as_posix())
+    return sorted(found)
+
+
+def _validate_new_adr_document(rel_path, text):
+    """Validate mandatory Status header and MADR sections on non-legacy ADR documents."""
+    errors = []
+    status_token = None
+    headings = []
+    in_fence = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if status_token is None:
+            status_match = ADR_STATUS_LINE_RE.match(raw_line)
+            if status_match:
+                status_token = _normalize_adr_status_token(status_match.group(1))
+        heading_match = MARKDOWN_HEADING_RE.match(raw_line)
+        if heading_match and len(heading_match.group(1)) == 2:
+            headings.append(heading_match.group(2).strip().lower())
+
+    if status_token is None:
+        errors.append(f"adr_catalog: {rel_path} missing mandatory 'Status:' header")
+    elif status_token not in VALID_ADR_STATUSES:
+        errors.append(
+            f"adr_catalog: {rel_path} has invalid Status value {status_token!r} "
+            f"(expected one of {sorted(VALID_ADR_STATUSES)})"
+        )
+
+    for label, keywords in REQUIRED_ADR_SECTION_MATCHERS:
+        if not any(any(kw in heading for kw in keywords) for heading in headings):
+            errors.append(f"adr_catalog: {rel_path} missing mandatory section '## {label}'")
+    return errors
+
+
+def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
+    """Fail closed if any ADR is unindexed, collides IDs within a scope, or lacks required MADR structure."""
+    errors = []
+    root_resolved = Path(root).resolve()
+    catalog_path = root_resolved / ADR_CATALOG_REL_PATH
+    template_path = root_resolved / ADR_TEMPLATE_REL_PATH
+
+    if not template_path.is_file():
+        errors.append(f"adr_catalog: missing standard template {ADR_TEMPLATE_REL_PATH}")
+
+    if not catalog_path.is_file():
+        errors.append(f"adr_catalog: missing master catalog {ADR_CATALOG_REL_PATH}")
+        return errors
+
+    entries = parse_adr_catalog(catalog_path.read_text(encoding="utf-8"))
+    if not entries:
+        errors.append(f"adr_catalog: no ADR entries parsed from {ADR_CATALOG_REL_PATH}")
+        return errors
+
+    dir_to_scopes = {}
+    for scope, rel_dir in ADR_SCOPE_DIRS.items():
+        dir_to_scopes.setdefault(Path(rel_dir).as_posix(), set()).add(scope)
+    seen_scoped_ids = {}
+    seen_scope_nums = {}
+    seen_paths = {}
+    indexed_paths = set()
+
+    for entry in entries:
+        scoped_id = entry["scoped_id"]
+        scope = entry["scope"]
+        num = entry["num"]
+        rel_path = entry["path"]
+        lineno = entry["line"]
+
+        if scoped_id in seen_scoped_ids:
+            errors.append(
+                f"adr_catalog: duplicate scoped ID {scoped_id} in {ADR_CATALOG_REL_PATH} "
+                f"(lines {seen_scoped_ids[scoped_id]} and {lineno})"
+            )
+        else:
+            seen_scoped_ids[scoped_id] = lineno
+
+        scope_key = (scope, num)
+        if scope_key in seen_scope_nums:
+            errors.append(
+                f"adr_catalog: duplicate ADR numeric ID {num} in scope {scope}: "
+                f"{seen_scope_nums[scope_key]} and {scoped_id}"
+            )
+        else:
+            seen_scope_nums[scope_key] = scoped_id
+
+        status_token = _normalize_adr_status_token(entry["status"])
+        if status_token not in VALID_ADR_STATUSES:
+            errors.append(
+                f"adr_catalog: invalid status {entry['status']!r} for {scoped_id} "
+                f"in {ADR_CATALOG_REL_PATH}:{lineno}"
+            )
+
+        raw_date = entry["date"].strip().strip("`")
+        if not ISO_DATE_RE.match(raw_date):
+            errors.append(
+                f"adr_catalog: date must be YYYY-MM-DD for {scoped_id} "
+                f"in {ADR_CATALOG_REL_PATH}:{lineno}, got {raw_date!r}"
+            )
+        else:
+            try:
+                datetime.date.fromisoformat(raw_date)
+            except ValueError:
+                errors.append(
+                    f"adr_catalog: invalid calendar date {raw_date!r} for {scoped_id} "
+                    f"in {ADR_CATALOG_REL_PATH}:{lineno}"
+                )
+
+        path_obj = Path(rel_path)
+        if (
+            not rel_path
+            or path_obj.is_absolute()
+            or ".." in path_obj.parts
+            or rel_path.startswith("/")
+        ):
+            errors.append(
+                f"adr_catalog: invalid relative path {rel_path!r} for {scoped_id} "
+                f"in {ADR_CATALOG_REL_PATH}:{lineno}"
+            )
+            continue
+
+        norm_path = path_obj.as_posix()
+        if norm_path in seen_paths:
+            errors.append(
+                f"adr_catalog: duplicate catalog path {norm_path} for {seen_paths[norm_path]} and {scoped_id}"
+            )
+        else:
+            seen_paths[norm_path] = scoped_id
+        indexed_paths.add(norm_path)
+
+        target_file = (root_resolved / path_obj).resolve()
+        if not target_file.is_relative_to(root_resolved) or not target_file.is_file():
+            errors.append(
+                f"adr_catalog: catalog entry {scoped_id} points to missing file {norm_path}"
+            )
+            continue
+
+        fname_match = ADR_FILENAME_RE.match(path_obj.name)
+        if not fname_match:
+            errors.append(
+                f"adr_catalog: catalog entry {scoped_id} path {norm_path} does not match ADR-<num>*.md"
+            )
+        elif int(fname_match.group(1)) != num:
+            errors.append(
+                f"adr_catalog: numeric ID mismatch for {scoped_id}: "
+                f"catalog has {num}, filename {path_obj.name} has {int(fname_match.group(1))}"
+            )
+
+        parent_dir = path_obj.parent.as_posix()
+        allowed_scopes = dir_to_scopes.get(parent_dir)
+        if allowed_scopes is not None and scope not in allowed_scopes:
+            errors.append(
+                f"adr_catalog: scope mismatch for {norm_path}: "
+                f"expected prefix in {sorted(allowed_scopes)}, got {scope}"
+            )
+
+    discovered = discover_adr_files(root_resolved)
+    discovered_by_dir_num = {}
+    for rel_path in discovered:
+        path_obj = Path(rel_path)
+        parent_dir = path_obj.parent.as_posix()
+        fname_match = ADR_FILENAME_RE.match(path_obj.name)
+        if fname_match:
+            file_num = int(fname_match.group(1))
+            dir_key = (parent_dir, file_num)
+            if dir_key in discovered_by_dir_num:
+                errors.append(
+                    f"adr_catalog: duplicate ADR numeric ID {file_num} in directory {parent_dir}: "
+                    f"{discovered_by_dir_num[dir_key]} and {rel_path}"
+                )
+            else:
+                discovered_by_dir_num[dir_key] = rel_path
+
+        if rel_path not in indexed_paths:
+            errors.append(
+                f"adr_catalog: unindexed ADR file {rel_path} "
+                f"(register it in {ADR_CATALOG_REL_PATH})"
+            )
+
+        if rel_path not in legacy_exempt:
+            text = (root_resolved / rel_path).read_text(encoding="utf-8")
+            errors.extend(_validate_new_adr_document(rel_path, text))
+
+    return errors
 
 
 def _slugify_markdown_heading(text):
@@ -1320,6 +1656,7 @@ def main():
     errors.extend(check_container_rust_toolchain_parity(ROOT))
     errors.extend(check_preflight_verifier(ROOT))
     errors.extend(check_connector_blueprints(ROOT))
+    errors.extend(check_adr_catalog(ROOT))
     if errors:
         for error in errors:
             print("FAIL " + error)
