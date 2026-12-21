@@ -68,6 +68,7 @@ from release_governance_contract import (  # noqa: E402
     STATUS_MD_REL,
     STATUS_SUMMARY_END,
     STATUS_SUMMARY_START,
+    TRUSTED_BASE_MANIFEST_SCHEMA_REL,
     WINDOWS_ATTESTATION_EVIDENCE_REL,
     WINDOWS_MSI_WORKFLOW_REL,
     WINDOWS_RELEASE_WORKFLOW_REL,
@@ -434,6 +435,7 @@ def _load_evidence_verifier() -> Any:
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load release evidence verifier: {verifier_path}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -1066,6 +1068,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "valid_third_party_report_count": len(valid_gate0_reports),
                     "signed_evidence_bundles": m1_signed_bundles,
                     "evidence_schema": "schemas/release-evidence/m1-third-party-audit.v1.schema.json",
+                    "trusted_base_manifest_schema": TRUSTED_BASE_MANIFEST_SCHEMA_REL,
                     "checklist": f"{CLOSEOUT_MD_REL}#m1--gate-0-auditoria-independente-por-terceiro",
                 },
                 "overall_status": "CLOSED" if (m1_code_ready and m1_ext_closed) else "OPEN",
@@ -1086,6 +1089,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "paying_customers_count": partners["paying_customers_count"],
                     "signed_evidence_bundles": m4_signed_bundles,
                     "evidence_schema": "schemas/release-evidence/m4-commercial-payment.v1.schema.json",
+                    "trusted_base_manifest_schema": TRUSTED_BASE_MANIFEST_SCHEMA_REL,
                     "evidence_source": DESIGN_PARTNERS_REL,
                     "checklist": f"{CLOSEOUT_MD_REL}#m4--gate-1-primeiro-cliente-pagante-externo",
                 },

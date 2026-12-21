@@ -6,6 +6,7 @@ license.workspace = true
 description = "Effect release barrier with mediated channels, signed qualification, and preemption."
 
 [dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core" }
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

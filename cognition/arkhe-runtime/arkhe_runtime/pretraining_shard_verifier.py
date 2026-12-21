@@ -309,7 +309,7 @@ def _load_eval_suite_item_views(suite_name: str, suite_path: Path) -> list[list[
     return items
 
 
-def verify_pretraining_shards_on_disk_impl(
+def _verify_shards_canonical(
     contract: PretrainingDataTokenizerContract,
     shard_paths: Mapping[str, str | os.PathLike[str]],
     *,
@@ -317,11 +317,15 @@ def verify_pretraining_shards_on_disk_impl(
         Sequence[str | os.PathLike[str]] | Mapping[str, str | os.PathLike[str]] | None
     ) = None,
     chunk_size_bytes: int = 65_536,
+    pin_path: str | os.PathLike[str] | None = None,
+    manifest: ExperimentManifest | None = None,
+    fail_closed: bool = True,
+    require_excluded_suites: bool = False,
+    contamination_reason: str = "pretraining_eval_contamination_detected",
 ) -> ShardVerificationReport:
-    """Executa verificação offline fail-closed de shards em disco (SHA-256, MinHash/LSH e contaminação)."""
+    """Motor canônico offline fail-closed de verificação de shards, contaminação por item e pinagem."""
     validate_pretraining_data_contract(contract)
     chunk_size = _require_strict_pos_int(chunk_size_bytes, "chunk_size_bytes", min_value=1)
-
     if not isinstance(shard_paths, Mapping):
         raise ExperimentContractError(
             "shard_paths deve ser mapeamento de shard_id para caminho de arquivo em disco.",
@@ -329,91 +333,120 @@ def verify_pretraining_shards_on_disk_impl(
             invariant="F0-I03",
         )
 
-    canonical_contract = contract.to_canonical_dict()
+    canonical = contract.to_canonical_dict()
     contract_digest = contract.canonical_digest()
+    contamination_cfg = canonical["contamination_filter"]
+    ngram_size = int(contamination_cfg["ngram_size"])
+    max_overlap_ratio = float(contamination_cfg["max_overlap_ratio"])
+    excluded_suites = {suite.lower() for suite in contamination_cfg["eval_sets_excluded"]}
+
+    reasons: list[str] = []
+    resolved_pin_id: str | None = None
+    resolved_pin_path = Path(pin_path).as_posix() if pin_path is not None else None
+    if manifest is not None:
+        try:
+            manifest.validate()
+            resolved_pin_id = (
+                manifest.pin_id if manifest.pin_id is not None else manifest.model.pin_id
+            )
+        except ExperimentContractError as exc:
+            if fail_closed:
+                raise
+            reasons.append(exc.reason)
+    if pin_path is not None:
+        try:
+            resolved_pin_id = validate_promoted_pretraining_pin(pin_path, manifest=manifest)
+        except ExperimentContractError as exc:
+            if fail_closed:
+                raise
+            reasons.append(exc.reason)
+            if resolved_pin_id is None:
+                try:
+                    raw = load_model_pin(pin_path).get("id")
+                    if isinstance(raw, str) and raw.strip():
+                        resolved_pin_id = raw.strip()
+                except ExperimentContractError:
+                    pass
+
+    resolved_suites = _resolve_benchmark_suites(benchmark_suite_paths)
+    if require_excluded_suites:
+        for suite_name in resolved_suites:
+            if suite_name.lower() not in excluded_suites:
+                if fail_closed:
+                    raise ExperimentContractError(
+                        f"Suíte de avaliação {suite_name!r} não está coberta em eval_sets_excluded.",
+                        reason="uncovered_eval_suite",
+                        invariant="F0-I03",
+                    )
+                reasons.append("uncovered_eval_suite")
+
     manifest_entries = {
         entry.shard_id.strip(): entry
         for entry in sorted(contract.shards, key=lambda item: item.shard_id.strip())
     }
     provided_paths = {str(k).strip(): Path(v) for k, v in shard_paths.items()}
-
-    missing_ids = sorted(set(manifest_entries.keys()) - set(provided_paths.keys()))
-    if missing_ids:
-        raise ExperimentContractError(
-            f"Shards do manifesto ausentes em shard_paths: {', '.join(missing_ids)}.",
-            reason="missing_shard_path",
-            invariant="F0-I03",
-        )
-    unexpected_ids = sorted(set(provided_paths.keys()) - set(manifest_entries.keys()))
+    unexpected_ids = sorted(set(provided_paths) - set(manifest_entries))
     if unexpected_ids:
-        raise ExperimentContractError(
-            f"Shards não declarados no manifesto fornecidos em shard_paths: {', '.join(unexpected_ids)}.",
-            reason="unexpected_shard_path",
-            invariant="F0-I03",
-        )
-
-    contamination_cfg = canonical_contract["contamination_filter"]
-    contamination_ngram_size = int(contamination_cfg["ngram_size"])
-    max_overlap_ratio = float(contamination_cfg["max_overlap_ratio"])
+        if fail_closed:
+            raise ExperimentContractError(
+                f"Shards não declarados no manifesto fornecidos em shard_paths: {', '.join(unexpected_ids)}.",
+                reason="unexpected_shard_path",
+                invariant="F0-I03",
+            )
+        reasons.append("unexpected_shard_path")
 
     verified_shards: list[str] = []
+    missing_shards: list[str] = []
+    hash_mismatches: list[str] = []
     shard_digests: dict[str, str] = {}
     all_documents: list[list[str]] = []
-    train_ngrams: set[tuple[str, ...]] = set()
-    train_short_texts: set[str] = set()
+    ngram_to_shards: dict[tuple[str, ...], set[str]] = defaultdict(set)
+    short_text_to_shards: dict[str, set[str]] = defaultdict(set)
+    total_tokens = 0
 
-    for shard_id in sorted(manifest_entries.keys()):
-        entry = manifest_entries[shard_id]
-        path = provided_paths[shard_id]
-        if not path.is_file():
-            raise ExperimentContractError(
-                f"Arquivo de shard {shard_id!r} não encontrado em disco: {path}",
-                reason="shard_file_not_found",
-                invariant="F0-I03",
-            )
-
+    for shard_id, entry in manifest_entries.items():
+        path = provided_paths.get(shard_id)
+        if path is None or not path.is_file():
+            missing_shards.append(shard_id)
+            continue
         computed_sha256 = _stream_file_sha256(path, chunk_size_bytes=chunk_size)
         if not hmac.compare_digest(computed_sha256, entry.sha256):
-            raise ExperimentContractError(
-                f"Divergência de SHA-256 no shard {shard_id!r} em disco "
-                f"(esperado={entry.sha256}, calculado={computed_sha256}).",
-                reason="shard_sha256_mismatch",
-                invariant="F0-I03",
-            )
-
+            hash_mismatches.append(shard_id)
+            continue
         verified_shards.append(shard_id)
         shard_digests[shard_id] = computed_sha256
-
-        shard_docs = _iter_shard_document_tokens(path, shard_id=shard_id)
-        for doc_tokens in shard_docs:
+        total_tokens += entry.token_count
+        for doc_tokens in _iter_shard_document_tokens(path, shard_id=shard_id):
             all_documents.append(doc_tokens)
-            train_short_texts.add(" ".join(doc_tokens))
-            train_ngrams.update(_extract_token_ngrams(doc_tokens, contamination_ngram_size))
+            short_text_to_shards[" ".join(doc_tokens)].add(shard_id)
+            for gram in _extract_token_ngrams(doc_tokens, ngram_size):
+                ngram_to_shards[gram].add(shard_id)
 
     duplicate_pairs_detected = _count_minhash_lsh_duplicates(all_documents, contract.minhash_lsh)
+    if missing_shards:
+        reasons.append("missing_shard_file")
+    if hash_mismatches:
+        reasons.append("shard_sha256_mismatch")
 
-    resolved_suites = _resolve_benchmark_suites(benchmark_suite_paths)
     suite_rates: dict[str, float] = {}
+    contaminated_shards: set[str] = set()
     total_eval_items = 0
     total_contaminated_items = 0
-
     for suite_name, suite_path in sorted(resolved_suites.items()):
         eval_items = _load_eval_suite_item_views(suite_name, suite_path)
         suite_contaminated = 0
         for item_views in eval_items:
-            contaminated = False
+            item_hit_shards: set[str] = set()
             for view_tokens in item_views:
-                if len(view_tokens) < contamination_ngram_size:
-                    if " ".join(view_tokens) in train_short_texts:
-                        contaminated = True
-                        break
+                if len(view_tokens) < ngram_size:
+                    item_hit_shards.update(short_text_to_shards.get(" ".join(view_tokens), ()))
                 else:
-                    eval_ngrams = _extract_token_ngrams(view_tokens, contamination_ngram_size)
-                    if eval_ngrams & train_ngrams:
-                        contaminated = True
-                        break
-            if contaminated:
+                    for gram in _extract_token_ngrams(view_tokens, ngram_size):
+                        if gram in ngram_to_shards:
+                            item_hit_shards.update(ngram_to_shards[gram])
+            if item_hit_shards:
                 suite_contaminated += 1
+                contaminated_shards.update(item_hit_shards)
         suite_total = len(eval_items)
         total_eval_items += suite_total
         total_contaminated_items += suite_contaminated
@@ -423,7 +456,18 @@ def verify_pretraining_shards_on_disk_impl(
         total_contaminated_items / total_eval_items if total_eval_items > 0 else 0.0
     )
     eval_contamination_rate_pct = round(eval_contamination_ratio * 100.0, 6)
+    contamination_failed = (
+        max_overlap_ratio == 0.0 and total_contaminated_items > 0
+    ) or eval_contamination_ratio > max_overlap_ratio
+    if contamination_failed:
+        reasons.append(contamination_reason)
 
+    unique_reasons = tuple(sorted(set(reasons)))
+    passed = (
+        not unique_reasons
+        and len(verified_shards) == len(manifest_entries)
+        and not contamination_failed
+    )
     draft_report = ShardVerificationReport(
         verified_shards=tuple(verified_shards),
         duplicate_pairs_detected=duplicate_pairs_detected,
@@ -435,103 +479,65 @@ def verify_pretraining_shards_on_disk_impl(
         documents_scanned=len(all_documents),
         contaminated_eval_items=total_contaminated_items,
         total_eval_items=total_eval_items,
+        total_tokens=total_tokens,
+        eval_suites_checked=tuple(sorted(resolved_suites.keys())),
+        ngram_size=ngram_size,
+        contaminated_shards=tuple(sorted(contaminated_shards)),
+        hash_mismatches=tuple(sorted(hash_mismatches)),
+        missing_shards=tuple(sorted(missing_shards)),
+        pin_id=resolved_pin_id,
+        pin_path=resolved_pin_path,
+        passed=passed,
+        reasons=unique_reasons,
     )
     report = replace(draft_report, report_digest=draft_report.compute_digest())
-
-    if (
-        max_overlap_ratio == 0.0 and total_contaminated_items > 0
-    ) or eval_contamination_ratio > max_overlap_ratio:
+    if fail_closed and not report.passed:
+        primary_reason = report.reasons[0] if report.reasons else "shard_verification_failed"
         raise ExperimentContractError(
-            "Contaminação de avaliação detectada em shards de pré-treino em disco "
-            f"(eval_contamination_rate_pct={report.eval_contamination_rate_pct:.6f}%, "
-            f"contaminated_items={total_contaminated_items}/{total_eval_items}, "
-            f"max_overlap_ratio={max_overlap_ratio:.6f}).",
-            reason="pretraining_eval_contamination_detected",
+            "Verificação offline de shards de pré-treino falhou "
+            f"(reasons={list(report.reasons)}, "
+            f"eval_contamination_rate_pct={report.eval_contamination_rate_pct:.6f}%, "
+            f"contaminated_items={total_contaminated_items}/{total_eval_items}).",
+            reason=primary_reason,
             invariant="F0-I03",
             eval_contamination_rate_pct=report.eval_contamination_rate_pct,
             report=report,
         )
-
     return report
 
 
-def _extract_strings_from_json(value: Any, *, min_tokens: int = MIN_SHORT_EVAL_TOKENS) -> list[str]:
-    """Extrai strings textuais relevantes de registros JSONL de benchmark/shard."""
-    extracted: list[str] = []
-    if isinstance(value, str):
-        tokens = _normalize_contamination_tokens(value, "json_text")
-        if len(tokens) >= min_tokens:
-            extracted.append(value)
-    elif isinstance(value, Mapping):
-        for nested in value.values():
-            extracted.extend(_extract_strings_from_json(nested, min_tokens=min_tokens))
-    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        for item in value:
-            extracted.extend(_extract_strings_from_json(item, min_tokens=min_tokens))
-    return extracted
+def verify_pretraining_shards_on_disk_impl(
+    contract: PretrainingDataTokenizerContract,
+    shard_paths: Mapping[str, str | os.PathLike[str]],
+    *,
+    benchmark_suite_paths: (
+        Sequence[str | os.PathLike[str]] | Mapping[str, str | os.PathLike[str]] | None
+    ) = None,
+    chunk_size_bytes: int = 65_536,
+    pin_path: str | os.PathLike[str] | None = None,
+    manifest: ExperimentManifest | None = None,
+    fail_closed: bool = True,
+) -> ShardVerificationReport:
+    """Executa verificação offline fail-closed de shards em disco (SHA-256, MinHash/LSH, contaminação e pinagem)."""
+    return _verify_shards_canonical(
+        contract,
+        shard_paths,
+        benchmark_suite_paths=benchmark_suite_paths,
+        chunk_size_bytes=chunk_size_bytes,
+        pin_path=pin_path,
+        manifest=manifest,
+        fail_closed=fail_closed,
+        require_excluded_suites=False,
+        contamination_reason="pretraining_eval_contamination_detected",
+    )
 
 
-def load_eval_suite_texts(
-    eval_suite_paths: Mapping[str, Path | str],
-) -> dict[str, tuple[str, ...]]:
-    """Carrega textos de suítes de avaliação em disco (`.jsonl` ou texto puro)."""
-    if not isinstance(eval_suite_paths, Mapping) or not eval_suite_paths:
-        raise ExperimentContractError(
-            "eval_suite_paths deve mapear ao menos uma suíte de avaliação em disco.",
-            reason="empty_eval_suite_paths",
-            invariant="F0-I03",
-        )
-
-    suites: dict[str, tuple[str, ...]] = {}
-    for suite_name, raw_path in eval_suite_paths.items():
-        if not isinstance(suite_name, str) or not suite_name.strip():
-            raise ExperimentContractError(
-                "Nome de suíte de avaliação ausente ou vazio.",
-                reason="invalid_eval_suite_name",
-                invariant="F0-I03",
-            )
-        path = Path(raw_path)
-        if not path.is_file():
-            raise ExperimentContractError(
-                f"Arquivo da suíte de avaliação não encontrado em disco: {path}",
-                reason="missing_eval_suite_file",
-                invariant="F0-I03",
-            )
-
-        texts: list[str] = []
-        raw_lines = path.read_text(encoding="utf-8").splitlines()
-        is_jsonl = path.suffix.lower() == ".jsonl"
-        for line_no, raw_line in enumerate(raw_lines, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            if is_jsonl:
-                try:
-                    record = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ExperimentContractError(
-                        f"JSON inválido na suíte {path} (linha {line_no}): {exc}",
-                        reason="invalid_eval_suite_jsonl",
-                        invariant="F0-I03",
-                    ) from exc
-                texts.extend(_extract_strings_from_json(record))
-            else:
-                tokens = _normalize_contamination_tokens(stripped, "eval_line")
-                if len(tokens) >= MIN_SHORT_EVAL_TOKENS:
-                    texts.append(stripped)
-
-        suites[suite_name.strip()] = tuple(texts)
-    return suites
-
-
-def load_shard_texts(shard_path: Path) -> tuple[str, ...]:
-    """Lê linhas textuais de um shard em disco (`.jsonl` ou texto UTF-8)."""
+def _load_text_lines(
+    path: Path, *, min_tokens: int, prefer_text_key: bool, invalid_reason: str
+) -> tuple[str, ...]:
     texts: list[str] = []
-    is_jsonl = shard_path.suffix.lower() == ".jsonl"
-    for line_no, raw_line in enumerate(
-        shard_path.read_text(encoding="utf-8").splitlines(),
-        start=1,
-    ):
+    is_jsonl = path.suffix.lower() == ".jsonl"
+    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -540,17 +546,59 @@ def load_shard_texts(shard_path: Path) -> tuple[str, ...]:
                 record = json.loads(stripped)
             except json.JSONDecodeError as exc:
                 raise ExperimentContractError(
-                    f"JSON inválido no shard {shard_path} (linha {line_no}): {exc}",
-                    reason="invalid_shard_jsonl",
+                    f"JSON inválido em {path} (linha {line_no}): {exc}",
+                    reason=invalid_reason,
                     invariant="F0-I03",
                 ) from exc
-            if isinstance(record, Mapping) and isinstance(record.get("text"), str):
+            if (
+                prefer_text_key
+                and isinstance(record, Mapping)
+                and isinstance(record.get("text"), str)
+            ):
                 texts.append(record["text"])
             else:
-                texts.extend(_extract_strings_from_json(record, min_tokens=1))
-        else:
+                collected: list[str] = []
+                _collect_json_strings(record, collected)
+                texts.extend(
+                    t
+                    for t in collected
+                    if len(_normalize_contamination_tokens(t, "json_text")) >= min_tokens
+                )
+        elif (
+            min_tokens <= 1
+            or len(_normalize_contamination_tokens(stripped, "eval_line")) >= min_tokens
+        ):
             texts.append(stripped)
     return tuple(texts)
+
+
+def load_eval_suite_texts(
+    eval_suite_paths: Mapping[str, Path | str],
+) -> dict[str, tuple[str, ...]]:
+    """Carrega textos de suítes de avaliação em disco (`.jsonl` ou texto puro)."""
+    resolved = _resolve_benchmark_suites(eval_suite_paths)
+    suites: dict[str, tuple[str, ...]] = {}
+    for suite_name, path in resolved.items():
+        if not path.is_file():
+            raise ExperimentContractError(
+                f"Arquivo da suíte de avaliação não encontrado em disco: {path}",
+                reason="missing_eval_suite_file",
+                invariant="F0-I03",
+            )
+        suites[suite_name] = _load_text_lines(
+            path,
+            min_tokens=MIN_SHORT_EVAL_TOKENS,
+            prefer_text_key=False,
+            invalid_reason="invalid_eval_suite_jsonl",
+        )
+    return suites
+
+
+def load_shard_texts(shard_path: Path) -> tuple[str, ...]:
+    """Lê linhas textuais de um shard em disco (`.jsonl` ou texto UTF-8)."""
+    return _load_text_lines(
+        shard_path, min_tokens=1, prefer_text_key=True, invalid_reason="invalid_shard_jsonl"
+    )
 
 
 def load_model_pin(pin_path: Path | str) -> dict[str, Any]:
@@ -676,175 +724,23 @@ def verify_shards_on_disk(
     manifest: ExperimentManifest | None = None,
     fail_closed: bool = True,
 ) -> ShardVerificationReport:
-    """Verifica offline os shards em disco (SHA-256 + contaminação contra suítes + pinagem)."""
-    validate_pretraining_data_contract(contract)
-    canonical = contract.to_canonical_dict()
-    contract_digest = contract.canonical_digest()
-    contamination_cfg = canonical["contamination_filter"]
-    ngram_size = int(contamination_cfg["ngram_size"])
-    excluded_suites = {suite.lower() for suite in contamination_cfg["eval_sets_excluded"]}
-
-    reasons: list[str] = []
-    resolved_pin_id: str | None = None
-    resolved_pin_path = Path(pin_path).as_posix() if pin_path is not None else None
-
-    if manifest is not None:
-        try:
-            manifest.validate()
-            resolved_pin_id = (
-                manifest.pin_id if manifest.pin_id is not None else manifest.model.pin_id
-            )
-        except ExperimentContractError as exc:
-            if fail_closed:
-                raise
-            reasons.append(exc.reason)
-
-    if pin_path is not None:
-        try:
-            resolved_pin_id = validate_promoted_pretraining_pin(pin_path, manifest=manifest)
-        except ExperimentContractError as exc:
-            if fail_closed:
-                raise
-            reasons.append(exc.reason)
-            if resolved_pin_id is None:
-                try:
-                    raw = load_model_pin(pin_path).get("id")
-                    if isinstance(raw, str) and raw.strip():
-                        resolved_pin_id = raw.strip()
-                except ExperimentContractError:
-                    pass
-
-    eval_texts_by_suite = load_eval_suite_texts(eval_suite_paths)
-    for suite_name in eval_texts_by_suite:
-        if suite_name.lower() not in excluded_suites:
-            if fail_closed:
-                raise ExperimentContractError(
-                    f"Suíte de avaliação {suite_name!r} não está coberta em eval_sets_excluded.",
-                    reason="uncovered_eval_suite",
-                    invariant="F0-I03",
-                )
-            reasons.append("uncovered_eval_suite")
-
-    eval_ngrams: set[tuple[str, ...]] = set()
-    eval_short_phrases: set[str] = set()
-    for suite_name, eval_texts in eval_texts_by_suite.items():
-        for eval_text in eval_texts:
-            tokens = _normalize_contamination_tokens(eval_text, f"eval_text[{suite_name}]")
-            if len(tokens) >= ngram_size:
-                eval_ngrams.update(_extract_token_ngrams(tokens, ngram_size))
-            elif len(tokens) >= MIN_SHORT_EVAL_TOKENS:
-                eval_short_phrases.add(" ".join(tokens))
-
-    missing_shards: list[str] = []
-    hash_mismatches: list[str] = []
-    contaminated_shards: list[str] = []
-    verified_shard_ids: list[str] = []
-    shard_digests: dict[str, str] = {}
-    all_documents: list[list[str]] = []
-    total_tokens = 0
-    matched_eval_ngrams: set[tuple[str, ...]] = set()
-    matched_short_phrases: set[str] = set()
-
-    for entry in contract.shards:
-        raw_shard_path = shard_paths.get(entry.shard_id)
-        if raw_shard_path is None:
-            missing_shards.append(entry.shard_id)
-            continue
-        shard_file = Path(raw_shard_path)
-        if not shard_file.is_file():
-            missing_shards.append(entry.shard_id)
-            continue
-
-        actual_sha256 = sha256_file(shard_file)
-        if not hmac.compare_digest(actual_sha256, entry.sha256):
-            hash_mismatches.append(entry.shard_id)
-            continue
-
-        shard_texts = load_shard_texts(shard_file)
-        shard_ngrams: set[tuple[str, ...]] = set()
-        shard_normalized_lines: list[str] = []
-        for text in shard_texts:
-            tokens = _normalize_contamination_tokens(text, f"shard[{entry.shard_id}]")
-            if tokens:
-                all_documents.append(tokens)
-                shard_normalized_lines.append(" ".join(tokens))
-                shard_ngrams.update(_extract_token_ngrams(tokens, ngram_size))
-
-        shard_shared_ngrams = shard_ngrams & eval_ngrams
-        shard_shared_short = {
-            phrase
-            for phrase in eval_short_phrases
-            if any(phrase in line for line in shard_normalized_lines)
-        }
-        if shard_shared_ngrams or shard_shared_short:
-            contaminated_shards.append(entry.shard_id)
-            matched_eval_ngrams.update(shard_shared_ngrams)
-            matched_short_phrases.update(shard_shared_short)
-
-        verified_shard_ids.append(entry.shard_id)
-        shard_digests[entry.shard_id] = actual_sha256
-        total_tokens += entry.token_count
-
-    duplicate_pairs_detected = _count_minhash_lsh_duplicates(all_documents, contract.minhash_lsh)
-
-    if missing_shards:
-        reasons.append("missing_shard_file")
-    if hash_mismatches:
-        reasons.append("shard_sha256_mismatch")
-
-    total_eval_units = len(eval_ngrams) + len(eval_short_phrases)
-    matched_units = len(matched_eval_ngrams) + len(matched_short_phrases)
-    if total_eval_units > 0:
-        contamination_rate_pct = round(100.0 * matched_units / total_eval_units, 6)
-    else:
-        contamination_rate_pct = 0.0
-
-    if contamination_rate_pct > 0.0 or contaminated_shards:
-        reasons.append("eval_contamination_detected")
-
-    unique_reasons = tuple(sorted(set(reasons)))
-    passed = (
-        not unique_reasons
-        and len(verified_shard_ids) == len(contract.shards)
-        and contamination_rate_pct == 0.0
-    )
-
-    draft_report = ShardVerificationReport(
-        verified_shards=tuple(sorted(verified_shard_ids)),
-        duplicate_pairs_detected=duplicate_pairs_detected,
-        eval_contamination_rate_pct=contamination_rate_pct,
-        report_digest="",
-        contract_digest=contract_digest,
-        shard_digests=shard_digests,
-        documents_scanned=len(all_documents),
-        contaminated_eval_items=matched_units,
-        total_eval_items=total_eval_units,
-        total_tokens=total_tokens,
-        eval_suites_checked=tuple(sorted(eval_texts_by_suite.keys())),
-        ngram_size=ngram_size,
-        contaminated_shards=tuple(sorted(contaminated_shards)),
-        hash_mismatches=tuple(sorted(hash_mismatches)),
-        missing_shards=tuple(sorted(missing_shards)),
-        pin_id=resolved_pin_id,
-        pin_path=resolved_pin_path,
-        passed=passed,
-        reasons=unique_reasons,
-    )
-    report = replace(draft_report, report_digest=draft_report.compute_digest())
-
-    if fail_closed and not report.passed:
-        primary_reason = report.reasons[0] if report.reasons else "shard_verification_failed"
+    """Verifica offline os shards em disco (SHA-256 + contaminação por item/suíte + pinagem)."""
+    if not isinstance(eval_suite_paths, Mapping) or not eval_suite_paths:
         raise ExperimentContractError(
-            "Verificação offline de shards de pré-treino falhou "
-            f"(reasons={list(report.reasons)}, "
-            f"eval_contamination_rate_pct={report.eval_contamination_rate_pct:.6f}%).",
-            reason=primary_reason,
+            "eval_suite_paths deve mapear ao menos uma suíte de avaliação em disco.",
+            reason="empty_eval_suite_paths",
             invariant="F0-I03",
-            eval_contamination_rate_pct=report.eval_contamination_rate_pct,
-            report=report,
         )
-
-    return report
+    return _verify_shards_canonical(
+        contract,
+        shard_paths,
+        benchmark_suite_paths=eval_suite_paths,
+        pin_path=pin_path,
+        manifest=manifest,
+        fail_closed=fail_closed,
+        require_excluded_suites=True,
+        contamination_reason="eval_contamination_detected",
+    )
 
 
 def _build_fixture_manifest(
@@ -919,6 +815,38 @@ def _build_fixture_manifest(
     )
 
 
+def _discover_manifests(manifests_dir: Path) -> list[Path]:
+    return sorted(
+        p for ext in ("*.json", "*.toml") for p in manifests_dir.rglob(ext) if p.is_file()
+    )
+
+
+def _build_default_contract(
+    shards: tuple[ShardManifestEntry, ...],
+    excluded_suites: tuple[str, ...],
+    *,
+    ngram_size: int = 5,
+) -> PretrainingDataTokenizerContract:
+    return PretrainingDataTokenizerContract(
+        model_scale_billions=7.0,
+        shards=shards,
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=ngram_size),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=excluded_suites,
+            ngram_size=ngram_size,
+            blocked_ngrams_index_sha256="3" * 64,
+        ),
+        tokenizer=FrozenBpeTokenizerSpec(
+            kind="byte_level_bpe",
+            vocab_size=65_536,
+            frozen_sha256="4" * 64,
+            supported_domains=("pt-BR", "code"),
+            pt_br_fertility=1.42,
+            max_pt_br_fertility=1.8,
+        ),
+    )
+
+
 def run_ci_fixture_check(
     *,
     v1_suite_path: Path,
@@ -936,24 +864,14 @@ def run_ci_fixture_check(
         shard_ptbr = tmp_root / "fixture-ptbr-001.jsonl"
         shard_code = tmp_root / "fixture-code-002.jsonl"
         shard_ptbr.write_text(
-            json.dumps(
-                {
-                    "text": (
-                        "engenharia de compiladores deterministica em portugues brasileiro "
-                        "para verificacao estatica de memoria"
-                    )
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
-            + json.dumps(
-                {
-                    "text": (
-                        "analise hidrologica de bacias do cerrado com sensores pluviometricos "
-                        "calibrados em campo"
-                    )
-                },
-                ensure_ascii=False,
+            "\n".join(
+                json.dumps({"text": txt}, ensure_ascii=False)
+                for txt in (
+                    "engenharia de compiladores deterministica em portugues brasileiro "
+                    "para verificacao estatica de memoria",
+                    "analise hidrologica de bacias do cerrado com sensores pluviometricos "
+                    "calibrados em campo",
+                )
             )
             + "\n",
             encoding="utf-8",
@@ -984,9 +902,8 @@ def run_ci_fixture_check(
             encoding="utf-8",
         )
 
-        clean_contract = PretrainingDataTokenizerContract(
-            model_scale_billions=7.0,
-            shards=(
+        clean_contract = _build_default_contract(
+            (
                 ShardManifestEntry(
                     shard_id="fixture-ptbr-001",
                     sha256=sha256_file(shard_ptbr),
@@ -998,20 +915,7 @@ def run_ci_fixture_check(
                     token_count=96,
                 ),
             ),
-            minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
-            contamination_filter=ContaminationFilterSpec(
-                eval_sets_excluded=("f2-cognition-bench-v1", "f6-cognition-bench-v2"),
-                ngram_size=5,
-                blocked_ngrams_index_sha256="3" * 64,
-            ),
-            tokenizer=FrozenBpeTokenizerSpec(
-                kind="byte_level_bpe",
-                vocab_size=65_536,
-                frozen_sha256="4" * 64,
-                supported_domains=("pt-BR", "code"),
-                pt_br_fertility=1.42,
-                max_pt_br_fertility=1.8,
-            ),
+            ("f2-cognition-bench-v1", "f6-cognition-bench-v2"),
         )
         clean_manifest = _build_fixture_manifest(clean_contract, pin_id="arkhe-ci-fixture-pin-v1")
         shard_map = {
@@ -1028,7 +932,12 @@ def run_ci_fixture_check(
             manifest=clean_manifest,
             fail_closed=True,
         )
-        if not clean_report.passed or clean_report.eval_contamination_rate_pct != 0.0:
+        if (
+            not clean_report.passed
+            or clean_report.eval_contamination_rate_pct != 0.0
+            or set(clean_report.suite_contamination_rates_pct.keys()) != set(eval_suites.keys())
+            or any(rate != 0.0 for rate in clean_report.suite_contamination_rates_pct.values())
+        ):
             raise ExperimentContractError(
                 "Controle limpo de fixture falhou na verificação offline.",
                 reason="ci_fixture_clean_check_failed",
@@ -1098,11 +1007,7 @@ def run_ci_fixture_check(
             )
 
         if manifests_dir is not None and manifests_dir.is_dir():
-            discovered = sorted(
-                [p for p in manifests_dir.rglob("*.json") if p.is_file()]
-                + [p for p in manifests_dir.rglob("*.toml") if p.is_file()]
-            )
-            violations = verify_promoted_manifests(discovered)
+            violations = verify_promoted_manifests(_discover_manifests(manifests_dir))
             if violations:
                 raise ExperimentContractError(
                     "Manifestos promovidos com pinagem não fixada detectados: "
@@ -1226,26 +1131,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "f6-cognition-bench-v2": args.v2_suite,
                 }
 
-            excluded = tuple(sorted(eval_suites.keys()))
-            contract = PretrainingDataTokenizerContract(
-                model_scale_billions=7.0,
-                shards=tuple(shard_entries),
-                minhash_lsh=MinHashLshConfig(
-                    num_perm=128, lsh_threshold=0.8, ngram_size=args.ngram_size
-                ),
-                contamination_filter=ContaminationFilterSpec(
-                    eval_sets_excluded=excluded,
-                    ngram_size=args.ngram_size,
-                    blocked_ngrams_index_sha256="3" * 64,
-                ),
-                tokenizer=FrozenBpeTokenizerSpec(
-                    kind="byte_level_bpe",
-                    vocab_size=65_536,
-                    frozen_sha256="4" * 64,
-                    supported_domains=("pt-BR", "code"),
-                    pt_br_fertility=1.42,
-                    max_pt_br_fertility=1.8,
-                ),
+            contract = _build_default_contract(
+                tuple(shard_entries),
+                tuple(sorted(eval_suites.keys())),
+                ngram_size=args.ngram_size,
             )
             report = verify_shards_on_disk(
                 contract,
@@ -1258,10 +1147,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report.passed else 1
 
         if args.manifests_dir is not None:
-            discovered = sorted(
-                [p for p in args.manifests_dir.rglob("*.json") if p.is_file()]
-                + [p for p in args.manifests_dir.rglob("*.toml") if p.is_file()]
-            )
+            discovered = _discover_manifests(args.manifests_dir)
             violations = verify_promoted_manifests(discovered)
             print(
                 json.dumps(

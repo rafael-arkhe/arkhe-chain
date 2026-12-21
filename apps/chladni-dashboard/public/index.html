@@ -22,15 +22,15 @@
   </div>
   <h1><span aria-hidden="true">⚡</span> ARKHE Chladni Nuvem + Catedral v27.0</h1>
   <p>Painel Telegraph ξM-field | Parâmetros visuais: Ghost 0.577 / Convergência 0.800 | Identidade: não verificada | Observação de telemetria · UI sem autoridade</p>
-  <div id="connStatus" role="status" aria-live="polite">
-    <span class="status-dot inactive" id="connDot"></span>
+  <div id="connStatus" role="status" aria-live="polite" aria-atomic="true">
+    <span class="status-dot inactive" id="connDot" aria-hidden="true"></span>
     <span id="connLabel">Desconectado</span>
     <span id="connLatency"></span>
   </div>
 </header>
 <div id="toast-container" aria-live="polite"></div>
 
-<main class="container"><div id="deploymentNote" class="preview-banner" role="status">Pré-visualização v27 · aplicação ao serviço 7473 pendente de Administrador</div>
+<main id="main-content" class="container" tabindex="-1"><div id="deploymentNote" class="preview-banner" role="status">Pré-visualização v27 · aplicação ao serviço 7473 pendente de Administrador</div>
   <div id="degradationBanner" class="degradation-banner" role="status" aria-live="polite" aria-atomic="true" data-connection-state="disconnected_degraded" data-degraded="true">
     <strong id="degradationBannerTitle">DADOS CONGELADOS / DEGRADADO</strong>
     <span id="degradationBannerDetail">Conexão com o barramento Telegraph indisponível. Controles mutáveis desabilitados até reconexão verificada.</span>
@@ -112,7 +112,15 @@
       <h3>Φ_interop</h3>
       <div class="value blue" id="phiInterop">—</div>
       <div class="meta">Métrica legada de referência <span id="phiUpdated">Sem timestamp</span> <span id="sceneFps" style="color:var(--text-dim)"></span></div>
-      <canvas class="chladni-canvas" id="chladniCanvas" role="img" aria-label="Mapa visual Chladni de coerência Φ_interop"></canvas>
+      <div class="chladni-stage">
+        <canvas class="chladni-canvas" id="chladniCanvas" tabindex="0" role="img" aria-label="Placa Chladni 3D interativa com 15 substratos ilustrativos. Use setas esquerda e direita, Home, End ou Escape para inspecionar."></canvas>
+        <div id="conceptTip" class="concept-tip" aria-hidden="true"></div>
+      </div>
+      <div class="substrate-inspector" role="group" aria-label="Inspetor de substratos da placa Chladni por teclado">
+        <button type="button" id="substratePrev" class="inspector-btn" aria-label="Substrato anterior">Anterior</button>
+        <span id="substrateReadout" class="substrate-readout" role="status" aria-live="polite" aria-atomic="true">Substrato 1/15: 227-F Verifier</span>
+        <button type="button" id="substrateNext" class="inspector-btn" aria-label="Próximo substrato">Próximo</button>
+      </div>
       <details class="chladni-substrates" id="chladniSubstrates">
         <summary>Substratos do mapa Chladni (15)</summary>
         <ul class="chladni-substrates-list" id="chladniSubstratesList"></ul>
@@ -121,7 +129,6 @@
         <title>Gráfico de tendência histórica de Φ_interop</title>
         <path class="area" d=""/><path d=""/>
       </svg>
-      <div id="conceptTip"></div>
     </div>
     <div class="card">
       <h3>r_DSA</h3>
@@ -356,7 +363,7 @@
           </button>
         </div>
       </div>
-      <div id="event-log" role="log" aria-live="polite"><i>Conectando ao Telegraph...</i></div>
+      <div id="event-log" role="log" aria-live="polite" aria-relevant="additions text"><i>Conectando ao Telegraph...</i></div>
     </div>
   </div>
 </main>

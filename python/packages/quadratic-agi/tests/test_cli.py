@@ -113,6 +113,7 @@ def test_cli_gate_approves_and_denies(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+    monkeypatch.setenv("ARKHE_ALLOW_TEST_SUBPROCESS_WORKER", "1")
 
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")

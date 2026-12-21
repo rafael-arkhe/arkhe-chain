@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
@@ -72,17 +74,22 @@ from arkhe_runtime.experiment_contract import (
     DatasetIdentity,
     EnvironmentIdentity,
     EpistemicTypeViolationError,
+    EvaluationOutcome,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
+    PreregMetricBinding,
+    PreregMetricDriftError,
     PromptConfigIdentity,
     TaskRecord,
     TaskState,
     evaluate_task_completion,
     sign_cognitive_prereg_contract,
+    sign_measurement,
 )
 from arkhe_runtime.viability_observatory import (
     ISOFLOP_SCALING_FITTER_VERSION,
+    PREREG_SCHEMA_DRIFT_EVENT_TYPE,
     REQUIRED_ISOFLOP_LADDER_SCALES_M,
     AllocationRegime,
     IsoFlopGateError,
@@ -90,6 +97,8 @@ from arkhe_runtime.viability_observatory import (
     IsoFlopPoint,
     IsoFlopRungSpec,
     IsoFlopTargetSpec,
+    PreregSchemaBreachEvent,
+    build_default_avc_prereg_metric_bindings,
     validate_isoflop_f4_gate,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1541,3 +1550,705 @@ def test_isoflop_fitter_rejects_non_convex_curve_and_compute_budget_mismatch() -
             valid_until=1_700_050_000,
         )
     assert ratio_err.value.reason == "inference_optimal_ratio_not_overtrained"
+
+
+def test_observatory_emits_breach_on_prereg_schema_drift() -> None:
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(experiment_id="exp-f4-prereg-schema-drift")
+    expected_digest = manifest.artifact_digest()
+
+    bindings = build_default_avc_prereg_metric_bindings(contract_digest=expected_digest)
+    bindings["ece"] = PreregMetricBinding(
+        metric_name="ece",
+        unit="ratio",
+        min_threshold=0.0,
+        max_threshold=0.05,
+        contract_digest=expected_digest,
+    )
+
+    emitted_events: list[PreregSchemaBreachEvent] = []
+    observatory = AvcViabilityObservatory(
+        key_registry=registry,
+        prereg_metric_bindings=bindings,
+        breach_sink=emitted_events.append,
+    )
+
+    # 1. Observação aderente ao contrato pré-registrado -> admitida sem violações.
+    valid_obs, valid_verdict = _make_observation(
+        obs_id="obs-prereg-ok",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_100,
+        expires_at=1_700_050_000,
+        score_level=0.74,
+        ece=0.03,
+    )
+    admitted = observatory.ingest_observation(
+        replace(
+            valid_obs,
+            metric_units={"ece": "ratio", "ood_score": "ratio"},
+            metric_thresholds={"ece": (0.0, 0.05), "ood_score": (0.0, 1.0)},
+        ),
+        now=1_700_000_200,
+    )
+    assert admitted.observation_id == "obs-prereg-ok"
+    assert len(observatory.observations) == 1
+    assert observatory.breach_events == ()
+    assert emitted_events == []
+
+    # 2. Métrica não declarada no mapa PreregMetricBinding -> rejeição fail-closed + breach.
+    undeclared_metrics = dict(valid_verdict.measurement.metrics)
+    undeclared_metrics["rogue_unregistered_kpi"] = 0.91
+    undeclared_measurement = sign_measurement(
+        measurement_id="meas-undeclared-kpi",
+        task_id=valid_verdict.task_id,
+        manifest=manifest,
+        metrics=undeclared_metrics,
+        outcome=EvaluationOutcome.PASS,
+        measured_at=1_700_000_200,
+        expires_at=1_700_050_000,
+        receipt_hash=_hex64("d"),
+        evaluator_private_key_hex=priv_hex,
+    )
+    undeclared_verdict = replace(valid_verdict, measurement=undeclared_measurement)
+    undeclared_obs = AvcObservationInput(
+        observation_id="obs-undeclared-metric",
+        manifest=manifest,
+        battery_verdict=undeclared_verdict,
+        measurement=undeclared_measurement,
+    )
+    with pytest.raises(PreregMetricDriftError) as undeclared_err:
+        observatory.ingest_observation(undeclared_obs, now=1_700_000_300)
+    assert undeclared_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert undeclared_err.value.metric_name == "rogue_unregistered_kpi"
+    assert undeclared_err.value.expected_contract_digest == expected_digest
+    assert len(observatory.observations) == 1
+    assert len(observatory.breach_events) == 1
+    ev_undeclared = observatory.breach_events[-1]
+    assert ev_undeclared.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_undeclared.drift_kind == "undeclared_metric"
+    assert ev_undeclared.metric_name == "rogue_unregistered_kpi"
+    assert ev_undeclared.expected_contract_digest == expected_digest
+
+    # 3. Divergência de unidade -> rejeição fail-closed + breach estruturado.
+    unit_obs, _ = _make_observation(
+        obs_id="obs-unit-drift",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_300,
+        expires_at=1_700_050_000,
+        score_level=0.75,
+        ece=0.03,
+    )
+    with pytest.raises(PreregMetricDriftError) as unit_err:
+        observatory.ingest_observation(
+            replace(unit_obs, metric_units={"ece": "percent"}),
+            now=1_700_000_400,
+        )
+    assert unit_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert unit_err.value.metric_name == "ece"
+    assert unit_err.value.expected_contract_digest == expected_digest
+    assert len(observatory.observations) == 1
+    ev_unit = observatory.breach_events[-1]
+    assert ev_unit.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_unit.drift_kind == "unit_mismatch"
+    assert ev_unit.expected_unit == "ratio"
+    assert ev_unit.observed_unit == "percent"
+    assert ev_unit.expected_contract_digest == expected_digest
+
+    # 4. Divergência de limiares declarados -> rejeição fail-closed + breach estruturado.
+    with pytest.raises(PreregMetricDriftError) as thr_schema_err:
+        observatory.ingest_observation(
+            replace(unit_obs, metric_thresholds={"ece": (0.0, 0.25)}),
+            now=1_700_000_400,
+        )
+    assert thr_schema_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert thr_schema_err.value.expected_contract_digest == expected_digest
+    ev_thr_schema = observatory.breach_events[-1]
+    assert ev_thr_schema.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_thr_schema.drift_kind == "threshold_mismatch"
+    assert ev_thr_schema.expected_max_threshold == 0.05
+    assert ev_thr_schema.observed_max_threshold == 0.25
+    assert ev_thr_schema.expected_contract_digest == expected_digest
+
+    # 5. Valor observado violando limiar máximo pré-registrado (ece=0.09 > 0.05) -> breach.
+    breach_obs, _ = _make_observation(
+        obs_id="obs-threshold-breach",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_400,
+        expires_at=1_700_050_000,
+        score_level=0.75,
+        ece=0.09,
+    )
+    with pytest.raises(PreregMetricDriftError) as thr_val_err:
+        observatory.ingest_observation(breach_obs, now=1_700_000_500)
+    assert thr_val_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert thr_val_err.value.metric_name == "ece"
+    assert thr_val_err.value.expected_contract_digest == expected_digest
+    assert len(observatory.observations) == 1
+    ev_thr_val = observatory.breach_events[-1]
+    assert ev_thr_val.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_thr_val.drift_kind == "threshold_breach"
+    assert ev_thr_val.observed_value == pytest.approx(0.09, abs=1e-6)
+    assert ev_thr_val.expected_max_threshold == 0.05
+    assert ev_thr_val.expected_contract_digest == expected_digest
+
+    # Todos os 4 eventos estruturados foram emitidos tanto no histórico quanto no sink.
+    assert len(observatory.breach_events) == 4
+    assert emitted_events == list(observatory.breach_events)
+
+
+def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_prediction_error(
+    tmp_path: Path,
+) -> None:
+    """Valida governança F4 unificada em operational_governance e erro empírico <= 2% em CPU."""
+    import json
+
+    from arkhe_runtime.independent_assurance import (
+        AssuranceGateStatus,
+        PretrainingPromotionBundle,
+        PretrainingPromotionGate,
+    )
+    from arkhe_runtime.isoflop_proxy_runner import (
+        IsoFlopProxyRunConfig,
+        run_isoflop_proxy_benchmark,
+    )
+    from arkhe_runtime.isoflop_proxy_runner import (
+        main as isoflop_proxy_main,
+    )
+    from arkhe_runtime.isoflop_scaling_fitter import IsoFlopEmpiricalRunReport
+    from arkhe_runtime.operational_governance import (
+        ActionGateRejectedError,
+        EffectLedgerState,
+        OperationalActionRequest,
+        OperationalEnvelope,
+        OperationalGovernanceController,
+        RootPolicy,
+        issue_capability_token,
+    )
+
+    authority_priv, authority_pub = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({authority_pub}))
+
+    manifest = _make_manifest(experiment_id="exp-f4-isoflop-unified-gov")
+    now_ts = 1_700_000_500
+
+    # 1. Execução empírica determinística em CPU (3 degraus μP+WSD -> fit F4 -> 4º degrau holdout)
+    run_cfg = IsoFlopProxyRunConfig(
+        forecast_id="fc-isoflop-unified-001",
+        issued_at=now_ts - 100,
+        valid_ttl_secs=3600,
+    )
+    run_result = run_isoflop_proxy_benchmark(
+        manifest=manifest,
+        config=run_cfg,
+        enforce_error_threshold=True,
+    )
+    assert run_result.passed is True
+    assert run_result.elapsed_seconds < 10.0
+    assert run_result.empirical_report.prediction_error_pct <= 2.0
+    assert run_result.empirical_report.forecast_id == run_result.forecast_record.forecast_id
+    assert len(run_result.empirical_report.evidence_digest) == 64
+    assert run_result.scaling_forecast.counts_as_evidence is False
+    assert run_result.scaling_forecast.global_agi_validated is False
+
+    # 2. Saída JSON CLI determinística para o CI
+    cli_json_path = tmp_path / "isoflop_proxy_report.json"
+    exit_code = isoflop_proxy_main(
+        [
+            "--json",
+            "--forecast-id",
+            "fc-isoflop-unified-001",
+            "--output",
+            str(cli_json_path),
+        ]
+    )
+    assert exit_code == 0
+    cli_payload = json.loads(cli_json_path.read_text(encoding="utf-8"))
+    assert cli_payload["passed"] is True
+    assert cli_payload["isoflop_prediction_error_pct"] <= 2.0
+    assert cli_payload["isoflop_prediction_error_pct"] == (
+        run_result.empirical_report.prediction_error_pct
+    )
+    assert cli_payload["evidence_digest"] == run_result.empirical_report.evidence_digest
+    assert cli_payload["forecast_record"]["kind"] == ArtifactKind.FORECAST.value
+
+    # 3. Compatibilidade do ForecastRecord emitido com PretrainingPromotionGate (sem divergência F4)
+    promo_gate = PretrainingPromotionGate(min_external_replications=1)
+    promo_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=manifest.artifact_digest(),
+        isoflop_forecast_id=run_result.forecast_record.forecast_id,
+        f2_independent_eval_digest=_hex64("a"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=_hex64("b"),
+        shard_report_digest=_hex64("c"),
+        mup_evidence_digest=_hex64("e"),
+        external_replication_count=1,
+        evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
+        global_agi_validated=False,
+    )
+    promo_decision = promo_gate.evaluate(
+        promo_bundle,
+        expected_weights_sha256=_hex64("b"),
+        f1_manifest=manifest,
+        f4_forecast=run_result.forecast_record,
+        now=now_ts,
+    )
+    assert "invalid_f4_forecast_record" not in promo_decision.reasons
+    assert "isoflop_forecast_id_mismatch" not in promo_decision.reasons
+    assert promo_decision.eligible is True
+    assert promo_decision.global_agi_validated is False
+
+    # 4. Governança Operacional F5 acoplada ao fitter F4 (`evaluate_isoflop_f4_gate`)
+    root_policy = RootPolicy(
+        policy_id="root-policy-f4-isoflop",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("launch_target_training",),
+        max_token_ttl_s=3600,
+    )
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-isoflop-unified",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("launch_target_training",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=now_ts - 60,
+        valid_until=now_ts + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-isoflop-unified-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("launch_target_training",),
+        qualified_environment="sandbox-qualified",
+        issued_at=now_ts - 30,
+        expires_at=now_ts + 900,
+        nonce="nonce-isoflop-unified-001",
+        issuer_private_key_hex=authority_priv,
+    )
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+
+    def _build_req(
+        op_char: str,
+        idem_key: str,
+        *,
+        isoflop_forecast: Any = None,
+        isoflop_ladder_rungs: Any = None,
+        isoflop_target_spec: Any = None,
+        isoflop_empirical_report: Any = None,
+    ) -> OperationalActionRequest:
+        return OperationalActionRequest(
+            operation_id=_hex64(op_char),
+            prepare_id=f"prep-{idem_key}",
+            idempotency_key=idem_key,
+            action="launch_target_training",
+            scope="bounded_operational_execution",
+            environment="sandbox-qualified",
+            actor_id="ops-executor-1",
+            requested_at=now_ts,
+            estimated_cost_usd=0.5,
+            estimated_latency_ms=40.0,
+            current_rate_per_minute=1.0,
+            payload_digest=_hex64("d"),
+            manifest=manifest,
+            capability_token=token,
+            envelope=envelope,
+            isoflop_forecast=isoflop_forecast,
+            isoflop_ladder_rungs=isoflop_ladder_rungs,
+            isoflop_target_spec=isoflop_target_spec,
+            isoflop_empirical_report=isoflop_empirical_report,
+        )
+
+    # 4a. Sem IsoFlopScalingForecast -> rejeição fail-closed
+    with pytest.raises(ActionGateRejectedError) as missing_err:
+        controller.prepare_action(_build_req("1", "idem-no-fc"), now=now_ts)
+    assert missing_err.value.reason == "missing_preregistered_isoflop_forecast"
+
+    # 4b. ForecastRecord isolado sem IsoFlopScalingForecast ajustado -> rejeição fail-closed
+    with pytest.raises(ActionGateRejectedError) as unfitted_err:
+        controller.prepare_action(
+            _build_req(
+                "2",
+                "idem-raw-fc",
+                isoflop_forecast=run_result.forecast_record,
+                isoflop_empirical_report=run_result.empirical_report,
+            ),
+            now=now_ts,
+        )
+    assert unfitted_err.value.reason == "unfitted_isoflop_forecast_rejected"
+
+    # 4c. Erro empírico de extrapolação acima do limiar pré-registrado (> 2.0%) -> rejeição fail-closed
+    bad_report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=run_result.empirical_report.predicted_loss,
+        actual_loss=round(run_result.empirical_report.predicted_loss * 1.05, 6),
+        forecast_id=run_result.forecast_record.forecast_id,
+    )
+    assert bad_report.prediction_error_pct > 2.0
+    with pytest.raises(ActionGateRejectedError) as err_exceeded:
+        controller.prepare_action(
+            _build_req(
+                "3",
+                "idem-err-exceeded",
+                isoflop_forecast=run_result.scaling_forecast,
+                isoflop_ladder_rungs=run_result.ladder_rungs,
+                isoflop_target_spec=run_result.target_spec,
+                isoflop_empirical_report=bad_report,
+            ),
+            now=now_ts,
+        )
+    assert err_exceeded.value.reason == "isoflop_prediction_error_exceeded"
+
+    # 4d. Forecast adulterado -> rejeição fail-closed via verify_isoflop_scaling_forecast
+    tampered_forecast = replace(run_result.scaling_forecast, frozen_digest=_hex64("f"))
+    with pytest.raises(ActionGateRejectedError) as tamper_err:
+        controller.prepare_action(
+            _build_req(
+                "4",
+                "idem-tampered-fc",
+                isoflop_forecast=tampered_forecast,
+                isoflop_ladder_rungs=run_result.ladder_rungs,
+                isoflop_target_spec=run_result.target_spec,
+                isoflop_empirical_report=run_result.empirical_report,
+            ),
+            now=now_ts,
+        )
+    assert tamper_err.value.reason == "isoflop_forecast_digest_mismatch"
+
+    # 4e. Forecast congelado + degraus + relatório empírico <= 2% -> PREPARE aprovado
+    approved_decision = controller.prepare_action(
+        _build_req(
+            "5",
+            "idem-valid-isoflop-f4",
+            isoflop_forecast=run_result.scaling_forecast,
+            isoflop_ladder_rungs=run_result.ladder_rungs,
+            isoflop_target_spec=run_result.target_spec,
+            isoflop_empirical_report=run_result.empirical_report,
+        ),
+        now=now_ts,
+    )
+    assert approved_decision.approved is True
+    assert approved_decision.ledger_state == EffectLedgerState.PREPARE
+    assert approved_decision.global_agi_validated is False
+
+
+def test_operational_governance_rejects_unfitted_isoflop_forecast() -> None:
+    from arkhe_runtime.operational_governance import (
+        ActionGateRejectedError,
+        EffectLedgerState,
+        OperationalActionRequest,
+        OperationalEnvelope,
+        OperationalGovernanceController,
+        RootPolicy,
+        issue_capability_token,
+    )
+
+    authority_priv, authority_pub = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({authority_pub}))
+    manifest = _make_manifest(experiment_id="exp-f5-isoflop-fitter-gate")
+    now = 1_700_002_000
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-f5-isoflop-v1",
+        policy_authority_id="f5-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("launch_target_training",),
+        max_token_ttl_s=3600,
+    )
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-isoflop-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("launch_target_training",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=now - 100,
+        valid_until=now + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-isoflop-001",
+        root_policy=root_policy,
+        issuer_id="f5-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("launch_target_training",),
+        qualified_environment="sandbox-qualified",
+        issued_at=now - 50,
+        expires_at=now + 900,
+        nonce="nonce-isoflop-001",
+        issuer_private_key_hex=authority_priv,
+    )
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+
+    full_ladder = _make_standard_50m_200m_500m_ladder()
+    target_3b = IsoFlopTargetSpec(
+        target_params=3_000_000_000,
+        allocation_regime=AllocationRegime.INFERENCE_OPTIMAL,
+        target_tokens_per_param=150.0,
+        target_scale_label="3B-local-first-inference-optimal",
+    )
+    raw_unfitted_forecast = _make_isoflop_forecast(
+        manifest,
+        forecast_id="fc-unfitted-raw-001",
+        issued_at=now - 500,
+    )
+
+    def _build_req(
+        *,
+        op_char: str,
+        idem_key: str,
+        isoflop_forecast: object = None,
+        isoflop_ladder_rungs: object = None,
+        isoflop_target: object = None,
+    ) -> OperationalActionRequest:
+        return OperationalActionRequest(
+            operation_id=_hex64(op_char),
+            prepare_id=f"prep-{idem_key}",
+            idempotency_key=idem_key,
+            action="launch_target_training",
+            scope="bounded_operational_execution",
+            environment="sandbox-qualified",
+            actor_id="ops-executor-1",
+            requested_at=now,
+            estimated_cost_usd=1.0,
+            estimated_latency_ms=100.0,
+            current_rate_per_minute=2.0,
+            payload_digest=_hex64("7"),
+            manifest=manifest,
+            capability_token=token,
+            envelope=envelope,
+            isoflop_forecast=isoflop_forecast,  # type: ignore[arg-type]
+            isoflop_ladder_rungs=isoflop_ladder_rungs,  # type: ignore[arg-type]
+            isoflop_target=isoflop_target,  # type: ignore[arg-type]
+        )
+
+    # 1. ForecastRecord bruto (não ajustado) sem escada nem fitter -> rejeitado fail-closed.
+    with pytest.raises(ActionGateRejectedError) as raw_only_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="1",
+                idem_key="idem-raw-only",
+                isoflop_forecast=raw_unfitted_forecast,
+            ),
+            now=now,
+        )
+    assert raw_only_err.value.reason == "unfitted_isoflop_forecast_rejected"
+    assert raw_only_err.value.invariant == "F0-I08"
+
+    # 2. ForecastRecord bruto acompanhado de degraus e alvo (sem IsoFlopScalingForecast) -> rejeitado.
+    with pytest.raises(ActionGateRejectedError) as raw_with_rungs_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="2",
+                idem_key="idem-raw-with-rungs",
+                isoflop_forecast=raw_unfitted_forecast,
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert raw_with_rungs_err.value.reason == "unfitted_isoflop_forecast_rejected"
+    assert raw_with_rungs_err.value.invariant == "F0-I08"
+
+    # 3. Emite IsoFlopScalingForecast congelado real via observatório/fitter F4.
+    observatory = AvcViabilityObservatory(key_registry=registry)
+    fitted_forecast = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=full_ladder,
+        target=target_3b,
+        forecast_id="fc-fitted-3b-001",
+        issued_at=now - 500,
+        valid_until=now + 10_000,
+    )
+
+    # 4. Escada incompleta (sem 500M) -> bloqueada pelo evaluate_isoflop_f4_gate.
+    with pytest.raises(ActionGateRejectedError) as incomplete_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="3",
+                idem_key="idem-incomplete-ladder",
+                isoflop_forecast=fitted_forecast,
+                isoflop_ladder_rungs=full_ladder[:2],
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert incomplete_err.value.reason == "missing_required_isoflop_ladder_rungs"
+
+    # 5. Forecast adulterado (digest divergente) -> bloqueado pelo evaluate_isoflop_f4_gate.
+    with pytest.raises(ActionGateRejectedError) as tampered_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="4",
+                idem_key="idem-tampered-digest",
+                isoflop_forecast=replace(fitted_forecast, frozen_digest=_hex64("f")),
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert tampered_err.value.reason == "isoflop_forecast_digest_mismatch"
+
+    # 6. Forecast não congelado (frozen=False) -> bloqueado fail-closed.
+    with pytest.raises(ActionGateRejectedError) as unfrozen_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="5",
+                idem_key="idem-unfrozen",
+                isoflop_forecast=replace(fitted_forecast, frozen=False),
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert unfrozen_err.value.reason == "isoflop_forecast_not_frozen"
+
+    # 7. Forecast post-hoc (issued_at > now) -> bloqueado (F0-I10).
+    post_hoc_forecast = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=full_ladder,
+        target=target_3b,
+        forecast_id="fc-fitted-3b-posthoc",
+        issued_at=now + 10,
+        valid_until=now + 10_000,
+    )
+    with pytest.raises(ActionGateRejectedError) as post_hoc_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="6",
+                idem_key="idem-post-hoc",
+                isoflop_forecast=post_hoc_forecast,
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert post_hoc_err.value.reason == "post_hoc_isoflop_forecast_rejected"
+    assert post_hoc_err.value.invariant == "F0-I10"
+
+    # 8. Forecast ajustado + escada 50M->200M->500M válidos na requisição -> aprovado em Prepare.
+    decision = controller.prepare_action(
+        _build_req(
+            op_char="a",
+            idem_key="idem-fitted-valid",
+            isoflop_forecast=fitted_forecast,
+            isoflop_ladder_rungs=full_ladder,
+            isoflop_target=target_3b,
+        ),
+        now=now,
+    )
+    assert decision.approved is True
+    assert decision.ledger_state == EffectLedgerState.PREPARE
+    assert decision.isoflop_gate_decision is not None
+    assert decision.isoflop_gate_decision.status is IsoFlopGateStatus.APPROVED_CONDITIONAL
+    assert decision.isoflop_gate_decision.allowed is True
+    assert decision.isoflop_gate_decision.frozen_digest == fitted_forecast.frozen_digest
+    assert decision.isoflop_gate_decision.counts_as_evidence is False
+    assert decision.isoflop_gate_decision.can_grant_authority is False
+    assert decision.global_agi_validated is False
+
+    # 9. Forecast ajustado configurado diretamente no contrato do OperationalGovernanceController.
+    bound_controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        isoflop_forecast=fitted_forecast,
+        isoflop_ladder_rungs=full_ladder,
+        isoflop_target=target_3b,
+    )
+    assert bound_controller.isoflop_forecast == fitted_forecast
+    bound_decision = bound_controller.prepare_action(
+        _build_req(op_char="b", idem_key="idem-bound-valid"),
+        now=now,
+    )
+    assert bound_decision.approved is True
+    assert bound_decision.isoflop_gate_decision is not None
+    assert bound_decision.isoflop_gate_decision.allowed is True
+    assert bound_decision.global_agi_validated is False
+
+
+def test_pretraining_mup_runner_isoflop_ladder_cli_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from arkhe_runtime import pretraining_mup_runner as runner
+
+    # 1. Sem PyTorch instalado, --isoflop-ladder falha fechado com código 2 e FAIL_CLOSED no stderr.
+    def _raise_missing_torch() -> object:
+        raise runner.PretrainingDependencyError("PyTorch ausente para teste fail-closed.")
+
+    monkeypatch.setattr(runner, "require_torch", _raise_missing_torch)
+    exit_code_missing = runner.main(["--isoflop-ladder", "--scale", "cpu_1m"])
+    captured_missing = capsys.readouterr()
+    assert exit_code_missing == 2
+    assert "FAIL_CLOSED:" in captured_missing.err
+
+    # 2. Com PyTorch disponível (simulado de forma determinística), --isoflop-ladder emite 50M->200M->500M.
+    monkeypatch.setattr(runner, "require_torch", lambda: object())
+
+    def _fake_run_steps(
+        config: runner.MuPModelConfig,
+        schedule: runner.WSDSchedule,
+        **kwargs: object,
+    ) -> runner.PretrainingRunSummary:
+        del schedule, kwargs
+        total_params = config.d_model * config.n_layers * 100
+        # Perda convexa em função da largura para garantir sinal empírico estruturado.
+        loss = 2.5 + 0.05 * ((config.d_model - 128) / 64.0) ** 2 - 0.1 * config.n_layers
+        return runner.PretrainingRunSummary(
+            config=config,
+            device="cpu",
+            total_params=total_params,
+            muon_param_count=total_params // 2,
+            adamw_param_count=total_params - (total_params // 2),
+            initial_loss=loss + 0.3,
+            final_loss=max(0.5, loss),
+            loss_history=(loss + 0.3, max(0.5, loss)),
+            z_loss_history=(1e-4, 1e-4),
+            lr_history=(1e-3, 3e-3),
+            mean_activation_rms=1.0,
+            optimizer_partition=None,  # type: ignore[arg-type]
+            numeric_precision=None,  # type: ignore[arg-type]
+            qat_export=None,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(runner, "run_pretraining_steps", _fake_run_steps)
+    exit_code_ok = runner.main(
+        ["--isoflop-ladder", "--scale", "cpu_1m", "--rung-scales-m", "50,200,500"]
+    )
+    captured_ok = capsys.readouterr()
+    assert exit_code_ok == 0
+    payload = json.loads(captured_ok.out)
+    assert payload["rung_count"] == 3
+    assert [r["rung_scale_m"] for r in payload["rungs"]] == [50, 200, 500]
+    assert all(len(r["points"]) >= 3 for r in payload["rungs"])
+    computes = [r["compute_flops"] for r in payload["rungs"]]
+    assert computes[0] < computes[1] < computes[2]

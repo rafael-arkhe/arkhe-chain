@@ -684,3 +684,146 @@ fn unknown_uid_is_rejected_for_all_ipc_commands() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifica que o servidor `/metrics` do `arkhe-safety-daemon` executa em thread OS separada
+/// não-pinada (fora da thread Tokio de segurança) e expõe `rpc_requests_total` e
+/// `rpc_server_duration_seconds` via loopback.
+#[tokio::test]
+async fn safety_daemon_metrics_runs_off_pinned_safety_thread_and_serves_rpc_metrics() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let cpus = available_cpus().expect("available_cpus");
+    let safety_core = cpus[0];
+
+    // 1. Verifica em processo que a thread do servidor /metrics é distinta da thread pinada.
+    let metrics_handle = arkhe_observability::bootstrap_daemon_metrics_sync(
+        "arkhe-safety-daemon",
+        Some("127.0.0.1:0"),
+    )
+    .expect("bootstrap_daemon_metrics_sync")
+    .expect("metrics handle");
+    let metrics_thread_id = metrics_handle.thread_id();
+    let metrics_addr = metrics_handle.local_addr();
+
+    let uid = current_uid();
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("metrics-off-pinned", 0x55);
+    let safety_thread_id = std::thread::spawn(move || {
+        let _ = pin_current_thread_to_cpu(safety_core).expect("pin safety thread");
+        let clock = Arc::new(SystemMonotonicClock::new());
+        let engine = SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: sample_limits(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: Some(safety_core),
+                capabilities: Vec::new(),
+            },
+            clock,
+            key,
+            journal,
+        )
+        .expect("SafetyPlaneEngine::new");
+        let resp = engine.handle_command(uid, None, SafetyIpcCommand::Status);
+        assert!(resp.ok);
+        std::thread::current().id()
+    })
+    .join()
+    .expect("join pinned safety thread");
+
+    assert_ne!(
+        metrics_thread_id, safety_thread_id,
+        "servidor /metrics deve rodar em thread OS separada da thread pinada de segurança"
+    );
+
+    let mut stream = TcpStream::connect(metrics_addr).expect("connect to in-process /metrics");
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut body = String::new();
+    stream.read_to_string(&mut body).unwrap();
+    assert!(body.starts_with("HTTP/1.1 200 OK"));
+    assert!(body.contains("rpc_requests_total"));
+    assert!(body.contains("rpc_server_duration_seconds_bucket"));
+    assert!(body.contains("service=\"arkhe-safety-daemon\""));
+    assert!(body.contains("rpc_method=\"status\""));
+    metrics_handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Verifica ponta a ponta no binário com `--metrics-bind 127.0.0.1:0`.
+    let sock = PathBuf::from(format!(
+        "/tmp/arkhe-safety-metrics-{}.sock",
+        std::process::id()
+    ));
+    let audit_log = PathBuf::from(format!(
+        "/tmp/arkhe-safety-metrics-{}-audit.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&audit_log);
+
+    let signing_key_hex = hex::encode([0x59u8; 32]);
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_arkhe-safety-daemon"))
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--cpu-core")
+        .arg(safety_core.to_string())
+        .arg("--arkhe-uids")
+        .arg(uid.to_string())
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .arg("--audit-signing-key-hex")
+        .arg(&signing_key_hex)
+        .arg("--metrics-bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn arkhe-safety-daemon with --metrics-bind");
+
+    let stdout = daemon.stdout.take().expect("daemon stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read daemon readiness line");
+    let ready: serde_json::Value =
+        serde_json::from_str(ready_line.trim()).expect("parse readiness json");
+    assert_eq!(ready["status"], "ready");
+    let bin_metrics_addr = ready["metrics_addr"]
+        .as_str()
+        .expect("metrics_addr deve constar na linha de prontidão");
+
+    let hb = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("heartbeat IPC");
+    assert!(hb.ok);
+
+    let mut bin_stream =
+        TcpStream::connect(bin_metrics_addr).expect("connect to daemon /metrics loopback");
+    bin_stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut bin_body = String::new();
+    bin_stream.read_to_string(&mut bin_body).unwrap();
+    assert!(bin_body.starts_with("HTTP/1.1 200 OK"));
+    assert!(bin_body.contains("rpc_requests_total"));
+    assert!(bin_body.contains("rpc_server_duration_seconds_bucket"));
+    assert!(bin_body.contains("service=\"arkhe-safety-daemon\""));
+    assert!(bin_body.contains("rpc_method=\"heartbeat\""));
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&audit_log);
+}

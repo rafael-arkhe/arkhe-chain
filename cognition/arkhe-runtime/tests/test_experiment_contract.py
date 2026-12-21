@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import json
 from dataclasses import replace
+from functools import lru_cache
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.eval_harness import (
@@ -21,6 +26,8 @@ from arkhe_runtime.eval_receipt import (
 from arkhe_runtime.experiment_contract import (
     DEFAULT_F2_PREREG_METRICS,
     DEFAULT_F2_PREREG_THRESHOLDS,
+    DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+    DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
     GLOBAL_AGI_CLAIM_SCOPE,
     AcceptanceCriteria,
     ActorIdentity,
@@ -49,10 +56,14 @@ from arkhe_runtime.experiment_contract import (
     ShardManifestEntry,
     TaskRecord,
     TaskState,
+    TokenizerFertilityBenchmarkReport,
+    TokenizerFertilityEntry,
+    TokenizerFertilityReport,
     assert_independent_evaluator,
     assert_prereg_metrics_and_thresholds_unchanged,
     evaluate_task_completion,
     invalidate_on_dependency_change,
+    measure_bpe_tokenizer_fertility,
     measurement_from_eval_receipt,
     sign_cognitive_prereg_contract,
     sign_measurement,
@@ -60,6 +71,7 @@ from arkhe_runtime.experiment_contract import (
     validate_pretraining_data_contract,
     verify_cognitive_prereg_contract,
 )
+from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.pretraining_arch_contract import (
     ArchitectureSpec,
     CoordinateCheckEvidence,
@@ -702,6 +714,15 @@ def _build_pretraining_contract(
     )
 
 
+@lru_cache(maxsize=1)
+def _measured_local_first_mup_spec() -> MuPCoordinateCheckSpec:
+    return run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+
+
 def _build_valid_local_first_pretraining_contract() -> PretrainingArchitectureOptimizerContract:
     return PretrainingArchitectureOptimizerContract(
         architecture=ArchitectureSpec(
@@ -715,15 +736,7 @@ def _build_valid_local_first_pretraining_contract() -> PretrainingArchitectureOp
             mup_enabled=True,
             router_z_loss_coeff=0.0,
         ),
-        mup_coordinate_check=MuPCoordinateCheckSpec(
-            mup_enabled=True,
-            coordinate_check_passed=True,
-            transfer_ladder_scales_m=(50, 200, 500),
-            transfer_ladder_widths=(512, 1024, 2048),
-            optimal_lr_drift=0.04,
-            max_optimal_lr_drift=0.15,
-            hyperparams_exported=True,
-        ),
+        mup_coordinate_check=_measured_local_first_mup_spec(),
         optimizer_partition=OptimizerPartitionSpec(
             lr_schedule="WSD",
             warmup_steps=2_000,
@@ -1131,6 +1144,9 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
             valid_local.mup_coordinate_check,
             optimal_lr_drift=0.35,
             max_optimal_lr_drift=0.15,
+            evidence=None,
+            evidence_digest=None,
+            measured_widths=(),
         ),
     )
     with pytest.raises(PretrainingArchContractError) as exc_drift:
@@ -1206,10 +1222,19 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
     assert exc_adamw.value.reason == "incomplete_adamw_param_coverage"
 
     # 5. evidence_digest e measured_widths no MuPCoordinateCheckSpec: aceitos quando válidos e rejeitados fail-closed se inválidos
-    evidenced_contract = replace(
+    self_declared_local = replace(
         valid_local,
         mup_coordinate_check=replace(
             valid_local.mup_coordinate_check,
+            evidence=None,
+            evidence_digest=None,
+            measured_widths=(),
+        ),
+    )
+    evidenced_contract = replace(
+        self_declared_local,
+        mup_coordinate_check=replace(
+            self_declared_local.mup_coordinate_check,
             evidence_digest="a" * 64,
             measured_widths=(64, 128, 256),
         ),
@@ -1218,7 +1243,7 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
     evidenced_manifest.validate()
     assert (
         evidenced_manifest.experiment_hash()
-        != replace(base_manifest, pretraining_arch_contract=valid_local).experiment_hash()
+        != replace(base_manifest, pretraining_arch_contract=self_declared_local).experiment_hash()
     )
 
     for bad_digest in ("", "abc123", "A" * 64, "z" * 64):
@@ -1254,6 +1279,26 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
     with pytest.raises(PretrainingArchContractError) as exc_unordered_widths:
         replace(base_manifest, pretraining_arch_contract=unordered_widths).validate()
     assert exc_unordered_widths.value.reason == "unordered_measured_widths"
+
+    # 6. Com is_pretraining=True, ExperimentManifest.validate() exige evidência medida de μP por padrão
+    pretraining_manifest = replace(
+        base_manifest,
+        is_pretraining=True,
+        pretraining_data_contract=_build_pretraining_contract(),
+        pretraining_arch_contract=valid_local,
+    )
+    pretraining_manifest.validate()
+
+    unmeasured_pretraining_manifest = replace(
+        pretraining_manifest,
+        pretraining_arch_contract=self_declared_local,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_unmeasured:
+        unmeasured_pretraining_manifest.validate()
+    assert exc_unmeasured.value.reason == "missing_measured_mup_evidence_digest"
+
+    # Opt-out explícito continua suportado quando solicitado conscientemente
+    unmeasured_pretraining_manifest.validate(require_measured_mup_evidence=False)
 
 
 def test_coordinate_check_evidence_from_measured_evidence_and_tamper_rejection() -> None:
@@ -1316,9 +1361,298 @@ def test_coordinate_check_evidence_from_measured_evidence_and_tamper_rejection()
     assert exc_drift.value.reason == "mup_evidence_drift_mismatch"
 
     # 4. Evidência autodeclarada sem evidence_digest falha quando require_measured_mup_evidence=True
+    self_declared_contract = replace(
+        base_contract,
+        mup_coordinate_check=replace(
+            base_contract.mup_coordinate_check,
+            evidence=None,
+            evidence_digest=None,
+            measured_widths=(),
+        ),
+    )
     with pytest.raises(PretrainingArchContractError) as exc_missing:
-        base_contract.validate(require_measured_mup_evidence=True)
+        self_declared_contract.validate(require_measured_mup_evidence=True)
     assert exc_missing.value.reason == "missing_measured_mup_evidence_digest"
+
+
+def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Treina e compara BPE byte-level 32k/64k/128k sobre shards F1 e emite FrozenBpeTokenizerSpec válido."""
+    repo_root = Path(__file__).resolve().parents[3]
+    corpus_path = repo_root / "cognition" / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+    script_path = (
+        repo_root / "cognition" / "arkhe-runtime" / "scripts" / "benchmark_bpe_fertility.py"
+    )
+    assert corpus_path.is_file(), f"Corpus congelado ausente: {corpus_path}"
+    assert script_path.is_file(), f"Script de benchmark ausente: {script_path}"
+
+    spec_loader = importlib.util.spec_from_file_location("benchmark_bpe_fertility", script_path)
+    assert spec_loader is not None and spec_loader.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec_loader)
+    spec_loader.loader.exec_module(bench_mod)
+
+    # Constrói dois shards F1 sintéticos (JSONL pt-BR e TXT código) a partir do corpus congelado
+    corpus_records = [
+        json.loads(line)
+        for line in corpus_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    ptbr_shard = tmp_path / "f1_shard_ptbr.jsonl"
+    code_shard = tmp_path / "f1_shard_code.txt"
+
+    ptbr_lines = [
+        json.dumps({"text": rec["text"]}, ensure_ascii=False)
+        for rec in corpus_records
+        if str(rec["domain"]).strip().lower() == "pt-br"
+    ] * 4
+    ptbr_shard.write_text("\n".join(ptbr_lines) + "\n", encoding="utf-8")
+
+    code_lines = [
+        rec["text"] for rec in corpus_records if str(rec["domain"]).strip().lower() == "code"
+    ] * 4
+    code_shard.write_text("\n".join(code_lines) + "\n", encoding="utf-8")
+
+    out_64k = tmp_path / "bench_64k"
+    report_64k, spec_64k, artifacts_64k = bench_mod.run_bpe_fertility_benchmark(
+        shard_paths=(ptbr_shard, code_shard),
+        output_dir=out_64k,
+        corpus_path=corpus_path,
+        vocab_sizes=(32_000, 64_000, 128_000),
+        model_scale_billions=3.0,
+        selected_vocab_size=64_000,
+        min_frequency=2,
+    )
+    assert isinstance(report_64k, TokenizerFertilityBenchmarkReport)
+    assert isinstance(spec_64k, FrozenBpeTokenizerSpec)
+
+    canonical = report_64k.to_canonical_dict()
+    by_vocab = canonical["by_vocab_size"]
+    assert set(by_vocab.keys()) == {"32k", "64k", "128k"}
+    for label in ("32k", "64k", "128k"):
+        entry = by_vocab[label]
+        assert entry["pt_br_fertility"] > 0.0
+        assert entry["code_fertility"] > 0.0
+        assert len(entry["frozen_sha256"]) == 64
+        tok_file = artifacts_64k[label]
+        assert tok_file.is_file()
+        assert hashlib.sha256(tok_file.read_bytes()).hexdigest() == entry["frozen_sha256"]
+
+    # tokenizer.json congelado corresponde exatamente ao spec 64k emitido
+    selected_tok_file = artifacts_64k["selected_tokenizer"]
+    assert selected_tok_file.is_file()
+    assert hashlib.sha256(selected_tok_file.read_bytes()).hexdigest() == spec_64k.frozen_sha256
+    assert spec_64k.vocab_size == 64_000
+    assert spec_64k.pt_br_fertility <= spec_64k.max_pt_br_fertility
+
+    # O FrozenBpeTokenizerSpec emitido passa fail-closed no contrato F1 de pré-treino (escala 3B)
+    f1_contract_3b = PretrainingDataTokenizerContract(
+        model_scale_billions=3.0,
+        shards=report_64k.shards,
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2_reasoning_v1", "f6_safety_v1"),
+            ngram_size=13,
+            blocked_ngrams_index_sha256=HEX_C,
+            detected_overlap_count=0,
+            observed_overlap_ratio=0.0,
+            max_overlap_ratio=0.0,
+        ),
+        tokenizer=spec_64k,
+    )
+    validate_pretraining_data_contract(f1_contract_3b)
+
+    # 32k emite spec F1 válido para escala <1B (0.5B), mas é rejeitado fail-closed em escala 3B
+    report_32k_sub1b = replace(report_64k, model_scale_billions=0.5, selected_vocab_size=32_000)
+    spec_32k = report_32k_sub1b.selected_tokenizer_spec()
+    assert spec_32k.vocab_size == 32_000
+    validate_pretraining_data_contract(
+        replace(f1_contract_3b, model_scale_billions=0.5, tokenizer=spec_32k)
+    )
+
+    with pytest.raises(ExperimentContractError) as exc_band:
+        replace(
+            report_64k, model_scale_billions=3.0, selected_vocab_size=32_000
+        ).to_canonical_dict()
+    assert exc_band.value.reason == "vocab_size_out_of_scale_band"
+
+    with pytest.raises(ExperimentContractError) as exc_missing:
+        replace(report_64k, selected_vocab_size=96_000).to_canonical_dict()
+    assert exc_missing.value.reason == "selected_vocab_size_not_in_results"
+
+    high_fert_entry = TokenizerFertilityEntry(
+        vocab_label="64k",
+        vocab_size=64_000,
+        pt_br_fertility=2.5,
+        code_fertility=1.9,
+        frozen_sha256=HEX_1,
+        max_pt_br_fertility=2.0,
+    )
+    with pytest.raises(ExperimentContractError) as exc_fert:
+        high_fert_entry.to_frozen_spec()
+    assert exc_fert.value.reason == "pt_br_fertility_exceeded"
+
+    # Execução via CLI grava fertility_report.json e emite JSON comparativo em stdout
+    cli_out = tmp_path / "cli_out"
+    exit_code = bench_mod.main(
+        [
+            "--shards",
+            str(ptbr_shard),
+            str(code_shard),
+            "--corpus",
+            str(corpus_path),
+            "--output-dir",
+            str(cli_out),
+            "--vocab-sizes",
+            "32000",
+            "64000",
+            "128000",
+            "--model-scale-billions",
+            "3.0",
+            "--min-frequency",
+            "2",
+        ]
+    )
+    assert exit_code == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert set(cli_payload["by_vocab_size"].keys()) == {"32k", "64k", "128k"}
+    assert (cli_out / "fertility_report.json").is_file()
+    assert (cli_out / "tokenizer.json").is_file()
+
+
+def test_frozen_bpe_tokenizer_fertility_measured_on_ptbr_code_and_digits() -> None:
+    """Mede deterministicamente fertilidade BPE em pt-BR, código e dígitos sobre o corpus congelado."""
+    import re
+
+    def _good_ptbr_single_digit_encode(text: str) -> list[str]:
+        # Tokenizador de referência: palavras/identificadores inteiros e 1 token por dígito individual.
+        return re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ_]+|[0-9]|[^\sA-Za-zÀ-ÖØ-öø-ÿ_0-9]", text)
+
+    def _bad_high_fertility_encode(text: str) -> list[str]:
+        # Tokenizador fragmentado (3 tokens por palavra em pt-BR -> fertilidade > 2.0).
+        tokens: list[str] = []
+        for word in text.split():
+            if word.isdigit():
+                tokens.extend(list(word))
+            else:
+                tokens.extend([f"{word}:0", f"{word}:1", f"{word}:2"])
+        return tokens
+
+    def _bad_multi_digit_grouping_encode(text: str) -> list[str]:
+        # Agrupa múltiplos dígitos em um único token (viola política de dígito individual).
+        return re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ_]+|[0-9]+|[^\sA-Za-zÀ-ÖØ-öø-ÿ_0-9]", text)
+
+    # 1. Medição determinística sobre o corpus congelado real
+    report_a = measure_bpe_tokenizer_fertility(
+        _good_ptbr_single_digit_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    report_b = measure_bpe_tokenizer_fertility(
+        _good_ptbr_single_digit_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    assert isinstance(report_a, TokenizerFertilityReport)
+    assert report_a == report_b
+    assert report_a.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert 0.0 < report_a.pt_br_fertility <= 2.0
+    assert report_a.code_fertility > 0.0
+    assert report_a.single_digit_split_rate == 1.0
+    assert report_a.vocab_size == 64_000
+    assert report_a.report_digest == report_a.expected_report_digest()
+
+    # 2. Divergência de SHA-256 do corpus congelado falha fechado
+    with pytest.raises(ExperimentContractError) as exc_sha:
+        measure_bpe_tokenizer_fertility(
+            _good_ptbr_single_digit_encode,
+            DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+            "0" * 64,
+            vocab_size=64_000,
+        )
+    assert exc_sha.value.reason == "fertility_corpus_sha256_mismatch"
+
+    # 3. Consumidor real: FrozenBpeTokenizerSpec.from_measured_report -> PretrainingDataTokenizerContract
+    measured_spec = FrozenBpeTokenizerSpec.from_measured_report(
+        report_a,
+        frozen_sha256=HEX_1,
+        supported_domains=("pt-BR", "code"),
+    )
+    measured_contract = replace(_build_pretraining_contract(), tokenizer=measured_spec)
+    validate_pretraining_data_contract(measured_contract)
+    canonical_contract = measured_contract.to_canonical_dict()
+    assert canonical_contract["tokenizer"]["corpus_sha256"] == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert canonical_contract["tokenizer"]["fertility_report_digest"] == report_a.report_digest
+    assert canonical_contract["tokenizer"]["single_digit_split_rate"] == 1.0
+
+    # 4. Exigência de corpus_sha256 e integridade do report_digest em PretrainingDataTokenizerContract
+    no_corpus_spec = replace(measured_spec, corpus_sha256=None)
+    with pytest.raises(ExperimentContractError) as exc_no_corpus:
+        validate_pretraining_data_contract(replace(measured_contract, tokenizer=no_corpus_spec))
+    assert exc_no_corpus.value.reason == "missing_fertility_corpus_sha256"
+
+    tampered_report = replace(report_a, pt_br_fertility=1.01)
+    with pytest.raises(ExperimentContractError) as exc_tamper:
+        FrozenBpeTokenizerSpec.from_measured_report(tampered_report, frozen_sha256=HEX_1)
+    assert exc_tamper.value.reason == "fertility_report_digest_mismatch"
+
+    # 5. Tokenizer com fertilidade pt-BR > 2.0 é rejeitado fail-closed
+    high_fert_report = measure_bpe_tokenizer_fertility(
+        _bad_high_fertility_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    assert high_fert_report.pt_br_fertility > 2.0
+    with pytest.raises(ExperimentContractError) as exc_high_fert:
+        FrozenBpeTokenizerSpec.from_measured_report(high_fert_report, frozen_sha256=HEX_1)
+    assert exc_high_fert.value.reason == "pt_br_fertility_exceeded"
+
+    # 6. Tokenizer que agrupa múltiplos dígitos é rejeitado quando política exige dígito individual
+    grouped_digits_report = measure_bpe_tokenizer_fertility(
+        _bad_multi_digit_grouping_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    assert grouped_digits_report.single_digit_split_rate == 0.0
+    with pytest.raises(ExperimentContractError) as exc_digits:
+        FrozenBpeTokenizerSpec.from_measured_report(
+            grouped_digits_report,
+            frozen_sha256=HEX_1,
+            require_single_digit_split=True,
+        )
+    assert exc_digits.value.reason == "multi_digit_grouping_rejected"
+
+    # Quando a política de dígito individual não é exigida explicitamente, é aceito
+    relaxed_spec = FrozenBpeTokenizerSpec.from_measured_report(
+        grouped_digits_report,
+        frozen_sha256=HEX_1,
+        require_single_digit_split=False,
+    )
+    validate_pretraining_data_contract(replace(measured_contract, tokenizer=relaxed_spec))
+
+    # 7. Tokenizador com IDs inteiros e atributo vocab_size via chamada posicional de 3 argumentos
+    class _IntIdTokenizer:
+        vocab_size = 64_000
+
+        def encode(self, text: str) -> list[int]:
+            return [
+                abs(hash(tok)) % self.vocab_size for tok in _good_ptbr_single_digit_encode(text)
+            ]
+
+    int_report = measure_bpe_tokenizer_fertility(
+        _IntIdTokenizer().encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+    )
+    assert int_report.vocab_size == 64_000
+    assert int_report.single_digit_split_rate == 1.0
+    assert int_report.pt_br_fertility == report_a.pt_br_fertility
+    assert int_report.code_fertility == report_a.code_fertility
 
 
 def test_cognitive_prereg_contract_freezes_metrics_thresholds_and_rejects_posthoc_tampering() -> (

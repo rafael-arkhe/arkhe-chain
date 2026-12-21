@@ -19,13 +19,13 @@ arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-health = { workspace = true, features = ["axum"] }
 arkhe-mmr.workspace = true
 arkhe-observability.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 arkhe-safety-transport.workspace = true
 arkhe-telemetry.workspace = true
 arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 hex.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde.workspace = true

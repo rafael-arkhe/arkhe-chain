@@ -2,6 +2,11 @@
 pragma solidity ^0.8.20;
 
 import {IProofSchemeVerifier} from "@agievm/IProofSchemeVerifier.sol";
+import {IWinterfellAttestationBridgeVerifier} from "@agievm/IWinterfellStarkVerifier.sol";
+import {PqStarkVerifierAdapter} from "@agievm/PqStarkVerifierAdapter.sol";
+import {ProofSchemeRouter} from "@agievm/ProofSchemeRouter.sol";
+import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {WinterfellAttestationBridgeVerifier} from "@agievm/WinterfellAttestationBridgeVerifier.sol";
 import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
 import {Governance} from "../Governance.sol";
 import {ZkTestHelper} from "./ZkTestHelper.sol";
@@ -20,38 +25,6 @@ contract TargetMock {
     }
 }
 
-/// @notice Mock de teste para `IProofSchemeVerifier` usado exclusivamente em `Governance.t.sol`
-///         para validar o desacoplamento do verificador BN254 e a passagem canônica de `publicInputs`.
-contract MockSlhDsaProofSchemeVerifier is IProofSchemeVerifier {
-    bytes32 public expectedProofSchemeId;
-    bytes32 public expectedVKey;
-    bytes32 public acceptedProofTag;
-
-    constructor(bytes32 _expectedProofSchemeId, bytes32 _expectedVKey, bytes32 _acceptedProofTag) {
-        expectedProofSchemeId = _expectedProofSchemeId;
-        expectedVKey = _expectedVKey;
-        acceptedProofTag = _acceptedProofTag;
-    }
-
-    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
-        external
-        view
-        override
-        returns (bool valid, bytes32 reasonCode)
-    {
-        if (proofSchemeId != expectedProofSchemeId) {
-            return (false, keccak256("REJECTED_SCHEME"));
-        }
-        if (publicInputs.length != 3 || publicInputs[0] != expectedVKey) {
-            return (false, keccak256("REJECTED_PUBLIC_INPUTS"));
-        }
-        if (proofEnvelope.length != 32 || bytes32(proofEnvelope) != acceptedProofTag) {
-            return (false, keccak256("REJECTED_ENVELOPE"));
-        }
-        return (true, keccak256("APPROVED"));
-    }
-}
-
 contract GovernanceTest is ZkTestHelper {
     ArkheZkVerifier internal verifier;
     Governance internal governance;
@@ -61,6 +34,13 @@ contract GovernanceTest is ZkTestHelper {
     uint64 internal constant INITIAL_EPOCH = 1;
     uint256 internal constant INITIAL_TOTAL_WEIGHT = 4; // 3f+1 with f=1, quorum > 2/3 => 3
     uint256 internal constant TIMELOCK_DELAY = 2 hours;
+
+    uint256 internal constant ATTESTOR_1_PK = 0xA11CE1;
+    uint256 internal constant ATTESTOR_2_PK = 0xA11CE2;
+    uint256 internal constant ATTESTOR_3_PK = 0xA11CE3;
+    bytes32 internal constant JUNO_SOURCE_CHAIN_ID = keccak256("juno-1:proof-scheme-router");
+    uint32 internal constant PQ_STARK_SECURITY_BITS = 96;
+    uint64 internal constant MAX_ATTESTATION_TTL_SECS = 1 hours;
 
     function setUp() public {
         bftVKey = _vkey("openclaw-bft-quorum-v1");
@@ -276,16 +256,90 @@ contract GovernanceTest is ZkTestHelper {
         );
     }
 
+    function _deployRealPqStarkVerifierStack(bytes32 pinnedImageId)
+        internal
+        returns (
+            ProofSchemeRouter router,
+            PqStarkVerifierAdapter pqAdapter,
+            WinterfellAttestationBridgeVerifier bridgeVerifier
+        )
+    {
+        address[] memory attestors = new address[](3);
+        attestors[0] = vm.addr(ATTESTOR_1_PK);
+        attestors[1] = vm.addr(ATTESTOR_2_PK);
+        attestors[2] = vm.addr(ATTESTOR_3_PK);
+
+        bridgeVerifier = new WinterfellAttestationBridgeVerifier(
+            address(this),
+            pinnedImageId,
+            PQ_STARK_SECURITY_BITS,
+            JUNO_SOURCE_CHAIN_ID,
+            MAX_ATTESTATION_TTL_SECS,
+            attestors,
+            2
+        );
+        pqAdapter =
+            new PqStarkVerifierAdapter(address(this), pinnedImageId, PQ_STARK_SECURITY_BITS, address(bridgeVerifier));
+        router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, false
+        );
+    }
+
+    function _signDigest(uint256 pk, bytes32 digest) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _buildSignedPqStarkEnvelope(
+        WinterfellAttestationBridgeVerifier bridgeVerifier,
+        bytes32 headerImageId,
+        bytes32 programVKey,
+        bytes32 publicValuesHash,
+        bytes32 envelopeHash
+    ) internal view returns (bytes memory) {
+        bytes32[] memory publicInputs = governance.computeSlhDsaEmergencyPublicInputs(
+            programVKey, publicValuesHash, envelopeHash
+        );
+        bytes16 finalState = bytes16(
+            keccak256(abi.encode("ARKHE:SLH_DSA_STARK_FINAL_STATE:v1", programVKey, publicValuesHash, envelopeHash))
+        );
+        bytes32 sourceProofHash =
+            keccak256(abi.encode("ARKHE:WINTERFELL_SOURCE_PROOF:v1", headerImageId, finalState, publicInputs));
+        bytes32 commitment = bridgeVerifier.computeProofCommitment(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, finalState, publicInputs, sourceProofHash
+        );
+        uint64 attestedAt = uint64(block.timestamp);
+        uint64 expiresAt = attestedAt + 600;
+        bytes32 digest =
+            bridgeVerifier.computeAttestationDigest(commitment, JUNO_SOURCE_CHAIN_ID, attestedAt, expiresAt);
+
+        bytes[] memory signatures = new bytes[](2);
+        signatures[0] = _signDigest(ATTESTOR_1_PK, digest);
+        signatures[1] = _signDigest(ATTESTOR_2_PK, digest);
+
+        IWinterfellAttestationBridgeVerifier.WinterfellBridgeAttestation memory att =
+            IWinterfellAttestationBridgeVerifier.WinterfellBridgeAttestation({
+                commitment: commitment,
+                sourceProofHash: sourceProofHash,
+                attestedAt: attestedAt,
+                expiresAt: expiresAt,
+                sourceChainId: JUNO_SOURCE_CHAIN_ID,
+                signatures: signatures
+            });
+        return abi.encodePacked(headerImageId, finalState, abi.encode(att));
+    }
+
     function testRatifyEmergencySlhDsaRotationWithValidProof() public {
         bytes32 slhDsaQuorumRoot = keccak256("arkhe-slh-dsa-128s-quorum-root-v1");
         bytes32 slhDsaVKey = _vkey("arkhe-slh-dsa-emergency-stark-v1");
+        bytes32 pinnedImageId = keccak256("arkhe-winterfell-slh-dsa-image-v1");
         bytes32 emergencyValSet = keccak256("arkhe-emergency-validator-set-epoch-2");
         bytes32 envelopeHash = keccak256("slh-dsa-emergency-envelope-epoch-2");
-        bytes32 acceptedProofTag = keccak256("valid-slh-dsa-pq-stark-envelope");
 
-        MockSlhDsaProofSchemeVerifier slhVerifier = new MockSlhDsaProofSchemeVerifier(
-            governance.PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK(), slhDsaVKey, acceptedProofTag
-        );
+        (ProofSchemeRouter router,, WinterfellAttestationBridgeVerifier bridgeVerifier) =
+            _deployRealPqStarkVerifierStack(pinnedImageId);
 
         // Desabilitado por padrão antes da ativação via governança com timelock.
         require(!governance.slhDsaStarkVerificationEnabled(), "SLH-DSA STARK verification must default to disabled");
@@ -298,16 +352,20 @@ contract GovernanceTest is ZkTestHelper {
         bytes memory pv = _encodeSlhDsaEmergencyPublicValues(
             slhDsaQuorumRoot, INITIAL_EPOCH, 2, proposalId, emergencyValSet, 5, 3, 4, envelopeHash
         );
-        bytes memory proof = abi.encodePacked(acceptedProofTag);
+        bytes memory preActivationProof =
+            _buildSignedPqStarkEnvelope(bridgeVerifier, pinnedImageId, slhDsaVKey, keccak256(pv), envelopeHash);
 
         vm.expectRevert(Governance.SlhDsaEmergencyVerificationDisabled.selector);
-        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proof);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, preActivationProof);
 
-        // Ativa o fallback constitucional via proposta com timelock apontando para IProofSchemeVerifier plugável.
-        _configureSlhDsaFallbackViaGovernance(slhVerifier, slhDsaQuorumRoot, slhDsaVKey, true);
+        // Ativa o fallback constitucional via proposta com timelock apontando para ProofSchemeRouter real.
+        _configureSlhDsaFallbackViaGovernance(router, slhDsaQuorumRoot, slhDsaVKey, true);
+
+        bytes memory proof =
+            _buildSignedPqStarkEnvelope(bridgeVerifier, pinnedImageId, slhDsaVKey, keccak256(pv), envelopeHash);
 
         // Rejeita prova forjada ou quorumRoot divergente.
-        bytes memory forgedProof = abi.encodePacked(keccak256("forged-slh-dsa-envelope"));
+        bytes memory forgedProof = abi.encodePacked(pinnedImageId, bytes16(0), keccak256("forged-slh-dsa-envelope"));
         vm.expectRevert(Governance.InvalidProof.selector);
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, forgedProof);
 
@@ -408,14 +466,13 @@ contract GovernanceTest is ZkTestHelper {
     function testEpochTransitionBlockedWhileEmergencyRotationPendingTimelock() public {
         bytes32 slhDsaQuorumRoot = keccak256("arkhe-slh-dsa-quorum-root-race");
         bytes32 slhDsaVKey = _vkey("arkhe-slh-dsa-race-v1");
+        bytes32 pinnedImageId = keccak256("arkhe-winterfell-slh-dsa-race-image-v1");
         bytes32 emergencyValSet = keccak256("arkhe-emergency-valset-race-epoch-2");
         bytes32 envelopeHash = keccak256("slh-dsa-envelope-race-epoch-2");
-        bytes32 acceptedProofTag = keccak256("valid-race-pq-stark-envelope");
 
-        MockSlhDsaProofSchemeVerifier slhVerifier = new MockSlhDsaProofSchemeVerifier(
-            governance.PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK(), slhDsaVKey, acceptedProofTag
-        );
-        _configureSlhDsaFallbackViaGovernance(slhVerifier, slhDsaQuorumRoot, slhDsaVKey, true);
+        (ProofSchemeRouter router,, WinterfellAttestationBridgeVerifier bridgeVerifier) =
+            _deployRealPqStarkVerifierStack(pinnedImageId);
+        _configureSlhDsaFallbackViaGovernance(router, slhDsaQuorumRoot, slhDsaVKey, true);
 
         // 1. Cria e ratifica proposta emergencial SLH-DSA (entra em timelock pendente).
         bytes32 emergencyId = governance.createEmergencySlhDsaRotationProposal(
@@ -424,7 +481,10 @@ contract GovernanceTest is ZkTestHelper {
         bytes memory emergencyPv = _encodeSlhDsaEmergencyPublicValues(
             slhDsaQuorumRoot, INITIAL_EPOCH, 2, emergencyId, emergencyValSet, 5, 3, 4, envelopeHash
         );
-        governance.ratifyEmergencySlhDsaRotation(emergencyId, emergencyPv, abi.encodePacked(acceptedProofTag));
+        bytes memory emergencyProof = _buildSignedPqStarkEnvelope(
+            bridgeVerifier, pinnedImageId, slhDsaVKey, keccak256(emergencyPv), envelopeHash
+        );
+        governance.ratifyEmergencySlhDsaRotation(emergencyId, emergencyPv, emergencyProof);
         require(governance.pendingEmergencyProposalId() == emergencyId, "pending emergency proposal must be recorded");
 
         // 2. Quórum BFT comprometido tenta avançar EpochTransition durante o timelock emergencial -> bloqueado.
@@ -460,9 +520,9 @@ contract GovernanceTest is ZkTestHelper {
     function testEmergencyRotationUsesPluggableProofSchemeVerifierNotBn254() public {
         bytes32 slhDsaQuorumRoot = keccak256("arkhe-slh-dsa-pluggable-root");
         bytes32 slhDsaVKey = _vkey("arkhe-slh-dsa-pluggable-v1");
+        bytes32 pinnedImageId = keccak256("arkhe-winterfell-slh-dsa-pluggable-image-v1");
         bytes32 emergencyValSet = keccak256("arkhe-emergency-valset-pluggable");
         bytes32 envelopeHash = keccak256("slh-dsa-envelope-pluggable");
-        bytes32 acceptedProofTag = keccak256("non-bn254-pq-stark-envelope");
 
         // Tentar habilitar fallback sem verificador plugável válido (address(0)) falha em modo fail-closed.
         bytes memory badCfgData = abi.encodeCall(
@@ -484,13 +544,12 @@ contract GovernanceTest is ZkTestHelper {
         governance.executeProposal(badCfgId);
         require(!governance.slhDsaStarkVerificationEnabled(), "fallback must remain disabled");
 
-        // Configura verificador plugável IProofSchemeVerifier distinto do ArkheZkVerifier BN254.
-        MockSlhDsaProofSchemeVerifier pluggableVerifier = new MockSlhDsaProofSchemeVerifier(
-            governance.PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK(), slhDsaVKey, acceptedProofTag
-        );
-        _configureSlhDsaFallbackViaGovernance(pluggableVerifier, slhDsaQuorumRoot, slhDsaVKey, true);
+        // Configura verificador plugável real (ProofSchemeRouter -> PqStarkVerifierAdapter -> WinterfellAttestationBridgeVerifier).
+        (ProofSchemeRouter router,, WinterfellAttestationBridgeVerifier bridgeVerifier) =
+            _deployRealPqStarkVerifierStack(pinnedImageId);
+        _configureSlhDsaFallbackViaGovernance(router, slhDsaQuorumRoot, slhDsaVKey, true);
         require(
-            address(governance.slhDsaVerifier()) == address(pluggableVerifier),
+            address(governance.slhDsaVerifier()) == address(router),
             "slhDsaVerifier must point to configured IProofSchemeVerifier"
         );
         require(
@@ -505,18 +564,124 @@ contract GovernanceTest is ZkTestHelper {
             slhDsaQuorumRoot, INITIAL_EPOCH, 2, proposalId, emergencyValSet, 5, 3, 4, envelopeHash
         );
 
-        // Uma prova Groth16 BN254 válida para o verifier BN254 deve ser REJEITADA pelo slhDsaVerifier plugável.
+        // Uma prova Groth16 BN254 válida para o verifier BN254 deve ser REJEITADA pelo slhDsaVerifier PQ-STARK.
         bytes memory bn254Proof = _makeGroth16Proof(slhDsaVKey, pv);
         vm.expectRevert(Governance.InvalidProof.selector);
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, bn254Proof);
 
-        // Um envelope PQ não-BN254 (32 bytes, incompatível com Groth16) é aceito exclusivamente pelo slhDsaVerifier.
-        bytes memory nonBn254Envelope = abi.encodePacked(acceptedProofTag);
-        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, nonBn254Envelope);
+        // Um envelope PQ-STARK atestado por quórum EIP-712 é aceito exclusivamente pelo slhDsaVerifier real.
+        bytes memory pqStarkEnvelope =
+            _buildSignedPqStarkEnvelope(bridgeVerifier, pinnedImageId, slhDsaVKey, keccak256(pv), envelopeHash);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, pqStarkEnvelope);
 
         vm.warp(block.timestamp + TIMELOCK_DELAY);
         governance.executeEmergencySlhDsaRotation(proposalId);
         require(governance.epoch() == 2, "epoch must advance after pluggable verification and timelock");
+    }
+
+    /// @notice Teste de integração ponta a ponta: integra `Governance` real -> `ProofSchemeRouter` real ->
+    ///         `PqStarkVerifierAdapter` real -> `WinterfellAttestationBridgeVerifier` real com quórum EIP-712,
+    ///         validando rejeição fail-closed para `envelopeHash` adulterado, `pinnedImageId` divergente e
+    ///         `publicValuesHash` adulterado.
+    function testEmergencyRotationVerifiesAgainstWinterfellAttestationBridgeAndPqStarkAdapter() public {
+        bytes32 slhDsaQuorumRoot = keccak256("arkhe-slh-dsa-e2e-quorum-root-v1");
+        bytes32 slhDsaVKey = _vkey("arkhe-slh-dsa-e2e-program-v1");
+        bytes32 pinnedImageId = keccak256("arkhe-winterfell-e2e-image-id-v1");
+        bytes32 emergencyValSet = keccak256("arkhe-emergency-valset-e2e-epoch-2");
+        bytes32 envelopeHash = keccak256("arkhe-slh-dsa-e2e-envelope-hash");
+
+        require(
+            governance.PROOF_SCHEME_PQ_STARK_HASH() == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            "PROOF_SCHEME_PQ_STARK_HASH exportado deve coincidir com ReasonCodes"
+        );
+
+        (
+            ProofSchemeRouter router,
+            PqStarkVerifierAdapter pqAdapter,
+            WinterfellAttestationBridgeVerifier bridgeVerifier
+        ) = _deployRealPqStarkVerifierStack(pinnedImageId);
+        require(pqAdapter.externalVerifier() == address(bridgeVerifier), "adapter deve delegar ao bridge real");
+        require(
+            router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) == address(pqAdapter),
+            "router deve despachar PROOF_SCHEME_PQ_STARK_HASH ao PqStarkVerifierAdapter"
+        );
+
+        _configureSlhDsaFallbackViaGovernance(router, slhDsaQuorumRoot, slhDsaVKey, true);
+
+        bytes32 proposalId = governance.createEmergencySlhDsaRotationProposal(
+            emergencyValSet, 2, 5, "End-to-end PQ-STARK emergency rotation via Winterfell bridge", 1 days
+        );
+        bytes memory pv = _encodeSlhDsaEmergencyPublicValues(
+            slhDsaQuorumRoot, INITIAL_EPOCH, 2, proposalId, emergencyValSet, 5, 3, 4, envelopeHash
+        );
+
+        // 1. Rejeita prova com `envelopeHash` adulterado em relação ao envelope atestado.
+        bytes32 tamperedEnvelopeHash = keccak256("arkhe-slh-dsa-e2e-tampered-envelope");
+        bytes memory proofForTamperedEnvelope =
+            _buildSignedPqStarkEnvelope(bridgeVerifier, pinnedImageId, slhDsaVKey, keccak256(pv), tamperedEnvelopeHash);
+        vm.expectRevert(Governance.InvalidProof.selector);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proofForTamperedEnvelope);
+
+        // 2. Rejeita prova com `pinnedImageId` divergente no cabeçalho Winterfell.
+        bytes32 wrongImageId = keccak256("arkhe-winterfell-wrong-image-id");
+        bytes memory proofWithWrongImageId =
+            _buildSignedPqStarkEnvelope(bridgeVerifier, wrongImageId, slhDsaVKey, keccak256(pv), envelopeHash);
+        vm.expectRevert(Governance.InvalidProof.selector);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proofWithWrongImageId);
+
+        // 3. Rejeita prova quando `publicValuesHash` diverge dos `publicValues` submetidos.
+        bytes memory alteredPv = _encodeSlhDsaEmergencyPublicValues(
+            slhDsaQuorumRoot, INITIAL_EPOCH, 2, proposalId, emergencyValSet, 5, 4, 4, envelopeHash
+        );
+        bytes memory proofForOriginalPv =
+            _buildSignedPqStarkEnvelope(bridgeVerifier, pinnedImageId, slhDsaVKey, keccak256(pv), envelopeHash);
+        vm.expectRevert(Governance.InvalidProof.selector);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, alteredPv, proofForOriginalPv);
+
+        // 4. Aceita a prova válida verificada por ProofSchemeRouter -> PqStarkVerifierAdapter -> WinterfellAttestationBridgeVerifier.
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proofForOriginalPv);
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        governance.executeEmergencySlhDsaRotation(proposalId);
+
+        require(governance.epoch() == 2, "epoch deve avancar para 2 apos verificacao PQ-STARK real");
+        require(governance.validatorSetHash() == emergencyValSet, "validatorSetHash deve atualizar");
+    }
+
+    /// @notice Garante que uma prova PQ-STARK válida gerada para um `programVKey` divergente é rejeitada
+    ///         em modo fail-closed com `InvalidProof()`.
+    function testEmergencyRotationRejectsProofFromMismatchedProgramVKey() public {
+        bytes32 slhDsaQuorumRoot = keccak256("arkhe-slh-dsa-vkey-mismatch-root");
+        bytes32 configuredProgramVKey = _vkey("arkhe-slh-dsa-configured-program-v1");
+        bytes32 mismatchedProgramVKey = _vkey("arkhe-slh-dsa-mismatched-program-v2");
+        bytes32 pinnedImageId = keccak256("arkhe-winterfell-vkey-mismatch-image-v1");
+        bytes32 emergencyValSet = keccak256("arkhe-emergency-valset-vkey-mismatch");
+        bytes32 envelopeHash = keccak256("arkhe-slh-dsa-vkey-mismatch-envelope");
+
+        (ProofSchemeRouter router,, WinterfellAttestationBridgeVerifier bridgeVerifier) =
+            _deployRealPqStarkVerifierStack(pinnedImageId);
+        _configureSlhDsaFallbackViaGovernance(router, slhDsaQuorumRoot, configuredProgramVKey, true);
+
+        bytes32 proposalId = governance.createEmergencySlhDsaRotationProposal(
+            emergencyValSet, 2, 5, "Reject proof bound to mismatched programVKey", 1 days
+        );
+        bytes memory pv = _encodeSlhDsaEmergencyPublicValues(
+            slhDsaQuorumRoot, INITIAL_EPOCH, 2, proposalId, emergencyValSet, 5, 3, 4, envelopeHash
+        );
+
+        // Prova EIP-712 válida mas vinculada a outro `programVKey` deve reverter com InvalidProof().
+        bytes memory mismatchedVKeyProof = _buildSignedPqStarkEnvelope(
+            bridgeVerifier, pinnedImageId, mismatchedProgramVKey, keccak256(pv), envelopeHash
+        );
+        vm.expectRevert(Governance.InvalidProof.selector);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, mismatchedVKeyProof);
+
+        // Prova vinculada ao `slhDsaEmergencyProgramVKey` configurado é aceita normalmente.
+        bytes memory validProof = _buildSignedPqStarkEnvelope(
+            bridgeVerifier, pinnedImageId, configuredProgramVKey, keccak256(pv), envelopeHash
+        );
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, validProof);
+        (,,, Governance.Status status,,,,,,,,,) = governance.proposals(proposalId);
+        require(status == Governance.Status.Passed, "proposta deve passar com programVKey correspondente");
     }
 
     function testObsoleteRotateEmergencyAuthorityWithSlhDsaStarkSelectorRemoved() public view {

@@ -163,6 +163,24 @@ contract RevertingSafetyPlane is ISafetyPlane {
     {
         revert("safety-plane-unavailable");
     }
+
+    function isStrictContextAllowed(StrictSafetyContext calldata, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        revert("safety-plane-unavailable");
+    }
+
+    function evaluateStrictAction(StrictSafetyContext calldata, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        revert("safety-plane-unavailable");
+    }
 }
 
 /// @notice Mock de ISignatureVerifier que reverte para validar fallback fail-closed (REJECTED_INDETERMINATE).

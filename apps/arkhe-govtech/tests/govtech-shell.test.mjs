@@ -4,9 +4,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
+  GOVTECH_CASE_STATUSES,
   GOVTECH_TABS,
+  buildGovTechQueryUrl,
   buildGovTechUrl,
+  parseGovTechQueryState,
   parseGovTechTab,
 } from '../lib/govtech-tabs.ts';
 
@@ -33,6 +37,13 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.ok(existsSync(resolve(root, 'public/govtech/offline.html')), 'offline verifier HTML must exist');
   assert.ok(existsSync(resolve(root, 'public/govtech/verify.mjs')), 'offline verifier script must exist');
   assert.match(nextConfig, /connect-src 'none'/);
+  assert.match(nextConfig, /script-src-attr 'none'/);
+  assert.match(nextConfig, /object-src 'none'/);
+  assert.match(nextConfig, /Content-Security-Policy-Report-Only/);
+  assert.match(
+    nextConfig,
+    /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler/,
+  );
 });
 
 test('Arkhe GovTech ships App Router error, not-found, and loading boundaries wired to @arkhe/ui', () => {
@@ -78,6 +89,19 @@ test('test_govtech_shell_restores_tab_from_url_and_handles_invalid_param', () =>
     buildGovTechUrl('invalida', new URLSearchParams('tab=cases')),
     '/',
   );
+  assert.equal(
+    buildGovTechQueryUrl(
+      { tab: 'cases', caseId: 'proc-42', q: 'merenda', agency: 'semed', status: 'review' },
+    ),
+    '/?tab=cases&case=proc-42&q=merenda&agency=semed&status=review',
+  );
+  assert.equal(
+    buildGovTechQueryUrl(
+      { tab: 'policies' },
+      new URLSearchParams('tab=cases&case=proc-42&q=merenda'),
+    ),
+    '/?tab=policies&q=merenda',
+  );
 
   const pageSrc = readFileSync(resolve(root, 'app/page.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
@@ -88,9 +112,117 @@ test('test_govtech_shell_restores_tab_from_url_and_handles_invalid_param', () =>
 
   assert.match(appSrc, /useSearchParams/);
   assert.match(appSrc, /useRouter/);
-  assert.match(appSrc, /parseGovTechTab/);
-  assert.match(appSrc, /buildGovTechUrl/);
+  assert.match(appSrc, /parseGovTechQueryState/);
+  assert.match(appSrc, /buildGovTechQueryUrl/);
   assert.doesNotMatch(appSrc, /useState\(\s*['"]overview['"]\s*\)/);
+});
+
+test('test_govtech_shell_restores_case_and_filters_from_url', () => {
+  const fullState = {
+    tab: 'cases',
+    caseId: 'case-2026-001',
+    q: 'contrato merenda',
+    agency: 'semed',
+    status: 'review',
+  };
+
+  const builtUrl = buildGovTechQueryUrl(fullState);
+  assert.equal(
+    builtUrl,
+    '/?tab=cases&case=case-2026-001&q=contrato+merenda&agency=semed&status=review',
+  );
+  assert.deepEqual(parseGovTechQueryState(builtUrl), fullState);
+  assert.deepEqual(parseGovTechQueryState(new URLSearchParams(builtUrl.slice(2))), fullState);
+  assert.deepEqual(
+    parseGovTechQueryState({
+      tab: 'cases',
+      case: ['case-2026-001', 'ignored'],
+      q: 'contrato merenda',
+      agency: 'semed',
+      status: 'review',
+    }),
+    fullState,
+  );
+
+  for (const status of GOVTECH_CASE_STATUSES) {
+    const parsed = parseGovTechQueryState(`?tab=cases&status=${status}`);
+    assert.equal(parsed.status, status);
+  }
+
+  // Returning to the list clears `case` while preserving active queue filters
+  const backToListUrl = buildGovTechQueryUrl(
+    { tab: 'cases', caseId: null },
+    new URLSearchParams(builtUrl.slice(2)),
+  );
+  assert.equal(
+    backToListUrl,
+    '/?tab=cases&q=contrato+merenda&agency=semed&status=review',
+  );
+  assert.deepEqual(parseGovTechQueryState(backToListUrl), {
+    tab: 'cases',
+    caseId: null,
+    q: 'contrato merenda',
+    agency: 'semed',
+    status: 'review',
+  });
+
+  // Clearing queue filters removes q, agency, and status from URL
+  const clearedFiltersUrl = buildGovTechQueryUrl(
+    { tab: 'cases', q: '', agency: DEFAULT_GOVTECH_FILTER_ALL, status: DEFAULT_GOVTECH_FILTER_ALL },
+    new URLSearchParams(backToListUrl.slice(2)),
+  );
+  assert.equal(clearedFiltersUrl, '/?tab=cases');
+  assert.deepEqual(parseGovTechQueryState(clearedFiltersUrl), {
+    tab: 'cases',
+    caseId: null,
+    q: '',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+    status: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+
+  // Safe fallback for invalid or missing parameters
+  assert.deepEqual(parseGovTechQueryState(undefined), {
+    tab: DEFAULT_GOVTECH_TAB,
+    caseId: null,
+    q: '',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+    status: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+  assert.deepEqual(
+    parseGovTechQueryState('?tab=cases&case=%20%20&q=%20%20&agency=all&status=invalido'),
+    {
+      tab: 'cases',
+      caseId: null,
+      q: '',
+      agency: DEFAULT_GOVTECH_FILTER_ALL,
+      status: DEFAULT_GOVTECH_FILTER_ALL,
+    },
+  );
+  assert.deepEqual(parseGovTechQueryState('?tab=overview&case=case-2026-001'), {
+    tab: 'overview',
+    caseId: null,
+    q: '',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+    status: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+
+  // Canonical case share link omits unrelated filters when built without currentParams
+  assert.equal(
+    buildGovTechQueryUrl({ tab: 'cases', caseId: 'case-2026-001' }),
+    '/?tab=cases&case=case-2026-001',
+  );
+
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.doesNotMatch(appSrc, /\[\s*selected\s*,\s*setSelected\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*filter\s*,\s*setFilter\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*agency\s*,\s*setAgency\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*status\s*,\s*setStatus\s*\]\s*=\s*useState/);
+  assert.match(appSrc, /router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
+  assert.match(appSrc, /router\.push\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
+  assert.match(appSrc, /missingCaseNotice/);
+  assert.match(appSrc, /Copiar link do processo/);
+  assert.match(appSrc, /navigator\.clipboard\.writeText/);
+  assert.match(appSrc, /role="status" aria-live="polite" aria-atomic="true">\{linkStatus\}/);
 });
 
 test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () => {
@@ -152,5 +284,70 @@ test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () =>
     operationsSrc,
     /<span aria-live="polite">/,
     'govtech-operations copy feedback must expose aria-live="polite"',
+  );
+});
+
+test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const start = operationsSrc.indexOf('export function GovCopyCode');
+  const end = operationsSrc.indexOf('export function GovDialog');
+  assert.ok(start !== -1 && end > start, 'GovCopyCode component must exist before GovDialog');
+
+  const govCopyCodeSrc = operationsSrc.slice(start, end);
+
+  assert.doesNotMatch(
+    govCopyCodeSrc,
+    /useState\(\s*false\s*\)/,
+    'GovCopyCode must replace boolean useState(false) with explicit tri-state status',
+  );
+  assert.doesNotMatch(
+    govCopyCodeSrc,
+    /catch\s*\{\s*setCopied\(\s*false\s*\)\s*;?\s*\}/,
+    'GovCopyCode must not silently swallow clipboard errors with catch { setCopied(false); }',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /useState<'idle'\s*\|\s*'copied'\s*\|\s*'error'>\(\s*'idle'\s*\)/,
+    'GovCopyCode must manage status as idle | copied | error',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /navigator\.clipboard\?\.writeText/,
+    'GovCopyCode must guard against missing navigator.clipboard.writeText',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /catch[\s\S]*setStatus\(\s*'error'\s*\)/,
+    'GovCopyCode must transition to error status when clipboard copy fails',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /'Falha ao copiar'/,
+    'GovCopyCode must announce explicit Falha ao copiar feedback',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /aria-label=\{[^}]*Falha ao copiar[^}]*\}/,
+    'GovCopyCode button aria-label must announce clipboard failure',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /<span aria-live="polite">[\s\S]*'Copiado'[\s\S]*'Falha ao copiar'[\s\S]*<\/span>/,
+    'GovCopyCode live region must announce both Copiado and Falha ao copiar',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /timerRef\s*=\s*useRef/,
+    'GovCopyCode must track the reset timer in timerRef',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /setTimeout\([\s\S]*setStatus\(\s*'idle'\s*\)[\s\S]*2000\s*\)/,
+    'GovCopyCode must schedule an automatic 2000ms reset to idle',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /useEffect\([\s\S]*return\s*\(\)\s*=>[\s\S]*clearTimeout\(\s*timerRef\.current\s*\)/,
+    'GovCopyCode must clear pending reset timers in useEffect unmount cleanup',
   );
 });

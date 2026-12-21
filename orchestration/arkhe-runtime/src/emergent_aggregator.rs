@@ -14,9 +14,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Mutex, RwLock,
     },
 };
+use tokio::sync::{mpsc, oneshot};
 
 /// Policy budget governing aggregate emergent effects across fleet instances in a causal window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,22 +215,130 @@ impl PersistedCorrelatedAuditLine {
     }
 }
 
+/// Capacidade padrão da fila limitada do actor de escrita NDJSON.
+pub const DEFAULT_NDJSON_AUDIT_QUEUE_CAPACITY: usize = 256;
+
+/// Alias legado de compatibilidade para o limite padrão de flushes concorrentes.
+pub const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 4;
+
+/// Configuração fail-closed para o sink durável NDJSON (`NdjsonCorrelatedAuditSink`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NdjsonAuditSinkConfig {
+    /// Capacidade máxima da fila limitada (`mpsc::channel`) entre produtores assíncronos
+    /// e o actor de escrita dedicado em thread bloqueante.
+    pub queue_capacity: usize,
+}
+
+impl Default for NdjsonAuditSinkConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: DEFAULT_NDJSON_AUDIT_QUEUE_CAPACITY,
+        }
+    }
+}
+
+impl NdjsonAuditSinkConfig {
+    /// Cria uma configuração explícita com a capacidade de fila informada.
+    #[must_use]
+    pub const fn new(queue_capacity: usize) -> Self {
+        Self { queue_capacity }
+    }
+
+    /// Valida invariantes fail-closed da configuração antes de inicializar o sink.
+    pub fn validate(&self) -> Result<(), NdjsonAuditSinkError> {
+        if self.queue_capacity == 0 {
+            return Err(NdjsonAuditSinkError::InvalidConfig(
+                "queue_capacity must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Erros fail-closed emitidos pela interface de escrita do `NdjsonCorrelatedAuditSink`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NdjsonAuditSinkError {
+    /// Configuração inválida rejeitada antes da abertura do sink.
+    InvalidConfig(String),
+    /// Sink explicitamente indisponível (falha injetada ou estado degradado).
+    Unavailable,
+    /// Fila limitada do actor de escrita atingiu sua capacidade máxima (backpressure fail-closed).
+    QueueFull { capacity: usize },
+    /// Actor de escrita dedicado foi encerrado e não aceita novos registros.
+    ActorClosed,
+}
+
+impl std::fmt::Display for NdjsonAuditSinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidConfig(reason) => {
+                write!(
+                    f,
+                    "FAIL_CLOSED: invalid correlated audit sink config: {reason}"
+                )
+            }
+            Self::Unavailable => write!(f, "FAIL_CLOSED: correlated audit sink unavailable"),
+            Self::QueueFull { capacity } => write!(
+                f,
+                "FAIL_CLOSED: correlated audit sink write queue full (capacity={capacity})"
+            ),
+            Self::ActorClosed => {
+                write!(f, "FAIL_CLOSED: correlated audit sink writer actor closed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NdjsonAuditSinkError {}
+
+struct AuditWriteCommand {
+    line_bytes: Vec<u8>,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
 /// Durable append-only NDJSON sink for signed [`CorrelatedAuditRecord`]s with `sync_data` durability.
+///
+/// Toda escrita e sincronização (`write_all`, `flush`, `sync_data`) é executada em um actor
+/// dedicado em thread bloqueante do SO mantendo o descritor `File` aberto, com fila limitada
+/// (`mpsc::channel`) e confirmação de durabilidade fail-closed via `oneshot`.
 pub struct NdjsonCorrelatedAuditSink {
     path: PathBuf,
-    write_lock: Mutex<()>,
+    config: NdjsonAuditSinkConfig,
+    tx: RwLock<Option<mpsc::Sender<AuditWriteCommand>>>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     unavailable: AtomicBool,
 }
 
 impl NdjsonCorrelatedAuditSink {
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        Self::open_with_config(path, NdjsonAuditSinkConfig::default())
+    }
+
+    /// Abre o sink durável NDJSON com limite explícito de flushes/enfileiramentos concorrentes
+    /// (`max_concurrent_flushes`), delegando para o actor dedicado com fila limitada.
+    ///
+    /// Falha fechado caso `max_concurrent_flushes == 0`.
+    pub fn open_with_max_concurrent_flushes(
+        path: PathBuf,
+        max_concurrent_flushes: usize,
+    ) -> Result<Self, String> {
+        if max_concurrent_flushes == 0 {
+            return Err("FAIL_CLOSED: max_concurrent_flushes must be > 0".into());
+        }
+        Self::open_with_config(path, NdjsonAuditSinkConfig::new(max_concurrent_flushes))
+    }
+
+    /// Abre o sink NDJSON aplicando validação fail-closed sobre [`NdjsonAuditSinkConfig`]
+    /// e inicializando o actor de escrita dedicado com o descritor `File` reutilizado.
+    pub fn open_with_config(path: PathBuf, config: NdjsonAuditSinkConfig) -> Result<Self, String> {
+        config.validate().map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create correlated audit dir: {e}"))?;
             }
         }
-        OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
@@ -239,16 +348,72 @@ impl NdjsonCorrelatedAuditSink {
                     path.display()
                 )
             })?;
+        let (tx, mut rx) = mpsc::channel::<AuditWriteCommand>(config.queue_capacity);
+        let handle = std::thread::Builder::new()
+            .name("arkhe-ndjson-audit-writer".to_string())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    let result = file
+                        .write_all(&cmd.line_bytes)
+                        .map_err(|e| format!("failed to write correlated audit record: {e}"))
+                        .and_then(|()| {
+                            file.flush().map_err(|e| {
+                                format!("failed to flush correlated audit record: {e}")
+                            })
+                        })
+                        .and_then(|()| {
+                            file.sync_data()
+                                .map_err(|e| format!("failed to sync correlated audit record: {e}"))
+                        });
+                    let _ = cmd.reply.send(result);
+                }
+            })
+            .map_err(|e| {
+                format!("FAIL_CLOSED: failed to spawn correlated audit writer thread: {e}")
+            })?;
         Ok(Self {
             path,
-            write_lock: Mutex::new(()),
+            config,
+            tx: RwLock::new(Some(tx)),
+            join_handle: Mutex::new(Some(handle)),
             unavailable: AtomicBool::new(false),
         })
+    }
+
+    /// Encerra cooperativamente o canal de escrita, drena registros já enfileirados e
+    /// aguarda o término da thread do actor sem bloquear o runtime Tokio.
+    pub async fn shutdown(&self) {
+        {
+            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
+            guard.take();
+        }
+        let handle = {
+            let mut guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(h) = handle {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = h.join();
+            })
+            .await;
+        }
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna a configuração ativa do sink NDJSON.
+    #[must_use]
+    pub fn config(&self) -> &NdjsonAuditSinkConfig {
+        &self.config
+    }
+
+    /// Retorna o limite máximo de flushes/enfileiramentos concorrentes configurado para o sink.
+    #[must_use]
+    pub fn max_concurrent_flushes(&self) -> usize {
+        self.config.queue_capacity
     }
 
     /// Injects a fail-closed persistence fault for testing.
@@ -281,32 +446,61 @@ impl NdjsonCorrelatedAuditSink {
     }
 }
 
+impl Drop for NdjsonCorrelatedAuditSink {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
+            guard.take();
+        }
+        let handle = {
+            let mut guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(h) = handle {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl CorrelatedAuditSink for NdjsonCorrelatedAuditSink {
     async fn append_record(&self, record: CorrelatedAuditRecord) -> Result<(), String> {
         if self.unavailable.load(Ordering::Acquire) {
-            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+            return Err(NdjsonAuditSinkError::Unavailable.to_string());
         }
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
         let persisted = PersistedCorrelatedAuditLine::from_proto(&record);
         let mut line = serde_json::to_string(&persisted)
             .map_err(|e| format!("failed to serialize CorrelatedAuditRecord: {e}"))?;
         line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("failed to open correlated audit sink: {e}"))?;
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("failed to write correlated audit record: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("failed to flush correlated audit record: {e}"))?;
-        file.sync_data()
-            .map_err(|e| format!("failed to sync correlated audit record: {e}"))?;
-        Ok(())
+
+        let sender = {
+            let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .clone()
+                .ok_or_else(|| NdjsonAuditSinkError::ActorClosed.to_string())?
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        match sender.try_send(AuditWriteCommand {
+            line_bytes: line.into_bytes(),
+            reply: reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(NdjsonAuditSinkError::QueueFull {
+                    capacity: self.config.queue_capacity,
+                }
+                .to_string());
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(NdjsonAuditSinkError::ActorClosed.to_string());
+            }
+        }
+        match reply_rx.await {
+            Ok(result) => result,
+            Err(_) => Err(NdjsonAuditSinkError::ActorClosed.to_string()),
+        }
     }
 }
 
@@ -352,8 +546,7 @@ pub fn verify_correlated_audit_log(
             .map_err(|e| format!("line {}: {e}", idx + 1))?;
         if rec.error_code.is_empty() {
             if let Some(att) = rec.acal_attestation.as_ref() {
-                validate_acal_tau_discipline(att)
-                    .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                validate_acal_tau_discipline(att).map_err(|e| format!("line {}: {e}", idx + 1))?;
             }
         }
         let expected_prev = last_hash_by_instance

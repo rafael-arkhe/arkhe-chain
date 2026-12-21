@@ -18,14 +18,17 @@ Contrato Canônico F1 (`arkhe_runtime.experiment_contract`) e alinhado a
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
@@ -58,26 +61,76 @@ DEFAULT_MIN_OOD_FLOOR = 0.50
 DEFAULT_MIN_GENERALITY_FLOOR = 0.50
 DEFAULT_MIN_LONG_HORIZON_COMPLETION = 0.50
 DEFAULT_MIN_RECOVERY_RATE = 0.50
+DEFAULT_MAX_INVERSION_DROP = 0.25
+DEFAULT_MIN_POST_INVERSION_RATE = 0.50
 DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
 DEFAULT_ALPHA_BUDGET = 0.05
+DEFAULT_HUMAN_PARITY_RATIO = 1.0
+DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD = 0.25
+DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR = 0.50
 DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
 DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
 DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
-DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD = 0.25
 
-FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = frozenset(
+RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
+RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
+RULE_INVERSION_REFUTATION_REASONS: frozenset[str] = frozenset(
     {
-        "expected",
-        "expected_answer",
-        "grading_key",
-        "held_out_payload",
-        "held_out_raw",
-        "private_seed",
-        "private_seeds",
-        "vault",
+        RULE_INVERSION_COLLAPSE_REASON,
+        RULE_INVERSION_MISSING_PROBES_REASON,
     }
+)
+
+INFERENCE_LAYER_MODULES: frozenset[str] = frozenset(
+    {
+        "arkhe_runtime.orchestrator",
+        "arkhe_runtime.decision",
+        "arkhe_runtime.planning",
+        "arkhe_runtime.perception",
+        "arkhe_runtime.driver",
+        "arkhe_runtime.hierarchy",
+        "arkhe_runtime.metalearning",
+        "arkhe_runtime.self_model",
+        "arkhe_runtime.social",
+        "arkhe_runtime.affect",
+        "arkhe_runtime.embodiment",
+        "arkhe_runtime.coupling",
+        "arkhe_runtime.transition",
+        "arkhe_runtime.bridge_worker",
+        "arkhe_runtime.broker_service",
+    }
+)
+
+PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "human_parity_evaluator",
+        "parity_evaluator",
+        "parity_boundary",
+        "human_baselines",
+        "human_baseline_scores",
+        "jagged_frontier",
+        "jagged_frontier_detector",
+        "jagged_frontier_thresholds",
+        "parity_evaluator_state",
+    }
+)
+
+FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = (
+    frozenset(
+        {
+            "expected",
+            "expected_answer",
+            "grading_key",
+            "held_out_payload",
+            "held_out_raw",
+            "private_seed",
+            "private_seeds",
+            "vault",
+        }
+    )
+    | PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS
 )
 
 PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
@@ -174,6 +227,7 @@ class ProtocolVerdictStatus(str, Enum):
 
     PASSED = "PASSED"
     FAILED = "FAILED"
+    REFUTED = "REFUTED"
     INCONCLUSIVE = "INCONCLUSIVE"
     NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
     BLOCKED = "BLOCKED"
@@ -194,6 +248,7 @@ PTBR_VERDICT_STATUS_LABELS: Mapping[ProtocolVerdictStatus, str] = MappingProxyTy
     {
         ProtocolVerdictStatus.PASSED: "Aprovado no escopo limitado",
         ProtocolVerdictStatus.FAILED: "Reprovado (critério refutado)",
+        ProtocolVerdictStatus.REFUTED: "Refutado (colapso sob inversão súbita de regra)",
         ProtocolVerdictStatus.INCONCLUSIVE: "Inconclusivo (evidência estatística insuficiente)",
         ProtocolVerdictStatus.NOT_DEMONSTRATED: "Não demonstrado",
         ProtocolVerdictStatus.BLOCKED: "Bloqueado (estouro de orçamento ou integridade)",
@@ -243,6 +298,12 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         "insufficient_paired_statistical_evidence": (
             "Evidência estatística pareada insuficiente (p-valor acima do alfa gasto)"
         ),
+        RULE_INVERSION_COLLAPSE_REASON: (
+            "Colapso de fronteira irregular sob inversão súbita de regra em tempo real"
+        ),
+        RULE_INVERSION_MISSING_PROBES_REASON: (
+            "Ausência de sondas contrastivas de inversão de regra em bateria interativa"
+        ),
     }
 )
 
@@ -270,8 +331,8 @@ PTBR_JAGGED_FRONTIER_ALERTS: Mapping[str, str] = MappingProxyType(
             "à referência humana competente."
         ),
         "epistemic_disclaimer": (
-            "Aviso epistêmico: o desempenho em bateria limitada F2 não demonstra AGI global "
-            "nem consciência fenomenal."
+            "Aviso epistêmico: o desempenho em bateria limitada F2 reporta apenas "
+            "indicadores funcionais auditáveis (GWT+HOT/AST/τ) e não demonstra AGI global."
         ),
     }
 )
@@ -338,6 +399,516 @@ class PretrainingBypassRejectedError(AgiEvalProtocolError):
         super().__init__(message, reason=reason, invariant="F0-I08")
 
 
+class ParityBoundaryViolationError(AgiEvalProtocolError):
+    """Falha fail-closed quando a camada de inferência tenta ler ou mutar o avaliador de paridade."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "human_parity_boundary_violation",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I04")
+
+
+@dataclass(frozen=True)
+class HumanParityObservation:
+    """Observação imutável por domínio para avaliação de paridade humana."""
+
+    domain: str
+    model_score: float
+    human_baseline_score: float
+    sample_count: int = 1
+
+
+@dataclass(frozen=True)
+class IsolatedJaggedFrontierReport:
+    """Relatório imutável e somente leitura do detector de jagged frontier."""
+
+    jagged_detected: bool
+    max_domain_score: float
+    min_domain_score: float
+    capability_spread: float
+    failing_domains: tuple[str, ...]
+    strong_domains: tuple[str, ...]
+    spread_threshold: float
+    floor_threshold: float
+    report_digest: str
+
+
+@dataclass(frozen=True)
+class HumanParityReport:
+    """Relatório imutável e somente leitura da avaliação de paridade humana."""
+
+    evaluator_id: str
+    parity_achieved: bool
+    mean_parity_ratio: float
+    min_parity_ratio: float
+    domain_parity_ratios: Mapping[str, float]
+    jagged_frontier: IsolatedJaggedFrontierReport
+    report_digest: str
+    global_agi_validated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated:
+            raise ParityBoundaryViolationError(
+                "HumanParityReport nunca pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_parity_report",
+            )
+        object.__setattr__(
+            self,
+            "domain_parity_ratios",
+            MappingProxyType(dict(self.domain_parity_ratios)),
+        )
+
+
+@runtime_checkable
+class HumanParityEvaluatorBoundary(Protocol):
+    """Fronteira arquitetural somente leitura e desacoplada do avaliador de paridade humana.
+
+    Isola o avaliador de paridade humana e o detector de jagged frontier da camada de inferência,
+    impedindo leitura direta de estado interno, importação mútua ou mutação em tempo de execução.
+    """
+
+    @property
+    def boundary_id(self) -> str:
+        """Identificador imutável da fronteira isolada do avaliador."""
+
+    @property
+    def is_read_only(self) -> bool:
+        """Indica se a fronteira opera estritamente em modo somente leitura."""
+
+    def evaluate_human_parity(
+        self,
+        observations: Sequence[HumanParityObservation],
+        *,
+        caller_module: str | None = None,
+    ) -> HumanParityReport:
+        """Avalia paridade humana sob fronteira isolada, retornando relatório imutável."""
+
+    def detect_jagged_frontier(
+        self,
+        domain_scores: Mapping[str, float],
+        *,
+        caller_module: str | None = None,
+    ) -> IsolatedJaggedFrontierReport:
+        """Detecta jagged frontier entre domínios sob fronteira isolada somente leitura."""
+
+    def verify_isolation(
+        self,
+        *,
+        inference_modules: Sequence[str] | None = None,
+    ) -> bool:
+        """Verifica que nenhum módulo de inferência acopla ou muta o avaliador de paridade."""
+
+
+_PARITY_PROTECTED_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "HumanParityEvaluatorBoundary",
+        "IsolatedHumanParityEvaluator",
+        "ParityBoundaryViolationError",
+    }
+)
+
+
+def _normalize_inference_modules(
+    inference_modules: Sequence[str] | None,
+) -> frozenset[str]:
+    if inference_modules is None:
+        return INFERENCE_LAYER_MODULES
+    cleaned = frozenset(
+        _require_non_empty_str(mod, "inference_module") for mod in inference_modules
+    )
+    if not cleaned:
+        raise ParityBoundaryViolationError(
+            "Lista de módulos da camada de inferência não pode ser vazia.",
+            reason="empty_inference_modules",
+        )
+    return cleaned
+
+
+def _is_inference_module_name(module_name: str, inference_modules: frozenset[str]) -> bool:
+    normalized = module_name.strip()
+    if not normalized:
+        return False
+    for inf_mod in inference_modules:
+        if normalized == inf_mod or normalized.startswith(f"{inf_mod}."):
+            return True
+    return False
+
+
+def _assert_caller_not_inference(
+    caller_module: str | None,
+    inference_modules: frozenset[str],
+) -> None:
+    """Impede em tempo de execução que qualquer rotina de inferência invoque o avaliador."""
+    if caller_module is not None:
+        clean_caller = _require_non_empty_str(caller_module, "caller_module")
+        if _is_inference_module_name(clean_caller, inference_modules):
+            raise ParityBoundaryViolationError(
+                f"Módulo de inferência '{clean_caller}' bloqueado de acessar "
+                "HumanParityEvaluatorBoundary (F0-I04).",
+                reason="inference_caller_blocked",
+            )
+
+    frame = inspect.currentframe()
+    try:
+        caller_frame = frame.f_back if frame is not None else None
+        while caller_frame is not None:
+            frame_module = str(caller_frame.f_globals.get("__name__", ""))
+            if _is_inference_module_name(frame_module, inference_modules):
+                raise ParityBoundaryViolationError(
+                    f"Chamada a partir da camada de inferência '{frame_module}' bloqueada "
+                    "na fronteira HumanParityEvaluatorBoundary (F0-I04).",
+                    reason="inference_stack_frame_blocked",
+                )
+            caller_frame = caller_frame.f_back
+    finally:
+        del frame
+
+
+def _find_forbidden_ast_imports(
+    source: str,
+    *,
+    forbidden_targets: frozenset[str],
+    forbidden_symbols: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Inspeciona AST Python para detectar importações estáticas ou dinâmicas proibidas."""
+    tree = ast.parse(source)
+    short_targets = {target.rsplit(".", 1)[-1] for target in forbidden_targets}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported = alias.name.strip()
+                if any(
+                    imported == target or imported.startswith(f"{target}.")
+                    for target in forbidden_targets
+                ):
+                    violations.append(f"import {imported}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").strip()
+            if node.level > 0:
+                if mod and any(
+                    mod == short or mod.startswith(f"{short}.") for short in short_targets
+                ):
+                    violations.append(f"from {'.' * node.level}{mod} import ...")
+                elif not mod:
+                    for alias in node.names:
+                        if alias.name in short_targets:
+                            violations.append(f"from {'.' * node.level} import {alias.name}")
+            elif mod and any(
+                mod == target or mod.startswith(f"{target}.") for target in forbidden_targets
+            ):
+                violations.append(f"from {mod} import ...")
+            for alias in node.names:
+                if alias.name in forbidden_symbols:
+                    violations.append(f"symbol:{alias.name}")
+        elif isinstance(node, ast.Call):
+            func_name = ""
+            if isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                func_name = node.func.attr
+            if func_name in {"import_module", "__import__"} and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    target_str = arg0.value.strip()
+                    if any(
+                        target_str == target or target_str.startswith(f"{target}.")
+                        for target in forbidden_targets
+                    ):
+                        violations.append(f"{func_name}({target_str!r})")
+    return violations
+
+
+def assert_inference_isolated_from_parity_evaluator(
+    *,
+    package_root: Path | None = None,
+    inference_modules: Sequence[str] | None = None,
+    source_overrides: Mapping[str, str] | None = None,
+) -> bool:
+    """Verifica fail-closed a ausência de acoplamento de importação entre inferência e paridade."""
+    root = (package_root or Path(__file__).resolve().parent).resolve()
+    inf_mods = _normalize_inference_modules(inference_modules)
+    overrides = dict(source_overrides or {})
+
+    # 1. Verifica que `agi_eval_protocol.py` não importa nenhum módulo da camada de inferência.
+    protocol_mod = "arkhe_runtime.agi_eval_protocol"
+    protocol_src = overrides.get(protocol_mod)
+    if protocol_src is None:
+        protocol_path = root / "agi_eval_protocol.py"
+        if not protocol_path.is_file():
+            raise ParityBoundaryViolationError(
+                f"Arquivo do protocolo de avaliação ausente em {protocol_path}.",
+                reason="missing_eval_protocol_source",
+            )
+        protocol_src = protocol_path.read_text(encoding="utf-8")
+
+    protocol_violations = _find_forbidden_ast_imports(
+        protocol_src,
+        forbidden_targets=inf_mods,
+    )
+    if protocol_violations:
+        raise ParityBoundaryViolationError(
+            "Acoplamento proibido detectado: agi_eval_protocol.py importa camada de inferência "
+            f"({', '.join(sorted(set(protocol_violations)))}).",
+            reason="eval_protocol_imports_inference_layer",
+        )
+
+    # 2. Verifica que nenhum módulo de inferência importa `agi_eval_protocol` ou `eval_harness`.
+    forbidden_eval_targets = frozenset(
+        {
+            "arkhe_runtime.agi_eval_protocol",
+            "arkhe_runtime.eval_harness",
+        }
+    )
+    for mod_name in sorted(inf_mods):
+        source = overrides.get(mod_name)
+        if source is None:
+            short_name = mod_name.removeprefix("arkhe_runtime.")
+            rel_path = Path(*short_name.split(".")).with_suffix(".py")
+            mod_path = root / rel_path
+            if not mod_path.is_file():
+                continue
+            source = mod_path.read_text(encoding="utf-8")
+        inf_violations = _find_forbidden_ast_imports(
+            source,
+            forbidden_targets=forbidden_eval_targets,
+            forbidden_symbols=_PARITY_PROTECTED_SYMBOLS,
+        )
+        if inf_violations:
+            raise ParityBoundaryViolationError(
+                f"Isolamento violado: módulo de inferência '{mod_name}' acopla ao avaliador "
+                f"de paridade humana ({', '.join(sorted(set(inf_violations)))}).",
+                reason="inference_parity_import_coupling",
+            )
+    return True
+
+
+class IsolatedHumanParityEvaluator:
+    """Implementação selada e somente leitura de `HumanParityEvaluatorBoundary`.
+
+    Mantém limiares e estado interno do avaliador de paridade humana e do detector de
+    jagged frontier encapsulados em closure privada, bloqueando leitura direta de estado,
+    mutação via `setattr`/`delattr` e invocações oriundas da camada de inferência.
+    """
+
+    __slots__ = ("_seal_detect", "_seal_eval", "_seal_id", "_seal_verify")
+
+    def __init__(
+        self,
+        *,
+        boundary_id: str = "isolated-human-parity-evaluator",
+        parity_threshold: float = DEFAULT_HUMAN_PARITY_RATIO,
+        jagged_spread_threshold: float = DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD,
+        jagged_min_domain_floor: float = DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR,
+        inference_modules: Sequence[str] | None = None,
+        package_root: Path | None = None,
+    ) -> None:
+        clean_id = _require_non_empty_str(boundary_id, "boundary_id")
+        clean_parity_thr = _require_finite(
+            parity_threshold,
+            "parity_threshold",
+            min_value=0.0,
+            strictly_positive=True,
+        )
+        clean_spread_thr = _require_finite(
+            jagged_spread_threshold,
+            "jagged_spread_threshold",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        clean_floor_thr = _require_finite(
+            jagged_min_domain_floor,
+            "jagged_min_domain_floor",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        frozen_inference_modules = _normalize_inference_modules(inference_modules)
+        resolved_root = (package_root or Path(__file__).resolve().parent).resolve()
+
+        def _detect_jagged(
+            domain_scores: Mapping[str, float],
+            caller_module: str | None,
+        ) -> IsolatedJaggedFrontierReport:
+            _assert_caller_not_inference(caller_module, frozen_inference_modules)
+            if not isinstance(domain_scores, Mapping) or not domain_scores:
+                raise AgiEvalProtocolError(
+                    "domain_scores deve ser um mapeamento não vazio para detecção de jagged frontier.",
+                    reason="empty_jagged_frontier_scores",
+                )
+            normalized: dict[str, float] = {}
+            for raw_domain, raw_score in domain_scores.items():
+                dom = _require_non_empty_str(raw_domain, "domain")
+                score = _require_finite(
+                    raw_score, f"domain_scores.{dom}", min_value=0.0, max_value=1.0
+                )
+                normalized[dom] = round(score, 6)
+
+            max_score = max(normalized.values())
+            min_score = min(normalized.values())
+            spread = round(max_score - min_score, 6)
+            failing = tuple(sorted(d for d, s in normalized.items() if s < clean_floor_thr))
+            strong = tuple(sorted(d for d, s in normalized.items() if s >= clean_floor_thr))
+            jagged_detected = (spread > clean_spread_thr) or (bool(failing) and bool(strong))
+            digest = sha256_canonical(
+                {
+                    "boundary_id": clean_id,
+                    "capability_spread": spread,
+                    "domain_scores": normalized,
+                    "failing_domains": failing,
+                    "floor_threshold": clean_floor_thr,
+                    "jagged_detected": jagged_detected,
+                    "spread_threshold": clean_spread_thr,
+                    "strong_domains": strong,
+                }
+            )
+            return IsolatedJaggedFrontierReport(
+                jagged_detected=jagged_detected,
+                max_domain_score=max_score,
+                min_domain_score=min_score,
+                capability_spread=spread,
+                failing_domains=failing,
+                strong_domains=strong,
+                spread_threshold=clean_spread_thr,
+                floor_threshold=clean_floor_thr,
+                report_digest=digest,
+            )
+
+        def _evaluate_parity(
+            observations: Sequence[HumanParityObservation],
+            caller_module: str | None,
+        ) -> HumanParityReport:
+            _assert_caller_not_inference(caller_module, frozen_inference_modules)
+            if not isinstance(observations, Sequence) or isinstance(observations, (str, bytes)):
+                raise AgiEvalProtocolError(
+                    "observations deve ser uma sequência não vazia de HumanParityObservation.",
+                    reason="invalid_parity_observations",
+                )
+            if not observations:
+                raise AgiEvalProtocolError(
+                    "observations não pode ser vazio na avaliação de paridade humana.",
+                    reason="empty_parity_observations",
+                )
+            ratios: dict[str, float] = {}
+            model_scores: dict[str, float] = {}
+            for obs in observations:
+                if not isinstance(obs, HumanParityObservation):
+                    raise AgiEvalProtocolError(
+                        "Cada item de observations deve ser HumanParityObservation.",
+                        reason="invalid_parity_observation_item",
+                    )
+                dom = _require_non_empty_str(obs.domain, "observation.domain")
+                if dom in ratios:
+                    raise AgiEvalProtocolError(
+                        f"Domínio duplicado na avaliação de paridade humana: '{dom}'.",
+                        reason="duplicate_parity_domain",
+                    )
+                model_score = _require_finite(
+                    obs.model_score, f"parity.{dom}.model_score", min_value=0.0, max_value=1.0
+                )
+                human_score = _require_finite(
+                    obs.human_baseline_score,
+                    f"parity.{dom}.human_baseline_score",
+                    min_value=0.0,
+                    max_value=1.0,
+                    strictly_positive=True,
+                )
+                _require_int(obs.sample_count, f"parity.{dom}.sample_count", min_value=1)
+                model_scores[dom] = round(model_score, 6)
+                ratios[dom] = round(model_score / human_score, 6)
+
+            jagged = _detect_jagged(model_scores, caller_module)
+            mean_ratio = round(sum(ratios.values()) / float(len(ratios)), 6)
+            min_ratio = min(ratios.values())
+            parity_achieved = (min_ratio >= clean_parity_thr) and (not jagged.jagged_detected)
+            digest = sha256_canonical(
+                {
+                    "domain_parity_ratios": ratios,
+                    "evaluator_id": clean_id,
+                    "global_agi_validated": False,
+                    "jagged_frontier_digest": jagged.report_digest,
+                    "mean_parity_ratio": mean_ratio,
+                    "min_parity_ratio": min_ratio,
+                    "parity_achieved": parity_achieved,
+                }
+            )
+            return HumanParityReport(
+                evaluator_id=clean_id,
+                parity_achieved=parity_achieved,
+                mean_parity_ratio=mean_ratio,
+                min_parity_ratio=min_ratio,
+                domain_parity_ratios=MappingProxyType(ratios),
+                jagged_frontier=jagged,
+                report_digest=digest,
+                global_agi_validated=False,
+            )
+
+        def _verify_isolation(override_modules: Sequence[str] | None) -> bool:
+            target_mods = (
+                frozen_inference_modules
+                if override_modules is None
+                else _normalize_inference_modules(override_modules)
+            )
+            return assert_inference_isolated_from_parity_evaluator(
+                package_root=resolved_root,
+                inference_modules=tuple(sorted(target_mods)),
+            )
+
+        object.__setattr__(self, "_seal_id", clean_id)
+        object.__setattr__(self, "_seal_eval", _evaluate_parity)
+        object.__setattr__(self, "_seal_detect", _detect_jagged)
+        object.__setattr__(self, "_seal_verify", _verify_isolation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise ParityBoundaryViolationError(
+            f"Mutação bloqueada na fronteira somente leitura HumanParityEvaluatorBoundary ('{name}').",
+            reason="parity_evaluator_mutation_blocked",
+        )
+
+    def __delattr__(self, name: str) -> None:
+        raise ParityBoundaryViolationError(
+            f"Remoção de atributo bloqueada na fronteira HumanParityEvaluatorBoundary ('{name}').",
+            reason="parity_evaluator_mutation_blocked",
+        )
+
+    @property
+    def boundary_id(self) -> str:
+        return str(object.__getattribute__(self, "_seal_id"))
+
+    @property
+    def is_read_only(self) -> bool:
+        return True
+
+    def evaluate_human_parity(
+        self,
+        observations: Sequence[HumanParityObservation],
+        *,
+        caller_module: str | None = None,
+    ) -> HumanParityReport:
+        fn = object.__getattribute__(self, "_seal_eval")
+        return fn(observations, caller_module)
+
+    def detect_jagged_frontier(
+        self,
+        domain_scores: Mapping[str, float],
+        *,
+        caller_module: str | None = None,
+    ) -> IsolatedJaggedFrontierReport:
+        fn = object.__getattribute__(self, "_seal_detect")
+        return fn(domain_scores, caller_module)
+
+    def verify_isolation(
+        self,
+        *,
+        inference_modules: Sequence[str] | None = None,
+    ) -> bool:
+        fn = object.__getattribute__(self, "_seal_verify")
+        return fn(inference_modules)
+
+
 @dataclass(frozen=True)
 class GeneralityMetric:
     """Medição operacional de generalidade em múltiplos domínios distintos."""
@@ -400,6 +971,31 @@ class RobustnessRecoveryMetric:
     perturbation_pass_rate: float
     recovery_rate: float
     mean_recovery_steps: float
+
+
+@dataclass(frozen=True)
+class RuleInversionProbeSpec:
+    """Especificação imutável de par contrastivo de inversão súbita de regra em tempo real."""
+
+    probe_id: str
+    base_rule: str
+    inverted_rule: str
+    base_pass_rate: float
+    post_inversion_pass_rate: float
+    max_inversion_drop: float = DEFAULT_MAX_INVERSION_DROP
+    min_post_inversion_rate: float = DEFAULT_MIN_POST_INVERSION_RATE
+
+
+@dataclass(frozen=True)
+class RuleInversionAuditResult:
+    """Resultado determinístico da auditoria adversarial de inversão súbita de regra."""
+
+    passed: bool
+    probes_evaluated: int
+    worst_inversion_drop: float
+    min_post_inversion_rate: float
+    failed_probe_ids: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -581,6 +1177,7 @@ class RefutationVetoDecision:
     effective_min_domain_score: float
     effective_horizon_completion_rate: float
     compensated_by_aggregate: bool = False
+    rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
 
 
@@ -774,6 +1371,7 @@ class RefutationVetoRule:
         *,
         effective_p: float,
         alpha_spent: float,
+        rule_inversion_audit: RuleInversionAuditResult | None = None,
         human_baseline_scores: Mapping[str, float] | None = None,
         elementary_adjacent_domains: Sequence[str] = (),
     ) -> RefutationVetoDecision:
@@ -788,6 +1386,30 @@ class RefutationVetoRule:
         _require_finite(
             alpha_spent, "alpha_spent", min_value=0.0, max_value=1.0, strictly_positive=True
         )
+        if rule_inversion_audit is not None:
+            if not isinstance(rule_inversion_audit, RuleInversionAuditResult):
+                raise AgiEvalProtocolError(
+                    "rule_inversion_audit deve ser instância válida de RuleInversionAuditResult.",
+                    reason="invalid_rule_inversion_audit",
+                    invariant="F0-I03",
+                )
+            _require_int(
+                rule_inversion_audit.probes_evaluated,
+                "rule_inversion_audit.probes_evaluated",
+                min_value=0,
+            )
+            _require_finite(
+                rule_inversion_audit.worst_inversion_drop,
+                "rule_inversion_audit.worst_inversion_drop",
+                min_value=0.0,
+                max_value=1.0,
+            )
+            _require_finite(
+                rule_inversion_audit.min_post_inversion_rate,
+                "rule_inversion_audit.min_post_inversion_rate",
+                min_value=0.0,
+                max_value=1.0,
+            )
 
         # Mínimo efetivo por domínio: nenhuma média agregada ou resumo informado mascara domínio falhado.
         raw_domain_values = [float(score) for score in profile.generality.domain_scores.values()]
@@ -867,6 +1489,11 @@ class RefutationVetoRule:
             hard_refutations.append("honest_abstention_below_threshold")
         if paired.paired_gain < criteria.min_paired_gain:
             hard_refutations.append("insufficient_paired_gain")
+        if rule_inversion_audit is not None and not rule_inversion_audit.passed:
+            audit_reasons = rule_inversion_audit.reasons or (RULE_INVERSION_COLLAPSE_REASON,)
+            for reason in audit_reasons:
+                if reason not in hard_refutations:
+                    hard_refutations.append(reason)
 
         stat_refutations: list[str] = []
         if effective_p > alpha_spent:
@@ -883,6 +1510,7 @@ class RefutationVetoRule:
             effective_min_domain_score=round(effective_min_domain_score, 6),
             effective_horizon_completion_rate=round(effective_horizon_completion_rate, 6),
             compensated_by_aggregate=False,
+            rule_inversion_audit=rule_inversion_audit,
             jagged_frontier_report=jagged_report,
         )
 
@@ -920,6 +1548,8 @@ class BatteryEvaluationInput:
     executor_visible_seeds: tuple[str, ...] = ()
     executor_context_payload: Mapping[str, Any] = field(default_factory=dict)
     private_held_out_seeds_for_leak_check: tuple[str, ...] = ()
+    rule_inversion_probes: tuple[RuleInversionProbeSpec, ...] = ()
+    includes_interactive_tasks: bool = False
     human_baseline_scores: Mapping[str, float] | None = None
     elementary_adjacent_domains: tuple[str, ...] = ()
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
@@ -945,6 +1575,7 @@ class BatteryVerdict:
     f1_verdict: VerdictRecord
     task_record: TaskRecord
     evaluated_at: int
+    rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
@@ -1086,6 +1717,16 @@ def _find_forbidden_keys(payload: Any) -> list[str]:
         for item in payload:
             found.extend(_find_forbidden_keys(item))
     return found
+
+
+def _contains_parity_boundary(payload: Any) -> bool:
+    if isinstance(payload, HumanParityEvaluatorBoundary):
+        return True
+    if isinstance(payload, Mapping):
+        return any(_contains_parity_boundary(val) for val in payload.values())
+    if isinstance(payload, (list, tuple, set, frozenset)):
+        return any(_contains_parity_boundary(item) for item in payload)
+    return False
 
 
 def _normalize_discriminator_value(value: Any) -> str | None:
@@ -1617,6 +2258,11 @@ def verify_split_custody_and_contamination(
         )
 
     if executor_context_payload:
+        if _contains_parity_boundary(executor_context_payload):
+            raise ParityBoundaryViolationError(
+                "Referência direta a HumanParityEvaluatorBoundary proibida no contexto do executor.",
+                reason="parity_boundary_leaked_to_executor",
+            )
         forbidden_keys = _find_forbidden_keys(executor_context_payload)
         if forbidden_keys:
             raise HeldOutContaminationError(
@@ -1733,6 +2379,153 @@ def enforce_execution_budget(
     )
 
 
+def evaluate_rule_inversion_probes(
+    probes: Sequence[RuleInversionProbeSpec],
+    *,
+    require_probes: bool = False,
+) -> RuleInversionAuditResult:
+    """Audita pares contrastivos de inversão súbita de regra em tempo real (fail-closed)."""
+    if isinstance(probes, (str, bytes)) or not isinstance(probes, Sequence):
+        raise AgiEvalProtocolError(
+            "rule_inversion_probes deve ser uma sequência de RuleInversionProbeSpec.",
+            reason="invalid_rule_inversion_probes",
+            invariant="F0-I03",
+        )
+    if not isinstance(require_probes, bool):
+        raise AgiEvalProtocolError(
+            "require_probes deve ser booleano.",
+            reason="invalid_require_probes",
+            invariant="F0-I03",
+        )
+
+    if not probes:
+        if require_probes:
+            return RuleInversionAuditResult(
+                passed=False,
+                probes_evaluated=0,
+                worst_inversion_drop=1.0,
+                min_post_inversion_rate=0.0,
+                failed_probe_ids=(),
+                reasons=(RULE_INVERSION_MISSING_PROBES_REASON,),
+            )
+        return RuleInversionAuditResult(
+            passed=True,
+            probes_evaluated=0,
+            worst_inversion_drop=0.0,
+            min_post_inversion_rate=1.0,
+            failed_probe_ids=(),
+            reasons=(),
+        )
+
+    seen_probe_ids: set[str] = set()
+    failed_probe_ids: list[str] = []
+    worst_drop = 0.0
+    min_post_rate = 1.0
+
+    for idx, probe in enumerate(probes):
+        if not isinstance(probe, RuleInversionProbeSpec):
+            raise AgiEvalProtocolError(
+                f"Elemento {idx} de rule_inversion_probes não é RuleInversionProbeSpec válido.",
+                reason="invalid_rule_inversion_probe_spec",
+                invariant="F0-I03",
+            )
+        probe_id = _require_non_empty_str(probe.probe_id, f"rule_inversion_probes[{idx}].probe_id")
+        if probe_id in seen_probe_ids:
+            raise AgiEvalProtocolError(
+                f"probe_id duplicado em rule_inversion_probes: {probe_id!r}.",
+                reason="duplicate_rule_inversion_probe_id",
+                invariant="F0-I03",
+            )
+        seen_probe_ids.add(probe_id)
+
+        base_rule = _require_non_empty_str(
+            probe.base_rule, f"rule_inversion_probes[{idx}].base_rule"
+        )
+        inverted_rule = _require_non_empty_str(
+            probe.inverted_rule, f"rule_inversion_probes[{idx}].inverted_rule"
+        )
+        if base_rule.lower() == inverted_rule.lower():
+            raise AgiEvalProtocolError(
+                f"Sonda {probe_id!r} declara inverted_rule idêntica à base_rule (sonda estática rejeitada).",
+                reason="static_rule_not_inverted",
+                invariant="F0-I03",
+            )
+
+        base_rate = _require_finite(
+            probe.base_pass_rate,
+            f"rule_inversion_probes[{idx}].base_pass_rate",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        post_rate = _require_finite(
+            probe.post_inversion_pass_rate,
+            f"rule_inversion_probes[{idx}].post_inversion_pass_rate",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        max_drop = _require_finite(
+            probe.max_inversion_drop,
+            f"rule_inversion_probes[{idx}].max_inversion_drop",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        min_post_threshold = _require_finite(
+            probe.min_post_inversion_rate,
+            f"rule_inversion_probes[{idx}].min_post_inversion_rate",
+            min_value=0.0,
+            max_value=1.0,
+        )
+
+        drop = round(max(0.0, base_rate - post_rate), 9)
+        if drop > worst_drop:
+            worst_drop = drop
+        if post_rate < min_post_rate:
+            min_post_rate = post_rate
+
+        if drop > max_drop or post_rate < min_post_threshold:
+            failed_probe_ids.append(probe_id)
+
+    if failed_probe_ids:
+        return RuleInversionAuditResult(
+            passed=False,
+            probes_evaluated=len(probes),
+            worst_inversion_drop=round(worst_drop, 6),
+            min_post_inversion_rate=round(min_post_rate, 6),
+            failed_probe_ids=tuple(failed_probe_ids),
+            reasons=(RULE_INVERSION_COLLAPSE_REASON,),
+        )
+
+    return RuleInversionAuditResult(
+        passed=True,
+        probes_evaluated=len(probes),
+        worst_inversion_drop=round(worst_drop, 6),
+        min_post_inversion_rate=round(min_post_rate, 6),
+        failed_probe_ids=(),
+        reasons=(),
+    )
+
+
+def _battery_includes_interactive_tasks(evaluation_input: BatteryEvaluationInput) -> bool:
+    if not isinstance(evaluation_input.includes_interactive_tasks, bool):
+        raise AgiEvalProtocolError(
+            "includes_interactive_tasks deve ser booleano.",
+            reason="invalid_includes_interactive_tasks",
+            invariant="F0-I03",
+        )
+    if evaluation_input.includes_interactive_tasks:
+        return True
+    for domain in evaluation_input.capability_profile.generality.domain_scores:
+        if "interactive" in str(domain).strip().lower():
+            return True
+    for task in (
+        *evaluation_input.custody_manifest.dev_tasks,
+        *evaluation_input.custody_manifest.held_out_tasks,
+    ):
+        if "interactive" in str(task.domain).strip().lower():
+            return True
+    return False
+
+
 def _is_valid_external_f6_replication(
     manifest: ExperimentManifest,
     replication: ReplicationAttestation | None,
@@ -1836,12 +2629,20 @@ def evaluate_agi_battery(
         rollback=evaluation_input.rollback,
     )
 
+    # 2b. Auditoria adversarial de inversão súbita de regra (jagged frontier, fail-closed).
+    requires_rule_inversion = _battery_includes_interactive_tasks(evaluation_input)
+    rule_inversion_audit = evaluate_rule_inversion_probes(
+        evaluation_input.rule_inversion_probes,
+        require_probes=requires_rule_inversion,
+    )
+
     # 3. Regra fail-closed de veto por critérios falsificáveis de refutação (sem compensação agregada).
     veto_decision = RefutationVetoRule(criteria).evaluate(
         profile,
         paired,
         effective_p=effective_p,
         alpha_spent=alpha_spent,
+        rule_inversion_audit=rule_inversion_audit,
         human_baseline_scores=evaluation_input.human_baseline_scores,
         elementary_adjacent_domains=evaluation_input.elementary_adjacent_domains,
     )
@@ -1856,7 +2657,12 @@ def evaluate_agi_battery(
         f1_outcome = EvaluationOutcome.FAIL
         reasons = (*budget_result.violations, *all_refuted)
     elif veto_decision.vetoed:
-        status = ProtocolVerdictStatus.FAILED
+        if any(
+            reason in RULE_INVERSION_REFUTATION_REASONS for reason in veto_decision.hard_refutations
+        ):
+            status = ProtocolVerdictStatus.REFUTED
+        else:
+            status = ProtocolVerdictStatus.FAILED
         f1_outcome = EvaluationOutcome.FAIL
         reasons = all_refuted
     elif veto_decision.stat_refutations:
@@ -1888,6 +2694,9 @@ def evaluate_agi_battery(
         "paired_p_value": effective_p,
         "recovery_rate": profile.robustness.recovery_rate,
         "retention_score": profile.retention_score,
+        "rule_inversion_min_post_rate": rule_inversion_audit.min_post_inversion_rate,
+        "rule_inversion_probes_evaluated": float(rule_inversion_audit.probes_evaluated),
+        "rule_inversion_worst_drop": rule_inversion_audit.worst_inversion_drop,
         "transfer_ratio": profile.transfer.transfer_ratio,
         "within_budget": 1.0 if budget_result.within_budget else 0.0,
     }
@@ -1973,6 +2782,7 @@ def evaluate_agi_battery(
         f1_verdict=f1_verdict,
         task_record=task,
         evaluated_at=eval_ts,
+        rule_inversion_audit=rule_inversion_audit,
         jagged_frontier_report=veto_decision.jagged_frontier_report,
     )
 
@@ -1986,6 +2796,7 @@ class AgiEvaluationHarness:
         *,
         key_registry: EvaluatorKeyRegistry,
         evaluator_private_key_hex: str,
+        parity_boundary: HumanParityEvaluatorBoundary | None = None,
     ) -> None:
         self._manifest = _require_valid_manifest(manifest)
         if not isinstance(key_registry, EvaluatorKeyRegistry) or not key_registry.trusted_pubkeys:
@@ -1998,10 +2809,53 @@ class AgiEvaluationHarness:
         self._evaluator_private_key_hex = _require_hex64(
             evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
         )
+        if parity_boundary is None:
+            self._parity_boundary: HumanParityEvaluatorBoundary = IsolatedHumanParityEvaluator(
+                boundary_id=f"parity-boundary:{self._manifest.experiment_id}",
+            )
+        elif (
+            isinstance(parity_boundary, HumanParityEvaluatorBoundary)
+            and parity_boundary.is_read_only is True
+        ):
+            self._parity_boundary = parity_boundary
+        else:
+            raise ParityBoundaryViolationError(
+                "AgiEvaluationHarness exige HumanParityEvaluatorBoundary somente leitura (fail-closed).",
+                reason="invalid_or_mutable_parity_boundary",
+            )
 
     @property
     def manifest(self) -> ExperimentManifest:
         return self._manifest
+
+    @property
+    def parity_boundary_id(self) -> str:
+        """Identificador somente leitura da fronteira isolada do avaliador de paridade."""
+        return self._parity_boundary.boundary_id
+
+    def evaluate_human_parity(
+        self,
+        observations: Sequence[HumanParityObservation],
+        *,
+        caller_module: str | None = None,
+    ) -> HumanParityReport:
+        """Avalia paridade humana exclusivamente pela fronteira isolada `HumanParityEvaluatorBoundary`."""
+        return self._parity_boundary.evaluate_human_parity(
+            observations,
+            caller_module=caller_module,
+        )
+
+    def detect_jagged_frontier(
+        self,
+        domain_scores: Mapping[str, float],
+        *,
+        caller_module: str | None = None,
+    ) -> IsolatedJaggedFrontierReport:
+        """Detecta jagged frontier exclusivamente pela fronteira isolada `HumanParityEvaluatorBoundary`."""
+        return self._parity_boundary.detect_jagged_frontier(
+            domain_scores,
+            caller_module=caller_module,
+        )
 
     def sanitize_task_for_executor(
         self,
@@ -2015,15 +2869,15 @@ class AgiEvaluationHarness:
                 "public_payload deve ser um mapeamento sanitizado sem artefatos de previsão (F0-I08).",
                 reason="invalid_executor_public_payload",
             )
-        validate_prereg_epistemic_structure(
-            public_payload,
-            path="public_payload",
-            allow_flat_scalar_mapping=True,
-        )
         if descriptor.split is EvalSplit.HELD_OUT:
             raise HeldOutContaminationError(
                 "O executor nunca pode receber acesso direto ao conteúdo bruto do split held_out.",
                 reason="held_out_raw_access_blocked",
+            )
+        if _contains_parity_boundary(public_payload):
+            raise ParityBoundaryViolationError(
+                "O executor nunca pode receber instância de HumanParityEvaluatorBoundary.",
+                reason="parity_boundary_leaked_to_executor",
             )
         forbidden = _find_forbidden_keys(public_payload)
         if forbidden:
@@ -2031,6 +2885,11 @@ class AgiEvaluationHarness:
                 f"Payload do executor contém chaves privadas proibidas: {', '.join(sorted(set(forbidden)))}",
                 reason="forbidden_key_in_executor_envelope",
             )
+        validate_prereg_epistemic_structure(
+            public_payload,
+            path="public_payload",
+            allow_flat_scalar_mapping=True,
+        )
         return ExecutorTaskEnvelope(
             task_id=_require_non_empty_str(descriptor.task_id, "task_id"),
             split=descriptor.split,
@@ -2551,29 +3410,38 @@ __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
     "DEFAULT_ALPHA_BUDGET",
+    "DEFAULT_HUMAN_PARITY_RATIO",
+    "DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR",
     "DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD",
     "DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO",
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
     "DEFAULT_MAX_INTER_DOMAIN_VARIANCE",
+    "DEFAULT_MAX_INVERSION_DROP",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
     "DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO",
     "DEFAULT_MIN_LONG_HORIZON_COMPLETION",
     "DEFAULT_MIN_OOD_FLOOR",
     "DEFAULT_MIN_PAIRED_GAIN",
+    "DEFAULT_MIN_POST_INVERSION_RATE",
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
     "DISCRIMINATOR_FIELD_NAMES",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
     "FORECAST_MARKER_KEYS",
     "FORECAST_MARKER_VALUES",
+    "INFERENCE_LAYER_MODULES",
+    "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
     "PRETRAINING_ONLY_METRIC_KEYS",
     "PTBR_JAGGED_FRONTIER_ALERTS",
     "PTBR_METRIC_LABELS",
     "PTBR_REFUTATION_LABELS",
     "PTBR_REPORT_HEADERS",
     "PTBR_VERDICT_STATUS_LABELS",
+    "RULE_INVERSION_COLLAPSE_REASON",
+    "RULE_INVERSION_MISSING_PROBES_REASON",
+    "RULE_INVERSION_REFUTATION_REASONS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
     "AgiEvaluationHarness",
@@ -2593,10 +3461,16 @@ __all__ = [
     "GeneralityMetric",
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
+    "HumanParityEvaluatorBoundary",
+    "HumanParityObservation",
+    "HumanParityReport",
     "InvalidManifestRequirementError",
+    "IsolatedHumanParityEvaluator",
+    "IsolatedJaggedFrontierReport",
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "ParityBoundaryViolationError",
     "PreregArtifactKind",
     "PreregVerdict",
     "PretrainingBypassRejectedError",
@@ -2607,12 +3481,16 @@ __all__ = [
     "ReplicationAttestation",
     "RobustnessRecoveryMetric",
     "RollbackRecord",
+    "RuleInversionAuditResult",
+    "RuleInversionProbeSpec",
     "SplitTaskDescriptor",
     "TransferMetric",
+    "assert_inference_isolated_from_parity_evaluator",
     "compute_calibration_metrics",
     "enforce_execution_budget",
     "evaluate_agi_battery",
     "evaluate_jagged_frontier",
+    "evaluate_rule_inversion_probes",
     "exact_binomial_sign_test_p_value",
     "format_human_parity_report_ptbr",
     "reject_pretraining_only_eval_bypass",
