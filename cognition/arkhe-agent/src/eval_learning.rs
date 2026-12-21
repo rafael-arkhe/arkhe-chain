@@ -612,6 +612,81 @@ impl FilesystemCheckpointStore {
         Self
     }
 
+    /// Promove atomicamente um checkpoint previamente validado em staging exigindo
+    /// manifesto tipado `HarnessAttributionSummary` válido (`INV`/`DOM`, `Helped`,
+    /// `paired_contrast_digest` não nulo e `independent_replicator_id` válido).
+    ///
+    /// Rejeita em modo fail-closed checkpoints sem atribuição de harness, marcados como
+    /// `CONFOUNDED`/`HURT`/`NO_OBSERVED_EFFECT` ou sem contraste pareado, executando
+    /// rollback verificável do arquivo de staging antes de retornar erro.
+    pub fn promote(
+        &self,
+        staged: StagedCheckpoint,
+        previous_digest: Option<Digest32>,
+    ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError> {
+        let loaded = match read_and_verify_checkpoint(&staged.stage_path) {
+            Ok(loaded) if loaded.payload_digest == staged.checkpoint_digest => loaded,
+            Ok(loaded) => {
+                let reason = format!(
+                    "digest em staging alterado antes da promoção: esperado {}, obtido {}",
+                    staged.checkpoint_digest.to_hex(),
+                    loaded.payload_digest.to_hex()
+                );
+                let rollback = self.rollback_staged(
+                    &staged.target_path,
+                    &staged.stage_path,
+                    previous_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::PromotionFailed {
+                    target_path: staged.target_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+            Err(err) => {
+                let reason = format!("staging indisponível ou corrompido na promoção: {err}");
+                let rollback = self.rollback_staged(
+                    &staged.target_path,
+                    &staged.stage_path,
+                    previous_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::PromotionFailed {
+                    target_path: staged.target_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+        };
+
+        let Some(attribution) = loaded.harness_attribution.as_ref() else {
+            let reason =
+                "promoção bloqueada: mutação de harness sem HarnessAttributionSummary tipado"
+                    .to_owned();
+            let _rollback = self.rollback_staged(
+                &staged.target_path,
+                &staged.stage_path,
+                previous_digest,
+                &reason,
+            )?;
+            return Err(CheckpointCommitError::InvalidHarnessAttribution(reason));
+        };
+
+        if let Err(err) = attribution.validate_for_promotion() {
+            let reason = err.to_string();
+            let _rollback = self.rollback_staged(
+                &staged.target_path,
+                &staged.stage_path,
+                previous_digest,
+                &reason,
+            )?;
+            return Err(err);
+        }
+
+        self.promote_staged(staged, previous_digest)
+    }
+
     /// Executa `stage -> verificar -> promover` permitindo injetar a rotina de escrita
     /// no arquivo de staging para testes determinísticos de falha de I/O / interrupção.
     pub fn commit_atomic_with_writer<W>(
@@ -775,7 +850,20 @@ impl AtomicCheckpointStore for FilesystemCheckpointStore {
     ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError> {
         // Defesa em profundidade: revalida o artefato em staging antes do `rename`.
         match read_and_verify_checkpoint(&staged.stage_path) {
-            Ok(loaded) if loaded.payload_digest == staged.checkpoint_digest => {}
+            Ok(loaded) if loaded.payload_digest == staged.checkpoint_digest => {
+                if let Some(attribution) = loaded.harness_attribution.as_ref() {
+                    if let Err(err) = attribution.validate_for_promotion() {
+                        let reason = err.to_string();
+                        let _rollback = self.rollback_staged(
+                            &staged.target_path,
+                            &staged.stage_path,
+                            previous_digest,
+                            &reason,
+                        )?;
+                        return Err(err);
+                    }
+                }
+            }
             Ok(loaded) => {
                 let reason = format!(
                     "digest em staging alterado antes da promoção: esperado {}, obtido {}",

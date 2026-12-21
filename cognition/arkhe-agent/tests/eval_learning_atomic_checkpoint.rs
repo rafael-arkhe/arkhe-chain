@@ -3,7 +3,7 @@
 
 use arkhe_agent::eval_learning::{
     predict, AtomicCheckpointStore, CheckpointCommitError, FilesystemCheckpointStore,
-    RsiConvergenceCheckpoint,
+    HarnessAttributionLabel, HarnessAttributionSummary, HarnessEditScope, RsiConvergenceCheckpoint,
 };
 use arkhe_cognition_sdk::Digest32;
 use serde_json::json;
@@ -346,4 +346,175 @@ fn eval_learning_forbids_direct_non_atomic_checkpoint_writes() {
         src.contains("fs::rename"),
         "eval_learning.rs deve promover checkpoints atomicamente via fs::rename"
     );
+}
+
+#[test]
+fn checkpoint_promotion_rejects_confounded_or_unattributed_harness_edit() {
+    let tmp = TempTestDir::new("harness-attribution");
+    let target_path = tmp.path().join("rsi_convergence.checkpoint.json");
+    let store = FilesystemCheckpointStore::new();
+
+    // 1. Baseline v1 promovido normalmente.
+    let ckpt_v1 = RsiConvergenceCheckpoint::new("rsi-epoch-001", 1, 42, 3, 2, 9_400, 18_500, None)
+        .expect("construir checkpoint v1");
+    let _ = store
+        .commit_atomic(&target_path, &ckpt_v1)
+        .expect("promover checkpoint v1");
+
+    // 2. Checkpoint sem atribuição de harness (`None`) deve ser rejeitado em `promote()`.
+    let unattributed = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-epoch-002-unattributed",
+        2,
+        43,
+        4,
+        1,
+        9_500,
+        15_000,
+        Some(ckpt_v1.payload_digest),
+        None,
+    )
+    .expect("construir candidato sem atribuição");
+    let staged_unattributed = store
+        .stage_checkpoint(&target_path, &unattributed)
+        .expect("staging do candidato sem atribuição");
+    assert!(
+        matches!(
+            store.promote(staged_unattributed, Some(ckpt_v1.payload_digest)),
+            Err(CheckpointCommitError::InvalidHarnessAttribution(_))
+        ),
+        "promote() deve bloquear checkpoint sem HarnessAttributionSummary"
+    );
+    assert!(list_stage_files(tmp.path()).is_empty());
+
+    // 3. Mutação de harness classificada como CONFOUNDED deve falhar em `promote()` e `commit_atomic()`.
+    let confounded_attr = HarnessAttributionSummary::new(
+        HarnessEditScope::Inv,
+        HarnessAttributionLabel::Confounded,
+        Digest32([0x55; 32]),
+        "ext-replicator-01",
+    );
+    let confounded = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-epoch-002-confounded",
+        2,
+        44,
+        4,
+        1,
+        9_600,
+        14_000,
+        Some(ckpt_v1.payload_digest),
+        Some(confounded_attr),
+    )
+    .expect("construir candidato CONFOUNDED");
+    let staged_confounded = store
+        .stage_checkpoint(&target_path, &confounded)
+        .expect("staging do candidato CONFOUNDED");
+    assert!(
+        matches!(
+            store.promote(staged_confounded, Some(ckpt_v1.payload_digest)),
+            Err(CheckpointCommitError::InvalidHarnessAttribution(_))
+        ),
+        "promote() deve bloquear mutação CONFOUNDED"
+    );
+    assert!(
+        matches!(
+            store.commit_atomic(&target_path, &confounded),
+            Err(CheckpointCommitError::InvalidHarnessAttribution(_))
+        ),
+        "commit_atomic() também deve bloquear mutação CONFOUNDED"
+    );
+
+    // 4. Contraste pareado ausente (`Digest32::ZERO`) ou replicador vazio devem ser bloqueados.
+    let zero_contrast = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-epoch-002-no-contrast",
+        2,
+        45,
+        4,
+        1,
+        9_650,
+        13_000,
+        Some(ckpt_v1.payload_digest),
+        Some(HarnessAttributionSummary::new(
+            HarnessEditScope::Dom,
+            HarnessAttributionLabel::Helped,
+            Digest32::ZERO,
+            "ext-replicator-01",
+        )),
+    )
+    .expect("construir candidato sem contraste pareado");
+    assert!(
+        matches!(
+            store.commit_atomic(&target_path, &zero_contrast),
+            Err(CheckpointCommitError::InvalidHarnessAttribution(_))
+        ),
+        "paired_contrast_digest nulo deve bloquear promoção"
+    );
+
+    let empty_replicator = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-epoch-002-no-replicator",
+        2,
+        46,
+        4,
+        1,
+        9_650,
+        13_000,
+        Some(ckpt_v1.payload_digest),
+        Some(HarnessAttributionSummary::new(
+            HarnessEditScope::Dom,
+            HarnessAttributionLabel::Helped,
+            Digest32([0x77; 32]),
+            "   ",
+        )),
+    )
+    .expect("construir candidato sem replicador independente");
+    assert!(
+        matches!(
+            store.commit_atomic(&target_path, &empty_replicator),
+            Err(CheckpointCommitError::InvalidHarnessAttribution(_))
+        ),
+        "independent_replicator_id vazio deve bloquear promoção"
+    );
+
+    // Checkpoint v1 permanece íntegro após todas as rejeições.
+    assert_eq!(
+        store
+            .load_verified(&target_path)
+            .expect("recarregar v1")
+            .expect("v1 intacto"),
+        ckpt_v1
+    );
+    assert!(list_stage_files(tmp.path()).is_empty());
+
+    // 5. Atribuição tipada válida (`DOM` + `Helped` + contraste pareado + replicador independente) promove.
+    let valid_attr = HarnessAttributionSummary::new(
+        HarnessEditScope::Dom,
+        HarnessAttributionLabel::Helped,
+        Digest32([0x77; 32]),
+        "ext-replicator-01",
+    );
+    let ckpt_v2 = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-epoch-002-attributed",
+        2,
+        47,
+        4,
+        1,
+        9_700,
+        12_500,
+        Some(ckpt_v1.payload_digest),
+        Some(valid_attr.clone()),
+    )
+    .expect("construir candidato com atribuição válida");
+    let staged_v2 = store
+        .stage_checkpoint(&target_path, &ckpt_v2)
+        .expect("staging de v2 válido");
+    let receipt_v2 = store
+        .promote(staged_v2, Some(ckpt_v1.payload_digest))
+        .expect("promover v2 com HarnessAttributionSummary válido");
+    assert_eq!(receipt_v2.promoted_digest, ckpt_v2.payload_digest);
+    assert_eq!(receipt_v2.previous_digest, Some(ckpt_v1.payload_digest));
+
+    let reloaded = store
+        .load_verified(&target_path)
+        .expect("recarregar v2")
+        .expect("v2 ativo");
+    assert_eq!(reloaded.harness_attribution, Some(valid_attr));
 }
