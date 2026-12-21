@@ -944,6 +944,7 @@ jobs:
           python scripts/record_gate.py ask-hybrid-retrieval -- cargo test --locked -p arkhe-ask --test hybrid_retrieval -- --ignored --nocapture
           python scripts/record_gate.py ask-events-kafka -- cargo test --locked -p arkhe-ask --test events -- --ignored --nocapture
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
+          python scripts/record_gate.py ask-postgres-outbox-recovery -- cargo test --locked -p arkhe-ask --test postgres_outbox_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
           python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
           python scripts/record_gate.py ask-async-custody-kafka-dlq -- cargo test --locked -p arkhe-ask --test async_custody_and_kafka_dlq -- --ignored --nocapture
