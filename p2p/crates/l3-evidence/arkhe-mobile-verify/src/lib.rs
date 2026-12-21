@@ -7,5 +7,6 @@ pub use arkhe_spice_halo2::{
     Halo2ZkmlBackend,
 };
 pub use bundle::{
-    OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle, VerificationReport,
+    OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle, TrustedVerifyKeys,
+    VerificationReport,
 };

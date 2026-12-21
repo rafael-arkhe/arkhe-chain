@@ -1,0 +1,739 @@
+"""Contrato assinado `ModelArtifactManifest` e interface de ciclo de vida do `ModelRegistry`.
+
+Define o contrato fail-closed (`INV-ARKHE-09`) da Frente 2 da Onda 3 para artefatos de
+pré-treino na escada `10M → 100M → 1B` (GQA + QK-Norm + RoPE + QAT 1.58-bit/BitLLM) e a
+interface do adaptador de ciclo de vida `pin / promote / resolve` do `ModelRegistry`.
+
+Regras invariantes:
+- Todos os digests (`weights_sha256`, `dataset_manifest_blake3`, `mup_coordinate_digest`,
+  `shard_report_digest`, `arch_contract_digest`, `qat_profile.export_digest`) devem ser
+  hexadecimais minúsculos de 64 caracteres e estritamente não nulos.
+- Aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`,
+  `canary`, `staging`, `head`, `main`) são rejeitados em `model_id` e `model_version`,
+  em paridade com `contracts/agievm/src/ModelRegistry.sol`.
+- Assinatura Ed25519 com domínio separado (`ARKHE:MODEL:ARTIFACT:MANIFEST:v1\\x00`) validada
+  contra `EvaluatorKeyRegistry` (ou conjunto explícito de chaves públicas confiáveis).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    pubkey_hex_from_private_hex,
+    sha256_canonical,
+)
+
+if TYPE_CHECKING:
+    from arkhe_runtime.independent_assurance import PretrainingPromotionBundle
+
+MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION = "arkhe.w3.model-artifact-manifest.v1"
+MODEL_ARTIFACT_SIGNATURE_DOMAIN = b"ARKHE:MODEL:ARTIFACT:MANIFEST:v1\x00"
+MODEL_ARTIFACT_SIGNATURE_ALGORITHM = "Ed25519"
+MODEL_ARTIFACT_INVARIANT = "INV-ARKHE-09"
+
+ALLOWED_QAT_SCHEMES: frozenset[str] = frozenset({"1.58-bit", "BitLLM", "1.58-bit/BitLLM"})
+REQUIRED_QAT_TERNARY_LEVELS: tuple[int, int, int] = (-1, 0, 1)
+REQUIRED_ATTENTION_TYPE = "GQA"
+
+FORBIDDEN_MUTABLE_MODEL_ALIASES: frozenset[str] = frozenset(
+    {
+        "latest",
+        "current",
+        "stable",
+        "prod",
+        "production",
+        "default",
+        "canary",
+        "staging",
+        "head",
+        "main",
+    }
+)
+
+
+class PretrainingScaleTier(str, Enum):
+    """Faixas canônicas de escala do pipeline reproduzível `10M → 100M → 1B`."""
+
+    TIER_10M = "10M"
+    TIER_100M = "100M"
+    TIER_1B = "1B"
+
+
+ALLOWED_PRETRAINING_SCALE_TIERS: frozenset[str] = frozenset(
+    tier.value for tier in PretrainingScaleTier
+)
+
+
+class ModelArtifactManifestError(ValueError):
+    """Erro fail-closed na validação, assinatura ou verificação de `ModelArtifactManifest`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_model_artifact_manifest",
+        invariant: str = MODEL_ARTIFACT_INVARIANT,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.invariant = invariant
+
+
+class ModelRegistryLifecycleError(ValueError):
+    """Erro fail-closed no ciclo de vida `pin / promote / resolve` do `ModelRegistry`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "model_registry_lifecycle_rejected",
+        reasons: tuple[str, ...] | None = None,
+        invariant: str = MODEL_ARTIFACT_INVARIANT,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.reasons = reasons if reasons is not None else (reason,)
+        self.invariant = invariant
+
+
+def is_mutable_model_alias(value: Any) -> bool:
+    """Retorna verdadeiro se `value` for vazio ou um alias mutável proibido pelo `ModelRegistry`."""
+    if not isinstance(value, str):
+        return True
+    cleaned = value.strip().lower()
+    return not cleaned or cleaned in FORBIDDEN_MUTABLE_MODEL_ALIASES
+
+
+def _require_non_empty_exact_identifier(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ModelArtifactManifestError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio.",
+            reason=f"invalid_{field_name}",
+        )
+    cleaned = value.strip()
+    if is_mutable_model_alias(cleaned):
+        raise ModelArtifactManifestError(
+            f"Alias mutável proibido em '{field_name}': {cleaned!r}.",
+            reason=f"mutable_alias_forbidden_{field_name}",
+        )
+    return cleaned
+
+
+def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> str:
+    if not isinstance(value, str):
+        raise ModelArtifactManifestError(
+            f"Campo '{field_name}' deve ser string hexadecimal de {length} caracteres.",
+            reason=f"invalid_{field_name}",
+        )
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x") and length == 64:
+        cleaned = cleaned[2:]
+    if len(cleaned) != length:
+        raise ModelArtifactManifestError(
+            f"Campo '{field_name}' deve ter exatamente {length} dígitos hexadecimais; "
+            f"recebido {len(cleaned)}.",
+            reason=f"invalid_{field_name}",
+        )
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError as exc:
+        raise ModelArtifactManifestError(
+            f"Campo '{field_name}' contém hexadecimal inválido.",
+            reason=f"invalid_{field_name}",
+        ) from exc
+    if cleaned == "0" * length:
+        raise ModelArtifactManifestError(
+            f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
+            reason=f"zero_{field_name}",
+        )
+    return cleaned
+
+
+def _require_strict_pos_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ModelArtifactManifestError(
+            f"Campo inteiro '{field_name}' deve ser estritamente positivo: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return int(value)
+
+
+def _require_strict_non_neg_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ModelArtifactManifestError(
+            f"Campo inteiro '{field_name}' deve ser não negativo: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return int(value)
+
+
+def _require_finite_pos_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ModelArtifactManifestError(
+            f"Campo numérico '{field_name}' inválido: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ModelArtifactManifestError(
+            f"Campo numérico '{field_name}' deve ser finito e positivo: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return fval
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ModelArtifactManifestError(
+            f"Campo booleano '{field_name}' inválido: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return value
+
+
+def compute_weights_sha256(weights_bytes: bytes) -> str:
+    """Calcula o digest SHA-256 hexadecimal minúsculo dos bytes serializados de pesos."""
+    if not isinstance(weights_bytes, (bytes, bytearray, memoryview)) or len(weights_bytes) == 0:
+        raise ModelArtifactManifestError(
+            "weights_bytes deve ser sequência não vazia de bytes.",
+            reason="empty_weights_bytes",
+        )
+    return hashlib.sha256(weights_bytes).hexdigest()
+
+
+@dataclass(frozen=True)
+class PretrainingArchitectureMetadata:
+    """Metadados arquiteturais verificáveis do artefato de pré-treino (GQA + QK-Norm + RoPE)."""
+
+    attention_type: str
+    qk_norm: bool
+    rope_enabled: bool
+    rope_theta: float
+    d_model: int
+    n_layers: int
+    n_heads: int
+    n_kv_heads: int
+    ffn_hidden_dim: int
+    vocab_size: int
+    max_seq_len: int
+    total_params: int
+    active_params: int
+    mup_enabled: bool = True
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed e serializa os metadados arquiteturais."""
+        if (
+            not isinstance(self.attention_type, str)
+            or self.attention_type.strip() != REQUIRED_ATTENTION_TYPE
+        ):
+            raise ModelArtifactManifestError(
+                f"Arquitetura exige attention_type=='{REQUIRED_ATTENTION_TYPE}'; "
+                f"recebido {self.attention_type!r}.",
+                reason="invalid_attention_type",
+            )
+        qk_norm = _require_bool(self.qk_norm, "qk_norm")
+        if not qk_norm:
+            raise ModelArtifactManifestError(
+                "Arquitetura de pré-treino exige QK-Norm habilitado (`qk_norm=True`).",
+                reason="qk_norm_required",
+            )
+        rope_enabled = _require_bool(self.rope_enabled, "rope_enabled")
+        if not rope_enabled:
+            raise ModelArtifactManifestError(
+                "Arquitetura de pré-treino exige RoPE habilitado (`rope_enabled=True`).",
+                reason="rope_required",
+            )
+        mup_enabled = _require_bool(self.mup_enabled, "mup_enabled")
+        if not mup_enabled:
+            raise ModelArtifactManifestError(
+                "Arquitetura de pré-treino exige parametrização μP habilitada (`mup_enabled=True`).",
+                reason="mup_required",
+            )
+        rope_theta = _require_finite_pos_float(self.rope_theta, "rope_theta")
+        d_model = _require_strict_pos_int(self.d_model, "d_model")
+        n_layers = _require_strict_pos_int(self.n_layers, "n_layers")
+        n_heads = _require_strict_pos_int(self.n_heads, "n_heads")
+        n_kv_heads = _require_strict_pos_int(self.n_kv_heads, "n_kv_heads")
+        if d_model % n_heads != 0:
+            raise ModelArtifactManifestError(
+                f"d_model ({d_model}) deve ser divisível por n_heads ({n_heads}).",
+                reason="invalid_head_dim",
+            )
+        if n_heads % n_kv_heads != 0 or n_kv_heads >= n_heads:
+            raise ModelArtifactManifestError(
+                f"GQA exige n_heads ({n_heads}) múltiplo estrito de n_kv_heads ({n_kv_heads}) "
+                "com n_kv_heads < n_heads.",
+                reason="invalid_gqa_heads",
+            )
+        ffn_hidden_dim = _require_strict_pos_int(self.ffn_hidden_dim, "ffn_hidden_dim")
+        vocab_size = _require_strict_pos_int(self.vocab_size, "vocab_size")
+        max_seq_len = _require_strict_pos_int(self.max_seq_len, "max_seq_len")
+        total_params = _require_strict_pos_int(self.total_params, "total_params")
+        active_params = _require_strict_pos_int(self.active_params, "active_params")
+        if active_params > total_params:
+            raise ModelArtifactManifestError(
+                f"active_params ({active_params}) não pode exceder total_params ({total_params}).",
+                reason="active_params_exceeds_total",
+            )
+        return {
+            "active_params": active_params,
+            "attention_type": REQUIRED_ATTENTION_TYPE,
+            "d_model": d_model,
+            "ffn_hidden_dim": ffn_hidden_dim,
+            "max_seq_len": max_seq_len,
+            "mup_enabled": mup_enabled,
+            "n_heads": n_heads,
+            "n_kv_heads": n_kv_heads,
+            "n_layers": n_layers,
+            "qk_norm": qk_norm,
+            "rope_enabled": rope_enabled,
+            "rope_theta": round(rope_theta, 6),
+            "total_params": total_params,
+            "vocab_size": vocab_size,
+        }
+
+
+@dataclass(frozen=True)
+class QatProfileMetadata:
+    """Perfil verificável de quantização QAT 1.58-bit / BitLLM do artefato."""
+
+    scheme: str
+    weight_bits: float
+    quantization_levels: tuple[int, ...]
+    absmean_scaling: bool
+    quantized_layer_count: int
+    quantized_params: int
+    export_digest: str
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed e serializa o perfil QAT 1.58-bit/BitLLM."""
+        if not isinstance(self.scheme, str) or self.scheme.strip() not in ALLOWED_QAT_SCHEMES:
+            raise ModelArtifactManifestError(
+                f"Perfil QAT exige scheme em {sorted(ALLOWED_QAT_SCHEMES)}; "
+                f"recebido {self.scheme!r}.",
+                reason="invalid_qat_scheme",
+            )
+        weight_bits = _require_finite_pos_float(self.weight_bits, "weight_bits")
+        if not (1.5 <= weight_bits <= 1.65):
+            raise ModelArtifactManifestError(
+                f"Perfil QAT ternário 1.58-bit exige weight_bits em [1.5, 1.65]; "
+                f"recebido {weight_bits!r}.",
+                reason="invalid_qat_weight_bits",
+            )
+        if tuple(self.quantization_levels) != REQUIRED_QAT_TERNARY_LEVELS:
+            raise ModelArtifactManifestError(
+                f"Perfil QAT 1.58-bit exige quantization_levels=={REQUIRED_QAT_TERNARY_LEVELS}; "
+                f"recebido {self.quantization_levels!r}.",
+                reason="invalid_qat_quantization_levels",
+            )
+        absmean = _require_bool(self.absmean_scaling, "absmean_scaling")
+        if not absmean:
+            raise ModelArtifactManifestError(
+                "Perfil QAT BitLLM exige absmean_scaling=True.",
+                reason="qat_absmean_scaling_required",
+            )
+        quantized_layer_count = _require_strict_pos_int(
+            self.quantized_layer_count, "quantized_layer_count"
+        )
+        quantized_params = _require_strict_pos_int(self.quantized_params, "quantized_params")
+        export_digest = _require_non_zero_hex(self.export_digest, "export_digest", length=64)
+        return {
+            "absmean_scaling": absmean,
+            "export_digest": export_digest,
+            "quantization_levels": list(REQUIRED_QAT_TERNARY_LEVELS),
+            "quantized_layer_count": quantized_layer_count,
+            "quantized_params": quantized_params,
+            "scheme": self.scheme.strip(),
+            "weight_bits": round(weight_bits, 4),
+        }
+
+
+@dataclass(frozen=True)
+class ArtifactProvenanceBlock:
+    """Bloco criptográfico de assinatura e proveniência Ed25519 do `ModelArtifactManifest`."""
+
+    algorithm: str
+    signer_id: str
+    signer_pubkey_hex: str
+    signature_hex: str
+    signed_at: int
+    manifest_digest: str
+    signature_domain: str = MODEL_ARTIFACT_SIGNATURE_DOMAIN.decode("ascii").rstrip("\x00")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida estruturalmente e serializa o bloco de assinatura/proveniência."""
+        if self.algorithm != MODEL_ARTIFACT_SIGNATURE_ALGORITHM:
+            raise ModelArtifactManifestError(
+                f"Algoritmo de assinatura inválido: esperado '{MODEL_ARTIFACT_SIGNATURE_ALGORITHM}', "
+                f"recebido {self.algorithm!r}.",
+                reason="invalid_signature_algorithm",
+            )
+        signer_id = _require_non_empty_exact_identifier(self.signer_id, "signer_id")
+        signer_pubkey_hex = _require_non_zero_hex(
+            self.signer_pubkey_hex, "signer_pubkey_hex", length=64
+        )
+        signature_hex = _require_non_zero_hex(self.signature_hex, "signature_hex", length=128)
+        signed_at = _require_strict_pos_int(self.signed_at, "signed_at")
+        manifest_digest = _require_non_zero_hex(self.manifest_digest, "manifest_digest", length=64)
+        expected_domain = MODEL_ARTIFACT_SIGNATURE_DOMAIN.decode("ascii").rstrip("\x00")
+        if self.signature_domain != expected_domain:
+            raise ModelArtifactManifestError(
+                f"Domínio de assinatura inválido: esperado {expected_domain!r}, "
+                f"recebido {self.signature_domain!r}.",
+                reason="invalid_signature_domain",
+            )
+        return {
+            "algorithm": self.algorithm,
+            "manifest_digest": manifest_digest,
+            "signature_domain": self.signature_domain,
+            "signature_hex": signature_hex,
+            "signed_at": signed_at,
+            "signer_id": signer_id,
+            "signer_pubkey_hex": signer_pubkey_hex,
+        }
+
+
+@dataclass(frozen=True)
+class ModelArtifactManifest:
+    """Contrato imutável e assinado de artefato de pré-treino integrado ao `ModelRegistry`."""
+
+    model_id: str
+    model_version: str
+    scale_tier: str
+    architecture: PretrainingArchitectureMetadata
+    qat_profile: QatProfileMetadata
+    weights_sha256: str
+    dataset_manifest_blake3: str
+    mup_coordinate_digest: str
+    shard_report_digest: str
+    arch_contract_digest: str
+    seed: int
+    provenance: ArtifactProvenanceBlock | None = None
+    schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
+
+    def canonical_unsigned_payload(self) -> dict[str, Any]:
+        """Valida e serializa a carga canônica determinística sem o bloco de assinatura."""
+        if self.schema_version != MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION:
+            raise ModelArtifactManifestError(
+                f"schema_version incompatível: esperado '{MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION}', "
+                f"recebido {self.schema_version!r}.",
+                reason="invalid_schema_version",
+            )
+        model_id = _require_non_empty_exact_identifier(self.model_id, "model_id")
+        model_version = _require_non_empty_exact_identifier(self.model_version, "model_version")
+        tier_str = (
+            self.scale_tier.value
+            if isinstance(self.scale_tier, PretrainingScaleTier)
+            else str(self.scale_tier).strip()
+        )
+        if tier_str not in ALLOWED_PRETRAINING_SCALE_TIERS:
+            raise ModelArtifactManifestError(
+                f"scale_tier deve estar em {sorted(ALLOWED_PRETRAINING_SCALE_TIERS)}; "
+                f"recebido {self.scale_tier!r}.",
+                reason="invalid_scale_tier",
+            )
+        if not isinstance(self.architecture, PretrainingArchitectureMetadata):
+            raise ModelArtifactManifestError(
+                "architecture deve ser instância válida de PretrainingArchitectureMetadata.",
+                reason="invalid_architecture_metadata",
+            )
+        if not isinstance(self.qat_profile, QatProfileMetadata):
+            raise ModelArtifactManifestError(
+                "qat_profile deve ser instância válida de QatProfileMetadata.",
+                reason="invalid_qat_profile",
+            )
+        weights_sha256 = _require_non_zero_hex(self.weights_sha256, "weights_sha256", length=64)
+        dataset_manifest_blake3 = _require_non_zero_hex(
+            self.dataset_manifest_blake3, "dataset_manifest_blake3", length=64
+        )
+        mup_coordinate_digest = _require_non_zero_hex(
+            self.mup_coordinate_digest, "mup_coordinate_digest", length=64
+        )
+        shard_report_digest = _require_non_zero_hex(
+            self.shard_report_digest, "shard_report_digest", length=64
+        )
+        arch_contract_digest = _require_non_zero_hex(
+            self.arch_contract_digest, "arch_contract_digest", length=64
+        )
+        seed = _require_strict_non_neg_int(self.seed, "seed")
+        return {
+            "arch_contract_digest": arch_contract_digest,
+            "architecture": self.architecture.to_canonical_dict(),
+            "dataset_manifest_blake3": dataset_manifest_blake3,
+            "model_id": model_id,
+            "model_version": model_version,
+            "mup_coordinate_digest": mup_coordinate_digest,
+            "qat_profile": self.qat_profile.to_canonical_dict(),
+            "scale_tier": tier_str,
+            "schema_version": self.schema_version,
+            "seed": seed,
+            "shard_report_digest": shard_report_digest,
+            "weights_sha256": weights_sha256,
+        }
+
+    def compute_manifest_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico da carga não assinada do manifesto."""
+        return sha256_canonical(self.canonical_unsigned_payload())
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o manifesto completo (incluindo proveniência quando presente)."""
+        payload = self.canonical_unsigned_payload()
+        payload["provenance"] = (
+            self.provenance.to_canonical_dict() if self.provenance is not None else None
+        )
+        return payload
+
+
+def _signing_message(manifest: ModelArtifactManifest) -> tuple[bytes, str]:
+    unsigned = manifest.canonical_unsigned_payload()
+    digest = sha256_canonical(unsigned)
+    message = MODEL_ARTIFACT_SIGNATURE_DOMAIN + canonical_json_bytes(unsigned)
+    return message, digest
+
+
+def sign_model_artifact_manifest(
+    manifest: ModelArtifactManifest,
+    *,
+    private_key_hex: str,
+    signer_id: str,
+    signed_at: int | None = None,
+) -> ModelArtifactManifest:
+    """Assina um `ModelArtifactManifest` com chave privada Ed25519 e retorna nova instância imutável."""
+    if not isinstance(manifest, ModelArtifactManifest):
+        raise ModelArtifactManifestError(
+            "sign_model_artifact_manifest exige instância válida de ModelArtifactManifest.",
+            reason="invalid_model_artifact_manifest",
+        )
+    clean_priv = _require_non_zero_hex(private_key_hex, "private_key_hex", length=64)
+    clean_signer = _require_non_empty_exact_identifier(signer_id, "signer_id")
+    effective_signed_at = int(time.time()) if signed_at is None else signed_at
+    _require_strict_pos_int(effective_signed_at, "signed_at")
+
+    message, manifest_digest = _signing_message(manifest)
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(clean_priv))
+    pub_hex = pubkey_hex_from_private_hex(clean_priv)
+    signature_hex = priv_key.sign(message).hex()
+
+    provenance = ArtifactProvenanceBlock(
+        algorithm=MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+        signer_id=clean_signer,
+        signer_pubkey_hex=pub_hex,
+        signature_hex=signature_hex,
+        signed_at=effective_signed_at,
+        manifest_digest=manifest_digest,
+    )
+    return replace(manifest, provenance=provenance)
+
+
+def verify_model_artifact_manifest(
+    manifest: ModelArtifactManifest,
+    *,
+    key_registry: EvaluatorKeyRegistry | None = None,
+    trusted_pubkeys: Iterable[str] | None = None,
+    expected_weights_sha256: str | None = None,
+    weights_bytes: bytes | None = None,
+    require_signature: bool = True,
+) -> str:
+    """Verifica em modo fail-closed (`INV-ARKHE-09`) a estrutura, integridade e assinatura do manifesto.
+
+    Retorna o `manifest_digest` SHA-256 canônico quando todas as verificações passam.
+    """
+    if not isinstance(manifest, ModelArtifactManifest):
+        raise ModelArtifactManifestError(
+            "Manifesto deve ser instância válida de ModelArtifactManifest.",
+            reason="invalid_model_artifact_manifest",
+        )
+
+    message, computed_digest = _signing_message(manifest)
+    normalized_weights = manifest.weights_sha256.strip().lower()
+
+    if expected_weights_sha256 is not None:
+        expected_norm = _require_non_zero_hex(
+            expected_weights_sha256, "expected_weights_sha256", length=64
+        )
+        if normalized_weights != expected_norm:
+            raise ModelArtifactManifestError(
+                f"weights_sha256 do manifesto ({normalized_weights}) diverge do esperado "
+                f"({expected_norm}).",
+                reason="weights_sha256_mismatch",
+            )
+
+    if weights_bytes is not None:
+        actual_weights_sha256 = compute_weights_sha256(weights_bytes)
+        if actual_weights_sha256 != normalized_weights:
+            raise ModelArtifactManifestError(
+                f"SHA-256 dos bytes de pesos ({actual_weights_sha256}) diverge de "
+                f"manifest.weights_sha256 ({normalized_weights}).",
+                reason="weights_sha256_integrity_mismatch",
+            )
+
+    if not require_signature:
+        return computed_digest
+
+    if manifest.provenance is None or not isinstance(manifest.provenance, ArtifactProvenanceBlock):
+        raise ModelArtifactManifestError(
+            "INV-ARKHE-09: ModelArtifactManifest sem bloco de assinatura/proveniência.",
+            reason="missing_manifest_signature",
+        )
+
+    prov_dict = manifest.provenance.to_canonical_dict()
+    if prov_dict["manifest_digest"] != computed_digest:
+        raise ModelArtifactManifestError(
+            "manifest_digest no bloco de proveniência diverge do digest canônico do manifesto.",
+            reason="manifest_digest_mismatch",
+        )
+
+    signer_pub = prov_dict["signer_pubkey_hex"]
+    if key_registry is None and trusted_pubkeys is None:
+        raise ModelArtifactManifestError(
+            "Verificação fail-closed exige key_registry ou trusted_pubkeys explícitos.",
+            reason="missing_trust_root",
+        )
+
+    if key_registry is not None:
+        if not key_registry.is_trusted(signer_pub):
+            raise ModelArtifactManifestError(
+                f"Chave pública do signatário ({signer_pub}) não confiável ou revogada no registro.",
+                reason="untrusted_or_revoked_signer_key",
+            )
+    if trusted_pubkeys is not None:
+        allowed = {pk.strip().lower() for pk in trusted_pubkeys}
+        if signer_pub not in allowed:
+            raise ModelArtifactManifestError(
+                f"Chave pública do signatário ({signer_pub}) ausente em trusted_pubkeys.",
+                reason="untrusted_signer_key",
+            )
+
+    try:
+        pub_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(signer_pub))
+        pub_key.verify(bytes.fromhex(prov_dict["signature_hex"]), message)
+    except (ValueError, InvalidSignature) as exc:
+        raise ModelArtifactManifestError(
+            f"Assinatura Ed25519 inválida para ModelArtifactManifest: {exc}",
+            reason="invalid_manifest_signature",
+        ) from exc
+
+    return computed_digest
+
+
+@dataclass(frozen=True)
+class ModelPinRecord:
+    """Registro imutável de pinagem de um `ModelArtifactManifest` no `ModelRegistry`."""
+
+    model_id: str
+    model_version: str
+    scale_tier: str
+    weights_sha256: str
+    manifest_digest: str
+    pinned_at: int
+    pinned_by: str
+
+
+@dataclass(frozen=True)
+class ModelPromotionRecord:
+    """Registro auditável e fail-closed de promoção após aprovação do `PretrainingPromotionGate`."""
+
+    model_id: str
+    model_version: str
+    scale_tier: str
+    weights_sha256: str
+    manifest_digest: str
+    promotion_decision_digest: str
+    promoted_at: int
+    promoted_by: str
+    global_agi_validated: bool = False
+
+
+@dataclass(frozen=True)
+class ResolvedModelArtifact:
+    """Artefato resolvido pelo `ModelRegistry`: exclusivamente pinado, promovido e íntegro."""
+
+    manifest: ModelArtifactManifest
+    pin_record: ModelPinRecord
+    promotion_record: ModelPromotionRecord
+    weights_sha256: str
+    manifest_digest: str
+    verified: bool = True
+
+
+@runtime_checkable
+class ModelRegistryLifecycleAdapter(Protocol):
+    """Interface canônica do adaptador de ciclo de vida `pin / promote / resolve` do `ModelRegistry`."""
+
+    def pin(
+        self,
+        manifest: ModelArtifactManifest,
+        *,
+        actor_id: str,
+        weights_bytes: bytes | None = None,
+        now: int | None = None,
+    ) -> ModelPinRecord:
+        """Fixa um `ModelArtifactManifest` assinado e verifica `weights_sha256` em modo fail-closed."""
+        ...
+
+    def promote(
+        self,
+        model_id: str,
+        *,
+        promotion_bundle: PretrainingPromotionBundle,
+        actor_id: str,
+        weights_bytes: bytes | None = None,
+        expected_manifest: ModelArtifactManifest | None = None,
+        gate_kwargs: Mapping[str, Any] | None = None,
+        now: int | None = None,
+    ) -> ModelPromotionRecord:
+        """Promove um modelo previamente pinado somente após aprovação fail-closed do `PretrainingPromotionGate`."""
+        ...
+
+    def resolve(
+        self,
+        model_id: str | None = None,
+        *,
+        expected_weights_sha256: str | None = None,
+        weights_bytes: bytes | None = None,
+    ) -> ResolvedModelArtifact:
+        """Resolve exclusivamente o modelo promovido e pinado com assinatura e `weights_sha256` verificados."""
+        ...
+
+
+__all__ = [
+    "ALLOWED_PRETRAINING_SCALE_TIERS",
+    "ALLOWED_QAT_SCHEMES",
+    "FORBIDDEN_MUTABLE_MODEL_ALIASES",
+    "MODEL_ARTIFACT_INVARIANT",
+    "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
+    "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
+    "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
+    "REQUIRED_ATTENTION_TYPE",
+    "REQUIRED_QAT_TERNARY_LEVELS",
+    "ArtifactProvenanceBlock",
+    "ModelArtifactManifest",
+    "ModelArtifactManifestError",
+    "ModelPinRecord",
+    "ModelPromotionRecord",
+    "ModelRegistryLifecycleAdapter",
+    "ModelRegistryLifecycleError",
+    "PretrainingArchitectureMetadata",
+    "PretrainingScaleTier",
+    "QatProfileMetadata",
+    "ResolvedModelArtifact",
+    "compute_weights_sha256",
+    "is_mutable_model_alias",
+    "sign_model_artifact_manifest",
+    "verify_model_artifact_manifest",
+]

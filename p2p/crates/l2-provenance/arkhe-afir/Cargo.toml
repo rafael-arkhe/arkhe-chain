@@ -18,4 +18,4 @@ thiserror.workspace = true
 [dev-dependencies]
 arkhe-agi-invariant-plane = { workspace = true }
 arkhe-cognition-sdk = { path = "../../../../cognition/arkhe-cognition-sdk" }
-fips204.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-65", "sign", "legacy-fips204-context-audit"] }

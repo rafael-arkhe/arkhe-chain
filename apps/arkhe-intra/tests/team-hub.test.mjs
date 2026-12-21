@@ -19,7 +19,12 @@ const { accounts } = await import('../lib/auth.mjs');
 const { createDocument, challenge, transition, exportDocument } = await import('../lib/documents.mjs');
 const { verifyBundle } = await import('../public/offline/verify.mjs');
 const { digest } = await import('../lib/crypto.mjs');
-const { buildInviteRegistrationLink, extractInviteTokenFromHash } = await import('../lib/client.ts');
+const {
+  buildInviteRegistrationLink,
+  extractInviteTokenFromHash,
+  parseBulkInviteInput,
+  formatIssuedInvitesBulkCopy,
+} = await import('../lib/client.ts');
 
 const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
 const ownerKey = readFileSync(join(dataDir, 'owner.private.pem'));
@@ -332,4 +337,91 @@ test('invite registration link helpers use #token= hash fragment and never query
   assert.equal(extractInviteTokenFromHash('#token=%E0%A4%A'), null);
   assert.equal(buildInviteRegistrationLink('http://127.0.0.1:3003', '   '), '');
   assert.equal(buildInviteRegistrationLink('', 'tok-only'), '/registro#token=tok-only');
+});
+
+test('parseBulkInviteInput parses comma/semicolon/newline lists, CSV headers, roles, deduplication, and 50-item limit', () => {
+  // Mixed comma + newline + semicolon role override (acceptance criterion example)
+  const mixed = parseBulkInviteInput(
+    'ana@corp.com, bruno@corp.com\ncarla@corp.com;reviewer',
+    'author',
+  );
+  assert.deepEqual(mixed, {
+    rows: [
+      { email: 'ana@corp.com', role: 'author' },
+      { email: 'bruno@corp.com', role: 'author' },
+      { email: 'carla@corp.com', role: 'reviewer' },
+    ],
+    duplicates: 0,
+    invalid: [],
+    truncated: 0,
+  });
+
+  // CSV with header, quoted values, BOM, case-insensitive deduplication, and invalid entries
+  const csv = parseBulkInviteInput(
+    '\uFEFFemail,role\n"ANA@corp.com","author"\nbruno@corp.com,reviewer\nana@corp.com,reviewer\nowner-attempt@corp.com,owner\ninvalid-entry\ncarla@corp.com,\n',
+    'reviewer',
+  );
+  assert.deepEqual(csv, {
+    rows: [
+      { email: 'ana@corp.com', role: 'author' },
+      { email: 'bruno@corp.com', role: 'reviewer' },
+      { email: 'carla@corp.com', role: 'reviewer' },
+    ],
+    duplicates: 1,
+    invalid: ['owner-attempt@corp.com,owner', 'invalid-entry'],
+    truncated: 0,
+  });
+
+  // Semicolon CSV with Portuguese header and role aliases
+  const ptCsv = parseBulkInviteInput(
+    'E-mail;Papel\njoao@corp.com;autoria\nmaria@corp.com;revisão\npedro@corp.com',
+    'reviewer',
+  );
+  assert.deepEqual(ptCsv.rows, [
+    { email: 'joao@corp.com', role: 'author' },
+    { email: 'maria@corp.com', role: 'reviewer' },
+    { email: 'pedro@corp.com', role: 'reviewer' },
+  ]);
+  assert.equal(ptCsv.invalid.length, 0);
+
+  // Semicolon-separated list of multiple emails on the same line
+  const semiEmails = parseBulkInviteInput('a@corp.com; b@corp.com; A@corp.com', 'reviewer');
+  assert.deepEqual(semiEmails.rows, [
+    { email: 'a@corp.com', role: 'reviewer' },
+    { email: 'b@corp.com', role: 'reviewer' },
+  ]);
+  assert.equal(semiEmails.duplicates, 1);
+
+  // Controlled truncation at default 50-item limit (duplicates counted separately from truncated)
+  const manyLines = Array.from({ length: 55 }, (_, i) => `user${i + 1}@corp.com`);
+  manyLines.push('USER1@corp.com');
+  const capped = parseBulkInviteInput(manyLines.join('\n'), 'author');
+  assert.equal(capped.rows.length, 50);
+  assert.equal(capped.rows[0].email, 'user1@corp.com');
+  assert.equal(capped.rows[49].email, 'user50@corp.com');
+  assert.equal(capped.truncated, 5);
+  assert.equal(capped.duplicates, 1);
+  assert.equal(capped.invalid.length, 0);
+});
+
+test('formatIssuedInvitesBulkCopy formats safe #token= links without query strings', () => {
+  const formatted = formatIssuedInvitesBulkCopy('https://intra.arkhe.test/', [
+    { email: 'ana@corp.com', token: 'tok+1/2=3' },
+    { email: 'bruno@corp.com', token: 'tok_second' },
+    { email: 'empty-token@corp.com', token: '   ' },
+    { email: '   ', token: 'orphan_token' },
+  ]);
+
+  const lines = formatted.split('\n');
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], 'ana@corp.com — https://intra.arkhe.test/registro#token=tok%2B1%2F2%3D3');
+  assert.equal(lines[1], 'bruno@corp.com — https://intra.arkhe.test/registro#token=tok_second');
+
+  for (const line of lines) {
+    const [, urlPart] = line.split(' — ');
+    const parsed = new URL(urlPart);
+    assert.equal(parsed.pathname, '/registro');
+    assert.equal(parsed.search, '');
+    assert.ok(parsed.hash.startsWith('#token='));
+  }
 });

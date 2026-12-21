@@ -382,12 +382,10 @@ mod tests {
 
     #[test]
     fn test_afir_rejects_legacy_empty_context_signature_without_fallback() {
-        use fips204::ml_dsa_65;
-        use fips204::traits::{SerDes, Signer as MlDsaSigner};
-
-        let (raw_pk, raw_sk) = ml_dsa_65::try_keygen().expect("FIPS 204 keygen");
+        let (raw_pk, raw_sk) =
+            arkhe_pqc_core::generate_ml_dsa_65_keypair().expect("FIPS 204 keygen");
         let signer_pubkey = MlDsa65PublicKey {
-            key_bytes: raw_pk.into_bytes().to_vec(),
+            key_bytes: raw_pk.to_bytes().to_vec(),
         };
         let trusted_keys = vec![signer_pubkey.clone()];
         let d1 = hash_blake3(b"in");
@@ -407,8 +405,8 @@ mod tests {
         )
         .unwrap();
         let raw_legacy_empty_sig = raw_sk
-            .try_sign(&payload, &[])
-            .expect("raw FIPS 204 empty-context signature");
+            .sign_deterministic_legacy_empty_context(&payload)
+            .expect("legacy FIPS 204 empty-context signature");
         let legacy_empty_sig = MlDsa65Signature {
             sig_bytes: raw_legacy_empty_sig.to_vec(),
         };

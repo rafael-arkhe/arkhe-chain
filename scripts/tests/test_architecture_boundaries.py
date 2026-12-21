@@ -56,7 +56,7 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 f"unmapped workspace entry in components: {member}",
             )
 
-        # Only the single unwired barrier -> world edge may carry releases_effect: True.
+        # Only the single mediated barrier -> world edge may carry releases_effect: True.
         releasing = [e for e in arch["edges"] if e.get("releases_effect") is True]
         self.assertEqual(
             releasing,
@@ -66,7 +66,7 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                     "to": "world",
                     "carries": "effect",
                     "releases_effect": True,
-                    "status": "unwired",
+                    "status": "mediated",
                 }
             ],
         )

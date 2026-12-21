@@ -1,9 +1,16 @@
 'use client';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
 import { api } from '@/lib/client';
-import { Empty, LoadingCards, Notice } from '@/components/ui';
+import {
+  DEFAULT_API_KEY_FILTERS,
+  filterApiKeys,
+  type ApiKeyEnvironmentFilter,
+  type ApiKeyFilterState,
+  type ApiKeyStatusFilter,
+} from '@/lib/api-keys-client.mjs';
+import { Empty, LoadingCards, Notice, SearchFilterField } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
 export type ApiKeyItem = {
@@ -105,10 +112,16 @@ export function ApiKeysTab() {
   const [rotateGraceSeconds, setRotateGraceSeconds] = useState<number>(
     DEFAULT_ROTATE_GRACE_SECONDS,
   );
+  const [filters, setFilters] = useState<ApiKeyFilterState>({ ...DEFAULT_API_KEY_FILTERS });
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const keys = keysQuery.data?.keys ?? [];
+  const filteredKeys = useMemo(() => filterApiKeys(keys, filters), [keys, filters]);
+
+  function clearFilters() {
+    setFilters({ ...DEFAULT_API_KEY_FILTERS });
+  }
 
   function openActionDialog(
     mode: PendingKeyAction['mode'],
@@ -499,76 +512,161 @@ export function ApiKeysTab() {
             </Empty>
           </div>
         ) : (
-          <div className="api-keys-table-wrap">
-            <table className="api-keys-table">
-              <thead>
-                <tr>
-                  <th>Nome</th>
-                  <th>Prefixo</th>
-                  <th>Assento</th>
-                  <th>Escopos</th>
-                  <th>Último uso</th>
-                  <th>Status</th>
-                  <th className="text-right">Ações</th>
-                </tr>
-              </thead>
-              <tbody>
-                {keys.map(item => {
-                  const isRevoked = item.status === 'revoked';
-                  return (
-                    <tr key={item.id} className={isRevoked ? 'is-revoked' : ''}>
-                      <td className="api-key-col-name">{item.name}</td>
-                      <td className="api-key-col-mono">{item.keyPrefix}...</td>
-                      <td className="api-key-col-mono">{item.seat}</td>
-                      <td>
-                        <div className="api-key-scope-list">
-                          {item.scopes.map(scope => (
-                            <span key={scope} className="api-key-scope-badge">
-                              {scope}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td className="api-key-col-muted">{formatRelativeUse(item.lastUsedAt)}</td>
-                      <td>
-                        <span className={`api-key-status-pill status-${item.status}`}>
-                          {statusLabel(item.status)}
-                        </span>
-                      </td>
-                      <td className="api-key-col-actions">
-                        {isRevoked ? (
-                          <button type="button" className="api-key-action-disabled" disabled>
-                            Revogada
-                          </button>
-                        ) : (
-                          <div className="api-key-actions-group">
-                            <button
-                              type="button"
-                              className="api-key-action-rotate"
-                              aria-haspopup="dialog"
-                              disabled={busy}
-                              onClick={event => openActionDialog('rotate', item, event.currentTarget)}
-                            >
-                              Rotacionar
-                            </button>
-                            <button
-                              type="button"
-                              className="api-key-action-revoke"
-                              aria-haspopup="dialog"
-                              disabled={busy}
-                              onClick={event => openActionDialog('revoke', item, event.currentTarget)}
-                            >
-                              Revogar
-                            </button>
-                          </div>
-                        )}
-                      </td>
+          <>
+            <div className="api-keys-toolbar" role="search" aria-label="Filtrar chaves de API">
+              <div className="api-keys-toolbar-controls">
+                <SearchFilterField
+                  id="api-keys-search"
+                  name="apiKeysSearch"
+                  className="api-keys-search"
+                  value={filters.query}
+                  onChange={query => setFilters(prev => ({ ...prev, query }))}
+                  placeholder="Buscar por nome, assento, prefixo ou escopo"
+                  ariaLabel="Buscar chaves de API"
+                  clearLabel="Limpar busca"
+                  searchIconSize={16}
+                  clearIconSize={15}
+                />
+                <label className="api-keys-filter-field">
+                  <span className="api-keys-filter-label">Ambiente</span>
+                  <select
+                    aria-label="Filtrar por ambiente"
+                    value={filters.environment}
+                    onChange={event =>
+                      setFilters(prev => ({
+                        ...prev,
+                        environment: event.target.value as ApiKeyEnvironmentFilter,
+                      }))
+                    }
+                  >
+                    <option value="all">Todos</option>
+                    <option value="live">Produção</option>
+                    <option value="test">Teste</option>
+                  </select>
+                </label>
+                <label className="api-keys-filter-field">
+                  <span className="api-keys-filter-label">Status</span>
+                  <select
+                    aria-label="Filtrar por status"
+                    value={filters.status}
+                    onChange={event => {
+                      const nextStatus = event.target.value as ApiKeyStatusFilter;
+                      setFilters(prev => ({
+                        ...prev,
+                        status: nextStatus,
+                        hideRevoked: nextStatus === 'revoked' ? false : prev.hideRevoked,
+                      }));
+                    }}
+                  >
+                    <option value="all">Todos</option>
+                    <option value="active">Ativa</option>
+                    <option value="rotating">Em rotação</option>
+                    <option value="revoked">Revogada</option>
+                  </select>
+                </label>
+                <label className="api-keys-toggle-check">
+                  <input
+                    type="checkbox"
+                    checked={filters.hideRevoked}
+                    onChange={event => {
+                      const nextHideRevoked = event.target.checked;
+                      setFilters(prev => ({
+                        ...prev,
+                        hideRevoked: nextHideRevoked,
+                        status: nextHideRevoked && prev.status === 'revoked' ? 'all' : prev.status,
+                      }));
+                    }}
+                  />
+                  <span>Ocultar revogadas</span>
+                </label>
+              </div>
+              <span className="api-keys-count" aria-live="polite">
+                Exibindo {filteredKeys.length} de {keys.length} {keys.length === 1 ? 'chave' : 'chaves'}
+              </span>
+            </div>
+
+            {filteredKeys.length === 0 ? (
+              <div className="api-keys-empty">
+                <Empty title="Nenhuma chave corresponde aos filtros">
+                  <p>Ajuste a busca, o ambiente ou o status selecionado para visualizar outras chaves de API.</p>
+                  <button type="button" className="button secondary" onClick={clearFilters}>
+                    Limpar filtros
+                  </button>
+                </Empty>
+              </div>
+            ) : (
+              <div className="api-keys-table-wrap">
+                <table className="api-keys-table">
+                  <thead>
+                    <tr>
+                      <th>Nome</th>
+                      <th>Prefixo</th>
+                      <th>Assento</th>
+                      <th>Escopos</th>
+                      <th>Último uso</th>
+                      <th>Status</th>
+                      <th className="text-right">Ações</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                  </thead>
+                  <tbody>
+                    {filteredKeys.map(item => {
+                      const isRevoked = item.status === 'revoked';
+                      return (
+                        <tr key={item.id} className={isRevoked ? 'is-revoked' : ''}>
+                          <td className="api-key-col-name">{item.name}</td>
+                          <td className="api-key-col-mono">{item.keyPrefix}...</td>
+                          <td className="api-key-col-mono">{item.seat}</td>
+                          <td>
+                            <div className="api-key-scope-list">
+                              {item.scopes.map(scope => (
+                                <span key={scope} className="api-key-scope-badge">
+                                  {scope}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="api-key-col-muted">{formatRelativeUse(item.lastUsedAt)}</td>
+                          <td>
+                            <span className={`api-key-status-pill status-${item.status}`}>
+                              {statusLabel(item.status)}
+                            </span>
+                          </td>
+                          <td className="api-key-col-actions">
+                            {isRevoked ? (
+                              <button type="button" className="api-key-action-disabled" disabled>
+                                Revogada
+                              </button>
+                            ) : (
+                              <div className="api-key-actions-group">
+                                <button
+                                  type="button"
+                                  className="api-key-action-rotate"
+                                  aria-haspopup="dialog"
+                                  disabled={busy}
+                                  onClick={event => openActionDialog('rotate', item, event.currentTarget)}
+                                >
+                                  Rotacionar
+                                </button>
+                                <button
+                                  type="button"
+                                  className="api-key-action-revoke"
+                                  aria-haspopup="dialog"
+                                  disabled={busy}
+                                  onClick={event => openActionDialog('revoke', item, event.currentTarget)}
+                                >
+                                  Revogar
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
         )}
       </section>
 

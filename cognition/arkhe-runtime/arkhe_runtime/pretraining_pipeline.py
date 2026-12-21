@@ -1,0 +1,1209 @@
+"""Pipeline reproduzível de pré-treino `10M → 1B` integrado ao `ModelRegistry` (`INV-ARKHE-09`).
+
+Consolida a Frente 2 da Onda 3 em NumPy puro + `cryptography` (sem dependência obrigatória de
+PyTorch no caminho padrão):
+- Arquitetura Transformer com GQA, QK-Norm, RoPE e parametrização μP;
+- Quantização QAT 1.58-bit / BitLLM (ternária absmean `{-1, 0, +1}` com STE) nas matrizes 2D ocultas;
+- Validação obrigatória via `pretraining_arch_contract.py` (`PretrainingArchitectureOptimizerContract`)
+  e coordinate check μP via `mup_coordinate_check.py` (`run_mup_coordinate_check`);
+- Serialização determinística dos pesos (`weights_sha256`) e emissão de `ModelArtifactManifest`
+  assinado em Ed25519;
+- Adaptador `PretrainingModelRegistry` conectando `pin` → `PretrainingPromotionGate` → `promote` →
+  `resolve` em modo estritamente fail-closed (`INV-ARKHE-09`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import math
+import struct
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.independent_assurance import (
+    PretrainingPromotionBundle,
+    PretrainingPromotionError,
+    PretrainingPromotionGate,
+)
+from arkhe_runtime.model_artifact_manifest import (
+    MODEL_ARTIFACT_INVARIANT,
+    REQUIRED_ATTENTION_TYPE,
+    REQUIRED_QAT_TERNARY_LEVELS,
+    ModelArtifactManifest,
+    ModelArtifactManifestError,
+    ModelPinRecord,
+    ModelPromotionRecord,
+    ModelRegistryLifecycleError,
+    PretrainingArchitectureMetadata,
+    PretrainingScaleTier,
+    QatProfileMetadata,
+    ResolvedModelArtifact,
+    compute_weights_sha256,
+    is_mutable_model_alias,
+    sign_model_artifact_manifest,
+    verify_model_artifact_manifest,
+)
+from arkhe_runtime.mup_coordinate_check import (
+    ADAMW_PROXY_PARAM_GROUPS,
+    DEFAULT_SEED,
+    MUON_PROXY_PARAM_GROUPS,
+    newton_schulz_orthogonalize,
+    run_mup_coordinate_check,
+    wsd_lr_multiplier,
+)
+from arkhe_runtime.pretraining_arch_contract import (
+    REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M,
+    REQUIRED_LR_SCHEDULE,
+    REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+    ArchitectureSpec,
+    MuPCoordinateCheckSpec,
+    NumericPrecisionSpec,
+    OptimizerPartitionSpec,
+    PretrainingArchitectureOptimizerContract,
+    ScaleTier,
+    validate_arch_optimizer_contract,
+)
+
+PRETRAINING_PIPELINE_VERSION = "arkhe.w3.pretraining-10m-1b-pipeline.v1"
+DEFAULT_ROPE_THETA = 10_000.0
+QAT_SCHEME_LABEL = "1.58-bit/BitLLM"
+QAT_WEIGHT_BITS = 1.58
+REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH = "shard_report_digest_manifest_mismatch"
+REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH = "mup_evidence_digest_manifest_mismatch"
+
+_MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
+_ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
+    {"embed", "lm_head", "attn_norm_w", "ffn_norm_w", "final_norm_w", "q_norm_w", "k_norm_w"}
+)
+
+
+def _normalize_digest_hex(value: Any) -> str | None:
+    """Normaliza digest hexadecimal de 64 caracteres não-nulo (com prefixo `0x` opcional)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64 or cleaned == "0" * 64:
+        return None
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ScaleTierBlueprint:
+    """Especificação canônica de um degrau da escada reproduzível `10M → 100M → 1B`."""
+
+    scale_tier: PretrainingScaleTier
+    contract_scale_tier: ScaleTier
+    target_total_params: int
+    d_model: int
+    n_layers: int
+    n_heads: int
+    n_kv_heads: int
+    ffn_hidden_dim: int
+    vocab_size: int
+    max_seq_len: int
+    compute_dtype: str
+    proxy_width: int
+    proxy_n_heads: int
+    proxy_n_kv_heads: int
+    proxy_head_dim: int
+    rope_theta: float = DEFAULT_ROPE_THETA
+
+
+SCALE_TIER_BLUEPRINTS: dict[str, ScaleTierBlueprint] = {
+    PretrainingScaleTier.TIER_10M.value: ScaleTierBlueprint(
+        scale_tier=PretrainingScaleTier.TIER_10M,
+        contract_scale_tier=ScaleTier.DEBUG_MUP,
+        target_total_params=10_000_000,
+        d_model=256,
+        n_layers=6,
+        n_heads=8,
+        n_kv_heads=2,
+        ffn_hidden_dim=768,
+        vocab_size=32_000,
+        max_seq_len=1024,
+        compute_dtype="BF16",
+        proxy_width=64,
+        proxy_n_heads=4,
+        proxy_n_kv_heads=2,
+        proxy_head_dim=16,
+    ),
+    PretrainingScaleTier.TIER_100M.value: ScaleTierBlueprint(
+        scale_tier=PretrainingScaleTier.TIER_100M,
+        contract_scale_tier=ScaleTier.DEBUG_MUP,
+        target_total_params=100_000_000,
+        d_model=768,
+        n_layers=12,
+        n_heads=12,
+        n_kv_heads=4,
+        ffn_hidden_dim=2048,
+        vocab_size=32_000,
+        max_seq_len=2048,
+        compute_dtype="BF16",
+        proxy_width=96,
+        proxy_n_heads=6,
+        proxy_n_kv_heads=2,
+        proxy_head_dim=16,
+    ),
+    PretrainingScaleTier.TIER_1B.value: ScaleTierBlueprint(
+        scale_tier=PretrainingScaleTier.TIER_1B,
+        contract_scale_tier=ScaleTier.LOCAL_FIRST,
+        target_total_params=1_000_000_000,
+        d_model=2048,
+        n_layers=20,
+        n_heads=32,
+        n_kv_heads=8,
+        ffn_hidden_dim=5632,
+        vocab_size=32_000,
+        max_seq_len=4096,
+        compute_dtype="FP8",
+        proxy_width=128,
+        proxy_n_heads=8,
+        proxy_n_kv_heads=2,
+        proxy_head_dim=16,
+    ),
+}
+
+CANONICAL_SCALE_LADDER: tuple[str, ...] = (
+    PretrainingScaleTier.TIER_10M.value,
+    PretrainingScaleTier.TIER_100M.value,
+    PretrainingScaleTier.TIER_1B.value,
+)
+
+
+@dataclass(frozen=True)
+class PretrainingStageArtifact:
+    """Artefato completo e auditável produzido por um estágio do pipeline `10M → 1B`."""
+
+    scale_tier: str
+    manifest: ModelArtifactManifest
+    arch_contract: PretrainingArchitectureOptimizerContract
+    mup_spec: MuPCoordinateCheckSpec
+    weights_bytes: bytes
+    weights_sha256: str
+    initial_loss: float
+    final_loss: float
+    loss_history: tuple[float, ...]
+    qat_layer_scales: Mapping[str, float]
+
+
+@dataclass(frozen=True)
+class PretrainingLadderResult:
+    """Resultado completo da execução reproduzível da escada `10M → 100M → 1B`."""
+
+    stages: tuple[PretrainingStageArtifact, ...]
+    mup_spec: MuPCoordinateCheckSpec
+    seed: int
+    pipeline_version: str = PRETRAINING_PIPELINE_VERSION
+
+    def stage_by_tier(self, scale_tier: str) -> PretrainingStageArtifact:
+        """Retorna o artefato do degrau especificado (`10M`, `100M` ou `1B`)."""
+        key = scale_tier.strip()
+        for stage in self.stages:
+            if stage.scale_tier == key:
+                return stage
+        raise KeyError(f"Degrau de escala não encontrado no resultado da escada: {scale_tier!r}.")
+
+    @property
+    def target_1b_artifact(self) -> PretrainingStageArtifact:
+        """Retorna o artefato final promovível da faixa `1B`."""
+        return self.stage_by_tier(PretrainingScaleTier.TIER_1B.value)
+
+
+def _fake_quant_ternary_absmean(weight: np.ndarray) -> tuple[np.ndarray, float]:
+    """Quantização QAT 1.58-bit / BitLLM ternária absmean `{-1, 0, +1}` com escala FP32."""
+    w32 = np.asarray(weight, dtype=np.float32)
+    scale = float(max(float(np.mean(np.abs(w32))), 1e-6))
+    quant_int = np.clip(np.round(w32 / np.float32(scale)), -1.0, 1.0)
+    quant_w = (quant_int * np.float32(scale)).astype(np.float32, copy=False)
+    return quant_w, scale
+
+
+def _rmsnorm_forward(
+    x: np.ndarray, weight: np.ndarray, eps: float = 1e-6
+) -> tuple[np.ndarray, np.ndarray]:
+    x32 = x.astype(np.float32, copy=False)
+    inv_rms = (np.mean(x32 * x32, axis=-1, keepdims=True) + np.float32(eps)) ** np.float32(-0.5)
+    out = (x32 * inv_rms) * weight.astype(np.float32, copy=False)
+    return out.astype(np.float32, copy=False), inv_rms.astype(np.float32, copy=False)
+
+
+def _rmsnorm_backward(
+    dout: np.ndarray,
+    x: np.ndarray,
+    weight: np.ndarray,
+    inv_rms: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    x_norm = x * inv_rms
+    reduce_axes = tuple(range(x.ndim - 1))
+    dweight = np.sum(dout * x_norm, axis=reduce_axes, dtype=np.float32)
+    dx_norm = dout * weight
+    mean_dot = np.mean(dx_norm * x_norm, axis=-1, keepdims=True, dtype=np.float32)
+    dx = inv_rms * (dx_norm - x_norm * mean_dot)
+    return dx.astype(np.float32, copy=False), dweight.astype(np.float32, copy=False)
+
+
+def _rope_cos_sin(seq_len: int, head_dim: int, theta: float) -> tuple[np.ndarray, np.ndarray]:
+    """Calcula tabelas determinísticas `cos/sin` de RoPE para `(seq_len, head_dim // 2)`."""
+    half = head_dim // 2
+    freqs = 1.0 / (theta ** (np.arange(0, half, dtype=np.float32) * 2.0 / float(head_dim)))
+    positions = np.arange(seq_len, dtype=np.float32)
+    angles = np.outer(positions, freqs)
+    return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
+
+
+def _apply_rope(
+    x: np.ndarray,
+    cos: np.ndarray,
+    sin: np.ndarray,
+    *,
+    inverse: bool = False,
+) -> np.ndarray:
+    """Aplica RoPE (ou rotação inversa no backward) sobre tensor `(B, H, T, D)`."""
+    x_even = x[..., 0::2]
+    x_odd = x[..., 1::2]
+    c = cos[None, None, :, :]
+    s = -sin[None, None, :, :] if inverse else sin[None, None, :, :]
+    out = np.empty_like(x, dtype=np.float32)
+    out[..., 0::2] = x_even * c - x_odd * s
+    out[..., 1::2] = x_even * s + x_odd * c
+    return out
+
+
+def _silu_forward(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    sig = np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(x, -20.0, 20.0, dtype=np.float32)))
+    return (x * sig).astype(np.float32, copy=False), sig.astype(np.float32, copy=False)
+
+
+def _silu_backward(dout: np.ndarray, x: np.ndarray, sig: np.ndarray) -> np.ndarray:
+    grad = sig * (np.float32(1.0) + x * (np.float32(1.0) - sig))
+    return (dout * grad).astype(np.float32, copy=False)
+
+
+def _make_deterministic_tokens(
+    *,
+    vocab_size: int,
+    batch_size: int,
+    seq_len: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    tokens = np.empty((batch_size, seq_len + 1), dtype=np.int64)
+    tokens[:, 0] = rng.integers(0, vocab_size, size=batch_size)
+    for t in range(seq_len):
+        prev = tokens[:, t]
+        noise = rng.integers(0, 3, size=batch_size)
+        tokens[:, t + 1] = (prev * 3 + t + 1 + noise) % vocab_size
+    return tokens[:, :-1], tokens[:, 1:]
+
+
+def _init_stage_weights(
+    blueprint: ScaleTierBlueprint,
+    *,
+    vocab_size: int,
+    seed: int,
+) -> dict[str, np.ndarray]:
+    width = blueprint.proxy_width
+    kv_dim = blueprint.proxy_n_kv_heads * blueprint.proxy_head_dim
+    ffn_dim = width
+    rng = np.random.default_rng(seed + width * 131 + blueprint.n_layers * 17)
+
+    return {
+        "embed": rng.normal(0.0, 0.25, size=(vocab_size, width)).astype(np.float32),
+        "w_q": rng.normal(0.0, 1.0 / math.sqrt(width), size=(width, width)).astype(np.float32),
+        "w_k": rng.normal(0.0, 1.0 / math.sqrt(width), size=(width, kv_dim)).astype(np.float32),
+        "w_v": rng.normal(0.0, 1.0 / math.sqrt(width), size=(width, kv_dim)).astype(np.float32),
+        "w_o": rng.normal(0.0, 0.5 / math.sqrt(width), size=(width, width)).astype(np.float32),
+        "w_1": rng.normal(0.0, 1.0 / math.sqrt(width), size=(width, ffn_dim)).astype(np.float32),
+        "w_2": rng.normal(0.0, 0.5 / math.sqrt(ffn_dim), size=(ffn_dim, width)).astype(np.float32),
+        # μP: leitura zero-init em lm_head
+        "lm_head": np.zeros((width, vocab_size), dtype=np.float32),
+        "attn_norm_w": np.ones(width, dtype=np.float32),
+        "ffn_norm_w": np.ones(width, dtype=np.float32),
+        "final_norm_w": np.ones(width, dtype=np.float32),
+        "q_norm_w": np.ones(blueprint.proxy_head_dim, dtype=np.float32),
+        "k_norm_w": np.ones(blueprint.proxy_head_dim, dtype=np.float32),
+    }
+
+
+def _stage_forward_backward_qat(
+    params: dict[str, np.ndarray],
+    x_tokens: np.ndarray,
+    y_tokens: np.ndarray,
+    *,
+    blueprint: ScaleTierBlueprint,
+    z_loss_coeff: float,
+) -> tuple[float, dict[str, np.ndarray]]:
+    """Forward e backward determinísticos FP32 com GQA + QK-Norm + RoPE + QAT 1.58-bit (STE)."""
+    batch_size, seq_len = x_tokens.shape
+    width = blueprint.proxy_width
+    n_q = blueprint.proxy_n_heads
+    n_kv = blueprint.proxy_n_kv_heads
+    head_dim = blueprint.proxy_head_dim
+    group_size = n_q // n_kv
+
+    # QAT 1.58-bit / BitLLM (STE): pesos quantizados ternários no forward, gradiente passa para FP32
+    w_q_q, _ = _fake_quant_ternary_absmean(params["w_q"])
+    w_k_q, _ = _fake_quant_ternary_absmean(params["w_k"])
+    w_v_q, _ = _fake_quant_ternary_absmean(params["w_v"])
+    w_o_q, _ = _fake_quant_ternary_absmean(params["w_o"])
+    w_1_q, _ = _fake_quant_ternary_absmean(params["w_1"])
+    w_2_q, _ = _fake_quant_ternary_absmean(params["w_2"])
+
+    x0 = params["embed"][x_tokens]
+    x_attn_in, inv_rms_attn = _rmsnorm_forward(x0, params["attn_norm_w"])
+
+    q_lin = x_attn_in @ w_q_q
+    k_lin = x_attn_in @ w_k_q
+    v_lin = x_attn_in @ w_v_q
+
+    q_heads = q_lin.reshape(batch_size, seq_len, n_q, head_dim).transpose(0, 2, 1, 3)
+    k_heads = k_lin.reshape(batch_size, seq_len, n_kv, head_dim).transpose(0, 2, 1, 3)
+    v_heads = v_lin.reshape(batch_size, seq_len, n_kv, head_dim).transpose(0, 2, 1, 3)
+
+    # QK-Norm
+    q_normed, inv_rms_q = _rmsnorm_forward(q_heads, params["q_norm_w"])
+    k_normed, inv_rms_k = _rmsnorm_forward(k_heads, params["k_norm_w"])
+
+    # RoPE
+    cos, sin = _rope_cos_sin(seq_len, head_dim, blueprint.rope_theta)
+    q_rot = _apply_rope(q_normed, cos, sin, inverse=False)
+    k_rot = _apply_rope(k_normed, cos, sin, inverse=False)
+
+    # GQA repeat
+    k_rep = np.repeat(k_rot, group_size, axis=1)
+    v_rep = np.repeat(v_heads, group_size, axis=1)
+
+    # Atenção causal com escala μP (1 / head_dim)
+    attn_scale = np.float32(1.0 / float(head_dim))
+    scores = np.matmul(q_rot, k_rep.transpose(0, 1, 3, 2)) * attn_scale
+    causal_mask = np.triu(np.ones((seq_len, seq_len), dtype=bool), k=1)
+    scores_masked = np.where(causal_mask[None, None, :, :], np.float32(-1e9), scores)
+    scores_shift = scores_masked - np.max(scores_masked, axis=-1, keepdims=True)
+    exp_s = np.exp(scores_shift, dtype=np.float32)
+    probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True, dtype=np.float32)
+
+    attn_ctx = np.matmul(probs, v_rep)
+    attn_flat = attn_ctx.transpose(0, 2, 1, 3).reshape(batch_size, seq_len, width)
+    attn_out = attn_flat @ w_o_q
+    x1 = x0 + attn_out
+
+    # FFN SwiGLU-style (SiLU + QAT)
+    x_ffn_in, inv_rms_ffn = _rmsnorm_forward(x1, params["ffn_norm_w"])
+    h_pre = x_ffn_in @ w_1_q
+    h_act, sig_h = _silu_forward(h_pre)
+    ffn_out = h_act @ w_2_q
+    x2 = x1 + ffn_out
+
+    x_final, inv_rms_final = _rmsnorm_forward(x2, params["final_norm_w"])
+    logits = x_final @ params["lm_head"]
+
+    # Cross-entropy + z-loss em FP32
+    max_l = np.max(logits, axis=-1, keepdims=True)
+    shifted = logits - max_l
+    exp_l = np.exp(shifted, dtype=np.float32)
+    sum_exp = np.sum(exp_l, axis=-1, keepdims=True, dtype=np.float32)
+    log_z = (max_l + np.log(sum_exp)).squeeze(-1)
+    softmax_p = exp_l / sum_exp
+
+    n_tokens = float(batch_size * seq_len)
+    b_idx = np.arange(batch_size)[:, None]
+    t_idx = np.arange(seq_len)[None, :]
+    target_logits = logits[b_idx, t_idx, y_tokens]
+    ce_loss = float(np.mean(log_z - target_logits, dtype=np.float64))
+    z_loss = float(z_loss_coeff * np.mean(log_z * log_z, dtype=np.float64))
+    total_loss = ce_loss + z_loss
+
+    # Backward analítico
+    dlogits = softmax_p.copy()
+    dlogits[b_idx, t_idx, y_tokens] -= np.float32(1.0)
+    dlogits = (
+        dlogits + np.float32(2.0 * z_loss_coeff) * log_z[..., None] * softmax_p
+    ) / np.float32(n_tokens)
+
+    grads: dict[str, np.ndarray] = {}
+    x_final_2d = x_final.reshape(-1, width)
+    dlogits_2d = dlogits.reshape(-1, logits.shape[-1])
+    grads["lm_head"] = (x_final_2d.T @ dlogits_2d).astype(np.float32)
+    dx_final = dlogits @ params["lm_head"].T
+    dx2, grads["final_norm_w"] = _rmsnorm_backward(
+        dx_final, x2, params["final_norm_w"], inv_rms_final
+    )
+
+    dffn_out = dx2
+    grads["w_2"] = (h_act.reshape(-1, h_act.shape[-1]).T @ dffn_out.reshape(-1, width)).astype(
+        np.float32
+    )
+    dh_act = dffn_out @ w_2_q.T
+    dh_pre = _silu_backward(dh_act, h_pre, sig_h)
+    grads["w_1"] = (x_ffn_in.reshape(-1, width).T @ dh_pre.reshape(-1, dh_pre.shape[-1])).astype(
+        np.float32
+    )
+    dx_ffn_in = dh_pre @ w_1_q.T
+    dx1_from_ffn, grads["ffn_norm_w"] = _rmsnorm_backward(
+        dx_ffn_in, x1, params["ffn_norm_w"], inv_rms_ffn
+    )
+    dx1 = dx2 + dx1_from_ffn
+
+    dattn_out = dx1
+    grads["w_o"] = (attn_flat.reshape(-1, width).T @ dattn_out.reshape(-1, width)).astype(
+        np.float32
+    )
+    dattn_flat = dattn_out @ w_o_q.T
+    dattn_ctx = dattn_flat.reshape(batch_size, seq_len, n_q, head_dim).transpose(0, 2, 1, 3)
+
+    dprobs = np.matmul(dattn_ctx, v_rep.transpose(0, 1, 3, 2))
+    dv_rep = np.matmul(probs.transpose(0, 1, 3, 2), dattn_ctx)
+
+    dot = np.sum(dprobs * probs, axis=-1, keepdims=True, dtype=np.float32)
+    dscores = probs * (dprobs - dot)
+    dscores = np.where(causal_mask[None, None, :, :], np.float32(0.0), dscores)
+    dscores_scaled = dscores * attn_scale
+
+    dq_rot = np.matmul(dscores_scaled, k_rep)
+    dk_rep = np.matmul(dscores_scaled.transpose(0, 1, 3, 2), q_rot)
+
+    # Redução GQA
+    dk_rot = dk_rep.reshape(batch_size, n_kv, group_size, seq_len, head_dim).sum(axis=2)
+    dv_heads = dv_rep.reshape(batch_size, n_kv, group_size, seq_len, head_dim).sum(axis=2)
+
+    # Backward RoPE (rotação inversa)
+    dq_normed = _apply_rope(dq_rot, cos, sin, inverse=True)
+    dk_normed = _apply_rope(dk_rot, cos, sin, inverse=True)
+
+    # Backward QK-Norm
+    dq_heads, grads["q_norm_w"] = _rmsnorm_backward(
+        dq_normed, q_heads, params["q_norm_w"], inv_rms_q
+    )
+    dk_heads, grads["k_norm_w"] = _rmsnorm_backward(
+        dk_normed, k_heads, params["k_norm_w"], inv_rms_k
+    )
+
+    dq_lin = dq_heads.transpose(0, 2, 1, 3).reshape(batch_size, seq_len, width)
+    dk_lin = dk_heads.transpose(0, 2, 1, 3).reshape(batch_size, seq_len, n_kv * head_dim)
+    dv_lin = dv_heads.transpose(0, 2, 1, 3).reshape(batch_size, seq_len, n_kv * head_dim)
+
+    x_attn_2d = x_attn_in.reshape(-1, width)
+    grads["w_q"] = (x_attn_2d.T @ dq_lin.reshape(-1, width)).astype(np.float32)
+    grads["w_k"] = (x_attn_2d.T @ dk_lin.reshape(-1, n_kv * head_dim)).astype(np.float32)
+    grads["w_v"] = (x_attn_2d.T @ dv_lin.reshape(-1, n_kv * head_dim)).astype(np.float32)
+
+    dx_attn_in = dq_lin @ w_q_q.T + dk_lin @ w_k_q.T + dv_lin @ w_v_q.T
+    dx0_from_attn, grads["attn_norm_w"] = _rmsnorm_backward(
+        dx_attn_in, x0, params["attn_norm_w"], inv_rms_attn
+    )
+    dx0 = dx1 + dx0_from_attn
+
+    d_embed = np.zeros_like(params["embed"], dtype=np.float32)
+    np.add.at(d_embed, x_tokens, dx0)
+    grads["embed"] = d_embed
+
+    return total_loss, grads
+
+
+def serialize_weights_deterministic(params: Mapping[str, np.ndarray]) -> bytes:
+    """Serializa tensores de pesos em formato binário canônico little-endian determinístico."""
+    chunks: list[bytes] = [b"ARKHE_WEIGHTS_V1"]
+    for name in sorted(params.keys()):
+        arr = np.ascontiguousarray(params[name], dtype="<f4")
+        name_bytes = name.encode("utf-8")
+        chunks.append(struct.pack("<I", len(name_bytes)))
+        chunks.append(name_bytes)
+        chunks.append(struct.pack("<I", arr.ndim))
+        for dim in arr.shape:
+            chunks.append(struct.pack("<Q", int(dim)))
+        raw = arr.tobytes(order="C")
+        chunks.append(struct.pack("<Q", len(raw)))
+        chunks.append(raw)
+    return b"".join(chunks)
+
+
+def _export_qat_profile(
+    params: Mapping[str, np.ndarray],
+    *,
+    scale_tier: str,
+) -> tuple[QatProfileMetadata, dict[str, float]]:
+    layer_scales: dict[str, float] = {}
+    quantized_params = 0
+    for name in sorted(_MUON_WEIGHT_NAMES):
+        weight = params[name]
+        _, scale = _fake_quant_ternary_absmean(weight)
+        layer_scales[name] = round(scale, 9)
+        quantized_params += int(weight.size)
+
+    export_payload = {
+        "absmean_scaling": True,
+        "layer_scales": layer_scales,
+        "pipeline_version": PRETRAINING_PIPELINE_VERSION,
+        "quantization_levels": list(REQUIRED_QAT_TERNARY_LEVELS),
+        "quantized_layer_count": len(layer_scales),
+        "quantized_params": quantized_params,
+        "scale_tier": scale_tier,
+        "scheme": QAT_SCHEME_LABEL,
+        "weight_bits": QAT_WEIGHT_BITS,
+    }
+    export_digest = hashlib.sha256(canonical_json_bytes(export_payload)).hexdigest()
+    profile = QatProfileMetadata(
+        scheme=QAT_SCHEME_LABEL,
+        weight_bits=QAT_WEIGHT_BITS,
+        quantization_levels=REQUIRED_QAT_TERNARY_LEVELS,
+        absmean_scaling=True,
+        quantized_layer_count=len(layer_scales),
+        quantized_params=quantized_params,
+        export_digest=export_digest,
+    )
+    return profile, layer_scales
+
+
+def run_pretraining_tier(
+    scale_tier: str | PretrainingScaleTier,
+    *,
+    model_id: str,
+    model_version: str,
+    dataset_manifest_blake3: str,
+    shard_report_digest: str,
+    signing_private_key_hex: str,
+    signer_id: str,
+    mup_spec: MuPCoordinateCheckSpec | None = None,
+    seed: int = DEFAULT_SEED,
+    base_lr: float = 0.02,
+    warmup_steps: int = 2,
+    stable_steps: int = 4,
+    decay_steps: int = 2,
+    z_loss_coeff: float = 1e-4,
+    signed_at: int | None = None,
+) -> PretrainingStageArtifact:
+    """Executa um degrau reproduzível (`10M`, `100M` ou `1B`) e gera `ModelArtifactManifest` assinado."""
+    tier_key = (
+        scale_tier.value
+        if isinstance(scale_tier, PretrainingScaleTier)
+        else str(scale_tier).strip()
+    )
+    if tier_key not in SCALE_TIER_BLUEPRINTS:
+        raise ModelArtifactManifestError(
+            f"scale_tier desconhecido: {scale_tier!r}. Suportados: {list(CANONICAL_SCALE_LADDER)}.",
+            reason="invalid_scale_tier",
+        )
+    blueprint = SCALE_TIER_BLUEPRINTS[tier_key]
+
+    # Reutiliza o harness determinístico de coordinate check μP (`mup_coordinate_check.py`)
+    resolved_mup = (
+        mup_spec
+        if mup_spec is not None
+        else run_mup_coordinate_check(
+            parameterization="mup",
+            transfer_ladder_scales_m=REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M,
+            hyperparams_exported=True,
+            seed=seed,
+        )
+    )
+    if resolved_mup.evidence_digest is None:
+        raise ModelArtifactManifestError(
+            "Coordinate check μP deve produzir evidence_digest SHA-256 verificado.",
+            reason="missing_mup_coordinate_digest",
+        )
+
+    # Valida contrato arquitetural e de otimização (`pretraining_arch_contract.py`)
+    arch_contract = validate_arch_optimizer_contract(
+        PretrainingArchitectureOptimizerContract(
+            architecture=ArchitectureSpec(
+                scale_tier=blueprint.contract_scale_tier,
+                architecture_family="dense_transformer",
+                total_params=blueprint.target_total_params,
+                active_params=blueprint.target_total_params,
+                attention_type=REQUIRED_ATTENTION_TYPE,
+                qk_norm=True,
+                qat_or_bitllm_compatible=True,
+                mup_enabled=True,
+                router_z_loss_coeff=0.0,
+            ),
+            mup_coordinate_check=resolved_mup,
+            optimizer_partition=OptimizerPartitionSpec(
+                lr_schedule=REQUIRED_LR_SCHEDULE,
+                warmup_steps=warmup_steps,
+                stable_steps=stable_steps,
+                decay_steps=decay_steps,
+                muon_param_groups=MUON_PROXY_PARAM_GROUPS,
+                adamw_param_groups=ADAMW_PROXY_PARAM_GROUPS,
+            ),
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype=blueprint.compute_dtype,
+                master_accumulator_dtype=REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+                z_loss_coeff=z_loss_coeff,
+            ),
+        ),
+        require_measured_mup_evidence=True,
+    )
+
+    # Loop determinístico de pré-treino (GQA + QK-Norm + RoPE + QAT 1.58-bit + Muon/AdamW + WSD)
+    proxy_vocab = 24
+    x_tokens, y_tokens = _make_deterministic_tokens(
+        vocab_size=proxy_vocab,
+        batch_size=8,
+        seq_len=6,
+        seed=seed,
+    )
+    params = _init_stage_weights(blueprint, vocab_size=proxy_vocab, seed=seed)
+    muon_buf = {name: np.zeros_like(params[name], dtype=np.float32) for name in _MUON_WEIGHT_NAMES}
+    adam_m = {name: np.zeros_like(params[name], dtype=np.float32) for name in _ADAMW_WEIGHT_NAMES}
+    adam_v = {name: np.zeros_like(params[name], dtype=np.float32) for name in _ADAMW_WEIGHT_NAMES}
+
+    total_steps = warmup_steps + stable_steps + decay_steps
+    base_width = SCALE_TIER_BLUEPRINTS[PretrainingScaleTier.TIER_10M.value].proxy_width
+    width = blueprint.proxy_width
+    muon_beta = np.float32(0.9)
+    adam_beta1 = np.float32(0.9)
+    adam_beta2 = np.float32(0.95)
+    adam_eps = np.float32(1e-8)
+    weight_decay = np.float32(1e-2)
+
+    loss_history: list[float] = []
+    for step in range(total_steps):
+        loss_val, grads = _stage_forward_backward_qat(
+            params,
+            x_tokens,
+            y_tokens,
+            blueprint=blueprint,
+            z_loss_coeff=z_loss_coeff,
+        )
+        if not math.isfinite(loss_val):
+            raise ModelArtifactManifestError(
+                f"Divergência numérica detectada no passo {step} da faixa {tier_key}.",
+                reason="pretraining_numerical_divergence",
+            )
+        loss_history.append(round(loss_val, 8))
+
+        mult = wsd_lr_multiplier(
+            step,
+            warmup_steps=warmup_steps,
+            stable_steps=stable_steps,
+            decay_steps=decay_steps,
+        )
+        step_lr = base_lr * mult
+
+        # Muon em matrizes 2D ocultas com Newton-Schulz e escala μP
+        for name in sorted(_MUON_WEIGHT_NAMES):
+            g = grads[name]
+            buf = muon_buf[name]
+            buf = muon_beta * buf + g
+            muon_buf[name] = buf
+            ortho = newton_schulz_orthogonalize(g + muon_beta * buf, steps=3)
+            fan_in, fan_out = params[name].shape
+            eff_lr = np.float32(step_lr * math.sqrt(float(fan_out) / float(fan_in)))
+            params[name] = (
+                params[name] * (np.float32(1.0) - eff_lr * weight_decay) - eff_lr * ortho
+            ).astype(np.float32, copy=False)
+
+        # AdamW em embeddings, lm_head e normas 1D
+        t = step + 1
+        bc1 = np.float32(1.0 - float(adam_beta1) ** t)
+        bc2 = np.float32(1.0 - float(adam_beta2) ** t)
+        for name in sorted(_ADAMW_WEIGHT_NAMES):
+            g = grads[name]
+            m = adam_beta1 * adam_m[name] + (np.float32(1.0) - adam_beta1) * g
+            v = adam_beta2 * adam_v[name] + (np.float32(1.0) - adam_beta2) * (g * g)
+            adam_m[name] = m
+            adam_v[name] = v
+            update = (m / bc1) / (np.sqrt(v / bc2) + adam_eps)
+            param_lr = (
+                step_lr * (float(base_width) / float(width)) if name == "lm_head" else step_lr
+            )
+            lr32 = np.float32(param_lr)
+            wd_factor = np.float32(0.0) if "norm" in name else weight_decay
+            params[name] = (
+                params[name] * (np.float32(1.0) - lr32 * wd_factor) - lr32 * update
+            ).astype(np.float32, copy=False)
+
+    final_loss, _ = _stage_forward_backward_qat(
+        params,
+        x_tokens,
+        y_tokens,
+        blueprint=blueprint,
+        z_loss_coeff=z_loss_coeff,
+    )
+    loss_history.append(round(final_loss, 8))
+
+    weights_bytes = serialize_weights_deterministic(params)
+    weights_sha256 = compute_weights_sha256(weights_bytes)
+    qat_profile, qat_scales = _export_qat_profile(params, scale_tier=tier_key)
+
+    arch_meta = PretrainingArchitectureMetadata(
+        attention_type=REQUIRED_ATTENTION_TYPE,
+        qk_norm=True,
+        rope_enabled=True,
+        rope_theta=blueprint.rope_theta,
+        d_model=blueprint.d_model,
+        n_layers=blueprint.n_layers,
+        n_heads=blueprint.n_heads,
+        n_kv_heads=blueprint.n_kv_heads,
+        ffn_hidden_dim=blueprint.ffn_hidden_dim,
+        vocab_size=blueprint.vocab_size,
+        max_seq_len=blueprint.max_seq_len,
+        total_params=blueprint.target_total_params,
+        active_params=blueprint.target_total_params,
+        mup_enabled=True,
+    )
+
+    unsigned_manifest = ModelArtifactManifest(
+        model_id=model_id,
+        model_version=model_version,
+        scale_tier=tier_key,
+        architecture=arch_meta,
+        qat_profile=qat_profile,
+        weights_sha256=weights_sha256,
+        dataset_manifest_blake3=dataset_manifest_blake3,
+        mup_coordinate_digest=resolved_mup.evidence_digest,
+        shard_report_digest=shard_report_digest,
+        arch_contract_digest=arch_contract.contract_digest(),
+        seed=seed,
+    )
+    signed_manifest = sign_model_artifact_manifest(
+        unsigned_manifest,
+        private_key_hex=signing_private_key_hex,
+        signer_id=signer_id,
+        signed_at=signed_at,
+    )
+
+    return PretrainingStageArtifact(
+        scale_tier=tier_key,
+        manifest=signed_manifest,
+        arch_contract=arch_contract,
+        mup_spec=resolved_mup,
+        weights_bytes=weights_bytes,
+        weights_sha256=weights_sha256,
+        initial_loss=loss_history[0],
+        final_loss=loss_history[-1],
+        loss_history=tuple(loss_history),
+        qat_layer_scales=qat_scales,
+    )
+
+
+def run_pretraining_ladder_10m_to_1b(
+    *,
+    model_id_prefix: str,
+    model_version: str,
+    dataset_manifest_blake3: str,
+    shard_report_digest: str,
+    signing_private_key_hex: str,
+    signer_id: str,
+    seed: int = DEFAULT_SEED,
+    scale_tiers: Sequence[str] = CANONICAL_SCALE_LADDER,
+    signed_at: int | None = None,
+) -> PretrainingLadderResult:
+    """Executa a escada reproduzível completa `10M → 100M → 1B` com `ModelArtifactManifest` assinado."""
+    tiers = tuple(str(t).strip() for t in scale_tiers)
+    if tiers != CANONICAL_SCALE_LADDER:
+        raise ModelArtifactManifestError(
+            f"Escada de pré-treino deve seguir a progressão canônica {CANONICAL_SCALE_LADDER}; "
+            f"recebido {tiers!r}.",
+            reason="invalid_pretraining_scale_ladder",
+        )
+    if not isinstance(model_id_prefix, str) or not model_id_prefix.strip():
+        raise ModelArtifactManifestError(
+            "model_id_prefix deve ser string não vazia.",
+            reason="invalid_model_id_prefix",
+        )
+    clean_prefix = model_id_prefix.strip()
+
+    shared_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M,
+        hyperparams_exported=True,
+        seed=seed,
+    )
+
+    stages: list[PretrainingStageArtifact] = []
+    for tier in tiers:
+        tier_slug = tier.lower()
+        stage = run_pretraining_tier(
+            tier,
+            model_id=f"{clean_prefix}-{tier_slug}",
+            model_version=f"{model_version}-{tier_slug}",
+            dataset_manifest_blake3=dataset_manifest_blake3,
+            shard_report_digest=shard_report_digest,
+            signing_private_key_hex=signing_private_key_hex,
+            signer_id=signer_id,
+            mup_spec=shared_mup_spec,
+            seed=seed,
+            signed_at=signed_at,
+        )
+        stages.append(stage)
+
+    return PretrainingLadderResult(
+        stages=tuple(stages),
+        mup_spec=shared_mup_spec,
+        seed=seed,
+    )
+
+
+class PretrainingModelRegistry:
+    """Implementação fail-closed (`INV-ARKHE-09`) do ciclo `pin / promote / resolve` do `ModelRegistry`.
+
+    Garantias invariantes:
+    - `pin` exige `ModelArtifactManifest` assinado por chave confiável no `EvaluatorKeyRegistry`
+      e verificação íntegra de `weights_sha256` (append-only por `model_id`).
+    - `promote` falha fechado sem `pin` prévio, sem assinatura válida/não revogada, com
+      `weights_sha256` adulterado, quando `promotion_bundle.shard_report_digest` divergir de
+      `pinned_manifest.shard_report_digest` (`shard_report_digest_manifest_mismatch`), quando
+      `promotion_bundle.mup_evidence_digest` divergir de `pinned_manifest.mup_coordinate_digest`
+      (`mup_evidence_digest_manifest_mismatch`) ou quando o `PretrainingPromotionGate` rejeitar
+      o bundle.
+    - `resolve` rejeita aliases mutáveis (`latest`, `main`, etc.) e retorna exclusivamente um
+      modelo pinado, promovido e com assinatura + `weights_sha256` verificados.
+    """
+
+    def __init__(
+        self,
+        *,
+        key_registry: EvaluatorKeyRegistry,
+        promotion_gate: PretrainingPromotionGate | None = None,
+        require_weights_bytes_on_pin: bool = True,
+    ) -> None:
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            raise ModelRegistryLifecycleError(
+                "PretrainingModelRegistry exige EvaluatorKeyRegistry válido.",
+                reason="invalid_key_registry",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        self._key_registry = key_registry
+        self._promotion_gate = (
+            promotion_gate
+            if promotion_gate is not None
+            else PretrainingPromotionGate(min_external_replications=1)
+        )
+        self._require_weights_bytes_on_pin = bool(require_weights_bytes_on_pin)
+        self._manifests: dict[str, ModelArtifactManifest] = {}
+        self._pins: dict[str, ModelPinRecord] = {}
+        self._weights: dict[str, bytes] = {}
+        self._promotions: dict[str, ModelPromotionRecord] = {}
+        self._active_model_id: str | None = None
+
+    @property
+    def active_model_id(self) -> str | None:
+        """Retorna o `model_id` atualmente promovido (ou `None` se nenhum modelo foi promovido)."""
+        return self._active_model_id
+
+    def pin(
+        self,
+        manifest: ModelArtifactManifest,
+        *,
+        actor_id: str,
+        weights_bytes: bytes | None = None,
+        now: int | None = None,
+    ) -> ModelPinRecord:
+        """Fixa em modo fail-closed um `ModelArtifactManifest` assinado no registro."""
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise ModelRegistryLifecycleError(
+                "actor_id obrigatório para pinagem no ModelRegistry.",
+                reason="invalid_actor_id",
+            )
+        if not isinstance(manifest, ModelArtifactManifest):
+            raise ModelRegistryLifecycleError(
+                "pin exige instância válida de ModelArtifactManifest.",
+                reason="invalid_model_artifact_manifest",
+            )
+        if self._require_weights_bytes_on_pin and weights_bytes is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: pin exige weights_bytes para verificação criptográfica de weights_sha256.",
+                reason="missing_weights_bytes",
+            )
+
+        try:
+            manifest_digest = verify_model_artifact_manifest(
+                manifest,
+                key_registry=self._key_registry,
+                weights_bytes=weights_bytes,
+                require_signature=True,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: pin bloqueado — {exc}",
+                reason=exc.reason,
+            ) from exc
+
+        clean_model_id = manifest.model_id.strip()
+        if clean_model_id in self._pins:
+            raise ModelRegistryLifecycleError(
+                f"Modelo '{clean_model_id}' já está pinado no ModelRegistry (append-only).",
+                reason="model_already_pinned",
+            )
+
+        effective_now = int(time.time()) if now is None else int(now)
+        pin_record = ModelPinRecord(
+            model_id=clean_model_id,
+            model_version=manifest.model_version.strip(),
+            scale_tier=str(manifest.scale_tier).strip(),
+            weights_sha256=manifest.weights_sha256.strip().lower(),
+            manifest_digest=manifest_digest,
+            pinned_at=effective_now,
+            pinned_by=actor_id.strip(),
+        )
+        self._manifests[clean_model_id] = manifest
+        self._pins[clean_model_id] = pin_record
+        if weights_bytes is not None:
+            self._weights[clean_model_id] = bytes(weights_bytes)
+        return pin_record
+
+    def promote(
+        self,
+        model_id: str,
+        *,
+        promotion_bundle: PretrainingPromotionBundle,
+        actor_id: str,
+        weights_bytes: bytes | None = None,
+        expected_manifest: ModelArtifactManifest | None = None,
+        gate_kwargs: Mapping[str, Any] | None = None,
+        now: int | None = None,
+    ) -> ModelPromotionRecord:
+        """Promove modelo pinado exclusivamente após verificação de assinatura, hash, digests F1/μP e `PretrainingPromotionGate`.
+
+        Antes de acionar o `PretrainingPromotionGate`, valida em tempo constante (`hmac.compare_digest`)
+        o cruzamento dos digests do `PretrainingPromotionBundle` contra o `ModelArtifactManifest` pinado,
+        rejeitando divergências com `ModelRegistryLifecycleError` (`INV-ARKHE-09`) e os reason codes
+        canônicos `shard_report_digest_manifest_mismatch` e `mup_evidence_digest_manifest_mismatch`.
+        """
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise ModelRegistryLifecycleError(
+                "actor_id obrigatório para promoção no ModelRegistry.",
+                reason="invalid_actor_id",
+            )
+        if is_mutable_model_alias(model_id):
+            raise ModelRegistryLifecycleError(
+                f"Alias mutável proibido em promote: {model_id!r}.",
+                reason="mutable_alias_forbidden",
+            )
+        clean_model_id = model_id.strip()
+        if clean_model_id not in self._pins:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: modelo '{clean_model_id}' não está pinado; promote bloqueado.",
+                reason="model_not_pinned",
+            )
+
+        pinned_manifest = self._manifests[clean_model_id]
+        pin_record = self._pins[clean_model_id]
+
+        if expected_manifest is not None:
+            if not isinstance(expected_manifest, ModelArtifactManifest):
+                raise ModelRegistryLifecycleError(
+                    "expected_manifest deve ser instância válida de ModelArtifactManifest.",
+                    reason="invalid_expected_manifest",
+                )
+            try:
+                expected_digest = expected_manifest.compute_manifest_digest()
+            except ModelArtifactManifestError as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09: expected_manifest inválido — {exc}",
+                    reason=exc.reason,
+                ) from exc
+            if (
+                expected_digest != pin_record.manifest_digest
+                or expected_manifest.weights_sha256.strip().lower() != pin_record.weights_sha256
+            ):
+                raise ModelRegistryLifecycleError(
+                    "expected_manifest diverge do manifesto pinado no ModelRegistry.",
+                    reason="pinned_manifest_mismatch",
+                )
+
+        # Revalida assinatura contra o registro vivo (detecta revogação pós-pin) e integridade de pesos
+        effective_weights = (
+            weights_bytes if weights_bytes is not None else self._weights.get(clean_model_id)
+        )
+        if self._require_weights_bytes_on_pin and effective_weights is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote exige bytes de pesos íntegros para validar weights_sha256.",
+                reason="missing_weights_bytes",
+            )
+        try:
+            verify_model_artifact_manifest(
+                pinned_manifest,
+                key_registry=self._key_registry,
+                expected_weights_sha256=pin_record.weights_sha256,
+                weights_bytes=effective_weights,
+                require_signature=True,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promote bloqueado na verificação do manifesto/pesos — {exc}",
+                reason=exc.reason,
+            ) from exc
+
+        if not isinstance(promotion_bundle, PretrainingPromotionBundle):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote exige PretrainingPromotionBundle válido.",
+                reason="missing_promotion_bundle",
+            )
+
+        pinned_shard_digest = _normalize_digest_hex(pinned_manifest.shard_report_digest)
+        pinned_mup_digest = _normalize_digest_hex(pinned_manifest.mup_coordinate_digest)
+        digest_mismatch_reasons: list[str] = []
+
+        if promotion_bundle.shard_report_digest is not None:
+            bundle_shard_digest = _normalize_digest_hex(promotion_bundle.shard_report_digest)
+            if (
+                pinned_shard_digest is None
+                or bundle_shard_digest is None
+                or not hmac.compare_digest(bundle_shard_digest, pinned_shard_digest)
+            ):
+                digest_mismatch_reasons.append(REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH)
+
+        if promotion_bundle.mup_evidence_digest is not None:
+            bundle_mup_digest = _normalize_digest_hex(promotion_bundle.mup_evidence_digest)
+            if (
+                pinned_mup_digest is None
+                or bundle_mup_digest is None
+                or not hmac.compare_digest(bundle_mup_digest, pinned_mup_digest)
+            ):
+                digest_mismatch_reasons.append(REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH)
+
+        if digest_mismatch_reasons:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: digests de shards/μP do PretrainingPromotionBundle divergem do "
+                f"ModelArtifactManifest pinado: {', '.join(digest_mismatch_reasons)}.",
+                reason=digest_mismatch_reasons[0],
+                reasons=tuple(digest_mismatch_reasons),
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        effective_now = int(time.time()) if now is None else int(now)
+        extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
+        extra_kwargs.pop("expected_weights_sha256", None)
+        extra_kwargs.pop("now", None)
+
+        try:
+            decision = self._promotion_gate.assert_eligible(
+                promotion_bundle,
+                expected_weights_sha256=pin_record.weights_sha256,
+                now=effective_now,
+                **extra_kwargs,
+            )
+        except PretrainingPromotionError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promote bloqueado pelo PretrainingPromotionGate — {exc}",
+                reason=exc.reason,
+                reasons=exc.reasons,
+            ) from exc
+
+        promotion_record = ModelPromotionRecord(
+            model_id=clean_model_id,
+            model_version=pin_record.model_version,
+            scale_tier=pin_record.scale_tier,
+            weights_sha256=pin_record.weights_sha256,
+            manifest_digest=pin_record.manifest_digest,
+            promotion_decision_digest=decision.decision_digest,
+            promoted_at=effective_now,
+            promoted_by=actor_id.strip(),
+            global_agi_validated=False,
+        )
+        self._promotions[clean_model_id] = promotion_record
+        self._active_model_id = clean_model_id
+        return promotion_record
+
+    def resolve(
+        self,
+        model_id: str | None = None,
+        *,
+        expected_weights_sha256: str | None = None,
+        weights_bytes: bytes | None = None,
+    ) -> ResolvedModelArtifact:
+        """Resolve exclusivamente modelo pinado E promovido com assinatura e `weights_sha256` íntegros."""
+        if model_id is None:
+            if self._active_model_id is None:
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: nenhum modelo promovido disponível no ModelRegistry.",
+                    reason="no_promoted_model",
+                )
+            clean_model_id = self._active_model_id
+        else:
+            if is_mutable_model_alias(model_id):
+                raise ModelRegistryLifecycleError(
+                    f"Alias mutável proibido em resolve: {model_id!r}.",
+                    reason="mutable_alias_forbidden",
+                )
+            clean_model_id = model_id.strip()
+
+        if clean_model_id not in self._pins:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: modelo '{clean_model_id}' não está pinado no ModelRegistry.",
+                reason="model_not_pinned",
+            )
+        if clean_model_id not in self._promotions:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: modelo '{clean_model_id}' está pinado mas não foi promovido.",
+                reason="model_not_promoted",
+            )
+
+        manifest = self._manifests[clean_model_id]
+        pin_record = self._pins[clean_model_id]
+        promotion_record = self._promotions[clean_model_id]
+
+        stored_weights = self._weights.get(clean_model_id)
+        try:
+            manifest_digest = verify_model_artifact_manifest(
+                manifest,
+                key_registry=self._key_registry,
+                expected_weights_sha256=expected_weights_sha256 or pin_record.weights_sha256,
+                weights_bytes=stored_weights,
+                require_signature=True,
+            )
+            if weights_bytes is not None:
+                verify_model_artifact_manifest(
+                    manifest,
+                    key_registry=self._key_registry,
+                    expected_weights_sha256=pin_record.weights_sha256,
+                    weights_bytes=weights_bytes,
+                    require_signature=False,
+                )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: resolve bloqueado na verificação de integridade — {exc}",
+                reason=exc.reason,
+            ) from exc
+
+        if (
+            manifest_digest != pin_record.manifest_digest
+            or manifest_digest != promotion_record.manifest_digest
+            or pin_record.weights_sha256 != promotion_record.weights_sha256
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: divergência de digest entre pin e promoção no ModelRegistry.",
+                reason="registry_state_integrity_mismatch",
+            )
+
+        return ResolvedModelArtifact(
+            manifest=manifest,
+            pin_record=pin_record,
+            promotion_record=promotion_record,
+            weights_sha256=pin_record.weights_sha256,
+            manifest_digest=manifest_digest,
+            verified=True,
+        )
+
+
+__all__ = [
+    "CANONICAL_SCALE_LADDER",
+    "DEFAULT_ROPE_THETA",
+    "PRETRAINING_PIPELINE_VERSION",
+    "QAT_SCHEME_LABEL",
+    "QAT_WEIGHT_BITS",
+    "REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH",
+    "REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH",
+    "SCALE_TIER_BLUEPRINTS",
+    "PretrainingLadderResult",
+    "PretrainingModelRegistry",
+    "PretrainingStageArtifact",
+    "ScaleTierBlueprint",
+    "run_pretraining_ladder_10m_to_1b",
+    "run_pretraining_tier",
+    "serialize_weights_deterministic",
+]

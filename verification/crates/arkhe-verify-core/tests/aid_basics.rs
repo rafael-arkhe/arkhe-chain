@@ -145,20 +145,17 @@ fn v01_and_v04_show_that_authorization_is_not_in_the_bundle() {
 
 #[test]
 fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wrong_context() {
+    use arkhe_pqc_core::{keygen_ml_dsa_65_from_seed, ML_DSA_65_PK_LEN};
     use arkhe_verify_core::pqc::Fips204Context;
-    use fips204::{
-        ml_dsa_65,
-        traits::{KeyGen, SerDes, Signer as _},
-    };
 
     let mut v01 = vector(V01);
     let aid_text = v01["envelope"]["aid"].as_str().unwrap().to_owned();
     let msg = aid::signed_bytes(&aid_text);
 
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x7Au8; 32]);
-    let pk_hex = hex::encode(pk.into_bytes());
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&[0x7Au8; 32]);
+    let pk_hex = hex::encode(pk.to_bytes());
     let valid_sig = sk
-        .try_sign_with_seed(&[0x7Bu8; 32], &msg, Fips204Context::AidV1.as_bytes())
+        .sign_deterministic(&msg, Fips204Context::AidV1.as_bytes())
         .expect("sign aid with AidV1");
     let valid_sig_hex = hex::encode(valid_sig);
 
@@ -191,7 +188,7 @@ fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wr
     );
 
     // 3. Mismatched/invalid ML-DSA-65 public key must fail closed at SignatureVerification.
-    let bad_pk_hex = hex::encode([0xffu8; fips204::ml_dsa_65::PK_LEN]);
+    let bad_pk_hex = hex::encode([0xffu8; ML_DSA_65_PK_LEN]);
     let mut bad_key = v01.clone();
     bad_key["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
     bad_key["trust_root"]["keys"][0]["public_key"] = Value::String(bad_pk_hex);
@@ -207,7 +204,7 @@ fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wr
 
     // 4. Cross-context signature (AfirV2 instead of AidV1) must fail closed.
     let wrong_ctx_sig = sk
-        .try_sign_with_seed(&[0x7Cu8; 32], &msg, Fips204Context::AfirV2.as_bytes())
+        .sign_deterministic(&msg, Fips204Context::AfirV2.as_bytes())
         .expect("sign aid with wrong context");
     let mut wrong_ctx = v01.clone();
     wrong_ctx["envelope"]["signatures"][0]["signature_bytes"] =
@@ -222,7 +219,7 @@ fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wr
 
     // 5. Signature generated under the forbidden empty FIPS 204 context (b"") must fail closed.
     let empty_ctx_sig = sk
-        .try_sign_with_seed(&[0x7Du8; 32], &msg, b"")
+        .sign_deterministic_legacy_empty_context(&msg)
         .expect("sign aid with empty ctx");
     let mut empty_ctx = v01;
     empty_ctx["envelope"]["signatures"][0]["signature_bytes"] =
@@ -240,15 +237,12 @@ fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wr
 
 #[test]
 fn afir_v2_receipt_verifies_through_shared_pqc_facade() {
+    use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
     use arkhe_verify_core::afir::{self, AfirError, AfirReceiptV2, AFIR_RECEIPT_VERSION};
     use arkhe_verify_core::pqc::Fips204Context;
-    use fips204::{
-        ml_dsa_65,
-        traits::{KeyGen, SerDes, Signer as _},
-    };
 
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x88u8; 32]);
-    let pk_bytes = pk.into_bytes().to_vec();
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&[0x88u8; 32]);
+    let pk_bytes = pk.to_bytes().to_vec();
     let mut receipt = AfirReceiptV2 {
         version: AFIR_RECEIPT_VERSION,
         session_id: "sess-aid-basics-01".into(),
@@ -264,7 +258,7 @@ fn afir_v2_receipt_verifies_through_shared_pqc_facade() {
     };
     let payload = receipt.compute_signing_payload().unwrap();
     receipt.signature = sk
-        .try_sign_with_seed(&[0x89u8; 32], &payload, Fips204Context::AfirV2.as_bytes())
+        .sign_deterministic(&payload, Fips204Context::AfirV2.as_bytes())
         .unwrap()
         .to_vec();
 
@@ -272,7 +266,7 @@ fn afir_v2_receipt_verifies_through_shared_pqc_facade() {
 
     let mut wrong_ctx = receipt;
     wrong_ctx.signature = sk
-        .try_sign_with_seed(&[0x8Au8; 32], &payload, Fips204Context::AidV1.as_bytes())
+        .sign_deterministic(&payload, Fips204Context::AidV1.as_bytes())
         .unwrap()
         .to_vec();
     assert_eq!(

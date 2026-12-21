@@ -611,6 +611,33 @@ pub async fn init(default_service: &str, default_filter: &str) -> Result<Telemet
     })
 }
 
+/// Configuração canônica de bootstrap de telemetria para serviços HTTP e daemons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeBootstrapConfig<'a> {
+    /// Nome canônico do serviço utilizado em logs JSON, spans e métricas OTLP.
+    pub service_name: &'static str,
+    /// Filtro padrão `EnvFilter` aplicado quando `RUST_LOG` não está definido.
+    pub default_filter: &'a str,
+}
+
+impl<'a> RuntimeBootstrapConfig<'a> {
+    /// Constrói uma configuração canônica de bootstrap de runtime.
+    pub const fn new(service_name: &'static str, default_filter: &'a str) -> Self {
+        Self {
+            service_name,
+            default_filter,
+        }
+    }
+}
+
+/// Inicializa o runtime de telemetria para daemons não-HTTP (OTLP, logs NDJSON com `trace_id`
+/// e propagação W3C) sem habilitar a feature `http` nem depender de `axum`.
+pub async fn init_daemon_runtime(
+    config: RuntimeBootstrapConfig<'_>,
+) -> Result<TelemetryGuard, String> {
+    init(config.service_name, config.default_filter).await
+}
+
 /// Convenience wrapper around [`TelemetryGuard::shutdown`] for services calling
 /// `arkhe_telemetry::shutdown(guard).await`.
 pub async fn shutdown(guard: impl Into<TelemetryGuard>) {
@@ -675,6 +702,23 @@ pub mod http {
 
     #[derive(Clone, Copy)]
     struct HttpSpanInstrumented;
+
+    /// Inicializa o runtime de telemetria para serviços HTTP (OTLP, logs NDJSON com `trace_id`
+    /// e propagação W3C `traceparent`) com flush limitado no encerramento via [`crate::TelemetryGuard`].
+    pub async fn init_http_runtime(
+        config: crate::RuntimeBootstrapConfig<'_>,
+    ) -> Result<crate::TelemetryGuard, String> {
+        crate::init(config.service_name, config.default_filter).await
+    }
+
+    /// Aplica o bootstrap canônico de telemetria HTTP (middleware W3C `traceparent`, span
+    /// `http.server`, `workload_id` e histograma OTLP `http.server.request.duration`) ao [`Router`].
+    pub fn bootstrap_router<S>(app: Router<S>) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        instrument_layers(app)
+    }
 
     /// Wraps an Axum [`Router`] with low-cardinality OTLP `http.server.request.duration`
     /// histogram recording and W3C `traceparent` server span middleware.
@@ -809,7 +853,9 @@ pub mod http {
 }
 
 #[cfg(feature = "http")]
-pub use http::{http_span, instrument, instrument_layers, trace_layer};
+pub use http::{
+    bootstrap_router, http_span, init_http_runtime, instrument, instrument_layers, trace_layer,
+};
 
 #[cfg(test)]
 mod tests {
