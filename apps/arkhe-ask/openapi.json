@@ -1,0 +1,505 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Arkhe Ask Grounded RAG & Custody HTTP API",
+    "version": "1.0.0",
+    "description": "Fail-closed RAG HTTP API enforcing literal citation verification (422 on unsupported claims), verified SSE streaming, batched custody receipts, and multi-rail custody proofs."
+  },
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/ask": {
+      "post": {
+        "operationId": "askQuestion",
+        "summary": "Retrieve tenant-scoped chunks, generate answer, verify all claims against cited evidence, and optionally commit custody proof",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified grounded answer with citation proof and optional custody metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or empty query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid tenant identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Fail-closed refusal: unsupported claim or insufficient overlap with cited chunk",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CitationErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Upstream store or LLM provider failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Proof journal or custody service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ask/stream": {
+      "post": {
+        "operationId": "askQuestionStream",
+        "summary": "Server-Sent Events (SSE) stream emitting delta, verified, refused, or error frames after CitationVerifier approval",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "SSE stream of delta/verified/refused/error events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid tenant identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stream concurrency queue saturated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ask/receipts/{receipt_id}": {
+      "get": {
+        "operationId": "getAskCustodyReceipt",
+        "summary": "Retrieve asynchronous batched custody receipt for the authenticated tenant",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Custody receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Custody receipt status, evidence envelope, and optional sealed/anchored bundle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustodyReceiptResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid receipt_id format",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid tenant identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Receipt not found for tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Custody receipt store not configured or unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/proofs/{receipt_id}": {
+      "get": {
+        "operationId": "getAskCustodyProof",
+        "summary": "Retrieve offline-verifiable multi-rail custody bundle from arkhe-custody for the authenticated tenant",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Custody receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Offline-verifiable multi-rail custody bundle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MultiRailCustodyBundle"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid receipt_id format",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid tenant identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Proof not found for tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Custody service not configured or unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Keycloak OIDC JWT in production or x-tenant-id header in explicit development routers."
+      }
+    },
+    "schemas": {
+      "AskRequest": {
+        "type": "object",
+        "required": ["query"],
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "ClaimData": {
+        "type": "object",
+        "required": ["text", "evidence_id"],
+        "properties": {
+          "text": { "type": "string" },
+          "evidence_id": { "type": "string" }
+        }
+      },
+      "CitationProof": {
+        "type": "object",
+        "required": ["tenant_id", "evidence_ids", "record_digest"],
+        "properties": {
+          "tenant_id": { "type": "string" },
+          "evidence_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "record_digest": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+          }
+        }
+      },
+      "CustodyCommitResponse": {
+        "type": "object",
+        "required": ["receipt_id", "commitment_digest_hex", "created_at_unix", "tsa_sealed"],
+        "properties": {
+          "receipt_id": { "type": "string" },
+          "commitment_digest_hex": { "type": "string" },
+          "created_at_unix": { "type": "integer" },
+          "tsa_sealed": { "type": "boolean" },
+          "rekor_log_index": { "type": ["integer", "null"] },
+          "bitcoin_txid": { "type": ["string", "null"] },
+          "bitcoin_confirmations": { "type": ["integer", "null"] }
+        }
+      },
+      "AskResponse": {
+        "type": "object",
+        "required": ["answer", "claims", "citation_proof"],
+        "properties": {
+          "answer": { "type": "string" },
+          "claims": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ClaimData" }
+          },
+          "citation_proof": { "$ref": "#/components/schemas/CitationProof" },
+          "chunk_evidence": {
+            "type": "array",
+            "items": { "type": "object" }
+          },
+          "custody_receipt": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/CustodyCommitResponse" },
+              { "type": "null" }
+            ]
+          },
+          "custody_proof": {
+            "type": ["object", "null"]
+          },
+          "custody_receipt_id": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "AskStreamDeltaPayload": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "CitationErrorResponse": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "entity": { "type": "string" },
+          "evidence_id": { "type": "string" },
+          "claim": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "detail": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "CustodyReceiptResponse": {
+        "type": "object",
+        "required": ["receipt_id", "tenant_id", "status", "record_digest", "envelope"],
+        "properties": {
+          "receipt_id": { "type": "string" },
+          "tenant_id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "sealed", "anchored"]
+          },
+          "record_digest": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+          },
+          "envelope": { "type": "object" },
+          "bundle": { "type": ["object", "null"] }
+        }
+      },
+      "SignedSnapshotCheckpoint": {
+        "type": "object",
+        "required": [
+          "version",
+          "tenant_id",
+          "snapshot_id",
+          "mmr_root",
+          "leaf_count",
+          "issued_at",
+          "key_id",
+          "signature_hex"
+        ],
+        "properties": {
+          "version": { "type": "integer", "minimum": 0 },
+          "tenant_id": { "type": "string" },
+          "snapshot_id": { "type": "string" },
+          "mmr_root": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+          },
+          "leaf_count": { "type": "integer", "minimum": 0 },
+          "issued_at": { "type": "integer", "minimum": 0 },
+          "key_id": { "type": "string" },
+          "signature_hex": { "type": "string" }
+        }
+      },
+      "RevocationCollateral": {
+        "type": "object",
+        "required": ["crls_der_b64", "captured_at_unix"],
+        "properties": {
+          "crls_der_b64": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "ocsp_responses_der_b64": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "captured_at_unix": { "type": "integer" },
+          "source_urls": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "MultiRailCustodyBundle": {
+        "type": "object",
+        "required": [
+          "version",
+          "receipt_id",
+          "created_at_unix",
+          "commitment_digest_hex",
+          "query_digest_hex",
+          "answer_digest_hex",
+          "evidence_ids",
+          "snapshot_checkpoint",
+          "kms_signature_b64",
+          "kms_key_id",
+          "rfc3161_token_der_b64",
+          "revocation_collateral"
+        ],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1 },
+          "receipt_id": { "type": "string" },
+          "created_at_unix": { "type": "integer" },
+          "commitment_digest_hex": { "type": "string" },
+          "query_digest_hex": { "type": "string" },
+          "answer_digest_hex": { "type": "string" },
+          "evidence_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "snapshot_checkpoint": { "$ref": "#/components/schemas/SignedSnapshotCheckpoint" },
+          "kms_signature_b64": { "type": "string" },
+          "kms_key_id": { "type": "string" },
+          "rfc3161_token_der_b64": { "type": "string" },
+          "revocation_collateral": { "$ref": "#/components/schemas/RevocationCollateral" },
+          "rekor_witness": { "type": ["object", "null"] },
+          "bitcoin_anchor": { "type": ["object", "null"] },
+          "saga_status": { "type": ["string", "null"] },
+          "compensation_tombstone": { "type": ["object", "null"] }
+        }
+      }
+    }
+  }
+}

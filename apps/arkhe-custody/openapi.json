@@ -1,0 +1,537 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Arkhe Custody Multi-Rail Proof Service HTTP API",
+    "version": "1.0.0",
+    "description": "Digest-only multi-rail cryptographic custody service sealing KMS Ed25519 signatures, RFC 3161 CMS TimeStampTokens with CRL/OCSP revocation collateral, Sigstore Rekor inclusion witnesses, Bitcoin OP_RETURN SPV anchors, and semantic compensation tombstones."
+  },
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/custody/commit": {
+      "post": {
+        "operationId": "commitCustodyDigest",
+        "summary": "Seal a digest-only custody commitment across KMS Ed25519, RFC 3161 TSA, and configured public anchor rails",
+        "parameters": [
+          {
+            "name": "x-tenant-id",
+            "in": "header",
+            "required": false,
+            "description": "Optional tenant header; when supplied must match snapshot_checkpoint.tenant_id",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CustodyCommitRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Compact custody receipt sealed synchronously",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustodyCommitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid digest, mismatched MMR root, or invalid snapshot checkpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "External KMS, TSA, or anchoring rail failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/custody/proofs/{receipt_id}": {
+      "get": {
+        "operationId": "getCustodyProof",
+        "summary": "Retrieve complete offline-verifiable MultiRailCustodyBundle for a tenant and receipt_id",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Custody receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-tenant-id",
+            "in": "header",
+            "required": true,
+            "description": "Tenant identifier enforcing row-level isolation",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Self-contained offline-verifiable multi-rail custody bundle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MultiRailCustodyBundle"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid x-tenant-id header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Custody proof not found for tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/custody/proofs/{receipt_id}/anchor": {
+      "post": {
+        "operationId": "anchorCustodyProof",
+        "summary": "Trigger or resume external public rail anchoring (Rekor/Bitcoin) for an existing sealed custody proof",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Custody receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-tenant-id",
+            "in": "header",
+            "required": true,
+            "description": "Tenant identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "No request payload required; receipt_id path parameter and x-tenant-id header identify the proof.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyAnchorRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated multi-rail custody bundle with anchor witnesses",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MultiRailCustodyBundle"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid x-tenant-id header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Custody proof not found for tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/custody/proofs/{receipt_id}/compensate": {
+      "post": {
+        "operationId": "compensateCustodyProof",
+        "summary": "Record an idempotent KMS-signed semantic compensation tombstone bound to saga_id",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Custody receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-tenant-id",
+            "in": "header",
+            "required": true,
+            "description": "Tenant identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CustodyCompensateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent compensation response with signed tombstone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustodyCompensateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid saga_id, stage, reason, or x-tenant-id header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Custody proof not found for tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Service-to-service bearer token verified in constant time."
+      }
+    },
+    "schemas": {
+      "EmptyAnchorRequest": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "SignedSnapshotCheckpoint": {
+        "type": "object",
+        "required": [
+          "version",
+          "tenant_id",
+          "snapshot_id",
+          "mmr_root",
+          "leaf_count",
+          "issued_at",
+          "key_id",
+          "signature_hex"
+        ],
+        "properties": {
+          "version": { "type": "integer", "minimum": 0 },
+          "tenant_id": { "type": "string" },
+          "snapshot_id": { "type": "string" },
+          "mmr_root": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+          },
+          "leaf_count": { "type": "integer", "minimum": 0 },
+          "issued_at": { "type": "integer", "minimum": 0 },
+          "key_id": { "type": "string" },
+          "signature_hex": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "CustodyCommitRequest": {
+        "type": "object",
+        "required": [
+          "query_digest_hex",
+          "answer_digest_hex",
+          "evidence_ids",
+          "mmr_root_hex",
+          "snapshot_checkpoint"
+        ],
+        "properties": {
+          "query_digest_hex": { "type": "string" },
+          "answer_digest_hex": { "type": "string" },
+          "evidence_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "mmr_root_hex": { "type": "string" },
+          "snapshot_checkpoint": { "$ref": "#/components/schemas/SignedSnapshotCheckpoint" },
+          "tenant_id": { "type": ["string", "null"] }
+        }
+      },
+      "CustodyCommitResponse": {
+        "type": "object",
+        "required": [
+          "receipt_id",
+          "commitment_digest_hex",
+          "created_at_unix",
+          "tsa_sealed"
+        ],
+        "properties": {
+          "receipt_id": { "type": "string" },
+          "commitment_digest_hex": { "type": "string" },
+          "created_at_unix": { "type": "integer" },
+          "tsa_sealed": { "type": "boolean" },
+          "rekor_log_index": { "type": ["integer", "null"] },
+          "bitcoin_txid": { "type": ["string", "null"] },
+          "bitcoin_confirmations": { "type": ["integer", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "RevocationCollateral": {
+        "type": "object",
+        "required": ["crls_der_b64", "captured_at_unix"],
+        "properties": {
+          "crls_der_b64": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "ocsp_responses_der_b64": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "captured_at_unix": { "type": "integer" },
+          "source_urls": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "CustodySagaStatus": {
+        "type": "string",
+        "enum": [
+          "custody_committed",
+          "anchored",
+          "partially_anchored",
+          "compensation_required",
+          "compensated"
+        ]
+      },
+      "CompensationTombstone": {
+        "type": "object",
+        "required": [
+          "saga_id",
+          "receipt_id",
+          "stage",
+          "reason",
+          "recorded_at_unix",
+          "tombstone_digest_hex",
+          "kms_signature_b64",
+          "kms_key_id"
+        ],
+        "properties": {
+          "saga_id": { "type": "string" },
+          "receipt_id": { "type": "string" },
+          "stage": { "type": "string" },
+          "reason": { "type": "string" },
+          "recorded_at_unix": { "type": "integer" },
+          "tombstone_digest_hex": { "type": "string" },
+          "kms_signature_b64": { "type": "string" },
+          "kms_key_id": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "BitcoinAnchorReceipt": {
+        "type": "object",
+        "required": ["txid", "op_return_hex", "broadcast", "proof"],
+        "properties": {
+          "txid": { "type": "string" },
+          "op_return_hex": { "type": "string" },
+          "broadcast": { "type": "boolean" },
+          "proof": { "type": "object" }
+        }
+      },
+      "MultiRailCustodyBundle": {
+        "type": "object",
+        "required": [
+          "version",
+          "receipt_id",
+          "created_at_unix",
+          "commitment_digest_hex",
+          "query_digest_hex",
+          "answer_digest_hex",
+          "evidence_ids",
+          "snapshot_checkpoint",
+          "kms_signature_b64",
+          "kms_key_id",
+          "rfc3161_token_der_b64",
+          "revocation_collateral"
+        ],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1 },
+          "receipt_id": { "type": "string" },
+          "created_at_unix": { "type": "integer" },
+          "commitment_digest_hex": { "type": "string" },
+          "query_digest_hex": { "type": "string" },
+          "answer_digest_hex": { "type": "string" },
+          "evidence_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "snapshot_checkpoint": { "$ref": "#/components/schemas/SignedSnapshotCheckpoint" },
+          "kms_signature_b64": { "type": "string" },
+          "kms_key_id": { "type": "string" },
+          "rfc3161_token_der_b64": { "type": "string" },
+          "revocation_collateral": { "$ref": "#/components/schemas/RevocationCollateral" },
+          "rekor_witness": { "type": ["object", "null"] },
+          "bitcoin_anchor": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/BitcoinAnchorReceipt" },
+              { "type": "null" }
+            ]
+          },
+          "saga_status": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/CustodySagaStatus" },
+              { "type": "null" }
+            ]
+          },
+          "compensation_tombstone": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/CompensationTombstone" },
+              { "type": "null" }
+            ]
+          }
+        }
+      },
+      "CustodyCompensateRequest": {
+        "type": "object",
+        "required": ["saga_id", "stage", "reason"],
+        "properties": {
+          "saga_id": { "type": "string" },
+          "stage": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "CustodyCompensateResponse": {
+        "type": "object",
+        "required": ["receipt_id", "saga_id", "saga_status", "already_compensated", "tombstone"],
+        "properties": {
+          "receipt_id": { "type": "string" },
+          "saga_id": { "type": "string" },
+          "saga_status": { "$ref": "#/components/schemas/CustodySagaStatus" },
+          "already_compensated": { "type": "boolean" },
+          "tombstone": { "$ref": "#/components/schemas/CompensationTombstone" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}
