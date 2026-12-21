@@ -1528,8 +1528,10 @@ impl BftConsensusSimulator {
         self.equivocation_proofs.clear();
         self.admitted_proposals.clear();
         self.round_latencies_ms.clear();
-        self.operational_envelope.min_active_validators =
+        let floor =
             BftOperationalEnvelope::for_validator_set(&self.validator_set).min_active_validators;
+        self.operational_envelope.min_active_validators =
+            self.operational_envelope.min_active_validators.max(floor);
         Ok(&self.validator_set)
     }
 
@@ -1909,8 +1911,10 @@ impl BftConsensusSimulator {
     pub fn advance_epoch(self, byzantine_nodes: usize) -> Result<Self, BftError> {
         let next_validator_set = self.next_epoch_validator_set(byzantine_nodes)?;
         let mut operational_envelope = self.operational_envelope;
-        operational_envelope.min_active_validators =
+        let floor =
             BftOperationalEnvelope::for_validator_set(&next_validator_set).min_active_validators;
+        operational_envelope.min_active_validators =
+            operational_envelope.min_active_validators.max(floor);
         Ok(Self {
             validator_set: next_validator_set,
             votes: HashMap::new(),
@@ -2737,7 +2741,8 @@ pub(crate) mod tests {
         sim.record_round_latency(prop.proposal_id, 1, max_latency);
         let mut partitioned_envelope = sim.operational_envelope().clone();
         partitioned_envelope.partition_detected = true;
-        sim.set_operational_envelope(partitioned_envelope);
+        sim.try_set_operational_envelope(partitioned_envelope)
+            .unwrap();
         assert!(matches!(
             sim.evaluate_proposal(&prop.proposal_id, 1),
             BftRoundState::Hold { .. }
