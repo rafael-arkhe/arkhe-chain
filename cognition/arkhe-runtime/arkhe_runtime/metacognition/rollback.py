@@ -27,7 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Protocol, runtime_checkable
 
 from ..registry import Registry, RestorableLayer
 
@@ -230,6 +230,10 @@ class RollbackVerificationError(ValueError):
 
 class KillSwitchEngagedError(RollbackVerificationError):
     """Raised when the persisted L2 kill switch is engaged (e.g. uncompensated split-brain)."""
+
+
+class CheckpointIntegrityError(RollbackVerificationError):
+    """Raised fail-closed when cross-run WAL checkpoint verification or hydration fails."""
 
 
 @dataclass(frozen=True)
@@ -540,6 +544,35 @@ class CheckpointHandle:
     @property
     def checkpoint_id(self) -> str:
         return self.state_id
+
+
+@runtime_checkable
+class CrossRunCheckpointStore(Protocol):
+    """Protocolo canônico para persistência e hidratação cross-run de checkpoints WAL."""
+
+    @property
+    def db_path(self) -> Path: ...
+
+    @property
+    def current_state_id(self) -> str | None: ...
+
+    @property
+    def handles(self) -> Mapping[str, CheckpointHandle]: ...
+
+    def save_checkpoint(
+        self, state_id: str, layer_states: Mapping[str, Any]
+    ) -> CheckpointHandle: ...
+
+    def rollback(self, state_id: str) -> CheckpointHandle: ...
+
+    def latest_verified_handle(self) -> CheckpointHandle | None: ...
+
+    def hydrate_from_checkpoint(
+        self,
+        state_id: str | None = None,
+        *,
+        expected_layers: Sequence[str] | None = None,
+    ) -> CheckpointHandle: ...
 
 
 @dataclass(frozen=True)
@@ -1078,6 +1111,56 @@ class _SqliteWalCheckpointBackend:
                 "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
             ).fetchone()
             return row[0] if row is not None else None
+
+    def latest_verified_handle(self) -> CheckpointHandle | None:
+        """Retorna o `CheckpointHandle` ativo/mais recente verificado por digest, ou `None`."""
+        with self._connect() as conn:
+            active_row = conn.execute(
+                """
+                SELECT active_checkpoint_id, active_handle_token, active_digest
+                FROM cognitive_checkpoint_active
+                WHERE id = 1
+                """
+            ).fetchone()
+            target_id: str | None = None
+            expected_active_token: str | None = None
+            expected_active_digest: str | None = None
+            if active_row is not None and active_row[0] is not None:
+                target_id = str(active_row[0])
+                expected_active_token = None if active_row[1] is None else str(active_row[1])
+                expected_active_digest = None if active_row[2] is None else str(active_row[2])
+            else:
+                latest_row = conn.execute(
+                    """
+                    SELECT checkpoint_id
+                    FROM cognitive_checkpoints
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if latest_row is None:
+                    return None
+                target_id = str(latest_row[0])
+
+            loaded = self._load_verified_checkpoint_in_conn(conn, target_id)
+            if loaded is None:
+                raise CheckpointIntegrityError(
+                    f"Active checkpoint '{target_id}' missing from cognitive_checkpoints."
+                )
+            handle, _layer_states, _live_digest = loaded
+            if expected_active_token is not None and not hmac.compare_digest(
+                expected_active_token, handle.handle_token
+            ):
+                raise CheckpointIntegrityError(
+                    f"Active checkpoint '{target_id}' handle_token mismatch."
+                )
+            if expected_active_digest is not None and not hmac.compare_digest(
+                expected_active_digest, handle.digest
+            ):
+                raise CheckpointIntegrityError(
+                    f"Active checkpoint '{target_id}' digest mismatch against active pointer."
+                )
+            return handle
 
     def get_verified_handle(self, state_id: str) -> CheckpointHandle | None:
         with self._connect() as conn:
@@ -1894,6 +1977,98 @@ class RollbackManager:
         with self._lock:
             self._resolve_layer_handlers(tuple(sorted(layer_states.keys())))
             return self._backend.save_checkpoint(state_id, layer_states)
+
+    def latest_verified_handle(self) -> CheckpointHandle | None:
+        """Retorna o `CheckpointHandle` ativo/mais recente verificado por digest, ou `None`."""
+        with self._lock:
+            try:
+                return self._backend.latest_verified_handle()
+            except CheckpointIntegrityError:
+                raise
+            except (
+                sqlite3.Error,
+                OSError,
+                RollbackVerificationError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as exc:
+                raise CheckpointIntegrityError(
+                    f"Failed to read verified checkpoint handle from WAL store: {exc}"
+                ) from exc
+
+    def hydrate_from_checkpoint(
+        self,
+        state_id: str | None = None,
+        *,
+        expected_layers: Sequence[str] | None = None,
+    ) -> CheckpointHandle:
+        """Restaura cross-run todas as camadas registradas com verificação de digest fail-closed."""
+        with self._lock:
+            try:
+                status = self._backend.containment_status()
+            except Exception as exc:
+                raise CheckpointIntegrityError(
+                    f"Failed to read WAL containment status during hydration: {exc}"
+                ) from exc
+
+            if status.kill_switch_engaged:
+                raise CheckpointIntegrityError(
+                    "Cannot hydrate cross-run checkpoint while persisted L2 kill switch is engaged."
+                )
+
+            try:
+                if state_id is None:
+                    handle = self._backend.latest_verified_handle()
+                    if handle is None:
+                        raise CheckpointIntegrityError(
+                            "No persisted checkpoint found in WAL store."
+                        )
+                else:
+                    if not isinstance(state_id, str) or not state_id.strip():
+                        raise CheckpointIntegrityError("state_id must be a non-empty string.")
+                    handle = self._backend.get_verified_handle(state_id)
+                    if handle is None:
+                        raise CheckpointIntegrityError(
+                            f"Checkpoint '{state_id}' not found in WAL store."
+                        )
+            except CheckpointIntegrityError:
+                raise
+            except (
+                sqlite3.Error,
+                OSError,
+                RollbackVerificationError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as exc:
+                raise CheckpointIntegrityError(
+                    f"Cross-run checkpoint verification failed: {exc}"
+                ) from exc
+
+            if expected_layers is not None:
+                expected_set = set(expected_layers)
+                missing = sorted(expected_set - set(handle.layer_names))
+                if missing:
+                    raise CheckpointIntegrityError(
+                        f"Checkpoint '{handle.state_id}' missing required layers: {missing}"
+                    )
+
+            try:
+                return self.rollback(handle.state_id)
+            except CheckpointIntegrityError:
+                raise
+            except (
+                sqlite3.Error,
+                OSError,
+                RollbackVerificationError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as exc:
+                raise CheckpointIntegrityError(
+                    f"Cross-run checkpoint hydration failed for '{handle.state_id}': {exc}"
+                ) from exc
 
     def _resolve_layer_handlers(
         self, layer_names: tuple[str, ...]

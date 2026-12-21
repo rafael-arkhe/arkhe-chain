@@ -104,6 +104,7 @@ contract ActionGate {
         bytes32 bitLlmReceiptDigest;
         bytes32 seamS7Digest;
         bytes32 chatSeed;
+        uint256 chatGasUsed;
         bytes32 replyHash;
         bytes replyBytes;
         bool enforceG0;
@@ -146,6 +147,7 @@ contract ActionGate {
         bytes32 indexed proposalHash,
         bytes32 indexed modelId,
         bytes32 chatSeed,
+        uint256 gasUsed,
         bytes32 replyHash,
         bytes32 gateVersion,
         bytes32 policyId,
@@ -158,6 +160,7 @@ contract ActionGate {
         bytes32 indexed modelId,
         uint256 nonce,
         bytes32 chatSeed,
+        uint256 gasUsed,
         bytes32 replyHash,
         bytes32 gateVersion,
         bytes32 policyId,
@@ -1088,12 +1091,14 @@ contract ActionGate {
             digests.replyBytes = bitLlmReceipt.responseBytes;
         } else {
             uint256 maxGas = _resolveMaxGas(req.modelId);
-            (bool chatOk, IChatModel.Answer memory answer) = _invokeChatModel(modelAddr, req.prompt, maxGas);
+            (bool chatOk, IChatModel.Answer memory answer, uint256 gasUsed) =
+                _invokeChatModel(modelAddr, req.prompt, maxGas);
             if (!chatOk) {
                 lastNonce[signerKey] = previousNonce;
                 return _shortCircuitGFail(ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, req.proposalHash);
             }
             digests.chatSeed = answer.seed;
+            digests.chatGasUsed = gasUsed;
             digests.replyHash = keccak256(answer.reply);
             digests.replyBytes = answer.reply;
         }
@@ -1652,15 +1657,17 @@ contract ActionGate {
     function _invokeChatModel(address modelAddr, bytes memory prompt, uint256 maxGas)
         internal
         view
-        returns (bool ok, IChatModel.Answer memory answer)
+        returns (bool ok, IChatModel.Answer memory answer, uint256 gasUsed)
     {
+        uint256 gasBefore = gasleft();
         if (maxGas == 0) {
-            return (true, IChatModel(modelAddr).chat(prompt));
+            answer = IChatModel(modelAddr).chat(prompt);
+            return (true, answer, gasBefore - gasleft());
         }
         try IChatModel(modelAddr).chat{gas: maxGas}(prompt) returns (IChatModel.Answer memory ans) {
-            return (true, ans);
+            return (true, ans, gasBefore - gasleft());
         } catch {
-            return (false, answer);
+            return (false, answer, gasBefore - gasleft());
         }
     }
 
@@ -1819,6 +1826,7 @@ contract ActionGate {
                 req.modelId,
                 req.nonce,
                 digests.chatSeed,
+                digests.chatGasUsed,
                 digests.replyHash,
                 gateVersion,
                 policyId,
@@ -1858,6 +1866,7 @@ contract ActionGate {
             req.proposalHash,
             req.modelId,
             digests.chatSeed,
+            digests.chatGasUsed,
             digests.replyHash,
             gateVersion,
             policyId,

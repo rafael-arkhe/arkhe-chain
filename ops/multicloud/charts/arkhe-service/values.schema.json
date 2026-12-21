@@ -171,6 +171,110 @@
           }
         }
       }
+    },
+    "externalSecrets": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "refreshInterval": {
+          "type": "string",
+          "minLength": 1
+        },
+        "secretStoreRef": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["ClusterSecretStore", "SecretStore"]
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        "targetSecretName": {
+          "type": "string"
+        },
+        "data": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["secretKey", "remoteRef"],
+            "properties": {
+              "secretKey": {
+                "type": "string",
+                "minLength": 1
+              },
+              "remoteRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key"],
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "property": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "version": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": [
+              "refreshInterval",
+              "secretStoreRef",
+              "targetSecretName",
+              "data"
+            ],
+            "properties": {
+              "secretStoreRef": {
+                "type": "object",
+                "required": ["kind", "name"],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": ["ClusterSecretStore", "SecretStore"]
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "targetSecretName": {
+                "type": "string",
+                "minLength": 1
+              },
+              "data": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

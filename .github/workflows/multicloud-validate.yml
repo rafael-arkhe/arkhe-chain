@@ -106,6 +106,10 @@ jobs:
               echo "ERROR: duplicate Rollout rendered in deployment mode ($cloud)" >&2
               exit 1
             fi
+            if grep -q "kind: ExternalSecret" "/tmp/arkhe-$cloud-deployment.yaml"; then
+              echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
+              exit 1
+            fi
 
             # 2) canary (with SLO AnalysisTemplate)
             helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=canary --set "rollout.analysis.prometheusAddress=$prom_addr"
@@ -126,6 +130,31 @@ jobs:
               echo "ERROR: duplicate Deployment rendered in blueGreen mode ($cloud)" >&2
               exit 1
             fi
+
+            # 4) ExternalSecrets enabled
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set externalSecrets.enabled=true \
+              --set externalSecrets.secretStoreRef.name=arkhe-vault \
+              --set externalSecrets.targetSecretName=arkhe-runtime \
+              --set externalSecrets.data[0].secretKey=DATABASE_URL \
+              --set externalSecrets.data[0].remoteRef.key=arkhe/runtime/db
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set externalSecrets.enabled=true \
+              --set externalSecrets.secretStoreRef.name=arkhe-vault \
+              --set externalSecrets.targetSecretName=arkhe-runtime \
+              --set externalSecrets.data[0].secretKey=DATABASE_URL \
+              --set externalSecrets.data[0].remoteRef.key=arkhe/runtime/db \
+              > "/tmp/arkhe-$cloud-eso.yaml"
+            grep -q "apiVersion: external-secrets.io/v1beta1" "/tmp/arkhe-$cloud-eso.yaml"
+            grep -q "kind: ExternalSecret" "/tmp/arkhe-$cloud-eso.yaml"
+            grep -q "creationPolicy: Owner" "/tmp/arkhe-$cloud-eso.yaml"
+            grep -q "deletionPolicy: Retain" "/tmp/arkhe-$cloud-eso.yaml"
           done
           # Negative check: canary without analysis.prometheusAddress MUST fail closed
           if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=canary >/tmp/canary-fail.yaml 2>/tmp/canary-fail.err; then
@@ -133,6 +162,44 @@ jobs:
             exit 1
           fi
           grep -q "rollout.analysis.prometheusAddress is required" /tmp/canary-fail.err
+          # Negative check: ExternalSecrets enabled with empty secretStoreRef.name MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" \
+            --set image.repository=example/arkhe \
+            --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            --set configSecret=arkhe-runtime \
+            --set externalSecrets.enabled=true \
+            --set externalSecrets.secretStoreRef.name= \
+            --set externalSecrets.targetSecretName=arkhe-runtime \
+            --set externalSecrets.data[0].secretKey=DATABASE_URL \
+            --set externalSecrets.data[0].remoteRef.key=arkhe/runtime/db >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted empty externalSecrets.secretStoreRef.name" >&2
+            exit 1
+          fi
+          # Negative check: ExternalSecrets enabled with empty data MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-azure.yaml" \
+            --set image.repository=example/arkhe \
+            --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            --set configSecret=arkhe-runtime \
+            --set externalSecrets.enabled=true \
+            --set externalSecrets.secretStoreRef.name=arkhe-vault \
+            --set externalSecrets.targetSecretName=arkhe-runtime \
+            --set 'externalSecrets.data={}' >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted empty externalSecrets.data" >&2
+            exit 1
+          fi
+          # Negative check: ExternalSecrets targetSecretName mismatching configSecret MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" \
+            --set image.repository=example/arkhe \
+            --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            --set configSecret=arkhe-runtime \
+            --set externalSecrets.enabled=true \
+            --set externalSecrets.secretStoreRef.name=arkhe-vault \
+            --set externalSecrets.targetSecretName=other-secret \
+            --set externalSecrets.data[0].secretKey=DATABASE_URL \
+            --set externalSecrets.data[0].remoteRef.key=arkhe/runtime/db >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted mismatched targetSecretName" >&2
+            exit 1
+          fi
           # Negative check: base values.yaml with empty authorities MUST fail helm lint
           if helm lint "$chart" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime >/dev/null 2>&1; then
             echo "FAIL: helm lint unexpectedly passed with empty authorities" >&2

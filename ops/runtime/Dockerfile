@@ -11,7 +11,9 @@ FROM docker.io/library/debian:bookworm-slim
 ARG ARKHE_AGI_KERNEL_LIB_SRC=ops/runtime/lib
 ARG ARKHE_AGI_KERNEL_SHA256=""
 
-RUN mkdir -p /usr/local/lib/arkhe
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/local/lib/arkhe
 COPY --from=build /src/target/release/arkhe-runtime /usr/local/bin/arkhe-runtime
 # Prebuilt Lean 4 v4.32.0 artifacts (libllm__agi_AGIKernel.so + libleanshared.so)
 # for the target architecture (x86_64 or aarch64) are mounted/copied into /usr/local/lib/arkhe.

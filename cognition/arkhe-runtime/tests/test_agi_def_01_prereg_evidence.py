@@ -327,6 +327,67 @@ def test_agi_def_01_receipt_verifier_blocks_forged_demonstrated_and_confirmado(
     assert exc_global.value.reason == "forbidden_global_agi_claim"
 
 
+def test_def01_harness_uses_canonical_cycle_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante que o harness AGI-DEF-01 usa a API canônica de WAL do AgenticCognitiveCycle."""
+    from arkhe_runtime import agi_def_01_harness as harness_mod
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+
+    # Helpers SQLite ad-hoc duplicados devem ter sido removidos.
+    assert not hasattr(harness_mod, "_save_projector_and_receipts_sqlite")
+    assert not hasattr(harness_mod, "_load_projector_and_receipts_sqlite")
+
+    commit_calls: list[str] = []
+    resume_calls: list[Path | None] = []
+    orig_commit = AgenticCognitiveCycle.commit_run_checkpoint
+    orig_resume = AgenticCognitiveCycle.resume_from_checkpoint
+
+    def _spy_commit(self: AgenticCognitiveCycle, state_id: str | None = None):
+        handle = orig_commit(self, state_id=state_id)
+        commit_calls.append(handle.state_id)
+        return handle
+
+    def _spy_resume(
+        self: AgenticCognitiveCycle,
+        checkpoint_db_path: str | Path | None = None,
+        *,
+        state_id: str | None = None,
+    ):
+        resume_calls.append(None if checkpoint_db_path is None else Path(checkpoint_db_path))
+        return orig_resume(self, checkpoint_db_path, state_id=state_id)
+
+    monkeypatch.setattr(AgenticCognitiveCycle, "commit_run_checkpoint", _spy_commit)
+    monkeypatch.setattr(AgenticCognitiveCycle, "resume_from_checkpoint", _spy_resume)
+
+    spec = _make_default_spec("exp-agi-def-01-canonical-resume", fast=True)
+    result = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "canonical_resume",
+        now=NOW,
+    )
+
+    assert len(commit_calls) == len(spec.seeds)
+    assert len(resume_calls) == len(spec.seeds)
+    assert result.receipt.post_restart_outcome.passed is True
+    assert result.receipt.post_restart_outcome.candidate_mean >= spec.min_post_restart_retention
+    assert result.receipt.global_agi_validated is False
+
+    post_restart_candidates = [
+        ep
+        for ep in result.episodes
+        if ep.dimension is AgiDef01Dimension.POST_RESTART_RETENTION and ep.condition == "candidate"
+    ]
+    assert len(post_restart_candidates) == len(spec.seeds)
+    for ep in post_restart_candidates:
+        assert ep.metadata["resume_mode"] == "canonical_cycle_wal"
+        assert ep.metadata["digest_verified"] is True
+        assert ep.metadata["chain_verified"] is True
+        assert isinstance(ep.metadata["checkpoint_digest"], str)
+        assert ep.metadata["checkpoint_digest"].startswith(("blake3:", "sha256:"))
+
+
 def test_def01_harness_evaluates_unseen_htn_composition(tmp_path: Path) -> None:
     """Harness DEF-01 avalia recombinação inédita de primitivas HTN, reprova falhas e mantém global_agi_validated=False."""
     # 1. Sonda HTN canônica: pares inéditos estritamente disjuntos do treino e zero reengenharia.

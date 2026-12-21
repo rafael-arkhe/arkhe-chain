@@ -33,6 +33,7 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
     ports: ["127.0.0.1:8788:8080"]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/readyz"]
@@ -89,9 +90,10 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
     ports: ["127.0.0.1:8787:8787"]
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8787/readyz"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -106,6 +108,8 @@ services:
       ARKHE_OTLP_TRACES_ENDPOINT: ${ARKHE_OTLP_TRACES_ENDPOINT:-tempo:4317}
       ARKHE_OTLP_TRACES_TLS_INSECURE: ${ARKHE_OTLP_TRACES_TLS_INSECURE:-true}
       ARKHE_OTLP_TRACES_CA_FILE: ${ARKHE_OTLP_TRACES_CA_FILE:-}
+      ARKHE_LOKI_OTLP_ENDPOINT: ${ARKHE_LOKI_OTLP_ENDPOINT:-http://loki:3100/otlp}
+      ARKHE_LOKI_OTLP_TLS_INSECURE: ${ARKHE_LOKI_OTLP_TLS_INSECURE:-true}
     volumes:
       - ./ops/prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
@@ -156,6 +160,7 @@ services:
       GF_SECURITY_ADMIN_USER: arkhe-admin
       GF_SECURITY_ADMIN_PASSWORD: ${ARKHE_GRAFANA_PASSWORD:?Run scripts/full_stack.py}
       ARKHE_TEMPO_URL: ${ARKHE_TEMPO_URL:-http://tempo:3200}
+      ARKHE_LOKI_URL: ${ARKHE_LOKI_URL:-http://loki:3100}
     ports: ["127.0.0.1:3002:3000"]
     volumes:
       - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -173,6 +178,16 @@ services:
     volumes:
       - "./ops/tempo/tempo.yml:/etc/tempo/tempo.yml:ro"
       - "tempo-data:/var/tempo"
+  loki:
+    image: docker.io/grafana/loki:3.3.2
+    container_name: arkhe-live-loki
+    labels: {io.arkhe.environment: live-v1}
+    profiles: ["local-observability"]
+    command: ["-config.file=/etc/loki/loki.yml"]
+    ports: ["127.0.0.1:3100:3100"]
+    volumes:
+      - "./ops/loki/loki.yml:/etc/loki/loki.yml:ro"
+      - "loki-data:/loki"
   alertmanager:
     image: docker.io/prom/alertmanager:v0.28.1
     container_name: arkhe-live-alertmanager
@@ -194,3 +209,4 @@ volumes:
     name: arkhe-live-pgdata
   grafana-data:
   tempo-data:
+  loki-data:
