@@ -111,3 +111,60 @@ test('sandbox policy pins custom seccomp profile digest and masks implicit writa
     /digest/i
   );
 });
+
+test('sandbox policy enforces gVisor runsc runtime and AppArmor fail-closed restrictions', () => {
+  const image = 'sha256:' + 'c'.repeat(64);
+  const args = buildSandboxArguments(image, 'gvisor-apparmor', '/fixture', { id: 'arkhe-agent' }, {
+    connection: 'dedicated',
+    seccompSha256: PINNED_SECCOMP_PROFILE_SHA256,
+    runtime: 'runsc',
+    apparmorProfile: 'arkhe-sandbox-v1',
+  });
+  assert.ok(args.includes('--runtime=runsc'));
+  assert.ok(args.includes('--security-opt=apparmor=arkhe-sandbox-v1'));
+  assert.ok(args.includes('--security-opt=no-new-privileges'));
+  assert.ok(args.includes('--cap-drop=ALL'));
+  assert.ok(args.includes('--read-only'));
+
+  // Rejeita AppArmor unconfined ou com metacaracteres de injeção
+  for (const badProfile of ['unconfined', 'UNCONFINED', 'arkhe;id', 'bad/profile']) {
+    assert.throws(
+      () => buildSandboxArguments(image, 'bad-aa', '/fixture', { id: 'x' }, {
+        seccompSha256: PINNED_SECCOMP_PROFILE_SHA256,
+        apparmorProfile: badProfile,
+      }),
+      err => err && err.status === 503 && /AppArmor/i.test(err.message),
+      `AppArmor inválido deveria falhar fechado: ${badProfile}`
+    );
+  }
+
+  // Rejeita runtime OCI não permitido
+  for (const badRuntime of ['runc-unconfined', 'docker', 'sh -c id']) {
+    assert.throws(
+      () => buildSandboxArguments(image, 'bad-rt', '/fixture', { id: 'x' }, {
+        seccompSha256: PINNED_SECCOMP_PROFILE_SHA256,
+        runtime: badRuntime,
+      }),
+      err => err && err.status === 503 && /Runtime OCI/i.test(err.message),
+      `Runtime inválido deveria falhar fechado: ${badRuntime}`
+    );
+  }
+
+  // export_sandbox_policy.mjs encaminha runtime=runsc e apparmorProfile
+  const exportScript = resolve(process.cwd(), 'scripts/export_sandbox_policy.mjs');
+  const exported = JSON.parse(execFileSync(process.execPath, [exportScript], {
+    input: JSON.stringify({
+      image,
+      name: 'gvisor-exported',
+      snapshot: '/fixture',
+      connection: 'dedicated',
+      seccompSha256: PINNED_SECCOMP_PROFILE_SHA256,
+      runtime: 'runsc',
+      apparmorProfile: 'arkhe-sandbox-v1',
+    }),
+    encoding: 'utf8',
+  }));
+  assert.ok(exported.includes('--runtime=runsc'));
+  assert.ok(exported.includes('--security-opt=apparmor=arkhe-sandbox-v1'));
+});
+

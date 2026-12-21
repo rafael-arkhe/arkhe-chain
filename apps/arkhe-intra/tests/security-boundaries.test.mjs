@@ -63,3 +63,289 @@ test('inference telemetry has a fixed schema and never copies arbitrary model me
   assert.deepEqual(event,{event:'ai.inference',requestId:'synthetic-request',provider:'ollama',outcome:'success',durationMs:13,modelDigest:null});
   assert.equal(inferenceEvent('id','error',1,'a'.repeat(64)).modelDigest,'a'.repeat(64));
 });
+
+/**
+ * Sobe um servidor HTTP real local (`node:http`) conectado ao handler real `handle()`
+ * de `apps/arkhe-intra/lib/http.mjs`, sem mocks de middleware.
+ */
+async function withRealIntraHttpServer(fn) {
+  const { createServer } = await import('node:http');
+  const { handle } = await import('../lib/http.mjs');
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', `http://127.0.0.1:${server.address().port}`);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const bodyBuf = chunks.length ? Buffer.concat(chunks) : undefined;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) headers.set(k, v.join(', '));
+        else if (v !== undefined) headers.set(k, v);
+      }
+      const webReq = new Request(url.toString(), {
+        method: req.method,
+        headers,
+        ...(bodyBuf && req.method !== 'GET' && req.method !== 'HEAD' ? { body: bodyBuf } : {}),
+      });
+      const segments = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
+      const webRes = await handle(webReq, segments);
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((value, key) => res.setHeader(key, value));
+      const payload = Buffer.from(await webRes.arrayBuffer());
+      res.end(payload);
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(String(err));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const prevOrigin = process.env.ARKHE_INTRA_ORIGIN;
+  process.env.ARKHE_INTRA_ORIGIN = baseUrl;
+  try {
+    await fn(baseUrl);
+  } finally {
+    if (prevOrigin === undefined) delete process.env.ARKHE_INTRA_ORIGIN;
+    else process.env.ARKHE_INTRA_ORIGIN = prevOrigin;
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+test('DAST HTTP: auth and authorization fail-closed on protected and owner-only routes', async () => {
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const authorSession = login(authorCred.email, authorCred.password);
+
+  await withRealIntraHttpServer(async baseUrl => {
+    // 1. Sem credenciais ou com cookie forjado -> 401 fail-closed
+    for (const [method, path] of [
+      ['GET', '/api/me'],
+      ['GET', '/api/dashboard'],
+      ['GET', '/api/billing'],
+      ['GET', '/api/billing/alerts'],
+      ['GET', '/api/audit'],
+      ['GET', '/api/credentials/api-keys'],
+      ['POST', '/api/documents'],
+    ]) {
+      for (const cookieHeader of [undefined, 'arkhe_session=forged', `arkhe_session=${'0'.repeat(64)}`]) {
+        const res = await fetch(`${baseUrl}${path}`, {
+          method,
+          headers: {
+            Origin: baseUrl,
+            'Content-Type': 'application/json',
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+          ...(method === 'POST' ? { body: JSON.stringify({ title: 'x', department: 'y', body: 'z' }) } : {}),
+        });
+        assert.equal(res.status, 401, `${method} ${path} com cookie=${cookieHeader} deve retornar 401`);
+      }
+    }
+
+    // 2. Autor autenticado (não-owner) recebe 403 em rotas administrativas
+    for (const path of ['/api/billing', '/api/billing/alerts', '/api/audit', '/api/credentials/api-keys', '/api/metrics']) {
+      const res = await fetch(`${baseUrl}${path}`, {
+        headers: { Cookie: `arkhe_session=${authorSession.token}` },
+      });
+      assert.equal(res.status, 403, `GET ${path} para author deve retornar 403`);
+    }
+
+    // 3. Mutação sem Origin permitido falha fechado com 403 (proteção CSRF)
+    const badOrigin = await fetch(`${baseUrl}/api/documents`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${authorSession.token}`,
+      },
+      body: JSON.stringify({ title: 'x', department: 'y', body: 'z' }),
+    });
+    assert.equal(badOrigin.status, 403);
+  });
+});
+
+test('DAST HTTP: SSRF protection rejects internal, loopback, metadata and non-HTTP webhook URLs', async () => {
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const ownerSession = login(ownerCred.email, ownerCred.password);
+
+  const prevTenant = process.env.ARKHE_BILLING_TENANT_ID;
+  process.env.ARKHE_BILLING_TENANT_ID = 'tenant-dast-test';
+  try {
+    await withRealIntraHttpServer(async baseUrl => {
+      const blockedUrls = [
+        'http://127.0.0.1:8080/internal',
+        'http://localhost:3003/api/health',
+        'http://sub.localhost/hook',
+        'http://[::1]:8080/hook',
+        'http://0.0.0.0:8080/hook',
+        'http://169.254.169.254/latest/meta-data/',
+        'http://[::ffff:169.254.169.254]/latest/meta-data/',
+        'http://[::ffff:127.0.0.1]:8080/',
+        'http://metadata.google.internal/computeMetadata/v1/',
+        'http://[fe80::1]/hook',
+        'http://[fd00:ec2::254]/latest/meta-data/',
+        'http://10.0.0.1/internal',
+        'http://172.16.0.10/internal',
+        'http://192.168.1.1/admin',
+        'file:///etc/passwd',
+        'gopher://127.0.0.1:6379/_INFO',
+        'javascript:alert(1)',
+        'https://user:pass@hooks.arkhe.example/alert',
+        'https://hooks.arkhe.example/alert\r\nX-Injected: 1',
+      ];
+
+      for (const url of blockedUrls) {
+        const res = await fetch(`${baseUrl}/api/billing/alerts`, {
+          method: 'PUT',
+          headers: {
+            Origin: baseUrl,
+            'Content-Type': 'application/json',
+            Cookie: `arkhe_session=${ownerSession.token}`,
+          },
+          body: JSON.stringify({
+            channel: 'webhook',
+            destination: url,
+            thresholds: [{ thresholdPercent: 80, enabled: true, channel: 'webhook', destination: url }],
+          }),
+        });
+        assert.equal(res.status, 400, `SSRF URL deveria ser rejeitada com 400: ${url}`);
+        const payload = await res.json();
+        assert.ok(typeof payload.error === 'string' && payload.error.length > 0);
+      }
+
+      // Controle positivo: URL pública HTTPS válida é aceita.
+      const okRes = await fetch(`${baseUrl}/api/billing/alerts`, {
+        method: 'PUT',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          channel: 'webhook',
+          destination: 'https://hooks.arkhe.example/quota',
+          thresholds: [
+            {
+              thresholdPercent: 80,
+              enabled: true,
+              channel: 'webhook',
+              destination: 'https://hooks.arkhe.example/quota',
+            },
+          ],
+        }),
+      });
+      assert.equal(okRes.status, 200, 'URL HTTPS pública válida deveria ser aceita');
+    });
+  } finally {
+    if (prevTenant === undefined) delete process.env.ARKHE_BILLING_TENANT_ID;
+    else process.env.ARKHE_BILLING_TENANT_ID = prevTenant;
+  }
+});
+
+test('DAST HTTP: input validation rejects traversal, SQL/command/template injection and CRLF without stack traces', async () => {
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const ownerSession = login(ownerCred.email, ownerCred.password);
+
+  await withRealIntraHttpServer(async baseUrl => {
+    const authHeaders = {
+      Origin: baseUrl,
+      'Content-Type': 'application/json',
+      Cookie: `arkhe_session=${ownerSession.token}`,
+    };
+
+    // 1. Path traversal em rotas de documentos e exportações -> 404 sem vazar arquivos ou stack trace
+    for (const path of [
+      '/api/documents/../../etc/passwd',
+      '/api/documents/..%2f..%2fetc%2fpasswd',
+      '/api/audit/exports/..%2f..%2fetc%2fpasswd/download',
+    ]) {
+      const res = await fetch(`${baseUrl}${path}`, { headers: { Cookie: authHeaders.Cookie } });
+      assert.equal(res.status, 404, `path traversal ${path} deve retornar 404`);
+      const text = await res.text();
+      assert.ok(!text.includes('root:x:') && !text.includes('at dispatch') && !text.includes('node:internal'));
+    }
+
+    // 2. SQL injection em parâmetros de dashboard -> 400 fail-closed
+    const sqliLimit = await fetch(`${baseUrl}/api/dashboard?limit=1;DROP%20TABLE%20documents--`, {
+      headers: { Cookie: authHeaders.Cookie },
+    });
+    assert.equal(sqliLimit.status, 400);
+
+    // 3. CRLF em query param de trust export não injeta headers
+    const crlfRes = await fetch(`${baseUrl}/api/credentials/trust?version=v1%0d%0aX-Injected:%201`, {
+      headers: { Cookie: authHeaders.Cookie },
+    });
+    assert.equal(crlfRes.headers.get('x-injected'), null);
+    assert.ok(!String(crlfRes.headers.get('content-disposition') || '').includes('\r'));
+
+    // 4. JSON malformado -> 400 e Content-Type incorreto -> 415 sem stack trace
+    const badJson = await fetch(`${baseUrl}/api/documents`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{bad-json',
+    });
+    assert.equal(badJson.status, 400);
+    assert.ok(!(await badJson.text()).includes('SyntaxError'));
+
+    const wrongCt = await fetch(`${baseUrl}/api/documents`, {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'text/plain', Cookie: authHeaders.Cookie },
+      body: 'plain text',
+    });
+    assert.equal(wrongCt.status, 415);
+
+    // 5. Payload acima de 256 KiB -> 413
+    const oversized = await fetch(`${baseUrl}/api/documents`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'x', department: 'y', body: 'A'.repeat(270000) }),
+    });
+    assert.equal(oversized.status, 413);
+  });
+});
+
+test('DAST HTTP: defensive security headers present on API, error, next.config and CSP middleware', async () => {
+  await withRealIntraHttpServer(async baseUrl => {
+    for (const [label, path, expectedStatus] of [
+      ['health-200', '/api/health', 200],
+      ['unauth-401', '/api/me', 401],
+    ]) {
+      const res = await fetch(`${baseUrl}${path}`);
+      assert.equal(res.status, expectedStatus, label);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: nosniff`);
+      assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
+      assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
+      const csp = res.headers.get('content-security-policy') || '';
+      assert.ok(csp.includes("frame-ancestors 'none'"), `${label}: CSP frame-ancestors`);
+      assert.equal(res.headers.get('cache-control'), 'no-store', `${label}: Cache-Control`);
+    }
+  });
+
+  // Validar headers defensivos configurados em next.config.mjs (aplicados a todas as rotas Next.js)
+  const { default: nextConfig } = await import('../next.config.mjs');
+  const headerRules = await nextConfig.headers();
+  const globalRule = headerRules.find(r => r.source === '/:path*');
+  assert.ok(globalRule, 'next.config.mjs deve definir regra global /:path*');
+  const map = Object.fromEntries(globalRule.headers.map(h => [h.key.toLowerCase(), h.value]));
+  assert.equal(map['x-content-type-options'], 'nosniff');
+  assert.equal(map['x-frame-options'], 'DENY');
+  assert.equal(map['referrer-policy'], 'no-referrer');
+
+  // Validar CSP gerada no middleware.ts
+  const middlewareSrc = readFileSync(fileURLToPath(new URL('../middleware.ts', import.meta.url)), 'utf8');
+  assert.ok(middlewareSrc.includes("frame-ancestors 'none'"));
+  assert.ok(middlewareSrc.includes("object-src 'none'"));
+  assert.ok(middlewareSrc.includes("require-trusted-types-for 'script'"));
+});
+
