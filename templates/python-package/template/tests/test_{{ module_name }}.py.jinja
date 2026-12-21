@@ -1,0 +1,11 @@
+"""Testes iniciais gerados pelo template Copier do Arkhe Chain."""
+
+from __future__ import annotations
+
+from {{ module_name }} import PACKAGE_NAME, healthcheck
+
+
+def test_healthcheck_returns_expected_package() -> None:
+    payload = healthcheck()
+    assert payload["package"] == PACKAGE_NAME
+    assert payload["status"] == "ok"

@@ -293,6 +293,7 @@ def run_doctor(
     repo_root: Path,
     *,
     require_foundry: bool = False,
+    require_scaffolding: bool = False,
     require_pnpm: bool | None = None,
     require_container: bool = True,
     probe: ProbeFn = default_probe,
@@ -363,6 +364,26 @@ def run_doctor(
             probe=probe,
         )
     )
+    checks.append(
+        _check_min_tool(
+            "copier",
+            ["copier", "--version"],
+            (9, 0, 0),
+            required=require_scaffolding,
+            install_hint="Instale Copier (>=9.0.0) para scaffolding Python: uv tool install copier",
+            probe=probe,
+        )
+    )
+    checks.append(
+        _check_min_tool(
+            "cargo-generate",
+            ["cargo-generate", "--version"],
+            (0, 20, 0),
+            required=require_scaffolding,
+            install_hint="Instale cargo-generate (>=0.20.0) para scaffolding Rust: cargo install cargo-generate --locked",
+            probe=probe,
+        )
+    )
 
     overall_ok = all(check.ok for check in checks if check.required)
     return DoctorReport(
@@ -412,6 +433,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Torna `forge` obrigatório no diagnóstico.",
     )
     parser.add_argument(
+        "--require-scaffolding",
+        action="store_true",
+        help="Torna `copier` e `cargo-generate` obrigatórios no diagnóstico.",
+    )
+    parser.add_argument(
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[1],
@@ -425,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_doctor(
         args.repo_root,
         require_foundry=args.require_foundry,
+        require_scaffolding=args.require_scaffolding,
     )
     if args.as_json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
