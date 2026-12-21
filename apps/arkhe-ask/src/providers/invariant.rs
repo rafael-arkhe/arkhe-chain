@@ -98,7 +98,6 @@ fn build_chunk_evidence(
         .get(&hit.id)
         .copied()
         .ok_or("unknown fused document")?;
-    let root = mmr.root();
     let proof = mmr
         .generate_proof(position)
         .map_err(|e| format!("inclusion: {e:?}"))?;
@@ -116,7 +115,7 @@ fn build_chunk_evidence(
             &snapshot.leaves[position],
         ),
         inclusion_proof: InclusionProof {
-            root,
+            root: snapshot.root,
             leaf_index: position,
             leaf_count: snapshot.leaves.len(),
             proof,
@@ -267,8 +266,11 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
         let mut ranked = OverlapReranker.rerank(query, fused, &snapshot.retriever.lexical)?;
         ranked.truncate(k);
+        if ranked.is_empty() {
+            return Ok(batch);
+        }
+        let mmr = Mmr::from_raw_leaves(&snapshot.leaves);
         for hit in ranked {
-            let mmr = Mmr::from_raw_leaves(&snapshot.leaves);
             let (chunk, evidence) = build_chunk_evidence(snapshot, &mmr, tenant, hit)?;
             batch.chunks.push(chunk);
             batch.evidence.push(evidence);
