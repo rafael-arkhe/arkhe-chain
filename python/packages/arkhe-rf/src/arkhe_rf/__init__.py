@@ -45,9 +45,12 @@ from .elt_contract import (
 from .elt_duckdb import DuckDBTabularFeatureExtractor
 from .etl_contract import (
     ETL_MANIFEST_SCHEMA_VERSION,
+    ColumnContract,
+    ColumnDType,
     FeatureDatasetManifest,
     FeaturePipelineResult,
     FeaturePipelineStage,
+    QualityInvariant,
 )
 from .etl_pipeline import (
     DeterministicFeatureETLPipeline,
@@ -90,6 +93,8 @@ except ImportError:  # pragma: no cover
 
 __all__ = [
     "AntSDRCapture",
+    "ColumnContract",
+    "ColumnDType",
     "DPDMReference",
     "DeterministicFeatureETLPipeline",
     "DopplerState",
@@ -106,6 +111,7 @@ __all__ = [
     "GPSSync",
     "IonosphericSaturationMonitor",
     "ParquetFeatureManifest",
+    "QualityInvariant",
     "SpectralFeatureExtractStage",
     "TabularFeatureExtractor",
     "TabularFeatureSpec",
