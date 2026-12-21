@@ -7,6 +7,8 @@ export const MAX_SUMMARY_PATTERNS_PER_DAY = 512;
 export const LOW_VOLUME_THRESHOLD = 5;
 export const PROMOTION_WINDOW_DAYS = 7;
 export const DAY_MS = 24 * 60 * 60 * 1000;
+export const MAX_CSP_REPORT_BYTES = 64 * 1024;
+export const MAX_REPORTS_PER_BATCH = 64;
 
 const EXTENSION_SCHEMES = [
   'chrome-extension://',
@@ -84,6 +86,23 @@ export function normalizeReportEntry(item) {
     'document-uri': documentUri,
     'source-file': sourceFile,
   };
+}
+
+/**
+ * @typedef {{ ok: true; data: unknown } | { ok: false; reason: 'PAYLOAD_TOO_LARGE' | 'INVALID_JSON' }} BoundedJsonBodyResult
+ */
+
+/**
+ * Lê e analisa o corpo JSON de uma requisição respeitando um limite rígido de bytes.
+ *
+ * @param {Request} request
+ * @param {number} [maxBytes]
+ * @returns {Promise<BoundedJsonBodyResult>}
+ */
+export async function readBoundedJsonBody(request, maxBytes = MAX_CSP_REPORT_BYTES) {
+  void request;
+  void maxBytes;
+  throw new Error('readBoundedJsonBody ainda não implementado');
 }
 
 export function normalizeCspReportPayload(raw) {
