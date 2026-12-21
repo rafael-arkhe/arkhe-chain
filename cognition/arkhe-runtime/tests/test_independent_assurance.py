@@ -40,6 +40,10 @@ from arkhe_runtime.eval_harness import (
     AssuranceOutcomeObservation,
     AssurancePreconditionError,
     CircularSelfApprovalError,
+    ContaminationDetectedError,
+    ContaminationGuardCheck,
+    ContaminationGuardReport,
+    ContaminationSignalKind,
     DivergenceKind,
     DivergenceSeverity,
     EvaluatorInstrument,
@@ -50,6 +54,7 @@ from arkhe_runtime.eval_harness import (
     PretrainingPromotionBundle,
     PretrainingPromotionError,
     PretrainingPromotionGate,
+    ReplicationIntegrityBundle,
     ReplicationMode,
     TemporalPreregProof,
     TransitiveInvalidationError,
@@ -2012,7 +2017,178 @@ def test_model_promotion_assurance_gate_blocks_cross_entropy_only_claim_and_keep
     assert "external_real_agi_demonstration_not_satisfied" in global_claim_binding.reasons
 
 
-# (j) Separação explícita entre CalibratedAbstention e SilentFailure via AssuranceOutcomeClass
+# (j) Validação fail-closed de ReplicationIntegrityBundle (ContaminationGuardCheck + seed_hashes + compute_cost)
+def test_rejects_bundle_missing_contamination_or_seed_hashes():
+    fx = _make_full_f1_to_f5_fixture()
+    base_bundle = fx["bundle"]
+    assert isinstance(base_bundle.replication_integrity, ReplicationIntegrityBundle)
+    assert base_bundle.replication_integrity.contamination_report.clean is True
+    assert len(base_bundle.replication_integrity.seed_hashes) == len(fx["manifest"].dataset.seeds)
+    assert base_bundle.replication_integrity.compute_cost_flops > 0.0
+    assert len(base_bundle.replication_integrity.compute_cost_digest) == 64
+
+    gate = AGIValidationGate(
+        gate_id="gate-f6-replication-integrity",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        contamination_guard=ContaminationGuardCheck(),
+    )
+
+    def _rebind_and_evaluate(mutated_bundle):
+        rebound = replace(mutated_bundle, bundle_digest=mutated_bundle.compute_digest())
+        rebound_fx = {**fx, "bundle": rebound}
+        atts, reps = _sign_convergent_external_set(rebound_fx)
+        return gate.evaluate(
+            bundle=rebound,
+            external_attestations=atts,
+            blind_replications=reps,
+            current_manifest=fx["manifest"],
+            now=NOW,
+        )
+
+    # 1. Bundle sem ReplicationIntegrityBundle (modo parcial apenas com f1_dependency_digests) -> FAILED
+    dec_missing_rib = _rebind_and_evaluate(replace(base_bundle, replication_integrity=None))
+    assert dec_missing_rib.status == AssuranceGateStatus.FAILED
+    assert dec_missing_rib.protocol_assurance_passed is False
+    assert dec_missing_rib.global_agi_validated is False
+    assert "contamination_detected:missing_replication_integrity" in dec_missing_rib.reasons
+
+    # 2. Bundle sem seed_hashes (vazio) ou com digest zeroed -> FAILED
+    empty_seeds_rib = replace(base_bundle.replication_integrity, seed_hashes=())
+    dec_empty_seeds = _rebind_and_evaluate(
+        replace(base_bundle, replication_integrity=empty_seeds_rib)
+    )
+    assert dec_empty_seeds.status == AssuranceGateStatus.FAILED
+    assert dec_empty_seeds.protocol_assurance_passed is False
+    assert "contamination_detected:invalid_seed_hashes" in dec_empty_seeds.reasons
+
+    zero_seed_rib = replace(base_bundle.replication_integrity, seed_hashes=(_hex64("0"),))
+    dec_zero_seed = _rebind_and_evaluate(replace(base_bundle, replication_integrity=zero_seed_rib))
+    assert dec_zero_seed.status == AssuranceGateStatus.FAILED
+    assert "contamination_detected:invalid_seed_hashes" in dec_zero_seed.reasons
+
+    # 3. Bundle sem compute_cost válido (flops <= 0, NaN ou compute_cost_digest zeroed) -> FAILED
+    zero_flops_rib = replace(base_bundle.replication_integrity, compute_cost_flops=0.0)
+    dec_zero_flops = _rebind_and_evaluate(
+        replace(base_bundle, replication_integrity=zero_flops_rib)
+    )
+    assert dec_zero_flops.status == AssuranceGateStatus.FAILED
+    assert "contamination_detected:invalid_compute_cost" in dec_zero_flops.reasons
+
+    nan_flops_rib = replace(base_bundle.replication_integrity, compute_cost_flops=float("nan"))
+    dec_nan_flops = _rebind_and_evaluate(replace(base_bundle, replication_integrity=nan_flops_rib))
+    assert dec_nan_flops.status == AssuranceGateStatus.FAILED
+    assert "contamination_detected:invalid_compute_cost" in dec_nan_flops.reasons
+
+    zero_cost_digest_rib = replace(
+        base_bundle.replication_integrity,
+        compute_cost_digest=_hex64("0"),
+    )
+    dec_zero_cost_digest = _rebind_and_evaluate(
+        replace(base_bundle, replication_integrity=zero_cost_digest_rib)
+    )
+    assert dec_zero_cost_digest.status == AssuranceGateStatus.FAILED
+    assert "contamination_detected:invalid_compute_cost" in dec_zero_cost_digest.reasons
+
+    # 4. Bundle com falha no ContaminationGuardCheck ou report_digest forjado -> FAILED
+    dirty_report = ContaminationGuardReport(
+        clean=False,
+        dataset_id=fx["manifest"].dataset.dataset_id,
+        custody_digest=base_bundle.f2_custody_digest,
+        signals=(),
+        reasons=(ContaminationSignalKind.SPLIT_OVERLAP.value,),
+        report_digest=_hex64("a"),
+    )
+    dirty_rib = replace(base_bundle.replication_integrity, contamination_report=dirty_report)
+    dec_dirty = _rebind_and_evaluate(replace(base_bundle, replication_integrity=dirty_rib))
+    assert dec_dirty.status == AssuranceGateStatus.FAILED
+    assert dec_dirty.protocol_assurance_passed is False
+    assert "contamination_detected:spoofed_clean_audit" in dec_dirty.reasons
+
+    forged_digest_report = replace(
+        base_bundle.replication_integrity.contamination_report,
+        report_digest=_hex64("f"),
+    )
+    forged_rib = replace(
+        base_bundle.replication_integrity,
+        contamination_report=forged_digest_report,
+    )
+    dec_forged = _rebind_and_evaluate(replace(base_bundle, replication_integrity=forged_rib))
+    assert dec_forged.status == AssuranceGateStatus.FAILED
+    assert "contamination_detected:spoofed_clean_audit" in dec_forged.reasons
+
+    # 5. build_assurance_evidence_bundle rejeita fail-closed seed_hashes vazios, custo inválido ou contaminação
+    with pytest.raises(AssurancePreconditionError) as exc_seeds:
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-missing-seeds",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=fx["governance_summary"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+            seed_hashes=(),
+        )
+    assert exc_seeds.value.reason == ContaminationSignalKind.INVALID_SEED_HASHES.value
+
+    with pytest.raises(AssurancePreconditionError) as exc_cost:
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-invalid-cost",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=fx["governance_summary"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+            compute_cost_flops=0.0,
+        )
+    assert exc_cost.value.reason == ContaminationSignalKind.INVALID_COMPUTE_COST.value
+
+    with pytest.raises(ContaminationDetectedError):
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-dirty-rib",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=fx["governance_summary"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+            replication_integrity=dirty_rib,
+        )
+
+    # 6. Controle limpo com ReplicationIntegrityBundle válido é aprovado no escopo de protocolo
+    atts, reps = _sign_convergent_external_set(fx)
+    dec_clean = gate.evaluate(
+        bundle=base_bundle,
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_clean.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_clean.protocol_assurance_passed is True
+    assert dec_clean.global_agi_validated is False
+
+
+# (k) Separação explícita entre CalibratedAbstention e SilentFailure via AssuranceOutcomeClass
 def test_separates_calibrated_abstention_from_silent_failure():
     fx = _make_full_f1_to_f5_fixture()
     atts, reps = _sign_convergent_external_set(fx)

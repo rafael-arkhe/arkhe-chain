@@ -23,6 +23,7 @@ invariantes `F0-I01..F0-I10`):
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -75,12 +76,54 @@ from arkhe_runtime.experiment_contract import (
 
 COGNITIVE_RUNTIME_INTEGRATION_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
 THIRD_PARTY_REPLICATION_GATE_VERSION = "arkhe.f3.third-party-replication-gate.v1"
+UNIFIED_OOD_HARNESS_CONTRACT_VERSION = "arkhe.f3.unified-ood-harness.v1"
 
 DEFAULT_MAX_CANDIDATE_ITERATIONS = 5
 DEFAULT_MAX_CYCLE_STEPS = 64
 DEFAULT_MAX_CYCLE_WALL_TIME_S = 240.0
 DEFAULT_MAX_CYCLE_TOKENS = 32768
 DEFAULT_MAX_CYCLE_COST_USD = 5.0
+
+FORBIDDEN_DOMAIN_PLUGIN_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_hook",
+        "benchmark_hooks",
+        "benchmark_overrides",
+        "benchmark_plugin",
+        "benchmark_plugins",
+        "benchmark_scaffold",
+        "benchmark_scaffolding",
+        "custom_harness",
+        "domain_adapter",
+        "domain_adapters",
+        "domain_hook",
+        "domain_hooks",
+        "domain_overrides",
+        "domain_plugin",
+        "domain_plugins",
+        "domain_scaffold",
+        "domain_scaffolding",
+        "harness_override",
+        "harness_plugin",
+        "harness_plugins",
+        "per_benchmark_plugin",
+        "per_benchmark_plugins",
+        "per_domain_hook",
+        "per_domain_hooks",
+        "per_domain_plugin",
+        "per_domain_plugins",
+        "plugin",
+        "plugin_overrides",
+        "plugins",
+        "scaffold",
+        "scaffolding",
+        "scaffolding_overrides",
+        "scaffolding_plugin",
+        "scaffolding_plugins",
+        "task_specific_scaffold",
+        "task_specific_scaffolding",
+    }
+)
 
 FORBIDDEN_CANDIDATE_RUNTIME_KEYS: frozenset[str] = FORBIDDEN_EXECUTOR_PAYLOAD_KEYS | frozenset(
     {
@@ -178,6 +221,13 @@ class ThirdPartyReplicationRejectedError(CognitivePipelineError):
     ) -> None:
         super().__init__(message, reason=reason, invariant="F0-I04")
         self.reasons = reasons or (reason,)
+
+
+class OodHarnessContractError(CognitivePipelineError):
+    """Violação fail-closed do contrato único `UnifiedOodHarnessRunner` (`F0-I05`)."""
+
+    def __init__(self, message: str, *, reason: str = "ood_harness_contract_violation") -> None:
+        super().__init__(message, reason=reason, invariant="F0-I05")
 
 
 class LiveContextShiftError(CognitivePipelineError):
@@ -391,6 +441,331 @@ class CanonicalCandidateIntake:
 
 
 @dataclass(frozen=True)
+class OodHarnessExecutionRecord:
+    """Registro imutável de execução sob o contrato único `UnifiedOodHarnessRunner`."""
+
+    contract_version: str
+    runner_id: str
+    harness_code_hash: str
+    domains_evaluated: tuple[str, ...]
+    domain_harness_hashes: Mapping[str, str]
+    plugins_enabled: tuple[str, ...] = ()
+    domain_scaffolding_overrides: Mapping[str, Any] = field(default_factory=dict)
+    execution_digest: str = ""
+
+
+@dataclass(frozen=True)
+class UnifiedOodHarnessRunner:
+    """Contrato único e imutável de harness OOD compartilhado entre todos os domínios.
+
+    Impõe um único `harness_code_hash` (SHA-256 hexadecimal de 64 caracteres) compartilhado
+    entre todos os domínios OOD avaliados e bloqueia plugins, ganchos ou scaffolding
+    específicos por domínio ou benchmark durante a avaliação e promoção.
+    """
+
+    runner_id: str
+    harness_code_hash: str
+    allowed_domains: tuple[str, ...] = ()
+    contract_version: str = UNIFIED_OOD_HARNESS_CONTRACT_VERSION
+    domain_plugins: tuple[str, ...] = ()
+    domain_scaffolding_hooks: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_harness_source(
+        cls,
+        *,
+        runner_id: str,
+        harness_source: str | bytes,
+        allowed_domains: Sequence[str] = (),
+    ) -> UnifiedOodHarnessRunner:
+        """Constrói um `UnifiedOodHarnessRunner` a partir do código-fonte compartilhado do harness."""
+        clean_runner_id = _require_non_empty_str(runner_id, "runner_id")
+        if isinstance(harness_source, str):
+            source_bytes = harness_source.encode("utf-8")
+        elif isinstance(harness_source, (bytes, bytearray)):
+            source_bytes = bytes(harness_source)
+        else:
+            raise OodHarnessContractError(
+                "harness_source deve ser string ou bytes não vazios para derivar harness_code_hash.",
+                reason="invalid_ood_harness_source",
+            )
+        if not source_bytes.strip():
+            raise OodHarnessContractError(
+                "harness_source não pode ser vazio para derivar harness_code_hash imutável.",
+                reason="empty_ood_harness_source",
+            )
+        code_hash = hashlib.sha256(source_bytes).hexdigest()
+        normalized_domains = tuple(
+            _require_non_empty_str(domain, "allowed_domains") for domain in allowed_domains
+        )
+        return cls(
+            runner_id=clean_runner_id,
+            harness_code_hash=code_hash,
+            allowed_domains=normalized_domains,
+            contract_version=UNIFIED_OOD_HARNESS_CONTRACT_VERSION,
+            domain_plugins=(),
+            domain_scaffolding_hooks={},
+        ).validate()
+
+    @classmethod
+    def canonical_default(cls) -> UnifiedOodHarnessRunner:
+        """Retorna o executor OOD unificado canônico padrão com hash imutável compartilhado."""
+        canonical_spec = canonical_json_bytes(
+            {
+                "contract_version": UNIFIED_OOD_HARNESS_CONTRACT_VERSION,
+                "protocol_version": COGNITIVE_RUNTIME_INTEGRATION_VERSION,
+                "runner_id": "arkhe-unified-ood-harness-v1",
+                "shared_across_domains": True,
+                "domain_specific_plugins_allowed": False,
+            }
+        )
+        return cls.from_harness_source(
+            runner_id="arkhe-unified-ood-harness-v1",
+            harness_source=canonical_spec,
+        )
+
+    def validate(self) -> UnifiedOodHarnessRunner:
+        """Valida em modo fail-closed a imutabilidade do hash e ausência de plugins por domínio."""
+        if self.contract_version != UNIFIED_OOD_HARNESS_CONTRACT_VERSION:
+            raise OodHarnessContractError(
+                "Versão do contrato UnifiedOodHarnessRunner divergente.",
+                reason="invalid_ood_harness_contract_version",
+            )
+        try:
+            _require_non_empty_str(self.runner_id, "runner_id")
+        except CognitivePipelineError as exc:
+            raise OodHarnessContractError(str(exc), reason=exc.reason) from exc
+        _require_hex64(
+            self.harness_code_hash,
+            "harness_code_hash",
+            error_cls=OodHarnessContractError,
+        )
+        if self.domain_plugins:
+            raise OodHarnessContractError(
+                "Plugins específicos por domínio/benchmark são proibidos no "
+                f"UnifiedOodHarnessRunner ({', '.join(map(str, self.domain_plugins))}).",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if self.domain_scaffolding_hooks:
+            raise OodHarnessContractError(
+                "Ganchos ou scaffolding específicos por domínio/benchmark são proibidos no "
+                "UnifiedOodHarnessRunner.",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if self.allowed_domains:
+            seen: set[str] = set()
+            for domain in self.allowed_domains:
+                if not isinstance(domain, str) or not domain.strip():
+                    raise OodHarnessContractError(
+                        "Domínio inválido declarado em UnifiedOodHarnessRunner.allowed_domains.",
+                        reason="invalid_ood_allowed_domain",
+                    )
+                norm = domain.strip().lower()
+                if norm in seen:
+                    raise OodHarnessContractError(
+                        f"Domínio duplicado em UnifiedOodHarnessRunner.allowed_domains: '{domain}'.",
+                        reason="duplicate_ood_allowed_domain",
+                    )
+                seen.add(norm)
+        return self
+
+    def verify_payload_no_domain_plugins(
+        self,
+        payload: Mapping[str, Any] | None,
+        *,
+        context_name: str = "runtime_context",
+    ) -> None:
+        """Rejeita fail-closed plugins/scaffolding por domínio ou hash de harness divergente no payload."""
+        self.validate()
+        if payload is None:
+            return
+        if not isinstance(payload, Mapping):
+            raise OodHarnessContractError(
+                f"Payload '{context_name}' deve ser um mapeamento JSON serializável.",
+                reason="invalid_ood_harness_payload",
+            )
+        forbidden = _find_forbidden_domain_plugin_keys(payload)
+        if forbidden:
+            raise OodHarnessContractError(
+                f"Plugins ou scaffolding específicos por domínio/benchmark bloqueados em "
+                f"'{context_name}': {', '.join(sorted(set(forbidden)))}.",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        for hash_key in ("harness_code_hash", "ood_harness_code_hash"):
+            if hash_key in payload:
+                raw_hash = payload[hash_key]
+                if not isinstance(raw_hash, str) or raw_hash.strip() != self.harness_code_hash:
+                    raise OodHarnessContractError(
+                        f"Campo '{hash_key}' em '{context_name}' diverge do harness_code_hash "
+                        "imutável do UnifiedOodHarnessRunner.",
+                        reason="divergent_ood_harness_code_hash",
+                    )
+
+    def run_battery(
+        self,
+        *,
+        harness: AgiEvaluationHarness,
+        evaluation_input: BatteryEvaluationInput,
+        intake: CanonicalCandidateIntake,
+        measured_at: int,
+        expires_at: int,
+        now: int | None = None,
+    ) -> tuple[BatteryVerdict, OodHarnessExecutionRecord]:
+        """Executa a bateria F2 sob o harness OOD único e emite `OodHarnessExecutionRecord`."""
+        self.validate()
+        if not isinstance(harness, AgiEvaluationHarness):
+            raise OodHarnessContractError(
+                "AgiEvaluationHarness válido é obrigatório para UnifiedOodHarnessRunner.run_battery.",
+                reason="invalid_f2_harness",
+            )
+        if not isinstance(evaluation_input, BatteryEvaluationInput):
+            raise OodHarnessContractError(
+                "BatteryEvaluationInput F2 válido é obrigatório para UnifiedOodHarnessRunner.run_battery.",
+                reason="invalid_f2_evaluation_input",
+            )
+        if not isinstance(intake, CanonicalCandidateIntake):
+            raise InvalidManifestRequirementError(
+                "UnifiedOodHarnessRunner.run_battery exige CanonicalCandidateIntake vinculado ao "
+                "ExperimentContract F1.",
+                reason="canonical_candidate_intake_required",
+            )
+        valid_intake = intake.validate()
+        self.verify_payload_no_domain_plugins(
+            valid_intake.proposal.runtime_context,
+            context_name="proposal.runtime_context",
+        )
+        self.verify_payload_no_domain_plugins(
+            evaluation_input.executor_context_payload,
+            context_name="evaluation_input.executor_context_payload",
+        )
+
+        raw_domains = evaluation_input.capability_profile.generality.domain_scores
+        if not isinstance(raw_domains, Mapping) or not raw_domains:
+            raise OodHarnessContractError(
+                "UnifiedOodHarnessRunner exige ao menos um domínio OOD declarado em domain_scores.",
+                reason="empty_ood_domains",
+            )
+        domains_evaluated = tuple(
+            sorted(_require_non_empty_str(domain, "ood_domain") for domain in raw_domains)
+        )
+        if self.allowed_domains:
+            allowed_norm = {d.strip().lower() for d in self.allowed_domains}
+            for domain in domains_evaluated:
+                if domain.lower() not in allowed_norm:
+                    raise OodHarnessContractError(
+                        f"Domínio OOD '{domain}' não pertence ao conjunto permitido do "
+                        "UnifiedOodHarnessRunner.",
+                        reason="undeclared_ood_domain",
+                    )
+
+        verdict = harness.score_battery(
+            evaluation_input,
+            measured_at=measured_at,
+            expires_at=expires_at,
+            now=now,
+        )
+        domain_hashes = {domain: self.harness_code_hash for domain in domains_evaluated}
+        execution_digest = _ood_execution_record_digest(
+            contract_version=self.contract_version,
+            runner_id=self.runner_id,
+            harness_code_hash=self.harness_code_hash,
+            domains_evaluated=domains_evaluated,
+            domain_harness_hashes=domain_hashes,
+            plugins_enabled=(),
+            domain_scaffolding_overrides={},
+        )
+        record = OodHarnessExecutionRecord(
+            contract_version=self.contract_version,
+            runner_id=self.runner_id,
+            harness_code_hash=self.harness_code_hash,
+            domains_evaluated=domains_evaluated,
+            domain_harness_hashes=domain_hashes,
+            plugins_enabled=(),
+            domain_scaffolding_overrides={},
+            execution_digest=execution_digest,
+        )
+        return verdict, record
+
+    def verify_execution_record(
+        self,
+        record: OodHarnessExecutionRecord,
+    ) -> OodHarnessExecutionRecord:
+        """Verifica em modo fail-closed que o registro de execução pertence a este harness único."""
+        self.validate()
+        if not isinstance(record, OodHarnessExecutionRecord):
+            raise OodHarnessContractError(
+                "OodHarnessExecutionRecord válido é obrigatório para promoção sob "
+                "UnifiedOodHarnessRunner.",
+                reason="missing_unified_ood_harness_execution",
+            )
+        if record.contract_version != UNIFIED_OOD_HARNESS_CONTRACT_VERSION:
+            raise OodHarnessContractError(
+                "Versão do contrato em OodHarnessExecutionRecord diverge do esperado.",
+                reason="invalid_ood_harness_contract_version",
+            )
+        if record.runner_id != self.runner_id:
+            raise OodHarnessContractError(
+                "runner_id do OodHarnessExecutionRecord diverge do UnifiedOodHarnessRunner ativo.",
+                reason="divergent_ood_harness_runner_id",
+            )
+        if record.harness_code_hash != self.harness_code_hash:
+            raise OodHarnessContractError(
+                "harness_code_hash do OodHarnessExecutionRecord diverge do hash imutável do "
+                "UnifiedOodHarnessRunner.",
+                reason="divergent_ood_harness_code_hash",
+            )
+        if record.plugins_enabled:
+            raise OodHarnessContractError(
+                "Promoção rejeitada: execução utilizou plugins específicos por domínio/benchmark "
+                f"({', '.join(map(str, record.plugins_enabled))}).",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if record.domain_scaffolding_overrides:
+            raise OodHarnessContractError(
+                "Promoção rejeitada: execução utilizou scaffolding específico por domínio/benchmark.",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if not record.domains_evaluated:
+            raise OodHarnessContractError(
+                "OodHarnessExecutionRecord deve registrar ao menos um domínio OOD avaliado.",
+                reason="empty_ood_domains",
+            )
+        if not isinstance(record.domain_harness_hashes, Mapping):
+            raise OodHarnessContractError(
+                "domain_harness_hashes inválido no OodHarnessExecutionRecord.",
+                reason="invalid_ood_domain_harness_hashes",
+            )
+        if set(record.domain_harness_hashes.keys()) != set(record.domains_evaluated):
+            raise OodHarnessContractError(
+                "Mapa domain_harness_hashes diverge dos domínios avaliados no "
+                "OodHarnessExecutionRecord.",
+                reason="divergent_ood_domain_harness_map",
+            )
+        for domain, domain_hash in record.domain_harness_hashes.items():
+            if domain_hash != self.harness_code_hash:
+                raise OodHarnessContractError(
+                    f"Domínio OOD '{domain}' foi avaliado com harness_code_hash divergente do "
+                    "UnifiedOodHarnessRunner compartilhado.",
+                    reason="divergent_per_domain_ood_harness_hash",
+                )
+        expected_digest = _ood_execution_record_digest(
+            contract_version=record.contract_version,
+            runner_id=record.runner_id,
+            harness_code_hash=record.harness_code_hash,
+            domains_evaluated=record.domains_evaluated,
+            domain_harness_hashes=record.domain_harness_hashes,
+            plugins_enabled=record.plugins_enabled,
+            domain_scaffolding_overrides=record.domain_scaffolding_overrides,
+        )
+        if record.execution_digest != expected_digest:
+            raise OodHarnessContractError(
+                "execution_digest do OodHarnessExecutionRecord inválido ou adulterado.",
+                reason="tampered_ood_harness_execution_record",
+            )
+        return record
+
+
+@dataclass(frozen=True)
 class IsolatedEvaluableContext:
     """Contexto sanitizado de execução avaliável isolada do candidato cognitivo."""
 
@@ -403,6 +778,7 @@ class IsolatedEvaluableContext:
     manifest_digest: str = ""
     dependency_root_digest: str = ""
     contract_schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
+    ood_harness_code_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -609,6 +985,7 @@ class PromotionDecisionRecord:
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
     decided_at: int = 0
+    ood_harness_code_hash: str = ""
     live_shift_results: tuple[LiveShiftParityResult, ...] = ()
 
 
@@ -630,6 +1007,7 @@ class CandidateCycleResult:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
+    ood_harness_code_hash: str = ""
 
 
 def _is_non_zero_hex64(value: Any) -> bool:
@@ -1062,6 +1440,56 @@ def _find_forbidden_keys(payload: Any) -> list[str]:
     return found
 
 
+def _find_forbidden_domain_plugin_keys(payload: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(payload, Mapping):
+        for key, val in payload.items():
+            key_str = str(key).strip().lower()
+            if key_str in FORBIDDEN_DOMAIN_PLUGIN_KEYS:
+                found.append(key_str)
+            found.extend(_find_forbidden_domain_plugin_keys(val))
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            found.extend(_find_forbidden_domain_plugin_keys(item))
+    return found
+
+
+def _ood_execution_record_digest(
+    *,
+    contract_version: str,
+    runner_id: str,
+    harness_code_hash: str,
+    domains_evaluated: tuple[str, ...],
+    domain_harness_hashes: Mapping[str, str],
+    plugins_enabled: tuple[str, ...],
+    domain_scaffolding_overrides: Mapping[str, Any],
+) -> str:
+    return sha256_canonical(
+        {
+            "contract_version": contract_version,
+            "domain_harness_hashes": dict(sorted(domain_harness_hashes.items())),
+            "domain_scaffolding_overrides": dict(domain_scaffolding_overrides),
+            "domains_evaluated": list(domains_evaluated),
+            "harness_code_hash": harness_code_hash,
+            "plugins_enabled": list(plugins_enabled),
+            "runner_id": runner_id,
+        }
+    )
+
+
+def _verdict_execution_key(
+    candidate_id: str,
+    verdict: BatteryVerdict,
+) -> tuple[str, str, str, str, int]:
+    return (
+        candidate_id,
+        verdict.task_id,
+        verdict.artifact_digest,
+        verdict.dependency_root_digest,
+        verdict.evaluated_at,
+    )
+
+
 def _validate_pipeline_actor(actor: Any, expected_role: PipelineRole) -> tuple[str, str, str]:
     if not isinstance(actor, PipelineActor):
         raise RoleSeparationViolationError(
@@ -1254,6 +1682,7 @@ def build_isolated_evaluable_context(
     *,
     custody_manifest: HeldOutCustodyManifest | None = None,
     forbidden_markers: Sequence[str] = (),
+    ood_harness_runner: UnifiedOodHarnessRunner | None = None,
 ) -> IsolatedEvaluableContext:
     """Constrói contexto avaliável isolado a partir do `CanonicalCandidateIntake` canônico."""
     if not isinstance(intake, CanonicalCandidateIntake):
@@ -1277,6 +1706,27 @@ def build_isolated_evaluable_context(
             "Runtime cognitivo do candidato em modo avaliável isolado não pode acessar o split held_out.",
             reason="held_out_split_access_blocked",
         )
+
+    forbidden_plugin_keys = _find_forbidden_domain_plugin_keys(proposal.runtime_context)
+    if forbidden_plugin_keys:
+        raise OodHarnessContractError(
+            "Plugins ou scaffolding específicos por domínio/benchmark bloqueados no "
+            f"runtime_context do candidato: {', '.join(sorted(set(forbidden_plugin_keys)))}.",
+            reason="domain_specific_scaffolding_plugin_blocked",
+        )
+
+    harness_code_hash = ""
+    if ood_harness_runner is not None:
+        if not isinstance(ood_harness_runner, UnifiedOodHarnessRunner):
+            raise OodHarnessContractError(
+                "ood_harness_runner deve ser uma instância válida de UnifiedOodHarnessRunner.",
+                reason="invalid_ood_harness_runner",
+            )
+        ood_harness_runner.verify_payload_no_domain_plugins(
+            proposal.runtime_context,
+            context_name="proposal.runtime_context",
+        )
+        harness_code_hash = ood_harness_runner.harness_code_hash
 
     forbidden_keys = _find_forbidden_keys(proposal.runtime_context)
     if forbidden_keys:
@@ -1315,6 +1765,7 @@ def build_isolated_evaluable_context(
         manifest_digest=valid_intake.manifest_digest,
         dependency_root_digest=valid_intake.dependency_root_digest,
         contract_schema_version=valid_intake.contract_schema_version,
+        ood_harness_code_hash=harness_code_hash,
     )
 
 
@@ -1646,6 +2097,7 @@ class CognitiveCandidatePipeline:
         prereg_contract: CognitivePreregContract | None = None,
         require_pretraining_arch_contract: bool = False,
         replication_gate: ThirdPartyReplicationGate | None = None,
+        ood_harness_runner: UnifiedOodHarnessRunner | None = None,
         live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
         require_live_context_shift: bool = False,
     ) -> None:
@@ -1707,6 +2159,15 @@ class CognitiveCandidatePipeline:
         assert_four_role_separation(roster, manifest=manifest)
         valid_baseline = verify_frozen_baseline(baseline, manifest=manifest)
         valid_budget = _validate_cycle_budget(budget)
+        if ood_harness_runner is None:
+            valid_ood_runner = UnifiedOodHarnessRunner.canonical_default()
+        elif isinstance(ood_harness_runner, UnifiedOodHarnessRunner):
+            valid_ood_runner = ood_harness_runner.validate()
+        else:
+            raise OodHarnessContractError(
+                "CognitiveCandidatePipeline exige UnifiedOodHarnessRunner válido.",
+                reason="invalid_ood_harness_runner",
+            )
 
         manifest_prereg = manifest.cognitive_prereg_contract
         if prereg_contract is not None and manifest_prereg is not None:
@@ -1758,6 +2219,10 @@ class CognitiveCandidatePipeline:
         self._replication_gate = replication_gate or ThirdPartyReplicationGate()
         self._prereg_contract = resolved_prereg
         self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
+        self._ood_harness_runner = valid_ood_runner
+        self._ood_execution_records: dict[
+            tuple[str, str, str, str, int], OodHarnessExecutionRecord
+        ] = {}
         self._live_shift_scenarios: tuple[LiveContextShiftScenario, ...] = tuple(
             validated_scenarios
         )
@@ -1796,6 +2261,11 @@ class CognitiveCandidatePipeline:
     @property
     def replication_gate(self) -> ThirdPartyReplicationGate:
         return self._replication_gate
+
+    @property
+    def ood_harness_runner(self) -> UnifiedOodHarnessRunner:
+        """Retorna o contrato único `UnifiedOodHarnessRunner` vinculado a este pipeline."""
+        return self._ood_harness_runner
 
     @property
     def live_shift_scenarios(self) -> tuple[LiveContextShiftScenario, ...]:
@@ -1980,9 +2450,12 @@ class CognitiveCandidatePipeline:
             valid_intake,
             custody_manifest=evaluation_input.custody_manifest,
             forbidden_markers=forbidden_markers,
+            ood_harness_runner=self._ood_harness_runner,
         )
-        verdict = self._harness.score_battery(
-            evaluation_input,
+        verdict, execution_record = self._ood_harness_runner.run_battery(
+            harness=self._harness,
+            evaluation_input=evaluation_input,
+            intake=valid_intake,
             measured_at=measured_at,
             expires_at=expires_at,
             now=now,
@@ -1992,6 +2465,9 @@ class CognitiveCandidatePipeline:
             observed_metric_names=tuple(verdict.measurement.metrics.keys()),
             observed_thresholds=observed_thresholds,
         )
+        self._ood_execution_records[
+            _verdict_execution_key(valid_intake.proposal.candidate_id, verdict)
+        ] = execution_record
         return isolated_ctx, verdict
 
     def decide_promotion(
@@ -2005,15 +2481,21 @@ class CognitiveCandidatePipeline:
         invalidated_task: TaskRecord | None = None,
         cumulative_usage: BudgetUsage | None = None,
         replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        ood_execution_record: OodHarnessExecutionRecord | None = None,
         live_shift_results: Sequence[LiveShiftParityResult] = (),
         prereg_contract: CognitivePreregContract | None = None,
     ) -> PromotionDecisionRecord:
         """Decide promoção técnica sob `ThirdPartyReplicationGate` ou executa rollback atômico fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
+        self._ood_harness_runner.validate()
         active_prereg = self._assert_active_prereg_contract(prereg_contract)
         valid_intake = self._validate_intake(intake)
         proposal = valid_intake.proposal
+        self._ood_harness_runner.verify_payload_no_domain_plugins(
+            proposal.runtime_context,
+            context_name="proposal.runtime_context",
+        )
         ts = _require_int(decided_at, "decided_at", min_value=0)
 
         if not isinstance(checkpoint, CheckpointRecord) or (
@@ -2063,6 +2545,21 @@ class CognitiveCandidatePipeline:
                     "Veredito F1/F2 não pode conceder autoridade operacional (F0-I07).",
                     reason="verdict_granted_operational_authority",
                 )
+
+            resolved_record = (
+                ood_execution_record
+                if ood_execution_record is not None
+                else self._ood_execution_records.get(
+                    _verdict_execution_key(proposal.candidate_id, verdict)
+                )
+            )
+            if resolved_record is None:
+                raise OodHarnessContractError(
+                    "Promoção rejeitada: veredito F2 não possui registro de execução sob o "
+                    "UnifiedOodHarnessRunner único deste pipeline.",
+                    reason="missing_unified_ood_harness_execution",
+                )
+            self._ood_harness_runner.verify_execution_record(resolved_record)
 
             target_manifest = self._manifest if current_manifest is None else current_manifest
             if not isinstance(target_manifest, ExperimentManifest):
@@ -2206,6 +2703,7 @@ class CognitiveCandidatePipeline:
                 global_agi_validated=False,
                 reasons=dedup_reasons,
                 decided_at=ts,
+                ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 live_shift_results=tuple(validated_live_shift_results),
             )
 
@@ -2231,6 +2729,7 @@ class CognitiveCandidatePipeline:
                 "technical_promotion_within_cognitive_scope_zero_authority_global_agi_not_demonstrated",
             ),
             decided_at=ts,
+            ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
             live_shift_results=tuple(validated_live_shift_results),
         )
 
@@ -2300,6 +2799,7 @@ class CognitiveCandidatePipeline:
                     global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
                     global_agi_validated=False,
                     reasons=("max_iterations_exceeded",),
+                    ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 )
 
             iterations_executed += 1
@@ -2375,6 +2875,7 @@ class CognitiveCandidatePipeline:
                     global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
                     global_agi_validated=False,
                     reasons=decision.reasons,
+                    ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 )
 
             budget_overrun = any(
@@ -2396,6 +2897,7 @@ class CognitiveCandidatePipeline:
                     global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
                     global_agi_validated=False,
                     reasons=decision.reasons,
+                    ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 )
 
         final_ts = _require_int(now_fn(), "now_fn", min_value=0)
@@ -2424,6 +2926,7 @@ class CognitiveCandidatePipeline:
             global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
             global_agi_validated=False,
             reasons=("cycle_exhausted_without_promotion",),
+            ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
         )
 
 
@@ -2436,6 +2939,8 @@ __all__ = [
     "DEFAULT_MAX_CYCLE_TOKENS",
     "DEFAULT_MAX_CYCLE_WALL_TIME_S",
     "FORBIDDEN_CANDIDATE_RUNTIME_KEYS",
+    "FORBIDDEN_DOMAIN_PLUGIN_KEYS",
+    "UNIFIED_OOD_HARNESS_CONTRACT_VERSION",
     "AtomicRollbackReceipt",
     "AuthorityEscalationRejectedError",
     "BaselineIntegrityError",
@@ -2452,6 +2957,8 @@ __all__ = [
     "LiveContextShiftError",
     "LiveContextShiftScenario",
     "LiveShiftParityResult",
+    "OodHarnessContractError",
+    "OodHarnessExecutionRecord",
     "PipelineActor",
     "PipelineRole",
     "PromotionDecisionRecord",
@@ -2461,6 +2968,7 @@ __all__ = [
     "ThirdPartyReplicationGate",
     "ThirdPartyReplicationGateDecision",
     "ThirdPartyReplicationRejectedError",
+    "UnifiedOodHarnessRunner",
     "assert_four_role_separation",
     "build_isolated_evaluable_context",
     "compute_replication_cost_hash",

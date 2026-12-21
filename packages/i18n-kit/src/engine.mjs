@@ -420,6 +420,422 @@ export function runBuildOrCheck({ repoRoot, isCheck = false, glossary = null }) 
   };
 }
 
+const MAX_STATIC_CONFIG_DEPTH = 64;
+const FORBIDDEN_STATIC_CONFIG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function tokenizeStaticTailwindConfig(code) {
+  const tokens = [];
+  const len = code.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = code[i];
+
+    // Whitespace
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // Single-line comment
+    if (ch === "/" && code[i + 1] === "/") {
+      i += 2;
+      while (i < len && code[i] !== "\n" && code[i] !== "\r") {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment
+    if (ch === "/" && code[i + 1] === "*") {
+      const endIdx = code.indexOf("*/", i + 2);
+      if (endIdx === -1) {
+        throw new Error(`Invalid tailwind-config script: unterminated block comment at offset ${i}`);
+      }
+      i = endIdx + 2;
+      continue;
+    }
+
+    // Punctuation allowed in static tailwind.config = { ... } literals
+    if (
+      ch === "{" ||
+      ch === "}" ||
+      ch === "[" ||
+      ch === "]" ||
+      ch === ":" ||
+      ch === "," ||
+      ch === "=" ||
+      ch === ";" ||
+      ch === "-"
+    ) {
+      tokens.push({ type: "punct", value: ch, pos: i });
+      i += 1;
+      continue;
+    }
+
+    // Dot: either member dot in `tailwind.config` or leading decimal `.5`
+    if (ch === ".") {
+      if (i + 1 < len && code[i + 1] >= "0" && code[i + 1] <= "9") {
+        // Fall through to number parser below
+      } else {
+        tokens.push({ type: "punct", value: ".", pos: i });
+        i += 1;
+        continue;
+      }
+    }
+
+    // Single- or double-quoted string literal (rejects template literals)
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const start = i;
+      i += 1;
+      let out = "";
+      let closed = false;
+
+      while (i < len) {
+        const c = code[i];
+        if (c === quote) {
+          i += 1;
+          closed = true;
+          break;
+        }
+        if (c === "\n" || c === "\r") {
+          throw new Error(`Invalid tailwind-config script: unterminated string literal at offset ${start}`);
+        }
+        if (c === "\\") {
+          i += 1;
+          if (i >= len) {
+            throw new Error(`Invalid tailwind-config script: unterminated escape sequence at offset ${start}`);
+          }
+          const esc = code[i];
+          if (esc === "n") {
+            out += "\n";
+            i += 1;
+          } else if (esc === "r") {
+            out += "\r";
+            i += 1;
+          } else if (esc === "t") {
+            out += "\t";
+            i += 1;
+          } else if (esc === "b") {
+            out += "\b";
+            i += 1;
+          } else if (esc === "f") {
+            out += "\f";
+            i += 1;
+          } else if (esc === "v") {
+            out += "\v";
+            i += 1;
+          } else if (esc === "0") {
+            if (i + 1 < len && code[i + 1] >= "0" && code[i + 1] <= "9") {
+              throw new Error(`Invalid tailwind-config script: octal escape sequence not allowed at offset ${i}`);
+            }
+            out += "\0";
+            i += 1;
+          } else if (esc === "\\" || esc === '"' || esc === "'" || esc === "/") {
+            out += esc;
+            i += 1;
+          } else if (esc === "\n") {
+            i += 1;
+          } else if (esc === "\r") {
+            i += code[i + 1] === "\n" ? 2 : 1;
+          } else if (esc === "x") {
+            const hex = code.slice(i + 1, i + 3);
+            if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+              throw new Error(`Invalid tailwind-config script: invalid hex escape at offset ${i}`);
+            }
+            out += String.fromCharCode(parseInt(hex, 16));
+            i += 3;
+          } else if (esc === "u") {
+            if (code[i + 1] === "{") {
+              const closeBrace = code.indexOf("}", i + 2);
+              if (closeBrace === -1) {
+                throw new Error(`Invalid tailwind-config script: unterminated unicode escape at offset ${i}`);
+              }
+              const hex = code.slice(i + 2, closeBrace);
+              if (!/^[0-9a-fA-F]+$/.test(hex)) {
+                throw new Error(`Invalid tailwind-config script: invalid unicode escape at offset ${i}`);
+              }
+              const cp = parseInt(hex, 16);
+              if (cp > 0x10ffff) {
+                throw new Error(`Invalid tailwind-config script: unicode code point out of range at offset ${i}`);
+              }
+              out += String.fromCodePoint(cp);
+              i = closeBrace + 1;
+            } else {
+              const hex = code.slice(i + 1, i + 5);
+              if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+                throw new Error(`Invalid tailwind-config script: invalid unicode escape at offset ${i}`);
+              }
+              out += String.fromCharCode(parseInt(hex, 16));
+              i += 5;
+            }
+          } else {
+            out += esc;
+            i += 1;
+          }
+        } else {
+          out += c;
+          i += 1;
+        }
+      }
+
+      if (!closed) {
+        throw new Error(`Invalid tailwind-config script: unterminated string literal at offset ${start}`);
+      }
+      tokens.push({ type: "string", value: out, pos: start });
+      continue;
+    }
+
+    // Decimal numeric literal
+    if ((ch >= "0" && ch <= "9") || ch === ".") {
+      const slice = code.slice(i);
+      const match = slice.match(/^(?:(?:0|[1-9][0-9]*)(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/);
+      if (!match) {
+        throw new Error(`Invalid tailwind-config script: invalid numeric literal at offset ${i}`);
+      }
+      const raw = match[0];
+      const nextChar = code[i + raw.length];
+      if (nextChar && /[A-Za-z0-9_$]/.test(nextChar)) {
+        throw new Error(`Invalid tailwind-config script: invalid numeric literal "${raw}${nextChar}" at offset ${i}`);
+      }
+      const num = Number(raw);
+      if (!Number.isFinite(num)) {
+        throw new Error(`Invalid tailwind-config script: non-finite numeric literal "${raw}" at offset ${i}`);
+      }
+      tokens.push({ type: "number", value: num, pos: i });
+      i += raw.length;
+      continue;
+    }
+
+    // Identifier (used only for `tailwind`, `config`, object property keys, and `true`/`false`/`null`)
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$]/.test(code[i])) {
+        i += 1;
+      }
+      tokens.push({ type: "ident", value: code.slice(start, i), pos: start });
+      continue;
+    }
+
+    throw new Error(`Invalid tailwind-config script: disallowed token "${ch}" at offset ${i}`);
+  }
+
+  return tokens;
+}
+
+/**
+ * Analisa estaticamente o conteúdo de `<script id="tailwind-config">` em modo fail-closed.
+ *
+ * Aceita exclusivamente uma única atribuição `tailwind.config = { ... }` (com ponto e vírgula
+ * opcional e comentários) contendo apenas literais JSON/JS seguros: objetos planos, arrays,
+ * strings, números finitos, booleanos e `null`.
+ *
+ * Rejeita com `Error` qualquer construção não-literal ou executável (`CallExpression`,
+ * `NewExpression`, `FunctionExpression`, funções seta, template literals, acesso a
+ * `process`/`globalThis` ou instruções adicionais).
+ *
+ * @param {string} code Conteúdo textual do bloco `<script id="tailwind-config">`.
+ * @returns {Record<string, unknown>} Objeto plano serializável correspondente a `tailwind.config`.
+ */
+export function parseStaticTailwindConfig(code) {
+  if (typeof code !== "string") {
+    throw new Error("Invalid tailwind-config script: expected string input");
+  }
+
+  const tokens = tokenizeStaticTailwindConfig(code);
+  let pos = 0;
+
+  function peek() {
+    return tokens[pos];
+  }
+
+  function consume() {
+    return tokens[pos++];
+  }
+
+  function expectIdent(expected) {
+    const tok = consume();
+    if (!tok || tok.type !== "ident" || tok.value !== expected) {
+      throw new Error(
+        `Invalid tailwind-config script: expected "${expected}", got "${tok ? tok.value : "EOF"}"`
+      );
+    }
+  }
+
+  function expectPunct(expected) {
+    const tok = consume();
+    if (!tok || tok.type !== "punct" || tok.value !== expected) {
+      throw new Error(
+        `Invalid tailwind-config script: expected "${expected}", got "${tok ? tok.value : "EOF"}"`
+      );
+    }
+  }
+
+  function parseObject(depth) {
+    if (depth > MAX_STATIC_CONFIG_DEPTH) {
+      throw new Error("Invalid tailwind-config script: maximum nesting depth exceeded");
+    }
+    expectPunct("{");
+    const obj = {};
+
+    while (true) {
+      const next = peek();
+      if (!next) {
+        throw new Error('Invalid tailwind-config script: unterminated object literal (expected "}")');
+      }
+      if (next.type === "punct" && next.value === "}") {
+        consume();
+        return obj;
+      }
+
+      const keyTok = consume();
+      let key;
+      if (keyTok.type === "string" || keyTok.type === "ident") {
+        key = keyTok.value;
+      } else if (keyTok.type === "number") {
+        key = String(keyTok.value);
+      } else {
+        throw new Error(
+          `Invalid tailwind-config script: invalid object property key "${keyTok.value}" at offset ${keyTok.pos}`
+        );
+      }
+
+      if (FORBIDDEN_STATIC_CONFIG_KEYS.has(key)) {
+        throw new Error(`Invalid tailwind-config script: disallowed property key "${key}"`);
+      }
+
+      expectPunct(":");
+      const val = parseValue(depth + 1);
+      Object.defineProperty(obj, key, {
+        value: val,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+
+      const sep = peek();
+      if (sep && sep.type === "punct" && sep.value === ",") {
+        consume();
+        continue;
+      }
+      if (sep && sep.type === "punct" && sep.value === "}") {
+        consume();
+        return obj;
+      }
+      throw new Error(
+        `Invalid tailwind-config script: expected "," or "}" in object literal, got "${sep ? sep.value : "EOF"}"`
+      );
+    }
+  }
+
+  function parseArray(depth) {
+    if (depth > MAX_STATIC_CONFIG_DEPTH) {
+      throw new Error("Invalid tailwind-config script: maximum nesting depth exceeded");
+    }
+    expectPunct("[");
+    const arr = [];
+
+    while (true) {
+      const next = peek();
+      if (!next) {
+        throw new Error('Invalid tailwind-config script: unterminated array literal (expected "]")');
+      }
+      if (next.type === "punct" && next.value === "]") {
+        consume();
+        return arr;
+      }
+
+      arr.push(parseValue(depth + 1));
+
+      const sep = peek();
+      if (sep && sep.type === "punct" && sep.value === ",") {
+        consume();
+        continue;
+      }
+      if (sep && sep.type === "punct" && sep.value === "]") {
+        consume();
+        return arr;
+      }
+      throw new Error(
+        `Invalid tailwind-config script: expected "," or "]" in array literal, got "${sep ? sep.value : "EOF"}"`
+      );
+    }
+  }
+
+  function parseValue(depth) {
+    if (depth > MAX_STATIC_CONFIG_DEPTH) {
+      throw new Error("Invalid tailwind-config script: maximum nesting depth exceeded");
+    }
+    const tok = peek();
+    if (!tok) {
+      throw new Error("Invalid tailwind-config script: unexpected end of input while parsing value");
+    }
+
+    if (tok.type === "punct" && tok.value === "{") {
+      return parseObject(depth);
+    }
+    if (tok.type === "punct" && tok.value === "[") {
+      return parseArray(depth);
+    }
+    if (tok.type === "string" || tok.type === "number") {
+      consume();
+      return tok.value;
+    }
+    if (tok.type === "punct" && tok.value === "-") {
+      consume();
+      const numTok = consume();
+      if (!numTok || numTok.type !== "number") {
+        throw new Error(
+          `Invalid tailwind-config script: expected numeric literal after "-", got "${numTok ? numTok.value : "EOF"}"`
+        );
+      }
+      return -numTok.value;
+    }
+    if (tok.type === "ident") {
+      consume();
+      if (tok.value === "true") return true;
+      if (tok.value === "false") return false;
+      if (tok.value === "null") return null;
+      throw new Error(
+        `Invalid tailwind-config script: disallowed non-literal identifier "${tok.value}" at offset ${tok.pos}`
+      );
+    }
+
+    throw new Error(
+      `Invalid tailwind-config script: unexpected token "${tok.value}" at offset ${tok.pos}`
+    );
+  }
+
+  expectIdent("tailwind");
+  expectPunct(".");
+  expectIdent("config");
+  expectPunct("=");
+
+  const rhsStart = peek();
+  if (!rhsStart || rhsStart.type !== "punct" || rhsStart.value !== "{") {
+    throw new Error(
+      `Invalid tailwind-config script: tailwind.config must be assigned an object literal, got "${rhsStart ? rhsStart.value : "EOF"}"`
+    );
+  }
+
+  const config = parseObject(0);
+
+  if (peek() && peek().type === "punct" && peek().value === ";") {
+    consume();
+  }
+
+  if (pos !== tokens.length) {
+    const trailing = tokens[pos];
+    throw new Error(
+      `Invalid tailwind-config script: unexpected trailing token "${trailing.value}" at offset ${trailing.pos}`
+    );
+  }
+
+  return config;
+}
+
 function ensureThemePreset(themesDir, domain, twConfigObj) {
   const canon = canonicalize(twConfigObj);
   const canonJson = JSON.stringify(canon);
@@ -458,7 +874,7 @@ export function ingestStitchScreen({ repoRoot, filePath, domain, screen, outputR
   if (!tailwindConfigCode) {
     throw new Error(`No <script id="tailwind-config"> found in ${filePath}`);
   }
-  const twConfigObj = new Function(`const tailwind = {}; ${tailwindConfigCode}; return tailwind.config;`)();
+  const twConfigObj = parseStaticTailwindConfig(tailwindConfigCode);
   const themeName = ensureThemePreset(themesDir, domain, twConfigObj);
 
   // Load common catalog for value->key deduplication

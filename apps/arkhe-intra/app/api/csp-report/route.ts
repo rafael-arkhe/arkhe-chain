@@ -1,4 +1,9 @@
-import { ingestCspPayload, trackPendingReport } from '../../../lib/csp-report.mjs';
+import {
+  MAX_CSP_REPORT_BYTES,
+  ingestCspPayload,
+  readBoundedJsonBody,
+  trackPendingReport,
+} from '../../../lib/csp-report.mjs';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -25,15 +30,23 @@ export async function POST(request: Request): Promise<Response> {
     return new Response('Unsupported Media Type', { status: 415 });
   }
 
+  const parsed = await readBoundedJsonBody(request, MAX_CSP_REPORT_BYTES);
+  if (!parsed.ok) {
+    if (parsed.reason === 'PAYLOAD_TOO_LARGE') {
+      return new Response('Payload Too Large', { status: 413 });
+    }
+    // Payloads malformados nunca devem bloquear ou falhar o coletor.
+    return new Response(null, { status: 204 });
+  }
+
   const selfOrigin = resolveSelfOrigin(request);
   const userAgent = request.headers.get('user-agent') || '';
   const now = Date.now();
 
-  // Processamento fire-and-forget; responde 204 imediatamente.
-  const ingestion = request
-    .json()
-    .then((raw: unknown) => {
-      ingestCspPayload(raw, selfOrigin, { now, userAgent });
+  // Processamento fire-and-forget após leitura limitada; responde 204 imediatamente.
+  const ingestion = Promise.resolve()
+    .then(() => {
+      ingestCspPayload(parsed.data, selfOrigin, { now, userAgent });
     })
     .catch(() => {
       // Payloads malformados nunca devem bloquear ou falhar o coletor.

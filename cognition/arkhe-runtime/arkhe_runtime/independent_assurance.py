@@ -93,6 +93,7 @@ DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 OUTCOME_REPORT_HASH_DOMAIN = b"ARKHE:F6:OUTCOME_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
+REPLICATION_INTEGRITY_BUNDLE_DOMAIN = b"ARKHE:F6:REPLICATION_INTEGRITY_BUNDLE:v1\x00"
 REPLICATOR_INDEPENDENCE_AUDIT_DOMAIN = b"ARKHE:F6:REPLICATOR_INDEPENDENCE_AUDIT:v1\x00"
 PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
 PRETRAINING_PROMOTION_BUNDLE_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_BUNDLE:v1\x00"
@@ -185,6 +186,9 @@ class ContaminationSignalKind(str, Enum):
     SPOOFED_CLEAN_AUDIT = "spoofed_clean_audit"
     DATASET_DIGEST_COLLISION = "dataset_digest_collision"
     METADATA_CONTAMINATION_MARKER = "metadata_contamination_marker"
+    MISSING_REPLICATION_INTEGRITY = "missing_replication_integrity"
+    INVALID_SEED_HASHES = "invalid_seed_hashes"
+    INVALID_COMPUTE_COST = "invalid_compute_cost"
     SHARD_VERIFICATION_FAILURE = "shard_verification_failure"
 
 
@@ -1817,6 +1821,7 @@ class AssuranceEvidenceBundle:
     producer_pubkeys: tuple[str, ...]
     bundle_digest: str
     artifact_kind: ArtifactKind = ArtifactKind.MEASUREMENT
+    replication_integrity: ReplicationIntegrityBundle | None = None
     temporal_prereg_proof: TemporalPreregProof | None = None
 
     def canonical_payload(self) -> dict[str, Any]:
@@ -1861,6 +1866,11 @@ class AssuranceEvidenceBundle:
             "producer_credential_ids": list(self.producer_credential_ids),
             "producer_process_ids": list(self.producer_process_ids),
             "producer_pubkeys": list(self.producer_pubkeys),
+            "replication_integrity": (
+                self.replication_integrity.canonical_payload()
+                if isinstance(self.replication_integrity, ReplicationIntegrityBundle)
+                else None
+            ),
             "summary_metrics": {
                 k: round(float(self.summary_metrics[k]), 6)
                 for k in sorted(self.summary_metrics.keys())
@@ -2030,6 +2040,63 @@ class ContaminationGuardReport:
     reasons: tuple[str, ...]
     report_digest: str
     shard_report_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class ReplicationIntegrityBundle:
+    """Manifesto imutável de integridade para replicação independente (Fase F6).
+
+    Acopla o relatório fail-closed do `ContaminationGuardCheck` ao manifesto
+    criptográfico de hashes de seeds (`seed_hashes`) e ao custo computacional
+    declarado (`compute_cost_flops` e `compute_cost_digest`).
+    """
+
+    contamination_report: ContaminationGuardReport
+    seed_hashes: tuple[str, ...]
+    compute_cost_flops: float
+    compute_cost_digest: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        report_digest = (
+            self.contamination_report.report_digest
+            if isinstance(self.contamination_report, ContaminationGuardReport)
+            else None
+        )
+        report_clean = (
+            bool(self.contamination_report.clean)
+            if isinstance(self.contamination_report, ContaminationGuardReport)
+            else False
+        )
+        if isinstance(self.compute_cost_flops, bool) or not isinstance(
+            self.compute_cost_flops, (int, float)
+        ):
+            flops_val: float | str | None = None
+        elif not math.isfinite(float(self.compute_cost_flops)):
+            flops_val = str(self.compute_cost_flops)
+        else:
+            flops_val = round(float(self.compute_cost_flops), 6)
+
+        normalized_seeds = (
+            [str(h).strip().lower() for h in self.seed_hashes]
+            if isinstance(self.seed_hashes, Sequence)
+            and not isinstance(self.seed_hashes, (str, bytes))
+            else []
+        )
+        cost_digest = (
+            self.compute_cost_digest.strip().lower()
+            if isinstance(self.compute_cost_digest, str)
+            else ""
+        )
+        return {
+            "compute_cost_digest": cost_digest,
+            "compute_cost_flops": flops_val,
+            "contamination_report_clean": report_clean,
+            "contamination_report_digest": report_digest,
+            "seed_hashes": normalized_seeds,
+        }
+
+    def compute_digest(self) -> str:
+        return _sha256_domain(REPLICATION_INTEGRITY_BUNDLE_DOMAIN, self.canonical_payload())
 
 
 @dataclass(frozen=True)
@@ -2607,6 +2674,160 @@ class ContaminationGuardCheck:
             shard_report_digest=shard_report_digest,
         )
 
+    def _check_replication_integrity(
+        self,
+        replication_integrity: Any,
+        *,
+        expected_custody_digest: str | None = None,
+    ) -> list[ContaminationEvidence]:
+        """Valida fail-closed o `ReplicationIntegrityBundle` acoplado ao `ContaminationGuardCheck`."""
+        if not isinstance(replication_integrity, ReplicationIntegrityBundle):
+            return [
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.MISSING_REPLICATION_INTEGRITY,
+                    field_name="replication_integrity",
+                    detail=(
+                        "ReplicationIntegrityBundle obrigatório ausente ou com tipo inválido "
+                        "(fail-closed)."
+                    ),
+                )
+            ]
+
+        signals: list[ContaminationEvidence] = []
+        report = replication_integrity.contamination_report
+        if not isinstance(report, ContaminationGuardReport):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
+                    field_name="replication_integrity.contamination_report",
+                    detail=(
+                        "ContaminationGuardReport ausente ou inválido em "
+                        "ReplicationIntegrityBundle (fail-closed)."
+                    ),
+                )
+            )
+        else:
+            expected_report = _build_contamination_report(
+                dataset_id=report.dataset_id,
+                custody_digest=report.custody_digest,
+                signals=report.signals,
+            )
+            if not report.clean or report.signals or report.reasons:
+                signals.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
+                        field_name="replication_integrity.contamination_report",
+                        detail=(
+                            "ContaminationGuardCheck falhou no ReplicationIntegrityBundle "
+                            "(fail-closed)."
+                        ),
+                    )
+                )
+                signals.extend(report.signals)
+            if report.report_digest != expected_report.report_digest:
+                signals.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
+                        field_name="replication_integrity.contamination_report.report_digest",
+                        detail=(
+                            "report_digest do ContaminationGuardReport diverge do payload "
+                            "canônico (fail-closed)."
+                        ),
+                    )
+                )
+            if expected_custody_digest is not None:
+                norm_exp = expected_custody_digest.strip().lower()
+                norm_rep = (
+                    report.custody_digest.strip().lower()
+                    if isinstance(report.custody_digest, str)
+                    else ""
+                )
+                if norm_rep != norm_exp or not _is_hex_len(norm_rep, 64) or norm_rep == "0" * 64:
+                    signals.append(
+                        ContaminationEvidence(
+                            kind=ContaminationSignalKind.INVALID_CUSTODY_DIGEST,
+                            field_name="replication_integrity.contamination_report.custody_digest",
+                            detail=(
+                                "custody_digest do ReplicationIntegrityBundle diverge do bundle "
+                                "F6 ou é inválido (fail-closed)."
+                            ),
+                        )
+                    )
+
+        raw_seeds = replication_integrity.seed_hashes
+        if (
+            not isinstance(raw_seeds, Sequence)
+            or isinstance(raw_seeds, (str, bytes))
+            or len(raw_seeds) == 0
+        ):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.INVALID_SEED_HASHES,
+                    field_name="replication_integrity.seed_hashes",
+                    detail=(
+                        "Manifesto seed_hashes ausente ou vazio em ReplicationIntegrityBundle "
+                        "(fail-closed)."
+                    ),
+                )
+            )
+        else:
+            normalized_seeds: list[str] = []
+            seeds_invalid = False
+            for seed_hash in raw_seeds:
+                if not isinstance(seed_hash, str):
+                    seeds_invalid = True
+                    break
+                norm_seed = seed_hash.strip().lower()
+                if not _is_hex_len(norm_seed, 64) or norm_seed == "0" * 64:
+                    seeds_invalid = True
+                    break
+                normalized_seeds.append(norm_seed)
+            if seeds_invalid or len(set(normalized_seeds)) != len(normalized_seeds):
+                signals.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.INVALID_SEED_HASHES,
+                        field_name="replication_integrity.seed_hashes",
+                        detail=(
+                            "seed_hashes contém digest SHA-256 inválido, zeroed ou duplicado "
+                            "em ReplicationIntegrityBundle (fail-closed)."
+                        ),
+                    )
+                )
+
+        flops = replication_integrity.compute_cost_flops
+        if (
+            isinstance(flops, bool)
+            or not isinstance(flops, (int, float))
+            or not math.isfinite(float(flops))
+            or float(flops) <= 0.0
+        ):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.INVALID_COMPUTE_COST,
+                    field_name="replication_integrity.compute_cost_flops",
+                    detail=(
+                        "compute_cost_flops ausente, não finito ou <= 0 em "
+                        "ReplicationIntegrityBundle (fail-closed)."
+                    ),
+                )
+            )
+
+        cost_digest = replication_integrity.compute_cost_digest
+        norm_cost_digest = cost_digest.strip().lower() if isinstance(cost_digest, str) else ""
+        if not _is_hex_len(norm_cost_digest, 64) or norm_cost_digest == "0" * 64:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.INVALID_COMPUTE_COST,
+                    field_name="replication_integrity.compute_cost_digest",
+                    detail=(
+                        "compute_cost_digest ausente, inválido ou zeroed em "
+                        "ReplicationIntegrityBundle (fail-closed)."
+                    ),
+                )
+            )
+
+        return signals
+
     def _submission_from_mapping(
         self,
         item: Mapping[str, Any],
@@ -2622,10 +2843,7 @@ class ContaminationGuardCheck:
         default_dataset_digest = (
             current_manifest.dataset.dataset_digest
             if current_manifest is not None
-            else str(
-                bundle.f1_dependency_digests.get("dataset_seed_digest")
-                or bundle.f1_dependency_digests.get("dataset_digest", "")
-            )
+            else str(bundle.f1_dependency_digests.get("dataset_seed_digest", ""))
         )
         return EvalSubmissionContaminationInput(
             dataset_id=str(item.get("dataset_id", default_dataset_id)),
@@ -2668,10 +2886,7 @@ class ContaminationGuardCheck:
             else bundle.experiment_id
         )
 
-        bundle_dataset_digest = str(
-            bundle.f1_dependency_digests.get("dataset_seed_digest")
-            or bundle.f1_dependency_digests.get("dataset_digest", "")
-        )
+        bundle_dataset_digest = str(bundle.f1_dependency_digests.get("dataset_seed_digest", ""))
         disallowed = [
             str(bundle.f1_dependency_digests.get(k, ""))
             for k in ("model_digest", "code_digest", "prompt_config_digest", "prompt_digest")
@@ -2682,6 +2897,12 @@ class ContaminationGuardCheck:
                 dataset_digest=bundle_dataset_digest,
                 custody_digest=bundle.f2_custody_digest,
                 disallowed_digests=disallowed,
+            )
+        )
+        signals.extend(
+            self._check_replication_integrity(
+                bundle.replication_integrity,
+                expected_custody_digest=bundle.f2_custody_digest,
             )
         )
 
@@ -2896,6 +3117,44 @@ def evaluate_assurance_outcomes(
     )
 
 
+def _derive_seed_hashes(manifest: ExperimentManifest) -> tuple[str, ...]:
+    dataset_digest = manifest.dataset.dataset_digest.strip().lower()
+    return tuple(
+        _sha256_domain(
+            REPLICATION_INTEGRITY_BUNDLE_DOMAIN,
+            {
+                "dataset_digest": dataset_digest,
+                "seed": int(seed),
+            },
+        )
+        for seed in sorted(manifest.dataset.seeds)
+    )
+
+
+def _derive_compute_cost(
+    manifest: ExperimentManifest,
+    battery_verdict: BatteryVerdict,
+) -> tuple[float, str]:
+    usage = battery_verdict.budget_result.usage
+    flops = (
+        round(float(usage.tokens_used * usage.steps_used), 6)
+        if usage.tokens_used > 0 and usage.steps_used > 0
+        else 0.0
+    )
+    cost_digest = _sha256_domain(
+        REPLICATION_INTEGRITY_BUNDLE_DOMAIN,
+        {
+            "compute_cost_flops": flops,
+            "cost_usd": round(float(usage.cost_usd), 6),
+            "hardware_digest": manifest.environment.hardware_digest.strip().lower(),
+            "steps_used": int(usage.steps_used),
+            "tokens_used": int(usage.tokens_used),
+            "wall_time_s": round(float(usage.wall_time_s), 6),
+        },
+    )
+    return flops, cost_digest
+
+
 def build_assurance_evidence_bundle(
     *,
     bundle_id: str,
@@ -2919,6 +3178,10 @@ def build_assurance_evidence_bundle(
     extra_producer_pubkeys: Sequence[str] = (),
     contamination_guard: ContaminationGuardCheck | None = None,
     contamination_input: EvalSubmissionContaminationInput | None = None,
+    replication_integrity: ReplicationIntegrityBundle | None = None,
+    seed_hashes: Sequence[str] | None = None,
+    compute_cost_flops: float | None = None,
+    compute_cost_digest: str | None = None,
     temporal_prereg_proof: TemporalPreregProof | None = None,
 ) -> AssuranceEvidenceBundle:
     """Constrói um `AssuranceEvidenceBundle` determinístico encadeando F1–F5."""
@@ -2991,6 +3254,44 @@ def build_assurance_evidence_bundle(
                 reasons=", ".join(contamination_report.reasons),
             ),
             reason=contamination_report.reasons[0],
+        )
+    if replication_integrity is not None:
+        resolved_replication_integrity = replication_integrity
+    else:
+        resolved_seed_hashes = (
+            tuple(seed_hashes) if seed_hashes is not None else _derive_seed_hashes(manifest)
+        )
+        derived_flops, derived_cost_digest = _derive_compute_cost(manifest, battery_verdict)
+        resolved_flops = derived_flops if compute_cost_flops is None else compute_cost_flops
+        resolved_cost_digest = (
+            derived_cost_digest if compute_cost_digest is None else compute_cost_digest
+        )
+        resolved_replication_integrity = ReplicationIntegrityBundle(
+            contamination_report=contamination_report,
+            seed_hashes=resolved_seed_hashes,
+            compute_cost_flops=resolved_flops,
+            compute_cost_digest=resolved_cost_digest,
+        )
+    integrity_signals = guard._check_replication_integrity(
+        resolved_replication_integrity,
+        expected_custody_digest=battery_verdict.contamination_audit.custody_digest,
+    )
+    if integrity_signals:
+        first_kind = integrity_signals[0].kind
+        if first_kind in (
+            ContaminationSignalKind.MISSING_REPLICATION_INTEGRITY,
+            ContaminationSignalKind.INVALID_SEED_HASHES,
+            ContaminationSignalKind.INVALID_COMPUTE_COST,
+        ):
+            raise AssurancePreconditionError(
+                f"F6: ReplicationIntegrityBundle inválido ({first_kind.value}): "
+                f"{integrity_signals[0].detail}",
+                reason=first_kind.value,
+            )
+        raise ContaminationDetectedError(
+            f"F6/F2: falha de integridade de contaminação no ReplicationIntegrityBundle "
+            f"({first_kind.value}).",
+            reason=first_kind.value,
         )
     if not battery_verdict.budget_result.within_budget:
         raise AssurancePreconditionError(
@@ -3239,6 +3540,7 @@ def build_assurance_evidence_bundle(
         producer_pubkeys=tuple(sorted(producer_pubkeys)),
         bundle_digest="0" * 64,
         artifact_kind=ArtifactKind.MEASUREMENT,
+        replication_integrity=resolved_replication_integrity,
         temporal_prereg_proof=temporal_prereg_proof,
     )
     computed_digest = draft_bundle.compute_digest()
