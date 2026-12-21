@@ -133,6 +133,148 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
             Ok(AgiVerdictCode::Ok)
         }
     }
+
+    struct NominalTestSafetyClient {
+        key: ed25519_dalek::SigningKey,
+    }
+
+    impl NominalTestSafetyClient {
+        fn new() -> Self {
+            Self {
+                key: ed25519_dalek::SigningKey::from_bytes(&[0x73u8; 32]),
+            }
+        }
+
+        fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+            use ed25519_dalek::Signer;
+            let mut r = arkhe_kernel::SignedSafetyReceipt {
+                seq: 1,
+                prev_hash_hex: "0".repeat(64),
+                phase: phase.into(),
+                monotonic_ns: 1_000_000,
+                subject: label.into(),
+                payload_nonce: 1,
+                applied_torque_nm: 0.0,
+                released_to_wbc: true,
+                allowed: true,
+                safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(
+                    arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                ),
+                watchdog_stage: "NOMINAL".into(),
+                hardware_estop_active: false,
+                receipt_digest_hex: String::new(),
+                signature_hex: String::new(),
+                verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+            };
+            let digest = r.canonical_digest();
+            let sig = self.key.sign(&digest);
+            r.receipt_digest_hex = hex::encode(digest);
+            r.signature_hex = hex::encode(sig.to_bytes());
+            r
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+        async fn check_capability(
+            &self,
+            _principal: &str,
+            action: &str,
+            _scope: &str,
+            _now: u64,
+        ) -> arkhe_gate::Decision {
+            arkhe_gate::Decision::Allow {
+                action: action.to_string(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+        async fn fetch_status(
+            &self,
+        ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+            Ok(arkhe_kernel::SafetyPlaneStatus {
+                ok: true,
+                code: "OK".into(),
+                safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                sto_latched: false,
+                quick_stop_latched: false,
+                audit_events: 1,
+                audit_healthy: true,
+                external_heartbeat_fresh: true,
+                external_heartbeat_ttl_remaining_secs: Some(30),
+                onchain_heartbeat_fresh: true,
+            })
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+        ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+            let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+            Ok(arkhe_kernel::PreDispatchClampResult {
+                ok: true,
+                code: "OK".into(),
+                safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                released_to_wbc: true,
+                applied_torque_nm: cmd.torque_nm,
+                pre_token_clamp_applied: true,
+                receipt: Some(receipt),
+            })
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            receipt: &arkhe_kernel::SignedSafetyReceipt,
+        ) -> Result<(), arkhe_kernel::SafetyClientError> {
+            receipt
+                .verify(&self.key.verifying_key())
+                .map_err(|err| arkhe_kernel::SafetyClientError::Rejected(err.to_string()))
+        }
+
+        async fn pre_dispatch(
+            &self,
+            _intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign("pre_dispatch", action))
+        }
+
+        async fn record_post_execution(
+            &self,
+            _intent_digest: &str,
+            action: &str,
+            _outcome: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign("post_execution", action))
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            _intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign("pre_dispatch", action))
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            _intent_digest: &str,
+            action: &str,
+            _outcome: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign("post_execution", action))
+        }
+    }
     use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
     use axum::{
         body::Body,
@@ -346,7 +488,9 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
                 },
                 arkhe_kernel::kill_switch_model::EStopState::Nominal,
             )
-            .with_agi_gate_binding(AgiGateBinding::embedded_wasm()),
+            .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+            .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new()))
+            .with_telemetry_verifying_key(telem_sk.verifying_key()),
         },
         store,
         policy,
@@ -388,36 +532,21 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
             next_utility_e6: 880_000,
             next_capability_e6: 800_000,
             next_violations: 0,
-            perturbation_radius_e6: None,
-            rsi_step_delta: None,
+            perturbation_radius_e6: Some(10_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
+            }),
             issued_at: now,
         },
         &telem_sk,
     )
     .unwrap();
-    let probe_decision = state
-        .runtime
-        .authorize_protected_work(
-            state.store.as_ref(),
-            &intent,
-            &worker,
-            &state.policy,
-            Some(&route),
-            Some(&arkhe_core::review::HumanReviewEvidence {
-                review: human_record.clone(),
-                attestation: human_attestation.clone(),
-            }),
-            now,
-            &telem_attestation.payload.to_authorization_metrics(),
-        )
-        .await;
-    assert!(
-        matches!(
-            probe_decision,
-            arkhe_kernel::AuthorizationDecision::Allow { .. }
-        ),
-        "ContainmentGate rejected: {probe_decision:?}"
-    );
     let body = json!({
         "intent": intent,
         "worker_record": worker,

@@ -818,6 +818,7 @@ jobs:
           psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arkhe_ci <<'SQL'
           CREATE ROLE arkhe_live LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_live_ci';
           GRANT arkhe_append, arkhe_read, arkhe_operations TO arkhe_live;
+          GRANT arkhe_broker_enqueue, arkhe_broker_execute TO arkhe_live;
           CREATE ROLE aws_writer LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'aws_writer_ci';
           GRANT arkhe_append, arkhe_read TO aws_writer;
           CREATE ROLE azure_writer LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'azure_writer_ci';
@@ -841,6 +842,7 @@ jobs:
       - name: Run arkhe-runtime PostgreSQL integration tests
         run: |
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
+          python scripts/record_gate.py runtime-async-dispatch-e2e -- cargo test --locked -p arkhe-runtime --test async_dispatch_e2e -- --ignored --nocapture
           python scripts/record_gate.py runtime-calibration-postgres -- cargo test --locked -p arkhe-runtime --test calibration_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-incremental-portable-wer -- cargo test --locked -p arkhe-runtime --test incremental_portable_wer -- --ignored --nocapture
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
