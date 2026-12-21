@@ -1,4 +1,5 @@
-.PHONY: doctor bootstrap verify-static verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor
+.PHONY: doctor bootstrap verify-static check-contracts verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor
+BASE_REF ?= origin/main
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
 
@@ -27,6 +28,11 @@ verify-static:
 	python3 scripts/static_audit.py
 	python3 scripts/check_boundaries.py
 	python3 scripts/check_configs.py
+
+check-contracts:
+	python3 contracts/agievm/scripts/export_abis.py --check-breaking $(BASE_REF)
+	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
+	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
 
 fmt:
 	cargo fmt --all --check
