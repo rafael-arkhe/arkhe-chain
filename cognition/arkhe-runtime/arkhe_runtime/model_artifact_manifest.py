@@ -6,9 +6,8 @@ interface do adaptador de ciclo de vida `pin / promote / resolve` do `ModelRegis
 
 Regras invariantes:
 - Todos os digests (`weights_sha256`, `dataset_manifest_blake3`, `mup_coordinate_digest`,
-  `shard_report_digest`, `arch_contract_digest`, `tokenizer_digest`,
-  `qat_profile.export_digest`) devem ser hexadecimais minúsculos de 64 caracteres e
-  estritamente não nulos.
+  `shard_report_digest`, `arch_contract_digest`, `tokenizer_digest`, `qat_profile.export_digest`)
+  devem ser hexadecimais minúsculos de 64 caracteres e estritamente não nulos.
 - Aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`,
   `canary`, `staging`, `head`, `main`) são rejeitados em `model_id` e `model_version`,
   em paridade com `contracts/agievm/src/ModelRegistry.sol`.
@@ -44,6 +43,7 @@ from arkhe_runtime.experiment_contract import (
 )
 
 if TYPE_CHECKING:
+    from arkhe_runtime.experiment_contract import ExperimentManifest
     from arkhe_runtime.independent_assurance import PretrainingPromotionBundle
 
 MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION = "arkhe.w3.model-artifact-manifest.v1"
@@ -717,6 +717,7 @@ class ModelRegistryLifecycleAdapter(Protocol):
         actor_id: str,
         weights_bytes: bytes | None = None,
         expected_manifest: ModelArtifactManifest | None = None,
+        f1_manifest: ExperimentManifest | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:

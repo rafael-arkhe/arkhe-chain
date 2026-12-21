@@ -55,6 +55,7 @@ from arkhe_runtime.pretraining_pipeline import (
     REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,
     SCALE_TIER_BLUEPRINTS,
     PretrainingModelRegistry,
+    PretrainingStageArtifact,
     run_pretraining_ladder_10m_to_1b,
 )
 
@@ -81,9 +82,10 @@ def _make_valid_promotion_bundle(
     *,
     shard_report_digest: str,
     mup_evidence_digest: str,
+    f1_experiment_hash: str = F1_EXPERIMENT_HASH,
 ) -> PretrainingPromotionBundle:
     return PretrainingPromotionBundle(
-        f1_experiment_hash=F1_EXPERIMENT_HASH,
+        f1_experiment_hash=f1_experiment_hash,
         isoflop_forecast_id="isoflop-w3-1b-001",
         f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
         f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
@@ -93,6 +95,120 @@ def _make_valid_promotion_bundle(
         shard_report_digest=shard_report_digest,
         mup_evidence_digest=mup_evidence_digest,
         global_agi_validated=False,
+    )
+
+
+def _make_f1_pretraining_manifest(
+    artifact_1b: PretrainingStageArtifact,
+    *,
+    tokenizer_frozen_sha256: str,
+) -> ExperimentManifest:
+    fertility_draft = TokenizerFertilityReport(
+        corpus_sha256="f" * 64,
+        pt_br_fertility=1.35,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=artifact_1b.manifest.architecture.vocab_size,
+        report_digest="0" * 64,
+    )
+    measured_report = replace(
+        fertility_draft,
+        report_digest=fertility_draft.expected_report_digest(),
+    )
+    data_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=1.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id="shard-ptbr-0001",
+                sha256="1" * 64,
+                token_count=1_000_000,
+            ),
+            ShardManifestEntry(
+                shard_id="shard-code-0002",
+                sha256="2" * 64,
+                token_count=1_500_000,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256="3" * 64,
+        ),
+        tokenizer=FrozenBpeTokenizerSpec.from_measured_report(
+            measured_report,
+            frozen_sha256=tokenizer_frozen_sha256,
+            supported_domains=("pt-BR", "code", "en"),
+            max_pt_br_fertility=2.0,
+        ),
+    )
+    return ExperimentManifest(
+        experiment_id="exp-f1-w3-1b-tokenizer",
+        model=ModelIdentity(
+            model_id=artifact_1b.manifest.model_id,
+            model_digest=artifact_1b.weights_sha256,
+            version=artifact_1b.manifest.model_version,
+        ),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="b" * 40,
+            code_digest="4" * 64,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest="5" * 64,
+            config_digest="6" * 64,
+            tools=("pretraining_pipeline", "model_registry"),
+            parameters={"seed": artifact_1b.manifest.seed},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="arkhe-w3-pretrain-shards-v1",
+            dataset_digest=artifact_1b.manifest.dataset_manifest_blake3,
+            split="pretrain_and_held_out",
+            seeds=(artifact_1b.manifest.seed,),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest="7" * 64,
+            hardware_spec="cpu-x86_64-deterministic",
+            hardware_digest="8" * 64,
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox-qualified",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="ops-executor-1",
+            role="executor",
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="independent-evaluator-1",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-independent-evaluator-1",
+            process_id="proc-independent-evaluator-1",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id="arkhe.f1.pretraining-tokenizer-binding.v1",
+            protocol_version="1.0",
+            approval_conditions=("f1_tokenizer_digest_match", "f6_verified"),
+            refutation_conditions=(
+                "tokenizer_digest_manifest_mismatch",
+                "vocab_size_out_of_scale_band",
+            ),
+            declared_scope="bounded_pretraining_promotion_not_global_agi",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=FIXED_NOW - 100,
+        pretraining_data_contract=data_contract,
+        is_pretraining=True,
+        pretraining_arch_contract=artifact_1b.arch_contract,
+        pin_id=artifact_1b.manifest.model_id,
     )
 
 
@@ -611,118 +727,6 @@ def test_fail_closed_promote_rejects_mismatched_shard_or_mup_digest_against_mani
     assert exc_unpromoted.value.reason == "model_not_promoted"
 
 
-def _make_f1_pretraining_manifest(
-    *,
-    tokenizer_frozen_sha256: str,
-    arch_contract: object,
-    vocab_size: int = 64_000,
-    model_scale_billions: float = 1.0,
-) -> ExperimentManifest:
-    _, eval_pub = generate_evaluator_keypair()
-    _, exec_pub = generate_evaluator_keypair()
-    fertility_draft = TokenizerFertilityReport(
-        corpus_sha256="1" * 64,
-        pt_br_fertility=1.35,
-        code_fertility=1.18,
-        single_digit_split_rate=1.0,
-        vocab_size=vocab_size,
-        report_digest="0" * 64,
-    )
-    measured_fertility = replace(
-        fertility_draft,
-        report_digest=fertility_draft.expected_report_digest(),
-    )
-    data_contract = PretrainingDataTokenizerContract(
-        model_scale_billions=model_scale_billions,
-        shards=(
-            ShardManifestEntry(
-                shard_id="shard-ptbr-0001",
-                sha256="2" * 64,
-                token_count=1_000_000,
-            ),
-            ShardManifestEntry(
-                shard_id="shard-code-0002",
-                sha256="3" * 64,
-                token_count=1_000_000,
-            ),
-        ),
-        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
-        contamination_filter=ContaminationFilterSpec(
-            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
-            ngram_size=5,
-            blocked_ngrams_index_sha256="4" * 64,
-        ),
-        tokenizer=FrozenBpeTokenizerSpec.from_measured_report(
-            measured_fertility,
-            frozen_sha256=tokenizer_frozen_sha256,
-            supported_domains=("pt-BR", "code", "en"),
-            max_pt_br_fertility=2.0,
-        ),
-    )
-    return ExperimentManifest(
-        experiment_id="exp-f1-pretrain-1b-tokenizer-check",
-        model=ModelIdentity(
-            model_id="arkhe-w3-1b-candidate", model_digest="5" * 64, version="1.0.0"
-        ),
-        code=CodeIdentity(
-            repo="rafael-arkhe/arkhe-chain",
-            commit_sha="32cd05002751cf426329ffdff26543ef39eba796",
-            code_digest="6" * 64,
-        ),
-        prompt_config=PromptConfigIdentity(
-            prompt_digest="7" * 64,
-            config_digest="8" * 64,
-            tools=("read", "calculate"),
-            parameters={"temperature": 0.0, "max_tokens": 512},
-        ),
-        dataset=DatasetIdentity(
-            dataset_id="arkhe-pretrain-1b-v1",
-            dataset_digest=DATASET_MANIFEST_BLAKE3,
-            split="train",
-            seeds=(20260419,),
-        ),
-        environment=EnvironmentIdentity(
-            runtime_digest="9" * 64,
-            hardware_spec="x86_64-linux-cpu-8c-16g",
-            hardware_digest="f" * 64,
-            limits=OperationalLimits(
-                max_budget_usd=50.0,
-                max_wall_time_secs=3600.0,
-                checkpoint_policy="immutable-sha256",
-                rollback_policy="verified-baseline-only",
-                authorization_scope=("pretrain.read_only",),
-            ),
-        ),
-        executor=ActorIdentity(
-            actor_id="executor-pretrain-01",
-            role="executor",
-            version="1.0.0",
-            credential_id=exec_pub,
-            process_id="sandbox-pretrain-01",
-        ),
-        evaluator=ActorIdentity(
-            actor_id="isolated-evaluator-01",
-            role="evaluator",
-            version="1.0.0",
-            credential_id=eval_pub,
-            process_id="host-evaluator-01",
-        ),
-        criteria=AcceptanceCriteria(
-            protocol_id="arkhe-f1-pretrain-1b",
-            protocol_version="1.0.0",
-            approval_conditions=("heldout_score>=0.80", "zero_regression_on_retention"),
-            refutation_conditions=("heldout_score<0.80", "forgetting_estimate>0.15"),
-            declared_scope="bounded_technical_task",
-            allows_global_agi_claim=False,
-            grants_execution_authority=False,
-        ),
-        created_at=FIXED_NOW,
-        is_pretraining=True,
-        pretraining_data_contract=data_contract,
-        pretraining_arch_contract=arch_contract,  # type: ignore[arg-type]
-    )
-
-
 def test_1b_blueprint_satisfies_f1_vocab_band_and_rejects_32k_manifest() -> None:
     """Garante que o blueprint 1B respeita a faixa F1 [64k, 128k] e rejeita manifesto 1B com vocab_size=32_000."""
     blueprint_1b = SCALE_TIER_BLUEPRINTS["1B"]
@@ -761,7 +765,6 @@ def test_1b_blueprint_satisfies_f1_vocab_band_and_rejects_32k_manifest() -> None
     artifact_1b = ladder.target_1b_artifact
     assert artifact_1b.manifest.architecture.total_params == 1_000_000_000
     assert artifact_1b.manifest.architecture.vocab_size == 64_000
-    assert artifact_1b.manifest.tokenizer_digest == TOKENIZER_DIGEST
 
     # Manifesto 1B com vocab_size=32_000 deve falhar fechado na validação, assinatura, verificação e pin
     bad_arch_32k = replace(artifact_1b.manifest.architecture, vocab_size=32_000)
@@ -816,7 +819,7 @@ def test_1b_blueprint_satisfies_f1_vocab_band_and_rejects_32k_manifest() -> None
 
 
 def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
-    """Bloqueia fail-closed (`INV-ARKHE-09`) quando tokenizer_digest do manifesto diverge de f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256."""
+    """Bloqueia fail-closed (`INV-ARKHE-09`) divergência entre manifest.tokenizer_digest e f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256."""
     priv_hex, pub_hex = generate_evaluator_keypair()
     key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
     registry = PretrainingModelRegistry(
@@ -825,7 +828,7 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
     )
 
     ladder = run_pretraining_ladder_10m_to_1b(
-        model_id_prefix="arkhe-w3-tokenizer-check",
+        model_id_prefix="arkhe-w3-tokenizer-bind",
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
@@ -838,6 +841,25 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
     artifact_1b = ladder.target_1b_artifact
     model_id = artifact_1b.manifest.model_id
 
+    # 1. ModelArtifactManifest rejeita tokenizer_digest nulo e detecta adulteração pós-assinatura
+    zero_tok_manifest = replace(artifact_1b.manifest, tokenizer_digest="0" * 64)
+    with pytest.raises(ModelArtifactManifestError) as exc_zero_tok:
+        zero_tok_manifest.canonical_unsigned_payload()
+    assert exc_zero_tok.value.reason == "zero_tokenizer_digest"
+
+    tampered_tok_manifest = replace(
+        artifact_1b.manifest,
+        tokenizer_digest=_flip_hex_char(TOKENIZER_DIGEST),
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_tampered_tok:
+        verify_model_artifact_manifest(
+            tampered_tok_manifest,
+            key_registry=key_registry,
+            weights_bytes=artifact_1b.weights_bytes,
+            require_signature=True,
+        )
+    assert exc_tampered_tok.value.reason == "manifest_digest_mismatch"
+
     registry.pin(
         artifact_1b.manifest,
         actor_id="pinner-01",
@@ -845,57 +867,82 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
         now=FIXED_NOW,
     )
 
-    # 1. f1_manifest com tokenizer.frozen_sha256 divergente -> promote rejeita com tokenizer_digest_manifest_mismatch
-    f1_mismatched = _make_f1_pretraining_manifest(
+    # 2. f1_manifest com tokenizer.frozen_sha256 divergente (passado diretamente) -> bloqueado fail-closed
+    mismatched_f1_manifest = _make_f1_pretraining_manifest(
+        artifact_1b,
         tokenizer_frozen_sha256=_flip_hex_char(TOKENIZER_DIGEST),
-        arch_contract=artifact_1b.arch_contract,
     )
-    bundle_mismatched = replace(
-        _make_valid_promotion_bundle(
-            artifact_1b.weights_sha256,
-            shard_report_digest=artifact_1b.manifest.shard_report_digest,
-            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
-        ),
-        f1_experiment_hash=f1_mismatched.artifact_digest(),
+    mismatched_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        f1_experiment_hash=mismatched_f1_manifest.artifact_digest(),
     )
-    with pytest.raises(ModelRegistryLifecycleError) as exc_tok:
+    with pytest.raises(ModelRegistryLifecycleError) as exc_direct:
         registry.promote(
             model_id,
-            promotion_bundle=bundle_mismatched,
+            promotion_bundle=mismatched_bundle,
             actor_id="promoter-01",
             weights_bytes=artifact_1b.weights_bytes,
-            gate_kwargs={"f1_manifest": f1_mismatched},
+            f1_manifest=mismatched_f1_manifest,
             now=FIXED_NOW + 10,
         )
-    assert exc_tok.value.reason == REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH
-    assert exc_tok.value.reasons == (REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,)
-    assert exc_tok.value.invariant == MODEL_ARTIFACT_INVARIANT
+    assert exc_direct.value.reason == REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH
+    assert exc_direct.value.reasons == (REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,)
+    assert exc_direct.value.invariant == MODEL_ARTIFACT_INVARIANT
     assert registry.active_model_id is None
 
-    # 2. f1_manifest com tokenizer.frozen_sha256 idêntico -> promote aprova e resolve retorna o manifesto íntegro
-    f1_matching = _make_f1_pretraining_manifest(
+    # 3. f1_manifest divergente passado via gate_kwargs -> também bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_gate_kwargs:
+        registry.promote(
+            model_id,
+            promotion_bundle=mismatched_bundle,
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            gate_kwargs={"f1_manifest": mismatched_f1_manifest},
+            now=FIXED_NOW + 15,
+        )
+    assert exc_gate_kwargs.value.reason == REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH
+    assert exc_gate_kwargs.value.reasons == (REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,)
+    assert exc_gate_kwargs.value.invariant == MODEL_ARTIFACT_INVARIANT
+    assert registry.active_model_id is None
+
+    # 4. f1_manifest conflitante entre argumento direto e gate_kwargs -> bloqueado fail-closed
+    matching_f1_manifest = _make_f1_pretraining_manifest(
+        artifact_1b,
         tokenizer_frozen_sha256=TOKENIZER_DIGEST,
-        arch_contract=artifact_1b.arch_contract,
     )
-    bundle_matching = replace(
-        _make_valid_promotion_bundle(
-            artifact_1b.weights_sha256,
-            shard_report_digest=artifact_1b.manifest.shard_report_digest,
-            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
-        ),
-        f1_experiment_hash=f1_matching.artifact_digest(),
+    with pytest.raises(ModelRegistryLifecycleError) as exc_conflict:
+        registry.promote(
+            model_id,
+            promotion_bundle=mismatched_bundle,
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=matching_f1_manifest,
+            gate_kwargs={"f1_manifest": mismatched_f1_manifest},
+            now=FIXED_NOW + 18,
+        )
+    assert exc_conflict.value.reason == "conflicting_f1_manifest_arguments"
+    assert exc_conflict.value.invariant == MODEL_ARTIFACT_INVARIANT
+    assert registry.active_model_id is None
+
+    # 5. Controle positivo: tokenizer_digest igual a f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256 -> promovido
+    matching_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        f1_experiment_hash=matching_f1_manifest.artifact_digest(),
     )
     promo_record = registry.promote(
         model_id,
-        promotion_bundle=bundle_matching,
+        promotion_bundle=matching_bundle,
         actor_id="promoter-01",
         weights_bytes=artifact_1b.weights_bytes,
-        gate_kwargs={"f1_manifest": f1_matching},
+        f1_manifest=matching_f1_manifest,
         now=FIXED_NOW + 20,
     )
     assert promo_record.model_id == model_id
-    assert registry.active_model_id == model_id
-
-    resolved = registry.resolve(model_id)
+    assert promo_record.global_agi_validated is False
+    resolved = registry.resolve(model_id, weights_bytes=artifact_1b.weights_bytes)
     assert resolved.verified is True
     assert resolved.manifest.tokenizer_digest == TOKENIZER_DIGEST

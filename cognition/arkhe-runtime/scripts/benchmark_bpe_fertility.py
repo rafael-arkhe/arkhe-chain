@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     ShardManifestEntry,
     TokenizerFertilityBenchmarkReport,
     TokenizerFertilityEntry,
+    measure_bpe_tokenizer_fertility,
 )
 
 DEFAULT_CORPUS_PATH = (
@@ -171,34 +173,27 @@ def load_f1_shard_texts(
     return all_texts, tuple(entries)
 
 
-def compute_fertility(tokenizer: Any, texts: Sequence[str]) -> float:
-    """Calcula a fertilidade média (tokens / palavras) sobre uma sequência de textos."""
-    total_tokens = 0
-    total_words = 0
-    for text in texts:
-        words = text.split()
-        if not words:
-            continue
-        encoding = tokenizer.encode(text)
-        total_tokens += len(encoding.ids)
-        total_words += len(words)
-    if total_words <= 0 or total_tokens <= 0:
-        raise ValueError("Não foi possível calcular fertilidade: corpus sem palavras ou tokens.")
-    return round(total_tokens / total_words, 6)
-
-
 def train_byte_level_bpe_tokenizer(
     texts: Sequence[str],
     *,
     vocab_size: int,
     min_frequency: int = 2,
     special_tokens: Sequence[str] = DEFAULT_SPECIAL_TOKENS,
+    split_digits: bool = True,
 ) -> tuple[Any, bytes, str]:
     """Treina um tokenizer BPE byte-level com `tokenizers` e congela `tokenizer.json`."""
     Tokenizer, decoders, models, pre_tokenizers, processors, trainers = _import_hf_tokenizers()
 
     tokenizer = Tokenizer(models.BPE(unk_token="<|unk|>"))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    if split_digits:
+        tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Digits(individual_digits=True),
+                pre_tokenizers.ByteLevel(add_prefix_space=False),
+            ]
+        )
+    else:
+        tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tokenizer.decoder = decoders.ByteLevel()
     tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)
 
@@ -258,6 +253,7 @@ def run_bpe_fertility_benchmark(
     selected_vocab_size: int | None = None,
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY,
     min_frequency: int = 2,
+    require_single_digit_split: bool = True,
 ) -> tuple[TokenizerFertilityBenchmarkReport, FrozenBpeTokenizerSpec, dict[str, Path]]:
     """Executa o benchmark comparativo 32k/64k/128k e grava artefatos congelados em disco."""
     if not vocab_sizes:
@@ -267,13 +263,14 @@ def run_bpe_fertility_benchmark(
             invariant="F0-I03",
         )
 
-    pt_br_texts, code_texts, corpus_sha256 = load_fertility_corpus(corpus_path)
+    _pt_br_texts, _code_texts, corpus_sha256 = load_fertility_corpus(corpus_path)
     training_texts, shard_entries = load_f1_shard_texts(shard_paths)
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[TokenizerFertilityEntry] = []
     frozen_bytes_by_vocab: dict[int, bytes] = {}
+    measured_reports_by_vocab: dict[int, Any] = {}
     artifact_paths: dict[str, Path] = {}
 
     for vocab_size in vocab_sizes:
@@ -282,25 +279,37 @@ def run_bpe_fertility_benchmark(
             training_texts,
             vocab_size=vocab_size,
             min_frequency=min_frequency,
+            split_digits=require_single_digit_split,
         )
         tokenizer_file = output_dir / f"tokenizer_{label}.json"
         tokenizer_file.write_bytes(frozen_bytes)
         artifact_paths[label] = tokenizer_file
         frozen_bytes_by_vocab[vocab_size] = frozen_bytes
 
-        pt_br_fertility = compute_fertility(tokenizer, pt_br_texts)
-        code_fertility = compute_fertility(tokenizer, code_texts)
+        def _encode_tokens(text: str, tok: Any = tokenizer) -> list[str]:
+            return list(tok.encode(text).tokens)
+
+        measured_report = measure_bpe_tokenizer_fertility(
+            _encode_tokens,
+            corpus_path=corpus_path,
+            expected_corpus_sha256=corpus_sha256,
+            vocab_size=vocab_size,
+        )
+        measured_reports_by_vocab[vocab_size] = measured_report
         results.append(
             TokenizerFertilityEntry(
                 vocab_label=label,
                 vocab_size=vocab_size,
                 actual_vocab_size=tokenizer.get_vocab_size(),
-                pt_br_fertility=pt_br_fertility,
-                code_fertility=code_fertility,
+                pt_br_fertility=measured_report.pt_br_fertility,
+                code_fertility=measured_report.code_fertility,
                 frozen_sha256=frozen_sha256,
                 tokenizer_path=str(tokenizer_file),
                 supported_domains=("pt-BR", "code"),
                 max_pt_br_fertility=max_pt_br_fertility,
+                fertility_report_digest=measured_report.report_digest,
+                corpus_sha256=measured_report.corpus_sha256,
+                single_digit_split_rate=measured_report.single_digit_split_rate,
             )
         )
 
@@ -317,8 +326,15 @@ def run_bpe_fertility_benchmark(
         selected_vocab_size=chosen_vocab,
         model_scale_billions=model_scale_billions,
     )
+    winner_measured_report = measured_reports_by_vocab[chosen_vocab]
+    spec = report.selected_tokenizer_spec(
+        max_pt_br_fertility=max_pt_br_fertility,
+        require_measured=True,
+        require_single_digit_split=require_single_digit_split,
+    )
     canonical_report = report.to_canonical_dict()
-    spec = report.selected_tokenizer_spec(max_pt_br_fertility=max_pt_br_fertility)
+    canonical_report["selected_tokenizer_spec"] = spec.to_canonical_dict()
+    canonical_report["measured_fertility_report"] = winner_measured_report.to_canonical_dict()
 
     selected_tokenizer_path = output_dir / "tokenizer.json"
     selected_tokenizer_path.write_bytes(frozen_bytes_by_vocab[chosen_vocab])
@@ -362,8 +378,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        required=True,
+        default=None,
         help="Diretório de saída para tokenizer.json congelado e fertility_report.json.",
+    )
+    parser.add_argument(
+        "--ci-check",
+        action="store_true",
+        help=(
+            "Executa verificação autocontida de CI em diretório temporário (quando --output-dir "
+            "não é informado) e valida o FrozenBpeTokenizerSpec medido fail-closed."
+        ),
     )
     parser.add_argument(
         "--vocab-sizes",
@@ -393,8 +417,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--min-frequency",
         type=int,
-        default=2,
-        help="Frequência mínima de fusão BPE passada ao BpeTrainer.",
+        default=None,
+        help="Frequência mínima de fusão BPE passada ao BpeTrainer (padrão: 2; em --ci-check: 1).",
     )
     return parser
 
@@ -403,17 +427,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do benchmark comparativo de fertilidade BPE."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    report, _spec, _artifacts = run_bpe_fertility_benchmark(
-        shard_paths=args.shards,
-        output_dir=args.output_dir,
-        corpus_path=args.corpus,
-        corpus_id=args.corpus_id,
-        vocab_sizes=args.vocab_sizes,
-        model_scale_billions=args.model_scale_billions,
-        selected_vocab_size=args.selected_vocab_size,
-        max_pt_br_fertility=args.max_pt_br_fertility,
-        min_frequency=args.min_frequency,
+    if args.output_dir is None and not args.ci_check:
+        parser.error("--output-dir é obrigatório quando --ci-check não é informado.")
+    resolved_min_frequency = (
+        args.min_frequency if args.min_frequency is not None else (1 if args.ci_check else 2)
     )
+
+    def _run_with_dir(target_dir: Path) -> TokenizerFertilityBenchmarkReport:
+        report, spec, _artifacts = run_bpe_fertility_benchmark(
+            shard_paths=args.shards,
+            output_dir=target_dir,
+            corpus_path=args.corpus,
+            corpus_id=args.corpus_id,
+            vocab_sizes=args.vocab_sizes,
+            model_scale_billions=args.model_scale_billions,
+            selected_vocab_size=args.selected_vocab_size,
+            max_pt_br_fertility=args.max_pt_br_fertility,
+            min_frequency=resolved_min_frequency,
+        )
+        if args.ci_check:
+            if not spec.measured_from_report or spec.fertility_report_digest is None:
+                raise ExperimentContractError(
+                    "Falha em --ci-check: FrozenBpeTokenizerSpec não emitido com evidência medida.",
+                    reason="unmeasured_tokenizer_fertility",
+                    invariant="F0-I03",
+                )
+        return report
+
+    if args.output_dir is None:
+        with tempfile.TemporaryDirectory(prefix="arkhe-bpe-fertility-ci-") as tmp_dir:
+            report = _run_with_dir(Path(tmp_dir))
+    else:
+        report = _run_with_dir(args.output_dir)
+
     print(json.dumps(report.to_canonical_dict(), sort_keys=True, ensure_ascii=False, indent=2))
     return 0
 

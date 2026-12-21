@@ -96,7 +96,7 @@ full = [
     "dep:spdx",
 ]
 tee-tdx = ["kernel-verifier", "dep:arkhe-tee", "dep:dcap-qvl"]
-rbb-pqc = ["full", "dep:arkhe-pqc-core", "arkhe-pqc-core?/ml-dsa-44"]
+rbb-pqc = ["full", "dep:arkhe-pqc-core"]
 # Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
 # NUNCA habilitar em `default`, `full` ou `wasm-verifier`.
 # Sunset: 2027-06-30 (ticket: ARKHE-FIPS204-LEGACY-SUNSET).

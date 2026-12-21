@@ -58,10 +58,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Verify arkhe-verify-core (ML-DSA-65 default + legacy gating)
+      - name: Verify arkhe-verify-core (ML-DSA-65 estrito + rejeição fail-closed de ML-DSA-44)
         run: |
-          cargo test -p arkhe-verify-core --features rbb-pqc --test rbb_protocol --test rbb_trust --test unified_golden_vectors
-          cargo test -p arkhe-verify-core --features rbb-legacy-mldsa44 --test rbb_protocol --test rbb_trust --test unified_golden_vectors
+          cargo test --locked -p arkhe-verify-core --features rbb-pqc --test rbb_protocol --test rbb_trust --test multi_suite_rbb --test unified_golden_vectors
 
       - name: Verify arkhe-provenance-mcp (sqlx 0.9 + arkhe-verify-core + arkhe-wormgraph)
         run: cargo test -p arkhe-provenance-mcp --test unified_pqc_wormgraph

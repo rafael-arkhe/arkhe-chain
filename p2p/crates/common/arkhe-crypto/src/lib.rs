@@ -327,6 +327,19 @@ impl MlDsa65KeyPair {
         }
     }
 
+    /// Deriva um par de chaves ML-DSA-65 (FIPS 204) deterministicamente a partir
+    /// de uma semente fixa de 32 bytes (uso exclusivo em vetores de teste e
+    /// ensaios reprodutíveis).
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let (pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(seed);
+        Self {
+            public: MlDsa65PublicKey {
+                key_bytes: pk.to_bytes().to_vec(),
+            },
+            private: sk,
+        }
+    }
+
     /// Serializa a chave privada ML-DSA-65 (FIPS 204) em bytes brutos (`MLDSA65_SECRET_KEY_LEN`).
     pub fn to_private_bytes(&self) -> [u8; MLDSA65_SECRET_KEY_LEN] {
         self.private.to_bytes()
@@ -1650,5 +1663,22 @@ mod tests {
             ),
             Err(CryptoError::InvalidSlhDsaKeyLength)
         );
+    }
+
+    #[test]
+    fn test_ml_dsa_65_from_seed_is_deterministic() {
+        let seed = [0x11u8; 32];
+        let kp1 = MlDsa65KeyPair::from_seed(&seed);
+        let kp2 = MlDsa65KeyPair::from_seed(&seed);
+        let kp_other = MlDsa65KeyPair::from_seed(&[0x22u8; 32]);
+
+        assert_eq!(kp1.public.key_bytes.len(), MLDSA65_PUBLIC_KEY_LEN);
+        assert_eq!(kp1.public, kp2.public);
+        assert_eq!(kp1.to_private_bytes(), kp2.to_private_bytes());
+        assert_ne!(kp1.public, kp_other.public);
+
+        let msg = b"arkhe-ml-dsa-65-deterministic-seed-vector";
+        let sig = kp1.sign(msg);
+        assert!(kp2.public.verify(msg, &sig));
     }
 }

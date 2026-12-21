@@ -1029,6 +1029,37 @@ test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input',
   );
 });
 
+test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem_input', () => {
+  const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+
+  assert.match(
+    registrationSrc,
+    /import\s*\{[^}]*\bPasswordField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/registro deve importar PasswordField de @/components/ui',
+  );
+  assert.equal(
+    /<input\b[^>]*name=["']confirmation["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']confirmation["']/.test(
+      registrationSrc,
+    ),
+    false,
+    '/registro não deve renderizar <input name="confirmation" type="password"> cru',
+  );
+  assert.ok(
+    (registrationSrc.match(/<PasswordField\b/g) || []).length >= 2,
+    '/registro deve renderizar PasswordField para senha e confirmação de senha',
+  );
+  assert.match(
+    registrationSrc,
+    /<PasswordField\b[^>]*id=["']registration-confirmation["'][^>]*label=["']Confirme a senha["'][^>]*inputProps=\{\{[^}]*name:\s*['"]confirmation['"][^}]*\}\}/,
+    '/registro deve usar PasswordField com id="registration-confirmation", label="Confirme a senha" e name: \'confirmation\'',
+  );
+  assert.match(
+    registrationSrc,
+    /accept=["']\.pem["'][^>]*onChange=\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]/,
+    '/registro deve limpar event.target.value = \'\' no onChange do input .pem',
+  );
+});
+
 test('DocumentList: sincronização na URL (q, state, dept, sort), seletor de departamento e cópia acessível', () => {
   const documentListSrc = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
   const editorDraftsCss = readFileSync(join(root, 'app/editor-drafts.css'), 'utf8');
