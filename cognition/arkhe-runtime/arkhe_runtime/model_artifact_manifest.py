@@ -37,6 +37,10 @@ from arkhe_runtime.eval_receipt import (
     pubkey_hex_from_private_hex,
     sha256_canonical,
 )
+from arkhe_runtime.experiment_contract import (
+    PRETRAINING_1B_PLUS_VOCAB_RANGE,
+    PRETRAINING_SUB_1B_VOCAB_RANGE,
+)
 
 if TYPE_CHECKING:
     from arkhe_runtime.independent_assurance import PretrainingPromotionBundle
@@ -289,6 +293,19 @@ class PretrainingArchitectureMetadata:
             raise ModelArtifactManifestError(
                 f"active_params ({active_params}) não pode exceder total_params ({total_params}).",
                 reason="active_params_exceeds_total",
+            )
+        min_vocab, max_vocab = (
+            PRETRAINING_SUB_1B_VOCAB_RANGE
+            if total_params < 1_000_000_000
+            else PRETRAINING_1B_PLUS_VOCAB_RANGE
+        )
+        if not (min_vocab <= vocab_size <= max_vocab):
+            scale_band = "<1B" if total_params < 1_000_000_000 else "1B-70B+"
+            raise ModelArtifactManifestError(
+                f"vocab_size ({vocab_size}) fora da faixa obrigatória "
+                f"[{min_vocab}, {max_vocab}] para escala {scale_band} "
+                f"(total_params={total_params}).",
+                reason="vocab_size_out_of_scale_band",
             )
         return {
             "active_params": active_params,
