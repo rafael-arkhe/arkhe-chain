@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import inspect
 import math
+import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -62,7 +63,17 @@ from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
     MetacognitiveProfile,
 )
-from arkhe_runtime.metacognition.rollback import RollbackManager
+from arkhe_runtime.metacognition.rollback import (
+    CheckpointHandle,
+    RollbackManager,
+    RollbackVerificationError,
+)
+from arkhe_runtime.metacognition.rollback import (
+    CheckpointIntegrityError as CheckpointIntegrityError,
+)
+from arkhe_runtime.metacognition.rollback import (
+    CrossRunCheckpointStore as CrossRunCheckpointStore,
+)
 from arkhe_runtime.metalearning import GateRejectionFeedback, MetaController
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
@@ -488,21 +499,32 @@ class AgenticCognitiveCycle:
             self.trajectory_evaluator = effective_gate.trajectory_evaluator
         else:
             self.interrupt_authority = interrupt_authority or InterruptAuthority()
-            self.rollback_manager = rollback_manager or RollbackManager(
-                registry=self.registry,
-                db_path=checkpoint_db_path,
-            )
             self.trajectory_evaluator = trajectory_evaluator or TrajectoryEvaluator(
                 ConstraintEngine([_RuntimeSafetyConstraint()])
             )
-            self.l4_gate = L4MetacognitiveGate(
-                interrupt_authority=self.interrupt_authority,
-                rollback_manager=self.rollback_manager,
-                trajectory_evaluator=self.trajectory_evaluator,
-                authority_key_registry=authority_key_registry,
-                active_epoch_id=active_epoch_id,
-                require_authority_token=require_authority_token,
-            )
+            if rollback_manager is not None:
+                self.rollback_manager: RollbackManager | None = rollback_manager
+            else:
+                try:
+                    self.rollback_manager = RollbackManager(
+                        registry=self.registry,
+                        db_path=checkpoint_db_path,
+                    )
+                except (sqlite3.Error, OSError, RollbackVerificationError) as exc:
+                    self.rollback_manager = None
+                    self.l4_gate = None
+                    self._latch_halt(
+                        f"corrupted or unreadable checkpoint database '{checkpoint_db_path}': {exc}"
+                    )
+            if self.rollback_manager is not None:
+                self.l4_gate = L4MetacognitiveGate(
+                    interrupt_authority=self.interrupt_authority,
+                    rollback_manager=self.rollback_manager,
+                    trajectory_evaluator=self.trajectory_evaluator,
+                    authority_key_registry=authority_key_registry,
+                    active_epoch_id=active_epoch_id,
+                    require_authority_token=require_authority_token,
+                )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
             if self.rollback_manager._registry is None:
@@ -624,6 +646,7 @@ class AgenticCognitiveCycle:
             "W_x": self.projector.W_x.tolist(),
             "b_x": self.projector.b_x.tolist(),
             "lr": float(self.projector.lr),
+            "ewc_lambda": float(self.projector.ewc_lambda),
             "replay_capacity": int(self.projector.replay_capacity),
             "star": {k: v.tolist() for k, v in self.projector.star.items()},
             "fisher": {k: v.tolist() for k, v in self.projector.fisher.items()},
@@ -657,6 +680,8 @@ class AgenticCognitiveCycle:
         self.projector.W_x = np.asarray(state["W_x"], dtype=float)
         self.projector.b_x = np.asarray(state["b_x"], dtype=float)
         self.projector.lr = float(state["lr"])
+        if "ewc_lambda" in state:
+            self.projector.ewc_lambda = float(state["ewc_lambda"])
         self.projector.replay_capacity = int(state["replay_capacity"])
         self.projector.star = {k: np.asarray(v, dtype=float) for k, v in state["star"].items()}
         self.projector.fisher = {k: np.asarray(v, dtype=float) for k, v in state["fisher"].items()}
@@ -967,6 +992,137 @@ class AgenticCognitiveCycle:
             self.meta.replay_capacity = int(state["meta_replay_capacity"])
         self.projector.lr = float(state["projector_lr"])
         self.projector.replay_capacity = int(state["projector_replay_capacity"])
+
+    def _sync_checkpoint_seq_from_store(self) -> None:
+        """Sincroniza `_checkpoint_seq` com IDs existentes no WAL para evitar colisões cross-run."""
+        max_seq = max(int(self._checkpoint_seq), int(self.step_index))
+        if self.rollback_manager is None:
+            self._checkpoint_seq = max_seq
+            return
+        try:
+            handles = self.rollback_manager.handles
+        except Exception:
+            self._checkpoint_seq = max_seq
+            return
+        for cp_id in handles:
+            for prefix in ("step-pre-", "run-commit-"):
+                if cp_id.startswith(prefix):
+                    suffix = cp_id[len(prefix) :]
+                    if suffix.isdigit():
+                        max_seq = max(max_seq, int(suffix))
+        self._checkpoint_seq = max_seq
+
+    def commit_run_checkpoint(
+        self,
+        state_id: str | None = None,
+    ) -> CheckpointHandle:
+        """Persiste snapshot verificado por digest das 7 camadas registradas em SQLite WAL.
+
+        Falha fechado (acionando `_latch_halt` e levantando `CheckpointIntegrityError`)
+        em caso de halt ativo, kill switch L2 engajado ou falha de persistência WAL.
+        """
+        containment = self._check_containment(latch_on_failure=True, require_gate=False)
+        if containment is not None:
+            raise CheckpointIntegrityError(containment.reason)
+
+        assert self.rollback_manager is not None
+        if state_id is None:
+            self._sync_checkpoint_seq_from_store()
+            self._checkpoint_seq += 1
+            effective_state_id = f"run-commit-{self._checkpoint_seq}"
+        else:
+            if not isinstance(state_id, str) or not state_id.strip():
+                reason = "state_id inválido para commit_run_checkpoint."
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(reason)
+            effective_state_id = state_id
+
+        try:
+            return self.rollback_manager.save_checkpoint(
+                effective_state_id, self._capture_all_layers()
+            )
+        except Exception as exc:
+            reason = f"run checkpoint commit failed: {exc}"
+            self._latch_halt(reason)
+            raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+
+    def resume_from_checkpoint(
+        self,
+        checkpoint_db_path: str | Path | None = None,
+        *,
+        state_id: str | None = None,
+    ) -> CheckpointHandle:
+        """Hidrata cross-run as 7 camadas registradas a partir do checkpoint WAL verificado por digest.
+
+        Se o checkpoint estiver ausente, corrompido, truncado ou com digest inválido,
+        aciona `_latch_halt` em modo fail-closed sem iniciar atuação e levanta
+        `CheckpointIntegrityError`.
+        """
+        if self._halted:
+            reason = self._halt_reason or "Cycle halted before cross-run checkpoint resume."
+            raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+
+        if checkpoint_db_path is not None:
+            target_path = Path(checkpoint_db_path)
+            if not target_path.is_file():
+                reason = f"checkpoint database not found: {target_path}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+            try:
+                size = target_path.stat().st_size
+            except OSError as exc:
+                reason = f"cannot stat checkpoint database '{target_path}': {exc}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+            if size == 0:
+                reason = f"checkpoint database is empty/truncated: {target_path}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+
+            needs_rebind = (
+                self.rollback_manager is None
+                or self.rollback_manager.db_path.resolve() != target_path.resolve()
+            )
+            if needs_rebind:
+                try:
+                    new_manager = RollbackManager(registry=self.registry, db_path=target_path)
+                except (
+                    sqlite3.Error,
+                    OSError,
+                    RollbackVerificationError,
+                    ValueError,
+                    TypeError,
+                ) as exc:
+                    reason = f"corrupted or unreadable checkpoint database '{target_path}': {exc}"
+                    self._latch_halt(reason)
+                    raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+                self.rollback_manager = new_manager
+                if self.l4_gate is not None:
+                    self.l4_gate.rollback_manager = new_manager
+        else:
+            if self.rollback_manager is None:
+                reason = "rollback_manager is None; cannot resume from checkpoint."
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+            target_path = self.rollback_manager.db_path
+            if not target_path.is_file() or target_path.stat().st_size == 0:
+                reason = f"checkpoint database missing or truncated: {target_path}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+
+        assert self.rollback_manager is not None
+        try:
+            handle = self.rollback_manager.hydrate_from_checkpoint(
+                state_id=state_id,
+                expected_layers=_MUTABLE_LAYER_NAMES,
+            )
+        except Exception as exc:
+            reason = f"cross-run checkpoint hydration failed: {exc}"
+            self._latch_halt(reason)
+            raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+
+        self._sync_checkpoint_seq_from_store()
+        return handle
 
     def decide(
         self,
