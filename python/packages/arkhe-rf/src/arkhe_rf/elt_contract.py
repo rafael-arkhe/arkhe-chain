@@ -1,8 +1,10 @@
 """Contrato de interface para extração ELT tabular em larga escala no `arkhe_rf`.
 
-Define os tipos imutáveis de especificação e manifesto de proveniência com digest
-SHA-256, além do protocolo `TabularFeatureExtractor` desacoplado de backends
-concretos (como DuckDB/Polars).
+Estende e reexporta o contrato canônico definido em :mod:`arkhe_rf.etl_contract`
+(`ColumnContract`, `QualityInvariant`, `ELTContractError`, validadores SHA-256),
+adicionando especificação tabular, manifesto Parquet com linhagem encadeada
+(`parent_manifest_sha256`, `upstream_stage`) e o protocolo `TabularFeatureExtractor`
+com interoperabilidade Arrow/Polars.
 """
 
 from __future__ import annotations
@@ -10,40 +12,25 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 import struct
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from .etl_contract import (
+    ColumnContract,
+    ColumnDType,
+    ELTContractError,
+    FeatureDatasetManifest,
+    QualityInvariant,
+    validate_column_identifier,
+    validate_sha256_hex,
+)
+
 ELT_MANIFEST_SCHEMA_VERSION = "arkhe.rf.elt.parquet.v1"
 
-_VALID_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
 NormalizationMethod = Literal["zscore", "minmax"]
-
-
-class ELTContractError(ValueError):
-    """Erro de violação fail-closed do contrato ELT tabular."""
-
-
-def validate_column_identifier(name: str, *, field_name: str = "coluna") -> str:
-    """Valida um identificador de coluna SQL seguro para uso em consultas ELT."""
-    if not isinstance(name, str) or not _VALID_IDENTIFIER_RE.match(name):
-        raise ELTContractError(
-            f"Identificador inválido para {field_name}: {name!r}. "
-            "Use apenas letras ASCII, dígitos e '_' iniciando por letra ou '_'."
-        )
-    return name
-
-
-def validate_sha256_hex(digest: str, *, field_name: str = "digest") -> str:
-    """Valida que um digest SHA-256 possui 64 caracteres hexadecimais minúsculos."""
-    if not isinstance(digest, str) or not _HEX_SHA256_RE.match(digest):
-        raise ELTContractError(f"Digest SHA-256 inválido para {field_name}: {digest!r}.")
-    return digest
 
 
 def compute_file_sha256(path: str | Path, *, chunk_size: int = 65536) -> str:
@@ -108,13 +95,17 @@ def compute_canonical_features_sha256(
 
 @dataclass(frozen=True)
 class TabularFeatureSpec:
-    """Especificação determinística para extração e normalização tabular."""
+    """Especificação determinística para extração, validação de contrato e normalização tabular."""
 
     feature_columns: tuple[str, ...]
     order_by: tuple[str, ...] = ()
     normalization: NormalizationMethod = "zscore"
     normalized_prefix: str = "norm_"
     epsilon: float = 1e-12
+    column_contracts: tuple[ColumnContract, ...] = ()
+    quality_invariant: QualityInvariant | None = None
+    parent_manifest_sha256: str | None = None
+    upstream_stage: str | None = None
 
     def __post_init__(self) -> None:
         if not self.feature_columns:
@@ -143,6 +134,35 @@ class TabularFeatureSpec:
         if not math.isfinite(self.epsilon) or self.epsilon <= 0.0:
             raise ELTContractError("`epsilon` deve ser um float finito e estritamente positivo.")
 
+        contracts = tuple(self.column_contracts)
+        seen_contracts: set[str] = set()
+        for contract in contracts:
+            if not isinstance(contract, ColumnContract):
+                raise ELTContractError(
+                    f"`column_contracts` deve conter apenas ColumnContract; recebido: {contract!r}"
+                )
+            if contract.name in seen_contracts:
+                raise ELTContractError(
+                    f"`column_contracts` não pode conter coluna duplicada: {contract.name!r}"
+                )
+            seen_contracts.add(contract.name)
+        object.__setattr__(self, "column_contracts", contracts)
+
+        if self.quality_invariant is not None and not isinstance(self.quality_invariant, QualityInvariant):
+            raise ELTContractError(
+                f"`quality_invariant` deve ser QualityInvariant ou None; recebido: {self.quality_invariant!r}"
+            )
+
+        if self.parent_manifest_sha256 is not None:
+            validate_sha256_hex(self.parent_manifest_sha256, field_name="parent_manifest_sha256")
+        if self.upstream_stage is not None:
+            if not isinstance(self.upstream_stage, str) or not self.upstream_stage.strip():
+                raise ELTContractError("`upstream_stage` deve ser uma string não vazia quando informado.")
+            if self.parent_manifest_sha256 is None:
+                raise ELTContractError(
+                    "`upstream_stage` exige `parent_manifest_sha256` para preservar linhagem fail-closed."
+                )
+
     @property
     def normalized_columns(self) -> tuple[str, ...]:
         """Nomes determinísticos das colunas normalizadas emitidas."""
@@ -151,7 +171,7 @@ class TabularFeatureSpec:
 
 @dataclass(frozen=True)
 class ParquetFeatureManifest:
-    """Manifesto verificável da execução ELT Parquet -> features normalizadas."""
+    """Manifesto verificável da execução ELT Parquet -> features normalizadas com linhagem."""
 
     schema_version: str
     backend: str
@@ -165,6 +185,8 @@ class ParquetFeatureManifest:
     normalized_columns: tuple[str, ...]
     normalization: NormalizationMethod
     stats: dict[str, dict[str, float]] = field(default_factory=dict)
+    parent_manifest_sha256: str | None = None
+    upstream_stage: str | None = None
 
     def __post_init__(self) -> None:
         if not self.schema_version:
@@ -180,6 +202,15 @@ class ParquetFeatureManifest:
             raise ELTContractError(
                 "`feature_columns` e `normalized_columns` devem ser não vazios e ter o mesmo tamanho."
             )
+        if self.parent_manifest_sha256 is not None:
+            validate_sha256_hex(self.parent_manifest_sha256, field_name="parent_manifest_sha256")
+        if self.upstream_stage is not None:
+            if not isinstance(self.upstream_stage, str) or not self.upstream_stage.strip():
+                raise ELTContractError("`upstream_stage` deve ser uma string não vazia quando informado.")
+            if self.parent_manifest_sha256 is None:
+                raise ELTContractError(
+                    "`upstream_stage` exige `parent_manifest_sha256` para preservar linhagem fail-closed."
+                )
 
     def to_dict(self) -> dict[str, Any]:
         """Converte o manifesto para dicionário serializável em JSON."""
@@ -196,16 +227,22 @@ class ParquetFeatureManifest:
             "normalized_columns": list(self.normalized_columns),
             "normalization": self.normalization,
             "stats": {col: dict(col_stats) for col, col_stats in sorted(self.stats.items())},
+            "parent_manifest_sha256": self.parent_manifest_sha256,
+            "upstream_stage": self.upstream_stage,
         }
 
     def to_json(self) -> str:
         """Serializa o manifesto em JSON canônico (chaves ordenadas)."""
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
+    def manifest_sha256(self) -> str:
+        """Calcula o digest SHA-256 canônico deste manifesto Parquet."""
+        return hashlib.sha256(self.to_json().encode("utf-8")).hexdigest()
+
 
 @runtime_checkable
 class TabularFeatureExtractor(Protocol):
-    """Contrato para extratores ELT tabulares Parquet -> features normalizadas."""
+    """Contrato para extratores ELT tabulares Parquet -> features normalizadas e Arrow/Polars."""
 
     @property
     def backend_name(self) -> str:
@@ -217,20 +254,39 @@ class TabularFeatureExtractor(Protocol):
         input_parquet: str | Path,
         output_parquet: str | Path,
         spec: TabularFeatureSpec,
+        *,
+        upstream_manifest: FeatureDatasetManifest | None = None,
     ) -> ParquetFeatureManifest:
-        """Ingere Parquet, normaliza features e emite Parquet + manifesto SHA-256."""
+        """Ingere Parquet, valida contrato/invariantes, normaliza features e emite manifesto SHA-256."""
         ...
 
-    def verify_manifest(self, manifest: ParquetFeatureManifest) -> bool:
-        """Verifica integridade fail-closed do arquivo Parquet e do digest das features."""
+    def verify_manifest(
+        self,
+        manifest: ParquetFeatureManifest,
+        *,
+        expected_parent_manifest_sha256: str | None = None,
+    ) -> bool:
+        """Verifica integridade fail-closed do Parquet, digest das features e linhagem upstream."""
+        ...
+
+    def to_arrow_table(self, parquet_path: str | Path) -> Any:
+        """Materializa Parquet emitido como `pyarrow.Table` zero-copy via DuckDB (`rel.arrow()`)."""
+        ...
+
+    def to_polars_dataframe(self, parquet_path: str | Path) -> Any:
+        """Carrega Parquet emitido como `polars.DataFrame` quando o extra `analytics` está instalado."""
         ...
 
 
 __all__ = [
+    "ColumnContract",
+    "ColumnDType",
     "ELT_MANIFEST_SCHEMA_VERSION",
     "ELTContractError",
+    "FeatureDatasetManifest",
     "NormalizationMethod",
     "ParquetFeatureManifest",
+    "QualityInvariant",
     "TabularFeatureExtractor",
     "TabularFeatureSpec",
     "compute_canonical_features_sha256",
