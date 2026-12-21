@@ -1,4 +1,4 @@
-import type { DocumentTemplate, DraftStorageScope, LocalDocumentDraft } from './types';
+import type { Document, DocumentTemplate, DraftStorageScope, LocalDocumentDraft } from './types';
 
 export const DRAFT_STORAGE_PREFIX = 'arkhe-intra:draft:';
 export const DRAFT_AUTOSAVE_DEBOUNCE_MS = 500;
@@ -12,6 +12,152 @@ export const DOCUMENT_DEPARTMENTS = [
 ] as const;
 
 export const DEFAULT_DOCUMENT_DEPARTMENT = DOCUMENT_DEPARTMENTS[0];
+
+export const DOCUMENT_LIST_STATES = [
+  'draft',
+  'review',
+  'reviewed',
+  'changes_requested',
+  'approved',
+  'anchoring',
+  'published',
+] as const;
+
+export const DOCUMENT_LIST_SORTS = ['recent', 'title'] as const;
+
+export type DocumentListStateFilter = 'all' | (typeof DOCUMENT_LIST_STATES)[number];
+export type DocumentListDepartmentFilter = 'all' | (typeof DOCUMENT_DEPARTMENTS)[number];
+export type DocumentListSort = (typeof DOCUMENT_LIST_SORTS)[number];
+
+export interface DocumentListQueryState {
+  readonly q: string;
+  readonly state: DocumentListStateFilter;
+  readonly dept: DocumentListDepartmentFilter;
+  readonly sort: DocumentListSort;
+}
+
+export const DEFAULT_DOCUMENT_LIST_QUERY: DocumentListQueryState = {
+  q: '',
+  state: 'all',
+  dept: 'all',
+  sort: 'recent',
+};
+
+export interface QueryParamsLike {
+  get(name: string): string | null;
+}
+
+export type DocumentListQueryInput =
+  | QueryParamsLike
+  | string
+  | Record<string, string | readonly string[] | undefined | null>
+  | null
+  | undefined;
+
+export type FilterableDocument = Pick<Document, 'title' | 'body' | 'department' | 'state' | 'createdAt'>;
+
+const VALID_DOCUMENT_STATES: ReadonlySet<string> = new Set(DOCUMENT_LIST_STATES);
+const VALID_DOCUMENT_DEPARTMENTS: ReadonlySet<string> = new Set(DOCUMENT_DEPARTMENTS);
+const VALID_DOCUMENT_SORTS: ReadonlySet<string> = new Set(DOCUMENT_LIST_SORTS);
+const LEGAL_DEPARTMENT_PATTERN = /juríd|compliance|governan/i;
+
+function readQueryParam(input: DocumentListQueryInput, key: string): string | null {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const normalized = input.startsWith('?') ? input.slice(1) : input;
+    return new URLSearchParams(normalized).get(key);
+  }
+  if (typeof (input as QueryParamsLike).get === 'function') {
+    return (input as QueryParamsLike).get(key);
+  }
+  const raw = (input as Record<string, string | readonly string[] | undefined | null>)[key];
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0];
+  return null;
+}
+
+function normalizeStateFilter(raw: string | null | undefined): DocumentListStateFilter {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  return VALID_DOCUMENT_STATES.has(value) ? (value as DocumentListStateFilter) : 'all';
+}
+
+function normalizeDepartmentFilter(raw: string | null | undefined): DocumentListDepartmentFilter {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  return VALID_DOCUMENT_DEPARTMENTS.has(value) ? (value as DocumentListDepartmentFilter) : 'all';
+}
+
+function normalizeSort(raw: string | null | undefined): DocumentListSort {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  return VALID_DOCUMENT_SORTS.has(value) ? (value as DocumentListSort) : 'recent';
+}
+
+export function parseDocumentListQuery(searchParams: DocumentListQueryInput): DocumentListQueryState {
+  const rawQuery = readQueryParam(searchParams, 'q');
+  return {
+    q: typeof rawQuery === 'string' ? rawQuery.trim() : '',
+    state: normalizeStateFilter(readQueryParam(searchParams, 'state')),
+    dept: normalizeDepartmentFilter(readQueryParam(searchParams, 'dept')),
+    sort: normalizeSort(readQueryParam(searchParams, 'sort')),
+  };
+}
+
+export function buildDocumentListQuery(state: Partial<DocumentListQueryState>): URLSearchParams {
+  const params = new URLSearchParams();
+  const q = typeof state.q === 'string' ? state.q.trim() : '';
+  const normalizedState = normalizeStateFilter(state.state);
+  const normalizedDept = normalizeDepartmentFilter(state.dept);
+  const normalizedSort = normalizeSort(state.sort);
+
+  if (q) params.set('q', q);
+  if (normalizedState !== 'all') params.set('state', normalizedState);
+  if (normalizedDept !== 'all') params.set('dept', normalizedDept);
+  if (normalizedSort !== 'recent') params.set('sort', normalizedSort);
+
+  return params;
+}
+
+export function serializeDocumentListQuery(state: Partial<DocumentListQueryState>): string {
+  return buildDocumentListQuery(state).toString();
+}
+
+export function hasActiveDocumentListFilters(state: Partial<DocumentListQueryState>): boolean {
+  const q = typeof state.q === 'string' ? state.q.trim() : '';
+  const normalizedState = normalizeStateFilter(state.state);
+  const normalizedDept = normalizeDepartmentFilter(state.dept);
+  return Boolean(q || normalizedState !== 'all' || normalizedDept !== 'all');
+}
+
+export function filterDocuments<T extends FilterableDocument>(
+  documents: readonly T[],
+  query: Partial<DocumentListQueryState>,
+  options?: { readonly legal?: boolean },
+): T[] {
+  const legal = Boolean(options?.legal);
+  const normalizedQuery = typeof query.q === 'string' ? query.q.trim().toLocaleLowerCase('pt-BR') : '';
+  const normalizedState = normalizeStateFilter(query.state);
+  const normalizedDept = normalizeDepartmentFilter(query.dept);
+  const normalizedSort = normalizeSort(query.sort);
+
+  return documents
+    .filter(doc => {
+      if (legal && !LEGAL_DEPARTMENT_PATTERN.test(doc.department)) return false;
+      if (normalizedState !== 'all' && doc.state !== normalizedState) return false;
+      if (normalizedDept !== 'all' && doc.department !== normalizedDept) return false;
+      if (normalizedQuery) {
+        const haystack = `${doc.title} ${doc.body} ${doc.department}`.toLocaleLowerCase('pt-BR');
+        if (!haystack.includes(normalizedQuery)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (normalizedSort === 'title') {
+        return a.title.localeCompare(b.title, 'pt-BR');
+      }
+      const timeA = Date.parse(a.createdAt);
+      const timeB = Date.parse(b.createdAt);
+      return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+    });
+}
 
 export type DraftFields = Pick<LocalDocumentDraft, 'title' | 'department' | 'body'>;
 

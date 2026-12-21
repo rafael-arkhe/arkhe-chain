@@ -12,9 +12,14 @@ from typing import Any
 
 from .bundle import (
     BUNDLE_VERSION,
+    OVB_SIGNATURE_DOMAIN,
+    OvbSignature,
+    OvbVerificationReport,
     build_wormgraph_node,
     canonical_agent_identity,
     compute_ovb_mmr_root,
+    ovb_signing_message,
+    sign_ovb_bundle,
     verify_ovb_bundle,
 )
 from .co_attestation import (
@@ -91,6 +96,9 @@ __all__ = [
     "CoAttestedProofBundle",
     "GateDecision",
     "MultiSchemeProverRelayer",
+    "OVB_SIGNATURE_DOMAIN",
+    "OvbSignature",
+    "OvbVerificationReport",
     "PQ_STARK_DOMAIN",
     "ProofSchemeId",
     "ProofSchemePolicy",
@@ -124,5 +132,7 @@ __all__ = [
     "evaluate_signed",
     "generate_ed25519_keypair",
     "generate_mldsa65_keypair",
+    "ovb_signing_message",
+    "sign_ovb_bundle",
     "verify_ovb_bundle",
 ]

@@ -221,6 +221,7 @@ fn select_store(
             tracing::info!(
                 store = "hybrid-invariants",
                 hnsw_ef_search = search_config.ef_search(),
+                hnsw_iterative_scan = search_config.iterative_scan().as_sql_value(),
                 "configured BM25 + pgvector + RRF + calibrated/HTTP reranker retriever"
             );
             return Ok(Box::new(store));
@@ -276,6 +277,7 @@ fn select_store(
     tracing::info!(
         store = "pgvector",
         hnsw_ef_search = search_config.ef_search(),
+        hnsw_iterative_scan = search_config.iterative_scan().as_sql_value(),
         "configured pgvector store"
     );
     Ok(Box::new(

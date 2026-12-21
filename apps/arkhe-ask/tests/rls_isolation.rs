@@ -693,6 +693,228 @@ async fn sqlx_migrate_applies_all_migrations_on_clean_schema() {
     admin.close().await;
 }
 
+#[tokio::test]
+#[ignore = "requires live pgvector PostgreSQL with arkhe_ask_app non-superuser role"]
+async fn test_partitioned_chunks_preserves_force_rls_and_tenant_pruning() {
+    let (journal, admin, schema) = support::fixture().await;
+    let pool = journal.pool();
+
+    // 1. Verify `chunks` is HASH-partitioned (`relkind = 'p'`) with 16 child partitions
+    //    (`chunks_p00`..`chunks_p15`), all enforcing ENABLE + FORCE ROW LEVEL SECURITY,
+    //    `tenant_isolation_chunks` policy, zero PUBLIC grants, and local HNSW indexes
+    //    with explicit `m = 16, ef_construction = 128`.
+    let (parent_kind, parent_rls, parent_force_rls): (String, bool, bool) = sqlx::query_as(
+        "SELECT c.relkind::text, c.relrowsecurity, c.relforcerowsecurity \
+         FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = 'chunks'",
+    )
+    .bind(&schema)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        parent_kind, "p",
+        "chunks must be a partitioned table (relkind = 'p')"
+    );
+    assert!(
+        parent_rls && parent_force_rls,
+        "chunks parent must enforce ENABLE + FORCE ROW LEVEL SECURITY"
+    );
+
+    let partitions: Vec<(String, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT \
+             child.relname, \
+             child.relrowsecurity, \
+             child.relforcerowsecurity, \
+             EXISTS ( \
+                 SELECT 1 FROM pg_policies p \
+                 WHERE p.schemaname = n.nspname \
+                   AND p.tablename = child.relname \
+                   AND p.policyname = 'tenant_isolation_chunks' \
+             ) AS has_policy, \
+             has_table_privilege( \
+                 'public', \
+                 child.oid, \
+                 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER' \
+             ) AS has_public_grants \
+         FROM pg_inherits inh \
+         JOIN pg_class parent ON parent.oid = inh.inhparent \
+         JOIN pg_class child ON child.oid = inh.inhrelid \
+         JOIN pg_namespace n ON n.oid = parent.relnamespace \
+         WHERE n.nspname = $1 AND parent.relname = 'chunks' \
+         ORDER BY child.relname",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        partitions.len(),
+        16,
+        "chunks must have exactly 16 initial HASH partitions"
+    );
+    for (part_name, rls, force_rls, has_policy, has_public_grants) in &partitions {
+        assert!(
+            *rls && *force_rls,
+            "partition {part_name} must enforce ENABLE + FORCE ROW LEVEL SECURITY"
+        );
+        assert!(
+            *has_policy,
+            "partition {part_name} must have tenant_isolation_chunks policy"
+        );
+        assert!(
+            !*has_public_grants,
+            "partition {part_name} must not grant privileges to PUBLIC"
+        );
+    }
+
+    let hnsw_indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname, indexdef \
+         FROM pg_indexes \
+         WHERE schemaname = $1 \
+           AND tablename LIKE 'chunks_p%' \
+           AND indexdef LIKE '%USING hnsw%' \
+         ORDER BY indexname",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        hnsw_indexes.len(),
+        16,
+        "each of the 16 chunks partitions must have a local HNSW index"
+    );
+    for (idx_name, idx_def) in &hnsw_indexes {
+        assert!(
+            idx_def.contains("m='16'") && idx_def.contains("ef_construction='128'"),
+            "HNSW index {idx_name} must specify m=16 and ef_construction=128: {idx_def}"
+        );
+    }
+
+    // 2. Verify outbox cleanup removed redundant partial indexes and dead lease columns.
+    let outbox_partial_indexes: Vec<(String,)> = sqlx::query_as(
+        "SELECT indexname FROM pg_indexes \
+         WHERE schemaname = $1 \
+           AND tablename = 'ask_verified_outbox' \
+           AND indexdef LIKE '%WHERE (published_at IS NULL)%' \
+         ORDER BY indexname",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        outbox_partial_indexes,
+        vec![("ask_verified_claimable_idx".to_string(),)],
+        "only ask_verified_claimable_idx must remain as partial index on ask_verified_outbox"
+    );
+
+    let dead_columns: Vec<(String,)> = sqlx::query_as(
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_schema = $1 \
+           AND table_name = 'ask_verified_outbox' \
+           AND column_name IN ('lease_expires_at', 'lease_owner')",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert!(
+        dead_columns.is_empty(),
+        "dead lease columns must be dropped from ask_verified_outbox: {dead_columns:?}"
+    );
+
+    // 3. Seed chunks across multiple tenants and verify EXPLAIN partition pruning by tenant_id
+    //    and strict cross-tenant isolation under FORCE RLS.
+    let store = PgVectorStore::new(pool.clone(), Arc::new(UnitEmbedder));
+    for (tenant, id, text) in [
+        ("tenant-alpha", "doc-1", "Alpha confidential record"),
+        ("tenant-beta", "doc-1", "Beta confidential record"),
+        ("tenant-gamma", "doc-1", "Gamma confidential record"),
+    ] {
+        store.insert(tenant, id, text).await.unwrap();
+    }
+
+    let query_vec = pgvector::Vector::from(UnitEmbedder.embed("probe").await.unwrap());
+    let mut tx = journal
+        .rls_pool()
+        .begin_tenant("tenant-alpha")
+        .await
+        .unwrap();
+    let plan_rows: Vec<(String,)> = sqlx::query_as(
+        "EXPLAIN (COSTS OFF) \
+         SELECT tenant_id, id, text \
+         FROM chunks \
+         WHERE tenant_id = 'tenant-alpha' \
+         ORDER BY embedding <=> $1 \
+         LIMIT 5",
+    )
+    .bind(query_vec)
+    .fetch_all(tx.conn())
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let plan = plan_rows
+        .into_iter()
+        .map(|(line,)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let scanned_partitions: Vec<&str> = partitions
+        .iter()
+        .map(|(name, ..)| name.as_str())
+        .filter(|name| plan.contains(name))
+        .collect();
+    assert_eq!(
+        scanned_partitions.len(),
+        1,
+        "EXPLAIN must prune to exactly 1 hash partition for tenant_id='tenant-alpha', got {scanned_partitions:?} in:\n{plan}"
+    );
+
+    let alpha_rows = store.retrieve("tenant-alpha", "probe", 10).await.unwrap();
+    assert_eq!(alpha_rows.len(), 1);
+    assert_eq!(alpha_rows[0].tenant_id, "tenant-alpha");
+    assert_eq!(alpha_rows[0].text, "Alpha confidential record");
+
+    let beta_rows = store.retrieve("tenant-beta", "probe", 10).await.unwrap();
+    assert_eq!(beta_rows.len(), 1);
+    assert_eq!(beta_rows[0].tenant_id, "tenant-beta");
+    assert_eq!(beta_rows[0].text, "Beta confidential record");
+
+    // Unscoped query without app.tenant_id must still fail closed on partitioned chunks.
+    let unscoped: Result<Vec<(String,)>, _> = sqlx::query_as("SELECT id FROM chunks")
+        .fetch_all(pool)
+        .await;
+    assert!(
+        unscoped.is_err(),
+        "unscoped SELECT on partitioned chunks must fail closed"
+    );
+
+    // Cross-tenant INSERT must still be rejected by WITH CHECK on partitioned chunks.
+    let mut tx = journal
+        .rls_pool()
+        .begin_tenant("tenant-alpha")
+        .await
+        .unwrap();
+    let cross_insert = sqlx::query(
+        "INSERT INTO chunks (tenant_id, id, text, embedding) VALUES ('tenant-beta', 'forged', 'evil', $1)",
+    )
+    .bind(pgvector::Vector::from(
+        UnitEmbedder.embed("evil").await.unwrap(),
+    ))
+    .execute(tx.conn())
+    .await;
+    assert!(
+        cross_insert.is_err(),
+        "WITH CHECK must reject cross-tenant INSERT into partitioned chunks"
+    );
+    tx.rollback().await.unwrap();
+
+    support::cleanup(&journal, admin, schema).await;
+}
+
 #[test]
 fn test_rls_pool_transaction_pooling_disables_statement_cache() {
     use arkhe_ask::events::{

@@ -673,10 +673,11 @@ async fn pgvector_legacy_migration_preserves_unassigned_rows_without_exposing_th
 async fn pgvector_iterative_scan_fills_small_tenant_results_without_pool_leak() {
     let (store, admin, schema) = shared_test_store().await;
     let pool = store.pool();
-    // About 1% belong to the target tenant; all other vectors are closer.
+    // About 1% belong to the target tenant in the same HASH(tenant_id) partition
+    // (`large-14` collides with `small` under MODULUS 16); all other vectors are closer.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}.chunks(tenant_id,id,text,embedding)
-        SELECT 'large', 'a-' || g, 'Sydney', (ARRAY[1.0::real, (g/1000000.0)::real]
+        SELECT 'large-14', 'a-' || g, 'Sydney', (ARRAY[1.0::real, (g/1000000.0)::real]
             || array_fill(0.0::real, ARRAY[1534]))::vector
         FROM generate_series(1,1000) g"
     )))

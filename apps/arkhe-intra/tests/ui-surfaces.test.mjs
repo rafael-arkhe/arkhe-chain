@@ -1024,3 +1024,53 @@ test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input',
     '/recuperar deve limpar event.target.value = \'\' no bloco finally do onChange do input .pem',
   );
 });
+
+test('DocumentList: sincronização na URL (q, state, dept, sort), seletor de departamento e cópia acessível', () => {
+  const documentListSrc = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
+  const editorDraftsCss = readFileSync(join(root, 'app/editor-drafts.css'), 'utf8');
+
+  // Contrato URL-driven sem estado efêmero duplicado de stateFilter/sort
+  assert.ok(documentListSrc.includes('useSearchParams'), 'document-list.tsx deve ler filtros da URL via useSearchParams');
+  assert.ok(
+    documentListSrc.includes('router.replace(nextUrl, { scroll: false })'),
+    'document-list.tsx deve atualizar a URL via router.replace(..., { scroll: false })',
+  );
+  assert.ok(documentListSrc.includes('parseDocumentListQuery'), 'document-list.tsx deve usar parseDocumentListQuery');
+  assert.ok(documentListSrc.includes('serializeDocumentListQuery'), 'document-list.tsx deve usar serializeDocumentListQuery');
+  assert.ok(documentListSrc.includes('filterDocuments'), 'document-list.tsx deve usar filterDocuments');
+  assert.ok(documentListSrc.includes('DOCUMENT_DEPARTMENTS'), 'document-list.tsx deve popular departamentos com DOCUMENT_DEPARTMENTS');
+  assert.equal(
+    documentListSrc.includes("useState('all')"),
+    false,
+    'document-list.tsx não deve manter stateFilter duplicado em useState',
+  );
+  assert.equal(
+    documentListSrc.includes("useState('recent')"),
+    false,
+    'document-list.tsx não deve manter sort duplicado em useState',
+  );
+
+  // Controles acessíveis obrigatórios em pt-BR
+  assert.ok(
+    documentListSrc.includes('aria-label="Filtrar por departamento"'),
+    'document-list.tsx deve renderizar <select aria-label="Filtrar por departamento">',
+  );
+  assert.ok(
+    documentListSrc.includes('Limpar filtros'),
+    'document-list.tsx deve oferecer ação Limpar filtros quando houver filtro ativo',
+  );
+  assert.ok(
+    documentListSrc.includes('<CopyButton') && documentListSrc.includes('label="Copiar link da consulta"'),
+    'document-list.tsx deve usar CopyButton acessível (aria-live="polite") com rótulo "Copiar link da consulta"',
+  );
+
+  // CSS responsivo sem layout shift e foco visível WCAG 2.2
+  assert.ok(
+    editorDraftsCss.includes('.library-tools.library-tools--documents'),
+    'editor-drafts.css deve definir layout responsivo para .library-tools--documents',
+  );
+  assert.ok(
+    editorDraftsCss.includes('.library-tools-actions .button:focus-visible'),
+    'editor-drafts.css deve manter foco visível :focus-visible na barra de ações',
+  );
+});

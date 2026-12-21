@@ -1,10 +1,10 @@
-# Catálogo Mestre de ADRs (`ADR-001` a `ADR-030`)
+# Catálogo Mestre de ADRs (`ADR-001` a `ADR-031`)
 
-Este diretório centraliza todos os **30 Architecture Decision Records (ADRs)** do repositório `rafael-arkhe/arkhe-chain` sob numeração sequencial global única (`ADR-001`..`ADR-030`), consolidando o catálogo mestre auditado automaticamente por `scripts/check_architecture.py`.
+Este diretório centraliza todos os **31 Architecture Decision Records (ADRs)** do repositório `rafael-arkhe/arkhe-chain` sob numeração sequencial global única (`ADR-001`..`ADR-031`), consolidando o catálogo mestre auditado automaticamente por `scripts/check_architecture.py`.
 
 > **Integridade criptográfica (`ADR-021`):** os 9 ADRs históricos selados migrados de `storage/sql` e `verification` (`ADR-022`..`ADR-030`) permanecem inalterados **byte a byte**, preservando seus digests `SHA-256` originais registrados em [`MANIFEST.sha256`](../../MANIFEST.sha256). Os registros `ADR-001`..`ADR-003` foram enriquecidos no formato MADR em `pt-BR` canônico preservando integralmente seus contratos originais.
 
-## Índice Mestre (30 ADRs)
+## Índice Mestre (31 ADRs)
 
 | ID | Título | Status | Data | Caminho | Domínio | Origem Legada (Alias) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -38,6 +38,7 @@ Este diretório centraliza todos os **30 Architecture Decision Records (ADRs)** 
 | `ADR-028` | Cosign como ponte para o ecossistema de contêineres | Aceito (selado SHA-256) | 2026-10-30 | [docs/adr/ADR-028-cosign-as-container-bridge.md](ADR-028-cosign-as-container-bridge.md) | Verification | `verification/docs/ADR/ADR-0002-cosign-as-container-bridge.md` |
 | `ADR-029` | WormGraph como substrato causal de evidências | Aceito (selado SHA-256) | 2026-10-30 | [docs/adr/ADR-029-wormgraph-as-substrate.md](ADR-029-wormgraph-as-substrate.md) | Verification | `verification/docs/ADR/ADR-0003-wormgraph-as-substrate.md` |
 | `ADR-030` | Independência dos vetores dourados (*golden vectors*) | Aceito (selado SHA-256) | 2026-10-30 | [docs/adr/ADR-030-golden-vectors-independence.md](ADR-030-golden-vectors-independence.md) | Verification | `verification/docs/ADR/ADR-0004-golden-vectors-independence.md` |
+| `ADR-031` | Particionamento HASH de `chunks`, tuning HNSW e limpeza zero-downtime da outbox | Aceito | 2026-12-20 | [docs/adr/ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md](ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md) | Arkhe Ask / Storage | `docs/adr/ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md` |
 
 ## Notas de Migração
 

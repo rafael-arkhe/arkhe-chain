@@ -446,7 +446,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             total_endpoints = prewarm.total_endpoints,
             warmed_endpoints = prewarm.warmed_endpoints,
             failed_endpoints = prewarm.failed_endpoints.len(),
-            "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON audit and FleetEmergentEffectAggregator"
+            seam_s7_enabled = coord.config().seam_s7.is_some(),
+            seam_s7_strict = coord.config().seam_s7.as_ref().is_some_and(|s| s.strict),
+            "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON audit, Seam S7 publisher wiring, and FleetEmergentEffectAggregator"
         );
         spawned
     } else {

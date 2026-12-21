@@ -67,6 +67,24 @@ repos:
         entry: python3 scripts/check_workflow_permissions.py
         language: system
         pass_filenames: false
+      - id: check-binary-hardening
+        name: Verificador de hardening de binários e configuração Cargo (Full RELRO, PIE, NX)
+        entry: python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+        language: system
+        files: '^(\.cargo/config\.toml|scripts/check_binary_hardening\.py)$'
+        pass_filenames: false
+      - id: check-sensitive-port-exposure
+        name: Verificador de exposição de portas sensíveis em Compose e Kubernetes/Helm
+        entry: python3 scripts/check_sensitive_port_exposure.py
+        language: system
+        files: '^(deploy/|infra/|docker-compose|scripts/check_sensitive_port_exposure\.py)'
+        pass_filenames: false
+      - id: check-sql-migrations-zero-downtime
+        name: Verificador de migrações SQL zero-downtime PostgreSQL
+        entry: python3 scripts/check_sql_migrations_zero_downtime.py
+        language: system
+        files: '^(.*migrations/.*\.sql|scripts/check_sql_migrations_zero_downtime\.py)$'
+        pass_filenames: false
       - id: repo-hygiene
         name: Verificador de higiene do repositório
         entry: python3 tools/scripts/check_repo_hygiene.py
@@ -85,6 +103,21 @@ repos:
       - id: formal-lockfile
         name: Verificador de hash-pinning do lockfile de provas formais
         entry: python3 scripts/check_formal_lockfile.py
+        language: system
+        pass_filenames: false
+      - id: check-binary-hardening
+        name: Verificador de hardening binário (Full RELRO, PIE, NX) em .cargo/config.toml
+        entry: python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+        language: system
+        pass_filenames: false
+      - id: check-sensitive-port-exposure
+        name: Verificador de exposição de portas sensíveis em manifestos Compose e Kubernetes
+        entry: python3 scripts/check_sensitive_port_exposure.py
+        language: system
+        pass_filenames: false
+      - id: check-sql-migrations-zero-downtime
+        name: Verificador de migrações SQL PostgreSQL zero-downtime
+        entry: python3 scripts/check_sql_migrations_zero_downtime.py
         language: system
         pass_filenames: false
       - id: python-undefined-names
@@ -116,6 +149,22 @@ repos:
         entry: python3 scripts/check_release_gates.py --check
         language: system
         stages: [manual]
+        pass_filenames: false
+      - id: binary-hardening
+        name: Verificador de hardening de binários ELF e configuração Cargo
+        entry: python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+        language: system
+        stages: [manual]
+        pass_filenames: false
+      - id: sensitive-port-exposure
+        name: Verificador de exposição de portas sensíveis em Compose e K8s/Helm
+        entry: python3 scripts/check_sensitive_port_exposure.py
+        language: system
+        pass_filenames: false
+      - id: sql-migrations-zero-downtime
+        name: Verificador de migrações SQL PostgreSQL zero-downtime
+        entry: python3 scripts/check_sql_migrations_zero_downtime.py
+        language: system
         pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR

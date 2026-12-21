@@ -187,6 +187,12 @@
   background: #ffffff;
   font-size: 13px;
 }
+.equipe-toolbar .equipe-export-btn {
+  min-height: 38px;
+  padding: 6px 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
 
 /* Directory & Invitations Table */
 .equipe-table-panel {

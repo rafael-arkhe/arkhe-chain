@@ -1,0 +1,140 @@
+"""Testes unitários e de regressão para `tools/scripts/guardrail_preflight.py`."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "scripts"))
+
+import guardrail_preflight as gp  # noqa: E402
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+class GuardrailPreflightCiParityTests(unittest.TestCase):
+    def test_real_repository_passes_ci_guardrail_parity(self) -> None:
+        violations = gp.check_ci_guardrail_parity(ROOT)
+        self.assertEqual(
+            violations,
+            [],
+            msg="\n".join(v.format_annotation() for v in violations),
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = gp.main(["--root", str(ROOT), "--only-ci-parity"])
+        self.assertEqual(rc, 0, msg=stderr.getvalue())
+
+    def test_removing_any_of_three_scripts_from_precommit_fails_closed(self) -> None:
+        target_scripts = (
+            "scripts/check_binary_hardening.py",
+            "scripts/check_sensitive_port_exposure.py",
+            "scripts/check_sql_migrations_zero_downtime.py",
+        )
+        workflows_src = ROOT / ".github" / "workflows"
+        precommit_original = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        agents_original = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+
+        for script_rel in target_scripts:
+            with self.subTest(removed_script=script_rel), tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                shutil.copytree(workflows_src, repo / ".github" / "workflows")
+                for discovered in gp.discover_ci_python_guardrails(ROOT):
+                    dst = repo / discovered
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+                mutated_precommit = "\n".join(
+                    line for line in precommit_original.splitlines() if script_rel not in line
+                )
+                (repo / ".pre-commit-config.yaml").write_text(
+                    mutated_precommit + "\n", encoding="utf-8"
+                )
+                (repo / "AGENTS.md").write_text(agents_original, encoding="utf-8")
+
+                violations = gp.check_ci_guardrail_parity(repo)
+                self.assertTrue(
+                    any(
+                        v.script == script_rel and v.target == ".pre-commit-config.yaml"
+                        for v in violations
+                    ),
+                    msg=f"Esperada violação [ci-parity] para '{script_rel}', obtido: {violations}",
+                )
+
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    rc = gp.main(["--root", str(repo), "--only-ci-parity"])
+                self.assertEqual(rc, 1)
+                self.assertIn("[ci-parity]", stderr.getvalue())
+                self.assertIn(script_rel, stderr.getvalue())
+
+    def test_missing_agents_documentation_and_backslash_continuation_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_files(
+                repo,
+                {
+                    "scripts/check_sample_guardrail.py": "#!/usr/bin/env python3\n",
+                    ".github/workflows/security.yml": (
+                        "jobs:\n"
+                        "  harden:\n"
+                        "    steps:\n"
+                        "      - run: |\n"
+                        "          python3 scripts/check_sample_guardrail.py \\\n"
+                        "            --profile rust-stable\n"
+                    ),
+                    ".pre-commit-config.yaml": (
+                        "repos:\n"
+                        "  - repo: local\n"
+                        "    hooks:\n"
+                        "      - id: sample\n"
+                        "        name: Sample\n"
+                        "        entry: python3 scripts/check_sample_guardrail.py --profile rust-stable\n"
+                        "        language: system\n"
+                    ),
+                    "AGENTS.md": "# AGENTS\nSem registro do script.\n",
+                },
+            )
+            violations = gp.check_ci_guardrail_parity(repo)
+            self.assertEqual(len(violations), 1)
+            self.assertEqual(violations[0].file, ".github/workflows/security.yml")
+            self.assertEqual(violations[0].line, 5)
+            self.assertEqual(violations[0].script, "scripts/check_sample_guardrail.py")
+            self.assertEqual(violations[0].target, "AGENTS.md")
+
+    def test_ignores_dynamic_ci_invocations_like_hub_auditor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_files(
+                repo,
+                {
+                    "scripts/check_dynamic_only.py": "#!/usr/bin/env python3\n",
+                    ".github/workflows/ci.yml": (
+                        "jobs:\n"
+                        "  dyn:\n"
+                        "    steps:\n"
+                        "      - run: python3 scripts/check_dynamic_only.py --output /tmp/out.json\n"
+                        "      - run: python3 scripts/check_dynamic_only.py --base ${{ github.base_ref }}\n"
+                    ),
+                    ".pre-commit-config.yaml": "repos: []\n",
+                    "AGENTS.md": "# AGENTS\n",
+                },
+            )
+            self.assertEqual(gp.check_ci_guardrail_parity(repo), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

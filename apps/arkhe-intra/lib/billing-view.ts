@@ -228,3 +228,131 @@ export function validateAlertRowDrafts(
     invalidIndices: [],
   };
 }
+
+export type InvoiceFilterStatus = 'all' | 'paid' | 'open' | 'uncollectible' | 'void';
+
+export interface InvoiceFilterCriteria {
+  status: InvoiceFilterStatus;
+  query: string;
+}
+
+export interface BillingInvoiceRecord {
+  id: string;
+  period: string;
+  status: string;
+  dueDate?: number | null;
+  created?: number;
+  validUntil?: number;
+  totalMinor: number;
+  currency: string;
+  hostedInvoiceUrl?: string | null;
+  invoicePdfUrl?: string | null;
+}
+
+const INVOICE_MONTH_SHORT = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez',
+] as const;
+
+const INVOICE_STATUS_CSV_LABELS: Record<string, string> = {
+  paid: 'Paga',
+  open: 'Aberta',
+  uncollectible: 'Inadimplente',
+  void: 'Anulada',
+  draft: 'Rascunho',
+};
+
+const CSV_FORMULA_PREFIX_RE = /^[\t\r ]*[=+\-@]|^[\t\r]/;
+
+function formatInvoicePeriodForSearch(period: string): string {
+  const parts = period.split('-');
+  if (parts.length !== 2) return period;
+  const monthIdx = Number(parts[1]) - 1;
+  const monthName = INVOICE_MONTH_SHORT[monthIdx];
+  return monthName ? `${monthName} ${parts[0]}` : period;
+}
+
+function sanitizeCsvCell(value: string | number | null | undefined): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  const neutralized = CSV_FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(neutralized)) {
+    return `"${neutralized.replaceAll('"', '""')}"`;
+  }
+  return neutralized;
+}
+
+export function filterInvoices<
+  T extends Pick<BillingInvoiceRecord, 'id' | 'period' | 'status'>,
+>(invoices: readonly T[], criteria: InvoiceFilterCriteria): T[] {
+  const normalizedQuery = criteria.query.trim().toLowerCase();
+  const targetStatus = criteria.status;
+
+  return invoices.filter(invoice => {
+    if (targetStatus !== 'all') {
+      const invoiceStatus = (invoice.status || '').trim().toLowerCase();
+      if (invoiceStatus !== targetStatus) return false;
+    }
+
+    if (normalizedQuery.length > 0) {
+      const idText = (invoice.id || '').toLowerCase();
+      const rawPeriod = (invoice.period || '').toLowerCase();
+      const formattedPeriod = formatInvoicePeriodForSearch(invoice.period || '').toLowerCase();
+      if (
+        !idText.includes(normalizedQuery) &&
+        !rawPeriod.includes(normalizedQuery) &&
+        !formattedPeriod.includes(normalizedQuery)
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
+export function formatInvoicesCsv(invoices: readonly BillingInvoiceRecord[]): string {
+  const headers = [
+    'Fatura',
+    'Período',
+    'Status',
+    'Total',
+    'Moeda',
+    'Comprovante PDF',
+    'Fatura hospedada',
+  ];
+
+  const rows = [headers.map(sanitizeCsvCell).join(',')];
+
+  for (const inv of invoices) {
+    const normalizedStatus = (inv.status || '').trim().toLowerCase();
+    const statusLabel = INVOICE_STATUS_CSV_LABELS[normalizedStatus] ?? inv.status ?? '';
+    const totalFormatted = (Number(inv.totalMinor || 0) / 100).toFixed(2);
+    const currencyCode = (inv.currency || '').toUpperCase();
+
+    rows.push(
+      [
+        inv.id,
+        inv.period,
+        statusLabel,
+        totalFormatted,
+        currencyCode,
+        inv.invoicePdfUrl ?? '',
+        inv.hostedInvoiceUrl ?? '',
+      ]
+        .map(sanitizeCsvCell)
+        .join(','),
+    );
+  }
+
+  return rows.join('\r\n');
+}
