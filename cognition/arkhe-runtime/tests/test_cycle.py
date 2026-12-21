@@ -20,7 +20,14 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     compute_weights_hash,
 )
-from arkhe_runtime.lifelong import LifelongProjector, measure_trunk_transfer
+from arkhe_runtime.lifelong import (
+    CanonicalTaskEmbedding,
+    InfraTelemetryTaskEncoder,
+    LifelongProjector,
+    TaskStateEncoder,
+    compute_task_schema_digest,
+    measure_trunk_transfer,
+)
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.social import TheoryOfMind
@@ -300,6 +307,138 @@ class CycleTests(unittest.TestCase):
         engine = CausalDecisionEngine()
         _, best, _ = engine.evaluate_decisions(99.0, 450.0)
         self.assertEqual(best, "AGRESSIVA")
+
+    def test_cross_task_representation_shared_between_projector_self_model_and_planner(self):
+        """Mesmo LifelongProjector + SelfModel + HierarchicalPlanner em 2 domínios distintos."""
+
+        class SymbolicHtnTaskEncoder:
+            _DOMAIN_ID = "symbolic.htn.planning"
+            _FEATURES = (
+                "goal_depth",
+                "branch_factor",
+                "precondition_ratio",
+                "symbolic_urgency",
+            )
+            _DIGEST = compute_task_schema_digest(_DOMAIN_ID, _FEATURES, input_dim=4, version="v1")
+
+            @property
+            def domain_id(self) -> str:
+                return self._DOMAIN_ID
+
+            @property
+            def input_dim(self) -> int:
+                return 4
+
+            @property
+            def schema_digest(self) -> str:
+                return self._DIGEST
+
+            def encode(self, observation) -> CanonicalTaskEmbedding:
+                if isinstance(observation, CanonicalTaskEmbedding):
+                    return observation
+                vector = (
+                    float(observation["goal_depth"]) / 10.0,
+                    float(observation["branch_factor"]) / 8.0,
+                    float(observation["precondition_ratio"]),
+                    float(observation["symbolic_urgency"]),
+                )
+                return CanonicalTaskEmbedding(
+                    domain_id=self._DOMAIN_ID,
+                    vector=vector,
+                    schema_digest=self._DIGEST,
+                )
+
+        symbolic_encoder = SymbolicHtnTaskEncoder()
+        self.assertIsInstance(symbolic_encoder, TaskStateEncoder)
+        infra_encoder = InfraTelemetryTaskEncoder()
+        self.assertNotEqual(infra_encoder.domain_id, symbolic_encoder.domain_id)
+        self.assertNotEqual(infra_encoder.schema_digest, symbolic_encoder.schema_digest)
+
+        cycle = self._make_cycle()
+        projector_id_before = id(cycle.projector)
+
+        # 1. Domínio de infraestrutura (encoder padrão retrocompatível)
+        infra_report = cycle.step(NOMINAL)
+        self.assertFalse(infra_report["halted"])
+        self.assertEqual(infra_report["domain_id"], infra_encoder.domain_id)
+        self.assertEqual(infra_report["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(
+            infra_report["task_representation"]["schema_digest"], infra_encoder.schema_digest
+        )
+        self.assertEqual(infra_report["lifelong"]["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(infra_report["plan"]["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(infra_report["plan"]["htn"]["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(
+            infra_report["self_model"]["task_representation"]["schema_digest"],
+            infra_encoder.schema_digest,
+        )
+
+        # 2. Segundo domínio simbólico/HTN sem chaves de infra, no mesmo ciclo e mesmo projetor
+        symbolic_obs = {
+            "goal_depth": 4,
+            "branch_factor": 3,
+            "precondition_ratio": 0.75,
+            "symbolic_urgency": 0.60,
+        }
+        symbolic_report = cycle.step(
+            symbolic_obs,
+            external_goal="COMPETENCE",
+            task_encoder=symbolic_encoder,
+        )
+        self.assertEqual(id(cycle.projector), projector_id_before)
+        self.assertFalse(symbolic_report["halted"])
+        sym_latent = np.asarray(symbolic_report["latent_state_vector"], dtype=float)
+        self.assertEqual(sym_latent.shape, (2,))
+        self.assertAlmostEqual(float(np.linalg.norm(sym_latent)), 1.0, places=5)
+
+        self.assertEqual(symbolic_report["domain_id"], symbolic_encoder.domain_id)
+        self.assertEqual(symbolic_report["schema_digest"], symbolic_encoder.schema_digest)
+        self.assertEqual(
+            symbolic_report["task_representation"]["domain_id"], symbolic_encoder.domain_id
+        )
+        self.assertEqual(
+            symbolic_report["lifelong"]["schema_digest"], symbolic_encoder.schema_digest
+        )
+        self.assertEqual(symbolic_report["plan"]["task_domain_id"], symbolic_encoder.domain_id)
+        self.assertEqual(symbolic_report["plan"]["schema_digest"], symbolic_encoder.schema_digest)
+        self.assertEqual(
+            symbolic_report["plan"]["htn"]["schema_digest"], symbolic_encoder.schema_digest
+        )
+        self.assertEqual(
+            symbolic_report["self_model"]["task_representation"]["schema_digest"],
+            symbolic_encoder.schema_digest,
+        )
+
+        # Ambos os domínios permanecem rastreados no projetor e no SelfModel
+        self.assertEqual(
+            cycle.projector.seen_schema_digests,
+            {
+                infra_encoder.domain_id: infra_encoder.schema_digest,
+                symbolic_encoder.domain_id: symbolic_encoder.schema_digest,
+            },
+        )
+        self.assertEqual(
+            cycle.self_model.observed_task_schemas,
+            {
+                infra_encoder.domain_id: infra_encoder.schema_digest,
+                symbolic_encoder.domain_id: symbolic_encoder.schema_digest,
+            },
+        )
+
+        # Controle negativo fail-closed: embedding malformado ou dimensão incompatível falha
+        with self.assertRaises(ValueError):
+            CanonicalTaskEmbedding(domain_id="bad", vector=(0.1, 0.2), schema_digest="")
+        with self.assertRaises(ValueError):
+            CanonicalTaskEmbedding(
+                domain_id="bad", vector=(float("nan"), 0.2), schema_digest="sha256:abc"
+            )
+        wrong_dim = CanonicalTaskEmbedding(
+            domain_id="wrong.dim",
+            vector=(0.1, 0.2, 0.3),
+            schema_digest=compute_task_schema_digest("wrong.dim", ("a", "b", "c"), input_dim=3),
+        )
+        with self.assertRaises(ValueError):
+            cycle.projector.encode_state(wrong_dim)
 
 
 if __name__ == "__main__":

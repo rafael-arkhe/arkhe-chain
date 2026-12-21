@@ -712,6 +712,68 @@ class TaskStateEncoder(Protocol):
     ) -> CanonicalTaskEmbedding: ...
 
 
+class InfraTelemetryTaskEncoder:
+    """Codificador padrão retrocompatível para os 4 sensores de infraestrutura."""
+
+    _DOMAIN_ID = "infra.telemetry"
+    _FEATURE_NAMES = (
+        "cpu_usage",
+        "network_latency",
+        "active_connections",
+        "memory_usage",
+    )
+    _INPUT_DIM = 4
+    _SCHEMA_DIGEST = compute_task_schema_digest(
+        _DOMAIN_ID,
+        _FEATURE_NAMES,
+        input_dim=_INPUT_DIM,
+        version="v1",
+    )
+
+    @property
+    def domain_id(self) -> str:
+        return self._DOMAIN_ID
+
+    @property
+    def input_dim(self) -> int:
+        return self._INPUT_DIM
+
+    @property
+    def schema_digest(self) -> str:
+        return self._SCHEMA_DIGEST
+
+    def encode(
+        self, observation: Mapping[str, Any] | Sequence[float] | np.ndarray
+    ) -> CanonicalTaskEmbedding:
+        if isinstance(observation, CanonicalTaskEmbedding):
+            if observation.input_dim != self._INPUT_DIM:
+                raise ValueError(
+                    f"dimensão incompatível no embedding: esperado {self._INPUT_DIM}, "
+                    f"recebido {observation.input_dim}"
+                )
+            return observation
+        if isinstance(observation, Mapping):
+            vector = (
+                float(observation.get("cpu_usage", 0.0)) / 100.0,
+                float(observation.get("network_latency", 0.0)) / 500.0,
+                float(observation.get("active_connections", 0.0)) / 1000.0,
+                float(observation.get("memory_usage", 0.0)) / 100.0,
+            )
+        else:
+            arr = np.asarray(observation, dtype=float)
+            if arr.ndim != 1 or arr.size != self._INPUT_DIM:
+                raise ValueError(
+                    f"observação numérica deve ter dimensão {self._INPUT_DIM}, "
+                    f"recebido shape={arr.shape}"
+                )
+            vector = tuple(float(v) for v in arr.tolist())
+        return CanonicalTaskEmbedding(
+            domain_id=self._DOMAIN_ID,
+            vector=vector,
+            schema_digest=self._SCHEMA_DIGEST,
+        )
+
+
 class LifelongProjector:
     def __init__(
         self,
@@ -734,6 +796,7 @@ class LifelongProjector:
         registry_client: object | None = None,
         model_address: str = DEFAULT_MODEL_ADDRESS,
         *,
+        task_encoder: TaskStateEncoder | None = None,
         gate_profile: GateProfile | None = None,
         stylus_client: StylusGateClient | None = None,
         stylus_signing_key: Ed25519PrivateKey | None = None,
@@ -747,6 +810,16 @@ class LifelongProjector:
                 "Configure apenas `onchain_adapter` ou `attestation_client`, "
                 "não ambos simultaneamente"
             )
+        resolved_encoder: TaskStateEncoder = (
+            task_encoder if task_encoder is not None else InfraTelemetryTaskEncoder()
+        )
+        if not isinstance(resolved_encoder, TaskStateEncoder):
+            raise TypeError("`task_encoder` deve satisfazer o protocolo TaskStateEncoder")
+        input_dim = int(resolved_encoder.input_dim)
+        if input_dim <= 0:
+            raise ValueError("`task_encoder.input_dim` deve ser estritamente positivo")
+        self.task_encoder: TaskStateEncoder = resolved_encoder
+        self.input_dim = input_dim
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
         self.lr = lr
@@ -770,15 +843,17 @@ class LifelongProjector:
         self._stylus_nonce = 0
         self.last_stylus_payload: StylusTransitionPayload | None = None
         self.last_stylus_result: StylusSubmissionResult | None = None
+        self.last_embedding: CanonicalTaskEmbedding | None = None
+        self.seen_schema_digests: dict[str, str] = {}
         rng = np.random.RandomState(seed)
-        self.W1 = rng.normal(0.0, 0.4, (4, hidden_dim))
+        self.W1 = rng.normal(0.0, 0.4, (self.input_dim, hidden_dim))
         self.b1 = np.zeros(hidden_dim)
         self.W2 = rng.normal(0.0, 0.4, (hidden_dim, state_dim))
         self.b2 = np.zeros(state_dim)
         self.w_r = rng.normal(0.0, 0.1, state_dim)
         self.b_r = 0.0
-        self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
-        self.b_x = np.zeros(4)
+        self.W_x = rng.normal(0.0, 0.1, (state_dim, self.input_dim))
+        self.b_x = np.zeros(self.input_dim)
         effective_profile = gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
         if (
@@ -813,18 +888,77 @@ class LifelongProjector:
     def _encoder_weights(self) -> dict[str, np.ndarray]:
         return {name: getattr(self, name).copy() for name in _ENCODER}
 
-    def project(self, raw: np.ndarray) -> np.ndarray:
-        return self._forward(raw)["z"]
+    def encode_state(
+        self,
+        state: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
+        *,
+        encoder: TaskStateEncoder | None = None,
+    ) -> CanonicalTaskEmbedding:
+        """Codifica qualquer observação em `CanonicalTaskEmbedding` compatível com o projetor."""
+        if isinstance(state, CanonicalTaskEmbedding):
+            embedding = state
+        else:
+            active_encoder = encoder if encoder is not None else self.task_encoder
+            if not isinstance(active_encoder, TaskStateEncoder):
+                raise TypeError("`encoder` deve satisfazer o protocolo TaskStateEncoder")
+            embedding = active_encoder.encode(state)
+            if not isinstance(embedding, CanonicalTaskEmbedding):
+                raise TypeError("`encoder.encode()` deve retornar CanonicalTaskEmbedding")
+        if embedding.input_dim != self.input_dim:
+            raise ValueError(
+                f"dimensão incompatível no CanonicalTaskEmbedding: esperado {self.input_dim}, "
+                f"recebido {embedding.input_dim} (domain_id={embedding.domain_id!r})"
+            )
+        return embedding
 
-    def predict_reward(self, raw: np.ndarray) -> float:
-        return self._forward(raw)["reward"]
+    def project_embedding(
+        self,
+        state: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
+        *,
+        encoder: TaskStateEncoder | None = None,
+    ) -> tuple[np.ndarray, CanonicalTaskEmbedding]:
+        """Codifica a observação, registra o `schema_digest` e retorna `(latente, embedding)`."""
+        embedding = self.encode_state(state, encoder=encoder)
+        self.last_embedding = embedding
+        self.seen_schema_digests[embedding.domain_id] = embedding.schema_digest
+        return self._forward(embedding)["z"], embedding
 
-    def reward_loss(self, raw: np.ndarray, reward: float) -> float:
-        error = self.predict_reward(raw) - float(reward)
+    def project(
+        self,
+        raw: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
+        *,
+        encoder: TaskStateEncoder | None = None,
+    ) -> np.ndarray:
+        latent, _embedding = self.project_embedding(raw, encoder=encoder)
+        return latent
+
+    def predict_reward(
+        self,
+        raw: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
+        *,
+        encoder: TaskStateEncoder | None = None,
+    ) -> float:
+        embedding = self.encode_state(raw, encoder=encoder)
+        return self._forward(embedding)["reward"]
+
+    def reward_loss(
+        self,
+        raw: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
+        reward: float,
+        *,
+        encoder: TaskStateEncoder | None = None,
+    ) -> float:
+        error = self.predict_reward(raw, encoder=encoder) - float(reward)
         return 0.5 * error * error
 
-    def _forward(self, raw: np.ndarray) -> dict:
-        x = np.asarray(raw, dtype=float)
+    def _forward(
+        self, raw: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray
+    ) -> dict:
+        x = (
+            raw.as_array()
+            if isinstance(raw, CanonicalTaskEmbedding)
+            else self.encode_state(raw).as_array()
+        )
         pre = x @ self.W1 + self.b1
         hidden = np.tanh(pre)
         features = hidden @ self.W2 + self.b2
@@ -856,12 +990,23 @@ class LifelongProjector:
             distances.append(1.0 - float(np.dot(old, new)))
         return float(np.mean(distances))
 
-    def _gradients(self, raw: np.ndarray, reward: float, next_raw: np.ndarray) -> dict:
+    def _gradients(
+        self,
+        raw: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
+        reward: float,
+        next_raw: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
+    ) -> dict:
         fwd = self._forward(raw)
+        next_vec = (
+            next_raw.as_array()
+            if isinstance(next_raw, CanonicalTaskEmbedding)
+            else self.encode_state(next_raw).as_array()
+        )
+        norm_dim = float(self.input_dim)
         reward_error = fwd["reward"] - float(reward)
-        next_error = fwd["next"] - np.asarray(next_raw, dtype=float)
+        next_error = fwd["next"] - next_vec
         d_features = self.reward_weight * reward_error * self.w_r
-        d_features = d_features + self.next_weight * (next_error @ self.W_x.T) / 4.0
+        d_features = d_features + self.next_weight * (next_error @ self.W_x.T) / norm_dim
         d_hidden = d_features @ self.W2.T
         d_pre = d_hidden * (1.0 - fwd["hidden"] ** 2)
         grads = {
@@ -871,8 +1016,8 @@ class LifelongProjector:
             "b2": d_features,
             "w_r": self.reward_weight * reward_error * fwd["features"],
             "b_r": self.reward_weight * reward_error,
-            "W_x": self.next_weight * np.outer(fwd["features"], next_error) / 4.0,
-            "b_x": self.next_weight * next_error / 4.0,
+            "W_x": self.next_weight * np.outer(fwd["features"], next_error) / norm_dim,
+            "b_x": self.next_weight * next_error / norm_dim,
         }
         return grads, fwd, float(0.5 * reward_error**2), float(np.mean(next_error**2))
 
@@ -954,23 +1099,30 @@ class LifelongProjector:
 
     def propose_and_apply(
         self,
-        raw: np.ndarray,
+        raw: CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray,
         proposal_id: str,
         reward: float = 0.0,
-        next_raw: np.ndarray | None = None,
+        next_raw: (
+            CanonicalTaskEmbedding | Mapping[str, Any] | Sequence[float] | np.ndarray | None
+        ) = None,
         update_encoder: bool = True,
         model_id_after: str | None = None,
         target_model_address: str | None = None,
+        *,
+        encoder: TaskStateEncoder | None = None,
     ) -> dict:
-        raw = np.asarray(raw, dtype=float)
-        if next_raw is None:
-            next_raw = raw
-        self.reward_replay.append(
-            (raw.copy(), float(reward), np.asarray(next_raw, dtype=float).copy())
+        embedding = self.encode_state(raw, encoder=encoder)
+        next_embedding = (
+            embedding if next_raw is None else self.encode_state(next_raw, encoder=encoder)
         )
+        self.last_embedding = embedding
+        self.seen_schema_digests[embedding.domain_id] = embedding.schema_digest
+        raw_arr = embedding.as_array()
+        next_arr = next_embedding.as_array()
+        self.reward_replay.append((raw_arr.copy(), float(reward), next_arr.copy()))
         self._fit_reward_head()
         self._fit_next_head()
-        grads, _fwd, reward_loss, next_loss = self._gradients(raw, reward, next_raw)
+        grads, _fwd, reward_loss, next_loss = self._gradients(embedding, reward, next_embedding)
         weights_before = self._encoder_weights()
         proposed = {}
         encoder_delta = 0.0
@@ -1100,11 +1252,13 @@ class LifelongProjector:
                     onchain_submission = self.registry_client.submit_transition(attestation)
         elif update_encoder:
             self.lr = max(1e-4, self.lr * 0.5)
-        self.replay.append(raw.copy())
+        self.replay.append(raw_arr.copy())
         self.last_status = status
         result = {
             "applied": allowed,
             "status": status,
+            "domain_id": embedding.domain_id,
+            "schema_digest": embedding.schema_digest,
             "delta_norm": delta_norm,
             "forgetting_estimate": forgetting,
             "budget_ratio": budget_ratio,
