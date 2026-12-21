@@ -155,11 +155,14 @@ class InfraManifestTests(unittest.TestCase):
                 )
 
     def test_global_lb_uses_readyz_and_latency_steering(self):
-        global_lb = GLOBAL_LB_TF.read_text(encoding="utf-8")
+        self.assertTrue(GLOBAL_LB_TF.is_file(), f"Módulo ausente: {GLOBAL_LB_TF}")
+        raw_global_lb = GLOBAL_LB_TF.read_bytes()
+        self.assertNotIn(b"\r\n", raw_global_lb, "global-lb/main.tf não pode conter CRLF")
+        global_lb = raw_global_lb.decode("utf-8")
         routing_env = ROUTING_ENV_TF.read_text(encoding="utf-8")
 
         # Variáveis validadas declaradas no módulo e propagadas no ambiente routing
-        for var_name in ("health_path", "steering_policy", "enable_caa_records"):
+        for var_name in ("health_path", "steering_policy", "enable_caa_records", "caa_issuers"):
             self.assertRegex(
                 global_lb,
                 rf'variable\s+"{var_name}"',
@@ -176,15 +179,42 @@ class InfraManifestTests(unittest.TestCase):
                 f"environments/routing/main.tf deve propagar {var_name} para module.routing",
             )
 
-        self.assertRegex(
+        health_var = re.search(
+            r'variable\s+"health_path"\s*\{(?P<body>.*?)\n\}',
             global_lb,
-            r'variable\s+"health_path"\s*\{[^}]*default\s*=\s*"/readyz"',
-            "health_path deve ter default '/readyz'",
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            health_var, 'Variável "health_path" não declarada em global-lb/main.tf'
         )
         self.assertRegex(
+            health_var.group("body"),
+            r'default\s*=\s*"/readyz"',
+            "health_path deve ter default '/readyz'",
+        )
+        self.assertIn(
+            "validation {",
+            health_var.group("body"),
+            'Variável "health_path" deve definir bloco validation',
+        )
+
+        steering_var = re.search(
+            r'variable\s+"steering_policy"\s*\{(?P<body>.*?)\n\}',
             global_lb,
-            r'variable\s+"steering_policy"\s*\{[^}]*default\s*=\s*"dynamic_latency"',
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            steering_var, 'Variável "steering_policy" não declarada em global-lb/main.tf'
+        )
+        self.assertRegex(
+            steering_var.group("body"),
+            r'default\s*=\s*"dynamic_latency"',
             "steering_policy deve ter default 'dynamic_latency'",
+        )
+        self.assertIn(
+            "validation {",
+            steering_var.group("body"),
+            'Variável "steering_policy" deve definir bloco validation',
         )
         self.assertIn('"geo"', global_lb)
 

@@ -1,5 +1,13 @@
-.PHONY: verify-static verify-kernel fmt test cognition-conformance up down status live-verify
+.PHONY: doctor bootstrap verify-static verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check
 RUNTIME_ARGS ?= --engine docker
+
+doctor:
+	python3 scripts/dev_doctor.py
+
+bootstrap: doctor
+	uv sync --frozen
+	pnpm install --frozen-lockfile
+	cargo fetch --locked
 
 verify-static:
 	python3 scripts/check_architecture.py

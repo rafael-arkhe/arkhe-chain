@@ -10,6 +10,10 @@ Funções de persistência e exportação sem subject são primitivas internas c
 
 ## Threat model por fluxo
 
+> **Fonte canônica STRIDE (verificada em CI):** A tabela resumida abaixo foi consolidada nos dois threat models STRIDE formais e validados mecanicamente por `ops/multicloud/scripts/check_stride_threat_models.py`:
+> - [`docs/security/THREAT-MODEL-API-RAG-HTTP.md`](security/THREAT-MODEL-API-RAG-HTTP.md) (APIs HTTP, `arkhe-intra`, `arkhe-ask`, `arkhe-runtime`, `arkhe-rag`, `arkhe-provenance-mcp` e IPC `quadratic-agi`)
+> - [`docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md) (P2P L1–L4, `kernel/arkhe-chain`, bridges/contratos EVM e CosmWasm, signatários e relayer)
+
 | Fluxo e fronteira | Ameaça | Controle implementado / evidência | Risco residual / responsável |
 |---|---|---|---|
 | Navegador → sessão | CSRF, roubo de cookie, bloqueio coletivo | Origin, HttpOnly/SameSite, expiração e throttle por identidade normalizada | Ataques distribuídos, scrypt síncrono e força bruta por várias contas exigem gateway com limites por origem; Engenharia Web |

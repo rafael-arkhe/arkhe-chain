@@ -1,0 +1,176 @@
+rule_files:
+  - soc-security-rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Cenário positivo: disparo dos 6 alertas SOC Falco/SIEM com labels e annotations esperadas
+  - interval: 1m
+    input_series:
+      - series: 'falco_events_total{rule="Arkhe Terminal Shell in Container",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-runtime-0"}'
+        values: '0 1x6'
+      - series: 'falco_events_total{rule="Arkhe Read Sensitive Secrets or Credentials",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-api-0"}'
+        values: '0 1x6'
+      - series: 'falco_events_total{rule="Arkhe Write Below System Binary Dir",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-worker-0"}'
+        values: '0 1x6'
+      - series: 'falco_events_total{rule="Arkhe Unexpected Egress Connection",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-ask-0"}'
+        values: '0 1 2 3 4 4 4'
+      - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
+        values: '0 1x6'
+      - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
+        values: '1 0 0 0 0 0 0'
+
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ArkheSocFalcoShellInContainer
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Terminal Shell in Container"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-runtime-0
+              severity: critical
+              soc: "true"
+              siem: falco
+              category: runtime-execution
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Shell detectado em container Arkhe (arkhe-prod/arkhe-runtime-0)"
+              description: "Falco registrou execução de shell (Arkhe Terminal Shell in Container) nos últimos 5 minutos. Isolar o pod e preservar evidências forenses."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoShellInContainer"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 2m
+        alertname: ArkheSocFalcoSensitiveSecretRead
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Read Sensitive Secrets or Credentials"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-api-0
+              severity: critical
+              soc: "true"
+              siem: falco
+              category: credential-access
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Leitura de segredo sensível em container Arkhe (arkhe-prod/arkhe-api-0)"
+              description: "Falco detectou acesso a credenciais ou tokens sensíveis (Arkhe Read Sensitive Secrets or Credentials) nos últimos 5 minutos. Rotacionar segredos imediatamente."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoSensitiveSecretRead"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 2m
+        alertname: ArkheSocFalcoSystemBinaryWrite
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Write Below System Binary Dir"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-worker-0
+              severity: critical
+              soc: "true"
+              siem: falco
+              category: persistence
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Escrita em diretório de binários do sistema em container Arkhe (arkhe-prod/arkhe-worker-0)"
+              description: "Falco detectou modificação em diretório de binários do sistema (Arkhe Write Below System Binary Dir). Investigar possível comprometimento de imagem ou filesystem."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoSystemBinaryWrite"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 5m
+        alertname: ArkheSocFalcoUnexpectedEgress
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Unexpected Egress Connection"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-ask-0
+              severity: warning
+              soc: "true"
+              siem: falco
+              category: network-egress
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Conexões egress inesperadas em container Arkhe (arkhe-prod/arkhe-ask-0)"
+              description: "Falco registrou >=3 tentativas de conexão egress não autorizada (Arkhe Unexpected Egress Connection) em 5 minutos. Conferir NetworkPolicy e destino de rede."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoUnexpectedEgress"
+              mttd_target: "15m"
+              mttr_target: "2h"
+
+      - eval_time: 2m
+        alertname: ArkheSocFalcoPrivilegeEscalation
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Container Privilege Escalation"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-node-0
+              severity: critical
+              soc: "true"
+              siem: falco
+              category: privilege-escalation
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Escalação de privilégio detectada em container Arkhe (arkhe-prod/arkhe-node-0)"
+              description: "Falco detectou tentativa de escalação de privilégio (Arkhe Container Privilege Escalation) nos últimos 5 minutos. Acionar contenção imediata."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoPrivilegeEscalation"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 4m
+        alertname: ArkheSocFalcoExporterDown
+        exp_alerts:
+          - exp_labels:
+              job: falco-exporter
+              instance: "falco-exporter:9376"
+              severity: critical
+              soc: "true"
+              siem: falco
+              category: telemetry-blindspot
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Coletor SOC falco-exporter indisponível (falco-exporter:9376)"
+              description: "O alvo Prometheus falco-exporter está fora do ar há mais de 2 minutos, criando ponto cego na detecção de ameaças em runtime."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoExporterDown"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+  # Cenário negativo: contadores estáveis, abaixo do limiar ou queda transitória < 2m não devem disparar
+  - interval: 1m
+    input_series:
+      - series: 'falco_events_total{rule="Arkhe Terminal Shell in Container",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-runtime-0"}'
+        values: '0x8'
+      - series: 'falco_events_total{rule="Arkhe Read Sensitive Secrets or Credentials",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-api-0"}'
+        values: '3x8'
+      - series: 'falco_events_total{rule="Arkhe Write Below System Binary Dir",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-worker-0"}'
+        values: '0x8'
+      - series: 'falco_events_total{rule="Arkhe Unexpected Egress Connection",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-ask-0"}'
+        values: '0 1 2 2 2 2 2 2'
+      - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
+        values: '2x8'
+      - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
+        values: '1 0 1 1 1 1 1 1'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArkheSocFalcoShellInContainer
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocFalcoSensitiveSecretRead
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocFalcoSystemBinaryWrite
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocFalcoUnexpectedEgress
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocFalcoPrivilegeEscalation
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocFalcoExporterDown
+        exp_alerts: []

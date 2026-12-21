@@ -17,8 +17,8 @@ variable "health_path" {
   default     = "/readyz"
   description = "Caminho HTTP de prontidão (readiness) sondado pelo monitor Cloudflare."
   validation {
-    condition     = startswith(var.health_path, "/") && var.health_path != "/healthz"
-    error_message = "health_path deve iniciar com '/' e apontar para endpoint de prontidão (não '/healthz')."
+    condition     = can(regex("^/[^\\s]+$", var.health_path)) && var.health_path != "/healthz"
+    error_message = "health_path deve iniciar com '/', sem espaços, e apontar para endpoint de prontidão (não '/healthz')."
   }
 }
 variable "steering_policy" {

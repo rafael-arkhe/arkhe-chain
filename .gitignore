@@ -116,3 +116,9 @@ contracts/agievm/broadcast/
 /work/*.index
 /work/nixpkgs-arkhe-before-*/
 /releases/*.bundle
+
+# Artefatos locais e credenciais privadas do DVC (preservar .dvc/config versionado)
+/.dvc/config.local
+/.dvc/cache/
+/.dvc/tmp/
+

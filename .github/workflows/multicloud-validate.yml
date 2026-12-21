@@ -15,6 +15,7 @@ on:
       - 'docker-compose.yml'
       - 'testnet/docker-compose.yml'
       - 'scripts/check_sensitive_port_exposure.py'
+      - 'scripts/security_recovery_drill.py'
       - 'tests/test_sensitive_port_exposure.py'
       - 'evidence/arkhe-wormgraph/**'
       - 'firmware/arkhe-safety-mcu/**'
@@ -71,6 +72,8 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install -r ops/multicloud/evidence/requirements.txt
       - run: python -m unittest discover -s ops/multicloud/tests -v
+      - name: Incident Response Tabletop & Chaos Simulation (Quarantine, Forensics SHA-256, MTTD/MTTR)
+        run: python -m unittest discover -s ops/multicloud/tests -p "test_ir_tabletop_chaos.py" -v
       - name: Audit Cloud Security & SOC (NetworkPolicy, IAM/SG, Falco/SIEM)
         run: python ops/multicloud/scripts/check_cloud_security_soc.py
       - name: Validate Compose and Kubernetes/Helm manifests against sensitive port exposure

@@ -1,0 +1,7 @@
+[core]
+    remote = local-minio
+    autostage = true
+['remote "local-minio"']
+    url = s3://arkhe-mlops/dvc
+    endpointurl = http://127.0.0.1:9000
+    region = us-east-1
