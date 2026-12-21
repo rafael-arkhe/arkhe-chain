@@ -12,7 +12,7 @@ use arkhe_ask::events::AskCustodyConfig;
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::invariant::SnapshotCheckpointTrust;
 use arkhe_ask::providers::local_serving::select_llm_from_env;
-use arkhe_ask::providers::pgvector::PgVectorStore;
+use arkhe_ask::providers::pgvector::{PgVectorSearchConfig, PgVectorStore};
 use arkhe_ask::providers::InMemoryStore;
 use arkhe_chain::{
     ChainError, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner, RekorInclusionWitness,
@@ -206,8 +206,9 @@ fn select_store(
             );
             let corpus: Vec<StoredChunk> =
                 serde_json::from_slice(&bytes).expect("invariant snapshot JSON");
+            let search_config = PgVectorSearchConfig::from_env()?;
             let store = InvariantRetriever::new(
-                PgVectorStore::lazy(database_url, embedder),
+                PgVectorStore::lazy_with_config(database_url, embedder, search_config)?,
                 corpus,
                 1.2,
                 0.75,
@@ -217,6 +218,8 @@ fn select_store(
             .expect("valid invariant snapshot");
             tracing::info!(
                 store = "hybrid-invariants",
+                hnsw_ef_search = search_config.ef_search,
+                hnsw_iterative_scan = search_config.iterative_scan.as_sql_value(),
                 "configured BM25 + pgvector + RRF + overlap retriever"
             );
             return Ok(Box::new(store));
@@ -268,8 +271,18 @@ fn select_store(
             chunks: dev_corpus(),
         }));
     };
-    tracing::info!(store = "pgvector", "configured pgvector store");
-    Ok(Box::new(PgVectorStore::lazy(database_url, embedder)))
+    let search_config = PgVectorSearchConfig::from_env()?;
+    tracing::info!(
+        store = "pgvector",
+        hnsw_ef_search = search_config.ef_search,
+        hnsw_iterative_scan = search_config.iterative_scan.as_sql_value(),
+        "configured pgvector store"
+    );
+    Ok(Box::new(PgVectorStore::lazy_with_config(
+        database_url,
+        embedder,
+        search_config,
+    )?))
 }
 
 #[tokio::main]
