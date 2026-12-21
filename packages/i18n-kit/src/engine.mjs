@@ -420,6 +420,27 @@ export function runBuildOrCheck({ repoRoot, isCheck = false, glossary = null }) 
   };
 }
 
+/**
+ * Analisa estaticamente o conteúdo de `<script id="tailwind-config">` em modo fail-closed.
+ *
+ * Aceita exclusivamente uma única atribuição `tailwind.config = { ... }` (com ponto e vírgula
+ * opcional e comentários) contendo apenas literais JSON/JS seguros: objetos planos, arrays,
+ * strings, números finitos, booleanos e `null`.
+ *
+ * Rejeita com `Error` qualquer construção não-literal ou executável (`CallExpression`,
+ * `NewExpression`, `FunctionExpression`, funções seta, template literals, acesso a
+ * `process`/`globalThis` ou instruções adicionais).
+ *
+ * @param {string} code Conteúdo textual do bloco `<script id="tailwind-config">`.
+ * @returns {Record<string, unknown>} Objeto plano serializável correspondente a `tailwind.config`.
+ */
+export function parseStaticTailwindConfig(code) {
+  if (typeof code !== "string") {
+    throw new Error("Invalid tailwind-config script: expected string input");
+  }
+  throw new Error("parseStaticTailwindConfig not implemented yet");
+}
+
 function ensureThemePreset(themesDir, domain, twConfigObj) {
   const canon = canonicalize(twConfigObj);
   const canonJson = JSON.stringify(canon);
