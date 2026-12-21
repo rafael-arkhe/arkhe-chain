@@ -6,7 +6,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -298,6 +298,13 @@ pub async fn read_handshake_v2<R: AsyncRead + Unpin>(
     P2pHandshakeV2::from_bytes(&buf)
 }
 
+#[derive(Default)]
+struct HandshakeNonceCacheState {
+    seen: HashMap<([u8; 32], [u8; 16]), u64>,
+    by_expiry: BTreeMap<(u64, u64), ([u8; 32], [u8; 16])>,
+    next_seq: u64,
+}
+
 /// Cache anti-replay limitado em memória para pares `(sender_pubkey, nonce)` do [`P2pHandshakeV2`].
 ///
 /// Impõe expiração baseada na janela temporal de aceitação e política fail-closed quando a
@@ -305,6 +312,7 @@ pub async fn read_handshake_v2<R: AsyncRead + Unpin>(
 #[derive(Clone)]
 pub struct HandshakeNonceCache {
     max_entries: usize,
+    state: Arc<Mutex<HandshakeNonceCacheState>>,
 }
 
 impl Default for HandshakeNonceCache {
@@ -318,6 +326,7 @@ impl HandshakeNonceCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            state: Arc::new(Mutex::new(HandshakeNonceCacheState::default())),
         }
     }
 
@@ -328,7 +337,7 @@ impl HandshakeNonceCache {
 
     /// Retorna o número atual de pares `(sender_pubkey, nonce)` armazenados no cache.
     pub fn len(&self) -> usize {
-        0
+        self.state.lock().map(|s| s.seen.len()).unwrap_or(0)
     }
 
     /// Indica se o cache anti-replay está vazio.
@@ -344,12 +353,42 @@ impl HandshakeNonceCache {
     ///   por entradas ainda não expiradas.
     pub fn check_and_record(
         &self,
-        _sender_pubkey: [u8; 32],
-        _nonce: [u8; 16],
-        _timestamp_secs: u64,
-        _now_secs: u64,
-        _ttl_secs: u64,
+        sender_pubkey: [u8; 32],
+        nonce: [u8; 16],
+        timestamp_secs: u64,
+        now_secs: u64,
+        ttl_secs: u64,
     ) -> Result<(), HandshakeError> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(HandshakeError::RateLimited);
+        };
+
+        while let Some((&(expires_at, _seq), _)) = state.by_expiry.first_key_value() {
+            if expires_at < now_secs {
+                if let Some((_order_key, key)) = state.by_expiry.pop_first() {
+                    if state.seen.get(&key).copied() == Some(expires_at) {
+                        state.seen.remove(&key);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        let key = (sender_pubkey, nonce);
+        if state.seen.contains_key(&key) {
+            return Err(HandshakeError::ReplayedNonce);
+        }
+
+        if state.seen.len() >= self.max_entries {
+            return Err(HandshakeError::RateLimited);
+        }
+
+        let expires_at = timestamp_secs.saturating_add(ttl_secs);
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.seen.insert(key, expires_at);
+        state.by_expiry.insert((expires_at, seq), key);
         Ok(())
     }
 }
@@ -544,5 +583,73 @@ mod tests {
         assert_eq!(limiter.record_signature_failure(ip_a), 2);
         assert_eq!(limiter.signature_failures_for_ip(ip_a), 2);
         assert_eq!(limiter.signature_failures_for_ip(ip_b), 0);
+    }
+
+    #[test]
+    fn test_handshake_nonce_cache_rejects_replay_and_prunes_after_expiry() {
+        let cache = HandshakeNonceCache::new(8);
+        let pubkey_a = [0x11; 32];
+        let pubkey_b = [0x22; 32];
+        let nonce = [0xAB; 16];
+        let ts = 1_770_000_000;
+        let ttl = 330; // max_age_secs (300) + max_future_skew_secs (30)
+
+        assert!(cache.is_empty());
+        cache
+            .check_and_record(pubkey_a, nonce, ts, ts, ttl)
+            .expect("primeira observação deve ser aceita");
+        assert_eq!(cache.len(), 1);
+
+        // Mesmo (pubkey_a, nonce) dentro da janela (incluindo o último segundo da janela) é replay.
+        let err = cache
+            .check_and_record(pubkey_a, nonce, ts, ts + ttl, ttl)
+            .expect_err("replay dentro do TTL deve ser rejeitado");
+        assert!(matches!(err, HandshakeError::ReplayedNonce));
+
+        // Mesmo nonce de outra chave pública não colide.
+        cache
+            .check_and_record(pubkey_b, nonce, ts, ts + 10, ttl)
+            .expect("outro remetente com mesmo nonce não deve colidir");
+        assert_eq!(cache.len(), 2);
+
+        // Após `timestamp_secs + ttl_secs`, as entradas expiradas são podadas deterministicamente.
+        cache
+            .check_and_record(pubkey_a, nonce, ts + ttl + 1, ts + ttl + 1, ttl)
+            .expect("após expiração do TTL, entrada expirada é podada e nova entrada é aceita");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn test_handshake_nonce_cache_fails_closed_at_capacity_until_expiry() {
+        let cache = HandshakeNonceCache::new(2);
+        let pubkey = [0x33; 32];
+        let ts = 1_770_000_000;
+        let ttl = 60;
+
+        cache
+            .check_and_record(pubkey, [0x01; 16], ts, ts, ttl)
+            .expect("entrada 1");
+        cache
+            .check_and_record(pubkey, [0x02; 16], ts + 10, ts + 10, ttl)
+            .expect("entrada 2");
+
+        // Cache cheio com entradas ainda ativas: falha fechado sem evictar entradas válidas.
+        let err = cache
+            .check_and_record(pubkey, [0x03; 16], ts + 20, ts + 20, ttl)
+            .expect_err("cache saturado com entradas ativas deve falhar fechado");
+        assert!(matches!(err, HandshakeError::RateLimited));
+        assert_eq!(cache.len(), 2);
+
+        // A entrada 1 continua protegida contra replay (não foi evictada).
+        let replay_err = cache
+            .check_and_record(pubkey, [0x01; 16], ts, ts + 20, ttl)
+            .expect_err("entrada ativa não pode ter sido evictada");
+        assert!(matches!(replay_err, HandshakeError::ReplayedNonce));
+
+        // Quando a entrada 1 expira (now > ts + ttl), apenas ela é podada e a entrada 3 passa.
+        cache
+            .check_and_record(pubkey, [0x03; 16], ts + ttl + 1, ts + ttl + 1, ttl)
+            .expect("poda de entrada expirada libera vaga para nova entrada");
+        assert_eq!(cache.len(), 2);
     }
 }
