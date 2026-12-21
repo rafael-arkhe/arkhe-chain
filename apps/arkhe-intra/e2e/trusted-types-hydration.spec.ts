@@ -26,7 +26,8 @@ for (const route of routesToTest) {
       });
     });
 
-    await page.goto(route.url, { waitUntil: 'networkidle' });
+    await page.goto(route.url, { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('main')).toBeVisible();
 
     const domViolations = await page.evaluate(() => {
       const w = window as unknown as { __tt_violations?: string[] };
