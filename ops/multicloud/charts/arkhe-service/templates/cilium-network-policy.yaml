@@ -1,0 +1,122 @@
+{{- $cilium := .Values.ciliumL7 | default dict -}}
+{{- if $cilium.enabled -}}
+{{- $name := .Release.Name -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $npEnabled := true -}}
+{{- if hasKey $np "enabled" -}}
+  {{- $npEnabled = $np.enabled -}}
+{{- end -}}
+{{- if not $npEnabled -}}
+  {{- fail "ciliumL7.enabled=true requires networkPolicy.enabled=true (base L3/L4 default-deny)" -}}
+{{- end -}}
+{{- $encryptionMode := required "ciliumL7.encryptionMode is required when ciliumL7.enabled=true" $cilium.encryptionMode -}}
+{{- if not (or (eq $encryptionMode "wireguard") (eq $encryptionMode "ipsec")) -}}
+  {{- fail (printf "ciliumL7.encryptionMode (%s) must be wireguard or ipsec" $encryptionMode) -}}
+{{- end -}}
+{{- $ingress := $cilium.ingress | default dict -}}
+{{- $httpRules := $ingress.httpRules | default list -}}
+{{- if eq (len $httpRules) 0 -}}
+  {{- fail "ciliumL7.ingress.httpRules must not be empty when ciliumL7.enabled=true" -}}
+{{- end -}}
+{{- $allowedMethods := list "GET" "POST" "PUT" "PATCH" "DELETE" "HEAD" "OPTIONS" -}}
+{{- range $idx, $rule := $httpRules -}}
+  {{- $method := required (printf "ciliumL7.ingress.httpRules[%d].method is required" $idx) $rule.method -}}
+  {{- if not (has $method $allowedMethods) -}}
+    {{- fail (printf "ciliumL7.ingress.httpRules[%d].method (%s) must be an explicit HTTP verb" $idx $method) -}}
+  {{- end -}}
+  {{- $path := required (printf "ciliumL7.ingress.httpRules[%d].path is required" $idx) $rule.path -}}
+  {{- if not (hasPrefix "/" $path) -}}
+    {{- fail (printf "ciliumL7.ingress.httpRules[%d].path (%s) must start with '/'" $idx $path) -}}
+  {{- end -}}
+{{- end -}}
+{{- $egress := $cilium.egress | default dict -}}
+{{- $allowDns := true -}}
+{{- if hasKey $egress "allowDns" -}}
+  {{- $allowDns = $egress.allowDns -}}
+{{- end -}}
+{{- $toFQDNs := $egress.toFQDNs | default list -}}
+{{- range $idx, $fqdn := $toFQDNs -}}
+  {{- $matchName := required (printf "ciliumL7.egress.toFQDNs[%d].matchName is required" $idx) $fqdn.matchName -}}
+  {{- if contains "*" $matchName -}}
+    {{- fail (printf "ciliumL7.egress.toFQDNs[%d].matchName (%s) must not contain wildcards" $idx $matchName) -}}
+  {{- end -}}
+  {{- range $hidx, $hrule := ($fqdn.httpRules | default list) -}}
+    {{- $hmethod := required (printf "ciliumL7.egress.toFQDNs[%d].httpRules[%d].method is required" $idx $hidx) $hrule.method -}}
+    {{- if not (has $hmethod $allowedMethods) -}}
+      {{- fail (printf "ciliumL7.egress.toFQDNs[%d].httpRules[%d].method (%s) must be an explicit HTTP verb" $idx $hidx $hmethod) -}}
+    {{- end -}}
+    {{- $hpath := required (printf "ciliumL7.egress.toFQDNs[%d].httpRules[%d].path is required" $idx $hidx) $hrule.path -}}
+    {{- if not (hasPrefix "/" $hpath) -}}
+      {{- fail (printf "ciliumL7.egress.toFQDNs[%d].httpRules[%d].path (%s) must start with '/'" $idx $hidx $hpath) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ printf "%s-cilium-l7" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/policy: cilium-l7
+    security.arkhe.io/encryption: {{ $encryptionMode | quote }}
+spec:
+  description: {{ printf "Política zero-trust Cilium eBPF L3-L7 para %s (%s transparente, sem sidecars)" $name $encryptionMode | quote }}
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            {{- toYaml ($ingress.fromEndpoints | default (dict "io.kubernetes.pod.namespace" "ingress-nginx")) | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int .Values.port) | quote }}
+              protocol: TCP
+          rules:
+            http:
+              {{- range $rule := $httpRules }}
+              - method: {{ $rule.method | quote }}
+                path: {{ $rule.path | quote }}
+                {{- if $rule.headers }}
+                headers:
+                  {{- range $hdr := $rule.headers }}
+                  - {{ $hdr | quote }}
+                  {{- end }}
+                {{- end }}
+              {{- end }}
+  egress:
+    {{- if $allowDns }}
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: {{ $egress.dnsNamespace | default "kube-system" | quote }}
+            {{- toYaml ($egress.dnsPodSelector | default (dict "k8s-app" "kube-dns")) | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          {{- if $toFQDNs }}
+          rules:
+            dns:
+              - matchPattern: "*"
+          {{- end }}
+    {{- end }}
+    {{- range $fqdn := $toFQDNs }}
+    - toFQDNs:
+        - matchName: {{ $fqdn.matchName | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int ($fqdn.port | default 443)) | quote }}
+              protocol: TCP
+          {{- if $fqdn.httpRules }}
+          rules:
+            http:
+              {{- range $hrule := $fqdn.httpRules }}
+              - method: {{ $hrule.method | quote }}
+                path: {{ $hrule.path | quote }}
+              {{- end }}
+          {{- end }}
+    {{- end }}
+{{- end }}

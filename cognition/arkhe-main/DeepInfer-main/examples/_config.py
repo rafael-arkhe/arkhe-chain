@@ -91,6 +91,7 @@ def create_llm(
     cp_size: int = 1,
     env: dict[str, str] | None = None,
     profile_init: bool = False,
+    expected_model_digest: str | None = None,
     **llm_kwargs: Any,
 ) -> LLM:
     """子进程内构造 LLM：先设置 CUDA_VISIBLE_DEVICES / env，再 lazy import deepinfer。
@@ -108,6 +109,9 @@ def create_llm(
     import torch
 
     from deepinfer.entrypoints.llm import LLM
+
+    if expected_model_digest is not None:
+        llm_kwargs["expected_model_digest"] = expected_model_digest
 
     with torch.profiler.profile() if profile_init else nullcontext():
         return LLM(
