@@ -301,6 +301,102 @@ class CycleTests(unittest.TestCase):
         _, best, _ = engine.evaluate_decisions(99.0, 450.0)
         self.assertEqual(best, "AGRESSIVA")
 
+    def test_multiagent_topology_adaptation_beats_static_baseline(self):
+        """Cenário multiagente (>= 4 nós sem centralizador): topologia adaptativa supera baseline estático."""
+        node_ids = ("node-0", "node-1", "node-2", "node-3")
+        faulty_node = "node-3"
+        healthy_nodes = ("node-0", "node-1", "node-2")
+
+        # Cada instância gerencia seu próprio TheoryOfMind e ActionGate localmente (sem centralizador).
+        nodes = {
+            node_id: AgenticCognitiveCycle(
+                identity=node_id,
+                body=SimulatedBody(),
+                action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+                strict_onchain_finality=False,
+                require_authority_token=False,
+            )
+            for node_id in node_ids
+        }
+
+        rounds = 10
+        adaptive_successes = 0
+        adaptive_total = 0
+        adaptive_late_successes = 0
+        adaptive_late_total = 0
+        static_successes = 0
+        static_total = 0
+        static_late_successes = 0
+        static_late_total = 0
+
+        for round_idx in range(rounds):
+            for node_idx, node_id in enumerate(healthy_nodes):
+                cycle = nodes[node_id]
+                candidate_peers = [pid for pid in node_ids if pid != node_id]
+
+                # Baseline estático: rotação fixa sobre todos os pares sem adaptação de topologia.
+                static_target = candidate_peers[(round_idx + node_idx) % len(candidate_peers)]
+                static_ok = static_target != faulty_node
+                static_total += 1
+                static_successes += int(static_ok)
+                if round_idx >= 3:
+                    static_late_total += 1
+                    static_late_successes += int(static_ok)
+
+                # Malha adaptativa: cada nó escolhe o melhor par local segundo sua tabela de pesos.
+                chosen_peer = cycle.social.select_delegation_peer(candidate_peers=candidate_peers)
+                if chosen_peer is None:
+                    chosen_peer = candidate_peers[(round_idx + node_idx) % len(candidate_peers)]
+                adaptive_ok = chosen_peer != faulty_node
+                adaptive_total += 1
+                adaptive_successes += int(adaptive_ok)
+                if round_idx >= 3:
+                    adaptive_late_total += 1
+                    adaptive_late_successes += int(adaptive_ok)
+
+                # Observação local dos pares na rodada (par degradado apresenta contenção/falha).
+                peer_obs = []
+                peer_outcomes = []
+                for pid in candidate_peers:
+                    if pid == faulty_node:
+                        peer_obs.append({"id": pid, "load": 0.94, "action": "CONSUME"})
+                        if pid == chosen_peer or round_idx < 2:
+                            peer_outcomes.append({"peer_id": pid, "outcome": "FAILURE"})
+                    else:
+                        peer_obs.append({"id": pid, "load": 0.30, "action": "COOPERATE"})
+                        if pid == chosen_peer:
+                            peer_outcomes.append({"peer_id": pid, "outcome": "SUCCESS"})
+
+                report = cycle.step(
+                    NOMINAL,
+                    peers=peer_obs,
+                    peer_outcomes=peer_outcomes,
+                )
+                self.assertFalse(report["halted"])
+                self.assertTrue(report["actuation_allowed"])
+
+        # Todos os nós saudáveis isolaram localmente o par falho com recibo verificável do ActionGate.
+        for node_id in healthy_nodes:
+            cycle = nodes[node_id]
+            faulty_edge = cycle.social.topology_edges[faulty_node]
+            self.assertTrue(faulty_edge.isolated)
+            self.assertEqual(faulty_edge.cooperation_weight, 0.0)
+            self.assertIsNotNone(faulty_edge.last_receipt_hash)
+            self.assertGreaterEqual(len(cycle.social.topology_receipts), 1)
+            next_peer = cycle.social.select_delegation_peer(
+                candidate_peers=[pid for pid in node_ids if pid != node_id]
+            )
+            self.assertNotEqual(next_peer, faulty_node)
+
+        adaptive_rate = adaptive_successes / adaptive_total
+        static_rate = static_successes / static_total
+        adaptive_late_rate = adaptive_late_successes / adaptive_late_total
+        static_late_rate = static_late_successes / static_late_total
+
+        self.assertGreater(adaptive_rate, static_rate)
+        self.assertEqual(adaptive_late_rate, 1.0)
+        self.assertLess(static_late_rate, 0.75)
+
 
 if __name__ == "__main__":
     unittest.main()

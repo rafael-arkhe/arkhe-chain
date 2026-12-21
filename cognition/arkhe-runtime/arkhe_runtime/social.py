@@ -454,9 +454,12 @@ class TheoryOfMind:
             posterior = self.beliefs.get(peer_id)
             if posterior is not None:
                 intent = INTENTS[int(np.argmax(posterior))]
-                belief_coop = _clamp_weight(
-                    float(posterior[0] + 0.55 * posterior[2] - 0.85 * posterior[1])
-                )
+                if intent == "DISTRESS" and total_failure == 0:
+                    belief_coop = _clamp_weight(float(posterior[0] + 0.85 * posterior[2]))
+                else:
+                    belief_coop = _clamp_weight(
+                        float(posterior[0] + 0.55 * posterior[2] - 0.85 * posterior[1])
+                    )
             else:
                 intent = "COOPERATE"
                 belief_coop = DEFAULT_COOPERATION_WEIGHT
@@ -471,7 +474,7 @@ class TheoryOfMind:
                 intent == "CONTEND"
                 or bool(delta["contend"])
                 or (total_failure >= 2 and reliability <= 0.40)
-                or iso_weight >= ISOLATION_WEIGHT_THRESHOLD
+                or (intent != "DISTRESS" and iso_weight >= ISOLATION_WEIGHT_THRESHOLD)
             )
             distress_triggered = (
                 not failure_triggered

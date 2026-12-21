@@ -12,7 +12,7 @@ import copy
 import inspect
 import math
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -75,7 +75,11 @@ from arkhe_runtime.shadow_evaluator import (
     build_shadow_evaluator_from_env,
     canonical_effect_digest,
 )
-from arkhe_runtime.social import TheoryOfMind
+from arkhe_runtime.social import (
+    TheoryOfMind,
+    TopologySelectionDecision,
+    verify_topology_receipt,
+)
 from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
@@ -576,16 +580,11 @@ class AgenticCognitiveCycle:
         self.affect.arousal = float(state["arousal"])
         self.affect.curiosity = float(state["curiosity"])
 
-    def _capture_social(self) -> dict[str, list[float]]:
-        return {
-            agent_id: [float(v) for v in vec.tolist()]
-            for agent_id, vec in self.social.beliefs.items()
-        }
+    def _capture_social(self) -> dict[str, Any]:
+        return self.social.capture_state()
 
     def _restore_social(self, state: dict[str, Any]) -> None:
-        self.social.beliefs = {
-            agent_id: np.asarray(vec, dtype=float) for agent_id, vec in state.items()
-        }
+        self.social.restore_state(state)
 
     def _capture_curiosity(self) -> dict[str, Any]:
         return {
@@ -937,6 +936,8 @@ class AgenticCognitiveCycle:
         modalities: dict | None = None,
         perception_snapshot: dict | None = None,
         external_goal: str | None = None,
+        peers: list[dict] | None = None,
+        peer_outcomes: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
         mutate: bool = False,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
@@ -1031,6 +1032,45 @@ class AgenticCognitiveCycle:
                 wormgraph_query_error = str(exc)
                 anchored_episodes = []
 
+        social_view = self.social if mutate else self.social.clone()
+        peer_beliefs: list[dict[str, Any]] = []
+        inline_outcomes: list[dict[str, Any]] = []
+        for peer in peers or []:
+            peer_id = str(peer.get("id", "peer"))
+            peer_beliefs.append(
+                social_view.observe(
+                    peer_id,
+                    float(peer.get("load", 0.0)),
+                    str(peer.get("action", "")),
+                )
+            )
+            if any(
+                key in peer
+                for key in ("outcome", "success", "failed", "failure", "successes", "failures")
+            ):
+                inline_outcomes.append(dict(peer, peer_id=peer_id))
+
+        merged_outcomes: Any = peer_outcomes
+        if inline_outcomes:
+            if peer_outcomes is None:
+                merged_outcomes = inline_outcomes
+            elif isinstance(peer_outcomes, Mapping):
+                merged_outcomes = [
+                    *inline_outcomes,
+                    *[dict(v, peer_id=k) for k, v in peer_outcomes.items()],
+                ]
+            else:
+                merged_outcomes = [*inline_outcomes, *list(peer_outcomes)]
+
+        topology_proposal = social_view.propose_topology_update(
+            merged_outcomes,
+            own_anchor=anchor,
+        )
+        social_context = social_view.social_planning_context(
+            anchor,
+            proposal=topology_proposal,
+        )
+
         hierarchy = self.planner.plan(
             goal=drive["goal"],
             anchor=anchor,
@@ -1044,6 +1084,7 @@ class AgenticCognitiveCycle:
             recalled_receipts=recalled_receipts,
             anchored_episodes=anchored_episodes,
             strict_onchain_finality=self.strict_onchain_finality,
+            social_context=social_context,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
@@ -1083,6 +1124,10 @@ class AgenticCognitiveCycle:
             "recalled_receipts": recalled_receipts,
             "anchored_episodes": anchored_episodes,
             "wormgraph_query_error": wormgraph_query_error,
+            "peer_beliefs": peer_beliefs,
+            "social_act": social_context["act"],
+            "social_context": social_context,
+            "topology_proposal": topology_proposal,
         }
 
     def _build_halt_payload(
@@ -1181,6 +1226,7 @@ class AgenticCognitiveCycle:
         perception_snapshot: dict | None = None,
         metacognitive_profile: MetacognitiveProfile | None = None,
         *,
+        peer_outcomes: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
         requested_stage: Any | None = None,
         authority_token: Any | None = None,
         revoked_token_ids: Any | None = None,
@@ -1227,6 +1273,8 @@ class AgenticCognitiveCycle:
                 modalities=modalities,
                 perception_snapshot=perception_snapshot,
                 external_goal=external_goal,
+                peers=peers,
+                peer_outcomes=peer_outcomes,
                 mutate=True,
             )
             anchor = decision["anchor"]
@@ -1243,16 +1291,10 @@ class AgenticCognitiveCycle:
             else:
                 self._recent_vetoes = max(0, self._recent_vetoes - 1)
 
-            peer_beliefs = []
-            for peer in peers or []:
-                peer_beliefs.append(
-                    self.social.observe(
-                        str(peer.get("id", "peer")),
-                        float(peer.get("load", 0.0)),
-                        str(peer.get("action", "")),
-                    )
-                )
-            social_act = self.social.social_act(anchor)
+            peer_beliefs = decision["peer_beliefs"]
+            social_act = decision["social_act"]
+            social_context = decision["social_context"]
+            topology_proposal: TopologySelectionDecision = decision["topology_proposal"]
 
             affect = self.affect.update(
                 anchor=anchor,
@@ -1529,7 +1571,23 @@ class AgenticCognitiveCycle:
                     },
                     "prediction_error": prediction_error,
                     "curiosity_bonus_by_action": decision["curiosity_bonus"],
-                    "social": {"beliefs": peer_beliefs, "act": social_act},
+                    "social": {
+                        "beliefs": peer_beliefs,
+                        "act": social_act,
+                        "selected_delegation_peer": social_context.get("selected_delegation_peer"),
+                        "peer_weights": self.social.cooperation_weights(),
+                        "topology_edges": {
+                            pid: edge.to_dict() for pid, edge in self.social.topology_edges.items()
+                        },
+                        "topology_decision": self.social.apply_topology_update(
+                            topology_proposal,
+                            gate_approved=False,
+                            receipt_hash=None,
+                        ).to_dict(),
+                        "topology_applied": False,
+                        "topology_action_gate": None,
+                        "topology_receipt": None,
+                    },
                     "cycle_reward": 0.0,
                     "lifelong": {
                         "applied": False,
@@ -1563,6 +1621,78 @@ class AgenticCognitiveCycle:
                     ),
                     "ethics_intact": self.ethics.intact(),
                 }
+
+            # Validação obrigatória e fail-closed de mudanças de topologia multiagente sob ActionGate.
+            topo_ag_payload: dict[str, Any] | None = None
+            topo_ag_receipt_dict: dict[str, Any] | None = None
+            topology_applied = False
+            if topology_proposal.requires_action_gate and topology_proposal.action is not None:
+                topo_telemetry = {
+                    **telemetry,
+                    "topology_proposal_digest": topology_proposal.proposal_digest,
+                    "topology_target_peers": list(topology_proposal.target_peers),
+                }
+                if self.action_gate_client is None:
+                    topo_ag_payload = build_g_fail_payload(
+                        REASON_REJECTED_SEAM_S7_MISSING_HEX,
+                        reason="action_gate_client ausente para mudança de topologia (fail-closed)",
+                        s3_approved=False,
+                        seam_s7_approved=False,
+                    )
+                    topo_ag_receipt_dict = dict(topo_ag_payload)
+                    topology_decision = self.social.apply_topology_update(
+                        topology_proposal,
+                        gate_approved=False,
+                        receipt_hash=None,
+                    )
+                else:
+                    try:
+                        (
+                            topo_allowed,
+                            topo_ag_payload,
+                            topo_ag_receipt_dict,
+                            _topo_res,
+                            _topo_grant,
+                        ) = _dispatch_action_gate(
+                            self.action_gate_client,
+                            action=topology_proposal.action,
+                            goal=drive["goal"],
+                            anchor=anchor,
+                            telemetry=topo_telemetry,
+                            step_index=self.step_index,
+                            causal_parents=causal_parents,
+                            strict_onchain_finality=self.strict_onchain_finality,
+                        )
+                    except Exception as topo_exc:
+                        topo_allowed = False
+                        topo_ag_payload = build_g_fail_payload(
+                            REASON_G_FAIL_HEX,
+                            reason=f"falha fail-closed no ActionGate para topologia: {topo_exc}",
+                            s3_approved=False,
+                            seam_s7_approved=False,
+                        )
+                        topo_ag_receipt_dict = dict(topo_ag_payload)
+
+                    if topo_allowed and verify_topology_receipt(topology_proposal, topo_ag_payload):
+                        topology_decision = self.social.apply_topology_update(
+                            topology_proposal,
+                            gate_approved=True,
+                            receipt_hash=topo_ag_payload["receipt_hash"],
+                        )
+                        topology_applied = topology_decision.gate_approved
+                    else:
+                        topology_decision = self.social.apply_topology_update(
+                            topology_proposal,
+                            gate_approved=False,
+                            receipt_hash=None,
+                        )
+                        topology_applied = False
+            else:
+                topology_decision = self.social.apply_topology_update(
+                    topology_proposal,
+                    gate_approved=False,
+                    receipt_hash=None,
+                )
 
             if action:
                 if isinstance(self.body, EtherCatHumanoidBody):
@@ -1670,6 +1800,7 @@ class AgenticCognitiveCycle:
                     "selected_action": action,
                     "selected_value": hierarchy["selected_value"],
                     "classic_utility": hierarchy["classic_utility"],
+                    "selected_delegation_peer": hierarchy.get("selected_delegation_peer"),
                     "htn": hierarchy.get("htn"),
                     "htn_method": hierarchy.get("htn_method"),
                     "htn_fallback": hierarchy.get("htn_fallback", True),
@@ -1693,7 +1824,19 @@ class AgenticCognitiveCycle:
                 "affect": affect,
                 "prediction_error": prediction_error,
                 "curiosity_bonus_by_action": decision["curiosity_bonus"],
-                "social": {"beliefs": peer_beliefs, "act": social_act},
+                "social": {
+                    "beliefs": peer_beliefs,
+                    "act": social_act,
+                    "selected_delegation_peer": self.social.select_delegation_peer(),
+                    "peer_weights": self.social.cooperation_weights(),
+                    "topology_edges": {
+                        pid: edge.to_dict() for pid, edge in self.social.topology_edges.items()
+                    },
+                    "topology_decision": topology_decision.to_dict(),
+                    "topology_applied": topology_applied,
+                    "topology_action_gate": topo_ag_payload,
+                    "topology_receipt": topo_ag_receipt_dict,
+                },
                 "cycle_reward": cycle_reward,
                 "lifelong": {**lifelong, "consolidated": consolidated},
                 "meta": meta,

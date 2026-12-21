@@ -750,6 +750,7 @@ class HierarchicalPlanner:
         anchored_episodes: Sequence[AnchoredEpisode | AnchoredReceipt | Mapping[str, Any]]
         | None = None,
         strict_onchain_finality: bool = True,
+        social_context: Mapping[str, Any] | None = None,
     ) -> dict:
         effective_horizon = max(1, int(horizon))
         effective_depth = (
@@ -858,6 +859,16 @@ class HierarchicalPlanner:
             htn_fallback = True
             htn_method_name = None
 
+        social_map = social_context if isinstance(social_context, Mapping) else {}
+        raw_social_bias = social_map.get("action_bias")
+        social_action_bias = raw_social_bias if isinstance(raw_social_bias, Mapping) else {}
+        social_act = social_map.get("act")
+        selected_delegation_peer = social_map.get("selected_delegation_peer")
+        raw_peer_weights = social_map.get("peer_weights")
+        peer_cooperation_weights = (
+            dict(raw_peer_weights) if isinstance(raw_peer_weights, Mapping) else {}
+        )
+
         tree = []
         selected = None
         for primitive in decomposition.primitives:
@@ -875,6 +886,7 @@ class HierarchicalPlanner:
                             "predicted_anchor_after": anchor,
                             "rollout_depth": effective_horizon,
                             "rollout_trajectory": [],
+                            "social_bonus": 0.0,
                         }
                     )
                     continue
@@ -885,6 +897,7 @@ class HierarchicalPlanner:
                 relief = 80.0 * (saturation_now - saturation_next)
                 anchor_after = cognitive_anchor(nxt)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
+                social_bonus = float(social_action_bias.get(action, 0.0))
                 continuation, horizon_sat, horizon_anchor, cont_trajectory = (
                     self._rollout_continuation(
                         nxt,
@@ -902,7 +915,14 @@ class HierarchicalPlanner:
                     },
                     *cont_trajectory,
                 ]
-                value = utility.get(action, 0.0) + relief + bonus + continuation - ethics["penalty"]
+                value = (
+                    utility.get(action, 0.0)
+                    + relief
+                    + bonus
+                    + continuation
+                    + social_bonus
+                    - ethics["penalty"]
+                )
                 scored.append(
                     {
                         "action": action,
@@ -914,6 +934,7 @@ class HierarchicalPlanner:
                         "predicted_anchor_horizon": horizon_anchor,
                         "rollout_depth": effective_horizon,
                         "rollout_trajectory": rollout_trajectory,
+                        "social_bonus": float(social_bonus),
                     }
                 )
             scored.sort(key=lambda item: item["value"], reverse=True)
@@ -930,6 +951,9 @@ class HierarchicalPlanner:
             "selected_value": selected["value"] if selected else 0.0,
             "classic_utility": utility,
             "saturation_now": saturation_now,
+            "social_act": social_act,
+            "selected_delegation_peer": selected_delegation_peer,
+            "peer_cooperation_weights": peer_cooperation_weights,
             "htn_method": htn_method_name,
             "htn_fallback": htn_fallback,
             "htn_preconditions_trace": htn_trace,
