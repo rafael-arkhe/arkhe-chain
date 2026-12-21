@@ -9,6 +9,8 @@ import {
   buildStripePath,
   computeQuotaBarSegments,
   createAlertRowDraft,
+  filterInvoices,
+  formatInvoicesCsv,
   pickNextAlertThreshold,
   resolvePanelState,
   toAlertRowDrafts,
@@ -330,5 +332,176 @@ test('billing UI surface contracts: quota alerts add, remove, empty-state recove
   assert.ok(
     saveFnStart > 0 && validateInSaveIdx > saveFnStart && putCallIdx > validateInSaveIdx,
     'handleSaveAlerts must validate integer range and duplicates before sending PUT billing/alerts',
+  );
+});
+
+test('filterInvoices filters by status, ID/period search, combined criteria, and handles empty state', () => {
+  const sample = [
+    {
+      id: 'in_2026_03_paid',
+      period: '2026-03',
+      status: 'paid',
+      totalMinor: 149000,
+      currency: 'brl',
+    },
+    {
+      id: 'in_2026_04_open',
+      period: '2026-04',
+      status: 'open',
+      totalMinor: 29000,
+      currency: 'usd',
+    },
+    {
+      id: 'in_2026_02_uncollectible',
+      period: '2026-02',
+      status: 'uncollectible',
+      totalMinor: 749000,
+      currency: 'brl',
+    },
+    {
+      id: 'in_2026_01_void',
+      period: '2026-01',
+      status: 'void',
+      totalMinor: 0,
+      currency: 'brl',
+    },
+  ];
+
+  // Empty input returns empty array
+  assert.deepEqual(filterInvoices([], { status: 'all', query: '' }), []);
+
+  // All + empty query returns shallow copy with all items
+  const all = filterInvoices(sample, { status: 'all', query: '   ' });
+  assert.equal(all.length, 4);
+  assert.notEqual(all, sample);
+
+  // Individual status filters
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'paid', query: '' }).map(i => i.id),
+    ['in_2026_03_paid'],
+  );
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'open', query: '' }).map(i => i.id),
+    ['in_2026_04_open'],
+  );
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'uncollectible', query: '' }).map(i => i.id),
+    ['in_2026_02_uncollectible'],
+  );
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'void', query: '' }).map(i => i.id),
+    ['in_2026_01_void'],
+  );
+
+  // Search by ID (case-insensitive, trimmed), raw period, and formatted pt-BR period
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'all', query: '  IN_2026_04 ' }).map(i => i.id),
+    ['in_2026_04_open'],
+  );
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'all', query: '2026-02' }).map(i => i.id),
+    ['in_2026_02_uncollectible'],
+  );
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'all', query: 'mar 2026' }).map(i => i.id),
+    ['in_2026_03_paid'],
+  );
+
+  // Combined status + query filter
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'paid', query: '2026-03' }).map(i => i.id),
+    ['in_2026_03_paid'],
+  );
+
+  // Combined filter with no matches returns empty state
+  assert.deepEqual(
+    filterInvoices(sample, { status: 'paid', query: '2026-04' }),
+    [],
+  );
+});
+
+test('formatInvoicesCsv formats header/rows and neutralizes CSV formula injection (=, +, -, @)', () => {
+  const header = 'Fatura,Período,Status,Total,Moeda,Comprovante PDF,Fatura hospedada';
+  assert.equal(formatInvoicesCsv([]), header);
+
+  const csv = formatInvoicesCsv([
+    {
+      id: 'in_normal_01',
+      period: '2026-03',
+      status: 'paid',
+      totalMinor: 149000,
+      currency: 'brl',
+      invoicePdfUrl: 'https://pay.stripe.com/in_normal_01.pdf',
+      hostedInvoiceUrl: 'https://invoice.stripe.com/i/in_normal_01',
+    },
+    {
+      id: '=CMD|\' /C calc\'!A0',
+      period: '+2026-04',
+      status: '-open',
+      totalMinor: -500,
+      currency: '@BRL',
+      invoicePdfUrl: '  =HYPERLINK("https://evil.example","x")',
+      hostedInvoiceUrl: 'https://invoice.stripe.com/i/with,comma"quote',
+    },
+  ]);
+
+  const lines = csv.split('\r\n');
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0], header);
+  assert.equal(
+    lines[1],
+    'in_normal_01,2026-03,Paga,1490.00,BRL,https://pay.stripe.com/in_normal_01.pdf,https://invoice.stripe.com/i/in_normal_01',
+  );
+
+  // Formula-prefixed cells (=, +, -, @, and leading whitespace + =) must be neutralized with leading single quote
+  assert.ok(lines[2].startsWith("'=CMD|' /C calc'!A0,"), `expected = cell neutralized, got: ${lines[2]}`);
+  assert.ok(lines[2].includes(",'+2026-04,"), `expected + cell neutralized, got: ${lines[2]}`);
+  assert.ok(lines[2].includes(",'-open,"), `expected - cell neutralized, got: ${lines[2]}`);
+  assert.ok(lines[2].includes(",'-5.00,"), `expected negative total neutralized, got: ${lines[2]}`);
+  assert.ok(lines[2].includes(",'@BRL,"), `expected @ cell neutralized, got: ${lines[2]}`);
+  assert.ok(
+    lines[2].includes(`,"'  =HYPERLINK(""https://evil.example"",""x"")",`),
+    `expected whitespace-prefixed = cell neutralized and RFC4180-quoted, got: ${lines[2]}`,
+  );
+  assert.ok(
+    lines[2].endsWith(`,"https://invoice.stripe.com/i/with,comma""quote"`),
+    `expected comma/quote cell RFC4180-quoted, got: ${lines[2]}`,
+  );
+});
+
+test('billing UI surface contracts: invoice status filter, ID/period search, CSV export, and empty recovery', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(page.includes('filterInvoices('), 'faturamento page must filter invoices via filterInvoices');
+  assert.ok(page.includes('formatInvoicesCsv('), 'faturamento page must serialize CSV via formatInvoicesCsv');
+  assert.ok(page.includes('filteredInvoices.map('), 'invoices table must render derived filteredInvoices');
+  assert.equal(
+    page.includes('invoices.map('),
+    false,
+    'invoices table must not render raw invoices.map directly',
+  );
+  assert.ok(
+    page.includes('aria-label="Filtrar faturas por status"'),
+    'status filter select must expose explicit pt-BR aria-label',
+  );
+  assert.ok(
+    page.includes('aria-label="Buscar fatura por ID ou período"'),
+    'search input must expose explicit pt-BR aria-label',
+  );
+  assert.ok(
+    page.includes('Mostrando {filteredInvoices.length} de {invoices.length} faturas'),
+    'filter toolbar must show filtered/total invoice counter',
+  );
+  assert.ok(
+    page.includes('Exportar CSV') && page.includes('disabled={filteredInvoices.length === 0}'),
+    'Exportar CSV button must be disabled when filteredInvoices is empty',
+  );
+  assert.ok(
+    page.includes('Nenhuma fatura filtrada para exportar'),
+    'disabled Exportar CSV button must expose clear pt-BR reason',
+  );
+  assert.ok(
+    page.includes('Limpar filtros') && page.includes('handleClearInvoiceFilters'),
+    'contextual empty state must provide Limpar filtros recovery button',
   );
 });
