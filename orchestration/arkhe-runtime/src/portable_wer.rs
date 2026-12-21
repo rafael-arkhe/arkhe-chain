@@ -827,7 +827,6 @@ impl ReplicatedWormObjectStore {
         Ok(root.join(object_key))
     }
 
-    #[allow(dead_code)]
     fn write_replica_sync(path: &Path, bytes: &[u8], digest: [u8; 32]) -> Result<String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -860,7 +859,6 @@ impl ReplicatedWormObjectStore {
         Ok(format!("worm://{}", path.display()))
     }
 
-    #[allow(dead_code)]
     async fn put_replicas_blocking(
         &self,
         object_key: &str,
@@ -889,7 +887,6 @@ impl ReplicatedWormObjectStore {
         Ok(uris)
     }
 
-    #[allow(dead_code)]
     async fn get_verified_blocking(
         &self,
         object_key: &str,
@@ -926,39 +923,9 @@ impl WormObjectStore for ReplicatedWormObjectStore {
             return Err("WORM object outside allowed size bounds".into());
         }
         let digest = sha256(bytes);
-        let mut uris = Vec::with_capacity(self.replica_roots.len());
-        for root in &self.replica_roots {
-            let path = Self::safe_object_path(root, object_key)?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            if path.exists() {
-                let existing = fs::read(&path).map_err(|e| e.to_string())?;
-                if sha256(&existing) != digest {
-                    return Err(
-                        "WORM immutability violation: object already exists with different content"
-                            .into(),
-                    );
-                }
-            } else {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .map_err(|e| format!("WORM write failed: {e}"))?;
-                file.write_all(bytes)
-                    .and_then(|_| file.sync_all())
-                    .map_err(|e| format!("WORM sync failed: {e}"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = fs::Permissions::from_mode(0o444);
-                    fs::set_permissions(&path, perms)
-                        .map_err(|e| format!("WORM chmod read-only failed: {e}"))?;
-                }
-            }
-            uris.push(format!("worm://{}", path.display()));
-        }
+        let uris = self
+            .put_replicas_blocking(object_key, bytes, digest)
+            .await?;
         Ok(WormObjectReceipt {
             primary_uri: uris[0].clone(),
             replica_uris: uris,
@@ -968,20 +935,8 @@ impl WormObjectStore for ReplicatedWormObjectStore {
     }
 
     async fn get_verified(&self, object_key: &str, expected_sha256: &[u8; 32]) -> Result<Vec<u8>> {
-        let mut last_err = "no WORM replicas configured".to_string();
-        for root in &self.replica_roots {
-            let path = Self::safe_object_path(root, object_key)?;
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    if &sha256(&bytes) == expected_sha256 {
-                        return Ok(bytes);
-                    }
-                    last_err = "WORM replica SHA-256 verification failed".into();
-                }
-                Err(e) => last_err = e.to_string(),
-            }
-        }
-        Err(last_err)
+        self.get_verified_blocking(object_key, *expected_sha256)
+            .await
     }
 }
 
@@ -1635,7 +1590,6 @@ impl Lock {
         Ok(Self(Some(lock_path)))
     }
 
-    #[allow(dead_code)]
     fn release(mut self) {
         if let Some(path) = self.0.take() {
             let _ = fs::remove_file(path);
@@ -1651,7 +1605,7 @@ impl Drop for Lock {
 }
 
 fn verify_sequence(rows: Vec<PortableWer>, trust: &WerTrust) -> Result<VerifiedLogState> {
-    let mut hashes = Vec::with_capacity(rows.len());
+    let mut mmr = Mmr::new();
     let mut historical_trust = trust.clone();
     historical_trust.checkpoint.minimum_leaf_count = 1;
     let mut seen_exec_ids = HashSet::with_capacity(rows.len());
@@ -1666,10 +1620,9 @@ fn verify_sequence(rows: Vec<PortableWer>, trust: &WerTrust) -> Result<VerifiedL
         if idx > 0 && rows[idx - 1].checkpoint.issued_at > row.checkpoint.issued_at {
             return Err("checkpoint time regression".into());
         }
-        hashes.push(row.record_hash);
-        let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
-        if row.checkpoint.root != mmr.root.0
-            || row.checkpoint.peaks != mmr.peaks.iter().map(|p| p.0).collect::<Vec<_>>()
+        mmr.append(row.record_hash.0);
+        if row.checkpoint.root != mmr.root()
+            || row.checkpoint.peaks != mmr.peaks()
             || row.checkpoint.covered_up_to != row.record_hash.0
         {
             return Err("journal prefix mismatch".into());
@@ -1679,10 +1632,6 @@ fn verify_sequence(rows: Vec<PortableWer>, trust: &WerTrust) -> Result<VerifiedL
         last.verify(trust)?;
     } else if trust.checkpoint.minimum_leaf_count > 1 {
         return Err("journal below retained floor".into());
-    }
-    let mut mmr = Mmr::new();
-    for h in &hashes {
-        mmr.append(h.0);
     }
     Ok(VerifiedLogState { entries: rows, mmr })
 }
@@ -1719,7 +1668,6 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
     read_log_verified(path, trust).map(|state| state.entries)
 }
 
-#[allow(dead_code)]
 fn acquire_lock_and_read_log_sync(
     path: &Path,
     trust: &WerTrust,
@@ -1729,7 +1677,6 @@ fn acquire_lock_and_read_log_sync(
     Ok((lock, state))
 }
 
-#[allow(dead_code)]
 async fn acquire_lock_and_read_log_blocking(
     path: PathBuf,
     trust: WerTrust,
@@ -1739,7 +1686,6 @@ async fn acquire_lock_and_read_log_blocking(
         .map_err(|e| format!("journal read blocking task failed: {e}"))?
 }
 
-#[allow(dead_code)]
 fn append_bundle_line_sync(
     path: &Path,
     bytes: &[u8],
@@ -1784,7 +1730,6 @@ fn append_bundle_line_sync(
     Ok(())
 }
 
-#[allow(dead_code)]
 async fn append_bundle_line_blocking(
     path: PathBuf,
     bytes: Vec<u8>,
@@ -1869,7 +1814,7 @@ async fn build_signed_bundle_from_peaks(
 /// TEE remote attestation, k-of-n external witnesses, and external timestamps.
 #[allow(clippy::too_many_arguments)]
 async fn build_signed_bundle(
-    existing_hashes: &[Digest32],
+    mmr: &Mmr,
     intent: WorkIntent,
     worker: WorkerExecutionRecord,
     worker_signer: &dyn WerSigner,
@@ -1878,61 +1823,40 @@ async fn build_signed_bundle(
     issued_at: u64,
     timestamp_provider: Option<&dyn TimestampProvider>,
 ) -> Result<PortableWer> {
-    trust.verify_worker_signer_pinned(worker_signer, issued_at)?;
-    trust.verify_log_signer_pinned(log_signer, issued_at)?;
-
-    let mut signed_wer = SignedWer {
+    let prev_peaks = mmr.peaks();
+    build_signed_bundle_from_peaks(
+        mmr.len(),
+        &prev_peaks,
         intent,
         worker,
-        signature_hex: String::new(),
-        key_id: worker_signer.key_id().map(ToOwned::to_owned),
-    };
-    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes()).await?);
-    signed_wer.verify_with_trust(trust, issued_at)?;
+        worker_signer,
+        log_signer,
+        trust,
+        issued_at,
+        timestamp_provider,
+    )
+    .await
+}
 
-    let record_hash = signed_wer.record_hash();
-    let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
-    hashes.extend_from_slice(existing_hashes);
-    hashes.push(record_hash);
-    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
-    let binding = CheckpointBinding {
-        tenant_id: trust.checkpoint.tenant_id.clone(),
-        stream_id: trust.checkpoint.stream_id.clone(),
-        leaf_count: mmr.leaf_count,
-        mmr_size: mmr.mmr_size,
-        root: mmr.root,
-        peaks: mmr.peaks,
-        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
-        covered_up_to: record_hash,
-    };
-    let mut checkpoint =
-        SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
-    checkpoint.key_id = log_signer.key_id().map(ToOwned::to_owned);
-    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes()).await?);
-    if let Some(tsa) = timestamp_provider {
-        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint).await?);
+fn validate_append_preconditions(
+    entries: &[PortableWer],
+    worker: &WorkerExecutionRecord,
+    issued_at: u64,
+) -> Result<()> {
+    if entries.len() >= MAX_LEAVES
+        || entries
+            .iter()
+            .any(|r| r.signed_wer.worker.execution_id == worker.execution_id)
+    {
+        return Err("duplicate execution ID or full journal".into());
     }
-
-    let mut mmr_v2 = Mmr::new();
-    for h in &hashes {
-        mmr_v2.append(h.0);
+    if entries
+        .last()
+        .is_some_and(|r| issued_at < r.checkpoint.issued_at)
+    {
+        return Err("checkpoint time regression".into());
     }
-    let (root, proof) = mmr_v2
-        .root_and_proof(existing_hashes.len())
-        .map_err(|e| e.to_string())?;
-    if root != checkpoint.root {
-        return Err("MMR implementations disagree".into());
-    }
-    let bundle = PortableWer {
-        signed_wer,
-        record_hash,
-        leaf_index: existing_hashes.len(),
-        proof,
-        checkpoint,
-        tee_attestation: None,
-    };
-    bundle.verify(trust)?;
-    Ok(bundle)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1949,24 +1873,12 @@ pub async fn append_with_signer(
     trust.verify_worker_signer_pinned(worker_signer, issued_at)?;
     trust.verify_log_signer_pinned(log_signer, issued_at)?;
 
-    let _lock = Lock::acquire(path)?;
-    let old = read_log(path, trust)?;
-    if old.len() >= MAX_LEAVES
-        || old
-            .iter()
-            .any(|r| r.signed_wer.worker.execution_id == worker.execution_id)
-    {
-        return Err("duplicate execution ID or full journal".into());
-    }
-    if old
-        .last()
-        .is_some_and(|r| issued_at < r.checkpoint.issued_at)
-    {
-        return Err("checkpoint time regression".into());
-    }
-    let existing_hashes: Vec<Digest32> = old.iter().map(|r| r.record_hash).collect();
+    let (lock, state) =
+        acquire_lock_and_read_log_blocking(path.to_path_buf(), trust.clone()).await?;
+    validate_append_preconditions(&state.entries, &worker, issued_at)?;
+
     let bundle = build_signed_bundle(
-        &existing_hashes,
+        &state.mmr,
         intent,
         worker,
         worker_signer,
@@ -1978,27 +1890,12 @@ pub async fn append_with_signer(
     .await?;
     let mut bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if existing_len + bytes.len() as u64 > MAX_LOG_BYTES {
-        return Err("journal too large".into());
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    let rows = read_log(path, trust)?;
-    if rows.last().map(|r| r.record_hash) != Some(bundle.record_hash) {
-        return Err("journal readback mismatch".into());
-    }
+    append_bundle_line_blocking(path.to_path_buf(), bytes, bundle.record_hash, lock).await?;
     Ok(bundle)
 }
 
 /// Append only after host-side validation. Local-only synchronous wrapper over
-/// `append_with_signer` using in-memory `SigningKey` signers and no network I/O.
+/// `build_signed_bundle` using in-memory `SigningKey` signers and no network I/O.
 pub fn append(
     path: &Path,
     intent: WorkIntent,
@@ -2011,14 +1908,27 @@ pub fn append(
     use std::future::Future;
     let ws = InMemoryEd25519Signer::new(worker_key.clone());
     let ls = InMemoryEd25519Signer::new(log_key.clone());
-    let fut = std::pin::pin!(append_with_signer(
-        path, intent, worker, &ws, &ls, trust, issued_at, None
+    trust.verify_worker_signer_pinned(&ws, issued_at)?;
+    trust.verify_log_signer_pinned(&ls, issued_at)?;
+
+    let (lock, state) = acquire_lock_and_read_log_sync(path, trust)?;
+    validate_append_preconditions(&state.entries, &worker, issued_at)?;
+
+    let fut = std::pin::pin!(build_signed_bundle(
+        &state.mmr, intent, worker, &ws, &ls, trust, issued_at, None
     ));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match fut.poll(&mut cx) {
-        std::task::Poll::Ready(res) => res,
-        std::task::Poll::Pending => Err("local-only append unexpectedly yielded Pending".into()),
-    }
+    let bundle = match fut.poll(&mut cx) {
+        std::task::Poll::Ready(res) => res?,
+        std::task::Poll::Pending => {
+            return Err("local-only append unexpectedly yielded Pending".into())
+        }
+    };
+    let mut bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    append_bundle_line_sync(path, &bytes, bundle.record_hash)?;
+    lock.release();
+    Ok(bundle)
 }
 
 /// Append-only PostgreSQL custody store for `PortableWer` bundles and `SignedCheckpoint` entries.
