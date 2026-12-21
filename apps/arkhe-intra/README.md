@@ -211,3 +211,14 @@ gestão de identidades corporativas continua sendo uma integração de implanta�
 ## Recibos Pix opcionais
 
 `/verificar/pix` verifica localmente assinaturas do perfil synthetic-poc; `/enterprise/recibos` permite comparação com política autenticada do operador. Ambos exigem ARKHE_PIX_RECEIPTS=1. Chave, sync de assets, decisões e limites: [integração Pix](../../arkhe-enterprise/PIX-RECEIPTS.md). Não confirma pagamento nem autorização KYA; sem arquivo de recibos e sem multi-tenancy.
+
+## Contrato de acessibilidade (WCAG 2.2)
+
+Os portões de regressão de acessibilidade de `apps/arkhe-intra` validam um único conjunto consolidado de primitivos, sem coexistência com `<dialog>` nativo ou regiões `role="status"` inline legadas:
+
+- **Diálogos e drawers (`SlideOverDialog` / `ConfirmDialog`, SC 2.1.1, 2.4.3, 4.1.2):** modais e gavetas de governança (`/equipe`, `/credenciais`, `AccountManagement`, `ApiKeysTab`) utilizam `@radix-ui/react-dialog` via `SlideOverDialog` e `ConfirmDialog`, com `Dialog.Portal`, retorno de foco seguro (`returnFocusTo`) e avisos inline no topo de `.slide-over-body`.
+- **Mensagens de estado e cópia (`LiveStatus` / `CopyButton` / `useAnnounce`, SC 4.1.3):**
+  - Transições de polling em `/desenvolvimento` e no banner de `Shell` usam `<LiveStatus>` persistente; `/bancada` atua exclusivamente como redirecionamento server-side para `/desenvolvimento` via `buildBancadaRedirectUrl`.
+  - Ações de cópia para a área de transferência usam `CopyButton` (com região `role="status"` própria). Em `/equipe`, `useAnnounce()` fica restrito aos resultados da exportação CSV (`handleExportMembersCsv`), evitando anúncios duplicados de cópia.
+- **Indicador de foco visível (`--arkhe-focus-ring`, SC 2.4.7):** controles interativos — incluindo o comparador de revisões em `app/auditoria.css` — aplicam `outline: 3px solid var(--arkhe-focus-ring);` definido em `@arkhe/tokens` com razão de contraste >= 3,0:1 nos temas claro e escuro.
+
