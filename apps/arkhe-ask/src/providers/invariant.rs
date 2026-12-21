@@ -3,7 +3,11 @@
 //! not authenticated ontology versions or externally anchored checkpoints.
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
-use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
+use arkhe_rag::retrieval::{
+    Bm25Index, CalibratedScoreReranker, CrossEncoderHttpReranker, CrossEncoderRequest,
+    CrossEncoderResponse, CrossEncoderTransport, Document, HybridRetriever, OverlapReranker,
+    Reranker,
+};
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof as MmrInclusionProof, Mmr,
 };
@@ -14,6 +18,112 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Transporte HTTP/HTTPS baseado em `reqwest::blocking` executado em thread dedicada
+/// para operar com segurança dentro de runtimes assíncronos Tokio.
+pub struct ReqwestCrossEncoderTransport {
+    endpoint: String,
+    timeout: Duration,
+    bearer_token: Option<String>,
+}
+
+impl ReqwestCrossEncoderTransport {
+    pub fn new(
+        endpoint: impl Into<String>,
+        timeout: Duration,
+        bearer_token: Option<String>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            timeout,
+            bearer_token,
+        }
+    }
+}
+
+impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
+    fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
+        let endpoint = self.endpoint.clone();
+        let timeout = self.timeout;
+        let bearer_token = self.bearer_token.clone();
+        let payload = request.clone();
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
+            let mut req = client.post(&endpoint).json(&payload);
+            if let Some(token) = bearer_token {
+                req = req.bearer_auth(token);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "cross-encoder HTTP retornou status {}",
+                    resp.status()
+                ));
+            }
+            resp.json::<CrossEncoderResponse>()
+                .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
+        })
+        .join()
+        .map_err(|_| "thread de chamada do cross-encoder HTTP entrou em pânico".to_string())?
+    }
+}
+
+/// Constrói o `Reranker` configurado por variáveis de ambiente:
+/// - `ARKHE_RERANKER=calibrated` (padrão): [`CalibratedScoreReranker`] determinístico;
+/// - `ARKHE_RERANKER=overlap`: [`OverlapReranker`];
+/// - `ARKHE_RERANKER=http`: [`CrossEncoderHttpReranker`] com fallback calibrado determinístico;
+/// - `ARKHE_RERANKER=http-fail-closed`: [`CrossEncoderHttpReranker`] sem fallback (fail-closed).
+pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
+    let mode = std::env::var("ARKHE_RERANKER").unwrap_or_else(|_| "calibrated".into());
+    match mode.trim() {
+        "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
+        "overlap" => Ok(Arc::new(OverlapReranker)),
+        "http" | "http-fail-closed" => {
+            let endpoint = std::env::var("ARKHE_RERANKER_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado")
+                })?;
+            let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| {
+                    v.trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("ARKHE_RERANKER_TIMEOUT_MS inválido: {v}"))
+                })
+                .transpose()?
+                .unwrap_or(3_000);
+            let timeout = Duration::from_millis(timeout_ms);
+            let bearer_token = std::env::var("ARKHE_RERANKER_TOKEN")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let transport = Arc::new(ReqwestCrossEncoderTransport::new(
+                endpoint.clone(),
+                timeout,
+                bearer_token.clone(),
+            ));
+            let mut reranker =
+                CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
+            if let Some(token) = bearer_token {
+                reranker = reranker.with_bearer_token(token);
+            }
+            if mode.trim() == "http" {
+                reranker = reranker.with_calibrated_fallback();
+            }
+            Ok(Arc::new(reranker))
+        }
+        other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InclusionProof {
@@ -148,7 +258,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         Ok(Self {
             dense,
             snapshots,
-            reranker: Arc::new(OverlapReranker),
+            reranker: Arc::new(CalibratedScoreReranker::default()),
         })
     }
 
