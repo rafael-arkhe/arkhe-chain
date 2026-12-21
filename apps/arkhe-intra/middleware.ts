@@ -15,6 +15,7 @@ export function buildCsp(nonce: string, isDev = process.env.NODE_ENV === 'develo
     `'nonce-${nonce}'`,
     "'strict-dynamic'",
     "'wasm-unsafe-eval'",
+    "'report-sample'",
     ...(isDev ? ["'unsafe-eval'"] : []),
   ].join(' ');
 
@@ -32,6 +33,8 @@ export function buildCsp(nonce: string, isDev = process.env.NODE_ENV === 'develo
     "form-action 'self'",
     "require-trusted-types-for 'script'",
     "trusted-types nextjs nextjs#bundler app-html",
+    "report-to csp-endpoint",
+    "report-uri /api/csp-report",
   ].join('; ');
 }
 

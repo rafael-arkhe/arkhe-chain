@@ -3,10 +3,16 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { checkDompurifyVersion } from '../scripts/check-sanitizer-version.mjs';
+import {
+  checkDompurifyVersion,
+  checkSanitizerWorkspace,
+  extractDompurifyVersionsFromLockfile,
+} from '../scripts/check-sanitizer-version.mjs';
 import { checkRootLayoutSource } from '../scripts/check-root-layout-dynamic.mjs';
+import { auditSecurityHeaders, scanSourceText } from '../scripts/xss-gate.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -79,8 +85,11 @@ test('G10 xss-gate reports PASS_STATIC_ONLY without Playwright artifact and mech
     env: { ...process.env, ARKHE_TT_EVIDENCE_PATH: missingArtifact },
   });
   const report = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
+  assert.match(report, /gate_version: "1\.0"/);
   assert.match(report, /script_src_attr: "none"/);
   assert.match(report, /object_src_none: true/);
+  assert.match(report, /frame_ancestors_restricted: true/);
+  assert.match(report, /x_content_type_options_nosniff: true/);
   assert.match(report, /enforced_header: true/);
   assert.match(report, /report_only: false/);
   assert.match(report, /policies_named: \["nextjs","nextjs#bundler","app-html"\]/);
@@ -245,4 +254,185 @@ test('G4: app/layout.tsx passa no AST checker', () => {
   const res = checkRootLayoutSource(layoutSource, 'layout.tsx');
   assert.equal(res.ok, true, res.message || 'app/layout.tsx must pass checkRootLayoutSource');
   assert.equal(res.hasAwaitHeaders, true, 'app/layout.tsx must call await headers()');
+});
+
+test('G2/G5 rejects setHTMLUnsafe( and Document.parseHTMLUnsafe( sinks', () => {
+  const fixture = `
+    export function renderUnsafe(el, html) {
+      el.setHTMLUnsafe(html);
+      return Document.parseHTMLUnsafe(html);
+    }
+  `;
+  const res = scanSourceText(fixture, 'synthetic/unsafe-html.ts');
+  assert.ok(res.violations.some(v => v.code === 'REJECTED_UNSAFE_SINK' && /setHTMLUnsafe/.test(v.match)));
+  assert.ok(res.violations.some(v => v.code === 'REJECTED_UNSAFE_SINK' && /parseHTMLUnsafe/.test(v.match)));
+  assert.equal(res.sinksMapped, 2);
+});
+
+test('G2/G5 rejects insertAdjacentHTML(, createContextualFragment(, and document.writeln(', () => {
+  const fixture = `
+    export function legacySinks(el, range, html) {
+      el.insertAdjacentHTML('beforeend', html);
+      range.createContextualFragment(html);
+      document.writeln(html);
+    }
+  `;
+  const res = scanSourceText(fixture, 'synthetic/legacy-sinks.ts');
+  assert.ok(res.violations.some(v => v.code === 'REJECTED_UNSAFE_SINK' && /insertAdjacentHTML/.test(v.match)));
+  assert.ok(res.violations.some(v => v.code === 'REJECTED_UNSAFE_SINK' && /createContextualFragment/.test(v.match)));
+  assert.ok(res.violations.some(v => v.code === 'REJECTED_UNSAFE_SINK' && /document\.writeln/.test(v.match)));
+  assert.equal(res.sinksMapped, 3);
+});
+
+test('G2 rejects trusted-types allow-duplicates directive', () => {
+  const badConfig = `
+    export default {
+      async headers() {
+        return [{
+          source: '/:path*',
+          headers: [
+            { key: 'X-Content-Type-Options', value: 'nosniff' },
+            {
+              key: 'Content-Security-Policy',
+              value: "default-src 'self'; script-src-attr 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default nextjs nextjs#bundler allow-duplicates",
+            },
+          ],
+        }];
+      },
+    };
+  `;
+  const res = auditSecurityHeaders(badConfig);
+  assert.equal(res.hasAllowDuplicates, true);
+  assert.ok(res.violations.some(v => v.code === 'REJECTED_ALLOW_DUPLICATES'));
+});
+
+test('G3b rejects dompurify affected by CVE-2026-0540 and CVE-2026-66010 via package.json and pnpm-lock.yaml', () => {
+  const direct = checkDompurifyVersion('3.4.17');
+  assert.equal(direct.ok, false);
+  assert.equal(direct.status, 'REJECTED_VULNERABLE_SANITIZER');
+  assert.ok(direct.hits.some(h => h.cve === 'CVE-2026-0540'));
+  assert.ok(direct.hits.some(h => h.cve === 'CVE-2026-66010'));
+
+  const lockSample = `
+lockfileVersion: '9.0'
+packages:
+  '@types/dompurify@3.0.5':
+    resolution: {integrity: sha512-types}
+  dompurify@3.4.15:
+    resolution: {integrity: sha512-vuln}
+snapshots:
+  some-markdown-lib@1.0.0:
+    dependencies:
+      dompurify: 3.4.15
+`;
+  const extracted = extractDompurifyVersionsFromLockfile(lockSample);
+  assert.deepEqual(extracted, ['3.4.15']);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-lock-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'fixture', dependencies: {} }));
+    fs.writeFileSync(path.join(tmpDir, 'pnpm-lock.yaml'), lockSample);
+    const ws = checkSanitizerWorkspace({ appRoot: tmpDir, lockfilePath: path.join(tmpDir, 'pnpm-lock.yaml') });
+    assert.equal(ws.ok, false);
+    assert.equal(ws.status, 'REJECTED_VULNERABLE_SANITIZER');
+    assert.ok(ws.hits.some(h => h.cve === 'CVE-2026-0540' && h.source === 'pnpm-lock.yaml'));
+    assert.ok(ws.hits.some(h => h.cve === 'CVE-2026-66010' && h.source === 'pnpm-lock.yaml'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('G3 rejects DOMPurify IN_PLACE: true and DOMPurify without <template> or DTD/SVG hardening', () => {
+  const inPlaceFixture = `
+    import DOMPurify from 'dompurify';
+    export function clean(node) {
+      return DOMPurify.sanitize(node, { IN_PLACE: true });
+    }
+  `;
+  const inPlaceRes = scanSourceText(inPlaceFixture, 'synthetic/dompurify-inplace.ts');
+  assert.ok(inPlaceRes.violations.some(v => v.gate === 'G3' && v.code === 'REJECTED_DOMPURIFY_IN_PLACE'));
+
+  const unhardenedFixture = `
+    import DOMPurify from 'dompurify';
+    export function clean(html) {
+      return DOMPurify.sanitize(html, { IN_PLACE: false });
+    }
+  `;
+  const unhardenedRes = scanSourceText(unhardenedFixture, 'synthetic/dompurify-raw.ts');
+  assert.ok(unhardenedRes.violations.some(v => v.gate === 'G3' && v.code === 'REJECTED_UNSAFE_DOMPURIFY_CONFIG'));
+
+  const hardenedFixture = `
+    import DOMPurify from 'dompurify';
+    export function clean(html) {
+      const stripped = html.replace(/<!(?:DOCTYPE|ENTITY)[^>]*>/gi, '');
+      const tpl = document.createElement('template');
+      const frag = DOMPurify.sanitize(stripped, {
+        IN_PLACE: false,
+        RETURN_DOM_FRAGMENT: true,
+        USE_PROFILES: { html: true },
+        FORBID_TAGS: ['svg', 'math'],
+      });
+      tpl.content.appendChild(frag);
+      return tpl.content;
+    }
+  `;
+  const hardenedRes = scanSourceText(hardenedFixture, 'synthetic/dompurify-hardened.ts');
+  assert.equal(hardenedRes.violations.length, 0);
+});
+
+test('G4/G13 rejects missing X-Content-Type-Options: nosniff or frame-ancestors, and G9 rejects DoH/JSONP gadgets', () => {
+  const missingHeadersConfig = `
+    export default {
+      async headers() {
+        return [{
+          source: '/:path*',
+          headers: [
+            {
+              key: 'Content-Security-Policy',
+              value: "default-src 'self'; script-src-attr 'none'; object-src 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types default nextjs nextjs#bundler",
+            },
+          ],
+        }];
+      },
+    };
+  `;
+  const hdrRes = auditSecurityHeaders(missingHeadersConfig);
+  assert.equal(hdrRes.hasNosniff, false);
+  assert.equal(hdrRes.hasFrameAncestors, false);
+  assert.ok(hdrRes.violations.some(v => v.gate === 'G13' && v.code === 'REJECTED_MISSING_NOSNIFF'));
+  assert.ok(hdrRes.violations.some(v => v.gate === 'G4' && v.code === 'REJECTED_FRAME_ANCESTORS'));
+
+  const dohJsonpFixture = `
+    export const endpoints = [
+      'https://dns.google/resolve?name=exfil.example',
+      'https://cloudflare-dns.com/dns-query',
+      'https://api.example.com/feed?callback=steal',
+    ];
+  `;
+  const gadgetRes = scanSourceText(dohJsonpFixture, 'synthetic/exfil.ts');
+  assert.equal(gadgetRes.exfilGadgetHits, 3);
+  assert.ok(gadgetRes.violations.some(v => v.gate === 'G9' && v.code === 'REJECTED_EXFIL_GADGET' && /dns\.google/i.test(v.match)));
+  assert.ok(gadgetRes.violations.some(v => v.gate === 'G9' && v.code === 'REJECTED_EXFIL_GADGET' && /cloudflare-dns\.com/i.test(v.match)));
+  assert.ok(gadgetRes.violations.some(v => v.gate === 'G9' && v.code === 'REJECTED_EXFIL_GADGET' && /callback=/i.test(v.match)));
+});
+
+test('G0/G2 deterministic calibration: 1 synthetic sink increments sinks_mapped from 0 to 1 and fails the gate', () => {
+  const cleanSource = `
+    export function renderSafe(el: HTMLElement, text: string) {
+      el.textContent = text;
+    }
+  `;
+  const cleanRes = scanSourceText(cleanSource, 'synthetic/clean.ts');
+  assert.equal(cleanRes.sinksMapped, 0);
+  assert.equal(cleanRes.violations.length, 0);
+
+  const oneSinkSource = `
+    export function renderOneSink(el: HTMLElement, html: string) {
+      el.setHTMLUnsafe(html);
+    }
+  `;
+  const dirtyRes = scanSourceText(oneSinkSource, 'synthetic/one-sink.ts');
+  assert.equal(dirtyRes.sinksMapped, 1);
+  assert.ok(dirtyRes.violations.length > 0);
+  assert.equal(dirtyRes.violations[0].code, 'REJECTED_UNSAFE_SINK');
 });

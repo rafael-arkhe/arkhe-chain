@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * XSS-G0..G6 deterministic fail-closed gate for @arkhe/intra.
+ * XSS-G0..G13 deterministic fail-closed gate (v1.0) for @arkhe/intra.
  * Emits xss_audit_report.yaml. Zero external dependencies.
  * Never claims live HTTP probing passed unless --probe-url is supplied.
  */
@@ -8,9 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { checkSanitizerWorkspace } from './check-sanitizer-version.mjs';
 import { checkRootLayoutSource } from './check-root-layout-dynamic.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const APP_ROOT = path.resolve(__dirname, '..');
 const REPORT_PATH = path.join(APP_ROOT, 'xss_audit_report.yaml');
 const DEFAULT_E2E_EVIDENCE_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
@@ -159,7 +161,200 @@ function checkCanary(canary) {
   return { ok: true, reason: null };
 }
 
-function run() {
+export function scanSourceText(text, file = '<synthetic>') {
+  const violations = [];
+  let sinksMapped = 0;
+  let sinksUnknown = 0;
+  let domSinkHits = 0;
+  let passthroughPolicyHits = 0;
+  let escapeHatchHits = 0;
+  let dangerousSchemeHits = 0;
+  let eventAttrHits = 0;
+  let regexCspHits = 0;
+  let exfilGadgetHits = 0;
+  let dompurifyConfigHits = 0;
+
+  // G1 / D6: setAttribute('on...')
+  for (const m of text.matchAll(/setAttribute\s*\(\s*['"]on\w+['"]/gi)) {
+    eventAttrHits++;
+    violations.push({ gate: 'G1', code: 'REJECTED_EVENT_ATTR_INJECTION', file, match: m[0] });
+  }
+
+  // G2 / G5: raw DOM injection sinks (legacy + modern HTML parser sinks)
+  for (const m of text.matchAll(
+    /\.(?:innerHTML|outerHTML)\s*=|document\.writeln?\s*\(|\b(?:setHTMLUnsafe|insertAdjacentHTML|createContextualFragment)\s*\(|Document\.parseHTMLUnsafe\s*\(/g,
+  )) {
+    domSinkHits++;
+    sinksMapped++;
+    sinksUnknown++;
+    violations.push({ gate: 'G2', code: 'REJECTED_UNSAFE_SINK', file, match: m[0] });
+  }
+  if (/createHTML\s*:\s*\(\s*\w+\s*\)\s*=>\s*\w+\b/.test(text)) {
+    passthroughPolicyHits++;
+    violations.push({ gate: 'G2', code: 'REJECTED_PASSTHROUGH_POLICY', file, match: 'createHTML passthrough' });
+  }
+
+  // G3: DOMPurify hardening rules (IN_PLACE: false, <template> isolation, DTD/SVG protection)
+  if (/\bIN_PLACE\s*:\s*true\b/.test(text)) {
+    dompurifyConfigHits++;
+    violations.push({ gate: 'G3', code: 'REJECTED_DOMPURIFY_IN_PLACE', file, match: 'IN_PLACE: true' });
+  }
+  if (/\bDOMPurify\.sanitize\s*\(/i.test(text)) {
+    const hasTemplateIsolation = /<template\b|createElement\s*\(\s*['"]template['"]\s*\)|template\.innerHTML|\bRETURN_DOM_FRAGMENT\s*:\s*true\b/i.test(text);
+    const hasDtdSvgProtection = /\bFORBID_TAGS\b[\s\S]*?(?:svg|math)|USE_PROFILES\s*:\s*\{[^}]*\bhtml\s*:\s*true|<!(?:\(\?:)?DOCTYPE/i.test(text);
+    if (!hasTemplateIsolation || !hasDtdSvgProtection) {
+      dompurifyConfigHits++;
+      violations.push({
+        gate: 'G3',
+        code: 'REJECTED_UNSAFE_DOMPURIFY_CONFIG',
+        file,
+        match: `template=${hasTemplateIsolation}, dtd_svg=${hasDtdSvgProtection}`,
+      });
+    }
+  }
+
+  // G4: regex post-processing of <script> tags
+  if (/\.replace\(\s*\/<script\b/i.test(text)) {
+    regexCspHits++;
+    violations.push({ gate: 'G4', code: 'REJECTED_REGEX_CSP', file, match: 'regex <script> replace' });
+  }
+
+  // G5: framework escape hatches & dangerous URL schemes
+  for (const m of text.matchAll(/\b(?:dangerouslySetInnerHTML|bypassSecurityTrust\w*|unsafeHTML)\b/g)) {
+    escapeHatchHits++;
+    sinksMapped++;
+    violations.push({ gate: 'G5', code: 'REJECTED_ESCAPE_HATCH', file, match: m[0] });
+  }
+  for (const m of text.matchAll(/['"`](?:javascript:|data:text\/html)/gi)) {
+    // ignore validator/test detection regex strings clearly checking schemes
+    if (!/startsWith|includes|RegExp|test\(|reject|block|invalid/i.test(text.slice(Math.max(0, m.index - 40), m.index + 60))) {
+      dangerousSchemeHits++;
+      violations.push({ gate: 'G5', code: 'REJECTED_DANGEROUS_SCHEME', file, match: m[0] });
+    }
+  }
+
+  // G9: DoH / JSONP exfiltration gadgets
+  for (const m of text.matchAll(/\b(?:dns\.google|cloudflare-dns\.com|doh\.opendns\.com)\b|[?&]callback=/gi)) {
+    exfilGadgetHits++;
+    violations.push({ gate: 'G9', code: 'REJECTED_EXFIL_GADGET', file, match: m[0] });
+  }
+
+  return {
+    violations,
+    sinksMapped,
+    sinksUnknown,
+    domSinkHits,
+    passthroughPolicyHits,
+    escapeHatchHits,
+    dangerousSchemeHits,
+    eventAttrHits,
+    regexCspHits,
+    exfilGadgetHits,
+    dompurifyConfigHits,
+  };
+}
+
+export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middlewareSrc = '') {
+  const violations = [];
+  const extractHeaderValue = (name) => {
+    const m = nextConfig.match(new RegExp(`key:\\s*['"]${name}['"][\\s\\S]*?value:\\s*(?:\`([^\`]+)\`|"([^"]+)"|'([^']+)')`));
+    return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+  };
+
+  const nextConfigEnforceCsp = extractHeaderValue('Content-Security-Policy');
+  const hasMiddlewareCsp = Boolean(middlewareSrc) && /headers\.set\s*\(\s*['"]Content-Security-Policy['"]/.test(middlewareSrc);
+  const enforceCsp = [nextConfigEnforceCsp, hasMiddlewareCsp ? middlewareSrc : ''].filter(Boolean).join('; ');
+  const reportOnlyCsp = extractHeaderValue('Content-Security-Policy-Report-Only');
+  const xContentTypeOptions = extractHeaderValue('X-Content-Type-Options');
+  const allCsp = `${enforceCsp}; ${reportOnlyCsp}`;
+
+  const hasCsp = Boolean(enforceCsp);
+  const hasObjectSrcNone = /object-src\s+'none'/i.test(enforceCsp);
+  const hasScriptSrcAttrNone = /script-src-attr\s+'none'/i.test(enforceCsp);
+  const hasFormActionSelf = /form-action\s+'(?:self|none)'/i.test(enforceCsp);
+  const hasBaseUri = /base-uri\s+'(?:self|none)'/i.test(enforceCsp);
+  const hasFrameAncestors = /frame-ancestors\s+'(?:none|self)'/i.test(enforceCsp);
+  const hasNosniff = xContentTypeOptions.trim().toLowerCase() === 'nosniff';
+  const hasStrictDynamic = /strict-dynamic/i.test(enforceCsp);
+  const hasUnsafeInlineWithNonce = /script-src[^;]*'(?:nonce-|sha256-)[^;]*'unsafe-inline'|script-src[^;]*'unsafe-inline'[^;]*'(?:nonce-|sha256-)/i.test(enforceCsp);
+  const hasTrustedTypesEval = /'trusted-types-eval'/i.test(allCsp);
+  const hasTrustedTypesEnforced = /require-trusted-types-for\s+'script'/i.test(enforceCsp);
+  const hasTrustedTypesReportOnly = !hasTrustedTypesEnforced && /require-trusted-types-for\s+'script'/i.test(reportOnlyCsp);
+  const hasAllowDuplicates = /trusted-types[^;]*\ballow-duplicates\b/i.test(allCsp);
+  const sharedNonce = /script-src[^;]*'nonce-([^']+)'[\s\S]*?style-src[^;]*'nonce-\1'/i.test(enforceCsp);
+  const ttMatch = allCsp.match(/trusted-types\s+([^;'"`]+)/i);
+  const ttPolicies = ttMatch ? ttMatch[1].trim().split(/\s+/) : [];
+  const hasNextjsPolicy = ttPolicies.includes('nextjs');
+  const hasBundlerPolicy = ttPolicies.includes('nextjs#bundler');
+  const hasAppHtmlPolicy = ttPolicies.includes('app-html');
+  const hasDefaultPolicy = ttPolicies.includes('default');
+  const policiesCount = (enforceCsp ? 1 : 0) + (reportOnlyCsp ? 1 : 0);
+
+  if (!hasScriptSrcAttrNone) {
+    violations.push({ gate: 'G4', code: 'REJECTED_SCRIPT_SRC_ATTR', file, match: "missing script-src-attr 'none' in enforce CSP" });
+  }
+  if (hasTrustedTypesEval) {
+    violations.push({ gate: 'G4', code: 'REJECTED_TRUSTED_TYPES_EVAL', file, match: "'trusted-types-eval' forbidden in any CSP policy" });
+  }
+  if (hasAllowDuplicates) {
+    violations.push({ gate: 'G2', code: 'REJECTED_ALLOW_DUPLICATES', file, match: 'allow-duplicates forbidden in trusted-types directive' });
+  }
+  if (!hasTrustedTypesEnforced) {
+    violations.push({
+      gate: hasTrustedTypesReportOnly ? 'G10' : 'G2',
+      code: hasTrustedTypesReportOnly ? 'REJECTED_REPORT_ONLY_ONLY' : 'REJECTED_TRUSTED_TYPES_DISABLED',
+      file,
+      match: hasTrustedTypesReportOnly
+        ? "require-trusted-types-for 'script' is Report-Only (not enforced)"
+        : "missing require-trusted-types-for 'script'",
+    });
+  }
+  if (hasUnsafeInlineWithNonce) {
+    violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file, match: "'unsafe-inline' coexists with nonce/hash" });
+  }
+  if (!hasObjectSrcNone || !hasFormActionSelf) {
+    violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file, match: `object-src-none=${hasObjectSrcNone}, form-action=${hasFormActionSelf}` });
+  }
+  if (!hasFrameAncestors) {
+    violations.push({ gate: 'G4', code: 'REJECTED_FRAME_ANCESTORS', file, match: "missing frame-ancestors 'none' or 'self' in enforce CSP" });
+  }
+  if (!hasNosniff) {
+    violations.push({ gate: 'G13', code: 'REJECTED_MISSING_NOSNIFF', file, match: 'missing X-Content-Type-Options: nosniff' });
+  }
+  if (sharedNonce) {
+    violations.push({ gate: 'G4', code: 'REJECTED_SHARED_NONCE_HIJACK', file, match: 'same nonce shared between script-src and style-src' });
+  }
+  if (!hasNextjsPolicy || !hasBundlerPolicy || !hasAppHtmlPolicy) {
+    violations.push({ gate: 'G2', code: 'REJECTED_MISSING_FRAMEWORK_POLICY', file, match: `policies=${ttPolicies.join(',')}` });
+  }
+  if (hasDefaultPolicy) {
+    violations.push({ gate: 'G2', code: 'REJECTED_WILDCARD_DEFAULT_POLICY', file, match: "wildcard 'default' policy must be replaced by explicit named policies" });
+  }
+
+  return {
+    violations,
+    enforceCsp,
+    reportOnlyCsp,
+    hasCsp,
+    hasObjectSrcNone,
+    hasScriptSrcAttrNone,
+    hasFormActionSelf,
+    hasBaseUri,
+    hasFrameAncestors,
+    hasNosniff,
+    hasStrictDynamic,
+    hasUnsafeInlineWithNonce,
+    hasTrustedTypesEval,
+    hasTrustedTypesEnforced,
+    hasTrustedTypesReportOnly,
+    hasAllowDuplicates,
+    sharedNonce,
+    ttPolicies,
+    policiesCount,
+  };
+}
+
+export function run() {
   const violations = [];
   const srcFiles = [
     ...walk(path.join(APP_ROOT, 'app'), ['.ts', '.tsx', '.js', '.mjs']),
@@ -175,112 +370,51 @@ function run() {
   let dangerousSchemeHits = 0;
   let eventAttrHits = 0;
   let regexCspHits = 0;
+  let exfilGadgetHits = 0;
+  let dompurifyConfigHits = 0;
 
   for (const file of srcFiles) {
     const text = fs.readFileSync(file, 'utf8');
     const r = rel(file);
-
-    // G1 / D6: setAttribute('on...')
-    for (const m of text.matchAll(/setAttribute\s*\(\s*['"]on\w+['"]/gi)) {
-      eventAttrHits++;
-      violations.push({ gate: 'G1', code: 'REJECTED_EVENT_ATTR_INJECTION', file: r, match: m[0] });
-    }
-
-    // G2: raw DOM injection sinks
-    for (const m of text.matchAll(/\.(?:innerHTML|outerHTML)\s*=|document\.write\s*\(/g)) {
-      domSinkHits++;
-      sinksUnknown++;
-      violations.push({ gate: 'G2', code: 'REJECTED_UNSAFE_SINK', file: r, match: m[0] });
-    }
-    if (/createHTML\s*:\s*\(\s*\w+\s*\)\s*=>\s*\w+\b/.test(text)) {
-      passthroughPolicyHits++;
-      violations.push({ gate: 'G2', code: 'REJECTED_PASSTHROUGH_POLICY', file: r, match: 'createHTML passthrough' });
-    }
-
-    // G4: regex post-processing of <script> tags
-    if (/\.replace\(\s*\/<script\b/i.test(text)) {
-      regexCspHits++;
-      violations.push({ gate: 'G4', code: 'REJECTED_REGEX_CSP', file: r, match: 'regex <script> replace' });
-    }
-
-    // G5: framework escape hatches & dangerous URL schemes
-    for (const m of text.matchAll(/\b(?:dangerouslySetInnerHTML|bypassSecurityTrust\w*|unsafeHTML)\b/g)) {
-      escapeHatchHits++;
-      sinksMapped++;
-      violations.push({ gate: 'G5', code: 'REJECTED_ESCAPE_HATCH', file: r, match: m[0] });
-    }
-    for (const m of text.matchAll(/['"`](?:javascript:|data:text\/html)/gi)) {
-      // ignore validator/test detection regex strings clearly checking schemes
-      if (!/startsWith|includes|RegExp|test\(|reject|block|invalid/i.test(text.slice(Math.max(0, m.index - 40), m.index + 60))) {
-        dangerousSchemeHits++;
-        violations.push({ gate: 'G5', code: 'REJECTED_DANGEROUS_SCHEME', file: r, match: m[0] });
-      }
-    }
+    const scan = scanSourceText(text, r);
+    violations.push(...scan.violations);
+    sinksMapped += scan.sinksMapped;
+    sinksUnknown += scan.sinksUnknown;
+    domSinkHits += scan.domSinkHits;
+    passthroughPolicyHits += scan.passthroughPolicyHits;
+    escapeHatchHits += scan.escapeHatchHits;
+    dangerousSchemeHits += scan.dangerousSchemeHits;
+    eventAttrHits += scan.eventAttrHits;
+    regexCspHits += scan.regexCspHits;
+    exfilGadgetHits += scan.exfilGadgetHits;
+    dompurifyConfigHits += scan.dompurifyConfigHits;
   }
 
-  // G3: sanitizer version check in package.json (DOMPurify >= 3.4.18 baseline)
+  // G3: sanitizer version check across package.json and pnpm-lock.yaml (DOMPurify >= 3.4.18 baseline)
   const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-  const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
-  const sanitizer = allDeps.dompurify ? `dompurify@${allDeps.dompurify}` : 'none';
-  if (allDeps.dompurify) {
-    const ver = String(allDeps.dompurify).replace(/^[^\d]*/, '').split('.').map(Number);
-    const min = [3, 4, 18];
-    const ok = ver[0] > min[0] || (ver[0] === min[0] && (ver[1] > min[1] || (ver[1] === min[1] && (ver[2] ?? 0) >= min[2])));
-    if (!ok) {
-      violations.push({ gate: 'G3', code: 'REJECTED_VULNERABLE_SANITIZER', file: 'package.json', match: `dompurify@${allDeps.dompurify} < 3.4.18` });
+  const sanitizerCheck = checkSanitizerWorkspace({ appRoot: APP_ROOT });
+  const sanitizer = sanitizerCheck.versions.length > 0
+    ? `dompurify@${sanitizerCheck.versions.join(',')}`
+    : 'none';
+  if (!sanitizerCheck.ok) {
+    for (const hit of sanitizerCheck.hits) {
+      violations.push({
+        gate: 'G3',
+        code: 'REJECTED_VULNERABLE_SANITIZER',
+        file: hit.source,
+        match: `dompurify@${hit.version} < ${hit.fixedIn} (${hit.cve})`,
+      });
     }
   }
 
-  // G4 / G10: inspect next.config.mjs and middleware.ts distinguishing ENFORCED vs REPORT-ONLY CSP (v0.3+)
+  // G2 / G4 / G10 / G13: inspect next.config.mjs and middleware.ts distinguishing ENFORCED vs REPORT-ONLY CSP
   const nextConfigPath = path.join(APP_ROOT, 'next.config.mjs');
   const nextConfig = fs.existsSync(nextConfigPath) ? fs.readFileSync(nextConfigPath, 'utf8') : '';
   const middlewarePath = path.join(APP_ROOT, 'middleware.ts');
   const middlewareSrc = fs.existsSync(middlewarePath) ? fs.readFileSync(middlewarePath, 'utf8') : '';
   const cspSourceText = `${nextConfig}\n${middlewareSrc}`;
-  const extractHeaderValue = (name) => {
-    const m = nextConfig.match(new RegExp(`key:\\s*['"]${name}['"][\\s\\S]*?value:\\s*(?:\`([^\`]+)\`|"([^"]+)")`));
-    return m ? (m[1] ?? m[2] ?? '') : '';
-  };
-  const nextConfigEnforceCsp = extractHeaderValue('Content-Security-Policy');
-  const hasMiddlewareCsp = /headers\.set\s*\(\s*['"]Content-Security-Policy['"]/.test(middlewareSrc);
-  const enforceCsp = [nextConfigEnforceCsp, hasMiddlewareCsp ? middlewareSrc : ''].filter(Boolean).join('; ');
-  const reportOnlyCsp = extractHeaderValue('Content-Security-Policy-Report-Only');
-  const allCsp = `${enforceCsp}; ${reportOnlyCsp}`;
-
-  const hasCsp = Boolean(enforceCsp);
-  const hasObjectSrcNone = /object-src\s+'none'/i.test(enforceCsp);
-  const hasScriptSrcAttrNone = /script-src-attr\s+'none'/i.test(enforceCsp);
-  const hasFormActionSelf = /form-action\s+'(?:self|none)'/i.test(enforceCsp);
-  const hasBaseUri = /base-uri\s+'(?:self|none)'/i.test(enforceCsp);
-  const hasStrictDynamic = /strict-dynamic/i.test(enforceCsp);
-  const hasUnsafeInlineWithNonce = /script-src[^;]*'(?:nonce-|sha256-)[^;]*'unsafe-inline'|script-src[^;]*'unsafe-inline'[^;]*'(?:nonce-|sha256-)/i.test(enforceCsp);
-  const hasTrustedTypesEval = /'trusted-types-eval'/i.test(allCsp);
-  const hasTrustedTypesEnforced = /require-trusted-types-for\s+'script'/i.test(enforceCsp);
-  const hasTrustedTypesReportOnly = !hasTrustedTypesEnforced && /require-trusted-types-for\s+'script'/i.test(reportOnlyCsp);
-  const policiesCount = (enforceCsp ? 1 : 0) + (reportOnlyCsp ? 1 : 0);
-
-  if (!hasScriptSrcAttrNone) {
-    violations.push({ gate: 'G4', code: 'REJECTED_SCRIPT_SRC_ATTR', file: 'next.config.mjs', match: "missing script-src-attr 'none' in enforce CSP" });
-  }
-  if (hasTrustedTypesEval) {
-    violations.push({ gate: 'G4', code: 'REJECTED_TRUSTED_TYPES_EVAL', file: 'next.config.mjs', match: "'trusted-types-eval' forbidden in any CSP policy" });
-  }
-  if (!hasTrustedTypesEnforced) {
-    violations.push({
-      gate: hasTrustedTypesReportOnly ? 'G10' : 'G2',
-      code: hasTrustedTypesReportOnly ? 'REJECTED_REPORT_ONLY_ONLY' : 'REJECTED_TRUSTED_TYPES_DISABLED',
-      file: 'next.config.mjs',
-      match: hasTrustedTypesReportOnly
-        ? "require-trusted-types-for 'script' is Report-Only (not enforced)"
-        : "missing require-trusted-types-for 'script'",
-    });
-  }
-  if (hasUnsafeInlineWithNonce) {
-    violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file: 'next.config.mjs', match: "'unsafe-inline' coexists with nonce/hash" });
-  }
-  if (!hasObjectSrcNone || !hasFormActionSelf) {
-    violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file: 'next.config.mjs', match: `object-src-none=${hasObjectSrcNone}, form-action=${hasFormActionSelf}` });
-  }
+  const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc);
+  violations.push(...hdr.violations);
 
   // G6: canary discipline + encoder contract self-test (no false live claim)
   const canaryCheck = checkCanary(DEFAULT_CANARY);
@@ -307,34 +441,12 @@ function run() {
     violations.push({ gate: 'G11', code: 'REJECTED_NEXTJS_CVE_2026_44581', file: 'package.json', match: `next@${nextVer}` });
   }
 
-  // G4 / XSS-I48: shared nonce between script-src and style-src
-  const sharedNonce = /script-src[^;]*'nonce-([^']+)'[\s\S]*?style-src[^;]*'nonce-\1'/i.test(enforceCsp);
-  if (sharedNonce) {
-    violations.push({ gate: 'G4', code: 'REJECTED_SHARED_NONCE_HIJACK', file: 'next.config.mjs', match: 'same nonce shared between script-src and style-src' });
-  }
-
-  // v0.6/v0.7: React >= 19.3 + explicit named Trusted Types policies check (XSS-I63, XSS-I64, G2)
+  // G2: React >= 19.3 Trusted Types compatibility (XSS-I63)
   const reactVer = String(pkg.dependencies?.react ?? '');
   const reactParts = reactVer.replace(/^[^\d]*/, '').split('.').map(n => Number(n) || 0);
   const reactTtOk = reactParts[0] > 19 || (reactParts[0] === 19 && reactParts[1] >= 3);
-  const ttMatch = allCsp.match(/trusted-types\s+([^;'"`]+)/i);
-  const ttPolicies = ttMatch ? ttMatch[1].trim().split(/\s+/) : [];
-  const hasNextjsPolicy = ttPolicies.includes('nextjs');
-  const hasBundlerPolicy = ttPolicies.includes('nextjs#bundler');
-  const hasAppHtmlPolicy = ttPolicies.includes('app-html');
-  const hasDefaultPolicy = ttPolicies.includes('default');
-  const hasAllowDuplicates = /allow-duplicates/i.test(allCsp);
   if (!reactTtOk) {
     violations.push({ gate: 'G2', code: 'REJECTED_REACT_VERSION_TRUSTED_TYPES', file: 'package.json', match: `react@${reactVer} < 19.3` });
-  }
-  if (!hasNextjsPolicy || !hasBundlerPolicy || !hasAppHtmlPolicy) {
-    violations.push({ gate: 'G2', code: 'REJECTED_MISSING_FRAMEWORK_POLICY', file: 'next.config.mjs', match: `policies=${ttPolicies.join(',')}` });
-  }
-  if (hasDefaultPolicy) {
-    violations.push({ gate: 'G2', code: 'REJECTED_WILDCARD_DEFAULT_POLICY', file: 'next.config.mjs', match: "wildcard 'default' policy must be replaced by explicit named policies" });
-  }
-  if (hasAllowDuplicates) {
-    violations.push({ gate: 'G2', code: 'REJECTED_TRUSTED_TYPES_ALLOW_DUPLICATES', file: 'next.config.mjs', match: "'allow-duplicates' is forbidden in trusted-types" });
   }
 
   // G15-G18: live Playwright E2E isolated-worlds & hydration evidence + 3-source promotion contract
@@ -358,10 +470,12 @@ function run() {
   }
   const staticGateGreen = violations.filter(v => !['G10', 'G15'].includes(v.gate)).length === 0;
 
-  // v0.5.1 truthful runtime-surface checks (never fabricate true without code evidence)
+  // G4: AST-based root layout dynamic-rendering check (replaces regex)
   const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
   const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
-  const rootLayoutCheck = layoutSrc ? checkRootLayoutSource(layoutSrc, 'layout.tsx') : { ok: false, code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP', message: 'app/layout.tsx not found' };
+  const rootLayoutCheck = layoutSrc
+    ? checkRootLayoutSource(layoutSrc, 'layout.tsx')
+    : { ok: false, code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP', message: 'app/layout.tsx not found' };
   const rootLayoutDynamic = rootLayoutCheck.ok;
   if (!rootLayoutDynamic) {
     violations.push({
@@ -371,36 +485,42 @@ function run() {
       match: rootLayoutCheck.message || 'Root layout must be dynamic',
     });
   }
-  const styleSrcUnsafeInline = /style-src[^;]*'unsafe-inline'/i.test(enforceCsp);
+  const styleSrcUnsafeInline = /style-src[^;]*'unsafe-inline'/i.test(hdr.enforceCsp);
   const hasCacheControlNoStore = /Cache-Control[\s\S]*?no-store/i.test(cspSourceText);
   const hasVaryCookieOrAuth = /Vary[\s\S]*?(?:Cookie|Authorization)/i.test(cspSourceText);
   const hasReportingEndpoints = /Reporting-Endpoints/i.test(cspSourceText);
-  const hasReportSample = /'report-sample'/i.test(enforceCsp);
+  const hasReportSample = /'report-sample'/i.test(hdr.enforceCsp);
 
   const verdict = violations.some(v => v.gate === 'G1')
     ? 'FAIL_CONTEXT'
     : violations.some(v => v.gate === 'G2')
       ? 'FAIL_SINK'
-      : violations.some(v => v.gate === 'G11')
-        ? 'FAIL_FRAMEWORK_CVE'
-        : violations.some(v => v.gate === 'G4')
-          ? 'FAIL_CSP'
-          : violations.some(v => v.gate === 'G10')
-            ? 'FAIL_REPORT_ONLY'
-            : violations.some(v => v.gate === 'G15')
-              ? 'FAIL_ISOLATED_WORLDS'
-              : violations.some(v => v.gate === 'G6')
-                ? 'FAIL_PROBE'
-                : violations.length > 0
-                  ? 'FAIL_ESCAPE_HATCH'
-                  : e2eEvidence.mechanismPresent && e2eEvidence.withoutTt === 0
-                    ? 'PASS'
-                    : 'PASS_STATIC_ONLY';
+      : violations.some(v => v.gate === 'G3')
+        ? 'FAIL_SANITIZER'
+        : violations.some(v => v.gate === 'G11')
+          ? 'FAIL_FRAMEWORK_CVE'
+          : violations.some(v => v.gate === 'G4')
+            ? 'FAIL_CSP'
+            : violations.some(v => v.gate === 'G9')
+              ? 'FAIL_EXFIL_GADGET'
+              : violations.some(v => v.gate === 'G13')
+                ? 'FAIL_HEADERS'
+                : violations.some(v => v.gate === 'G10')
+                  ? 'FAIL_REPORT_ONLY'
+                  : violations.some(v => v.gate === 'G15')
+                    ? 'FAIL_ISOLATED_WORLDS'
+                    : violations.some(v => v.gate === 'G6')
+                      ? 'FAIL_PROBE'
+                      : violations.length > 0
+                        ? 'FAIL_ESCAPE_HATCH'
+                        : e2eEvidence.mechanismPresent && e2eEvidence.withoutTt === 0
+                          ? 'PASS'
+                          : 'PASS_STATIC_ONLY';
 
   const yaml = [
     'xss_audit:',
     `  commit: "${gitCommit()}"`,
-    '  gate_version: "0.7"',
+    '  gate_version: "1.0"',
     '  gate_mode: "ratchet"',
     '  framework:',
     `    nextjs_version: "${nextVer}"`,
@@ -413,10 +533,10 @@ function run() {
     `  sinks_mapped: ${sinksMapped}`,
     `  sinks_unknown: ${sinksUnknown}`,
     '  trust_types:',
-    `    enforced_header: ${hasTrustedTypesEnforced}`,
-    `    report_only: ${hasTrustedTypesReportOnly}`,
-    `    policies_named: ${JSON.stringify(ttPolicies)}`,
-    `    allow_duplicates: ${hasAllowDuplicates}`,
+    `    enforced_header: ${hdr.hasTrustedTypesEnforced}`,
+    `    report_only: ${hdr.hasTrustedTypesReportOnly}`,
+    `    policies_named: ${JSON.stringify(hdr.ttPolicies)}`,
+    `    allow_duplicates: ${hdr.hasAllowDuplicates}`,
     '  isolated_worlds:',
     `    mechanism_present: ${e2eEvidence.mechanismPresent} # ${e2eEvidence.reason}`,
     `    without_tt: ${e2eEvidence.withoutTt}`,
@@ -431,16 +551,18 @@ function run() {
     '    dtd_pre_strip: false # not applicable until sanitizer installed',
     '    reparse_same_document: false',
     '  csp:',
-    `    header_present_in_next_config: ${hasCsp}`,
-    `    policies_count: ${policiesCount}`,
-    `    strict_dynamic: ${hasStrictDynamic}`,
-    `    script_src_attr: "${hasScriptSrcAttrNone ? 'none' : 'MISSING'}"`,
-    `    trusted_types_eval: ${hasTrustedTypesEval}`,
-    `    shared_nonce_script_style: ${sharedNonce}`,
-    `    object_src_none: ${hasObjectSrcNone}`,
-    `    form_action_restricted: ${hasFormActionSelf}`,
-    `    base_uri_restricted: ${hasBaseUri}`,
-    `    unsafe_inline_with_nonce: ${hasUnsafeInlineWithNonce}`,
+    `    header_present_in_next_config: ${hdr.hasCsp}`,
+    `    policies_count: ${hdr.policiesCount}`,
+    `    strict_dynamic: ${hdr.hasStrictDynamic}`,
+    `    script_src_attr: "${hdr.hasScriptSrcAttrNone ? 'none' : 'MISSING'}"`,
+    `    trusted_types_eval: ${hdr.hasTrustedTypesEval}`,
+    `    shared_nonce_script_style: ${hdr.sharedNonce}`,
+    `    object_src_none: ${hdr.hasObjectSrcNone}`,
+    `    form_action_restricted: ${hdr.hasFormActionSelf}`,
+    `    base_uri_restricted: ${hdr.hasBaseUri}`,
+    `    frame_ancestors_restricted: ${hdr.hasFrameAncestors}`,
+    `    x_content_type_options_nosniff: ${hdr.hasNosniff}`,
+    `    unsafe_inline_with_nonce: ${hdr.hasUnsafeInlineWithNonce}`,
     `    cache_control_no_store: ${hasCacheControlNoStore}`,
     `    vary_cookie_or_auth: ${hasVaryCookieOrAuth}`,
     `    reporting_endpoints: ${hasReportingEndpoints}`,
@@ -452,6 +574,8 @@ function run() {
     `    passthrough_policies: ${passthroughPolicyHits}`,
     `    escape_hatches: ${escapeHatchHits}`,
     `    dangerous_schemes: ${dangerousSchemeHits}`,
+    `    exfil_gadgets: ${exfilGadgetHits}`,
+    `    dompurify_config_violations: ${dompurifyConfigHits}`,
     '  probes:',
     `    - context: "HTML_BODY"`,
     `      canary: "${DEFAULT_CANARY}"`,
@@ -481,4 +605,6 @@ function run() {
   }
 }
 
-run();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  run();
+}

@@ -135,6 +135,7 @@ jobs:
             --ignore=cognition/arkhe-runtime/tests/test_lifelong_stylus_gate.py \
             --ignore=cognition/arkhe-runtime/tests/test_lifelong_onchain.py \
             --ignore=cognition/arkhe-runtime/tests/test_ethercat_embodiment.py \
+            tests/e2e/test_model_registry_pin_promote.py \
             python/packages/causal-topological-blockchain/tests \
             python/packages/catedral-os/tests \
             python/packages/arkhe-rf/tests \
@@ -161,6 +162,15 @@ jobs:
             --v1-suite cognition/benchmarks/v1/suite.jsonl \
             --v2-suite cognition/benchmarks/v2/suite.jsonl \
             --unpinned-pin models/pins/unpinned.toml
+
+      - name: Verify IsoFLOP prediction error (<= 2%) and μP LR transfer drift (<= 5%)
+        run: |
+          uv run --frozen --no-sync python \
+            cognition/arkhe-runtime/arkhe_runtime/isoflop_proxy_runner.py \
+            --max-error-pct 2.0
+          uv run --frozen --no-sync python \
+            cognition/arkhe-runtime/arkhe_runtime/mup_coordinate_check.py \
+            --max-lr-drift-pct 5.0
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:

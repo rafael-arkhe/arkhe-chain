@@ -53,7 +53,7 @@ Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, se
 | Contrato | Arquivo ABI | `SHA-256` (JSON canônico minificado) |
 | --- | --- | --- |
 | `AgiN1GateFacade` (`contracts/agievm/src/AgiN1GateFacade.sol`) | `abi/AgiN1GateFacade.json` | `e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6` |
-| `SafetyPlane` (`contracts/agievm/src/SafetyPlane.sol`) | `abi/SafetyPlane.json` | `aacbc14db8710c7d5e248ceb91832d8913d93fa0830d1aca296fc3363b9e46eb` |
+| `SafetyPlane` (`contracts/agievm/src/SafetyPlane.sol`) | `abi/SafetyPlane.json` | `e5567688b8ee857e8f108cfbc7665ea78360eca06b0fb227ece005aad35ef9fa` |
 | `ModelRegistry` (`contracts/agievm/src/ModelRegistry.sol`) | `abi/ModelRegistry.json` | `83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c` |
 | `N1EpisodeAnchor` (`contracts/agi-n1/N1EpisodeAnchor.sol`) | `abi/N1EpisodeAnchor.json` | `77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d` |
 <!-- END:AGI_N1_ABI_HASHES -->

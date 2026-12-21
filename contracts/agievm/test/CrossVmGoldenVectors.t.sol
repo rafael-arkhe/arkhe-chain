@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {stdJson} from "forge-std/StdJson.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
 import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
@@ -10,6 +11,7 @@ import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 
 contract GoldenEd25519Verifier is ISignatureVerifier {
     function verify(bytes32, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
@@ -32,6 +34,8 @@ contract GoldenEd25519Verifier is ISignatureVerifier {
 /// @notice Valida paridade determinística entre Solidity, Arbitrum Stylus e CosmWasm
 ///         usando os vetores dourados canônicos de `contracts/golden-vectors/cross-vm-vectors.json`.
 contract CrossVmGoldenVectorsTest is Test {
+    using stdJson for string;
+
     bytes private constant SIGNER_PUBKEY = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
     bytes private constant DUMMY_ED25519_SIG =
         hex"01010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202";
@@ -46,6 +50,7 @@ contract CrossVmGoldenVectorsTest is Test {
     MetacognitiveGate private gate;
     MockChatModel private mockModel;
     ProofSchemeRouter private router;
+    WavsSgxTeeVerifier private teeVerifier;
 
     function setUp() public {
         vm.warp(1_799_999_999);
@@ -74,6 +79,7 @@ contract CrossVmGoldenVectorsTest is Test {
         modelRegistry.setGateAdapter(address(gate));
 
         router = new ProofSchemeRouter(address(this));
+        teeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
     }
 
     function _crossVmDigest(
@@ -449,5 +455,50 @@ contract CrossVmGoldenVectorsTest is Test {
         (bool active4, bytes32 reason4,) = router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
         assertFalse(active4);
         assertEq(reason4, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+    }
+
+    /// @notice Verifica paridade byte-a-byte entre `WavsSgxTeeVerifier.sol`, `proof-scheme-router`
+    ///         e `arkhe-tee` para todos os vetores `tee_co_attestation_v2_vectors` em `cross-vm-vectors.json`.
+    function test_golden_vectors_tee_co_attestation_v2_workload_binding_parity() public view {
+        string memory json = vm.readFile("../golden-vectors/cross-vm-vectors.json");
+
+        uint256 count = 0;
+        for (uint256 i = 0;; i++) {
+            string memory prefix =
+                string.concat(".proof_scheme_router.tee_co_attestation_v2_vectors[", Strings.toString(i), "]");
+            if (!vm.keyExistsJson(json, prefix)) {
+                break;
+            }
+            count++;
+
+            string memory name = json.readString(string.concat(prefix, ".name"));
+            string memory domain = json.readString(string.concat(prefix, ".domain"));
+            string memory schemeName = json.readString(string.concat(prefix, ".scheme_name"));
+            bytes32 schemeId = json.readBytes32(string.concat(prefix, ".scheme_id_hex"));
+            bytes32 actionDigest = json.readBytes32(string.concat(prefix, ".action_digest_hex"));
+            bytes32 proofDigest = json.readBytes32(string.concat(prefix, ".proof_digest_hex"));
+            bytes32 workloadId = json.readBytes32(string.concat(prefix, ".workload_id_hex"));
+            bytes32 expectedDigest = json.readBytes32(string.concat(prefix, ".expected_report_data_digest_sha256"));
+            bytes memory expectedReportData = json.readBytes(string.concat(prefix, ".expected_report_data_hex"));
+
+            assertEq(bytes(domain), teeVerifier.CO_ATTESTATION_DOMAIN_V2(), name);
+            assertEq(keccak256(bytes(schemeName)), schemeId, name);
+
+            bytes32 actualById = teeVerifier.computeReportDataDigest(schemeId, actionDigest, proofDigest, workloadId);
+            bytes32 actualByTag =
+                teeVerifier.computeReportDataDigestByTag(schemeName, actionDigest, proofDigest, workloadId);
+            bytes memory actualFull = teeVerifier.computeReportData(schemeId, actionDigest, proofDigest, workloadId);
+
+            assertEq(actualById, expectedDigest, name);
+            assertEq(actualByTag, expectedDigest, name);
+            assertEq(actualFull, expectedReportData, name);
+            assertEq(actualFull.length, 64, name);
+
+            // Garante que a ordem invertida (`workloadId || proofDigest`) nunca coincide com o vetor canônico.
+            bytes32 swapped = teeVerifier.computeReportDataDigest(schemeId, actionDigest, workloadId, proofDigest);
+            assertTrue(swapped != expectedDigest, name);
+        }
+
+        assertGe(count, 2, "cross-vm-vectors.json deve conter ao menos 2 vetores TEE V2");
     }
 }

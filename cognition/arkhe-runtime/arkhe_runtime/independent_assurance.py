@@ -4818,7 +4818,10 @@ def verify_pretraining_promotion_eligibility(
             reasons.append("invalid_f1_manifest")
         else:
             try:
-                f1_manifest.validate(require_measured_mup_evidence=True)
+                f1_manifest.validate(
+                    require_measured_mup_evidence=True,
+                    require_measured_tokenizer_fertility=True,
+                )
                 if f1_manifest.pretraining_arch_contract is not None:
                     validate_arch_optimizer_contract(
                         f1_manifest.pretraining_arch_contract,
