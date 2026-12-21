@@ -17,7 +17,6 @@ use arkhe_custody::store::PgCustodyStore;
 use arkhe_custody::worker::{AnchorWorker, AnchorWorkerConfig};
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use sqlx::postgres::PgPoolOptions;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -222,11 +221,7 @@ async fn main() {
         }
     };
 
-    let pool = match PgPoolOptions::new()
-        .max_connections(16)
-        .connect(&database_url)
-        .await
-    {
+    let pool = match arkhe_sql::pool::connect(&database_url, 16).await {
         Ok(p) => p,
         Err(e) => {
             error!("Failed to connect to PostgreSQL: {e}");

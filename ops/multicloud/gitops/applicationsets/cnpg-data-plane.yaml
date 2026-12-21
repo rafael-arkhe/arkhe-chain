@@ -1,0 +1,32 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: arkhe-cnpg-data-plane
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: [missingkey=error]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            arkhe.io/plane: data
+          matchExpressions:
+            - key: arkhe.io/cloud
+              operator: In
+              values: [aws, azure]
+  template:
+    metadata:
+      name: 'arkhe-cnpg-{{ .nameNormalized }}'
+    spec:
+      project: arkhe
+      source:
+        repoURL: '{{ index .metadata.annotations "arkhe.io/repo-url" }}'
+        targetRevision: '{{ index .metadata.annotations "arkhe.io/revision" }}'
+        path: '{{ $cloud := index .metadata.labels "arkhe.io/cloud" }}{{ if eq $cloud "azure" }}ops/multicloud/gitops/cnpg/overlays/azure{{ else }}ops/multicloud/gitops/cnpg{{ end }}'
+      destination:
+        server: '{{ .server }}'
+        namespace: arkhe-system
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+        syncOptions: [CreateNamespace=true, ServerSideApply=true]
