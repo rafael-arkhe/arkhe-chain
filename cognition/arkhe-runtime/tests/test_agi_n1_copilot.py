@@ -17,6 +17,8 @@ from unittest.mock import MagicMock
 import arkhe_runtime.agi_n1_copilot as copilot_shim
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
+    compute_signer_key,
+    encode_last_nonce_calldata,
     encode_tuple,
     load_action_gate_abi,
     private_key_to_address,
@@ -38,8 +40,9 @@ from agi_core.copilot.schemas import (
 )
 from agi_core.receipt_kernel import keccak256, keccak256_hex
 
-# Chave determinística padrão da conta 0 do Anvil (uso exclusivo em testes locais).
+# Chaves determinísticas padrão das contas 0 e 1 do Anvil (uso exclusivo em testes locais).
 ANVIL_ACCOUNT0_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+ANVIL_ACCOUNT1_PK = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 SAFETY_SIGNER = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
 CHAIN_ID = 31337
@@ -102,8 +105,9 @@ def _build_proposal(
     evidence_coverage: int = 9200,
     pii_exposed: bool = False,
     consent_scope: str = ZERO_BYTES32,
+    signer_pk: str = ANVIL_ACCOUNT0_PK,
 ) -> N1Proposal:
-    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PK)
+    signer_addr = private_key_to_address(signer_pk)
     return N1Proposal(
         proposal_id=proposal_id,
         ticket_ref=ticket_ref,
@@ -125,10 +129,25 @@ def _build_proposal(
 class _StubJsonRpcGateServer:
     """Servidor JSON-RPC mínimo em memória para validar delegação real do `ActionGateCopilotClient`."""
 
+    REQUIRED_SELECTORS: tuple[str, ...] = (
+        "lastNonce",
+        "policyId",
+        "policyVersion",
+        "computeSigningDigest",
+        "evaluateProposalWithCompliance",
+    )
+
     def __init__(self) -> None:
         abi_bundle = load_action_gate_abi()
-        self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
-        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluateProposalWithCompliance"]
+        selectors = abi_bundle["selectors"]
+        missing = [name for name in self.REQUIRED_SELECTORS if name not in selectors]
+        if missing:
+            raise KeyError(f"Seletores obrigatórios ausentes na ABI canônica: {missing}")
+        self.last_nonce_selector: bytes = selectors["lastNonce"]
+        self.policy_id_selector: bytes = selectors["policyId"]
+        self.policy_version_selector: bytes = selectors["policyVersion"]
+        self.compute_digest_selector: bytes = selectors["computeSigningDigest"]
+        self.evaluate_selector: bytes = selectors["evaluateProposalWithCompliance"]
         self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
         self.policy_id = keccak256_hex(b"agi-n1-stage0-policy-v1")
         self.policy_version = "2026.01-stage0"
@@ -136,10 +155,15 @@ class _StubJsonRpcGateServer:
         self.next_safety_approved = True
         self.next_veto_hash = ZERO_BYTES32
         self._block = 0
+        self._last_nonces: dict[str, int] = {}
         self._tx_receipts: dict[str, dict[str, Any]] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.rpc_url = ""
+
+    def get_last_nonce(self, signer_key: str) -> int:
+        """Retorna o último nonce registrado para `signer_key` (0 se inédito)."""
+        return self._last_nonces.get(signer_key.lower(), 0)
 
     def _encode_gate_decision(
         self, decision_code: str, safety_approved: bool, veto_hash: str
@@ -343,7 +367,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         bundled_abi = copilot_shim.load_action_gate_abi()
         self.assertEqual(bundled_abi["contract"], "AgiN1GateFacade")
         for bundle in (agi_core_bundle, bundled_abi):
-            for fn_name in ("computeSigningDigest", "evaluateProposalWithCompliance"):
+            for fn_name in _StubJsonRpcGateServer.REQUIRED_SELECTORS:
                 self.assertEqual(
                     bundle["selectors"][fn_name],
                     canonical_selectors[fn_name],
@@ -609,6 +633,78 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         self.assertEqual(res_ind.receipt.safety_plane_decision.safety_signer, ZERO_ADDRESS)
         self.assertIsNone(human_ind)
         self.assertFalse(offline_handler_called)
+
+    def test_stub_rpc_server_tracks_monotonic_last_nonce_per_signer(self) -> None:
+        """Garante resposta `lastNonce` (0xca7db830) em 32 bytes e avanço monotônico por signatário."""
+        with _StubJsonRpcGateServer() as server:
+            self.assertEqual(server.last_nonce_selector, bytes.fromhex("ca7db830"))
+
+            prop_a1 = _build_proposal(proposal_id="prop-nonce-a1", signer_pk=ANVIL_ACCOUNT0_PK)
+            prop_a2 = _build_proposal(proposal_id="prop-nonce-a2", signer_pk=ANVIL_ACCOUNT0_PK)
+            prop_b1 = _build_proposal(proposal_id="prop-nonce-b1", signer_pk=ANVIL_ACCOUNT1_PK)
+
+            signer_a = compute_signer_key(prop_a1.signature_scheme, prop_a1.pubkey)
+            signer_b = compute_signer_key(prop_b1.signature_scheme, prop_b1.pubkey)
+            self.assertNotEqual(signer_a, signer_b)
+
+            calldata_a = encode_last_nonce_calldata(signer_a, server.last_nonce_selector)
+            calldata_b = encode_last_nonce_calldata(signer_b, server.last_nonce_selector)
+
+            def _read_nonce_hex(calldata: str) -> tuple[str, int]:
+                raw = server.handle_rpc(
+                    "eth_call", [{"to": GATE_ADDRESS, "data": calldata}, "latest"]
+                )
+                self.assertIsInstance(raw, str)
+                self.assertTrue(raw.startswith("0x"))
+                self.assertEqual(
+                    len(raw), 66, "lastNonce deve retornar uint256 codificado em 32 bytes"
+                )
+                return raw, int(raw, 16)
+
+            _, initial_a = _read_nonce_hex(calldata_a)
+            _, initial_b = _read_nonce_hex(calldata_b)
+            self.assertEqual(initial_a, 0)
+            self.assertEqual(initial_b, 0)
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                client_a = copilot_shim.AgiN1CopilotClient(
+                    rpc_url=server.rpc_url,
+                    gate_address=GATE_ADDRESS,
+                    private_key=ANVIL_ACCOUNT0_PK,
+                )
+                client_b = copilot_shim.AgiN1CopilotClient(
+                    rpc_url=server.rpc_url,
+                    gate_address=GATE_ADDRESS,
+                    private_key=ANVIL_ACCOUNT1_PK,
+                )
+
+            # Chamada aprovada incrementa nonce do signatário A (0 -> 1) sem afetar B.
+            res_a1 = client_a.submit_proposal(prop_a1)
+            self.assertTrue(res_a1.approved)
+            _, after_a1 = _read_nonce_hex(calldata_a)
+            _, still_b0 = _read_nonce_hex(calldata_b)
+            self.assertEqual(after_a1, 1)
+            self.assertEqual(still_b0, 0)
+
+            # Chamada rejeitada subsequente também incrementa nonce do signatário A (1 -> 2).
+            server.next_decision_code = REASON_REJECTED_POLICY_VIOLATION
+            server.next_safety_approved = True
+            server.next_veto_hash = ZERO_BYTES32
+            res_a2 = client_a.submit_proposal(prop_a2)
+            self.assertFalse(res_a2.approved)
+            self.assertEqual(res_a2.gate_decision.reason_code, REASON_REJECTED_POLICY_VIOLATION)
+            _, after_a2 = _read_nonce_hex(calldata_a)
+            self.assertEqual(after_a2, 2)
+
+            # Signatário B avança de forma independente (0 -> 1) sem alterar o contador de A.
+            server.next_decision_code = REASON_APPROVED
+            res_b1 = client_b.submit_proposal(prop_b1)
+            self.assertTrue(res_b1.approved)
+            _, after_b1 = _read_nonce_hex(calldata_b)
+            _, final_a = _read_nonce_hex(calldata_a)
+            self.assertEqual(after_b1, 1)
+            self.assertEqual(final_a, 2)
 
     def test_lgpd_blocks_plaintext_pii_and_mutable_model_aliases(self) -> None:
         """Confirma salvaguarda LGPD / Decreto 13.135/2026 via `N1Proposal` canônica de `agi-core`."""
