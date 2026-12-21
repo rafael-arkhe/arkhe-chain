@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from arkhe_runtime.mlops_tracking import (
-    ExperimentTracker,
     MlflowHttpTracker,
+    MlflowRestTracker,
     MlflowTagSchema,
     compute_dvc_manifest_sha256,
     load_dvc_remote_config,
@@ -38,12 +38,12 @@ class QuadraticAgiMlflowReporter:
 
     def __init__(
         self,
-        tracker: ExperimentTracker | None = None,
+        tracker: MlflowRestTracker | None = None,
         *,
         tracking_uri: str | None = None,
         experiment_name: str = DEFAULT_QUADRATIC_EXPERIMENT_NAME,
     ) -> None:
-        self.tracker: ExperimentTracker = (
+        self.tracker: MlflowRestTracker = (
             tracker if tracker is not None else MlflowHttpTracker(tracking_uri=tracking_uri)
         )
         self.experiment_name = experiment_name
