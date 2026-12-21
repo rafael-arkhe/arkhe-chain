@@ -252,12 +252,27 @@ impl AsyncReranker for OverlapReranker {
 /// Seleciona o reranker ativo conforme as feature flags compiladas.
 ///
 /// Quando `cross-encoder-onnx` está desabilitada, retorna [`OverlapReranker`].
-/// Quando `cross-encoder-onnx` está ativa, exige um [`PinnedRerankerModel`] válido
-/// e falha fechado (`MissingPinnedModel`) caso ausente.
+/// Quando `cross-encoder-onnx` está ativa, **substitui** [`OverlapReranker`] por
+/// [`crate::onnx_reranker::OnnxCrossEncoderReranker`], exigindo um [`PinnedRerankerModel`]
+/// válido e falhando fechado (`MissingPinnedModel`) caso ausente.
+#[cfg(not(feature = "cross-encoder-onnx"))]
 pub fn default_reranker(
     _pin: Option<&PinnedRerankerModel>,
 ) -> Result<Box<dyn AsyncReranker>, RerankerError> {
     Ok(Box::new(OverlapReranker))
+}
+
+/// Seleciona o reranker ativo conforme as feature flags compiladas.
+///
+/// Sob `--features cross-encoder-onnx`, substitui [`OverlapReranker`] por
+/// [`crate::onnx_reranker::OnnxCrossEncoderReranker`] e exige artefato ONNX pinado por SHA-256.
+#[cfg(feature = "cross-encoder-onnx")]
+pub fn default_reranker(
+    pin: Option<&PinnedRerankerModel>,
+) -> Result<Box<dyn AsyncReranker>, RerankerError> {
+    let pin = pin.ok_or(RerankerError::MissingPinnedModel)?;
+    let reranker = crate::onnx_reranker::OnnxCrossEncoderReranker::from_pin(pin)?;
+    Ok(Box::new(reranker))
 }
 
 impl HybridRetriever {
