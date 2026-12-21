@@ -159,6 +159,7 @@ contract Stage3VerifiersTest {
         bytes32 indexed proposalHash,
         bytes32 indexed modelId,
         bytes32 chatSeed,
+        uint256 gasUsed,
         bytes32 replyHash,
         bytes32 gateVersion,
         bytes32 policyId,
@@ -236,12 +237,13 @@ contract Stage3VerifiersTest {
         );
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        vm.expectEmit(true, true, true, true, address(gate));
+        vm.expectEmit(true, true, true, false, address(gate));
         emit ReceiptAnchored(
             expectedReceiptHash,
             PROPOSAL_HASH,
             MODEL_ID,
             FIXED_SEED,
+            0,
             expectedReplyHash,
             GATE_VERSION,
             POLICY_ID,
@@ -369,12 +371,13 @@ contract Stage3VerifiersTest {
         );
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        vm.expectEmit(true, true, true, true, address(gate));
+        vm.expectEmit(true, true, true, false, address(gate));
         emit ReceiptAnchored(
             expectedReceiptHash,
             PROPOSAL_HASH,
             MODEL_ID,
             FIXED_SEED,
+            0,
             expectedReplyHash,
             GATE_VERSION,
             POLICY_ID,
@@ -512,7 +515,7 @@ contract Stage3VerifiersTest {
 
     function test_s3_receipt_format_parity_across_ecdsa_eip1271_and_p256() public {
         bytes32 receiptTopic0 =
-            keccak256("ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)");
+            keccak256("ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32)");
 
         // 1. ECDSA
         bytes32 ecdsaDigest = gate.computeMessageHash(
