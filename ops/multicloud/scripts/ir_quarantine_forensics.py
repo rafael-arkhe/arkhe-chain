@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+from enum import Enum
 import hashlib
 import json
 import os
@@ -157,6 +158,13 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+class AlertTargetScope(str, Enum):
+    """Escopo canônico do alvo de contenção em alertas SOC/Prometheus."""
+
+    K8S_POD = "k8s_pod"
+    INSTANCE = "instance"
+
+
 @dataclasses.dataclass(frozen=True)
 class AlertContext:
     """Contrato normalizado de alerta compatível com Alertmanager e soc-security-rules.yml."""
@@ -170,19 +178,28 @@ class AlertContext:
     starts_at: str
     summary: str = ""
     description: str = ""
+    target_scope: AlertTargetScope = AlertTargetScope.K8S_POD
+    instance: str = ""
+    decision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "alertname": self.alertname,
             "severity": self.severity,
             "severity_level": self.severity_level,
             "category": self.category,
+            "target_scope": self.target_scope.value,
             "k8s_ns_name": self.k8s_ns_name,
             "k8s_pod_name": self.k8s_pod_name,
             "startsAt": self.starts_at,
             "summary": self.summary,
             "description": self.description,
         }
+        if self.instance:
+            payload["instance"] = self.instance
+        if self.decision:
+            payload["decision"] = self.decision
+        return payload
 
 
 @dataclasses.dataclass(frozen=True)
