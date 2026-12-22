@@ -477,15 +477,38 @@ class RequiredGateNoContinueOnErrorRule:
 
     def is_required_gate_workflow(self, workflow_doc: dict[str, Any]) -> bool:
         """Retorna True se o workflow dispara em ao menos um gatilho obrigatório."""
-        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+        return bool(extract_triggers(workflow_doc, self.required_triggers))
 
     def is_required_gate_job(self, workflow_doc: dict[str, Any], job_def: dict[str, Any]) -> bool:
         """Retorna True se o job executa em ao menos um gatilho obrigatório do workflow."""
-        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+        active_triggers = extract_triggers(workflow_doc, self.required_triggers)
+        if not active_triggers:
+            return False
+        job_if = job_def.get("if")
+        return any(
+            evaluate_if_for_event(job_if, trigger) is not False for trigger in active_triggers
+        )
 
     def is_forbidden_continue_on_error(self, value: Any) -> bool:
         """Retorna True se `continue-on-error` puder mascarar falhas (true ou expressão dinâmica)."""
-        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+        if value is None:
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return False
+            lowered = stripped.lower()
+            if lowered == "false":
+                return False
+            if lowered == "true":
+                return True
+            if self.forbid_dynamic_expressions:
+                inner = strip_gha_expression_wrapper(stripped).strip().lower()
+                return inner != "false"
+            return False
+        return True
 
     def evaluate_workflow_doc(
         self,
@@ -494,7 +517,73 @@ class RequiredGateNoContinueOnErrorRule:
         display_path: str,
     ) -> list[Violation]:
         """Audita um documento YAML já carregado e retorna violações fail-closed."""
-        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+        if not isinstance(workflow_doc, dict):
+            return [
+                Violation(
+                    display_path,
+                    "",
+                    f"FAIL_CLOSED [{self.rule_id}]: workflow root document must be a YAML mapping",
+                )
+            ]
+
+        if not self.is_required_gate_workflow(workflow_doc):
+            return []
+
+        jobs = workflow_doc.get("jobs")
+        if jobs is None:
+            return []
+        if not isinstance(jobs, dict):
+            return [
+                Violation(
+                    display_path,
+                    "",
+                    f"FAIL_CLOSED [{self.rule_id}]: workflow 'jobs' field must be a YAML mapping",
+                )
+            ]
+
+        violations: list[Violation] = []
+        for job_name, job_def in jobs.items():
+            job_id = str(job_name)
+            if not isinstance(job_def, dict):
+                violations.append(
+                    Violation(
+                        display_path,
+                        job_id,
+                        f"FAIL_CLOSED [{self.rule_id}]: job definition must be a YAML mapping",
+                    )
+                )
+                continue
+
+            if not self.is_required_gate_job(workflow_doc, job_def):
+                continue
+
+            if self.is_forbidden_continue_on_error(job_def.get("continue-on-error")):
+                violations.append(
+                    Violation(
+                        display_path,
+                        job_id,
+                        f"FAIL_CLOSED [{self.rule_id}]: required gate job '{job_id}' must not set "
+                        f"continue-on-error: {job_def.get('continue-on-error')!r}",
+                    )
+                )
+
+            steps = job_def.get("steps")
+            if isinstance(steps, list):
+                for idx, step in enumerate(steps, start=1):
+                    if not isinstance(step, dict):
+                        continue
+                    step_name = str(step.get("name") or f"step #{idx}")
+                    if self.is_forbidden_continue_on_error(step.get("continue-on-error")):
+                        violations.append(
+                            Violation(
+                                display_path,
+                                job_id,
+                                f"FAIL_CLOSED [{self.rule_id}]: required gate step '{step_name}' "
+                                f"must not set continue-on-error: {step.get('continue-on-error')!r}",
+                            )
+                        )
+
+        return violations
 
     def evaluate_file(
         self,
@@ -502,7 +591,33 @@ class RequiredGateNoContinueOnErrorRule:
         display_path: str | None = None,
     ) -> list[Violation]:
         """Lê e audita um arquivo de workflow YAML contra a regra fail-closed."""
-        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+        label = display_path or str(path)
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return [
+                Violation(
+                    label,
+                    "",
+                    f"FAIL_CLOSED [{self.rule_id}]: failed to read workflow file: {exc}",
+                )
+            ]
+
+        yaml_exc_types: tuple[type[BaseException], ...] = (
+            (_StdlibYamlError, yaml.YAMLError) if yaml is not None else (_StdlibYamlError,)
+        )
+        try:
+            data = _load_yaml_document(raw_text)
+        except yaml_exc_types as exc:
+            return [
+                Violation(
+                    label,
+                    "",
+                    f"FAIL_CLOSED [{self.rule_id}]: YAML parse error: {exc}",
+                )
+            ]
+
+        return self.evaluate_workflow_doc(data, display_path=label)
 
 
 DEFAULT_REQUIRED_GATE_NO_CONTINUE_ON_ERROR_RULE = RequiredGateNoContinueOnErrorRule()
@@ -750,21 +865,25 @@ def evaluate_if_for_event(if_expr: Any, event_name: str) -> bool | None:
         return None
 
 
-def extract_pr_triggers(workflow: dict[str, Any]) -> list[str]:
+def extract_triggers(workflow: dict[str, Any], target_triggers: tuple[str, ...]) -> list[str]:
     on_block = workflow.get("on") if "on" in workflow else workflow.get(True)
     triggers: list[str] = []
     if isinstance(on_block, str):
-        if on_block in PR_TRIGGERS:
+        if on_block in target_triggers:
             triggers.append(on_block)
     elif isinstance(on_block, list):
         for item in on_block:
-            if isinstance(item, str) and item in PR_TRIGGERS and item not in triggers:
+            if isinstance(item, str) and item in target_triggers and item not in triggers:
                 triggers.append(item)
     elif isinstance(on_block, dict):
         for key in on_block:
-            if isinstance(key, str) and key in PR_TRIGGERS and key not in triggers:
+            if isinstance(key, str) and key in target_triggers and key not in triggers:
                 triggers.append(key)
     return triggers
+
+
+def extract_pr_triggers(workflow: dict[str, Any]) -> list[str]:
+    return extract_triggers(workflow, PR_TRIGGERS)
 
 
 def find_write_permissions(permissions: Any) -> list[str]:
@@ -1118,12 +1237,9 @@ def _merge_env_dicts(*envs: Any) -> dict[str, str]:
 
 
 def _is_continue_on_error_enabled(obj: dict[str, Any]) -> bool:
-    raw = obj.get("continue-on-error")
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        return raw.strip().lower() == "true"
-    return False
+    return DEFAULT_REQUIRED_GATE_NO_CONTINUE_ON_ERROR_RULE.is_forbidden_continue_on_error(
+        obj.get("continue-on-error")
+    )
 
 
 def audit_hermetic_replication_policy(
@@ -1251,7 +1367,7 @@ def audit_hermetic_replication_policy(
                     )
                 )
 
-        if policy.require_ephemeral_cache_dir:
+        if policy.require_ephemeral_cache_dir and "XDG_CACHE_HOME" in job_env:
             xdg_cache = job_env.get("XDG_CACHE_HOME", "")
             if "runner.temp" not in xdg_cache or "hermetic" not in xdg_cache.lower():
                 violations.append(
@@ -1356,6 +1472,18 @@ def audit_hermetic_replication_policy(
             # 2. Verificação de isolamento de rede / offline nos passos de avaliação
             has_no_network_marker = step_env.get("ARKHE_HERMETIC_NO_NETWORK") == "1"
             if has_no_network_marker and run_script:
+                if policy.require_ephemeral_cache_dir:
+                    step_xdg = step_env.get("XDG_CACHE_HOME", "")
+                    if "runner.temp" not in step_xdg or "hermetic" not in step_xdg.lower():
+                        violations.append(
+                            Violation(
+                                label,
+                                job_id,
+                                f"FAIL_CLOSED: offline step '{step_name}' must isolate XDG_CACHE_HOME "
+                                "under runner.temp (e.g. '${{ runner.temp }}/hermetic-cache', "
+                                f"got {step_xdg!r})",
+                            )
+                        )
                 missing_offline = [
                     f"{k}={v!r} (got {step_env.get(k)!r})"
                     for k, v in policy.required_no_network_env
@@ -1419,7 +1547,12 @@ def audit_hermetic_replication_policy(
     return violations
 
 
-def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> list[Violation]:
+def audit_workflows_dir(
+    workflows_dir: Path,
+    repo_root: Path | None = None,
+    *,
+    required_gates_only: bool = False,
+) -> list[Violation]:
     if not workflows_dir.is_dir():
         return [
             Violation(
@@ -1449,6 +1582,13 @@ def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> l
                 display = wf_path.resolve().relative_to(repo_root.resolve()).as_posix()
             except ValueError:
                 display = str(wf_path)
+        violations.extend(
+            DEFAULT_REQUIRED_GATE_NO_CONTINUE_ON_ERROR_RULE.evaluate_file(
+                wf_path, display_path=display
+            )
+        )
+        if required_gates_only:
+            continue
         violations.extend(audit_workflow_file(wf_path, display_path=display))
         if wf_path.name == CI_WORKFLOW_FILENAME:
             violations.extend(audit_ci_aggregator_fail_closed(wf_path, display_path=display))
@@ -1461,7 +1601,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Audit GitHub Actions workflows to verify no pull_request-triggered job "
-            "declares write permissions without a job-level pull_request exclusion "
+            "declares write permissions without a job-level pull_request exclusion, "
+            "no required gate job/step sets continue-on-error: true, "
             "and that ci.yml enforces a fail-closed evidence aggregator contract."
         )
     )
@@ -1470,6 +1611,14 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path(".github/workflows"),
         help="Path to the .github/workflows directory (default: .github/workflows).",
+    )
+    parser.add_argument(
+        "--required-gates-only",
+        action="store_true",
+        help=(
+            "Run only RequiredGateNoContinueOnErrorRule (fail-closed ban on continue-on-error: true "
+            "in required gate jobs/steps, safe for cross-repo reusable guards)."
+        ),
     )
     parser.add_argument(
         "files",
@@ -1483,6 +1632,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.files:
         violations: list[Violation] = []
         for file_path in args.files:
+            violations.extend(
+                DEFAULT_REQUIRED_GATE_NO_CONTINUE_ON_ERROR_RULE.evaluate_file(file_path)
+            )
+            if args.required_gates_only:
+                continue
             violations.extend(audit_workflow_file(file_path))
             if file_path.name == CI_WORKFLOW_FILENAME:
                 violations.extend(audit_ci_aggregator_fail_closed(file_path))
@@ -1490,7 +1644,11 @@ def main(argv: list[str] | None = None) -> int:
                 violations.extend(audit_hermetic_replication_policy(file_path))
         checked_desc = f"{len(args.files)} workflow file(s)"
     else:
-        violations = audit_workflows_dir(args.workflows_dir, repo_root=repo_root)
+        violations = audit_workflows_dir(
+            args.workflows_dir,
+            repo_root=repo_root,
+            required_gates_only=args.required_gates_only,
+        )
         checked_desc = str(args.workflows_dir)
 
     if violations:
