@@ -30,6 +30,7 @@ import { computeRevisionDiff } from '@/lib/revision-diff.mjs';
 import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/lib/types';
 import { stateNames } from '@/lib/types';
 import { PageTitle, Badge, Digest, Notice, LoadingCards } from './ui';
+import { JsonReceiptFileInput } from './json-receipt-file-input';
 import { RevisionComparator } from './revision-comparator';
 
 type DecisionTab = 'approve' | 'request_changes';
@@ -760,30 +761,20 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
           ) : null}
 
           {d.state === 'anchoring' && u?.role === 'owner' ? (
-            <form
-              className="panel"
-              onSubmit={event => {
-                event.preventDefault();
-                const file = new FormData(event.currentTarget).get('receipt') as File;
-                void operation(async () => {
-                  await api(`documents/${id}/reconcile`, JSON.parse(await file.text()));
+            <JsonReceiptFileInput
+              title="Reconciliar ancoragem"
+              description="A tentativa anterior pode ter sido recebida. Importe o recibo completo; uma nova escrita não será repetida automaticamente."
+              label="Recibo Rekor JSON"
+              submitLabel="Validar recibo"
+              busyLabel="Validando recibo…"
+              busy={busy}
+              onSubmitReceipt={async receiptPayload => {
+                await operation(async () => {
+                  await api(`documents/${id}/reconcile`, receiptPayload);
                   setSuccess('Recibo reconciliado. Documento publicado.');
                 });
               }}
-            >
-              <h2>Reconciliar ancoragem</h2>
-              <p>
-                A tentativa anterior pode ter sido recebida. Importe o recibo completo; uma nova escrita não será
-                repetida automaticamente.
-              </p>
-              <label>
-                Recibo Rekor JSON
-                <input type="file" accept=".json" name="receipt" required />
-              </label>
-              <button className="button full" disabled={busy}>
-                Validar recibo
-              </button>
-            </form>
+            />
           ) : null}
 
           {entry ? (
