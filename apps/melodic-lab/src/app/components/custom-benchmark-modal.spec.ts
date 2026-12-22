@@ -377,6 +377,100 @@ describe('Custom melody input and MIDI upload', () => {
     expect(closeSpy).not.toHaveBeenCalled();
   });
 
+  it('discards late ingestion results when modal closes mid-flight', async () => {
+    const dialogRef = new NativeDialogRef<void>();
+    TestBed.resetTestingModule();
+    await TestBed.configureTestingModule({
+      imports: [CustomBenchmarkModal],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: NativeDialogRef, useValue: dialogRef },
+        { provide: MediaIngestionService, useClass: TestableMediaIngestionService },
+      ],
+    }).compileComponents();
+
+    const ingestion = TestBed.inject(MediaIngestionService) as TestableMediaIngestionService;
+    const pipeline = TestBed.inject(PipelineService);
+    const initialTargetA = pipeline.activeTargetA();
+    const initialCustomSession = pipeline.isCustomSession();
+
+    let capturedSignal: AbortSignal | undefined;
+    let resolveLateIngestion!: (value: {
+      kind: 'audio';
+      fileName: string;
+      sha256: string;
+      bpm: number;
+      notes: { pitch: number; pitchName: string; onset: number; duration: number; velocity: number }[];
+      durationSeconds: number;
+      voicedFrameRatio: number;
+      waveformPeaks: number[];
+    }) => void;
+
+    vi.spyOn(ingestion, 'ingestFile').mockImplementation(
+      (_file, options) =>
+        new Promise((resolve) => {
+          capturedSignal = options?.signal;
+          resolveLateIngestion = resolve;
+        }),
+    );
+
+    const fixture = TestBed.createComponent(CustomBenchmarkModal);
+    const component = fixture.componentInstance;
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+
+    const wavFile = createFileFromBytes(new Uint8Array([1, 2, 3, 4]), 'late_result.wav', 'audio/wav');
+    const pending = component.handleMediaFile('A', wavFile);
+    fixture.detectChanges();
+
+    expect(component.isBusy()).toBe(true);
+
+    // Close controls (X and Cancelar) remain enabled while busy
+    const headerCloseBtn = el.querySelector<HTMLButtonElement>(
+      'button[aria-label="Fechar comparador melódico personalizado"]',
+    );
+    const footerCancelBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancelar' && !btn.hasAttribute('data-testid'),
+    );
+    expect(headerCloseBtn?.disabled).toBe(false);
+    expect(footerCancelBtn?.disabled).toBe(false);
+
+    // Close modal mid-flight via Cancelar -> triggers dialogRef.afterClosed() -> aborts AbortController
+    footerCancelBtn?.click();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(component.closeSignal.aborted).toBe(true);
+    expect(component.isBusy()).toBe(false);
+
+    // Even if ingestion resolves late (ignoring AbortSignal), results are discarded
+    resolveLateIngestion({
+      kind: 'audio',
+      fileName: 'late_result.wav',
+      sha256: 'c'.repeat(64),
+      bpm: 122,
+      durationSeconds: 4.5,
+      voicedFrameRatio: 0.85,
+      waveformPeaks: [0.4, 0.8],
+      notes: [
+        { pitch: 60, pitchName: 'C4', onset: 0, duration: 1, velocity: 90 },
+        { pitch: 64, pitchName: 'E4', onset: 1, duration: 1, velocity: 95 },
+      ],
+    });
+    await pending;
+
+    expect(component.mediaA()).toBeNull();
+    expect(component.isBusy()).toBe(false);
+    expect(component.error()).toBe('');
+
+    // Attempting to apply after close/destroy does not mutate the custom session
+    component.applyCustom();
+    expect(pipeline.isCustomSession()).toBe(initialCustomSession);
+    expect(pipeline.activeTargetA()).toBe(initialTargetA);
+
+    fixture.destroy();
+    expect(pipeline.isCustomSession()).toBe(initialCustomSession);
+    expect(pipeline.activeTargetA()).toBe(initialTargetA);
+  });
+
   it('keeps previous valid targets intact and displays role="alert" for invalid formats, oversized files, >120s audio, unvoiced audio, and corrupt MIDI', async () => {
     const ingestion = TestBed.inject(MediaIngestionService) as TestableMediaIngestionService;
     const fixture = TestBed.createComponent(CustomBenchmarkModal);

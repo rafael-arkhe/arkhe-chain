@@ -532,6 +532,7 @@ export class MediaIntakeCard {
   readonly titlePlaceholder = input<string>('Ex: Tema Principal');
   readonly artistPlaceholder = input<string>('Ex: Compositor / Intérprete');
   readonly manualNotesLabel = input<string>('');
+  readonly abortSignal = input<AbortSignal | null>(null);
 
   readonly title = model<string>('');
   readonly artist = model<string>('');
@@ -750,12 +751,39 @@ export class MediaIntakeCard {
   }
 
   async handleFile(file: File): Promise<void> {
+    const parentSignal = this.abortSignal();
+    if (this.destroyed || parentSignal?.aborted) {
+      return;
+    }
+
     this.cancelIngestion();
     this.cardError.set('');
     this.resetCliCopyState();
 
     const controller = new AbortController();
     this.activeController = controller;
+    const isStale = () =>
+      this.destroyed ||
+      controller.signal.aborted ||
+      Boolean(parentSignal?.aborted) ||
+      this.activeController !== controller;
+
+    const onParentAbort = () => {
+      if (this.activeController === controller) {
+        this.activeController = null;
+        this.lastAnnouncedStage = null;
+      }
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+      if (!this.destroyed) {
+        this.isIngesting.set(false);
+        this.progress.set(null);
+        this.ingestingChange.emit(false);
+      }
+    };
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
     this.isIngesting.set(true);
     this.ingestingChange.emit(true);
     const initialLabel = 'Iniciando verificação local…';
@@ -771,7 +799,7 @@ export class MediaIntakeCard {
       const result = await this.ingestion.ingestFile(file, {
         signal: controller.signal,
         onProgress: (update) => {
-          if (this.activeController === controller) {
+          if (!isStale()) {
             this.progress.set(update);
             if (update.stage !== this.lastAnnouncedStage) {
               this.lastAnnouncedStage = update.stage;
@@ -781,7 +809,7 @@ export class MediaIntakeCard {
         },
       });
 
-      if (this.activeController !== controller) {
+      if (isStale()) {
         return;
       }
 
@@ -810,6 +838,9 @@ export class MediaIntakeCard {
         );
       }
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || parentSignal?.aborted) {
+        return;
+      }
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
@@ -820,12 +851,15 @@ export class MediaIntakeCard {
         err instanceof Error ? err.message : 'Não foi possível processar o arquivo selecionado.',
       );
     } finally {
+      parentSignal?.removeEventListener('abort', onParentAbort);
       if (this.activeController === controller) {
         this.activeController = null;
         this.lastAnnouncedStage = null;
-        this.isIngesting.set(false);
-        this.progress.set(null);
-        this.ingestingChange.emit(false);
+        if (!this.destroyed) {
+          this.isIngesting.set(false);
+          this.progress.set(null);
+          this.ingestingChange.emit(false);
+        }
       }
     }
   }
@@ -836,12 +870,14 @@ export class MediaIntakeCard {
       this.activeController = null;
       this.lastAnnouncedStage = null;
       controller.abort();
-      this.isIngesting.set(false);
-      this.progress.set(null);
-      this.ingestingChange.emit(false);
-      this.announceStatus(`Análise do Alvo ${this.side()} cancelada.`);
-      if (restoreFocus) {
-        this.focusElementAfterRender(this.fileInputId());
+      if (!this.destroyed) {
+        this.isIngesting.set(false);
+        this.progress.set(null);
+        this.ingestingChange.emit(false);
+        this.announceStatus(`Análise do Alvo ${this.side()} cancelada.`);
+        if (restoreFocus) {
+          this.focusElementAfterRender(this.fileInputId());
+        }
       }
     }
   }

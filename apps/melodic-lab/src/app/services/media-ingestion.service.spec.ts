@@ -98,6 +98,40 @@ describe('MediaIngestionService', () => {
     });
   });
 
+  it('aborts in-flight audio decoding when AbortSignal fires mid-flight', async () => {
+    const controller = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+
+    class DeferredDecodeService extends MediaIngestionService {
+      protected override decodeAudio(_buffer: ArrayBuffer, signal?: AbortSignal): Promise<AudioBuffer> {
+        capturedSignal = signal;
+        return new Promise<AudioBuffer>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError')),
+            { once: true },
+          );
+        });
+      }
+
+      protected override createPitchWorker(): Worker | null {
+        return null;
+      }
+    }
+
+    const deferredService = new DeferredDecodeService();
+    const file = new File([new Uint8Array([82, 73, 70, 70])], 'inflight.wav', { type: 'audio/wav' });
+    const pending = deferredService.ingestFile(file, { signal: controller.signal });
+
+    // Wait for hashing to finish and reach decodeAudio
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(capturedSignal).toBe(controller.signal);
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
   it('streams hashing, decoding, and tracking progress and returns <= 96 normalized waveformPeaks for audio files', async () => {
     const sampleRate = 22050;
     const notes = [

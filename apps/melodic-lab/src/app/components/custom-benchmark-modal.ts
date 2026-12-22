@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   computed,
   inject,
   signal,
@@ -60,6 +61,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             defaultTitle="Melodia Personalizada A"
             titlePlaceholder="Ex: Tema Principal"
             artistPlaceholder="Ex: Compositor / Intérprete"
+            [abortSignal]="closeSignal"
             [(title)]="titleA"
             [(artist)]="artistA"
             [(notesInput)]="notesInputA"
@@ -75,6 +77,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             defaultTitle="Melodia Personalizada B"
             titlePlaceholder="Ex: Obra Contestada"
             artistPlaceholder="Ex: Compositor / Intérprete"
+            [abortSignal]="closeSignal"
             [(title)]="titleB"
             [(artist)]="artistB"
             [(notesInput)]="notesInputB"
@@ -128,6 +131,9 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
 export class CustomBenchmarkModal {
   readonly pipeline = inject(PipelineService);
   readonly dialogRef = inject(NativeDialogRef<void>);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly closeAbortController = new AbortController();
+  readonly closeSignal = this.closeAbortController.signal;
   readonly titleId = CUSTOM_BENCHMARK_DIALOG_TITLE_ID;
 
   readonly cardA = viewChild<MediaIntakeCard>('cardA');
@@ -152,6 +158,28 @@ export class CustomBenchmarkModal {
   readonly ingestingA = signal<boolean>(false);
   readonly ingestingB = signal<boolean>(false);
   readonly isBusy = computed(() => this.ingestingA() || this.ingestingB());
+
+  constructor() {
+    const closed$ = this.dialogRef.afterClosed?.() ?? this.dialogRef.closed;
+    const closedSubscription = closed$?.subscribe(() => {
+      this.abortOnClose();
+    });
+    this.destroyRef.onDestroy(() => {
+      closedSubscription?.unsubscribe();
+      this.abortOnClose();
+    });
+  }
+
+  private abortOnClose(): void {
+    if (this.closeAbortController.signal.aborted) {
+      return;
+    }
+    this.closeAbortController.abort();
+    this.cardA()?.cancelIngestion();
+    this.cardB()?.cancelIngestion();
+    this.ingestingA.set(false);
+    this.ingestingB.set(false);
+  }
 
   readonly midiA = computed<IngestedMidiResult | null>(() => {
     const m = this.mediaA();
@@ -196,6 +224,9 @@ export class CustomBenchmarkModal {
   }
 
   async handleMediaFile(side: 'A' | 'B', file: File): Promise<void> {
+    if (this.closeAbortController.signal.aborted) {
+      return;
+    }
     this.error.set('');
     const card = side === 'A' ? this.cardA() : this.cardB();
     if (card) {
@@ -324,7 +355,7 @@ export class CustomBenchmarkModal {
   }
 
   applyCustom(): void {
-    if (this.isBusy()) return;
+    if (this.isBusy() || this.closeAbortController.signal.aborted) return;
     this.error.set('');
     try {
       const targetA = this.resolveTarget('A');
