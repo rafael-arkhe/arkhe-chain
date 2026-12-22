@@ -1885,13 +1885,13 @@ describe('App (Arkhe Preflight Studio)', () => {
     });
     fixture.detectChanges();
 
-    const printBtn = el.querySelector('[data-testid="matrix-print-report"]') as HTMLButtonElement | null;
-    expect(printBtn).toBeTruthy();
+    const printBtn = el.querySelector<HTMLButtonElement>('[data-testid="matrix-print-report"]');
+    expect(printBtn, 'Botão Imprimir em MatrixTabComponent deve existir').toBeTruthy();
     expect(printBtn!.classList.contains('border-slate-700')).toBe(false);
     expect(printBtn!.classList.contains('preflight-control-border')).toBe(true);
 
-    const modalDownloadBtn = el.querySelector('[data-testid="modal-download-cli-btn"]') as HTMLButtonElement | null;
-    expect(modalDownloadBtn).toBeTruthy();
+    const modalDownloadBtn = el.querySelector<HTMLButtonElement>('[data-testid="modal-download-cli-btn"]');
+    expect(modalDownloadBtn, 'Botão de download CLI no modal de MatrixTabComponent deve existir').toBeTruthy();
     expect(modalDownloadBtn!.classList.contains('border-amber-500/40')).toBe(false);
     expect(modalDownloadBtn!.classList.contains('preflight-control-border')).toBe(true);
     app.selectedCheck.set(null);
@@ -1903,7 +1903,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     const recalcBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('app-editor-tab button')).find(btn =>
       btn.textContent?.includes('Recalcular Hashes Canônicos'),
     );
-    expect(recalcBtn).toBeTruthy();
+    expect(recalcBtn, 'Botão Recalcular Hashes Canônicos em EditorTabComponent deve existir').toBeTruthy();
     expect(recalcBtn!.classList.contains('border-cyan-500/30')).toBe(false);
     expect(recalcBtn!.classList.contains('preflight-control-border')).toBe(true);
 
@@ -1921,20 +1921,23 @@ describe('App (Arkhe Preflight Studio)', () => {
     const airdropBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('app-solana-tab button')).find(btn =>
       btn.textContent?.includes('+1 SOL Airdrop'),
     );
-    expect(airdropBtn).toBeTruthy();
+    expect(airdropBtn, 'Botão +1 SOL Airdrop em SolanaTabComponent deve existir').toBeTruthy();
     expect(airdropBtn!.classList.contains('border-purple-500/30')).toBe(false);
     expect(airdropBtn!.classList.contains('preflight-control-border')).toBe(true);
 
     // 4. C2paAlertBannerComponent: dismiss icon buttons must enforce >= 24x24px target size (SC 2.5.8)
     app.c2paStore.dropzoneError.set('Arquivo excede o limite de 25 MB.');
     app.c2paStore.c2paBackendMessage.set('Verificador C2PA indisponível localmente.');
+    app.c2paStore.c2paBackendRemediation.set('Execute o verificador CLI localmente.');
     app.setTab('cockpit');
     fixture.detectChanges();
 
     for (const testId of ['dismiss-dropzone-error-btn', 'dismiss-remediation-btn'] as const) {
-      const dismissBtn = el.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement | null;
+      const dismissBtn = el.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
       expect(dismissBtn, `Botão ${testId} deve existir no banner C2PA`).toBeTruthy();
       expect(dismissBtn!.classList.contains('inline-flex')).toBe(true);
+      expect(dismissBtn!.classList.contains('items-center')).toBe(true);
+      expect(dismissBtn!.classList.contains('justify-center')).toBe(true);
       expect(dismissBtn!.classList.contains('min-w-6')).toBe(true);
       expect(dismissBtn!.classList.contains('min-h-6')).toBe(true);
       expect(dismissBtn!.classList.contains('preflight-target-min')).toBe(true);
