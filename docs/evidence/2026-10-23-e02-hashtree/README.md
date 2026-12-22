@@ -11,17 +11,17 @@ htree://npub16azl5mr3qp2tf6duv0z6uh2ky4cvp60gj30yhnm0882k420c5a6shjzett/arkhe-e0
 Foi publicado apenas `releases/arkhe-e02-v1`, não o workspace inteiro.
 `main` continua no commit `18ec972dd62f7cc76dfcae6588823f7cd4ecb815`.
 As duas tags anotadas foram preservadas, sem novo commit nem movimento de tag.
-O manifest original e todos os seus 101 ficheiros mantêm os bytes congelados.
+O manifest original e todos os seus 101 arquivos mantêm os bytes congelados.
 
 ## Evidência
 
 - `publication.json`: remote, root Hashtree, eventos Nostr, refs e verificações.
-- `manifest-check.txt`: 101 ficheiros conferidos no clone público.
-- `test-replay.txt`: 109 testes passados no clone público, decomposição por ficheiro.
+- `manifest-check.txt`: 101 arquivos conferidos no clone público.
+- `test-replay.txt`: 109 testes passados no clone público, decomposição por arquivo.
 - `public-repository.png`: página pública com main, 2 tags e 3 commits.
 
 O leitor usou configuração e cache novos em `ops/local/e02-hashtree-reader`,
-sem ficheiro de chave do publicador. O helper reportou 155 objetos Git novos,
+sem arquivo de chave do publicador. O helper reportou 155 objetos Git novos,
 zero objetos em cache. O clone está em `releases/arkhe-e02-hashtree-check`.
 
 O upload Blossom foi confirmado em `https://upload.iris.to`; os anúncios
