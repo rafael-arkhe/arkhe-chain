@@ -549,6 +549,7 @@ async fn ask_stream(
     if req.query.trim().is_empty() {
         return AskError::EmptyQuery.into_response();
     }
+    let stream_started = std::time::Instant::now();
 
     let permit = match tokio::time::timeout(
         state.stream_queue_timeout,
@@ -571,6 +572,16 @@ async fn ask_stream(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
     tokio::spawn(async move {
         let _permit = permit;
+        let mut ttft_recorded = false;
+        let mut record_ttft = |outcome: &'static str| {
+            if !ttft_recorded {
+                ttft_recorded = true;
+                telemetry::record_ask_stream_ttft_ms(
+                    stream_started.elapsed().as_secs_f64() * 1000.0,
+                    outcome,
+                );
+            }
+        };
         let result = tokio::select! {
             _ = tx.closed() => return,
             res = state.pipeline.ask(&tenant, &req.query) => res,
@@ -583,35 +594,43 @@ async fn ask_stream(
                 if let Err((code, detail)) =
                     orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
                 {
+                    record_ttft("error");
                     let _ = tx.send(Ok(sse_error_frame(code, detail.as_deref()))).await;
                     return;
                 }
 
                 for chunk in split_verified_deltas(&response.answer) {
                     let delta = AskStreamEvent::Delta(chunk);
+                    record_ttft("verified");
                     if tx.send(Ok(sse_frame(&delta))).await.is_err() {
                         return;
                     }
                 }
                 let verified = AskStreamEvent::Verified(response);
+                record_ttft("verified");
                 let _ = tx.send(Ok(sse_frame(&verified))).await;
             }
             Err(AskError::UnsupportedClaim(citation_err)) => {
                 metrics::counter!("arkhe_gate_decisions_total", "decision" => "refused")
                     .increment(1);
+                record_ttft("refused");
                 let refused = AskStreamEvent::Refused(citation_err);
                 let _ = tx.send(Ok(sse_frame(&refused))).await;
             }
             Err(AskError::EmptyQuery) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("empty_query", None))).await;
             }
             Err(AskError::Unauthorized) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("unauthorized", None))).await;
             }
             Err(AskError::Store(detail)) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("store", Some(&detail)))).await;
             }
             Err(AskError::Llm(detail)) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("llm", Some(&detail)))).await;
             }
         }
@@ -620,9 +639,14 @@ async fn ask_stream(
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
-    Sse::new(stream)
+    let mut response = Sse::new(stream)
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static(ASK_STREAM_MODE_HEADER),
+        HeaderValue::from_static(ASK_STREAM_MODE_VERIFIED_ONLY),
+    );
+    response
 }
 
 async fn get_receipt(
