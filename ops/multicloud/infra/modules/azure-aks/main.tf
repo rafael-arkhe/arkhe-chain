@@ -211,6 +211,18 @@ resource "azurerm_network_security_group" "data_plane" {
   }
 
   security_rule {
+    name                         = "AllowWorkloadToDataPgBouncer"
+    priority                     = 110
+    direction                    = "Inbound"
+    access                       = "Allow"
+    protocol                     = "Tcp"
+    source_port_range            = "*"
+    destination_port_range       = "6432"
+    source_address_prefixes      = var.private_subnet_cidrs
+    destination_address_prefixes = var.data_subnet_cidrs
+  }
+
+  security_rule {
     name                         = "DenyPublicToData"
     priority                     = 200
     direction                    = "Inbound"

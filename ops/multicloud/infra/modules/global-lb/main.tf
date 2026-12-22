@@ -32,7 +32,7 @@ variable "steering_policy" {
 }
 variable "enable_caa_records" {
   type        = bool
-  default     = false
+  default     = true
   description = "Quando true, cria registros DNS CAA restringindo autoridades certificadoras autorizadas."
 }
 variable "caa_issuers" {
