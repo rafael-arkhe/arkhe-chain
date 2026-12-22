@@ -728,9 +728,48 @@ async fn ask_stream(
                 );
             }
         };
-        let result = tokio::select! {
-            _ = tx.closed() => return,
-            res = state.pipeline.ask(&tenant, &req.query) => res,
+        let (delta_tx, mut delta_rx) = mpsc::channel::<String>(32);
+        let mut emitted_native_delta = false;
+
+        let pipeline_fut = state.pipeline.ask_stream(&tenant, &req.query, delta_tx);
+        tokio::pin!(pipeline_fut);
+
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                maybe_chunk = delta_rx.recv() => {
+                    if let Some(chunk) = maybe_chunk {
+                        if !chunk.is_empty() {
+                            emitted_native_delta = true;
+                            let delta = AskStreamEvent::Delta(chunk);
+                            record_ttft("delta");
+                            if tx.send(Ok(sse_frame(&delta))).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else {
+                        break tokio::select! {
+                            biased;
+                            _ = tx.closed() => return,
+                            res = &mut pipeline_fut => res,
+                        };
+                    }
+                }
+                res = &mut pipeline_fut => {
+                    while let Ok(chunk) = delta_rx.try_recv() {
+                        if !chunk.is_empty() {
+                            emitted_native_delta = true;
+                            let delta = AskStreamEvent::Delta(chunk);
+                            record_ttft("delta");
+                            if tx.send(Ok(sse_frame(&delta))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    break res;
+                }
+            }
         };
 
         match result {
@@ -745,11 +784,13 @@ async fn ask_stream(
                     return;
                 }
 
-                for chunk in split_verified_deltas(&response.answer) {
-                    let delta = AskStreamEvent::Delta(chunk);
-                    record_ttft("verified");
-                    if tx.send(Ok(sse_frame(&delta))).await.is_err() {
-                        return;
+                if !emitted_native_delta {
+                    for chunk in split_verified_deltas(&response.answer) {
+                        let delta = AskStreamEvent::Delta(chunk);
+                        record_ttft("verified");
+                        if tx.send(Ok(sse_frame(&delta))).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 let verified = AskStreamEvent::Verified(response);

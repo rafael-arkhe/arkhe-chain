@@ -15,13 +15,15 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::response::sse::{Event as AxumSseEvent, Sse as AxumSse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -485,4 +487,267 @@ async fn stream_queue_rejects_with_503_when_semaphore_is_saturated() {
     assert!(parse_sse_frames(&first_body)
         .iter()
         .any(|f| f.event == "verified"));
+}
+
+struct DropSignal {
+    finished: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
+    aborted_notify: Arc<Notify>,
+}
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        if !self.finished.load(Ordering::SeqCst) {
+            self.aborted.store(true, Ordering::SeqCst);
+            self.aborted_notify.notify_waiters();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StreamingMockState {
+    first: String,
+    second: String,
+    release: Arc<Notify>,
+    finished: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
+    aborted_notify: Arc<Notify>,
+}
+
+async fn spawn_vllm_streaming_sse_mock(
+    first_chunk: String,
+    second_chunk: String,
+    release_second: Arc<Notify>,
+) -> (String, Arc<AtomicBool>, Arc<AtomicBool>, Arc<Notify>) {
+    let upstream_finished = Arc::new(AtomicBool::new(false));
+    let upstream_aborted = Arc::new(AtomicBool::new(false));
+    let upstream_aborted_notify = Arc::new(Notify::new());
+
+    let state = StreamingMockState {
+        first: first_chunk,
+        second: second_chunk,
+        release: release_second,
+        finished: Arc::clone(&upstream_finished),
+        aborted: Arc::clone(&upstream_aborted),
+        aborted_notify: Arc::clone(&upstream_aborted_notify),
+    };
+
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |State(st): State<StreamingMockState>, Json(body): Json<Value>| async move {
+                    assert_eq!(body["stream"], true);
+                    let guard = DropSignal {
+                        finished: Arc::clone(&st.finished),
+                        aborted: Arc::clone(&st.aborted),
+                        aborted_notify: Arc::clone(&st.aborted_notify),
+                    };
+
+                    let stream = futures_util::stream::unfold(
+                        (0u8, st.first, st.second, st.release, st.finished, guard),
+                        |(stage, first, second, release, finished, guard)| async move {
+                            match stage {
+                                0 => {
+                                    let payload = json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": { "content": first },
+                                            "finish_reason": Value::Null
+                                        }]
+                                    })
+                                    .to_string();
+                                    Some((
+                                        Ok::<AxumSseEvent, Infallible>(
+                                            AxumSseEvent::default().data(payload),
+                                        ),
+                                        (1, first, second, release, finished, guard),
+                                    ))
+                                }
+                                1 => {
+                                    release.notified().await;
+                                    let payload = json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": { "content": second },
+                                            "finish_reason": "stop"
+                                        }]
+                                    })
+                                    .to_string();
+                                    Some((
+                                        Ok::<AxumSseEvent, Infallible>(
+                                            AxumSseEvent::default().data(payload),
+                                        ),
+                                        (2, first, second, release, finished, guard),
+                                    ))
+                                }
+                                2 => {
+                                    finished.store(true, Ordering::SeqCst);
+                                    Some((
+                                        Ok::<AxumSseEvent, Infallible>(
+                                            AxumSseEvent::default().data("[DONE]"),
+                                        ),
+                                        (3, first, second, release, finished, guard),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        },
+                    );
+                    AxumSse::new(stream)
+                },
+            ),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (
+        format!("http://{addr}/v1"),
+        upstream_finished,
+        upstream_aborted,
+        upstream_aborted_notify,
+    )
+}
+
+#[tokio::test]
+async fn test_ask_stream_emits_first_delta_before_upstream_finishes_and_aborts_on_drop() {
+    let first_chunk = "{\"answer\":\"Canberra is ".to_string();
+    let second_chunk = "the capital of Australia.\",\"claims\":[{\"text\":\"Canberra is the capital of Australia\",\"evidence_id\":\"e1\"}]}".to_string();
+
+    // 1. Primeiro evento `delta` deve chegar ao cliente ANTES de o upstream concluir.
+    let release_second = Arc::new(Notify::new());
+    let (vllm_url, upstream_finished, _, _) = spawn_vllm_streaming_sse_mock(
+        first_chunk.clone(),
+        second_chunk.clone(),
+        Arc::clone(&release_second),
+    )
+    .await;
+
+    let remote_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("vllm-stream-token").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_base_url(&vllm_url)
+    .unwrap();
+    let app = router(
+        Box::new(store_with("Canberra is the capital of Australia.")),
+        Box::new(VllmOpenAiCompatibleProvider::new(remote_cfg).unwrap()),
+    );
+
+    let mut response = app
+        .oneshot(stream_request("capital of Australia", "demo-tenant"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let first_frame_raw = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buf = String::new();
+        while let Some(frame) = response.body_mut().frame().await {
+            let frame = frame.expect("frame SSE válido");
+            if let Ok(data) = frame.into_data() {
+                buf.push_str(std::str::from_utf8(&data).unwrap());
+                if !parse_sse_frames(&buf).is_empty() {
+                    break;
+                }
+            }
+        }
+        buf
+    })
+    .await
+    .expect("primeiro delta SSE deve chegar antes da conclusão do upstream");
+
+    assert!(
+        !upstream_finished.load(Ordering::SeqCst),
+        "primeiro delta chegou apenas após o upstream concluir (streaming bloqueante)"
+    );
+    let initial_frames = parse_sse_frames(&first_frame_raw);
+    assert_eq!(initial_frames[0].event, "delta");
+    assert_eq!(initial_frames[0].data["text"], first_chunk);
+
+    // Libera o restante do stream upstream e confirma verificação fail-closed + ausência de split_verified_deltas.
+    release_second.notify_one();
+    let rest_bytes = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    let full_raw = format!(
+        "{first_frame_raw}{}",
+        String::from_utf8(rest_bytes).unwrap()
+    );
+    let all_frames = parse_sse_frames(&full_raw);
+    let delta_frames: Vec<&SseFrame> = all_frames.iter().filter(|f| f.event == "delta").collect();
+    assert_eq!(
+        delta_frames.len(),
+        2,
+        "streaming nativo não deve re-fatiar via split_verified_deltas: {all_frames:?}"
+    );
+    assert_eq!(delta_frames[0].data["text"], first_chunk);
+    assert_eq!(delta_frames[1].data["text"], second_chunk);
+    let verified = all_frames
+        .iter()
+        .find(|f| f.event == "verified")
+        .expect("fluxo verificado deve emitir evento final verified");
+    assert_eq!(
+        verified.data["answer"],
+        "Canberra is the capital of Australia."
+    );
+    assert_eq!(
+        verified.data["citation_proof"]["evidence_ids"],
+        json!(["e1"])
+    );
+
+    // 2. Desconexão/drop do cliente mid-stream deve acionar tx.closed() e abortar o upstream.
+    let never_release = Arc::new(Notify::new());
+    let (abort_url, _, upstream_aborted, upstream_aborted_notify) =
+        spawn_vllm_streaming_sse_mock(first_chunk, second_chunk, never_release).await;
+
+    let abort_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("vllm-stream-token").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_base_url(&abort_url)
+    .unwrap();
+    let abort_app = router(
+        Box::new(store_with("Canberra is the capital of Australia.")),
+        Box::new(VllmOpenAiCompatibleProvider::new(abort_cfg).unwrap()),
+    );
+
+    let mut abort_response = abort_app
+        .oneshot(stream_request("capital of Australia", "demo-tenant"))
+        .await
+        .unwrap();
+    assert_eq!(abort_response.status(), StatusCode::OK);
+
+    // Lê o primeiro delta e imediatamente desconecta (drop da resposta SSE).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buf = String::new();
+        while let Some(frame) = abort_response.body_mut().frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                buf.push_str(std::str::from_utf8(&data).unwrap());
+                if !parse_sse_frames(&buf).is_empty() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("primeiro delta deve chegar antes do drop do cliente");
+
+    drop(abort_response);
+
+    tokio::time::timeout(Duration::from_secs(3), upstream_aborted_notify.notified())
+        .await
+        .expect("desconexão do cliente SSE deve abortar a conexão upstream");
+    assert!(upstream_aborted.load(Ordering::SeqCst));
 }
