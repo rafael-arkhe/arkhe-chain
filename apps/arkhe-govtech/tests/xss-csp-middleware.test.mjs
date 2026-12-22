@@ -127,7 +127,7 @@ test('G4: public/govtech/offline.html não contém <script> inline não-hasheado
   const nextConfig = fs.readFileSync(path.join(APP_ROOT, 'next.config.mjs'), 'utf8');
 
   const metaMatch = html.match(
-    /<meta\s+http-equiv=["']Content-Security-Policy["']\s+content=["']([^"']+)["']/i,
+    /<meta\s+http-equiv=["']Content-Security-Policy["']\s+content="([^"]+)"/i,
   );
   assert.ok(metaMatch, 'offline.html deve declarar meta http-equiv="Content-Security-Policy"');
   const metaCsp = metaMatch[1];
