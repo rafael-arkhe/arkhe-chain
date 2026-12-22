@@ -495,3 +495,27 @@ export type RoleplayOverview = {
   readonly chain: RoleplayChainVerificationResult;
 };
 
+export type CallerTokenRevokeConfirmTarget = {
+  readonly token_id: string;
+  readonly label: string;
+  readonly seat: string | null;
+  readonly scopes: readonly string[];
+  readonly expires_at: number;
+};
+
+export type EvaluationDecisionConfirmAction =
+  | {
+      readonly kind: 'promote';
+      readonly studyId: string;
+      readonly studyName: string;
+      readonly cycleId: string;
+      readonly candidate: string;
+    }
+  | {
+      readonly kind: 'rollback';
+      readonly studyId: string;
+      readonly studyName: string;
+      readonly target: string;
+      readonly targetLabel: string;
+    };
+
