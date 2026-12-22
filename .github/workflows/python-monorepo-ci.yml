@@ -107,13 +107,13 @@ jobs:
       - name: Sync unified uv workspace from prebuilt PyO3 wheels cache
         if: steps.pyo3-wheels-cache.outputs.cache-hit == 'true'
         run: |
-          uv sync --frozen --extra cpsat --extra rsi-jax --no-install-package arkhe-native --no-install-package arkhe-ann-py
+          uv sync --frozen --extra cpsat --extra rsi-jax --extra analytics --no-install-package arkhe-native --no-install-package arkhe-ann-py
           uv pip install --no-deps --force-reinstall dist/wheels/*.whl
           ls -lh dist/wheels/
 
       - name: Sync unified uv workspace and build PyO3 extensions
         if: steps.pyo3-wheels-cache.outputs.cache-hit != 'true'
-        run: uv sync --frozen --extra cpsat --extra rsi-jax
+        run: uv sync --frozen --extra cpsat --extra rsi-jax --extra analytics
 
       - name: Check arkhe-native and arkhe-ann-py Rust lints
         run: |
@@ -430,7 +430,7 @@ jobs:
             pytest_marker: ""
             jax_platforms: cpu
           - package: arkhe-rf
-            extra: ""
+            extra: "analytics"
             test_paths: python/packages/arkhe-rf/tests
             pytest_marker: ""
             jax_platforms: ""
