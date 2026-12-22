@@ -50,10 +50,31 @@ export type PaginatedResult<T> = {
   endIndex: number;
 };
 
+export type AuditGovernancePemFileLike = {
+  size: number;
+  text?: () => Promise<string>;
+};
+
+export type AuditGovernancePemValidationResult<T extends AuditGovernancePemFileLike = File> =
+  | { ok: true; file: T }
+  | { ok: false; error: string };
+
+export type AuditGovernancePemReadResult =
+  | { ok: true; pem: string }
+  | { ok: false; error: string };
+
 export const AUDIT_ACTION_NAMES: Readonly<Record<string, string>>;
 export const AUDIT_PAGE_SIZE_OPTIONS: readonly number[];
+export const AUDIT_MAX_PEM_BYTES: 2048;
 export const DEFAULT_AUDIT_QUERY_STATE: Readonly<AuditQueryState>;
 export const AUDIT_DATE_PRESETS: ReadonlyArray<Readonly<{ id: AuditDatePreset; label: string }>>;
+
+export function validateAuditGovernancePemFile<T extends AuditGovernancePemFileLike = File>(
+  file: T | null | undefined,
+): AuditGovernancePemValidationResult<T>;
+export function readAuditGovernancePemFile(
+  file: AuditGovernancePemFileLike | null | undefined,
+): Promise<AuditGovernancePemReadResult>;
 
 export function parseAuditQueryParams(
   searchParams?: URLSearchParams | string | { get(name: string): string | null } | null,

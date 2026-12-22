@@ -154,6 +154,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(path) => Some(read_json::<AnchorInclusionProof>(&path)?),
                 None => None,
             };
+            let workload_identity = parse_workload_identity(workload_identity)?;
             let verdict = judge(&VerifyRequest {
                 receipt,
                 trust,
@@ -177,7 +178,7 @@ async fn main() -> anyhow::Result<()> {
                 anchor_inclusion,
                 receipt_envelope: None,
                 receipt_envelope_mmr_proof: None,
-                workload_identity: parse_workload_identity(workload_identity)?,
+                workload_identity,
             });
             println!("{}", serde_json::to_string_pretty(&verdict)?);
             std::process::exit(verdict.exit_code());
@@ -778,6 +779,32 @@ mod tests {
             Digest32::blake3(b"CLI:QUOTE", b"quote-v1"),
         )
         .expect("WorkloadIdentity válida")
+    }
+
+    #[test]
+    fn cli_verify_parses_workload_identity_flag() {
+        let cli = Cli::try_parse_from([
+            "arkhe-provenance-mcp",
+            "verify",
+            "--receipt",
+            "admission.json",
+            "--trust",
+            "trust.json",
+            "--expect-purpose",
+            "gate0-lab",
+            "--workload-identity",
+            "workload_identity.json",
+        ])
+        .expect("flag --workload-identity deve ser aceita pelo subcomando verify");
+        match cli.command {
+            Command::Verify(args) => {
+                assert_eq!(
+                    args.workload_identity.as_deref(),
+                    Some("workload_identity.json")
+                );
+            }
+            _ => panic!("esperado subcomando Command::Verify"),
+        }
     }
 
     #[test]

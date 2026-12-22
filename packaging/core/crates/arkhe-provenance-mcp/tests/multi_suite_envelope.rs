@@ -2,6 +2,7 @@
 //! WormGraph evidence recording tests for `arkhe-provenance-mcp`.
 
 use arkhe_core::evidence::EvidenceReader;
+use arkhe_core::{Digest32, WorkloadAttestationKind, WorkloadIdentity};
 use arkhe_provenance_mcp::{
     verify_and_record_envelope, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
     TenantRosters, RECEIPT_ENVELOPE_VERSION_V1, TENANT_ROSTERS_SCHEMA,
@@ -20,6 +21,14 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
         leaf_index: 1,
         total_leaves: 4,
     });
+    let wi = WorkloadIdentity::new(
+        "spiffe://arkhe.local/ns/tenant-legacy/sa/verifier",
+        Digest32::blake3(b"TEST:MULTI:BIN", b"verifier-v1"),
+        None,
+        WorkloadAttestationKind::AfirMlDsa65,
+        Digest32::blake3(b"TEST:MULTI:QUOTE", b"quote-v1"),
+    )
+    .expect("valid workload identity");
 
     // 1. ML-DSA-65 envelope succeeds with default policy and records into WormGraph.
     let (pk65, sk65) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x65u8; 32]);
@@ -68,19 +77,31 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
         &pk_ed,
         Some("tenant-strict"),
         Some(&rosters),
+        Some(&wi),
+        &wormgraph,
+    )
+    .await
+    .is_err());
+
+    // 2b. Even authorized legacy tenant fails closed under TenantRosters when workload_identity is None.
+    assert!(verify_and_record_envelope(
+        &env_ed,
+        &pk_ed,
+        Some("tenant-legacy"),
+        Some(&rosters),
         None,
         &wormgraph,
     )
     .await
     .is_err());
 
-    // 3. Authorized legacy tenant can verify Ed25519 receipt and record into WormGraph.
+    // 3. Authorized legacy tenant with valid WorkloadIdentity verifies Ed25519 receipt and records into WormGraph.
     let legacy_recorded = verify_and_record_envelope(
         &env_ed,
         &pk_ed,
         Some("tenant-legacy"),
         Some(&rosters),
-        None,
+        Some(&wi),
         &wormgraph,
     )
     .await

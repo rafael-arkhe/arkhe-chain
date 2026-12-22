@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Linter CI fail-closed para migrações SQL PostgreSQL expand-and-contract (zero-downtime).
 
-Bloqueia novas migrações em ``apps/arkhe-ask/migrations/`` e
-``storage/sql/migrations/`` que contenham operações bloqueantes em PostgreSQL:
+Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
+``storage/sql/migrations/``, ``apps/arkhe-custody/migrations/`` e
+``integration/arkhe-ritual/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
 1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)``;
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
@@ -34,6 +35,8 @@ DEFAULT_MIGRATIONS_DIR = ROOT / "apps/arkhe-ask/migrations"
 DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
     "apps/arkhe-ask/migrations",
     "storage/sql/migrations",
+    "apps/arkhe-custody/migrations",
+    "integration/arkhe-ritual/migrations",
 )
 
 # Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
@@ -108,8 +111,29 @@ HISTORICAL_STORAGE_SQL_MIGRATIONS: frozenset[str] = frozenset(
     }
 )
 
+# Allowlist explícita para as migrações históricas de apps/arkhe-custody já aplicadas.
+# Novas migrações (a partir de 20261221000003) NÃO entram aqui e devem cumprir o gate zero-downtime.
+HISTORICAL_ARKHE_CUSTODY_MIGRATIONS: frozenset[str] = frozenset(
+    {
+        "apps/arkhe-custody/migrations/20261201000001_custody_records.sql",
+        "apps/arkhe-custody/migrations/20261215000002_custody_records_rls.sql",
+    }
+)
+
+# Allowlist explícita para as migrações históricas de integration/arkhe-ritual já aplicadas.
+HISTORICAL_ARKHE_RITUAL_MIGRATIONS: frozenset[str] = frozenset(
+    {
+        "integration/arkhe-ritual/migrations/20261201000001_ritual.sql",
+        "integration/arkhe-ritual/migrations/20261201000002_stripe_test.sql",
+        "integration/arkhe-ritual/migrations/20261219000003_tenant_mmr_state.sql",
+    }
+)
+
 HISTORICAL_MIGRATIONS_ALLOWLIST: frozenset[str] = (
-    HISTORICAL_ARKHE_ASK_MIGRATIONS | HISTORICAL_STORAGE_SQL_MIGRATIONS
+    HISTORICAL_ARKHE_ASK_MIGRATIONS
+    | HISTORICAL_STORAGE_SQL_MIGRATIONS
+    | HISTORICAL_ARKHE_CUSTODY_MIGRATIONS
+    | HISTORICAL_ARKHE_RITUAL_MIGRATIONS
 )
 
 RULE_MISSING_LOCK_TIMEOUT = "MISSING_LOCK_TIMEOUT"
@@ -436,10 +460,7 @@ def lint_migration_text(
         created_index = _extract_created_index_name(text)
         if created_index is not None:
             previous_origin = active_indexes.get(created_index)
-            if (
-                previous_origin is not None
-                and RULE_DUPLICATE_INDEX_DEFINITION not in allowed
-            ):
+            if previous_origin is not None and RULE_DUPLICATE_INDEX_DEFINITION not in allowed:
                 findings.append(
                     LintFinding(
                         file=filename,
@@ -537,9 +558,7 @@ def lint_migrations_dir(
         if use_baseline and sql_file.name in frozen_baseline:
             _update_active_indexes(sql_file.name, content, active_indexes)
             continue
-        findings.extend(
-            lint_migration_text(sql_file.name, content, prior_indexes=active_indexes)
-        )
+        findings.extend(lint_migration_text(sql_file.name, content, prior_indexes=active_indexes))
         _update_active_indexes(sql_file.name, content, active_indexes)
     return findings
 
@@ -571,9 +590,7 @@ def run_lint(
                 _update_active_indexes(rel_path, content, active_indexes)
                 continue
             checked_files.append(rel_path)
-            violations.extend(
-                lint_migration_text(rel_path, content, prior_indexes=active_indexes)
-            )
+            violations.extend(lint_migration_text(rel_path, content, prior_indexes=active_indexes))
             _update_active_indexes(rel_path, content, active_indexes)
 
     status = "ok" if not violations else "failed"
@@ -602,7 +619,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="migration_dirs",
         help=(
             "Diretório com arquivos .sql (relativo ao repo-root ou absoluto; pode ser repetido). "
-            "Padrão: apps/arkhe-ask/migrations e storage/sql/migrations."
+            "Padrão: apps/arkhe-ask/migrations, storage/sql/migrations, "
+            "apps/arkhe-custody/migrations e integration/arkhe-ritual/migrations."
         ),
     )
     parser.add_argument(

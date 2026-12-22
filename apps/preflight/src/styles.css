@@ -40,6 +40,13 @@
     min-height: 100vh;
   }
 
+  /* WCAG 2.2 SC 1.4.11 & SC 2.5.8 fallback for interactive action and icon buttons */
+  button {
+    border-color: var(--border-control);
+    min-width: 24px;
+    min-height: 24px;
+  }
+
   /* Custom subtle scrollbar */
   ::-webkit-scrollbar {
     width: 6px;
