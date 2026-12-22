@@ -152,6 +152,111 @@ impl HarnessAttributionSummary {
     }
 }
 
+/// Resultado determinístico da comparação de seleção de harness contra a baseline ativa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSelectionOutcome {
+    /// Candidato não regrediu abaixo do piso determinístico da baseline ativa.
+    Promote,
+    /// Candidato regrediu em `convergence_score_bps` ou `brier_score_ppm` abaixo da baseline.
+    RejectRegression,
+}
+
+/// Contrato tipado de veredito comparativo anti-regressão de seleção de harness contra
+/// o checkpoint baseline ativo em disco.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessSelectionVerdict {
+    /// Resultado determinístico da seleção (`promote` ou `reject_regression`).
+    pub outcome: HarnessSelectionOutcome,
+    /// Digest BLAKE3 do checkpoint baseline ativo usado como piso comparativo.
+    pub baseline_digest: Digest32,
+    /// Digest BLAKE3 do checkpoint candidato avaliado.
+    pub candidate_digest: Digest32,
+    /// Pontuação de convergência da baseline em basis points.
+    pub baseline_convergence_score_bps: u16,
+    /// Pontuação de convergência do candidato em basis points.
+    pub candidate_convergence_score_bps: u16,
+    /// Brier score da baseline em ppm (menor é melhor).
+    pub baseline_brier_score_ppm: u32,
+    /// Brier score do candidato em ppm (menor é melhor).
+    pub candidate_brier_score_ppm: u32,
+    /// Diferença de convergência (`candidate - baseline`) em basis points.
+    pub convergence_delta_bps: i32,
+    /// Diferença de Brier score (`candidate - baseline`) em ppm (positivo indica regressão).
+    pub brier_delta_ppm: i64,
+    /// Motivo auditável do veredito comparativo.
+    pub reason: String,
+}
+
+impl HarnessSelectionVerdict {
+    /// Avalia em modo determinístico se o candidato mantém ou supera o piso da baseline
+    /// ativa (`convergence_score_bps >= baseline` e `brier_score_ppm <= baseline`).
+    #[must_use]
+    pub fn evaluate(
+        baseline: &RsiConvergenceCheckpoint,
+        candidate: &RsiConvergenceCheckpoint,
+    ) -> Self {
+        let convergence_delta_bps =
+            i32::from(candidate.convergence_score_bps) - i32::from(baseline.convergence_score_bps);
+        let brier_delta_ppm =
+            i64::from(candidate.brier_score_ppm) - i64::from(baseline.brier_score_ppm);
+        let convergence_regressed =
+            candidate.convergence_score_bps < baseline.convergence_score_bps;
+        let brier_regressed = candidate.brier_score_ppm > baseline.brier_score_ppm;
+
+        let (outcome, reason) = match (convergence_regressed, brier_regressed) {
+            (false, false) => (
+                HarnessSelectionOutcome::Promote,
+                "candidato mantém ou supera o piso determinístico da baseline ativa".to_owned(),
+            ),
+            (true, false) => (
+                HarnessSelectionOutcome::RejectRegression,
+                format!(
+                    "regressão em convergence_score_bps abaixo da baseline: candidato={} < baseline={}",
+                    candidate.convergence_score_bps, baseline.convergence_score_bps
+                ),
+            ),
+            (false, true) => (
+                HarnessSelectionOutcome::RejectRegression,
+                format!(
+                    "regressão em brier_score_ppm acima da baseline: candidato={} > baseline={}",
+                    candidate.brier_score_ppm, baseline.brier_score_ppm
+                ),
+            ),
+            (true, true) => (
+                HarnessSelectionOutcome::RejectRegression,
+                format!(
+                    "regressão simultânea abaixo da baseline: convergence_score_bps={} < {} e brier_score_ppm={} > {}",
+                    candidate.convergence_score_bps,
+                    baseline.convergence_score_bps,
+                    candidate.brier_score_ppm,
+                    baseline.brier_score_ppm
+                ),
+            ),
+        };
+
+        Self {
+            outcome,
+            baseline_digest: baseline.payload_digest,
+            candidate_digest: candidate.payload_digest,
+            baseline_convergence_score_bps: baseline.convergence_score_bps,
+            candidate_convergence_score_bps: candidate.convergence_score_bps,
+            baseline_brier_score_ppm: baseline.brier_score_ppm,
+            candidate_brier_score_ppm: candidate.brier_score_ppm,
+            convergence_delta_bps,
+            brier_delta_ppm,
+            reason,
+        }
+    }
+
+    /// Retorna `true` apenas quando o veredito autoriza promoção sem regressão.
+    #[must_use]
+    pub const fn is_promoted(&self) -> bool {
+        matches!(self.outcome, HarnessSelectionOutcome::Promote)
+    }
+}
+
 /// Checkpoint versionado de convergência RSI com verificação criptográfica BLAKE3.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -456,6 +561,14 @@ pub enum CheckpointCommitError {
     InvalidCheckpoint(String),
     /// Manifesto de atribuição de evolução de harness ausente, `CONFOUNDED` ou sem contraste pareado.
     InvalidHarnessAttribution(String),
+    /// Candidato de seleção de harness regrediu abaixo do piso determinístico da baseline ativa.
+    HarnessSelectionRegression {
+        baseline_convergence_score_bps: u16,
+        candidate_convergence_score_bps: u16,
+        baseline_brier_score_ppm: u32,
+        candidate_brier_score_ppm: u32,
+        verdict: Box<HarnessSelectionVerdict>,
+    },
     /// Checkpoint ativo existente em disco está corrompido ou com digest inválido.
     CorruptedActiveCheckpoint(String),
     /// Tentativa de gravar época não-monotônica (`candidate_epoch <= active_epoch`).
@@ -494,6 +607,17 @@ impl fmt::Display for CheckpointCommitError {
             Self::InvalidHarnessAttribution(msg) => {
                 write!(f, "atribuição de harness inválida para promoção RSI: {msg}")
             }
+            Self::HarnessSelectionRegression {
+                baseline_convergence_score_bps,
+                candidate_convergence_score_bps,
+                baseline_brier_score_ppm,
+                candidate_brier_score_ppm,
+                verdict,
+            } => write!(
+                f,
+                "regressão na seleção de harness abaixo da baseline ativa: convergence_score_bps={candidate_convergence_score_bps} (baseline={baseline_convergence_score_bps}), brier_score_ppm={candidate_brier_score_ppm} (baseline={baseline_brier_score_ppm}): {}",
+                verdict.reason
+            ),
             Self::CorruptedActiveCheckpoint(msg) => {
                 write!(f, "checkpoint ativo corrompido em disco: {msg}")
             }
