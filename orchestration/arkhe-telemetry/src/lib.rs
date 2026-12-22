@@ -828,21 +828,85 @@ impl RogueAgentAlert {
 
 #[derive(Debug, Clone)]
 struct WorkloadWindowState {
-    #[allow(dead_code)]
     samples: VecDeque<(f64, f64)>,
-    #[allow(dead_code)]
     tool_calls_ewma: Option<f64>,
-    #[allow(dead_code)]
     g_fail_rate_ewma: Option<f64>,
-    #[allow(dead_code)]
     last_timestamp_ms: u64,
+}
+
+impl WorkloadWindowState {
+    fn new(timestamp_ms: u64) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            tool_calls_ewma: None,
+            g_fail_rate_ewma: None,
+            last_timestamp_ms: timestamp_ms,
+        }
+    }
+
+    fn record(
+        &mut self,
+        tool_calls: f64,
+        g_fail_rate: f64,
+        timestamp_ms: u64,
+        alpha: f64,
+        max_window: usize,
+    ) {
+        if self.samples.len() >= max_window {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((tool_calls, g_fail_rate));
+        self.tool_calls_ewma = Some(match self.tool_calls_ewma {
+            Some(prev) => alpha * tool_calls + (1.0 - alpha) * prev,
+            None => tool_calls,
+        });
+        self.g_fail_rate_ewma = Some(match self.g_fail_rate_ewma {
+            Some(prev) => alpha * g_fail_rate + (1.0 - alpha) * prev,
+            None => g_fail_rate,
+        });
+        self.last_timestamp_ms = self.last_timestamp_ms.max(timestamp_ms);
+    }
+
+    fn window_std_dev(&self, extract: impl Fn(&(f64, f64)) -> f64) -> f64 {
+        let count = self.samples.len();
+        if count == 0 {
+            return 0.0;
+        }
+        let mean = self.samples.iter().map(&extract).sum::<f64>() / (count as f64);
+        let variance = self
+            .samples
+            .iter()
+            .map(|item| {
+                let diff = extract(item) - mean;
+                diff * diff
+            })
+            .sum::<f64>()
+            / (count as f64);
+        variance.max(0.0).sqrt()
+    }
+}
+
+fn sanitize_detector_workload_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_safe_workload_id(trimmed) {
+        trimmed.to_owned()
+    } else {
+        resolve_workload_id_from(None)
+    }
+}
+
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
 }
 
 /// Detector determinístico de anomalias comportamentais por `workload_id` baseado em EWMA e z-score.
 pub struct AgentAnomalyDetector {
     threshold: AnomalyThreshold,
     workloads: HashMap<String, WorkloadWindowState>,
-    #[allow(dead_code)]
     meter: Option<Meter>,
 }
 
@@ -880,8 +944,207 @@ impl AgentAnomalyDetector {
         self.workloads.len()
     }
 
+    /// Retorna a quantidade de amostras mantidas na janela deslizante do `workload_id` informado.
+    pub fn window_len(&self, workload_id: &str) -> usize {
+        let key = sanitize_detector_workload_id(workload_id);
+        self.workloads
+            .get(&key)
+            .map(|state| state.samples.len())
+            .unwrap_or(0)
+    }
+
+    fn effective_alpha(&self) -> f64 {
+        if self.threshold.ewma_alpha.is_finite() {
+            self.threshold.ewma_alpha.clamp(0.01, 1.0)
+        } else {
+            0.3
+        }
+    }
+
+    fn effective_window_size(&self) -> usize {
+        self.threshold.window_size.max(1)
+    }
+
+    fn effective_max_workloads(&self) -> usize {
+        self.threshold.max_tracked_workloads.max(1)
+    }
+
+    fn evict_oldest_workload_if_full(&mut self, incoming_workload_id: &str) {
+        let max_workloads = self.effective_max_workloads();
+        if self.workloads.contains_key(incoming_workload_id) || self.workloads.len() < max_workloads
+        {
+            return;
+        }
+        let victim = self
+            .workloads
+            .iter()
+            .min_by(|(id_a, state_a), (id_b, state_b)| {
+                state_a
+                    .last_timestamp_ms
+                    .cmp(&state_b.last_timestamp_ms)
+                    .then_with(|| id_a.cmp(id_b))
+            })
+            .map(|(id, _)| id.clone());
+        if let Some(victim_id) = victim {
+            self.workloads.remove(&victim_id);
+        }
+    }
+
+    fn emit_alert_telemetry(&self, alert: &RogueAgentAlert) {
+        let signals_label = alert.triggered_signals.join(",");
+        let alert_json = alert.to_json_string();
+        tracing::warn!(
+            workload_id = %alert.workload_id,
+            timestamp_ms = alert.timestamp_ms,
+            severity = alert.severity,
+            triggered_signals = %signals_label,
+            epistemic_status = alert.epistemic_status,
+            telemetry_scope = "operational",
+            alert_json = %alert_json,
+            "rogue agent anomaly detected"
+        );
+
+        let meter = self
+            .meter
+            .clone()
+            .unwrap_or_else(|| global::meter("arkhe-telemetry"));
+        let counter = meter
+            .u64_counter(ROGUE_AGENT_ALERTS_METRIC)
+            .with_description("Total deterministic rogue agent behavioral anomaly alerts")
+            .build();
+        counter.add(
+            1,
+            &[
+                KeyValue::new(WORKLOAD_ID_FIELD, alert.workload_id.clone()),
+                KeyValue::new("severity", alert.severity),
+                KeyValue::new("signal", signals_label),
+            ],
+        );
+    }
+
     /// Avalia uma amostra comportamental e retorna `Some(RogueAgentAlert)` quando houver anomalia.
-    pub fn observe(&mut self, _sample: &AgentBehaviorSample) -> Option<RogueAgentAlert> {
+    ///
+    /// Amostras que disparam alerta não poluem o baseline EWMA/janela do workload, evitando
+    /// adaptação indevida durante rajadas contínuas de um agente comprometido.
+    pub fn observe(&mut self, sample: &AgentBehaviorSample) -> Option<RogueAgentAlert> {
+        let workload_id = sanitize_detector_workload_id(&sample.workload_id);
+        let tool_calls = sample.tool_calls as f64;
+        let g_fail_rate = sample.g_fail_rate();
+
+        let (baseline_count, tool_ewma, tool_std, veto_ewma, veto_std) = self
+            .workloads
+            .get(&workload_id)
+            .map(|state| {
+                (
+                    state.samples.len(),
+                    state.tool_calls_ewma.unwrap_or(0.0),
+                    state.window_std_dev(|(calls, _)| *calls),
+                    state.g_fail_rate_ewma.unwrap_or(0.0),
+                    state.window_std_dev(|(_, rate)| *rate),
+                )
+            })
+            .unwrap_or((0, 0.0, 0.0, 0.0, 0.0));
+
+        let min_baseline = self.threshold.min_baseline_samples.max(1);
+        let mut triggered_signals = Vec::with_capacity(3);
+
+        let tool_z_score = if baseline_count >= min_baseline {
+            if tool_std > 1e-9 {
+                finite_or_zero((tool_calls - tool_ewma) / tool_std)
+            } else if tool_calls > tool_ewma {
+                finite_or_zero((tool_calls - tool_ewma) / tool_ewma.max(1.0) * 10.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let tool_burst_triggered = if baseline_count >= min_baseline && tool_calls > tool_ewma {
+            if tool_std > 1e-9 {
+                tool_z_score >= self.threshold.tool_burst_z_score
+            } else {
+                let ratio_ok = if tool_ewma <= 1e-9 {
+                    tool_calls >= self.threshold.tool_burst_min_ratio.max(1.0)
+                } else {
+                    tool_calls >= tool_ewma * self.threshold.tool_burst_min_ratio.max(1.0)
+                };
+                ratio_ok && tool_z_score >= self.threshold.tool_burst_z_score
+            }
+        } else {
+            false
+        };
+        if tool_burst_triggered {
+            triggered_signals.push("tool_call_burst");
+        }
+
+        let veto_z_score = if baseline_count >= min_baseline {
+            if veto_std > 1e-9 {
+                finite_or_zero((g_fail_rate - veto_ewma) / veto_std)
+            } else if g_fail_rate > veto_ewma {
+                finite_or_zero((g_fail_rate - veto_ewma) / 0.05)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let veto_spike_triggered = g_fail_rate >= self.threshold.max_g_fail_rate.clamp(0.0, 1.0)
+            || (baseline_count >= min_baseline
+                && g_fail_rate > veto_ewma
+                && g_fail_rate > 0.0
+                && veto_z_score >= self.threshold.veto_rate_z_score);
+        if veto_spike_triggered {
+            triggered_signals.push("g_fail_veto_spike");
+        }
+
+        if self.threshold.max_out_of_scope_accesses > 0
+            && sample.out_of_scope_accesses >= self.threshold.max_out_of_scope_accesses
+        {
+            triggered_signals.push("out_of_scope_access");
+        }
+
+        if !triggered_signals.is_empty() {
+            let severity = if triggered_signals.len() >= 2
+                || triggered_signals.contains(&"out_of_scope_access")
+            {
+                "critical"
+            } else {
+                "warning"
+            };
+            let alert = RogueAgentAlert {
+                workload_id,
+                timestamp_ms: sample.timestamp_ms,
+                severity,
+                triggered_signals,
+                tool_calls: sample.tool_calls,
+                tool_calls_ewma: finite_or_zero(tool_ewma),
+                tool_calls_z_score: tool_z_score,
+                g_fail_rate: finite_or_zero(g_fail_rate),
+                g_fail_rate_ewma: finite_or_zero(veto_ewma),
+                g_fail_rate_z_score: veto_z_score,
+                out_of_scope_accesses: sample.out_of_scope_accesses,
+                epistemic_status: "DERIVADO",
+            };
+            self.emit_alert_telemetry(&alert);
+            return Some(alert);
+        }
+
+        let alpha = self.effective_alpha();
+        let max_window = self.effective_window_size();
+        self.evict_oldest_workload_if_full(&workload_id);
+        let state = self
+            .workloads
+            .entry(workload_id)
+            .or_insert_with(|| WorkloadWindowState::new(sample.timestamp_ms));
+        state.record(
+            tool_calls,
+            g_fail_rate,
+            sample.timestamp_ms,
+            alpha,
+            max_window,
+        );
         None
     }
 }
@@ -1146,5 +1409,119 @@ mod tests {
         });
 
         provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn anomaly_detector_enforces_bounded_window_and_deterministic_workload_eviction() {
+        let threshold = AnomalyThreshold {
+            window_size: 3,
+            max_tracked_workloads: 2,
+            ..AnomalyThreshold::default()
+        };
+        let mut detector = AgentAnomalyDetector::new(threshold);
+
+        for i in 0..5u64 {
+            assert!(detector
+                .observe(&AgentBehaviorSample {
+                    workload_id: "agent-a:v1".to_string(),
+                    timestamp_ms: 100 + i,
+                    tool_calls: 10,
+                    gate_evaluations: 10,
+                    g_fail_vetoes: 0,
+                    out_of_scope_accesses: 0,
+                })
+                .is_none());
+        }
+        assert_eq!(detector.window_len("agent-a:v1"), 3);
+        assert_eq!(detector.tracked_workloads(), 1);
+
+        assert!(detector
+            .observe(&AgentBehaviorSample {
+                workload_id: "agent-b:v1".to_string(),
+                timestamp_ms: 500,
+                tool_calls: 5,
+                gate_evaluations: 10,
+                g_fail_vetoes: 0,
+                out_of_scope_accesses: 0,
+            })
+            .is_none());
+        assert_eq!(detector.tracked_workloads(), 2);
+
+        // Terceiro workload deve evictar deterministicamente `agent-a:v1` (menor last_timestamp_ms).
+        assert!(detector
+            .observe(&AgentBehaviorSample {
+                workload_id: "agent-c:v1".to_string(),
+                timestamp_ms: 600,
+                tool_calls: 5,
+                gate_evaluations: 10,
+                g_fail_vetoes: 0,
+                out_of_scope_accesses: 0,
+            })
+            .is_none());
+        assert_eq!(detector.tracked_workloads(), 2);
+        assert_eq!(detector.window_len("agent-a:v1"), 0);
+        assert_eq!(detector.window_len("agent-b:v1"), 1);
+        assert_eq!(detector.window_len("agent-c:v1"), 1);
+    }
+
+    #[test]
+    fn anomaly_detector_sanitizes_unsafe_workload_id_and_handles_flat_baseline() {
+        let mut detector = AgentAnomalyDetector::with_default_thresholds();
+
+        // Baseline constante (variância zero): pequeno jitter (+1) não dispara falso positivo.
+        for ts in 1..=4u64 {
+            assert!(detector
+                .observe(&AgentBehaviorSample {
+                    workload_id: "agent-flat:v1".to_string(),
+                    timestamp_ms: ts * 1_000,
+                    tool_calls: 10,
+                    gate_evaluations: 20,
+                    g_fail_vetoes: 0,
+                    out_of_scope_accesses: 0,
+                })
+                .is_none());
+        }
+        assert!(detector
+            .observe(&AgentBehaviorSample {
+                workload_id: "agent-flat:v1".to_string(),
+                timestamp_ms: 5_000,
+                tool_calls: 11,
+                gate_evaluations: 20,
+                g_fail_vetoes: 0,
+                out_of_scope_accesses: 0,
+            })
+            .is_none());
+
+        // Rajada real sobre baseline quase constante dispara alerta `warning`.
+        let burst = detector
+            .observe(&AgentBehaviorSample {
+                workload_id: "agent-flat:v1".to_string(),
+                timestamp_ms: 6_000,
+                tool_calls: 50,
+                gate_evaluations: 20,
+                g_fail_vetoes: 0,
+                out_of_scope_accesses: 0,
+            })
+            .expect("rajada de chamadas deve disparar alerta");
+        assert_eq!(burst.severity, "warning");
+        assert_eq!(burst.triggered_signals, vec!["tool_call_burst"]);
+
+        // workload_id com segredo/PII deve cair no fallback determinístico (fail-closed contra vazamento).
+        let fail_closed_sample = AgentBehaviorSample {
+            workload_id: "Bearer secret-jwt-token".to_string(),
+            timestamp_ms: 7_000,
+            tool_calls: 1,
+            gate_evaluations: 0,
+            g_fail_vetoes: 1,
+            out_of_scope_accesses: 0,
+        };
+        assert_eq!(fail_closed_sample.g_fail_rate(), 1.0);
+        let sanitized_alert = detector
+            .observe(&fail_closed_sample)
+            .expect("vetos G_FAIL sem avaliações registradas devem disparar alerta fail-closed");
+        assert!(sanitized_alert.workload_id.starts_with("arkhe-build:"));
+        assert!(!sanitized_alert
+            .to_json_string()
+            .contains("secret-jwt-token"));
     }
 }
