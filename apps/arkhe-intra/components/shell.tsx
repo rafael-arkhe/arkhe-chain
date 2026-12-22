@@ -406,7 +406,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
             </div>
           </aside>
         )}
-        <main id="conteudo" className="main-content">
+        <main id="conteudo" tabIndex={-1} className="main-content">
           {logoutError ? <Notice error>{logoutError}</Notice> : null}
           {children}
         </main>

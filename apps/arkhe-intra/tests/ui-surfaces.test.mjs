@@ -149,7 +149,7 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.match(appLauncher, /\.current\?\.focus\(\)/, 'AppLauncher must restore focus on Escape');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.ok(pixPage.includes('<main id="conteudo" className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" className="e02-page"> landmark');
+  assert.ok(pixPage.includes('<main id="conteudo" tabIndex={-1} className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" tabIndex={-1} className="e02-page"> landmark');
   assert.equal((pixPage.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
 
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
