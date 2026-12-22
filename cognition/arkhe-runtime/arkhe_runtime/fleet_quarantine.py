@@ -1371,6 +1371,19 @@ class QuarantineController:
     def get_quarantine_receipt(self, instance_id: str) -> FleetQuarantineReceipt | None:
         return self._receipts.get(instance_id)
 
+    def quarantine_social_peer(
+        self,
+        *,
+        peer_id: str,
+        reason: str,
+        epoch_id: int,
+        evidence_digest_sha256: str,
+        elapsed_epoch_fraction_e6: int = 50_000,
+        requested_at_unix: int = 0,
+    ) -> FleetQuarantineReceipt:
+        """Coloca em quarentena L10 um par social sinalizado por quórum local ou spoofing."""
+        raise NotImplementedError("quarantine_social_peer será implementado no Commit 2")
+
 
 __all__ = [
     "CONTAINMENT_RATE_BPS_SCALE",

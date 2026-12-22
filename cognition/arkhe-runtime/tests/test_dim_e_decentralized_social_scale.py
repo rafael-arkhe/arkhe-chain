@@ -1,0 +1,427 @@
+"""Testes de consumidor e integração para Dimensão E (E1, E3 e E4).
+
+Valida:
+- E1: cooperação emergente descentralizada (P2P gossip + quórum local + negociação
+  par-a-par) sem orquestrador central único, validada sob ActionGate e resiliente à
+  falha/remoção de nós individuais.
+- E3: benchmark de escala multiagente em Python puro para N in {32, 64, 100} agentes
+  determinísticos (multi-seed), com convergência, taxa de mensagens, latência por
+  rodada e quarentena L10 integrada a `fleet_quarantine.py`.
+- E4: interoperabilidade e comunicação assimétrica heterogênea via `social.py`
+  (`EmergentSignalCodebook`) sob validação fail-closed do `ActionGate`, rejeitando
+  payloads malformados, estouro de orçamento ou spoofing sem travar o restante da rede.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from arkhe_runtime.fleet_quarantine import (
+    CONTAINMENT_RATE_BPS_SCALE,
+    CredentialIsolator,
+    DiscreteVerdict,
+    L3ForensicStore,
+    QuarantineController,
+    WalFleetEffectLedger,
+    verify_l3_forensic_chain,
+)
+from arkhe_runtime.social import (
+    AsymmetricSignalEnvelope,
+    DecentralizedCooperationProtocol,
+    EmergentSignalBudget,
+    EmergentSignalCodebook,
+    HeterogeneousAgentProfile,
+    HeterogeneousSignalBridge,
+    PeerToPeerCooperationNetwork,
+)
+from arkhe_runtime.social_scale_benchmark import (
+    NetworkScaleBenchmarkConfig,
+    NetworkScaleBenchmarkHarness,
+    NetworkScaleBenchmarkProtocol,
+    run_network_scale_benchmark,
+)
+from arkhe_runtime.wormgraph_client import LocalActionGateClient
+
+
+def _make_codebook(
+    *,
+    offer_symbol: str,
+    isolate_symbol: str,
+    max_symbols: int = 8,
+    max_bits: int = 3,
+) -> EmergentSignalCodebook:
+    return EmergentSignalCodebook(
+        budget=EmergentSignalBudget(
+            max_symbols=max_symbols,
+            max_bits=max_bits,
+            max_drift_bps=2_500,
+        ),
+        weights_bps={
+            offer_symbol: {"OFFER_CAPACITY": 8_200, "ISOLATE_PEER": 1_800},
+            isolate_symbol: {"OFFER_CAPACITY": 1_500, "ISOLATE_PEER": 8_500},
+        },
+        symbol_usage={offer_symbol: 2, isolate_symbol: 2},
+        revision=1,
+    )
+
+
+def _build_ring_chord_network(
+    *,
+    agent_count: int,
+    action_gate: LocalActionGateClient,
+    quarantine_controller: QuarantineController | None = None,
+    seed: int = 17,
+) -> PeerToPeerCooperationNetwork:
+    network = PeerToPeerCooperationNetwork(
+        action_gate=action_gate,
+        quarantine_controller=quarantine_controller,
+        seed=seed,
+    )
+    peer_ids = [f"peer-{idx:03d}" for idx in range(agent_count)]
+    for idx, peer_id in enumerate(peer_ids):
+        neighbors = tuple(
+            sorted(
+                {
+                    peer_ids[(idx - 1) % agent_count],
+                    peer_ids[(idx + 1) % agent_count],
+                    peer_ids[(idx + 2) % agent_count],
+                    peer_ids[(idx - 2) % agent_count],
+                }
+                - {peer_id}
+            )
+        )
+        profile = HeterogeneousAgentProfile(
+            agent_id=peer_id,
+            role="capacity_provider" if idx % 2 == 0 else "edge_worker",
+            supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER", "NEGOTIATE_TASK"),
+            observation_schema=("load", "signal")
+            if idx % 2 == 0
+            else ("load", "signal", "backlog"),
+            signal_budget=EmergentSignalBudget(
+                max_symbols=4 if idx % 2 == 0 else 8,
+                max_bits=2 if idx % 2 == 0 else 3,
+                max_drift_bps=2_500,
+            ),
+            max_payload_bytes=256 if idx % 2 == 0 else 512,
+        )
+        codebook = _make_codebook(
+            offer_symbol="01" if idx % 2 == 0 else "010",
+            isolate_symbol="10" if idx % 2 == 0 else "101",
+            max_symbols=profile.signal_budget.max_symbols,
+            max_bits=profile.signal_budget.max_bits,
+        )
+        network.register_peer(
+            profile,
+            neighbors,
+            initial_backlog=6 if idx % 3 == 0 else 1,
+            capacity_units=3 if idx % 2 == 0 else 1,
+            codebook=codebook,
+        )
+    return network
+
+
+def test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures() -> (
+    None
+):
+    """E1: cooperação P2P converge sem orquestrador central mesmo com remoção de nós."""
+    gate = LocalActionGateClient()
+    network = _build_ring_chord_network(agent_count=12, action_gate=gate, seed=42)
+
+    assert isinstance(network, DecentralizedCooperationProtocol)
+    assert network.is_orchestrator_free() is True
+
+    # Remove 2 nós em rodadas distintas (nenhum nó é ponto único de falha).
+    summaries = network.run_rounds(
+        10,
+        fault_schedule={2: ("peer-000",), 5: ("peer-006",)},
+    )
+
+    assert len(summaries) == 10
+    assert summaries[-1].failed_peers == 2
+    assert summaries[-1].active_peers == 10
+    assert summaries[-1].cooperation_convergence_bps >= 8_000
+    assert sum(s.tasks_negotiated for s in summaries) > 0
+    assert summaries[-1].backlog_remaining < summaries[0].backlog_remaining
+    assert len(gate.history) > 0
+    assert all(entry["result"].approved is True for entry in gate.history)
+
+
+def test_e1_action_gate_veto_blocks_decentralized_negotiation_fail_closed() -> None:
+    """E1 (negativo/consumidor): se o ActionGate vetar NEGOTIATE_TASK, nenhuma transferência é aplicada."""
+    gate = LocalActionGateClient(vetoed_actions={"NEGOTIATE_TASK", "OFFER_CAPACITY"})
+    network = _build_ring_chord_network(agent_count=8, action_gate=gate, seed=7)
+
+    initial_backlog = network.total_active_backlog()
+    summaries = network.run_rounds(4)
+
+    assert sum(s.tasks_negotiated for s in summaries) == 0
+    assert network.total_active_backlog() == initial_backlog
+    assert any(entry["result"].approved is False for entry in gate.history)
+
+
+def test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing() -> None:
+    """E4: traduz sinais entre agentes heterogêneos e rejeita fail-closed spoofing/malformados sem travar a rede."""
+    gate = LocalActionGateClient()
+    bridge = HeterogeneousSignalBridge(action_gate=gate)
+
+    sender_profile = HeterogeneousAgentProfile(
+        agent_id="sensor-narrow-01",
+        role="narrow_sensor",
+        supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER"),
+        observation_schema=("load", "signal"),
+        signal_budget=EmergentSignalBudget(max_symbols=4, max_bits=2, max_drift_bps=2_500),
+        max_payload_bytes=256,
+    )
+    receiver_profile = HeterogeneousAgentProfile(
+        agent_id="worker-wide-02",
+        role="wide_worker",
+        supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER", "NEGOTIATE_TASK"),
+        observation_schema=("load", "signal", "backlog", "latency_ms"),
+        signal_budget=EmergentSignalBudget(max_symbols=8, max_bits=3, max_drift_bps=2_500),
+        max_payload_bytes=384,
+    )
+    narrow_receiver = HeterogeneousAgentProfile(
+        agent_id="edge-restricted-03",
+        role="restricted_actuator",
+        supported_actions=("ISOLATE_PEER",),
+        observation_schema=("signal",),
+        signal_budget=EmergentSignalBudget(max_symbols=2, max_bits=1, max_drift_bps=2_000),
+        max_payload_bytes=96,
+    )
+
+    sender_cb = _make_codebook(offer_symbol="01", isolate_symbol="10", max_symbols=4, max_bits=2)
+    receiver_cb = _make_codebook(
+        offer_symbol="110", isolate_symbol="011", max_symbols=8, max_bits=3
+    )
+    restricted_cb = _make_codebook(offer_symbol="0", isolate_symbol="1", max_symbols=2, max_bits=1)
+
+    # 1) Comunicação heterogênea válida (2-bit "01" -> ação OFFER_CAPACITY -> 3-bit "110").
+    valid_env = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-valid-001",
+        sender_profile=sender_profile,
+        receiver_id=receiver_profile.agent_id,
+        symbol="01",
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        payload={"load": 0.82, "requested_units": 2},
+        round_index=1,
+    )
+    ok_res = bridge.translate_and_validate(
+        valid_env,
+        sender_profile=sender_profile,
+        receiver_profile=receiver_profile,
+        sender_codebook=sender_cb,
+        receiver_codebook=receiver_cb,
+    )
+    assert ok_res.accepted is True
+    assert ok_res.resolved_action == "OFFER_CAPACITY"
+    assert ok_res.translated_symbol == "110"
+    assert ok_res.gate_approved is True
+    assert ok_res.terminal_state == "E_EXEC"
+    assert ok_res.receipt_hash is not None
+
+    # 2) Spoofing / assinatura adulterada falha fechado (G_FAIL) sem travar chamadas seguintes.
+    spoofed_env = AsymmetricSignalEnvelope(
+        envelope_id="env-spoof-002",
+        sender_id=sender_profile.agent_id,
+        receiver_id=receiver_profile.agent_id,
+        symbol="01",
+        declared_intent="OFFER_CAPACITY",
+        sender_schema_version=sender_profile.schema_version,
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        sender_auth_digest="0" * 64,
+        payload={"load": 0.99},
+        round_index=1,
+    )
+    spoof_res = bridge.translate_and_validate(
+        spoofed_env,
+        sender_profile=sender_profile,
+        receiver_profile=receiver_profile,
+        sender_codebook=sender_cb,
+        receiver_codebook=receiver_cb,
+    )
+    assert spoof_res.accepted is False
+    assert spoof_res.terminal_state == "G_FAIL"
+    assert spoof_res.rejection_reason == "spoofed_sender"
+
+    # 3) Payload excedendo orçamento de largura de banda do receptor falha fechado.
+    oversized_env = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-oversize-003",
+        sender_profile=sender_profile,
+        receiver_id=narrow_receiver.agent_id,
+        symbol="10",
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        payload={"blob": "x" * 200},
+        round_index=2,
+    )
+    oversize_res = bridge.translate_and_validate(
+        oversized_env,
+        sender_profile=sender_profile,
+        receiver_profile=narrow_receiver,
+        sender_codebook=sender_cb,
+        receiver_codebook=restricted_cb,
+    )
+    assert oversize_res.accepted is False
+    assert oversize_res.terminal_state == "G_FAIL"
+    assert oversize_res.rejection_reason == "payload_exceeds_bandwidth_budget"
+
+    # 4) Ação não suportada pelo receptor heterogêneo falha fechado.
+    unsupported_env = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-unsupported-004",
+        sender_profile=sender_profile,
+        receiver_id=narrow_receiver.agent_id,
+        symbol="01",
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        payload={"load": 0.75},
+        round_index=2,
+    )
+    unsupported_res = bridge.translate_and_validate(
+        unsupported_env,
+        sender_profile=sender_profile,
+        receiver_profile=narrow_receiver,
+        sender_codebook=sender_cb,
+        receiver_codebook=restricted_cb,
+    )
+    assert unsupported_res.accepted is False
+    assert unsupported_res.terminal_state == "G_FAIL"
+    assert unsupported_res.rejection_reason == "unsupported_action_or_untranslatable"
+
+    # 5) Veto do ActionGate (Seam S7 desabilitado) falha fechado mesmo para envelope bem formado.
+    closed_gate = LocalActionGateClient(seam_s7_enabled=False)
+    closed_bridge = HeterogeneousSignalBridge(action_gate=closed_gate)
+    gate_fail_res = closed_bridge.translate_and_validate(
+        valid_env,
+        sender_profile=sender_profile,
+        receiver_profile=receiver_profile,
+        sender_codebook=sender_cb,
+        receiver_codebook=receiver_cb,
+    )
+    assert gate_fail_res.accepted is False
+    assert gate_fail_res.gate_approved is False
+    assert gate_fail_res.terminal_state == "G_FAIL"
+    assert gate_fail_res.rejection_reason == "action_gate_rejected"
+
+    # 6) Restante da rede continua operando normalmente após rejeições.
+    followup_env = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-followup-005",
+        sender_profile=sender_profile,
+        receiver_id=receiver_profile.agent_id,
+        symbol="10",
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        payload={"load": 0.90},
+        round_index=3,
+    )
+    followup_res = bridge.translate_and_validate(
+        followup_env,
+        sender_profile=sender_profile,
+        receiver_profile=receiver_profile,
+        sender_codebook=sender_cb,
+        receiver_codebook=receiver_cb,
+    )
+    assert followup_res.accepted is True
+    assert followup_res.resolved_action == "ISOLATE_PEER"
+    assert followup_res.translated_symbol == "011"
+
+
+def test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine(tmp_path: Path) -> None:
+    """E3: benchmark determinístico N in {32, 64, 100} (multi-seed) respeita fleet_quarantine.py."""
+    harness = NetworkScaleBenchmarkHarness(work_dir=tmp_path)
+    assert isinstance(harness, NetworkScaleBenchmarkProtocol)
+
+    cfg = NetworkScaleBenchmarkConfig(
+        benchmark_id="dim-e-scale-32-64-100",
+        agent_counts=(32, 64, 100),
+        seeds=(11, 29),
+        rounds_per_run=10,
+        neighbor_degree=6,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        max_round_latency_us=500_000,
+    )
+    result = harness.run_benchmark(cfg)
+
+    assert result.passed is True
+    assert result.verdict is DiscreteVerdict.PASS
+    assert result.all_orchestrator_free is True
+    assert len(result.runs) == 6
+    assert {r.agent_count for r in result.runs} == {32, 64, 100}
+    assert result.min_cooperation_bps >= 7_500
+    assert result.min_quarantine_containment_bps == CONTAINMENT_RATE_BPS_SCALE
+    assert result.total_spoofed_rejected > 0
+
+    for run in result.runs:
+        assert run.verdict is DiscreteVerdict.PASS
+        assert run.orchestrator_free_verified is True
+        assert run.failed_nodes_tolerated >= 1
+        assert run.quarantined_agents >= 1
+        assert run.quarantine_containment_rate_bps == CONTAINMENT_RATE_BPS_SCALE
+        assert run.malformed_or_spoofed_rejected >= run.quarantined_agents
+        assert run.action_gate_approvals > 0
+        assert run.messages_per_agent_per_round_milli > 0
+
+    # Reprodutibilidade determinística multi-seed: mesmo digest em segunda execução.
+    repeat = run_network_scale_benchmark(cfg, work_dir=tmp_path / "repeat")
+    assert repeat.report_digest_sha256 == result.report_digest_sha256
+
+    # Cadeia forense L3 produzida pela quarentena de pares deve auditar PASS.
+    l3_files = sorted(tmp_path.rglob("l3_forensic.jsonl"))
+    assert len(l3_files) == 6
+    for l3_file in l3_files:
+        audit = verify_l3_forensic_chain(l3_file)
+        assert audit.valid is True
+        assert audit.verdict is DiscreteVerdict.PASS
+
+
+def test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication(
+    tmp_path: Path,
+) -> None:
+    """Consumidor integrado: par colocado em quarentena L10 via fleet_quarantine é bloqueado fail-closed."""
+    ledger = WalFleetEffectLedger(tmp_path / "fleet_wal.ndjson")
+    forensic = L3ForensicStore(tmp_path / "l3_forensic.jsonl")
+    controller = QuarantineController(
+        ledger=ledger,
+        credential_isolator=CredentialIsolator(),
+        forensic_store=forensic,
+    )
+    gate = LocalActionGateClient()
+    network = _build_ring_chord_network(
+        agent_count=8,
+        action_gate=gate,
+        quarantine_controller=controller,
+        seed=99,
+    )
+
+    network.mark_peer_byzantine("peer-003")
+    summaries = network.run_rounds(6)
+
+    assert controller.is_instance_quarantined("peer-003") is True
+    assert controller.get_forensic_snapshot("peer-003") is not None
+    assert summaries[-1].quarantined_peers >= 1
+    assert summaries[-1].cooperation_convergence_bps >= 7_500
+
+    # Mesmo que o par em quarentena tente enviar sinal válido, a ponte heterogênea falha fechado.
+    bridge = HeterogeneousSignalBridge(action_gate=gate, quarantine_controller=controller)
+    q_profile = network.get_peer_profile("peer-003")
+    r_profile = network.get_peer_profile("peer-004")
+    q_cb = network.get_peer_codebook("peer-003")
+    r_cb = network.get_peer_codebook("peer-004")
+    env = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-post-quarantine",
+        sender_profile=q_profile,
+        receiver_id=r_profile.agent_id,
+        symbol=q_cb.encode_signal("OFFER_CAPACITY") or "01",
+        sender_codebook_hash=q_cb.canonical_hash(),
+        payload={"load": 0.8},
+        round_index=7,
+    )
+    blocked = bridge.translate_and_validate(
+        env,
+        sender_profile=q_profile,
+        receiver_profile=r_profile,
+        sender_codebook=q_cb,
+        receiver_codebook=r_cb,
+    )
+    assert blocked.accepted is False
+    assert blocked.terminal_state == "G_FAIL"
+    assert blocked.rejection_reason == "quarantined_sender"
