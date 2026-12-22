@@ -229,6 +229,8 @@ async fn spawn_mock_ots_calendar_with_delay(
     MockOtsCalendarState,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    // Os testes locais de integração usam calendário OTS simulado em 127.0.0.1.
+    std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", "1");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
@@ -657,6 +659,8 @@ async fn spawn_hanging_ots_calendar() -> (
     HangingUpgradeOtsState,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    // Os testes locais de integração usam calendário OTS simulado em 127.0.0.1.
+    std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", "1");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");

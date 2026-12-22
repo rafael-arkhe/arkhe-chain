@@ -83,6 +83,7 @@ def _make_valid_promotion_bundle(
     shard_report_digest: str,
     mup_evidence_digest: str,
     f1_experiment_hash: str = F1_EXPERIMENT_HASH,
+    tokenizer_digest: str | None = None,
 ) -> PretrainingPromotionBundle:
     return PretrainingPromotionBundle(
         f1_experiment_hash=f1_experiment_hash,
@@ -94,6 +95,7 @@ def _make_valid_promotion_bundle(
         evidence_metrics={"ood_score": 0.84, "retention_score": 0.97, "ece": 0.03},
         shard_report_digest=shard_report_digest,
         mup_evidence_digest=mup_evidence_digest,
+        tokenizer_digest=tokenizer_digest,
         global_agi_validated=False,
     )
 
@@ -926,13 +928,66 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
     assert exc_conflict.value.invariant == MODEL_ARTIFACT_INVARIANT
     assert registry.active_model_id is None
 
+    # 4b. Sem f1_manifest: promotion_bundle.tokenizer_digest divergente ou inválido -> bloqueado fail-closed
+    for bad_bundle_tok in (_flip_hex_char(TOKENIZER_DIGEST), "0" * 64, "not-a-digest", ""):
+        bad_tok_bundle = _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            tokenizer_digest=bad_bundle_tok,
+        )
+        with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_tok:
+            registry.promote(
+                model_id,
+                promotion_bundle=bad_tok_bundle,
+                actor_id="promoter-01",
+                weights_bytes=artifact_1b.weights_bytes,
+                now=FIXED_NOW + 19,
+            )
+        assert exc_bundle_tok.value.reason == REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH
+        assert exc_bundle_tok.value.reasons == (REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,)
+        assert exc_bundle_tok.value.invariant == MODEL_ARTIFACT_INVARIANT
+        assert registry.active_model_id is None
+
+    # 4c. PretrainingPromotionGate rejeita tokenizer_digest inválido ou divergente do f1_manifest
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    invalid_tok_decision = gate.evaluate(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            tokenizer_digest="0" * 64,
+        ),
+        expected_weights_sha256=artifact_1b.weights_sha256,
+        now=FIXED_NOW + 19,
+    )
+    assert invalid_tok_decision.eligible is False
+    assert "invalid_tokenizer_digest" in invalid_tok_decision.reasons
+
+    mismatch_tok_decision = gate.evaluate(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            f1_experiment_hash=matching_f1_manifest.artifact_digest(),
+            tokenizer_digest=_flip_hex_char(TOKENIZER_DIGEST),
+        ),
+        expected_weights_sha256=artifact_1b.weights_sha256,
+        f1_manifest=matching_f1_manifest,
+        now=FIXED_NOW + 19,
+    )
+    assert mismatch_tok_decision.eligible is False
+    assert "tokenizer_digest_mismatch" in mismatch_tok_decision.reasons
+
     # 5. Controle positivo: tokenizer_digest igual a f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256 -> promovido
     matching_bundle = _make_valid_promotion_bundle(
         artifact_1b.weights_sha256,
         shard_report_digest=artifact_1b.manifest.shard_report_digest,
         mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
         f1_experiment_hash=matching_f1_manifest.artifact_digest(),
+        tokenizer_digest=TOKENIZER_DIGEST,
     )
+    assert matching_bundle.canonical_payload()["tokenizer_digest"] == TOKENIZER_DIGEST
     promo_record = registry.promote(
         model_id,
         promotion_bundle=matching_bundle,

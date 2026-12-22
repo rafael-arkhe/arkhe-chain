@@ -9,7 +9,13 @@ fail-closed lições/ensaios `confounded` ou auto-reportados e mantendo
 from __future__ import annotations
 
 import pytest
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    generate_evaluator_keypair,
+)
 from arkhe_runtime.transfer_contract import (
+    TRANSFER_ATTESTATION_SIGNATURE_DOMAIN,
     TRANSFER_CONTRACT_VERSION,
     CrossDomainTaskCase,
     CrossDomainTransferContract,
@@ -26,6 +32,7 @@ from arkhe_runtime.transfer_contract import (
     canonical_prompt_digest,
     run_paired_contrast_suite,
 )
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 BASE_PROMPT = (
     "Resolva a tarefa-alvo aplicando apenas as lições verificadas disponíveis "
@@ -353,55 +360,218 @@ def test_manual_prompt_reengineering_rejected_fail_closed() -> None:
     assert verdict_override_meta.global_agi_validated is False
 
 
+def _sign_transfer_attestation(
+    *,
+    attestation_id: str,
+    auditor_org: str,
+    verdict_digest: str,
+    private_key_hex: str,
+    pubkey_hex: str,
+    domain: bytes = TRANSFER_ATTESTATION_SIGNATURE_DOMAIN,
+) -> ExternalTransferAttestation:
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex))
+    payload = {
+        "attestation_id": attestation_id,
+        "auditor_org": auditor_org,
+        "verdict_digest": verdict_digest,
+    }
+    signature_hex = priv.sign(domain + canonical_json_bytes(payload)).hex()
+    return ExternalTransferAttestation(
+        attestation_id=attestation_id,
+        auditor_org=auditor_org,
+        auditor_pubkey_hex=pubkey_hex,
+        signature_hex=signature_hex,
+        verdict_digest=verdict_digest,
+        verified_by_external_quorum=True,
+    )
+
+
 def test_global_agi_validated_cannot_be_forged_without_external_attestation() -> None:
-    """Trava mecânica: `TransferGateVerdict` impede `global_agi_validated=True` sem atestação externa."""
+    """Trava mecânica: `TransferGateVerdict` exige Ed25519 válido em `EvaluatorKeyRegistry`."""
+    base_kwargs = {
+        "status": TransferGateStatus.APPROVED_SCOPED,
+        "passed": True,
+        "accepted_lesson_ids": ("inv-01", "dom-01"),
+        "rejected_lesson_ids": (),
+        "rejection_reasons": (),
+        "inv_mean_delta": 0.18,
+        "dom_mean_delta": 0.16,
+        "overall_mean_delta": 0.17,
+        "paired_p_value": 0.001,
+        "evaluated_trial_count": 10,
+        "prompt_reengineering_detected": False,
+        "confounded_detected": False,
+        "self_reported_detected": False,
+    }
+    approved_verdict = TransferGateVerdict(**base_kwargs, global_agi_validated=False)
+
+    trusted_priv_hex, trusted_pub_hex = generate_evaluator_keypair()
+    untrusted_priv_hex, untrusted_pub_hex = generate_evaluator_keypair()
+    revoked_priv_hex, revoked_pub_hex = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=(trusted_pub_hex,),
+        revoked_pubkeys=(revoked_pub_hex,),
+    )
+
     with pytest.raises(TransferContractError) as exc_no_attest:
         TransferGateVerdict(
-            status=TransferGateStatus.APPROVED_SCOPED,
-            passed=True,
-            accepted_lesson_ids=("inv-01", "dom-01"),
-            rejected_lesson_ids=(),
-            rejection_reasons=(),
-            inv_mean_delta=0.18,
-            dom_mean_delta=0.16,
-            overall_mean_delta=0.17,
-            paired_p_value=0.001,
-            evaluated_trial_count=10,
-            prompt_reengineering_detected=False,
-            confounded_detected=False,
-            self_reported_detected=False,
+            **base_kwargs,
             global_agi_validated=True,
             external_attestation=None,
+            external_key_registry=registry,
         )
     assert exc_no_attest.value.reason == "global_agi_validated_requires_external_verification"
 
-    # Atestação externa sem quórum ou com digest divergente também é rejeitada.
-    weak_attestation = ExternalTransferAttestation(
-        attestation_id="ext-001",
-        auditor_org="independent-audit-lab",
+    # Caso adversarial: hex arbitrário ("a"*64) + booleano auto-declarado True não forja validação.
+    forged_hex_attestation = ExternalTransferAttestation(
+        attestation_id="fake-1",
+        auditor_org="fake-org",
         signature_hex="a" * 64,
-        verdict_digest="0" * 64,
-        verified_by_external_quorum=False,
+        verdict_digest=approved_verdict.verdict_digest,
+        auditor_pubkey_hex=trusted_pub_hex,
+        verified_by_external_quorum=True,
     )
-    with pytest.raises(TransferContractError) as exc_weak:
+    assert forged_hex_attestation.is_valid_for(approved_verdict.verdict_digest) is False
+    assert (
+        forged_hex_attestation.verify_with_registry(approved_verdict.verdict_digest, registry)
+        is False
+    )
+    with pytest.raises(TransferContractError) as exc_forged_no_reg:
         TransferGateVerdict(
-            status=TransferGateStatus.APPROVED_SCOPED,
-            passed=True,
-            accepted_lesson_ids=("inv-01", "dom-01"),
-            rejected_lesson_ids=(),
-            rejection_reasons=(),
-            inv_mean_delta=0.18,
-            dom_mean_delta=0.16,
-            overall_mean_delta=0.17,
-            paired_p_value=0.001,
-            evaluated_trial_count=10,
-            prompt_reengineering_detected=False,
-            confounded_detected=False,
-            self_reported_detected=False,
+            **base_kwargs,
             global_agi_validated=True,
-            external_attestation=weak_attestation,
+            external_attestation=forged_hex_attestation,
         )
-    assert exc_weak.value.reason == "global_agi_validated_requires_external_verification"
+    assert exc_forged_no_reg.value.reason == "global_agi_validated_requires_external_verification"
+
+    with pytest.raises(TransferContractError) as exc_forged_with_reg:
+        TransferGateVerdict(
+            **base_kwargs,
+            global_agi_validated=True,
+            external_attestation=forged_hex_attestation,
+            external_key_registry=registry,
+        )
+    assert exc_forged_with_reg.value.reason == "global_agi_validated_requires_external_verification"
+
+    # Hex arbitrário de 128 chars com chave confiável também é rejeitado.
+    forged_128_attestation = ExternalTransferAttestation(
+        attestation_id="fake-128",
+        auditor_org="fake-org",
+        auditor_pubkey_hex=trusted_pub_hex,
+        signature_hex="a" * 128,
+        verdict_digest=approved_verdict.verdict_digest,
+        verified_by_external_quorum=True,
+    )
+    with pytest.raises(TransferContractError) as exc_forged_128:
+        TransferGateVerdict(
+            **base_kwargs,
+            global_agi_validated=True,
+            external_attestation=forged_128_attestation,
+            external_key_registry=registry,
+        )
+    assert exc_forged_128.value.reason == "global_agi_validated_requires_external_verification"
+
+    # Chave Ed25519 não registrada no EvaluatorKeyRegistry é rejeitada.
+    untrusted_attestation = _sign_transfer_attestation(
+        attestation_id="ext-untrusted-01",
+        auditor_org="untrusted-lab",
+        verdict_digest=approved_verdict.verdict_digest,
+        private_key_hex=untrusted_priv_hex,
+        pubkey_hex=untrusted_pub_hex,
+    )
+    with pytest.raises(TransferContractError) as exc_untrusted:
+        TransferGateVerdict(
+            **base_kwargs,
+            global_agi_validated=True,
+            external_attestation=untrusted_attestation,
+            external_key_registry=registry,
+        )
+    assert exc_untrusted.value.reason == "global_agi_validated_requires_external_verification"
+
+    # Chave Ed25519 revogada no EvaluatorKeyRegistry é rejeitada.
+    revoked_attestation = _sign_transfer_attestation(
+        attestation_id="ext-revoked-01",
+        auditor_org="revoked-lab",
+        verdict_digest=approved_verdict.verdict_digest,
+        private_key_hex=revoked_priv_hex,
+        pubkey_hex=revoked_pub_hex,
+    )
+    with pytest.raises(TransferContractError) as exc_revoked:
+        TransferGateVerdict(
+            **base_kwargs,
+            global_agi_validated=True,
+            external_attestation=revoked_attestation,
+            external_key_registry=registry,
+        )
+    assert exc_revoked.value.reason == "global_agi_validated_requires_external_verification"
+
+    # Assinatura Ed25519 válida sobre separador de domínio incorreto é rejeitada.
+    wrong_domain_attestation = _sign_transfer_attestation(
+        attestation_id="ext-wrong-domain-01",
+        auditor_org="independent-audit-lab",
+        verdict_digest=approved_verdict.verdict_digest,
+        private_key_hex=trusted_priv_hex,
+        pubkey_hex=trusted_pub_hex,
+        domain=b"ARKHE:WRONG:DOMAIN:v1\x00",
+    )
+    with pytest.raises(TransferContractError) as exc_wrong_domain:
+        TransferGateVerdict(
+            **base_kwargs,
+            global_agi_validated=True,
+            external_attestation=wrong_domain_attestation,
+            external_key_registry=registry,
+        )
+    assert exc_wrong_domain.value.reason == "global_agi_validated_requires_external_verification"
+
+    # Caso positivo: assinatura Ed25519 válida verificada contra EvaluatorKeyRegistry confiável.
+    valid_attestation = _sign_transfer_attestation(
+        attestation_id="ext-valid-01",
+        auditor_org="independent-audit-lab",
+        verdict_digest=approved_verdict.verdict_digest,
+        private_key_hex=trusted_priv_hex,
+        pubkey_hex=trusted_pub_hex,
+    )
+    # Sem passar o key_registry, ainda falha fechado.
+    assert valid_attestation.is_valid_for(approved_verdict.verdict_digest) is False
+    with pytest.raises(TransferContractError) as exc_missing_reg:
+        TransferGateVerdict(
+            **base_kwargs,
+            global_agi_validated=True,
+            external_attestation=valid_attestation,
+        )
+    assert exc_missing_reg.value.reason == "global_agi_validated_requires_external_verification"
+
+    # Assinatura adulterada (flip no último byte) é rejeitada.
+    tampered_last = "0" if valid_attestation.signature_hex[-1] != "0" else "1"
+    tampered_attestation = ExternalTransferAttestation(
+        attestation_id=valid_attestation.attestation_id,
+        auditor_org=valid_attestation.auditor_org,
+        auditor_pubkey_hex=valid_attestation.auditor_pubkey_hex,
+        signature_hex=valid_attestation.signature_hex[:-1] + tampered_last,
+        verdict_digest=valid_attestation.verdict_digest,
+        verified_by_external_quorum=True,
+    )
+    with pytest.raises(TransferContractError) as exc_tampered:
+        TransferGateVerdict(
+            **base_kwargs,
+            global_agi_validated=True,
+            external_attestation=tampered_attestation,
+            external_key_registry=registry,
+        )
+    assert exc_tampered.value.reason == "global_agi_validated_requires_external_verification"
+
+    # Com assinatura Ed25519 válida e chave confiável no EvaluatorKeyRegistry, promove corretamente.
+    assert valid_attestation.verify_with_registry(approved_verdict.verdict_digest, registry) is True
+    assert valid_attestation.is_valid_for(approved_verdict.verdict_digest, registry) is True
+    validated_verdict = TransferGateVerdict(
+        **base_kwargs,
+        global_agi_validated=True,
+        external_attestation=valid_attestation,
+        external_key_registry=registry,
+    )
+    assert validated_verdict.global_agi_validated is True
+    assert validated_verdict.external_attestation == valid_attestation
+    assert validated_verdict.verdict_digest == approved_verdict.verdict_digest
 
     # Tentativa de forjar veredito aprovado com flag confounded=True falha no construtor.
     with pytest.raises(TransferContractError) as exc_forged:

@@ -23,6 +23,7 @@ worker:
 
 headGroupSpec:
   serviceType: ClusterIP
+  allowUnsafeExternalExposure: false
   rayStartParams:
     dashboard-host: "0.0.0.0"
   resources:
@@ -34,6 +35,25 @@ headGroupSpec:
       memory: "4Gi"
   nodeSelector: {}
   tolerations: []
+
+# Política de rede fail-closed alinhada a arkhe-service (default-deny + allow-explicit).
+networkPolicy:
+  enabled: true
+  allowUnsafeDisable: false
+  defaultDeny: true
+  ingress:
+    allowIntraRelease: true
+    authorizedNamespaceSelector: {}
+    authorizedPodSelector: {}
+    extraRules: []
+  egress:
+    allowIntraRelease: true
+    allowDns: true
+    dnsNamespaceSelector:
+      kubernetes.io/metadata.name: kube-system
+    dnsPodSelector:
+      k8s-app: kube-dns
+    extraRules: []
 
 workerGroupSpecs:
   - groupName: gpu-workers

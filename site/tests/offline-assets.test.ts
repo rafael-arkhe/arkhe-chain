@@ -77,8 +77,12 @@ test('site/index.html declares a strict offline Content-Security-Policy meta tag
 
   const directives = parseCsp(csp);
   assert.deepEqual(directives.get('default-src'), ["'self'"]);
+  assert.deepEqual(directives.get('script-src'), ["'self'"]);
+  assert.deepEqual(directives.get('script-src-attr'), ["'none'"]);
   assert.deepEqual(directives.get('font-src'), ["'self'"]);
   assert.deepEqual(directives.get('style-src'), ["'self'", "'unsafe-inline'"]);
   assert.deepEqual(directives.get('img-src'), ["'self'", 'data:']);
   assert.deepEqual(directives.get('connect-src'), ["'self'"]);
+  assert.deepEqual(directives.get('base-uri'), ["'none'"]);
+  assert.deepEqual(directives.get('object-src'), ["'none'"]);
 });

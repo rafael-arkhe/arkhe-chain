@@ -52,3 +52,13 @@ default = false
 type = "bool"
 prompt = "Registrar automaticamente o crate em architecture-registry.toml?"
 default = true
+
+[placeholders.enable_proptest]
+type = "bool"
+prompt = "Habilitar dependência opcional de testes baseados em propriedades (proptest)?"
+default = false
+
+[placeholders.enable_fuzz]
+type = "bool"
+prompt = "Habilitar configuração opcional de fuzzing (cargo-fuzz / libFuzzer)?"
+default = false

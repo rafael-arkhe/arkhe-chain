@@ -7,7 +7,7 @@ Criptografia/JCS compartilhadas ficam em `arkhe-kya-primitives`. Os relatos
 abaixo sobre o caminho anterior preservam o histórico da implementação.
 
 Os quatro gates pedidos de bit 0/bit 1/indisponibilidade/staleness foram
-[reproduzidos com saídas e hashes registados](../../docs/evidence/2026-10-23-kya-status-gates/README.md).
+[reproduzidos com saídas e hashes registrados](../../docs/evidence/2026-10-23-kya-status-gates/README.md).
 O estado dos restantes pilares está em [PILLAR-GATES.md](PILLAR-GATES.md).
 
 Implementado em `src/status.rs`: perfil `arkhe-kya-status-local@1`, somente
@@ -23,14 +23,14 @@ cadastrais. Nenhum serviço KYA Brasil foi integrado.
 `status.rs` agora expõe `check_status(&StatusEnvelope, &StatusTrust)` sem
 referências aos tipos `Passport`, `Context`, mandato, modelo ou prova MMR.
 O digest esperado é uma entrada independente. O nome de wire
-`passport_digest` fica preservado; o núcleo não interpreta o seu artefacto.
+`passport_digest` fica preservado; o núcleo não interpreta o seu artefato.
 Não foi criado nem ligado um schema `AgentPassport` agregado.
 
 O adaptador já existente que verifica o recibo KYA e depois o status passou
 para `status_composition.rs`, separado do núcleo. O nome do export WASM foi
 preservado; consumidores Rust desse adaptador usam agora
 `status_composition::verify_with_status` e `status_composition::passport_digest`.
-Esta compatibilidade não decide contêiner versus dois artefactos de produto.
+Esta compatibilidade não decide contêiner versus dois artefatos de produto.
 
 `StatusTrust` fixa issuer, digest, propósito, relógio, piso de sequência e
 `max_snapshot_age_seconds` (1–3600). A idade é calculada desde o **valid_from
@@ -52,7 +52,7 @@ A decisão de integração de principal está no
 `PassportStatus` inclui `profile`, `label`, `issuer`, `passport_digest`,
 `status_list_credential`, `status_list_index`, `status_purpose`. O principal
 assina essa associação. O digest é BLAKE3 da folha KYA completa já assinada,
-incluindo domínio, mandato, registo e assinaturas, mas não o caminho MMR.
+incluindo domínio, mandato, registro e assinaturas, mas não o caminho MMR.
 Trocar passaporte, índice, lista ou propósito sem reassinatura é rejeitado.
 É um sidecar: não modifica nem entra retroativamente na root do passaporte.
 
@@ -106,7 +106,7 @@ o estado for requisito. As duas composições ainda não têm um endpoint unific
 - Entrada status: 100.000 bytes; comprimido: 64 KiB; saída GZIP: 1 MiB.
 - Mínimo descomprimido: 16 KiB; índice dentro dos bits disponíveis.
 - Um membro GZIP, sem trailing data; CRC/truncamento inválidos falham.
-- Base64url canónica, sem padding, multibase `u` obrigatório.
+- Base64url canônica, sem padding, multibase `u` obrigatório.
 - Validade de até uma hora, rejeição de lista futura, expiração em
   `now == valid_until`. É política local, não uma regra imposta pela W3C.
 - Tempos seguros para JavaScript; sequência u32 e propósito tipado.
@@ -129,7 +129,7 @@ do `pkg` com wasm-bindgen, executam também estes novos testes e casos de parida
 Audit do lockfile Rust: 75 dependências, zero vulnerabilidades e avisos, base
 de 1351 advisories, commit `84d943a6deeb8cc6c6f632531aaf4f1c62275239`.
 Não é auditoria externa nem das dependências Node Sigstore.
-Os 101 ficheiros do manifest E02 continuam iguais.
+Os 101 arquivos do manifest E02 continuam iguais.
 
 ## Maturidade: referência externa, implementação, evidência
 

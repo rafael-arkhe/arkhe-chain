@@ -44,7 +44,7 @@ import { PipelineService } from '../services/pipeline.service';
           (click)="selectedStage.set(1)"
           (keydown)="onStageKeydown($event, 1)"
           class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
-          [class]="selectedStage() === 1 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
+          [class]="selectedStage() === 1 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'melodic-control-border bg-slate-950/60 text-slate-400'"
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">STG 1</span>
@@ -65,7 +65,7 @@ import { PipelineService } from '../services/pipeline.service';
           (click)="selectedStage.set(2)"
           (keydown)="onStageKeydown($event, 2)"
           class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
-          [class]="selectedStage() === 2 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
+          [class]="selectedStage() === 2 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'melodic-control-border bg-slate-950/60 text-slate-400'"
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 2</span>
@@ -86,7 +86,7 @@ import { PipelineService } from '../services/pipeline.service';
           (click)="selectedStage.set(3)"
           (keydown)="onStageKeydown($event, 3)"
           class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
-          [class]="selectedStage() === 3 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
+          [class]="selectedStage() === 3 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'melodic-control-border bg-slate-950/60 text-slate-400'"
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 3</span>
@@ -107,7 +107,7 @@ import { PipelineService } from '../services/pipeline.service';
           (click)="selectedStage.set(4)"
           (keydown)="onStageKeydown($event, 4)"
           class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
-          [class]="selectedStage() === 4 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
+          [class]="selectedStage() === 4 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'melodic-control-border bg-slate-950/60 text-slate-400'"
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 4</span>
@@ -128,7 +128,7 @@ import { PipelineService } from '../services/pipeline.service';
           (click)="selectedStage.set(45)"
           (keydown)="onStageKeydown($event, 45)"
           class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
-          [class]="selectedStage() === 45 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
+          [class]="selectedStage() === 45 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'melodic-control-border bg-slate-950/60 text-slate-400'"
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 4b</span>
@@ -151,7 +151,7 @@ import { PipelineService } from '../services/pipeline.service';
           (click)="selectedStage.set(5)"
           (keydown)="onStageKeydown($event, 5)"
           class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
-          [class]="selectedStage() === 5 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
+          [class]="selectedStage() === 5 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'melodic-control-border bg-slate-950/60 text-slate-400'"
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 5</span>

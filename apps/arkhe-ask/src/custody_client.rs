@@ -60,9 +60,7 @@ impl HttpCustodyClient {
         if bearer_token.is_empty() {
             return Err("ARKHE_CUSTODY_TOKEN must not be empty".into());
         }
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
+        let client = crate::build_egress_client(timeout)
             .map_err(|e| format!("failed to construct custody HTTP client: {e}"))?;
         Ok(Self {
             base_url,
