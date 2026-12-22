@@ -9,6 +9,11 @@ description = "Deterministic zkVM guest program verifying ML-DSA-65 StreamingSet
 name = "arkhe-zkvm-guest"
 path = "src/main.rs"
 test = false
+required-features = ["sp1-guest"]
+
+[features]
+default = []
+sp1-guest = ["dep:sp1-zkvm"]
 
 [dependencies]
 blake3 = "1.5"
@@ -16,7 +21,7 @@ ciborium = "0.2"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["alloc"] }
 arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "90beb63a0c843be5e8375bbaa1d5537535155192", default-features = false, features = ["verify-only", "ml-dsa-65"] }
 serde = { version = "1.0", features = ["derive"] }
-sp1-zkvm = "5.2.4"
+sp1-zkvm = { version = "5.2.4", optional = true }
 thiserror = "2.0"
 
 [target.'cfg(target_os = "zkvm")'.dependencies]
