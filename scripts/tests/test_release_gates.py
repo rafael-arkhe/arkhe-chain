@@ -34,6 +34,8 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.SALESFORCE_IMPLEMENTATION_REL,
         rg.ONPREM_PROFILE_REL,
         rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
+        rg.RELEASE_TRAIN_WORKFLOW_REL,
+        rg.SALESFORCE_PROMOTE_WORKFLOW_REL,
         rg.WINDOWS_RELEASE_WORKFLOW_REL,
         ".github/workflows/reusable-windows-build-and-sign.yml",
         rg.WINDOWS_MSI_WORKFLOW_REL,
@@ -759,6 +761,46 @@ class ReleaseGatesTests(unittest.TestCase):
             manifest_closed = rg.build_release_gate_manifest(repo)
             self.assertEqual(manifest_closed["gates"]["M1"]["overall_status"], "CLOSED")
             self.assertEqual(manifest_closed["gates"]["M4"]["overall_status"], "CLOSED")
+
+    def test_release_workflows_call_reusable_release_train_gate(self) -> None:
+        errors = rg.check_reusable_release_train_gate_contract(ROOT)
+        self.assertEqual(errors, [], msg=errors)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Removing workflow_call from release-train-gate.yml must fail closed
+            repo_no_call = _copy_minimal_repo(Path(td) / "no-call")
+            gate_path = repo_no_call / rg.RELEASE_TRAIN_WORKFLOW_REL
+            gate_path.write_text(
+                gate_path.read_text(encoding="utf-8").replace(
+                    "workflow_call:", "workflow_disabled:"
+                ),
+                encoding="utf-8",
+            )
+            no_call_errors = rg.check_reusable_release_train_gate_contract(repo_no_call)
+            self.assertTrue(
+                any("workflow_call" in err for err in no_call_errors),
+                msg=no_call_errors,
+            )
+
+            # Removing release-train-gate from needs in each caller workflow must fail closed
+            for wf_rel in (
+                rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
+                rg.WINDOWS_RELEASE_WORKFLOW_REL,
+                rg.SALESFORCE_PROMOTE_WORKFLOW_REL,
+            ):
+                repo_mut = _copy_minimal_repo(Path(td) / Path(wf_rel).stem)
+                wf_path = repo_mut / wf_rel
+                mutated = re.sub(
+                    r"(needs:\s*\[[^\]]*?)(?:,\s*)?release-train-gate(?:\s*,)?",
+                    r"\1",
+                    wf_path.read_text(encoding="utf-8"),
+                )
+                wf_path.write_text(mutated, encoding="utf-8")
+                mut_errors = rg.check_reusable_release_train_gate_contract(repo_mut)
+                self.assertTrue(
+                    any(wf_rel in err and "needs" in err for err in mut_errors),
+                    msg=f"Expected failure when removing release-train-gate from needs in {wf_rel}, got {mut_errors}",
+                )
 
 
 if __name__ == "__main__":

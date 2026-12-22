@@ -78,6 +78,30 @@ STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{1
 ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
 PINNED_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
 WINDOWS_REUSABLE_WORKFLOW_REL = ".github/workflows/reusable-windows-build-and-sign.yml"
+SALESFORCE_PROMOTE_WORKFLOW_REL = ".github/workflows/salesforce-promote.yml"
+REUSABLE_RELEASE_TRAIN_GATE_USES = "./.github/workflows/release-train-gate.yml"
+RELEASE_TRAIN_GATE_JOB_ID = "release-train-gate"
+RELEASE_TRAIN_ALLOWED_TIERS: tuple[str, ...] = ("technical_preview", "commercial_ga")
+RELEASE_TRAIN_CALLER_CONTRACT: dict[str, dict[str, Any]] = {
+    ARKHE_VERIFY_RELEASE_WORKFLOW_REL: {
+        "gate_job": RELEASE_TRAIN_GATE_JOB_ID,
+        "expected_tier": "technical_preview",
+        "dependent_job": "publish-release",
+        "require_production_condition": False,
+    },
+    WINDOWS_RELEASE_WORKFLOW_REL: {
+        "gate_job": RELEASE_TRAIN_GATE_JOB_ID,
+        "expected_tier": "commercial_ga",
+        "dependent_job": "publish-release",
+        "require_production_condition": False,
+    },
+    SALESFORCE_PROMOTE_WORKFLOW_REL: {
+        "gate_job": RELEASE_TRAIN_GATE_JOB_ID,
+        "expected_tier": "commercial_ga",
+        "dependent_job": "promote",
+        "require_production_condition": True,
+    },
+}
 PODMAN_CONTAINMENT_WORKFLOW_REL = ".github/workflows/podman-containment-verify.yml"
 PODMAN_PREPARE_SCRIPT_REL = "scripts/prepare_unified_runner.py"
 PODMAN_VERIFIER_SCRIPT_REL = "scripts/containment_verifier.py"
@@ -1490,6 +1514,145 @@ def format_manifest_json(manifest: dict[str, Any]) -> str:
     return json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
 
 
+def _load_workflow_yaml(path: Path) -> dict[str, Any]:
+    """Carrega um workflow GitHub Actions via PyYAML ou fallback stdlib."""
+    import check_workflow_permissions as cwp  # noqa: PLC0415
+
+    parsed = cwp._load_yaml_document(path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Workflow YAML raiz inválido em {path}: esperado mapeamento.")
+    return parsed
+
+
+def _normalize_job_needs(raw_needs: Any) -> list[str]:
+    if isinstance(raw_needs, str):
+        cleaned = raw_needs.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw_needs, list):
+        return [str(item).strip() for item in raw_needs if str(item).strip()]
+    return []
+
+
+def check_reusable_release_train_gate_contract(root: Path = DEFAULT_ROOT) -> list[str]:
+    """Valida o contrato `workflow_call` de `release-train-gate.yml` e seus workflows chamadores."""
+    errors: list[str] = []
+
+    gate_path = root / RELEASE_TRAIN_WORKFLOW_REL
+    if not gate_path.is_file():
+        return [f"Workflow obrigatório do portão ausente: {RELEASE_TRAIN_WORKFLOW_REL}"]
+
+    gate_text = gate_path.read_text(encoding="utf-8")
+    try:
+        gate_doc = _load_workflow_yaml(gate_path)
+    except Exception as exc:
+        return [f"Falha ao analisar YAML de {RELEASE_TRAIN_WORKFLOW_REL}: {exc}"]
+
+    on_block = gate_doc.get("on")
+    if on_block is None:
+        on_block = gate_doc.get(True)
+
+    workflow_call = on_block.get("workflow_call") if isinstance(on_block, dict) else None
+    if not isinstance(workflow_call, dict):
+        errors.append(
+            f"{RELEASE_TRAIN_WORKFLOW_REL} deve expor o gatilho `workflow_call` com inputs `tier` e `tag`."
+        )
+    else:
+        call_inputs = workflow_call.get("inputs")
+        if not isinstance(call_inputs, dict):
+            errors.append(
+                f"{RELEASE_TRAIN_WORKFLOW_REL} deve declarar `workflow_call.inputs` contendo `tier` e `tag`."
+            )
+        else:
+            for required_input in ("tier", "tag"):
+                if required_input not in call_inputs:
+                    errors.append(
+                        f"{RELEASE_TRAIN_WORKFLOW_REL} deve declarar `workflow_call.inputs.{required_input}`."
+                    )
+
+    if "scripts/check_release_gates.py --check" not in gate_text:
+        errors.append(
+            f"{RELEASE_TRAIN_WORKFLOW_REL} deve executar `scripts/check_release_gates.py --check`."
+        )
+    if (
+        "scripts/verify_release_evidence.py" not in gate_text
+        or "--evaluate-release-train" not in gate_text
+        or "--tier" not in gate_text
+    ):
+        errors.append(
+            f"{RELEASE_TRAIN_WORKFLOW_REL} deve executar `scripts/verify_release_evidence.py --evaluate-release-train --tier ...`."
+        )
+
+    for rel_path, spec in RELEASE_TRAIN_CALLER_CONTRACT.items():
+        wf_path = root / rel_path
+        if not wf_path.is_file():
+            errors.append(f"Workflow chamador obrigatório ausente: {rel_path}")
+            continue
+        try:
+            wf_doc = _load_workflow_yaml(wf_path)
+        except Exception as exc:
+            errors.append(f"Falha ao analisar YAML de {rel_path}: {exc}")
+            continue
+
+        jobs = wf_doc.get("jobs")
+        if not isinstance(jobs, dict):
+            errors.append(f"{rel_path} não declara bloco `jobs` válido.")
+            continue
+
+        gate_job_id = str(spec["gate_job"])
+        expected_tier = str(spec["expected_tier"])
+        dependent_job_id = str(spec["dependent_job"])
+        require_prod_cond = bool(spec["require_production_condition"])
+
+        gate_job = jobs.get(gate_job_id)
+        if not isinstance(gate_job, dict):
+            errors.append(
+                f"{rel_path} deve declarar o job `{gate_job_id}` chamando `{REUSABLE_RELEASE_TRAIN_GATE_USES}`."
+            )
+        else:
+            uses_val = str(gate_job.get("uses", "")).strip()
+            if uses_val != REUSABLE_RELEASE_TRAIN_GATE_USES:
+                errors.append(
+                    f"{rel_path} job `{gate_job_id}` deve usar `{REUSABLE_RELEASE_TRAIN_GATE_USES}`, obtido {uses_val!r}."
+                )
+            with_block = gate_job.get("with")
+            tier_val = (
+                str(with_block.get("tier", "")).strip() if isinstance(with_block, dict) else ""
+            )
+            if tier_val != expected_tier:
+                errors.append(
+                    f"{rel_path} job `{gate_job_id}` deve passar `with.tier: {expected_tier}`, obtido {tier_val!r}."
+                )
+            if require_prod_cond:
+                cond = str(gate_job.get("if", ""))
+                if (
+                    "inputs.environment == 'production'" not in cond
+                    and 'inputs.environment == "production"' not in cond
+                ):
+                    errors.append(
+                        f"{rel_path} job `{gate_job_id}` deve ser condicional a `inputs.environment == 'production'`."
+                    )
+
+        dep_job = jobs.get(dependent_job_id)
+        if not isinstance(dep_job, dict):
+            errors.append(f"{rel_path} deve declarar o job `{dependent_job_id}`.")
+        else:
+            dep_needs = _normalize_job_needs(dep_job.get("needs"))
+            if gate_job_id not in dep_needs:
+                errors.append(
+                    f"{rel_path} job `{dependent_job_id}` deve listar `{gate_job_id}` em `needs` (atual: {dep_needs!r})."
+                )
+            if require_prod_cond:
+                dep_cond = str(dep_job.get("if", ""))
+                if f"needs.{gate_job_id}.result == 'success'" not in dep_cond and (
+                    f'needs.{gate_job_id}.result == "success"' not in dep_cond
+                ):
+                    errors.append(
+                        f"{rel_path} job `{dependent_job_id}` deve exigir `needs.{gate_job_id}.result == 'success'` para promoção em `production`."
+                    )
+
+    return errors
+
+
 def run_all_checks(
     root: Path = DEFAULT_ROOT, *, base_ref: str | None = None
 ) -> tuple[dict[str, Any], list[str]]:
@@ -1498,6 +1661,7 @@ def run_all_checks(
     errors.extend(check_manifest_file_drift(root, manifest))
     errors.extend(check_status_md_drift(root, manifest))
     errors.extend(check_onprem_profile_drift(root, manifest))
+    errors.extend(check_reusable_release_train_gate_contract(root))
     if base_ref:
         errors.extend(check_git_status_freshness(root, base_ref))
     return manifest, errors
