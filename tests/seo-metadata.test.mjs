@@ -89,6 +89,28 @@ test('contrato .lighthouserc.json declara budgets estritos de CWV e SEO', () => 
   assert.ok(seoOpts?.minScore >= 0.9, 'categories:seo deve ser >= 0.9');
 });
 
+test('package.json e Makefile (validate) acoplam node --test tests/seo-metadata.test.mjs', () => {
+  const pkgPath = path.join(ROOT_DIR, 'package.json');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const scripts = pkg?.scripts ?? {};
+
+  assert.equal(
+    scripts['test:seo'],
+    'node --test tests/seo-metadata.test.mjs',
+    'package.json deve declarar scripts["test:seo"] = "node --test tests/seo-metadata.test.mjs"',
+  );
+
+  const makefilePath = path.join(ROOT_DIR, 'Makefile');
+  const makefile = readFileSync(makefilePath, 'utf8');
+  const validateMatch = makefile.match(/^validate:[^\r\n]*\r?\n((?:\t[^\r\n]*(?:\r?\n|$))*)/m);
+  assert.ok(validateMatch, 'Makefile deve declarar alvo validate');
+  assert.match(
+    validateMatch[1],
+    /\bnode --test tests\/seo-metadata\.test\.mjs\b/,
+    'Makefile alvo validate deve executar node --test tests/seo-metadata.test.mjs',
+  );
+});
+
 test('site/ declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
   const siteDir = path.join(ROOT_DIR, 'site');
   const robotsPath = path.join(siteDir, 'public', 'robots.txt');
