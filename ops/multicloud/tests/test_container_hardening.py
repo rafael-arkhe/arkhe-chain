@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -15,8 +16,22 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 COMPOSE_FILE = ROOT / "docker-compose.yml"
 MLOPS_COMPOSE_FILE = ROOT / "ops" / "mlops" / "docker-compose.yml"
+RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
-MIN_RUST_VERSION = (1, 99, 1)
+
+def _load_min_rust_version(toolchain_path: Path = RUST_TOOLCHAIN_FILE) -> tuple[int, int, int]:
+    """Lê a versão mínima canônica do Rust a partir de rust-toolchain.toml."""
+    data = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+    channel = str(data.get("toolchain", {}).get("channel", "")).strip()
+    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", channel)
+    if not match:
+        raise ValueError(
+            f"Canal Rust inválido em {toolchain_path}: esperado semver (encontrado: {channel!r})."
+        )
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+MIN_RUST_VERSION = _load_min_rust_version()
 
 NONROOT_DOCKERFILES = (
     "ops/runtime/Dockerfile",
@@ -26,6 +41,9 @@ NONROOT_DOCKERFILES = (
     "deploy/federation/Dockerfile.arkhe-runtime",
     "testnet/docker/Dockerfile",
     "packaging/core/deploy/Dockerfile",
+    "apps/arkhe-ask/Dockerfile",
+    "apps/arkhe-intra/Dockerfile",
+    "python/packages/quadratic-agi/Dockerfile",
 )
 
 
@@ -240,6 +258,20 @@ class ContainerHardeningTests(unittest.TestCase):
                         r"\bcargo\s+build\b[^\n]*--locked\b",
                         f"{rel_path} executa cargo build sem --locked: {cmd}",
                     )
+
+    def test_dockerfiles_use_lf_line_endings(self) -> None:
+        for rel_path in NONROOT_DOCKERFILES:
+            with self.subTest(dockerfile=rel_path):
+                df_path = ROOT / rel_path
+                self.assertTrue(
+                    df_path.is_file(), f"Dockerfile esperado não encontrado: {rel_path}"
+                )
+                raw_bytes = df_path.read_bytes()
+                self.assertNotIn(
+                    b"\r\n",
+                    raw_bytes,
+                    f"{rel_path} deve usar finais de linha LF (sem CRLF).",
+                )
 
     def test_docker_compose_config_validates_when_docker_available(self) -> None:
         docker = shutil.which("docker")
