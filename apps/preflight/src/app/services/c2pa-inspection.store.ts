@@ -169,11 +169,24 @@ export class C2paInspectionStore {
   async probeBackendStatus(options?: {forceRefresh?: boolean}): Promise<void> {
     if (typeof window === 'undefined' || typeof fetch !== 'function') return;
 
+    const forceRefresh = Boolean(options?.forceRefresh);
     this.isProbingStatus.set(true);
     try {
-      const url = options?.forceRefresh ? '/api/c2pa/status?refresh=1' : '/api/c2pa/status';
+      const url = forceRefresh ? '/api/c2pa/status?refresh=1' : '/api/c2pa/status';
       const response = await fetch(url);
       if (!response.ok) {
+        const failure = resolveProbeFailureState(response.status, forceRefresh);
+        if (failure) {
+          this.applyProbeFailureState(failure);
+        }
+        return;
+      }
+      const contentType = response.headers?.get('content-type')?.toLowerCase() ?? '';
+      if (!contentType.includes('application/json') && !contentType.includes('+json')) {
+        const failure = resolveProbeFailureState(null, forceRefresh);
+        if (failure) {
+          this.applyProbeFailureState(failure);
+        }
         return;
       }
       const data = (await response.json()) as Partial<C2paStatusResponse>;
@@ -196,7 +209,11 @@ export class C2paInspectionStore {
               : 'Instale o verificador canônico com `pip install encypher-c2pa` (ou instale `c2patool` no PATH) e reinicie o servidor local.'),
       );
     } catch {
-      // Preserve offline SHA-256 and MMR workflow when backend is unreachable
+      // Preserve silent boot when forceRefresh is false; report failure on manual recheck
+      const failure = resolveProbeFailureState(null, forceRefresh);
+      if (failure) {
+        this.applyProbeFailureState(failure);
+      }
     } finally {
       this.isProbingStatus.set(false);
     }
@@ -527,6 +544,14 @@ export class C2paInspectionStore {
 
   clearIntakeMessages(): void {
     this.intakeMessages.set([]);
+  }
+
+  private applyProbeFailureState(failure: ProbeFailureState): void {
+    this.c2paBackendAvailable.set(failure.available);
+    this.c2paVerifierName.set(failure.verifier);
+    this.c2paInstalledVersion.set(failure.installedVersion);
+    this.c2paBackendMessage.set(failure.message);
+    this.c2paBackendRemediation.set(failure.remediation);
   }
 
   private abortTarget(target: 'A' | 'B'): void {
