@@ -1,6 +1,7 @@
 //! Monitoramento de saúde do `omninode` com `arkhe-health`, `HeartbeatLease`
 //! e servidor HTTP administrativo em loopback (`/healthz` e `/readyz`).
 
+use crate::admission::ReputationStakeAdmissionPolicy;
 use crate::server::OmniNodeServer;
 use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
@@ -42,11 +43,29 @@ impl Drop for AcceptLoopExitGuard {
 impl OmniNodeHealthMonitor {
     /// Cria o monitor de saúde com a janela padrão de batimento (`15s`).
     pub fn new(server: &OmniNodeServer) -> Self {
-        Self::with_heartbeat_max_age(server, DEFAULT_HEARTBEAT_MAX_AGE)
+        Self::build(server, DEFAULT_HEARTBEAT_MAX_AGE, None)
+    }
+
+    /// Cria o monitor de saúde opcionalmente exigindo snapshot anti-Sybil pronto em `/readyz`.
+    pub fn with_admission_snapshot_check(
+        server: &OmniNodeServer,
+        policy: Arc<ReputationStakeAdmissionPolicy>,
+        require_snapshot: bool,
+    ) -> Self {
+        let required_policy = require_snapshot.then_some(policy);
+        Self::build(server, DEFAULT_HEARTBEAT_MAX_AGE, required_policy)
     }
 
     /// Cria o monitor de saúde com uma janela customizada de expiração do lease de batimento.
     pub fn with_heartbeat_max_age(server: &OmniNodeServer, max_age: Duration) -> Self {
+        Self::build(server, max_age, None)
+    }
+
+    fn build(
+        server: &OmniNodeServer,
+        max_age: Duration,
+        required_admission_policy: Option<Arc<ReputationStakeAdmissionPolicy>>,
+    ) -> Self {
         let listener_ready = Arc::new(AtomicBool::new(false));
         let accept_loop_lease = HeartbeatLease::new_pending(max_age);
         let heartbeat_interval = (max_age / 3).max(Duration::from_millis(10));
@@ -55,32 +74,38 @@ impl OmniNodeHealthMonitor {
         let storage = server.storage.clone();
         let router_server = server.clone();
 
-        let registry = Arc::new(
-            HealthRegistry::new("omninode")
-                .with_check(SyncHealthCheck::new("listener", move || {
-                    listener_flag.load(Ordering::SeqCst)
-                }))
-                .with_check(HeartbeatCheck::new(
-                    "accept_loop",
-                    Arc::clone(&accept_loop_lease),
-                ))
-                .with_check(AsyncHealthCheck::new("chunk_storage", move || {
-                    let storage = storage.clone();
-                    async move {
-                        let healthy = tokio::time::timeout(
-                            DEFAULT_STORAGE_HEALTH_TIMEOUT,
-                            storage.is_healthy_async(),
-                        )
-                        .await
-                        .unwrap_or(false);
-                        ComponentStatus::from_ready(healthy)
-                    }
-                }))
-                .with_check(AsyncHealthCheck::new("inference_router", move || {
-                    let server = router_server.clone();
-                    async move { ComponentStatus::from_ready(server.is_router_healthy().await) }
-                })),
-        );
+        let mut registry = HealthRegistry::new("omninode")
+            .with_check(SyncHealthCheck::new("listener", move || {
+                listener_flag.load(Ordering::SeqCst)
+            }))
+            .with_check(HeartbeatCheck::new(
+                "accept_loop",
+                Arc::clone(&accept_loop_lease),
+            ))
+            .with_check(AsyncHealthCheck::new("chunk_storage", move || {
+                let storage = storage.clone();
+                async move {
+                    let healthy = tokio::time::timeout(
+                        DEFAULT_STORAGE_HEALTH_TIMEOUT,
+                        storage.is_healthy_async(),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    ComponentStatus::from_ready(healthy)
+                }
+            }))
+            .with_check(AsyncHealthCheck::new("inference_router", move || {
+                let server = router_server.clone();
+                async move { ComponentStatus::from_ready(server.is_router_healthy().await) }
+            }));
+
+        if let Some(policy) = required_admission_policy {
+            registry = registry.with_check(SyncHealthCheck::new("admission_snapshot", move || {
+                policy.is_snapshot_ready()
+            }));
+        }
+
+        let registry = Arc::new(registry);
 
         Self {
             listener_ready,

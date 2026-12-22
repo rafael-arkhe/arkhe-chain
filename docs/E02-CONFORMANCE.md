@@ -65,7 +65,7 @@ arbitrário malformado. Um teste adicional altera prova de folha não referencia
 
 | Regra | Cobertura |
 |---|---|
-| ASCII sem controlos | Vetores de fio `non-ascii`, `control`, `space`; teste explícito de newline |
+| ASCII sem controles | Vetores de fio `non-ascii`, `control`, `space`; teste explícito de newline |
 | Tamanho máximo | Vetor de fio `too-large`, conformidade 6; memo de referência máximo em teste de round-trip |
 | Número exato de tokens | Casos 11/26, vetor de fio `extra-field`, teste de `::` e separador final |
 | Campos vazios, espaços, `+`, `-`, `0x` | 11/12; teste `memo numeric, separator and encoding rejection cases are explicit` |

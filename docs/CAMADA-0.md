@@ -130,7 +130,7 @@ Três recusas, cada uma independente das outras:
 
 | Recusa | Quando | Porque não basta a outra |
 |:---|:---|:---|
-| **Consumo** (`AlreadyConsumed`) | O `proposal_id` já foi activado uma vez | Corre **antes** do compare-and-swap, de propósito: continua a disparar quando o digest activo foi reposto no valor que a proposta nomeia — uma reversão, um restauro, um leitor que não viu o commit. Um nonce assinado e nunca registrado é inerte, e o CAS apanhar uma repetição é um acidente de ordem, não protecção contra repetição |
+| **Consumo** (`AlreadyConsumed`) | O `proposal_id` já foi activado uma vez | Corre **antes** do compare-and-swap, de propósito: continua a disparar quando o digest activo foi reposto no valor que a proposta nomeia — uma reversão, um restauro, um leitor que não viu o commit. Um nonce assinado e nunca registrado é inerte, e o CAS apanhar uma repetição é um acidente de ordem, não proteção contra repetição |
 | **Compare-and-swap** (`ConcurrencyConflict`) | O artefato em vigor não é o que a proposta diz substituir | Duas propostas a disputar o mesmo predecessor: uma activa, a outra recebe conflito |
 | **Versão** (`StaleVersion`) | Não é estritamente maior que a activa | O `policy_bundle::verify` admite versão **igual**, o que deixava duas políticas diferentes partilharem um número. Aqui não podem |
 

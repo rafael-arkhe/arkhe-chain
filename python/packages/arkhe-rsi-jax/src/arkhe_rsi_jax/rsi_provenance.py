@@ -7,6 +7,7 @@ and standardized provenance/hyperparameter envelopes for ``arkhe_rsi_v3_1.py``,
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,123 @@ from typing import Any
 from arkhe_rsi_jax import rsi_evidence
 
 PROVENANCE_SCHEMA_VERSION = rsi_evidence.PROVENANCE_SCHEMA_VERSION
+FAMILY_SCOPE_PER_SUITE = "per_suite"
+REQUIRED_PAIRED_CI_FIELDS = frozenset(
+    {
+        "ci_95_low",
+        "ci_95_high",
+        "ci_adjusted_low",
+        "ci_adjusted_high",
+        "ci_adjusted_level",
+    }
+)
+
+
+def _require_finite_number(value: Any, *, field_name: str, source: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{source}: campo '{field_name}' deve ser numérico finito (recebido: {value!r})"
+        )
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{source}: campo '{field_name}' deve ser finito (recebido: {value!r})")
+    return num
+
+
+def _require_positive_int(value: Any, *, field_name: str, source: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"{source}: campo '{field_name}' deve ser inteiro >= 1 (recebido: {value!r})"
+        )
+    return int(value)
+
+
+def validate_paired_summary_contract(
+    paired: Any,
+    *,
+    expected_n_tests: int | None = None,
+    source: str = "<paired>",
+    level_tol: float = 1e-6,
+) -> dict[str, Any]:
+    """Valida o contrato estatístico fail-closed do bloco ``paired`` de ablação.
+
+    Garante separação explícita entre o IC nominal de 95% (``ci_95_low``/``ci_95_high``)
+    e o IC ajustado por Bonferroni (``ci_adjusted_low``/``ci_adjusted_high``/
+    ``ci_adjusted_level``), bem como alinhamento estrito ``n_comparisons == n_tests``.
+    """
+    if not isinstance(paired, Mapping):
+        raise ValueError(f"{source}: bloco 'paired' deve ser um mapeamento JSON")
+
+    alpha = _require_finite_number(paired.get("alpha"), field_name="alpha", source=source)
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"{source}: 'alpha' deve estar em (0, 1) (recebido: {alpha!r})")
+
+    n_comparisons = _require_positive_int(
+        paired.get("n_comparisons"), field_name="n_comparisons", source=source
+    )
+    n_tests = _require_positive_int(paired.get("n_tests"), field_name="n_tests", source=source)
+    if n_comparisons != n_tests:
+        raise ValueError(
+            f"{source}: n_comparisons ({n_comparisons}) diverge de n_tests ({n_tests})"
+        )
+    if expected_n_tests is not None and n_tests != int(expected_n_tests):
+        raise ValueError(
+            f"{source}: n_tests ({n_tests}) diverge do tamanho da suíte ({int(expected_n_tests)})"
+        )
+
+    expected_alpha_adjusted = alpha / n_tests
+    alpha_adjusted = _require_finite_number(
+        paired.get("alpha_adjusted"), field_name="alpha_adjusted", source=source
+    )
+    if not math.isclose(alpha_adjusted, expected_alpha_adjusted, rel_tol=1e-6, abs_tol=1e-9):
+        raise ValueError(
+            f"{source}: alpha_adjusted ({alpha_adjusted}) diverge de alpha / n_tests "
+            f"({expected_alpha_adjusted})"
+        )
+
+    missing_ci = sorted(k for k in REQUIRED_PAIRED_CI_FIELDS if k not in paired)
+    if missing_ci:
+        raise ValueError(f"{source}: campos de IC obrigatórios ausentes: {missing_ci}")
+
+    ci_95_low = _require_finite_number(paired["ci_95_low"], field_name="ci_95_low", source=source)
+    ci_95_high = _require_finite_number(
+        paired["ci_95_high"], field_name="ci_95_high", source=source
+    )
+    if ci_95_low > ci_95_high:
+        raise ValueError(f"{source}: ci_95_low ({ci_95_low}) > ci_95_high ({ci_95_high})")
+
+    ci_adjusted_low = _require_finite_number(
+        paired["ci_adjusted_low"], field_name="ci_adjusted_low", source=source
+    )
+    ci_adjusted_high = _require_finite_number(
+        paired["ci_adjusted_high"], field_name="ci_adjusted_high", source=source
+    )
+    if ci_adjusted_low > ci_adjusted_high:
+        raise ValueError(
+            f"{source}: ci_adjusted_low ({ci_adjusted_low}) > ci_adjusted_high ({ci_adjusted_high})"
+        )
+
+    ci_adjusted_level = _require_finite_number(
+        paired["ci_adjusted_level"], field_name="ci_adjusted_level", source=source
+    )
+    expected_level = 1.0 - expected_alpha_adjusted
+    if not math.isclose(ci_adjusted_level, expected_level, rel_tol=1e-6, abs_tol=level_tol):
+        raise ValueError(
+            f"{source}: ci_adjusted_level ({ci_adjusted_level:.8f}) diverge de "
+            f"1 - alpha / n_tests ({expected_level:.8f})"
+        )
+
+    return {
+        "alpha": alpha,
+        "alpha_adjusted": alpha_adjusted,
+        "n_comparisons": n_comparisons,
+        "n_tests": n_tests,
+        "ci_95_low": ci_95_low,
+        "ci_95_high": ci_95_high,
+        "ci_adjusted_low": ci_adjusted_low,
+        "ci_adjusted_high": ci_adjusted_high,
+        "ci_adjusted_level": ci_adjusted_level,
+    }
 
 
 def get_git_commit(repo_dir: str | Path | None = None) -> str:
@@ -165,10 +283,12 @@ def build_interference_hyperparams(
     max_grad_norm: float,
     seq_len: int,
     alpha: float,
-    alpha_adjusted: float,
-    n_comparisons: int,
+    alpha_adjusted: float | None = None,
+    n_comparisons: int | None = None,
     bootstrap_resamples: int,
     bootstrap_seed: int,
+    family_scope: str = FAMILY_SCOPE_PER_SUITE,
+    suite_comparisons: Mapping[str, int] | None = None,
     weight_decay: float = 0.0,
     max_weight_norm: float = 0.0,
     warmup_steps: int = 0,
@@ -183,14 +303,21 @@ def build_interference_hyperparams(
         "max_grad_norm": float(max_grad_norm),
         "seq_len": int(seq_len),
         "alpha": float(alpha),
-        "alpha_adjusted": float(alpha_adjusted),
-        "n_comparisons": int(n_comparisons),
+        "family_scope": str(family_scope),
         "bootstrap_resamples": int(bootstrap_resamples),
         "bootstrap_seed": int(bootstrap_seed),
         "weight_decay": float(weight_decay),
         "max_weight_norm": float(max_weight_norm),
         "warmup_steps": int(warmup_steps),
     }
+    if alpha_adjusted is not None:
+        record["alpha_adjusted"] = float(alpha_adjusted)
+    if n_comparisons is not None:
+        record["n_comparisons"] = int(n_comparisons)
+    if suite_comparisons is not None:
+        record["suite_comparisons"] = {
+            str(suite_name): int(count) for suite_name, count in sorted(suite_comparisons.items())
+        }
     if extra:
         record.update(extra)
     return dict(sorted(record.items()))

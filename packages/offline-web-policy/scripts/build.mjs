@@ -72,7 +72,7 @@ function buildFallbackDts(file) {
     return `export type CspTarget = "http" | "meta";
 export interface CspOptions {
   readonly allowWasm?: boolean;
-  readonly allowInlineScript?: boolean;
+  readonly scriptNonce?: string;
   readonly allowInlineStyle?: boolean;
   readonly allowLocalhostConnect?: boolean;
   readonly solanaRpcOrigins?: readonly string[];

@@ -12,6 +12,19 @@ import {
 } from '../models/solana.types';
 import {base58Decode, base58Encode, hexToBytes, sha256Sync} from './crypto-utils';
 import {tPreflight} from './preflight-i18n';
+import {
+  parseSolanaRpcJsonResponse,
+  sanitizeErrorSummary,
+  SolanaProxyError
+} from './solana-rpc-response';
+
+export {
+  SolanaProxyError,
+  type SolanaProxyErrorCode,
+  type SolanaProxyErrorDetails,
+  type SolanaRpcJsonEnvelope,
+  type SolanaRpcJsonError
+} from './solana-rpc-response';
 
 interface InjectedSolana {
   isPhantom?: boolean;
@@ -46,45 +59,6 @@ interface SolanaRawTxResponse {
       }[];
     };
   };
-}
-
-export interface SolanaRpcJsonError {
-  code?: number;
-  message?: string;
-}
-
-export interface SolanaRpcJsonEnvelope<T = unknown> {
-  result?: T;
-  error?: string | SolanaRpcJsonError;
-}
-
-export type SolanaProxyErrorCode = 'HTTP_ERROR' | 'NON_JSON_RESPONSE' | 'INVALID_JSON' | 'RPC_ERROR';
-
-export interface SolanaProxyErrorDetails {
-  code: SolanaProxyErrorCode;
-  status: number;
-  statusText: string;
-  contentType: string | null;
-  summary: string;
-}
-
-export class SolanaProxyError extends Error {
-  readonly code: SolanaProxyErrorCode;
-  readonly status: number;
-  readonly statusText: string;
-  readonly contentType: string | null;
-  readonly summary: string;
-
-  constructor(message: string, details: SolanaProxyErrorDetails) {
-    super(message);
-    this.name = 'SolanaProxyError';
-    this.code = details.code;
-    this.status = details.status;
-    this.statusText = details.statusText;
-    this.contentType = details.contentType;
-    this.summary = details.summary;
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
 }
 
 @Injectable({
@@ -197,11 +171,11 @@ export class SolanaWeb3Service {
     // Mutations use a single request: a lost response must never cause automatic resubmission.
     if (['sendTransaction', 'requestAirdrop'].includes(method)) {
       const response = await fetch('/api/solana-proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rpcUrl, body: payload }), signal: AbortSignal.timeout(15000) });
-      const json = await this.parseRpcJsonResponse<T>(response);
+      const json = await parseSolanaRpcJsonResponse<T>(response);
       if (json.error) {
         const errorMessage = typeof json.error === 'string'
-          ? this.sanitizeErrorSummary(json.error)
-          : this.sanitizeErrorSummary(json.error.message || 'Falha na requisição Solana.');
+          ? sanitizeErrorSummary(json.error)
+          : sanitizeErrorSummary(json.error.message || 'Falha na requisição Solana.');
         throw new SolanaProxyError(errorMessage, {
           code: 'RPC_ERROR',
           status: response.status,
@@ -223,7 +197,7 @@ export class SolanaWeb3Service {
       });
 
       if (response.ok) {
-        const json = await this.parseRpcJsonResponse<T>(response);
+        const json = await parseSolanaRpcJsonResponse<T>(response);
         if (json.error) {
           const errorMessage = typeof json.error === 'string'
             ? json.error
@@ -247,11 +221,11 @@ export class SolanaWeb3Service {
       signal: AbortSignal.timeout(8000)
     });
 
-    const proxyJson = await this.parseRpcJsonResponse<T>(proxyResponse);
+    const proxyJson = await parseSolanaRpcJsonResponse<T>(proxyResponse);
     if (proxyJson.error) {
       const errorMessage = typeof proxyJson.error === 'string'
-        ? this.sanitizeErrorSummary(proxyJson.error)
-        : this.sanitizeErrorSummary(proxyJson.error.message || 'Erro RPC Solana.');
+        ? sanitizeErrorSummary(proxyJson.error)
+        : sanitizeErrorSummary(proxyJson.error.message || 'Erro RPC Solana.');
       throw new SolanaProxyError(errorMessage, {
         code: 'RPC_ERROR',
         status: proxyResponse.status,
@@ -262,111 +236,6 @@ export class SolanaWeb3Service {
     }
 
     return proxyJson.result as T;
-  }
-
-  private async parseRpcJsonResponse<T = unknown>(response: Response): Promise<SolanaRpcJsonEnvelope<T>> {
-    const rawText = await response.text();
-    const contentType = response.headers?.get('content-type') ?? null;
-    const normalizedContentType = contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
-    const isJsonContentType =
-      normalizedContentType === 'application/json' ||
-      normalizedContentType.endsWith('+json');
-    const trimmed = rawText.trim();
-    const looksLikeHtml =
-      normalizedContentType === 'text/html' ||
-      normalizedContentType === 'application/xhtml+xml' ||
-      /^<!doctype\s+html/i.test(trimmed) ||
-      /^<(?:html|head|body|title|h1|p|div|script|style)\b/i.test(trimmed);
-
-    const statusLabel = response.statusText ? ` ${response.statusText}` : '';
-
-    let parsed: unknown = null;
-    let parseFailed = false;
-    if (trimmed.length > 0 && !looksLikeHtml && (isJsonContentType || normalizedContentType === '')) {
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        parseFailed = true;
-      }
-    }
-
-    const extractJsonErrorSummary = (value: unknown): string | null => {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-      const err = (value as SolanaRpcJsonEnvelope<T>).error;
-      if (typeof err === 'string' && err.trim()) return this.sanitizeErrorSummary(err);
-      if (err && typeof err === 'object' && typeof err.message === 'string' && err.message.trim()) {
-        return this.sanitizeErrorSummary(err.message);
-      }
-      return null;
-    };
-
-    if (!response.ok) {
-      const jsonError = extractJsonErrorSummary(parsed);
-      const summary = jsonError ?? this.buildSafeNonJsonSummary(trimmed, normalizedContentType, looksLikeHtml);
-      const formattedSummary = summary.endsWith('.') ? summary : `${summary}.`;
-      throw new SolanaProxyError(
-        `Proxy Solana retornou HTTP ${response.status}${statusLabel}: ${formattedSummary}`,
-        {
-          code: 'HTTP_ERROR',
-          status: response.status,
-          statusText: response.statusText,
-          contentType,
-          summary
-        }
-      );
-    }
-
-    if (looksLikeHtml || (normalizedContentType !== '' && !isJsonContentType)) {
-      const summary = this.buildSafeNonJsonSummary(trimmed, normalizedContentType, looksLikeHtml);
-      const formattedSummary = summary.endsWith('.') ? summary : `${summary}.`;
-      throw new SolanaProxyError(
-        `Proxy Solana retornou HTTP ${response.status}${statusLabel} com resposta não-JSON: ${formattedSummary}`,
-        {
-          code: 'NON_JSON_RESPONSE',
-          status: response.status,
-          statusText: response.statusText,
-          contentType,
-          summary
-        }
-      );
-    }
-
-    if (parseFailed || trimmed.length === 0 || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      const summary = trimmed.length === 0
-        ? 'corpo de resposta vazio'
-        : 'corpo JSON inválido ou malformado';
-      throw new SolanaProxyError(
-        `Proxy Solana retornou HTTP ${response.status}${statusLabel} com JSON inválido: ${summary}.`,
-        {
-          code: 'INVALID_JSON',
-          status: response.status,
-          statusText: response.statusText,
-          contentType,
-          summary
-        }
-      );
-    }
-
-    return parsed as SolanaRpcJsonEnvelope<T>;
-  }
-
-  private buildSafeNonJsonSummary(trimmedBody: string, normalizedContentType: string, looksLikeHtml: boolean): string {
-    if (looksLikeHtml) {
-      return 'resposta HTML inesperada do gateway';
-    }
-    if (!trimmedBody) {
-      return 'corpo de resposta vazio';
-    }
-    if (normalizedContentType && normalizedContentType !== 'application/json') {
-      return `conteúdo não-JSON (${normalizedContentType})`;
-    }
-    return 'resposta não-JSON do proxy';
-  }
-
-  private sanitizeErrorSummary(raw: string): string {
-    const cleaned = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!cleaned) return 'erro interno do proxy';
-    return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
   }
 
   // --- Wallet Management ---

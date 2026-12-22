@@ -24,7 +24,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +37,7 @@ from arkhe_rsi_jax import (
     interference_transformer,
     neural_certificate,
     rsi_evidence,
+    rsi_provenance,
 )
 
 EXPECTED_NPZ_KEYS = frozenset({"B", "W1", "b1", "W2", "b2", "Lambda", "I", "J", "dim"})
@@ -733,6 +734,28 @@ def validate_ablation_outputs(
             f"(encontrado: {sorted(str(t) for t in stress_tasks)})"
         )
 
+    for suite_name in ("stress", "order-trend"):
+        suite_regimes = suites[suite_name]
+        if not isinstance(suite_regimes, list):
+            raise ArtifactValidationError(
+                f"{json_path}: suite '{suite_name}' deve ser uma lista de regimes"
+            )
+        expected_n_tests = len(suite_regimes)
+        for idx, reg in enumerate(suite_regimes):
+            if not isinstance(reg, Mapping):
+                raise ArtifactValidationError(
+                    f"{json_path}: suites[{suite_name!r}][{idx}] deve ser um objeto JSON"
+                )
+            reg_id = reg.get("id", f"#{idx}")
+            try:
+                rsi_provenance.validate_paired_summary_contract(
+                    reg.get("paired"),
+                    expected_n_tests=expected_n_tests,
+                    source=f"{json_path}:suites[{suite_name!r}][{reg_id!r}].paired",
+                )
+            except ValueError as exc:
+                raise ArtifactValidationError(str(exc)) from exc
+
     return {
         "json_report": str(json_path),
         "stress_text": str(stress_txt),
@@ -1392,7 +1415,8 @@ def validate_artifact_bundle(
     require_certificates: bool = False,
     require_alignment_metrics: bool = False,
     require_acal_calibration: bool = False,
-    trusted_pubkeys: Sequence[str] | None = None,
+    trusted_pubkeys: Collection[str] | None = None,
+    revoked_pubkeys: Collection[str] | None = None,
     min_seeds: int = 10,
     replication_manifest: RsiReplicationManifest | Mapping[str, Any] | Path | None = None,
 ) -> dict[str, Any]:
@@ -1455,6 +1479,7 @@ def validate_artifact_bundle(
             bundle = rsi_evidence.load_and_validate_evidence_file(
                 ev_path,
                 trusted_pubkeys=trusted_pubkeys,
+                revoked_pubkeys=revoked_pubkeys,
             )
         except Exception as exc:
             raise ArtifactValidationError(f"Evidencia invalida {ev_path}: {exc}") from exc
@@ -1824,6 +1849,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--trusted-pubkey",
+        action="append",
+        default=None,
+        help=(
+            "Chave pública x-only secp256k1 (64 caracteres hexadecimais) confiável "
+            "para validação de evidências RSI (repetível)."
+        ),
+    )
+    parser.add_argument(
+        "--revoked-pubkey",
+        action="append",
+        default=None,
+        help=(
+            "Chave pública x-only secp256k1 (64 caracteres hexadecimais) revogada "
+            "a rejeitar na validação de evidências RSI (repetível)."
+        ),
+    )
+    parser.add_argument(
         "--split-ablation-reports",
         action="store_true",
         help="Gera stress_results.txt e order_trend.txt a partir de ablation_all.json antes da validacao.",
@@ -1875,6 +1918,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_certificates=args.require_certificates,
             require_alignment_metrics=args.require_alignment_metrics,
             require_acal_calibration=args.require_acal_calibration,
+            trusted_pubkeys=args.trusted_pubkey,
+            revoked_pubkeys=args.revoked_pubkey,
             min_seeds=args.min_seeds,
             replication_manifest=args.replication_manifest,
         )

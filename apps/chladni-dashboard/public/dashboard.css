@@ -6,7 +6,7 @@
   --bg-header-start: #0d1b2a;
   --bg-header-end: #152436;
   --border: #1e3148;
-  --border-hi: #304763;
+  --border-hi: #5b7390;
   --text: #e6edf3;
   --text-dim: #b4c7d9;
   --text-faint: #98b0c4;
@@ -24,7 +24,7 @@
   --surface-header-ctrl: #132234;
   --surface-header-ctrl-hover: #1c314a;
   --fg-header-ctrl: #9ad8f0;
-  --border-header-ctrl: #324b68;
+  --border-header-ctrl: #5c7a99;
   --surface-header-ctrl-active: #0d3347;
   --fg-header-ctrl-active: #7ee2f8;
   --border-header-ctrl-active: #38bdf8;
@@ -33,19 +33,19 @@
   --surface-btn: #132234;
   --surface-btn-hover: #1d334d;
   --fg-btn: #9ad8f0;
-  --border-btn: #324b68;
+  --border-btn: #5c7a99;
   --surface-btn-success: #102a1f;
   --surface-btn-success-hover: #173d2d;
   --fg-btn-success: #5ce6a0;
-  --border-btn-success: #2a6347;
+  --border-btn-success: #3d8f66;
   --surface-btn-danger: #2e1418;
   --surface-btn-danger-hover: #421c22;
   --fg-btn-danger: #ff8e86;
-  --border-btn-danger: #75343c;
+  --border-btn-danger: #c45b68;
   --surface-btn-evidence: #0c2938;
   --surface-btn-evidence-hover: #123a4f;
   --fg-btn-evidence: #5ce1f6;
-  --border-btn-evidence: #1f607d;
+  --border-btn-evidence: #368aad;
 
   /* Semantic kbd hints */
   --surface-kbd: #050a14;

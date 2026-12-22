@@ -15,7 +15,6 @@ function parseArgs(argv: readonly string[]) {
   let printCspMeta = false;
   let printVercelHeaders = false;
   let allowWasm = false;
-  let allowInlineScript = false;
   let allowLocalhostConnect = false;
   const solanaRpcOrigins: string[] = [];
 
@@ -35,8 +34,6 @@ function parseArgs(argv: readonly string[]) {
       printVercelHeaders = true;
     } else if (arg === "--allow-wasm") {
       allowWasm = true;
-    } else if (arg === "--allow-inline-script") {
-      allowInlineScript = true;
     } else if (arg === "--allow-localhost") {
       allowLocalhostConnect = true;
     } else if (arg === "--solana-rpc" && argv[i + 1]) {
@@ -52,7 +49,6 @@ Opções:
   --print-csp-meta          Imprime a tag <meta> CSP gerada e sai
   --print-vercel-headers    Imprime o bloco headers para vercel.json e sai
   --allow-wasm              Habilita 'wasm-unsafe-eval' na geração de CSP
-  --allow-inline-script     Habilita 'unsafe-inline' em script-src na geração de CSP
   --allow-localhost         Habilita localhost/127.0.0.1 em connect-src
   --solana-rpc <origem>     Adiciona origem RPC Solana explícita (repetível)
 `);
@@ -69,7 +65,6 @@ Opções:
     printVercelHeaders,
     cspOptions: {
       allowWasm,
-      allowInlineScript,
       allowLocalhostConnect,
       solanaRpcOrigins,
     } satisfies CspOptions,

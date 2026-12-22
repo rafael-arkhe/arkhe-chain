@@ -490,9 +490,13 @@ def summarize_paired(
     rel_reduction_pct = 100.0 * mean_delta / (base_mean + 1e-12)
     t_stat, p_value = paired_t_test(deltas)
     p_value_adjusted = float(min(1.0, p_value * int(n_comparisons)))
-    ci_low, ci_high = bootstrap_ci(
+    ci_95_low, ci_95_high = bootstrap_ci(
+        deltas, n_resamples=n_resamples, alpha=float(alpha), seed=bootstrap_seed
+    )
+    ci_adjusted_low, ci_adjusted_high = bootstrap_ci(
         deltas, n_resamples=n_resamples, alpha=alpha_adjusted, seed=bootstrap_seed
     )
+    ci_adjusted_level = 1.0 - alpha_adjusted
     interference_wins = int(np.sum(deltas > 0.0))
     baseline_wins = int(np.sum(deltas < 0.0))
     ties = int(np.sum(deltas == 0.0))
@@ -500,10 +504,10 @@ def summarize_paired(
     if n < 2:
         verdict = "TIE (insufficient seeds)"
         separated = False
-    elif p_value < alpha_adjusted and ci_low > 0.0:
+    elif p_value < alpha_adjusted and ci_adjusted_low > 0.0:
         verdict = "interference BETTER"
         separated = True
-    elif p_value < alpha_adjusted and ci_high < 0.0:
+    elif p_value < alpha_adjusted and ci_adjusted_high < 0.0:
         verdict = "baseline BETTER"
         separated = True
     else:
@@ -519,14 +523,18 @@ def summarize_paired(
         "t_stat": float(t_stat),
         "p_value": float(p_value),
         "p_value_adjusted": p_value_adjusted,
-        "ci_95_low": float(ci_low),
-        "ci_95_high": float(ci_high),
+        "ci_95_low": float(ci_95_low),
+        "ci_95_high": float(ci_95_high),
+        "ci_adjusted_low": float(ci_adjusted_low),
+        "ci_adjusted_high": float(ci_adjusted_high),
+        "ci_adjusted_level": float(ci_adjusted_level),
         "interference_wins": interference_wins,
         "baseline_wins": baseline_wins,
         "ties": ties,
         "alpha": float(alpha),
         "alpha_adjusted": float(alpha_adjusted),
         "n_comparisons": int(n_comparisons),
+        "family_scope": rsi_provenance.FAMILY_SCOPE_PER_SUITE,
         "verdict": verdict,
         "separated": separated,
         "significant_holm": separated,
@@ -585,7 +593,11 @@ def _verdict_for_p_value(n_seeds, p_val, ci_low, ci_high, alpha):
     return "TIE (not significant)", False
 
 
-def apply_multiple_testing_corrections(regimes, alpha=DEFAULT_ALPHA):
+def apply_multiple_testing_corrections(
+    regimes,
+    alpha=DEFAULT_ALPHA,
+    family_scope=rsi_provenance.FAMILY_SCOPE_PER_SUITE,
+):
     """Apply Holm-Bonferroni and Benjamini-Hochberg FDR adjustments across regime summaries."""
     if not regimes:
         return regimes
@@ -597,8 +609,8 @@ def apply_multiple_testing_corrections(regimes, alpha=DEFAULT_ALPHA):
     for res, p_raw, p_holm, p_bh in zip(regimes, raw_p, holm_p, bh_p):
         p = res["paired"]
         n_seeds = int(p["n_seeds"])
-        ci_low = float(p["ci_95_low"])
-        ci_high = float(p["ci_95_high"])
+        ci_low = float(p.get("ci_adjusted_low", p["ci_95_low"]))
+        ci_high = float(p.get("ci_adjusted_high", p["ci_95_high"]))
         verdict_holm, sig_holm = _verdict_for_p_value(n_seeds, p_holm, ci_low, ci_high, alpha)
         verdict_bh, sig_bh = _verdict_for_p_value(n_seeds, p_bh, ci_low, ci_high, alpha)
         p["p_value_raw"] = p_raw
@@ -606,6 +618,7 @@ def apply_multiple_testing_corrections(regimes, alpha=DEFAULT_ALPHA):
         p["p_value_holm"] = p_holm
         p["p_value_bh"] = p_bh
         p["n_tests"] = n_tests
+        p["family_scope"] = str(family_scope)
         p["significant_holm"] = sig_holm
         p["significant_bh"] = sig_bh
         p["verdict_holm"] = verdict_holm
@@ -867,10 +880,23 @@ def _run_regime(
     }
 
 
+def _format_adjusted_ci_label(paired):
+    n_comp = int(paired.get("n_comparisons", 1))
+    alpha = float(paired.get("alpha", DEFAULT_ALPHA))
+    level = float(paired.get("ci_adjusted_level", 1.0 - alpha / max(1, n_comp)))
+    level_pct = level * 100.0
+    if n_comp > 1:
+        return f"{level_pct:.2f}% Bonf CI"
+    return f"{level_pct:g}% CI"
+
+
 def format_stress_regime(res):
     b = res["baseline"]
     i = res["interference"]
     p = res["paired"]
+    ci_label = _format_adjusted_ci_label(p)
+    ci_lo = float(p.get("ci_adjusted_low", p["ci_95_low"]))
+    ci_hi = float(p.get("ci_adjusted_high", p["ci_95_high"]))
     lines = [
         f"--- {res['label']} ---",
         (
@@ -888,7 +914,7 @@ def format_stress_regime(res):
         (
             f"    => paired delta (base - interf): {p['mean_delta']:+.4f} "
             f"({p['rel_reduction_pct']:+.1f}%) | "
-            f"95% CI [{p['ci_95_low']:+.4f}, {p['ci_95_high']:+.4f}] | "
+            f"{ci_label} [{ci_lo:+.4f}, {ci_hi:+.4f}] | "
             f"p_raw={p['p_value']:.4g} p_holm={p['p_value_holm']:.4g} p_bh={p['p_value_bh']:.4g} | "
             f"wins(interf/base/tie)={p['interference_wins']}/{p['baseline_wins']}/{p['ties']} | "
             f"[{p['verdict']}]"
@@ -899,9 +925,12 @@ def format_stress_regime(res):
 
 
 def format_order_trend_table(results):
+    ci_label = _format_adjusted_ci_label(results[0]["paired"]) if results else "Bonf CI"
+    delta_col = f"paired delta ({ci_label})"
+    col_w = max(30, len(delta_col))
     header = (
-        "order | baseline MSE       | interference MSE   | reduction | "
-        "paired delta (95% CI)          | p_raw    | p_holm   | p_bh     | wins  | separated?"
+        f"order | baseline MSE       | interference MSE   | reduction | "
+        f"{delta_col:<{col_w}} | p_raw    | p_holm   | p_bh     | wins  | separated?"
     )
     sep = "-" * len(header)
     lines = [header, sep]
@@ -909,9 +938,11 @@ def format_order_trend_table(results):
         b = res["baseline"]
         i = res["interference"]
         p = res["paired"]
+        ci_lo = float(p.get("ci_adjusted_low", p["ci_95_low"]))
+        ci_hi = float(p.get("ci_adjusted_high", p["ci_95_high"]))
         wins_str = f"{p['interference_wins']}/{p['n_seeds']}"
         sep_str = f"yes ({p['verdict']})" if p["separated"] else f"no ({p['verdict']})"
-        delta_ci = f"{p['mean_delta']:+.4f} [{p['ci_95_low']:+.4f}, {p['ci_95_high']:+.4f}]"
+        delta_ci = f"{p['mean_delta']:+.4f} [{ci_lo:+.4f}, {ci_hi:+.4f}]"
         base_str = f"{b['mse_mean']:.4f} +/- {b['mse_std']:.4f}"
         interf_str = f"{i['mse_mean']:.4f} +/- {i['mse_std']:.4f}"
         lines.append(
@@ -919,7 +950,7 @@ def format_order_trend_table(results):
             f"{base_str:<18} | "
             f"{interf_str:<18} | "
             f"{p['rel_reduction_pct']:+8.1f}% | "
-            f"{delta_ci:<30} | "
+            f"{delta_ci:<{col_w}} | "
             f"{p['p_value']:<8.4g} | "
             f"{p['p_value_holm']:<8.4g} | "
             f"{p['p_value_bh']:<8.4g} | "
@@ -1005,10 +1036,19 @@ def main(argv=None):
     except ValueError as exc:
         ap.error(str(exc))
 
-    n_comparisons = (len(STRESS_REGIMES) if args.suite in ("stress", "all") else 0) + (
-        len(ORDER_TREND_REGIMES) if args.suite in ("order-trend", "all") else 0
-    )
-    alpha_adjusted = DEFAULT_ALPHA / n_comparisons
+    suite_comparisons = {}
+    if args.suite in ("stress", "all"):
+        suite_comparisons["stress"] = len(STRESS_REGIMES)
+    if args.suite in ("order-trend", "all"):
+        suite_comparisons["order-trend"] = len(ORDER_TREND_REGIMES)
+
+    family_scope = rsi_provenance.FAMILY_SCOPE_PER_SUITE
+    if len(suite_comparisons) == 1:
+        single_n_comparisons = next(iter(suite_comparisons.values()))
+        single_alpha_adjusted = DEFAULT_ALPHA / single_n_comparisons
+    else:
+        single_n_comparisons = None
+        single_alpha_adjusted = None
 
     hyperparams = rsi_provenance.build_interference_hyperparams(
         steps=args.steps,
@@ -1018,10 +1058,12 @@ def main(argv=None):
         max_grad_norm=args.max_grad_norm,
         seq_len=SEQ_LEN,
         alpha=DEFAULT_ALPHA,
-        alpha_adjusted=alpha_adjusted,
-        n_comparisons=n_comparisons,
+        alpha_adjusted=single_alpha_adjusted,
+        n_comparisons=single_n_comparisons,
         bootstrap_resamples=DEFAULT_BOOTSTRAP_RESAMPLES,
         bootstrap_seed=DEFAULT_BOOTSTRAP_SEED,
+        family_scope=family_scope,
+        suite_comparisons=suite_comparisons,
     )
 
     text_chunks = []
@@ -1030,12 +1072,16 @@ def main(argv=None):
         print(line)
         text_chunks.append(line)
 
+    bonf_summary = ", ".join(
+        f"{suite_name}: alpha/{count}={DEFAULT_ALPHA / count:.4g}"
+        for suite_name, count in suite_comparisons.items()
+    )
     emit("=" * 72)
     emit("PAIRED ABLATION HARNESS: interference term vs param-matched baseline")
     emit(
         f"suite={args.suite} | steps={args.steps} | lr={args.lr:g} | "
         f"max_grad_norm={args.max_grad_norm:g} | seeds={seeds} | "
-        f"alpha={DEFAULT_ALPHA:g} (Bonferroni alpha/{n_comparisons}={alpha_adjusted:.4g})"
+        f"alpha={DEFAULT_ALPHA:g} (Bonferroni {family_scope}: {bonf_summary})"
     )
     emit("=" * 72)
     emit()
@@ -1047,6 +1093,7 @@ def main(argv=None):
         if args.suite in ("stress", "all"):
             emit("### SUITE: stress (MUL regimes + paired ADD controls) ###")
             emit()
+            stress_n_comparisons = len(STRESS_REGIMES)
             stress_results = []
             for spec in STRESS_REGIMES:
                 res = _run_regime(
@@ -1056,11 +1103,15 @@ def main(argv=None):
                     args.steps,
                     lr=args.lr,
                     max_grad_norm=args.max_grad_norm,
-                    n_comparisons=n_comparisons,
+                    n_comparisons=stress_n_comparisons,
                 )
                 stress_results.append(res)
                 all_regimes.append(res)
-            apply_multiple_testing_corrections(stress_results, alpha=DEFAULT_ALPHA)
+            apply_multiple_testing_corrections(
+                stress_results,
+                alpha=DEFAULT_ALPHA,
+                family_scope=family_scope,
+            )
             for res in stress_results:
                 emit(format_stress_regime(res))
             suites_out["stress"] = stress_results
@@ -1068,6 +1119,7 @@ def main(argv=None):
         if args.suite in ("order-trend", "all"):
             emit("### SUITE: order-trend (2-way, 3-way, 4-way MUL scaling) ###")
             emit()
+            order_n_comparisons = len(ORDER_TREND_REGIMES)
             order_results = []
             for spec in ORDER_TREND_REGIMES:
                 res = _run_regime(
@@ -1077,11 +1129,15 @@ def main(argv=None):
                     args.steps,
                     lr=args.lr,
                     max_grad_norm=args.max_grad_norm,
-                    n_comparisons=n_comparisons,
+                    n_comparisons=order_n_comparisons,
                 )
                 order_results.append(res)
                 all_regimes.append(res)
-            apply_multiple_testing_corrections(order_results, alpha=DEFAULT_ALPHA)
+            apply_multiple_testing_corrections(
+                order_results,
+                alpha=DEFAULT_ALPHA,
+                family_scope=family_scope,
+            )
             emit(format_order_trend_table(order_results))
             suites_out["order-trend"] = order_results
 

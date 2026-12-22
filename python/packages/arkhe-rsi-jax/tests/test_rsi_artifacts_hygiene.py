@@ -476,7 +476,7 @@ def test_validate_artifact_bundle_require_lean_kernel_fail_closed_and_propagates
     monkeypatch.setattr(
         validator.rsi_evidence,
         "load_and_validate_evidence_file",
-        lambda _p: synthetic_bundle,
+        lambda _p, **_kw: synthetic_bundle,
     )
     monkeypatch.setattr(validator.agi_validators, "is_agi_library_available", lambda: True)
     calls: list[int] = []
@@ -775,7 +775,7 @@ def test_validate_rsi_artifacts_require_alignment_metrics_fails_when_missing(tmp
     monkeypatch.setattr(
         validator.rsi_evidence,
         "load_and_validate_evidence_file",
-        lambda _p: bundle_without_alignment,
+        lambda _p, **_kw: bundle_without_alignment,
     )
 
     with pytest.raises(validator.ArtifactValidationError, match="alignment_metrics obrigatório"):
@@ -834,3 +834,118 @@ def test_validate_extended_alignment_metrics_with_compiled_agikernel_so(tmp_path
                 require_lean_kernel=True,
                 require_alignment_metrics=True,
             )
+
+
+def _make_valid_paired_block(*, n_tests: int, alpha: float = 0.05) -> dict:
+    alpha_adj = alpha / n_tests
+    return {
+        "n_seeds": 10,
+        "alpha": alpha,
+        "alpha_adjusted": alpha_adj,
+        "n_comparisons": n_tests,
+        "n_tests": n_tests,
+        "family_scope": "per_suite",
+        "ci_95_low": 0.01,
+        "ci_95_high": 0.04,
+        "ci_adjusted_low": 0.005,
+        "ci_adjusted_high": 0.045,
+        "ci_adjusted_level": 1.0 - alpha_adj,
+    }
+
+
+def _make_valid_ablation_payload() -> dict:
+    stress_regimes = [
+        {
+            "id": f"R{idx}",
+            "task": "mul" if idx % 2 == 0 else "add",
+            "paired": _make_valid_paired_block(n_tests=8),
+        }
+        for idx in range(8)
+    ]
+    order_regimes = [
+        {"id": f"{k}-way", "task": "mul", "paired": _make_valid_paired_block(n_tests=3)}
+        for k in (2, 3, 4)
+    ]
+    return {
+        "status": "ok",
+        "non_finite_count": 0,
+        "seeds": list(range(10)),
+        "suites": {
+            "stress": stress_regimes,
+            "order-trend": order_regimes,
+        },
+    }
+
+
+def test_validate_ablation_outputs_rejects_mismatched_ci_or_family_size(tmp_path):
+    """validate_ablation_outputs deve rejeitar n_comparisons != n_tests e IC ajustado ausente/inconsistente."""
+    (tmp_path / "stress_results.txt").write_text("99.38% Bonf CI\n", encoding="utf-8")
+    (tmp_path / "order_trend.txt").write_text("98.33% Bonf CI\n", encoding="utf-8")
+
+    # 1. Payload canônico por suíte (stress=8, order-trend=3) passa
+    valid_payload = _make_valid_ablation_payload()
+    (tmp_path / "ablation_all.json").write_text(json.dumps(valid_payload), encoding="utf-8")
+    summary = validator.validate_ablation_outputs(tmp_path, min_seeds=10)
+    assert summary["stress_regimes"] == 8
+    assert summary["order_trend_regimes"] == 3
+
+    # 2. Rejeita n_comparisons != n_tests (ex.: 11 vs 8)
+    bad_family = _make_valid_ablation_payload()
+    bad_family["suites"]["stress"][0]["paired"]["n_comparisons"] = 11
+    (tmp_path / "ablation_all.json").write_text(json.dumps(bad_family), encoding="utf-8")
+    with pytest.raises(validator.ArtifactValidationError, match="n_comparisons"):
+        validator.validate_ablation_outputs(tmp_path, min_seeds=10)
+
+    # 3. Rejeita ausência de ci_adjusted_low / ci_adjusted_high / ci_adjusted_level
+    for missing_key in ("ci_adjusted_low", "ci_adjusted_high", "ci_adjusted_level"):
+        missing_ci = _make_valid_ablation_payload()
+        missing_ci["suites"]["order-trend"][0]["paired"].pop(missing_key)
+        (tmp_path / "ablation_all.json").write_text(json.dumps(missing_ci), encoding="utf-8")
+        with pytest.raises(validator.ArtifactValidationError, match=missing_key):
+            validator.validate_ablation_outputs(tmp_path, min_seeds=10)
+
+    # 4. Rejeita ci_adjusted_level divergente de 1 - alpha / n_tests (ex.: rotulado 0.95 em stress=8)
+    bad_level = _make_valid_ablation_payload()
+    bad_level["suites"]["stress"][0]["paired"]["ci_adjusted_level"] = 0.95
+    (tmp_path / "ablation_all.json").write_text(json.dumps(bad_level), encoding="utf-8")
+    with pytest.raises(validator.ArtifactValidationError, match="ci_adjusted_level"):
+        validator.validate_ablation_outputs(tmp_path, min_seeds=10)
+
+
+def test_python_monorepo_ci_has_scheduled_and_manual_rsi_stress_job():
+    """Garante presença de schedule semanal, workflow_dispatch e job rsi-jax-stress-artifacts."""
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[4]
+    workflow_path = repo_root / ".github" / "workflows" / "python-monorepo-ci.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+
+    triggers = workflow.get("on") if "on" in workflow else workflow.get(True)
+    assert isinstance(triggers, dict)
+    assert "schedule" in triggers and triggers["schedule"]
+    assert "workflow_dispatch" in triggers
+
+    jobs = workflow["jobs"]
+    assert "rsi-jax-stress-artifacts" in jobs
+    stress_job = jobs["rsi-jax-stress-artifacts"]
+    job_if = str(stress_job.get("if", ""))
+    assert "schedule" in job_if and "workflow_dispatch" in job_if
+
+    steps_text = "\n".join(str(step.get("run", "")) for step in stress_job.get("steps", []))
+    assert "interference_transformer" in steps_text
+    assert "--suite all" in steps_text
+    assert "--steps 1500" in steps_text
+    assert "--seeds 0..9" in steps_text
+    assert "validate_rsi_artifacts" in steps_text
+    assert "--split-ablation-reports" in steps_text
+    assert "--require-ablation" in steps_text
+    assert "--min-seeds 10" in steps_text
+
+    upload_steps = [
+        step
+        for step in stress_job.get("steps", [])
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert upload_steps, (
+        "Job rsi-jax-stress-artifacts deve publicar artefato via actions/upload-artifact"
+    )
+    assert upload_steps[0].get("with", {}).get("retention-days") == 90

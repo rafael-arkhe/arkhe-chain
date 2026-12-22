@@ -1,3 +1,4 @@
+pub mod bootstrap;
 pub mod consensus;
 pub mod handshake;
 pub mod health;

@@ -63,7 +63,7 @@ Contagem por tela (`code.html`, 17 no total):
 | ML-DSA-87, "Proteção PQC ativa" | 8 | Perfil RBB usa ML-DSA-44; PoC e D0–D2 são Ed25519 | Mostrar o algoritmo real do perfil |
 | Enclave de hardware, YubiHSM, NitroKey, "L1–L2 Sealed Vaults" | 11 / 5 | L1 = primitivas canônicas, L2 = kernel; HSM está fora de escopo | Remover a tela L1/L2 de enclave |
 | Identidade "purged", "permanently excluded", quórum "2-of-2 restored" | 2 | Revogação **acrescenta** uma folha (append-only); nada é purgado. Remover um delegado altera o quórum: é sucessão do roster, não revogação | Mostrar "revogado a partir de t", binding histórico intacto |
-| Botão "Bypass Consensus Quorum" (mesmo desativado) | 5 | Não existe nem deve existir | Remover — um controlo de bypass, mesmo bloqueado, contradiz o modelo |
+| Botão "Bypass Consensus Quorum" (mesmo desativado) | 5 | Não existe nem deve existir | Remover — um controle de bypass, mesmo bloqueado, contradiz o modelo |
 | V1–V4 = "Isolation / No-regress / Mem-strict / Pure-fn" | pipeline | No `arkhe-sdd`, V1–V4 = Spec↔Task, Task↔Diff, Diff↔Invariantes, Evidência↔Gate | Usar as definições reais |
 | "Verificação formal", "6 lemas provados", "85,7 % completo" | auditor | Os passos são verificações criptográficas, não provas formais | Não apresentar verificação como prova formal |
 | Datas 2025 | 8 | Inconsistentes com 2026 | Dados de exemplo coerentes |
@@ -151,7 +151,7 @@ ser reconstruído em componentes React do Intra.
 | Catálogo com exemplos fictícios marcados como tal | `/cockpit` (`app/cockpit/page.tsx`) |
 
 Decisões: as fontes usam só stacks locais (Inter ou JetBrains Mono quando
-instaladas, senão Segoe UI e Cascadia Mono/Consolas), sem CDN; a CSP do Intra
+instaladas, senão Segoe UI e Cascadia Mono/`Consolas`), sem CDN; a CSP do Intra
 (`font-src 'self'`) já bloqueava fontes externas. Vendorizar os arquivos
 woff2 (licença OFL) fica para quando se decidir baixá-los. `muted` passou
 a `#94a3b8` e `refuted` a `#fb7185`; ambos ficam ≥ 5,9:1 em todas as
@@ -185,7 +185,7 @@ Intra mostra "null eventos registrados" (defeito anterior).
 
 Regras para cada tela reconstruída: só mostra valores vindos de um verificador
 ou endpoint; o que não existe aparece como `PENDING`; nenhuma certificação,
-organização real ou algoritmo que o perfil não use; nenhum controlo de bypass.
+organização real ou algoritmo que o perfil não use; nenhum controle de bypass.
 
 ## Nota de honestidade (τ)
 

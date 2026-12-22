@@ -536,3 +536,157 @@ test('test_api_tokens_panel_guards_revoke_with_confirm_dialog', () => {
     'api-tokens-panel.tsx deve montar ConfirmDialog com identificador, escopos, retorno de foco e executeConfirmRevoke',
   );
 });
+
+test('test_api_tokens_panel_wcag22_semantics_and_css_controls', () => {
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+  const credentialsCss = readFileSync(join(cwd, 'app/credentials.css'), 'utf8');
+
+  // 1. WCAG 2.2 SC 1.3.1: Escopos checkboxes programmatically grouped via <fieldset><legend> (or role="group" + aria-labelledby).
+  const hasFieldsetLegend =
+    /<fieldset\b[^>]*className="api-tokens-field-group"[^>]*>[\s\S]*?<legend\b[^>]*className="api-tokens-field-label"[^>]*>\s*Escopos\s*<\/legend>[\s\S]*?<\/fieldset>/.test(
+      panelSource,
+    );
+  const hasRoleGroupLabelledBy =
+    /role="group"[^>]*aria-labelledby="([^"]+)"[\s\S]*?Escopos/.test(panelSource);
+  assert.ok(
+    hasFieldsetLegend || hasRoleGroupLabelledBy,
+    'Grupo de checkboxes Escopos deve usar <fieldset><legend> ou role="group" com aria-labelledby (WCAG 2.2 SC 1.3.1)',
+  );
+  assert.equal(
+    /<div\s+className="api-tokens-field-group">\s*<span\s+className="api-tokens-field-label">Escopos<\/span>/.test(
+      panelSource,
+    ),
+    false,
+    'Escopos não deve mais usar <div><span> não semântico',
+  );
+
+  // 2. WCAG 2.2 SC 1.3.1: All 5 <th> headers in .nonce-table must declare scope="col".
+  const theadMatch = panelSource.match(
+    /<table\s+className="nonce-table">[\s\S]*?<thead>([\s\S]*?)<\/thead>/,
+  );
+  assert.ok(theadMatch, 'api-tokens-panel.tsx deve renderizar <table className="nonce-table"> com <thead>');
+  const thTags = theadMatch[1].match(/<th\b[^>]*>/g) ?? [];
+  assert.equal(thTags.length, 5, 'Tabela .nonce-table deve conter exatamente 5 cabeçalhos <th>');
+  for (const thTag of thTags) {
+    assert.match(
+      thTag,
+      /\bscope="col"/,
+      `Cabeçalho de coluna da tabela .nonce-table deve declarar scope="col": ${thTag}`,
+    );
+  }
+
+  // 3. WCAG 2.2 SC 1.3.1: Decorative Lucide icons must declare aria-hidden="true".
+  for (const iconName of ['KeyRound', 'EyeOff', 'Eye', 'RefreshCw']) {
+    const iconTags = panelSource.match(new RegExp(`<${iconName}\\b[^>]*>`, 'g')) ?? [];
+    assert.ok(iconTags.length > 0, `api-tokens-panel.tsx deve renderizar o ícone <${iconName}>`);
+    for (const tag of iconTags) {
+      assert.match(
+        tag,
+        /\baria-hidden="true"/,
+        `Ícone decorativo <${iconName}> deve declarar aria-hidden="true": ${tag}`,
+      );
+    }
+  }
+
+  // 4. WCAG 2.2 SC 1.4.11 & SC 2.5.8: Tokenized CSS rules for ApiTokensPanel in credentials.css.
+  const requiredSelectors = [
+    '.api-tokens-workspace',
+    '.api-tokens-grid',
+    '.api-tokens-field-group',
+    '.ttl-selector',
+    '.ttl-option',
+    '.token-copy-row',
+    '.nonce-table-wrap',
+    '.nonce-table',
+    '.revoke-action',
+  ];
+  for (const selector of requiredSelectors) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(
+      credentialsCss,
+      new RegExp(`${escaped}(?=[\\s{,:.[])`),
+      `credentials.css deve definir regra CSS para ${selector}`,
+    );
+  }
+
+  const extractRuleBody = selectorPattern => {
+    const match = credentialsCss.match(new RegExp(`${selectorPattern}\\s*\\{([^}]*)\\}`));
+    return match ? match[1] : null;
+  };
+
+  const ttlOptionBody = extractRuleBody('\\.ttl-option');
+  assert.ok(ttlOptionBody, 'credentials.css deve definir bloco CSS para .ttl-option');
+  const ttlMinHeightMatch = ttlOptionBody.match(/min-height\s*:\s*(\d+)px/);
+  assert.ok(
+    ttlMinHeightMatch && Number(ttlMinHeightMatch[1]) >= 32,
+    `.ttl-option deve declarar min-height >= 32px (SC 2.5.8 >= 24x24px), encontrado: "${ttlOptionBody}"`,
+  );
+  assert.match(
+    ttlOptionBody,
+    /var\(--arkhe-input-border\)/,
+    '.ttl-option deve usar var(--arkhe-input-border) para contraste >= 3:1 (SC 1.4.11)',
+  );
+
+  const ttlActiveBody =
+    extractRuleBody('\\.ttl-option\\[aria-pressed=(?:"true"|true)\\](?:\\s*,\\s*\\.ttl-option\\.active)?') ??
+    extractRuleBody('\\.ttl-option\\.active');
+  assert.ok(
+    ttlActiveBody,
+    'credentials.css deve definir estado ativo para .ttl-option[aria-pressed="true"] (ou .ttl-option.active)',
+  );
+  assert.match(
+    ttlActiveBody,
+    /var\(--arkhe-primary\)/,
+    'Estado ativo de .ttl-option deve usar var(--arkhe-primary)',
+  );
+  assert.match(
+    ttlActiveBody,
+    /var\(--arkhe-primary-fixed\)/,
+    'Estado ativo de .ttl-option deve usar var(--arkhe-primary-fixed)',
+  );
+
+  const revokeActionBody = extractRuleBody('\\.revoke-action');
+  assert.ok(revokeActionBody, 'credentials.css deve definir bloco CSS para .revoke-action');
+  const revokeMinHeightMatch = revokeActionBody.match(/min-height\s*:\s*(\d+)px/);
+  assert.ok(
+    revokeMinHeightMatch && Number(revokeMinHeightMatch[1]) >= 32,
+    `.revoke-action deve declarar min-height >= 32px (SC 2.5.8 >= 24x24px), encontrado: "${revokeActionBody}"`,
+  );
+  assert.match(
+    revokeActionBody,
+    /var\(--arkhe-/,
+    '.revoke-action deve usar tokens semânticos var(--arkhe-*)',
+  );
+
+  // Focus-visible ring must be present and never suppressed.
+  assert.match(
+    credentialsCss,
+    /\.ttl-option:focus-visible[\s\S]*?var\(--arkhe-focus-ring\)/,
+    '.ttl-option:focus-visible deve preservar anel de foco com var(--arkhe-focus-ring)',
+  );
+  assert.match(
+    credentialsCss,
+    /\.revoke-action:focus-visible[\s\S]*?var\(--arkhe-focus-ring\)/,
+    '.revoke-action:focus-visible deve preservar anel de foco com var(--arkhe-focus-ring)',
+  );
+
+  // No hardcoded hex colors in any ApiTokensPanel CSS rules.
+  const apiTokensBlocks =
+    credentialsCss.match(
+      /(?:\.api-tokens-[^{}]+|\.ttl-[^{}]+|\.token-[^{}]+|\.nonce-[^{}]+|\.revoke-action[^{}]+|\.scope-badge[^{}]*)\{[^}]*\}/g,
+    ) ?? [];
+  assert.ok(apiTokensBlocks.length > 0, 'Esperados blocos CSS de ApiTokensPanel em credentials.css');
+  for (const block of apiTokensBlocks) {
+    assert.equal(
+      /#[0-9a-fA-F]{3,8}\b/.test(block),
+      false,
+      `Regra CSS de ApiTokensPanel não deve conter cor hex hardcoded (use tokens --arkhe-*): ${block}`,
+    );
+    assert.equal(
+      /outline\s*:\s*(?:0|none)\b/.test(block),
+      false,
+      `Regra CSS de ApiTokensPanel não deve suprimir outline: ${block}`,
+    );
+  }
+});
+
