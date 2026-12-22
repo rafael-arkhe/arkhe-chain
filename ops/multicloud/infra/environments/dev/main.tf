@@ -283,16 +283,22 @@ variable "evidence_monthly_budget_usd" {
 }
 
 module "eks" {
-  source                 = "../../modules/aws-eks"
-  name                   = var.name
-  kubernetes_version     = var.eks_version
-  vpc_id                 = var.aws_vpc_id
-  subnet_ids             = var.aws_subnet_ids
-  public_subnet_cidrs    = var.aws_public_subnet_cidrs
-  private_subnet_cidrs   = var.aws_private_subnet_cidrs
-  data_subnet_cidrs      = var.aws_data_subnet_cidrs
-  enable_flow_logs       = var.aws_enable_flow_logs
-  administrator_role_arn = var.aws_administrator_role_arn
+  source                      = "../../modules/aws-eks"
+  name                        = var.name
+  kubernetes_version          = var.eks_version
+  vpc_id                      = var.aws_vpc_id
+  subnet_ids                  = var.aws_subnet_ids
+  public_subnet_cidrs         = var.aws_public_subnet_cidrs
+  private_subnet_cidrs        = var.aws_private_subnet_cidrs
+  data_subnet_cidrs           = var.aws_data_subnet_cidrs
+  enable_flow_logs            = var.aws_enable_flow_logs
+  administrator_role_arn      = var.aws_administrator_role_arn
+  environment                 = var.environment
+  cost_center                 = var.cost_center
+  cost_tags                   = var.cost_tags
+  monthly_budget_usd          = var.eks_monthly_budget_usd
+  budget_alert_thresholds_pct = var.budget_alert_thresholds_pct
+  budget_notification_emails  = var.budget_notification_emails
 }
 module "aks" {
   source                       = "../../modules/azure-aks"
@@ -309,18 +315,33 @@ module "aks" {
   network_watcher_name         = var.azure_network_watcher_name
   flow_logs_storage_account_id = var.azure_flow_logs_storage_account_id
   administrator_group_ids      = var.azure_administrator_group_ids
+  environment                  = var.environment
+  cost_center                  = var.cost_center
+  cost_tags                    = var.cost_tags
+  monthly_budget_usd           = var.aks_monthly_budget_usd
+  budget_alert_thresholds_pct  = var.budget_alert_thresholds_pct
+  budget_notification_emails   = var.budget_notification_emails
 }
 module "evidence" {
-  source               = "../../modules/evidence-storage"
-  bucket_name          = var.bucket_name
-  storage_account_name = var.storage_account_name
-  resource_group_name  = var.azure_resource_group_name
-  location             = "westeurope"
+  source                      = "../../modules/evidence-storage"
+  bucket_name                 = var.bucket_name
+  storage_account_name        = var.storage_account_name
+  resource_group_name         = var.azure_resource_group_name
+  location                    = "westeurope"
+  environment                 = var.environment
+  cost_center                 = var.cost_center
+  cost_tags                   = var.cost_tags
+  monthly_budget_usd          = var.evidence_monthly_budget_usd
+  budget_alert_thresholds_pct = var.budget_alert_thresholds_pct
+  budget_notification_emails  = var.budget_notification_emails
 }
 output "eks_endpoint" { value = module.eks.endpoint }
 output "eks_network_segmentation" { value = module.eks.network_segmentation }
 output "eks_network_layer" { value = module.eks.network_layer }
+output "eks_finops_budget" { value = module.eks.finops_budget }
 output "aks_id" { value = module.aks.cluster_id }
 output "aks_network_segmentation" { value = module.aks.network_segmentation }
 output "aks_network_layer" { value = module.aks.network_layer }
+output "aks_finops_budget" { value = module.aks.finops_budget }
 output "evidence_blob_url" { value = module.evidence.blob_url }
+output "evidence_finops_budget" { value = module.evidence.finops_budget }

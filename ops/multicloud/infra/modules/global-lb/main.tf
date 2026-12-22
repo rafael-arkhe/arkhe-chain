@@ -113,6 +113,19 @@ variable "cost_tags" {
   default     = {}
   description = "Tags adicionais de alocação de custo mescladas ao contrato padrão FinOps."
 }
+
+locals {
+  finops_tags = merge(
+    {
+      environment = var.environment
+      cost_center = var.cost_center
+      managed_by  = "terraform"
+      module      = "global-lb"
+    },
+    var.cost_tags,
+  )
+}
+
 resource "cloudflare_load_balancer_monitor" "http" {
   account_id       = var.account_id
   type             = "https"
@@ -243,5 +256,19 @@ output "cdn_cache_policy" {
 output "cdn_cache_ruleset_id" {
   description = "ID do ruleset Cloudflare http_request_cache_settings quando enable_cdn_cache_rules=true."
   value       = var.enable_cdn_cache_rules ? cloudflare_ruleset.cdn_cache[0].id : null
+}
+output "finops_budget" {
+  description = "Contrato FinOps de alocação de custos e teto mensal do roteamento global Cloudflare."
+  value = {
+    provider             = "cloudflare"
+    module               = "global-lb"
+    environment          = var.environment
+    cost_center          = var.cost_center
+    monthly_budget_usd   = var.monthly_budget_usd
+    alert_thresholds_pct = var.budget_alert_thresholds_pct
+    budget_resource_id   = null
+    budget_resource_name = "${var.hostname}-monthly-budget"
+    tags                 = local.finops_tags
+  }
 }
 # This is HTTP availability only; it must never be used as a writer election.

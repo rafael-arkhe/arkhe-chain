@@ -166,6 +166,19 @@ variable "budget_notification_emails" {
     error_message = "budget_notification_emails deve conter ao menos um e-mail válido."
   }
 }
+
+locals {
+  finops_tags = merge(
+    {
+      environment = var.environment
+      cost_center = var.cost_center
+      managed_by  = "terraform"
+      module      = "aws-eks"
+    },
+    var.cost_tags,
+  )
+}
+
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
   version = "20.37.2"
@@ -197,6 +210,7 @@ module "eks" {
       vpc_security_group_ids = [aws_security_group.workload_plane.id]
     }
   }
+  tags = local.finops_tags
 }
 
 resource "aws_security_group" "workload_plane" {
@@ -323,6 +337,36 @@ resource "aws_flow_log" "this" {
   log_destination_type = "cloud-watch-logs"
   log_destination      = aws_cloudwatch_log_group.vpc_flow_logs[0].arn
   iam_role_arn         = aws_iam_role.vpc_flow_logs[0].arn
+  tags                 = local.finops_tags
+}
+
+resource "aws_budgets_budget" "monthly" {
+  name         = "${var.name}-monthly-budget"
+  budget_type  = "COST"
+  limit_amount = tostring(var.monthly_budget_usd)
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  cost_filter {
+    name = "TagKeyValue"
+    values = [
+      format("user:cost_center$%s", var.cost_center),
+      format("user:environment$%s", var.environment),
+    ]
+  }
+
+  dynamic "notification" {
+    for_each = toset([for t in var.budget_alert_thresholds_pct : tostring(t)])
+    content {
+      comparison_operator        = "GREATER_THAN"
+      threshold                  = tonumber(notification.value)
+      threshold_type             = "PERCENTAGE"
+      notification_type          = "ACTUAL"
+      subscriber_email_addresses = var.budget_notification_emails
+    }
+  }
+
+  tags = local.finops_tags
 }
 
 output "cluster_name" { value = module.eks.cluster_name }
@@ -352,5 +396,20 @@ output "network_layer" {
     subnet_ids             = var.subnet_ids
     transparent_encryption = var.cilium_encryption_mode
     sidecarless            = true
+  }
+}
+
+output "finops_budget" {
+  description = "Contrato FinOps de alocação de custos e orçamento mensal do cluster EKS."
+  value = {
+    provider             = "aws"
+    module               = "aws-eks"
+    environment          = var.environment
+    cost_center          = var.cost_center
+    monthly_budget_usd   = var.monthly_budget_usd
+    alert_thresholds_pct = var.budget_alert_thresholds_pct
+    budget_resource_id   = aws_budgets_budget.monthly.id
+    budget_resource_name = aws_budgets_budget.monthly.name
+    tags                 = local.finops_tags
   }
 }

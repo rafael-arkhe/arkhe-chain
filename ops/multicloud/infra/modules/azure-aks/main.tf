@@ -193,6 +193,23 @@ variable "budget_start_date" {
     error_message = "budget_start_date deve seguir o formato YYYY-MM-01T00:00:00Z."
   }
 }
+
+locals {
+  finops_tags = merge(
+    {
+      environment = var.environment
+      cost_center = var.cost_center
+      managed_by  = "terraform"
+      module      = "azure-aks"
+    },
+    var.cost_tags,
+  )
+}
+
+data "azurerm_resource_group" "this" {
+  name = var.resource_group_name
+}
+
 resource "azurerm_kubernetes_cluster" "this" {
   name                              = var.name
   location                          = var.location
@@ -224,6 +241,7 @@ resource "azurerm_kubernetes_cluster" "this" {
     network_data_plane = "cilium"
     network_policy     = "cilium"
   }
+  tags = local.finops_tags
   lifecycle {
     ignore_changes = [default_node_pool[0].node_count]
   }
@@ -355,6 +373,39 @@ resource "azurerm_network_watcher_flow_log" "data_plane" {
   }
 }
 
+resource "azurerm_consumption_budget_resource_group" "monthly" {
+  name              = "${var.name}-monthly-budget"
+  resource_group_id = data.azurerm_resource_group.this.id
+  amount            = var.monthly_budget_usd
+  time_grain        = "Monthly"
+
+  time_period {
+    start_date = var.budget_start_date
+  }
+
+  filter {
+    tag {
+      name   = "cost_center"
+      values = [var.cost_center]
+    }
+    tag {
+      name   = "environment"
+      values = [var.environment]
+    }
+  }
+
+  dynamic "notification" {
+    for_each = toset([for t in var.budget_alert_thresholds_pct : tostring(t)])
+    content {
+      enabled        = true
+      threshold      = tonumber(notification.value)
+      operator       = "GreaterThan"
+      threshold_type = "Actual"
+      contact_emails = var.budget_notification_emails
+    }
+  }
+}
+
 output "cluster_id" { value = azurerm_kubernetes_cluster.this.id }
 output "oidc_issuer_url" { value = azurerm_kubernetes_cluster.this.oidc_issuer_url }
 output "private_subnet_cidrs" { value = var.private_subnet_cidrs }
@@ -386,5 +437,20 @@ output "network_layer" {
     network_policy         = azurerm_kubernetes_cluster.this.network_profile[0].network_policy
     transparent_encryption = var.cilium_encryption_mode
     sidecarless            = true
+  }
+}
+
+output "finops_budget" {
+  description = "Contrato FinOps de alocação de custos e orçamento mensal do cluster AKS."
+  value = {
+    provider             = "azure"
+    module               = "azure-aks"
+    environment          = var.environment
+    cost_center          = var.cost_center
+    monthly_budget_usd   = var.monthly_budget_usd
+    alert_thresholds_pct = var.budget_alert_thresholds_pct
+    budget_resource_id   = azurerm_consumption_budget_resource_group.monthly.id
+    budget_resource_name = azurerm_consumption_budget_resource_group.monthly.name
+    tags                 = local.finops_tags
   }
 }
