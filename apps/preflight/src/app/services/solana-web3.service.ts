@@ -170,8 +170,8 @@ export class SolanaWeb3Service {
     // Mutations use a single request: a lost response must never cause automatic resubmission.
     if (['sendTransaction', 'requestAirdrop'].includes(method)) {
       const response = await fetch('/api/solana-proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rpcUrl, body: payload }), signal: AbortSignal.timeout(15000) });
-      const json = await response.json();
-      if (!response.ok || json.error) throw new Error(json.error?.message || json.error || 'Falha na requisição Solana.');
+      const json = await this.parseProxyJson(response);
+      if (json.error) throw new Error(typeof json.error === 'string' ? json.error : json.error.message || 'Falha na requisição Solana.');
       return json.result as T;
     }
 
@@ -206,16 +206,65 @@ export class SolanaWeb3Service {
       signal: AbortSignal.timeout(8000)
     });
 
-    if (!proxyResponse.ok) {
-      throw new Error(`Proxy Solana HTTP ${proxyResponse.status}: ${proxyResponse.statusText}`);
-    }
-
-    const proxyJson = await proxyResponse.json();
+    const proxyJson = await this.parseProxyJson(proxyResponse);
     if (proxyJson.error) {
       throw new Error(typeof proxyJson.error === 'string' ? proxyJson.error : proxyJson.error.message || 'Erro RPC Solana');
     }
 
     return proxyJson.result as T;
+  }
+
+  private async parseProxyJson(response: Response): Promise<{ result?: unknown; error?: string | { message?: string } }> {
+    if (!response.ok) {
+      const bodyText = typeof response.text === 'function' ? (await response.text().catch(() => '')).trim() : '';
+      let detail = bodyText.replace(/\s+/g, ' ').slice(0, 200);
+      if (bodyText.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(bodyText) as { error?: string | { message?: string } };
+          if (typeof parsed.error === 'string' && parsed.error.trim()) {
+            detail = parsed.error.trim();
+          } else if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+            detail = parsed.error.message.trim();
+          }
+        } catch {
+          // Mantém fallback mínimo de texto para respostas não-OK.
+        }
+      }
+      const statusLabel = `Proxy Solana HTTP ${response.status}${response.statusText ? `: ${response.statusText}` : ''}`;
+      throw new SolanaRpcHttpError(
+        response.status,
+        response.statusText,
+        detail ? `${statusLabel} (${detail})` : statusLabel
+      );
+    }
+
+    const contentType = response.headers?.get('content-type') ?? '';
+    if (contentType && !contentType.toLowerCase().includes('json')) {
+      throw new SolanaRpcHttpError(
+        response.status,
+        response.statusText,
+        `Proxy Solana retornou Content-Type inesperado (${contentType}) com HTTP ${response.status}.`
+      );
+    }
+
+    try {
+      const parsed: unknown = await response.json();
+      if (!parsed || typeof parsed !== 'object') {
+        throw new SolanaRpcHttpError(
+          response.status,
+          response.statusText,
+          `Proxy Solana retornou corpo JSON inesperado com HTTP ${response.status}.`
+        );
+      }
+      return parsed as { result?: unknown; error?: string | { message?: string } };
+    } catch (error) {
+      if (error instanceof SolanaRpcHttpError) throw error;
+      throw new SolanaRpcHttpError(
+        response.status,
+        response.statusText,
+        `Proxy Solana retornou JSON inválido com HTTP ${response.status}.`
+      );
+    }
   }
 
   // --- Wallet Management ---
