@@ -30,9 +30,156 @@ import pathlib
 import re
 import sys
 import tomllib
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+SUPPORTED_LOCKFILE_ECOSYSTEMS: frozenset[str] = frozenset({"cargo", "uv", "npm", "pnpm"})
+ALLOWED_DEP_ROLES: frozenset[str] = frozenset({"telemetry", "eval_harness"})
+
+
+@dataclass(frozen=True)
+class LockedDepSpec:
+    """Contrato fail-closed de dependência fixada por versão exata e hash em lockfile."""
+
+    name: str
+    ecosystem: str
+    lockfile: str
+    exact_version: str
+    expected_hash: str
+    role: str = "telemetry"
+
+
+# Catálogo canônico de dependências de telemetria e harness de avaliação fixadas em lockfile.
+LOCKED_TELEMETRY_AND_EVAL_DEPS: tuple[LockedDepSpec, ...] = (
+    # Telemetria Rust (Cargo.lock)
+    LockedDepSpec(
+        name="opentelemetry",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.1",
+        expected_hash="8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="opentelemetry_sdk",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.1",
+        expected_hash="372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="opentelemetry-otlp",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.1",
+        expected_hash="0756af24841e367128ef31c831999937b8b5c5197d47914590d8f4e2e88c2e1a",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="tracing",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.1.44",
+        expected_hash="63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="tracing-opentelemetry",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.34.0",
+        expected_hash="0a904802a1b902f43638b677ff2a650847e3b4404101b6c586d648e8c1e3e8fe",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="tracing-subscriber",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.3.23",
+        expected_hash="cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="metrics",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.24.6",
+        expected_hash="89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="metrics-exporter-prometheus",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.18.3",
+        expected_hash="1db0d8f1fc9e62caebd0319e11eaec5822b0186c171568f0480b46a0137f9108",
+        role="telemetry",
+    ),
+    # Telemetria e harness de avaliação Python (uv.lock)
+    LockedDepSpec(
+        name="pytest",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="9.2.0",
+        expected_hash="sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b",
+        role="eval_harness",
+    ),
+    LockedDepSpec(
+        name="httpx",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="0.29.0",
+        expected_hash="sha256:700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593",
+        role="eval_harness",
+    ),
+    LockedDepSpec(
+        name="opentelemetry-api",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="1.46.1",
+        expected_hash="sha256:070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="prometheus-client",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="0.26.0",
+        expected_hash="sha256:04a91bcf94e2cf74a44a1a874d651a2e853ed354b6e822f3b7487751465d5c2b",
+        role="telemetry",
+    ),
+    # Harness de avaliação Web/A11y (pnpm-lock.yaml)
+    LockedDepSpec(
+        name="@playwright/test",
+        ecosystem="pnpm",
+        lockfile="pnpm-lock.yaml",
+        exact_version="1.65.2",
+        expected_hash="sha512-YCNiTHPXCL7V3SOXfjAW27WcmwhqtInvsSbz8by1nRKZ7n6/GGgZfXtEx2ALLs+yUpiMptPFCT9V4HskTVw8Tg==",
+        role="eval_harness",
+    ),
+    LockedDepSpec(
+        name="@axe-core/playwright",
+        ecosystem="pnpm",
+        lockfile="pnpm-lock.yaml",
+        exact_version="4.10.2",
+        expected_hash="sha512-6/b5BJjG6hDaRNtgzLIfKr5DfwyiLHO4+ByTLB0cJgWSM8Ll7KqtdblIS6bEkwSF642/Ex91vNqIl3GLXGlceg==",
+        role="eval_harness",
+    ),
+)
+
+
+def check_locked_telemetry_and_eval_deps(
+    root: pathlib.Path = ROOT,
+    specs: Sequence[LockedDepSpec] = LOCKED_TELEMETRY_AND_EVAL_DEPS,
+) -> list[str]:
+    """Valida que cada LockedDepSpec possui versão exata e hash verificado em lockfile."""
+    # Interface definida no Commit 1; validação implementada no Commit 2.
+    _ = (root, specs)
+    return []
 
 ALERTMANAGER_FILE_SD_CONTAINER_PATH = "/etc/prometheus/targets/alertmanager-targets.json"
 ALERTMANAGER_FILE_SD_HOST_PATH = ROOT / "ops/local/alertmanager-targets.json"
