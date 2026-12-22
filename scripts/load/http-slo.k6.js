@@ -13,7 +13,7 @@ import { check, sleep } from 'k6';
  * - TARGET_SERVICE: arkhe-ask | arkhe-runtime | solana-swap-gateway | arkhe-intra (padrão: arkhe-ask)
  * - PROFILE: smoke | load | stress (padrão: smoke)
  * - BASE_URL: sobrescreve `default_base_url` do serviço selecionado
- * - AUTH_TOKEN: token Bearer opcional para habilitar rotas marcadas com `requires_auth: true`
+ * - AUTH_TOKEN: token Bearer obrigatório em perfis com `fail_on_missing_auth: true` (`load`/`stress`) para rotas `requires_auth: true` (opcional em `smoke`)
  */
 
 const rawBudgets = open('./slo-budgets.json');
@@ -47,6 +47,22 @@ const AUTH_TOKEN = (
   __ENV.AUTH_TOKEN ||
   (TARGET_SERVICE === 'solana-swap-gateway' ? __ENV.ARKHE_SOLANA_SWAP_TOKEN || '' : '')
 ).trim();
+
+const failOnMissingAuth =
+  typeof profileConfig.fail_on_missing_auth === 'boolean'
+    ? profileConfig.fail_on_missing_auth
+    : PROFILE === 'load' || PROFILE === 'stress';
+
+const skippedAuthRoutes = (serviceConfig.routes || []).filter(
+  (route) => route.requires_auth && !AUTH_TOKEN,
+);
+
+if (skippedAuthRoutes.length > 0 && failOnMissingAuth) {
+  const names = skippedAuthRoutes.map((route) => route.name).join(', ');
+  throw new Error(
+    `FAIL_CLOSED: perfil "${PROFILE}" exige AUTH_TOKEN para rotas requires_auth de "${TARGET_SERVICE}" (${names}); filtro silencioso bloqueado por fail_on_missing_auth`,
+  );
+}
 
 const activeRoutes = (serviceConfig.routes || []).filter((route) => {
   if (route.requires_auth && !AUTH_TOKEN) {
