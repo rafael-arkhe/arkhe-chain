@@ -2,19 +2,62 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+
 
 def validate_upstream_url(url: str, *, field_name: str = "upstream_url") -> str:
-    """Contrato de validação de URLs upstream HTTP(S) sem credenciais nem endereços link-local/metadados."""
+    """Valida URLs upstream HTTP(S) rejeitando credenciais embutidas e hosts link-local/metadados."""
     normalized = url.strip()
     if not normalized:
         raise ValueError(f"FAIL_CLOSED: {field_name} não pode ser vazio.")
+
+    parsed = urlsplit(normalized)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"FAIL_CLOSED: {field_name} exige esquema http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"FAIL_CLOSED: {field_name} não pode conter credenciais embutidas na URL.")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"FAIL_CLOSED: {field_name} exige hostname válido.")
+
+    normalized_host = hostname.lower().rstrip(".")
+    if normalized_host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"FAIL_CLOSED: {field_name} aponta para host de metadados bloqueado.")
+
+    try:
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
+            normalized_host
+        )
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        candidate_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            candidate_ips.append(ip_obj.ipv4_mapped)
+        for candidate in candidate_ips:
+            if candidate.is_link_local or candidate.is_unspecified or candidate.is_multicast:
+                raise ValueError(
+                    f"FAIL_CLOSED: {field_name} aponta para endereço link-local/metadados bloqueado."
+                )
+
     return normalized.rstrip("/")
 
 

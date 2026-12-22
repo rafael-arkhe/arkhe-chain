@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import hmac
 import importlib
 import json
 import re
@@ -38,6 +39,7 @@ from .contracts import (
     JobStatus,
     QueueUnavailableError,
     ServingBackend,
+    ServingGatewayError,
     ServingStreamRequest,
     StreamEvent,
     StreamEventType,
@@ -50,6 +52,7 @@ from .contracts import (
     VoiceEventType,
     VoiceSessionConfig,
     VoiceStreamEvent,
+    validate_upstream_url,
 )
 
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
@@ -150,6 +153,24 @@ class GatewayConfig:
     whisper_base_url: str | None = None
     piper_base_url: str | None = None
 
+    def __post_init__(self) -> None:
+        validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
+        validate_upstream_url(self.ollama_base_url, field_name="ollama_base_url")
+        validate_upstream_url(self.arkhe_ask_url, field_name="arkhe_ask_url")
+        if self.whisper_base_url is not None:
+            validate_upstream_url(self.whisper_base_url, field_name="whisper_base_url")
+        if self.piper_base_url is not None:
+            validate_upstream_url(self.piper_base_url, field_name="piper_base_url")
+        if self.max_stream_bytes < 1:
+            raise ValueError("FAIL_CLOSED: max_stream_bytes deve ser >= 1.")
+        if not self.allow_insecure_unauthenticated and not (
+            self.api_bearer_token and self.api_bearer_token.strip()
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: api_bearer_token é obrigatório por padrão "
+                "(defina allow_insecure_unauthenticated=True apenas em dev/test)."
+            )
+
 
 def _format_sse(event: StreamEvent) -> str:
     """Formata um evento tipado no protocolo Server-Sent Events (SSE)."""
@@ -203,7 +224,7 @@ class ArkheAskCitationVerifier:
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
+        self._base_url = validate_upstream_url(base_url, field_name="arkhe_ask_url")
         self._client = client
         self._timeout_seconds = timeout_seconds
 
@@ -237,7 +258,7 @@ class ArkheAskCitationVerifier:
         except (httpx.HTTPError, TimeoutError) as exc:
             raise UpstreamServingError(
                 "arkhe_ask_unavailable",
-                f"Falha ao consultar o gate de citações arkhe-ask: {exc}",
+                "Falha ao consultar o gate de citações arkhe-ask.",
             ) from exc
         finally:
             if close_client:
@@ -256,7 +277,7 @@ class ArkheAskCitationVerifier:
             except (ValueError, KeyError, TypeError, ValidationError) as exc:
                 raise UpstreamServingError(
                     "invalid_verifier_response",
-                    f"Resposta malformada do gate arkhe-ask: {exc}",
+                    "Resposta malformada do gate arkhe-ask.",
                 ) from exc
             return CitationVerificationResult(
                 verified=True,
@@ -365,36 +386,39 @@ class ArkheNativeCitationVerifier:
         evidence_ids: list[str] = []
 
         for claim in effective_claims:
-            chunk = evidence_map.get(claim.evidence_id)
-            if chunk is None:
+            evidence_chunk = evidence_map.get(claim.evidence_id)
+            if evidence_chunk is None:
                 return CitationVerificationResult(
                     verified=False,
                     error_code="unknown_evidence",
                     detail=f"Evidência citada não encontrada: {claim.evidence_id!r}.",
                     http_status=422,
                 )
-            if chunk.id not in evidence_ids:
-                evidence_ids.append(chunk.id)
+            if evidence_chunk.id not in evidence_ids:
+                evidence_ids.append(evidence_chunk.id)
 
             for entity in self._extract_entities(claim.text):
-                if entity not in chunk.text:
+                if entity not in evidence_chunk.text:
                     return CitationVerificationResult(
                         verified=False,
                         error_code="unsupported_claim",
-                        detail=f"Entidade {entity!r} ausente na evidência {chunk.id!r}.",
+                        detail=f"Entidade {entity!r} ausente na evidência {evidence_chunk.id!r}.",
                         http_status=422,
                     )
 
-            if self._has_negation(claim.text) != self._has_negation(chunk.text):
+            if self._has_negation(claim.text) != self._has_negation(evidence_chunk.text):
                 return CitationVerificationResult(
                     verified=False,
                     error_code="semantic_contradiction",
-                    detail=f"Inversão de polaridade de negação em relação à evidência {chunk.id!r}.",
+                    detail=(
+                        f"Inversão de polaridade de negação em relação à evidência "
+                        f"{evidence_chunk.id!r}."
+                    ),
                     http_status=422,
                 )
 
             claim_kw = self._keywords(claim.text)
-            chunk_kw = self._keywords(chunk.text)
+            chunk_kw = self._keywords(evidence_chunk.text)
             if claim_kw:
                 overlap = len(claim_kw & chunk_kw) / len(claim_kw)
                 if overlap < self._min_overlap:
@@ -403,7 +427,7 @@ class ArkheNativeCitationVerifier:
                         error_code="insufficient_support",
                         detail=(
                             f"Sobreposição lexical insuficiente ({overlap:.2f} < {self._min_overlap:.2f}) "
-                            f"para a evidência {chunk.id!r}."
+                            f"para a evidência {evidence_chunk.id!r}."
                         ),
                         http_status=422,
                     )
@@ -436,8 +460,8 @@ class UpstreamInferenceProxy:
         ollama_base_url: str,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        self._vllm_base_url = vllm_base_url.rstrip("/")
-        self._ollama_base_url = ollama_base_url.rstrip("/")
+        self._vllm_base_url = validate_upstream_url(vllm_base_url, field_name="vllm_base_url")
+        self._ollama_base_url = validate_upstream_url(ollama_base_url, field_name="ollama_base_url")
         self._client = client
 
     @asynccontextmanager
@@ -482,7 +506,7 @@ class UpstreamInferenceProxy:
             except (httpx.HTTPError, TimeoutError) as exc:
                 raise UpstreamServingError(
                     f"{request.backend.value}_unavailable",
-                    f"Runtime {request.backend.value} indisponível: {exc}",
+                    f"Runtime {request.backend.value} indisponível.",
                 ) from exc
 
             if response.status_code != 200:
@@ -517,7 +541,7 @@ class UpstreamInferenceProxy:
             except ValueError as exc:
                 raise UpstreamServingError(
                     "vllm_malformed_chunk",
-                    f"Chunk SSE malformado recebido do vLLM: {exc}",
+                    "Chunk SSE malformado recebido do vLLM.",
                 ) from exc
             choices = chunk.get("choices") or []
             if not choices:
@@ -541,7 +565,7 @@ class UpstreamInferenceProxy:
             except ValueError as exc:
                 raise UpstreamServingError(
                     "ollama_malformed_chunk",
-                    f"Chunk NDJSON malformado recebido do Ollama: {exc}",
+                    "Chunk NDJSON malformado recebido do Ollama.",
                 ) from exc
             message = chunk.get("message") or {}
             text = message.get("content")
@@ -663,7 +687,7 @@ class RedisJobQueue:
         except Exception as exc:
             raise QueueUnavailableError(
                 "redis_enqueue_failed",
-                f"Falha ao enfileirar job no Redis/Celery: {exc}",
+                "Falha ao enfileirar job no Redis/Celery.",
             ) from exc
         return record
 
@@ -674,7 +698,7 @@ class RedisJobQueue:
         except Exception as exc:
             raise QueueUnavailableError(
                 "redis_read_failed",
-                f"Falha ao consultar job no Redis: {exc}",
+                "Falha ao consultar job no Redis.",
             ) from exc
         if raw is None:
             return None
@@ -692,7 +716,7 @@ class RedisJobQueue:
         except Exception as exc:
             raise QueueUnavailableError(
                 "redis_write_failed",
-                f"Falha ao atualizar job no Redis: {exc}",
+                "Falha ao atualizar job no Redis.",
             ) from exc
 
     async def ping(self) -> dict[str, Any]:
@@ -702,7 +726,7 @@ class RedisJobQueue:
         except Exception as exc:
             raise QueueUnavailableError(
                 "redis_ping_failed",
-                f"Broker Redis indisponível: {exc}",
+                "Broker Redis indisponível.",
             ) from exc
         return {"backend": "redis", "ready": bool(pong)}
 
@@ -718,7 +742,9 @@ class WhisperStreamingSttAdapter:
         timeout_seconds: float = 15.0,
         transcribe_fn: Callable[[bytes, str, str, int], str] | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/") if base_url else None
+        self._base_url = (
+            validate_upstream_url(base_url, field_name="whisper_base_url") if base_url else None
+        )
         self._client = client
         self._timeout_seconds = timeout_seconds
         self._transcribe_fn = transcribe_fn
@@ -770,7 +796,7 @@ class WhisperStreamingSttAdapter:
                     except (httpx.HTTPError, TimeoutError) as exc:
                         raise UpstreamServingError(
                             "stt_unavailable",
-                            f"Serviço STT Whisper indisponível: {exc}",
+                            "Serviço STT Whisper indisponível.",
                         ) from exc
                     if resp.status_code != 200:
                         raise UpstreamServingError(
@@ -783,7 +809,7 @@ class WhisperStreamingSttAdapter:
                     except ValueError as exc:
                         raise UpstreamServingError(
                             "stt_malformed_response",
-                            f"Resposta malformada do serviço STT Whisper: {exc}",
+                            "Resposta malformada do serviço STT Whisper.",
                         ) from exc
                 if text:
                     emitted_any = True
@@ -807,7 +833,9 @@ class PiperStreamingTtsAdapter:
         mime_type: str = "audio/pcm;rate=16000",
         synthesize_fn: Callable[[str, str, str], bytes] | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/") if base_url else None
+        self._base_url = (
+            validate_upstream_url(base_url, field_name="piper_base_url") if base_url else None
+        )
         self._client = client
         self._timeout_seconds = timeout_seconds
         self._mime_type = mime_type
@@ -859,7 +887,7 @@ class PiperStreamingTtsAdapter:
                     except (httpx.HTTPError, TimeoutError) as exc:
                         raise UpstreamServingError(
                             "tts_unavailable",
-                            f"Serviço TTS Piper indisponível: {exc}",
+                            "Serviço TTS Piper indisponível.",
                         ) from exc
                     if resp.status_code != 200:
                         raise UpstreamServingError(
@@ -989,10 +1017,16 @@ def create_serving_gateway_app(
     )
 
     def _enforce_auth(authorization: str | None) -> None:
-        if not cfg.api_bearer_token:
-            return
-        expected = f"Bearer {cfg.api_bearer_token}"
-        if authorization != expected:
+        token = (cfg.api_bearer_token or "").strip()
+        if not token:
+            if cfg.allow_insecure_unauthenticated:
+                return
+            raise HTTPException(
+                status_code=503,
+                detail="Gateway sem credencial de autenticação configurada (fail-closed).",
+            )
+        expected = f"Bearer {token}"
+        if not authorization or not hmac.compare_digest(authorization, expected):
             raise HTTPException(
                 status_code=401,
                 detail="Token de autorização ausente ou inválido.",
@@ -1006,12 +1040,15 @@ def create_serving_gateway_app(
             )
 
     async def _authenticate_websocket(websocket: WebSocket) -> bool:
-        if not cfg.api_bearer_token:
-            return True
+        token = (cfg.api_bearer_token or "").strip()
+        if not token:
+            if cfg.allow_insecure_unauthenticated:
+                return True
+            await websocket.close(code=1008, reason="Não autorizado")
+            return False
         auth_header = websocket.headers.get("authorization")
-        query_token = websocket.query_params.get("token")
-        expected = f"Bearer {cfg.api_bearer_token}"
-        if auth_header != expected and query_token != cfg.api_bearer_token:
+        expected = f"Bearer {token}"
+        if not auth_header or not hmac.compare_digest(auth_header, expected):
             await websocket.close(code=1008, reason="Não autorizado")
             return False
         return True
@@ -1023,8 +1060,17 @@ def create_serving_gateway_app(
         await active_queue.update(record.model_copy(update={"status": JobStatus.RUNNING}))
         try:
             tokens: list[str] = []
+            collected_bytes = 0
             async with proxy.open_token_stream(req) as stream:
                 async for token in stream:
+                    token_bytes = len(token.encode("utf-8"))
+                    if collected_bytes + token_bytes > cfg.max_stream_bytes:
+                        raise ServingGatewayError(
+                            error_code="stream_size_limit_exceeded",
+                            detail="Volume acumulado do stream excede o limite configurado.",
+                            http_status=413,
+                        )
+                    collected_bytes += token_bytes
                     tokens.append(token)
             answer = "".join(tokens)
             result = await active_verifier.verify(
@@ -1055,12 +1101,17 @@ def create_serving_gateway_app(
                     )
                 )
         except Exception as exc:
+            error_detail = (
+                exc.detail
+                if isinstance(exc, ServingGatewayError)
+                else "Erro interno ao processar o job assíncrono."
+            )
             await active_queue.update(
                 record.model_copy(
                     update={
                         "status": JobStatus.FAILED,
                         "error_code": getattr(exc, "error_code", "worker_error"),
-                        "detail": str(exc),
+                        "detail": error_detail,
                     }
                 )
             )
@@ -1103,8 +1154,20 @@ def create_serving_gateway_app(
         if payload.buffer_until_verified:
             try:
                 tokens: list[str] = []
+                collected_bytes = 0
                 async with proxy.open_token_stream(payload) as upstream_tokens:
                     async for token in upstream_tokens:
+                        token_bytes = len(token.encode("utf-8"))
+                        if collected_bytes + token_bytes > cfg.max_stream_bytes:
+                            return JSONResponse(
+                                status_code=413,
+                                content={
+                                    "error": "stream_size_limit_exceeded",
+                                    "detail": "Volume acumulado do stream excede o limite configurado.",
+                                    "fail_closed": True,
+                                },
+                            )
+                        collected_bytes += token_bytes
                         tokens.append(token)
                 answer = "".join(tokens)
                 verification = await active_verifier.verify(
@@ -1193,11 +1256,26 @@ def create_serving_gateway_app(
         async def _live_sse() -> AsyncIterator[str]:
             seq = 0
             collected: list[str] = []
+            collected_bytes = 0
             first_token_ttft_ms: float | None = None
             try:
                 async for token in upstream_tokens:
                     if await request.is_disconnected():
                         return
+                    token_bytes = len(token.encode("utf-8"))
+                    if collected_bytes + token_bytes > cfg.max_stream_bytes:
+                        yield _format_sse(
+                            StreamEvent(
+                                event=StreamEventType.ERROR,
+                                sequence=seq,
+                                error_code="stream_size_limit_exceeded",
+                                detail="Volume acumulado do stream excede o limite configurado.",
+                                http_status=413,
+                                fail_closed=True,
+                            )
+                        )
+                        return
+                    collected_bytes += token_bytes
                     collected.append(token)
                     if first_token_ttft_ms is None:
                         first_token_ttft_ms = round(
@@ -1292,12 +1370,12 @@ def create_serving_gateway_app(
             raw_payload = await websocket.receive_json()
             try:
                 payload = ServingStreamRequest.model_validate(raw_payload)
-            except ValidationError as exc:
+            except ValidationError:
                 err_event = StreamEvent(
                     event=StreamEventType.ERROR,
                     sequence=seq,
                     error_code="invalid_request",
-                    detail=str(exc),
+                    detail="Payload de requisição inválido.",
                     http_status=422,
                     fail_closed=True,
                 )
@@ -1305,9 +1383,42 @@ def create_serving_gateway_app(
                 await websocket.close(code=1003)
                 return
 
+            client_host = websocket.client.host if websocket.client else "local"
+            try:
+                _enforce_rate_limit(f"{payload.tenant_id}:{client_host}")
+            except HTTPException:
+                err_event = StreamEvent(
+                    event=StreamEventType.ERROR,
+                    sequence=seq,
+                    error_code="rate_limit_exceeded",
+                    detail="Limite de taxa excedido para o cliente atual.",
+                    http_status=429,
+                    fail_closed=True,
+                )
+                await websocket.send_json(err_event.model_dump(mode="json", exclude_none=True))
+                await websocket.close(code=1008)
+                return
+
             collected: list[str] = []
+            collected_bytes = 0
             async with proxy.open_token_stream(payload) as upstream_tokens:
                 async for token in upstream_tokens:
+                    token_bytes = len(token.encode("utf-8"))
+                    if collected_bytes + token_bytes > cfg.max_stream_bytes:
+                        err_event = StreamEvent(
+                            event=StreamEventType.ERROR,
+                            sequence=seq,
+                            error_code="stream_size_limit_exceeded",
+                            detail="Volume acumulado do stream excede o limite configurado.",
+                            http_status=413,
+                            fail_closed=True,
+                        )
+                        await websocket.send_json(
+                            err_event.model_dump(mode="json", exclude_none=True)
+                        )
+                        await websocket.close(code=1009)
+                        return
+                    collected_bytes += token_bytes
                     collected.append(token)
                     token_event = StreamEvent(
                         event=StreamEventType.TOKEN,
@@ -1447,13 +1558,13 @@ def create_serving_gateway_app(
             raw_session = await websocket.receive_json()
             try:
                 session = VoiceSessionConfig.model_validate(raw_session)
-            except ValidationError as exc:
+            except ValidationError:
                 await _send_voice_event(
                     VoiceStreamEvent(
                         event=VoiceEventType.ERROR,
                         sequence=0,
                         error_code="invalid_voice_session",
-                        detail=str(exc),
+                        detail="Configuração de sessão de voz inválida.",
                         http_status=422,
                         fail_closed=True,
                     ),
@@ -1463,7 +1574,9 @@ def create_serving_gateway_app(
                 return
 
             client_host = websocket.client.host if websocket.client else "local"
-            if not limiter.allow(f"{session.tenant_id}:{client_host}"):
+            try:
+                _enforce_rate_limit(f"{session.tenant_id}:{client_host}")
+            except HTTPException:
                 await _send_voice_event(
                     VoiceStreamEvent(
                         event=VoiceEventType.ERROR,
@@ -1705,13 +1818,13 @@ def create_serving_gateway_app(
                 raw_frame = receive_task.result()
                 try:
                     frame = VoiceClientFrame.model_validate(raw_frame)
-                except ValidationError as exc:
+                except ValidationError:
                     await _send_voice_event(
                         VoiceStreamEvent(
                             event=VoiceEventType.ERROR,
                             sequence=0,
                             error_code="invalid_voice_frame",
-                            detail=str(exc),
+                            detail="Frame de voz inválido.",
                             http_status=422,
                             fail_closed=True,
                         ),
@@ -1771,14 +1884,14 @@ def create_serving_gateway_app(
                 if frame.audio_b64 is not None:
                     try:
                         raw_audio = base64.b64decode(frame.audio_b64, validate=True)
-                    except (binascii.Error, ValueError) as exc:
+                    except (binascii.Error, ValueError):
                         await _send_voice_event(
                             VoiceStreamEvent(
                                 event=VoiceEventType.ERROR,
                                 sequence=0,
                                 turn_id=active_turn.turn_id,
                                 error_code="invalid_audio_frame",
-                                detail=f"Payload base64 de áudio inválido: {exc}",
+                                detail="Payload base64 de áudio inválido.",
                                 http_status=422,
                                 fail_closed=True,
                             ),
@@ -1883,8 +1996,15 @@ def create_serving_gateway_app(
         authorization: str | None = Header(default=None),
         x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
     ) -> Any:
-        del request, x_tenant_id
         _enforce_auth(authorization)
+        tenant_id = (x_tenant_id or "").strip()
+        if not tenant_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Cabeçalho X-Tenant-Id obrigatório para consultar o job.",
+            )
+        client_host = request.client.host if request.client else "local"
+        _enforce_rate_limit(f"{tenant_id}:{client_host}")
         try:
             record = await active_queue.get(job_id)
         except QueueUnavailableError as exc:
@@ -1896,7 +2016,7 @@ def create_serving_gateway_app(
                     "fail_closed": True,
                 },
             )
-        if record is None:
+        if record is None or not hmac.compare_digest(record.tenant_id, tenant_id):
             raise HTTPException(status_code=404, detail="Job não encontrado.")
         return record
 
