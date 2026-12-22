@@ -639,6 +639,11 @@ jobs:
           ref: ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6
           path: .adversarial-harness-tools
           persist-credentials: false
+      - name: Cache adversarial harness Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .adversarial-harness-tools
+          shared-key: adversarial-harness-ae5c14f1
       - name: Run deterministic offline adversarial harness
         run: |
           set -euo pipefail

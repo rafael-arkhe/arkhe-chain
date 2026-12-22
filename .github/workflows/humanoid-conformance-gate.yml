@@ -144,6 +144,9 @@ jobs:
       - name: Install ARM Cortex-M7F target (STM32H7 no_std safety MCU)
         run: rustup target add thumbv7em-none-eabihf
 
+      - name: Cache Cargo registry and build state
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Cross-compile no_std SafetyPlane core and STM32H7 MCU firmware
         run: |
           cargo check --locked -p arkhe-safety-core --target thumbv7em-none-eabihf
