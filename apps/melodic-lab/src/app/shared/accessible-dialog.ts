@@ -23,6 +23,11 @@ export interface AccessibleDialogOptions<D = unknown> {
   width?: string;
   maxHeight?: string;
   panelClass?: string | string[];
+  canClose?: () => boolean;
+}
+
+export interface NativeDialogCloseOptions {
+  force?: boolean;
 }
 
 const TABBABLE_SELECTOR = [
@@ -38,16 +43,28 @@ export class NativeDialogRef<R = unknown> {
   private readonly closedSubject = new Subject<R | undefined>();
   private isClosed = false;
   private disposeFn: (() => void) | null = null;
+  private closeGuardFn: (() => boolean) | null = null;
 
   readonly closed: Observable<R | undefined> = this.closedSubject.asObservable();
+
+  setCloseGuard(guard: (() => boolean) | null): void {
+    this.closeGuardFn = guard;
+  }
+
+  canClose(): boolean {
+    return this.closeGuardFn ? this.closeGuardFn() : true;
+  }
 
   /** @internal */
   _attachDispose(dispose: () => void): void {
     this.disposeFn = dispose;
   }
 
-  close(result?: R): void {
+  close(result?: R, options?: NativeDialogCloseOptions): void {
     if (this.isClosed) {
+      return;
+    }
+    if (!options?.force && !this.canClose()) {
       return;
     }
     this.isClosed = true;
