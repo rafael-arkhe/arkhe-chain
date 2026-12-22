@@ -253,7 +253,12 @@ class SloBudgetsParityTests(unittest.TestCase):
             health_only = json.loads(json.dumps(base_budgets))
             health_only["services"]["arkhe-runtime"]["routes"] = [
                 {"name": "health", "method": "GET", "path": "/health", "expected_status": 200},
-                {"name": "v1_health", "method": "GET", "path": "/v1/health", "expected_status": 200},
+                {
+                    "name": "v1_health",
+                    "method": "GET",
+                    "path": "/v1/health",
+                    "expected_status": 200,
+                },
             ]
             health_only_path = tmp_root / "health-only.json"
             health_only_path.write_text(json.dumps(health_only), encoding="utf-8")
