@@ -10,7 +10,7 @@ type WasmModule = {
   reconcile_solana_swap_confirmation: (requestJson: string) => string;
 };
 
-type Tab = 'evaluate' | 'reconcile' | 'gateway';
+export type SolanaSwapTab = 'evaluate' | 'reconcile' | 'gateway';
 
 let wasmPromise: Promise<WasmModule> | undefined;
 
@@ -79,8 +79,81 @@ export async function readGatewayResponse(
   };
 }
 
+export type SolanaSwapQuery = {
+  readonly tab: SolanaSwapTab;
+  readonly receiptId: string;
+};
+
+export type SolanaSwapQueryInput =
+  | URLSearchParams
+  | { get(name: string): string | null }
+  | string
+  | Record<string, string | null | undefined>
+  | null
+  | undefined;
+
+const SOLANA_SWAP_TAB_ALIASES: Record<string, SolanaSwapTab> = {
+  evaluate: 'evaluate',
+  payload: 'evaluate',
+  reconcile: 'reconcile',
+  gateway: 'gateway',
+  receipt: 'gateway',
+};
+
+function readSolanaSwapParam(input: SolanaSwapQueryInput, key: string): string | null {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const cleaned = input.startsWith('?') ? input.slice(1) : input;
+    return new URLSearchParams(cleaned).get(key);
+  }
+  if (typeof (input as { get?: unknown }).get === 'function') {
+    return (input as { get(name: string): string | null }).get(key);
+  }
+  const value = (input as Record<string, string | null | undefined>)[key];
+  return typeof value === 'string' ? value : null;
+}
+
+function normalizeSolanaSwapTab(raw: string | null | undefined): SolanaSwapTab | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return SOLANA_SWAP_TAB_ALIASES[normalized] ?? null;
+}
+
+export function parseSolanaSwapQuery(searchParams: SolanaSwapQueryInput): SolanaSwapQuery {
+  const rawReceiptId = readSolanaSwapParam(searchParams, 'receiptId');
+  const receiptId = typeof rawReceiptId === 'string' ? rawReceiptId.trim() : '';
+  const parsedTab = normalizeSolanaSwapTab(readSolanaSwapParam(searchParams, 'tab'));
+  const tab: SolanaSwapTab = parsedTab ?? (receiptId ? 'gateway' : 'evaluate');
+  return { tab, receiptId };
+}
+
+export function buildSolanaSwapQuery(state: Partial<SolanaSwapQuery>): string {
+  const params = new URLSearchParams();
+  const receiptId = typeof state.receiptId === 'string' ? state.receiptId.trim() : '';
+  const tab = normalizeSolanaSwapTab(state.tab) ?? (receiptId ? 'gateway' : 'evaluate');
+
+  if (tab !== 'evaluate' || receiptId) {
+    params.set('tab', tab);
+  }
+  if (receiptId) {
+    params.set('receiptId', receiptId);
+  }
+  return params.toString();
+}
+
+export function buildSolanaSwapExportFilename(receiptId?: string | null): string {
+  const trimmed = typeof receiptId === 'string' ? receiptId.trim() : '';
+  const sanitized = trimmed
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+
+  return sanitized ? `solana-swap-recibo-${sanitized}.json` : 'solana-swap-resultado.json';
+}
+
 export function SolanaSwapVerifier() {
-  const [tab, setTab] = useState<Tab>('evaluate');
+  const [tab, setTab] = useState<SolanaSwapTab>('evaluate');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<unknown>(null);
@@ -122,7 +195,7 @@ export function SolanaSwapVerifier() {
     setBusy(false);
   }
 
-  function selectTab(nextTab: Tab) {
+  function selectTab(nextTab: SolanaSwapTab) {
     cancelInFlightRequests();
     setTab(nextTab);
     clearOutput();
