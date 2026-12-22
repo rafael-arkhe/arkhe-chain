@@ -293,3 +293,61 @@ def test_default_registry_preserves_canonical_lgpd_multitenant_and_pqc_reference
     assert CANONICAL_PQC_CRATE_REF in all_refs
     assert CANONICAL_ZERO_TRUST_MATRIX_REF in all_refs
     assert CANONICAL_MODEL_MANIFEST_REF in all_refs
+
+
+def test_registry_rejects_missing_duplicate_unknown_ods_and_pt_pt_evidence() -> None:
+    """Valida integridade do catálogo OD-01..OD-25, bloqueio de pt-PT e integração com Phase0ClosureGate."""
+    from arkhe_runtime.softspace2_kv_lifecycle import Phase0ClosureGate
+
+    evaluator = Phase0FreezeEvaluator()
+
+    # Catálogo inicial padrão permanece DRAFT / NOT FROZEN com 25 decisões OPEN
+    initial_eval = evaluator.evaluate(Phase0FreezeEvaluator.default_draft_registry())
+    assert initial_eval.contract_status == ContractFreezeStatus.DRAFT_NOT_FROZEN
+    assert initial_eval.promotion_allowed is False
+    assert initial_eval.open_decisions == PHASE0_OD_IDS
+    assert initial_eval.freeze_manifest_sha256 is None
+
+    closed_all = list(_all_25_closed_records())
+
+    # Decisão ausente mantém DRAFT / NOT FROZEN
+    missing_one_eval = evaluator.evaluate(closed_all[:-1])
+    assert missing_one_eval.contract_status == ContractFreezeStatus.DRAFT_NOT_FROZEN
+    assert missing_one_eval.missing_decisions == ("OD-25",)
+    assert missing_one_eval.promotion_allowed is False
+
+    # Decisão duplicada falha fechado
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*duplicada"):
+        evaluator.evaluate([*closed_all, closed_all[0]])
+
+    # Decisão desconhecida fora de OD-01..OD-25 falha fechado
+    unknown_od = OpenDecisionRecord(
+        decision_id="OD-26",
+        title="Decisão fora do escopo",
+        state=DecisionState.OPEN,
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*OD-26"):
+        evaluator.evaluate([*closed_all, unknown_od])
+
+    # Idioma do contrato diferente de pt-BR falha fechado (ADR-021)
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*pt-BR"):
+        evaluator.evaluate(closed_all, contract_locale="en-US")
+
+    # Termo pt-PT proibido em evidência falha fechado (ADR-021)
+    pt_pt_term = "fich" + "eiro"
+    with_pt_pt = list(closed_all)
+    with_pt_pt[0] = replace(
+        with_pt_pt[0],
+        evidence_summary=f"Evidência registrada no {pt_pt_term} de contrato.",
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*pt-PT"):
+        evaluator.evaluate(with_pt_pt)
+
+    # Interoperabilidade com Phase0ClosureGate (softspace2_kv_lifecycle)
+    frozen_eval = evaluator.require_frozen(closed_all)
+    assert frozen_eval.freeze_manifest_sha256 is not None
+    closure_gate = Phase0ClosureGate(
+        closed_decisions=frozenset(frozen_eval.closed_decisions),
+        closure_manifest_sha256=frozen_eval.freeze_manifest_sha256,
+    )
+    closure_gate.validate()
