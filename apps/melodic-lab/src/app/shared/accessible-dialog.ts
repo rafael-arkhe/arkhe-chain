@@ -41,6 +41,10 @@ export class NativeDialogRef<R = unknown> {
 
   readonly closed: Observable<R | undefined> = this.closedSubject.asObservable();
 
+  afterClosed(): Observable<R | undefined> {
+    return this.closed;
+  }
+
   /** @internal */
   _attachDispose(dispose: () => void): void {
     this.disposeFn = dispose;

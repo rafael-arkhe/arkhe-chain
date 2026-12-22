@@ -54,6 +54,16 @@ export type IngestedMediaResult = IngestedMidiResult | IngestedAudioResult;
 
 const SUPPORTED_FORMATS_LABEL = '.mid, .midi, .wav, .mp3, .ogg ou .flac';
 
+function createAbortError(): DOMException {
+  return new DOMException('Análise cancelada pelo usuário.', 'AbortError');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -90,25 +100,50 @@ export class MediaIngestionService {
     return isMidi ? 'midi' : 'audio';
   }
 
-  async computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
+  async computeSha256Hex(buffer: ArrayBuffer, signal?: AbortSignal): Promise<string> {
+    throwIfAborted(signal);
     const digest = await crypto.subtle.digest('SHA-256', buffer);
+    throwIfAborted(signal);
     return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
   }
 
-  private readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  private readFileAsArrayBuffer(file: File, signal?: AbortSignal): Promise<ArrayBuffer> {
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError());
+    }
     if (typeof file.arrayBuffer === 'function') {
-      return file.arrayBuffer();
+      return file.arrayBuffer().then((buffer) => {
+        throwIfAborted(signal);
+        return buffer;
+      });
     }
     return new Promise<ArrayBuffer>((resolve, reject) => {
       const reader = new FileReader();
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reader.abort();
+        reject(createAbortError());
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
       reader.onload = () => {
+        cleanup();
+        if (signal?.aborted) {
+          reject(createAbortError());
+          return;
+        }
         if (reader.result instanceof ArrayBuffer) {
           resolve(reader.result);
         } else {
           reject(new Error('Não foi possível ler os bytes do arquivo.'));
         }
       };
-      reader.onerror = () => reject(reader.error ?? new Error('Erro ao ler o arquivo.'));
+      reader.onerror = () => {
+        cleanup();
+        reject(reader.error ?? new Error('Erro ao ler o arquivo.'));
+      };
       reader.readAsArrayBuffer(file);
     });
   }
@@ -117,6 +152,9 @@ export class MediaIngestionService {
     const kind = this.validateFile(file);
     const signal = options?.signal;
     const emit = (stage: MediaIngestionStage, progress: number, label: string) => {
+      if (signal?.aborted) {
+        return;
+      }
       options?.onProgress?.({
         stage,
         progress: Math.max(0, Math.min(1, progress)),
@@ -124,25 +162,20 @@ export class MediaIngestionService {
       });
     };
 
-    if (signal?.aborted) {
-      throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
-    }
+    throwIfAborted(signal);
 
     emit('hashing', 0.1, 'Lendo arquivo e calculando SHA-256…');
-    const buffer = await this.readFileAsArrayBuffer(file);
-    if (signal?.aborted) {
-      throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
-    }
+    const buffer = await this.readFileAsArrayBuffer(file, signal);
+    throwIfAborted(signal);
 
-    const sha256 = await this.computeSha256Hex(buffer);
-    if (signal?.aborted) {
-      throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
-    }
+    const sha256 = await this.computeSha256Hex(buffer, signal);
+    throwIfAborted(signal);
     emit('hashing', 1, 'SHA-256 verificado');
 
     if (kind === 'midi') {
       emit('decoding', 0.5, 'Analisando faixas MIDI…');
       const parsed = parseMidiFile(buffer, file.name);
+      throwIfAborted(signal);
       const selectedTrackIndex = Math.max(
         0,
         parsed.tracks.findIndex((track) => track.notes.length >= 2),
@@ -166,10 +199,8 @@ export class MediaIngestionService {
     }
 
     emit('decoding', 0.2, 'Decodificando áudio localmente…');
-    const audioBuffer = await this.decodeAudio(buffer.slice(0));
-    if (signal?.aborted) {
-      throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
-    }
+    const audioBuffer = await this.decodeAudio(buffer.slice(0), signal);
+    throwIfAborted(signal);
 
     if (audioBuffer.duration > MAX_AUDIO_DURATION_SECONDS) {
       throw new Error(
@@ -188,6 +219,7 @@ export class MediaIngestionService {
       signal,
       (trackingProgress) => emit('tracking', trackingProgress, 'Extraindo melodia (YIN)…'),
     );
+    throwIfAborted(signal);
 
     if (analysis.notes.length < 2) {
       throw new Error(
@@ -250,7 +282,9 @@ export class MediaIngestionService {
     return peaks;
   }
 
-  protected async decodeAudio(buffer: ArrayBuffer): Promise<AudioBuffer> {
+  protected async decodeAudio(buffer: ArrayBuffer, signal?: AbortSignal): Promise<AudioBuffer> {
+    throwIfAborted(signal);
+
     const AudioContextCtor =
       globalThis.AudioContext ||
       (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -260,16 +294,57 @@ export class MediaIngestionService {
     }
 
     const ctx = new AudioContextCtor();
-    try {
-      return await ctx.decodeAudioData(buffer);
-    } catch {
-      throw new Error(
-        `Não foi possível decodificar o arquivo de áudio. Verifique se está em formato ${SUPPORTED_AUDIO_EXTENSIONS.join(', ')} válido.`,
-      );
-    } finally {
+    const closeContext = async () => {
       if (typeof ctx.close === 'function' && ctx.state !== 'closed') {
         await ctx.close().catch(() => undefined);
       }
+    };
+
+    try {
+      return await new Promise<AudioBuffer>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          void closeContext();
+          reject(createAbortError());
+        };
+
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        ctx
+          .decodeAudioData(buffer)
+          .then((decoded) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (signal?.aborted) {
+              reject(createAbortError());
+              return;
+            }
+            resolve(decoded);
+          })
+          .catch(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (signal?.aborted) {
+              reject(createAbortError());
+              return;
+            }
+            reject(
+              new Error(
+                `Não foi possível decodificar o arquivo de áudio. Verifique se está em formato ${SUPPORTED_AUDIO_EXTENSIONS.join(', ')} válido.`,
+              ),
+            );
+          });
+      });
+    } finally {
+      await closeContext();
     }
   }
 
@@ -309,18 +384,19 @@ export class MediaIngestionService {
     onProgress?: (progress: number) => void,
   ): Promise<AudioPitchAnalysisResult> {
     if (signal?.aborted) {
-      return Promise.reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError'));
+      return Promise.reject(createAbortError());
     }
 
     const worker = this.createPitchWorker();
     if (!worker) {
       return Promise.resolve().then(() => {
-        if (signal?.aborted) {
-          throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
-        }
+        throwIfAborted(signal);
         let lastSentAt = 0;
         const throttledProgress = onProgress
           ? (progress: number) => {
+              if (signal?.aborted) {
+                return;
+              }
               const now = Date.now();
               if (progress < 1 && now - lastSentAt < 100) {
                 return;
@@ -329,7 +405,9 @@ export class MediaIngestionService {
               onProgress(progress);
             }
           : undefined;
-        return extractMelodicNotesFromPcm(samples, sampleRate, throttledProgress);
+        const result = extractMelodicNotesFromPcm(samples, sampleRate, throttledProgress);
+        throwIfAborted(signal);
+        return result;
       });
     }
 
@@ -343,13 +421,18 @@ export class MediaIngestionService {
 
       const onAbort = () => {
         cleanup();
-        reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError'));
+        reject(createAbortError());
       };
 
       signal?.addEventListener('abort', onAbort, { once: true });
 
       worker.onmessage = (event: MessageEvent<AudioPitchWorkerMessage>) => {
         if (event.data.requestId !== requestId) return;
+        if (signal?.aborted) {
+          cleanup();
+          reject(createAbortError());
+          return;
+        }
         if (event.data.type === 'progress') {
           onProgress?.(event.data.progress);
           return;
