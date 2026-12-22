@@ -30,10 +30,10 @@ on:
     outputs:
       package:
         description: "Pacote Rust validado pelo workflow reutilizável"
-        value: ${{ jobs.rust-service-ci.outputs.package }}
+        value: ${{ jobs.verify.outputs.package }}
       working_directory:
         description: "Diretório de trabalho validado pelo workflow reutilizável"
-        value: ${{ jobs.rust-service-ci.outputs.working_directory }}
+        value: ${{ jobs.verify.outputs.working_directory }}
 
 concurrency:
   group: reusable-rust-service-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.package }}
@@ -43,8 +43,8 @@ permissions:
   contents: read
 
 jobs:
-  rust-service-ci:
-    name: Rust Service (${{ inputs.package }})
+  validate:
+    name: "1. validate — Rust (${{ inputs.package }})"
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
@@ -123,6 +123,70 @@ jobs:
           fi
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p "${PACKAGE}" "${feature_args[@]}"
 
+  compile:
+    name: "2. compile — Rust (${{ inputs.package }})"
+    needs: [validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ needs.validate.outputs.package }}
+      working_directory: ${{ needs.validate.outputs.working_directory }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Rust CI com cache padronizado
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: ${{ inputs.rust_toolchain }}
+          components: rustfmt, clippy
+          workspaces: ${{ inputs.working_directory }}
+          cache-key: rust-service-${{ inputs.package }}
+          enable-sccache: ${{ inputs.enable_sccache && 'true' || 'false' }}
+
+      - name: Compilar serviço Rust (cargo build --locked)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE: ${{ inputs.package }}
+          FEATURES: ${{ inputs.features }}
+        run: |
+          set -euo pipefail
+          feature_args=()
+          if [[ -n "${FEATURES}" ]]; then
+            feature_args=(--features "${FEATURES}")
+          fi
+          cargo build --locked -p "${PACKAGE}" --all-targets "${feature_args[@]}"
+
+  test:
+    name: "3. test — Rust (${{ inputs.package }})"
+    needs: [compile]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ needs.compile.outputs.package }}
+      working_directory: ${{ needs.compile.outputs.working_directory }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Rust CI com cache padronizado
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: ${{ inputs.rust_toolchain }}
+          components: rustfmt, clippy
+          workspaces: ${{ inputs.working_directory }}
+          cache-key: rust-service-${{ inputs.package }}
+          enable-sccache: ${{ inputs.enable_sccache && 'true' || 'false' }}
+
       - name: Executar testes (cargo test --locked)
         shell: bash
         working-directory: ${{ inputs.working_directory }}
@@ -136,3 +200,70 @@ jobs:
             feature_args=(--features "${FEATURES}")
           fi
           cargo test --locked -p "${PACKAGE}" "${feature_args[@]}"
+
+  package:
+    name: "4. package — Rust (${{ inputs.package }})"
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ needs.test.outputs.package }}
+      working_directory: ${{ needs.test.outputs.working_directory }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Rust CI com cache padronizado
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: ${{ inputs.rust_toolchain }}
+          components: rustfmt, clippy
+          workspaces: ${{ inputs.working_directory }}
+          cache-key: rust-service-${{ inputs.package }}
+          enable-sccache: ${{ inputs.enable_sccache && 'true' || 'false' }}
+
+      - name: Validar empacotamento reproduzível (cargo package --list)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          cargo package --locked -p "${PACKAGE}" --list --allow-dirty
+
+  verify:
+    name: "5. verify — Rust (${{ inputs.package }})"
+    needs: [package]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ needs.package.outputs.package }}
+      working_directory: ${{ needs.package.outputs.working_directory }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar integridade de metadados e lockfile (cargo metadata --locked)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE: ${{ needs.package.outputs.package }}
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+          import json, os, sys
+          pkg = os.environ["PACKAGE"]
+          data = json.load(sys.stdin)
+          names = {p["name"] for p in data.get("packages", [])}
+          if pkg not in names:
+              sys.exit(f"FAIL_CLOSED: pacote Rust ausente nos metadados do workspace: {pkg}")
+          print(f"PASS: estágios validate->compile->test->package->verify concluídos para {pkg}")
+          '

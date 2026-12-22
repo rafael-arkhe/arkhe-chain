@@ -50,17 +50,27 @@ impl HttpCustodyClient {
         bearer_token: impl Into<String>,
         timeout: Duration,
     ) -> Result<Self, String> {
+        Self::new_with_policy(base_url, bearer_token, timeout, true)
+    }
+
+    /// Constrói cliente de custódia com política explícita de egress (`SafeEgressResolver` + `Policy::none()`).
+    pub fn new_with_policy(
+        base_url: impl Into<String>,
+        bearer_token: impl Into<String>,
+        timeout: Duration,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         let bearer_token = bearer_token.into().trim().to_string();
         if base_url.is_empty() {
             return Err("ARKHE_CUSTODY_URL must not be empty".into());
         }
-        crate::validate_outbound_url(&base_url, true)
+        crate::validate_outbound_url(&base_url, allow_loopback)
             .map_err(|e| format!("ARKHE_CUSTODY_URL rejected: {e}"))?;
         if bearer_token.is_empty() {
             return Err("ARKHE_CUSTODY_TOKEN must not be empty".into());
         }
-        let client = crate::build_egress_client(timeout)
+        let client = crate::build_egress_client(timeout, allow_loopback, None)
             .map_err(|e| format!("failed to construct custody HTTP client: {e}"))?;
         Ok(Self {
             base_url,
@@ -74,10 +84,9 @@ impl HttpCustodyClient {
         if url.trim().is_empty() {
             return Ok(None);
         }
-        crate::validate_outbound_url(&url, crate::allow_loopback_upstreams_from_env())
-            .map_err(|e| format!("ARKHE_CUSTODY_URL rejected: {e}"))?;
+        let allow_loopback = crate::allow_loopback_upstreams_from_env();
         let token = std::env::var("ARKHE_CUSTODY_TOKEN").unwrap_or_default();
-        Self::new(url, token, Duration::from_secs(30)).map(Some)
+        Self::new_with_policy(url, token, Duration::from_secs(30), allow_loopback).map(Some)
     }
 }
 

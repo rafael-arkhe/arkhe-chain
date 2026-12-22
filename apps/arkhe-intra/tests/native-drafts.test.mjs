@@ -1,17 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { writeFileSync } from 'node:fs';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-native-drafts-'));
 const { createDocument, updateDocument, exportDocument } = await import('../lib/documents.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const { createNativeDraftBridge, nativeDraftRecords } = await import('../lib/native-drafts.mjs');
 const { contentBytes } = await import('../lib/crypto.mjs');
 const { root } = await import('../lib/paths.mjs');
+const { DEFAULT_BUDGET, validateBundleBudget } = await import('../scripts/check-bundle-budget.mjs');
 const binary = resolve(root, 'target/debug/examples/intra_draft' + (process.platform === 'win32' ? '.exe' : ''));
 execFileSync('cargo', ['build', '--locked', '-p', 'arkhe-core', '--example', 'intra_draft'], { cwd: root, windowsHide: true, stdio: 'pipe' });
 const author = { id: 'native-author', role: 'author' };
@@ -134,4 +134,31 @@ test('default bridge uses authenticated loopback HTTP and excludes operator cred
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+test('bundle budget gate enforces Next.js initial JS chunk limits fail-closed', () => {
+  assert.equal(DEFAULT_BUDGET.maxSharedRawBytes > 0 && DEFAULT_BUDGET.maxRouteRawBytes > 0, true);
+  const fakeNext = mkdtempSync(join(tmpdir(), 'arkhe-intra-budget-'));
+  assert.equal(validateBundleBudget(join(fakeNext, 'ausente')).ok, false);
+
+  const chunksDir = join(fakeNext, 'static', 'chunks');
+  mkdirSync(chunksDir, { recursive: true });
+  writeFileSync(join(chunksDir, 'shared.js'), 'console.log("shared");\n');
+  writeFileSync(join(chunksDir, 'page.js'), 'console.log("page");\n');
+  writeFileSync(
+    join(fakeNext, 'build-manifest.json'),
+    JSON.stringify({ rootMainFiles: ['static/chunks/shared.js'] }),
+  );
+  writeFileSync(
+    join(fakeNext, 'app-build-manifest.json'),
+    JSON.stringify({ pages: { '/page': ['static/chunks/shared.js', 'static/chunks/page.js'] } }),
+  );
+
+  const okResult = validateBundleBudget(fakeNext);
+  assert.equal(okResult.ok, true);
+  assert.equal(okResult.routeCount, 1);
+
+  const overBudget = validateBundleBudget(fakeNext, { maxSharedRawBytes: 5 });
+  assert.equal(overBudget.ok, false);
+  assert.match(overBudget.errors[0], /rootMainFiles/);
 });

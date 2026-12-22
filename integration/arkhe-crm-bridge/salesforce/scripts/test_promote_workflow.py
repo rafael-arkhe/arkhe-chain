@@ -49,7 +49,9 @@ class SalesforcePromoteWorkflowTests(unittest.TestCase):
 
     def test_workflow_pins_all_external_actions_to_full_commit_shas(self) -> None:
         text = ROOT_PROMOTE_WORKFLOW.read_text(encoding="utf-8")
-        uses_matches = re.findall(r"uses:\s*([^\s#]+)", text)
+        uses_matches = [
+            ref for ref in re.findall(r"uses:\s*([^\s#]+)", text) if not ref.startswith("./")
+        ]
         self.assertGreaterEqual(len(uses_matches), 4)
         for ref in uses_matches:
             self.assertRegex(
@@ -57,6 +59,61 @@ class SalesforcePromoteWorkflowTests(unittest.TestCase):
                 r"^[^@]+@[0-9a-f]{40}$",
                 f"Action reference must be pinned to a 40-char commit SHA: {ref}",
             )
+
+    def test_production_promotion_depends_on_release_train_gate(self) -> None:
+        import sys
+
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import check_workflow_permissions as cwp
+
+        doc = cwp._load_yaml_document(ROOT_PROMOTE_WORKFLOW.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+
+        self.assertIn(
+            "release-train-gate",
+            jobs,
+            "salesforce-promote.yml must define a `release-train-gate` reusable workflow job",
+        )
+        gate_job = jobs["release-train-gate"]
+        self.assertEqual(
+            gate_job.get("uses"),
+            "./.github/workflows/release-train-gate.yml",
+        )
+        self.assertEqual(
+            (gate_job.get("with") or {}).get("tier"),
+            "commercial_ga",
+        )
+        gate_if = str(gate_job.get("if", ""))
+        self.assertTrue(
+            "inputs.environment == 'production'" in gate_if
+            or 'inputs.environment == "production"' in gate_if,
+            f"release-train-gate must run conditionally for production, got if={gate_if!r}",
+        )
+
+        promote_job = jobs.get("promote", {})
+        raw_needs = promote_job.get("needs")
+        needs_list = (
+            [raw_needs]
+            if isinstance(raw_needs, str)
+            else list(raw_needs)
+            if isinstance(raw_needs, list)
+            else []
+        )
+        self.assertIn(
+            "release-train-gate",
+            needs_list,
+            f"promote job must list `release-train-gate` in `needs`, got {needs_list!r}",
+        )
+        promote_if = str(promote_job.get("if", ""))
+        self.assertTrue(
+            "needs.release-train-gate.result == 'success'" in promote_if
+            or 'needs.release-train-gate.result == "success"' in promote_if,
+            f"promote job must require `needs.release-train-gate.result == 'success'` for production, got if={promote_if!r}",
+        )
 
     def test_operations_doc_references_root_workflows(self) -> None:
         doc = OPERATIONS_DOC.read_text(encoding="utf-8")

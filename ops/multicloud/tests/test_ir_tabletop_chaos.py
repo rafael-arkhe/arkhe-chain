@@ -319,23 +319,27 @@ def _build_instance_alertmanager_webhook(
     instance: str,
     starts_at: str,
     siem: str = "arkhe-jules",
+    decision: str = "",
 ) -> dict[str, object]:
     """Constrói webhook Alertmanager baseado apenas em ``instance`` (sem k8s_ns_name/k8s_pod_name)."""
+    labels: dict[str, str] = {
+        "alertname": rule["alertname"],
+        "severity": rule["severity"],
+        "category": rule["category"],
+        "instance": instance,
+        "soc": "true",
+        "siem": siem,
+        "pager": "oncall-soc",
+    }
+    if decision:
+        labels["decision"] = decision
     return {
         "receiver": "soc-webhook-critical",
         "status": "firing",
         "alerts": [
             {
                 "status": "firing",
-                "labels": {
-                    "alertname": rule["alertname"],
-                    "severity": rule["severity"],
-                    "category": rule["category"],
-                    "instance": instance,
-                    "soc": "true",
-                    "siem": siem,
-                    "pager": "oncall-soc",
-                },
+                "labels": labels,
                 "annotations": {
                     "summary": rule.get("summary", ""),
                     "description": rule.get("description", ""),
@@ -351,6 +355,7 @@ def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
     soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
     assert "ArkheSocL10QuarantineActive" in soc_rules
     assert "ArkheSocSafetySidecarUnhealthy" in soc_rules
+    assert "ArkheSocSafetySidecarVetoSpike" in soc_rules
     assert "ArkheSocFalcoExporterDown" in soc_rules
 
     # 1. ArkheSocL10QuarantineActive (dry-run, instance loopback sem k8s_ns_name/k8s_pod_name)
@@ -447,7 +452,32 @@ def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
         verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
         assert verify_proc.returncode == 0, verify_proc.stderr
 
-    # 3. ArkheSocFalcoExporterDown (instance-only em dry-run)
+    # 3. ArkheSocSafetySidecarVetoSpike (instance-only SEV-2 com label decision preservado)
+    veto_webhook = _build_instance_alertmanager_webhook(
+        soc_rules["ArkheSocSafetySidecarVetoSpike"],
+        instance="127.0.0.1:9101",
+        starts_at="2026-12-22T10:15:10Z",
+        siem="arkhe-safety-sidecar",
+        decision="veto",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb05-veto-") as tmp:
+        bundle_dir = Path(tmp) / "bundle-veto"
+        _, verification = ir.execute_incident_response(
+            veto_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-22T10:15:00Z",
+            contained_at="2026-12-22T10:15:30Z",
+        )
+        assert verification.ok, (
+            f"Falha para ArkheSocSafetySidecarVetoSpike: {verification.findings}"
+        )
+        veto_meta = json.loads((bundle_dir / "incident-metadata.json").read_text(encoding="utf-8"))
+        assert veto_meta["alert"]["target_scope"] == ir.AlertTargetScope.RUNTIME_INSTANCE.value
+        assert veto_meta["alert"]["severity_level"] == "SEV-2"
+        assert veto_meta["alert"]["decision"] == "veto"
+
+    # 4. ArkheSocFalcoExporterDown (instance-only em dry-run)
     exporter_webhook = _build_instance_alertmanager_webhook(
         soc_rules["ArkheSocFalcoExporterDown"],
         instance="falco-exporter:9376",

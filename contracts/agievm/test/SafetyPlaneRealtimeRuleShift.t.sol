@@ -171,6 +171,33 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         safetyPlane.approveRecoveryAction(actionHash);
     }
 
+    function _approveStagePolicyEpoch(
+        bytes32 policyId,
+        uint256 policyVersion,
+        bool requireRegisteredClaim_,
+        bool requireActionScope_
+    ) internal {
+        bytes32 actionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_STAGE_POLICY_EPOCH(),
+            keccak256(abi.encode(policyId, policyVersion, requireRegisteredClaim_, requireActionScope_)),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(actionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(actionHash);
+    }
+
+    function _approveActivatePolicyEpoch(uint256 epochId) internal {
+        bytes32 actionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_ACTIVATE_POLICY_EPOCH(), keccak256(abi.encode(epochId)), safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(actionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(actionHash);
+    }
+
     /// @notice Valida troca de política atômica concorrente com `HOLD`/`SAFETY_VETO` ativo e `ActionGate`.
     /// @dev Garante ausência de estado parcial entre `policyId` e flags (`requireRegisteredClaim`/`requireActionScope`),
     ///      preservação integral de vetos/holds entre épocas e remoção dos setters parciais mutáveis.
@@ -449,7 +476,9 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        // Fase 1 (stage): grava candidato v2 sem alterar o epoch ativo.
+        // Fase 1 (stage): grava candidato v2 sem alterar o epoch ativo (sob quórum 2-de-3 pós-bootstrap).
+        _approveStagePolicyEpoch(POLICY_V2, 1, true, true);
+        vm.prank(warden2);
         uint256 epoch2 = safetyPlane.stagePolicyEpoch(POLICY_V2, 1, true, true);
         assertEq(epoch2, 2);
         assertEq(safetyPlane.activeEpochId(), 1);
@@ -463,11 +492,18 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         assertTrue(allowedBeforeShift);
         assertEq(reasonBeforeShift, ReasonCodes.APPROVED);
 
-        // Fase 2 (activate): promove activeEpochId em uma única escrita de storage.
+        // Fase 2 (activate): consome quórum 2-de-3 (2 slots: _recoveryApprovals + recoveryNonce)
+        // e promove activeEpochId em uma única escrita de storage de política (3 slots no total).
+        _approveActivatePolicyEpoch(epoch2);
         vm.record();
+        vm.prank(warden2);
         safetyPlane.activatePolicyEpoch(epoch2);
         (, bytes32[] memory writes) = vm.accesses(address(safetyPlane));
-        assertEq(writes.length, 1, "activatePolicyEpoch deve promover activeEpochId em uma unica escrita de storage");
+        assertEq(
+            writes.length,
+            3,
+            "activatePolicyEpoch pos-bootstrap deve escrever apenas quorum (2 slots) + activeEpochId (1 slot)"
+        );
 
         assertEq(safetyPlane.activeEpochId(), epoch2);
         assertEq(safetyPlane.activePolicyId(), POLICY_V2);
@@ -509,9 +545,13 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
 
     /// @notice Garante reversão fail-closed ao ativar epoch staged cuja política foi revogada.
     function testActivatePolicyEpochRevertsWhenPolicyRevokedOrInactive() public {
+        _approveStagePolicyEpoch(POLICY_V2, 1, true, true);
+        vm.prank(warden2);
         uint256 epoch2 = safetyPlane.stagePolicyEpoch(POLICY_V2, 1, true, true);
         policyRegistry.revokePolicyVersion(POLICY_V2, 1, ReasonCodes.REJECTED_POLICY_REVOKED);
 
+        _approveActivatePolicyEpoch(epoch2);
+        vm.prank(warden2);
         vm.expectRevert(
             abi.encodeWithSelector(SafetyPlane.PolicyNotActive.selector, ReasonCodes.REJECTED_POLICY_REVOKED)
         );
@@ -525,23 +565,72 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
 
     /// @notice Garante reversão ao tentar ativar epoch inexistente.
     function testActivatePolicyEpochRevertsWhenEpochNotStaged() public {
+        _approveActivatePolicyEpoch(0);
+        vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.PolicyEpochNotFound.selector, 0));
         safetyPlane.activatePolicyEpoch(0);
 
+        _approveActivatePolicyEpoch(99);
+        vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.PolicyEpochNotFound.selector, 99));
         safetyPlane.activatePolicyEpoch(99);
     }
 
-    /// @notice Garante controle de acesso onlyAdmin em stagePolicyEpoch e activatePolicyEpoch.
-    function testOnlyAdminCanStageAndActivatePolicyEpoch() public {
+    /// @notice Garante que pós-bootstrap `stagePolicyEpoch` e `activatePolicyEpoch` rejeitam `admin`,
+    ///         terceiros não autorizados e 1-de-3 Warden, exigindo quórum 2-de-3 do `Warden Triumvirate`.
+    function testStageAndActivatePolicyEpochRequireTriumvirateQuorumPostBootstrap() public {
+        // Admin unilateral não pode executar stagePolicyEpoch pós-bootstrap.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.stagePolicyEpoch(POLICY_V2, 1, false, false);
+
+        // Terceiro não autorizado também reverte com Unauthorized.
         vm.prank(address(0xBEEF));
         vm.expectRevert(SafetyPlane.Unauthorized.selector);
         safetyPlane.stagePolicyEpoch(POLICY_V2, 1, false, false);
 
-        uint256 epoch2 = safetyPlane.stagePolicyEpoch(POLICY_V2, 1, false, false);
+        // 1-de-3 Warden reverte com QuorumNotReached.
+        bytes32 stageHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_STAGE_POLICY_EPOCH(),
+            keccak256(abi.encode(POLICY_V2, uint256(1), false, false)),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(stageHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, stageHash, uint8(1), uint8(2)));
+        safetyPlane.stagePolicyEpoch(POLICY_V2, 1, false, false);
 
+        // 2-de-3 Wardens completam stagePolicyEpoch com sucesso.
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(stageHash);
+        vm.prank(warden2);
+        uint256 epoch2 = safetyPlane.stagePolicyEpoch(POLICY_V2, 1, false, false);
+        assertEq(epoch2, 2);
+
+        // Admin unilateral não pode executar activatePolicyEpoch pós-bootstrap.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.activatePolicyEpoch(epoch2);
+
+        // Terceiro não autorizado também reverte com Unauthorized.
         vm.prank(address(0xBEEF));
         vm.expectRevert(SafetyPlane.Unauthorized.selector);
         safetyPlane.activatePolicyEpoch(epoch2);
+
+        // 1-de-3 Warden reverte com QuorumNotReached.
+        bytes32 activateHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_ACTIVATE_POLICY_EPOCH(), keccak256(abi.encode(epoch2)), safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(activateHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, activateHash, uint8(1), uint8(2)));
+        safetyPlane.activatePolicyEpoch(epoch2);
+
+        // 2-de-3 Wardens completam activatePolicyEpoch com sucesso.
+        vm.prank(warden3);
+        safetyPlane.approveRecoveryAction(activateHash);
+        vm.prank(warden3);
+        safetyPlane.activatePolicyEpoch(epoch2);
+        assertEq(safetyPlane.activeEpochId(), epoch2);
     }
 }

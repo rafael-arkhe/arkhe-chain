@@ -588,8 +588,7 @@ contract AgiN1GateFacadeTest is Test {
     }
 
     function _approveSafetyPlaneQuorum(bytes32 actionType, bytes32 targetId) internal {
-        bytes32 actionHash =
-            safetyPlane.computeRecoveryActionHash(actionType, targetId, safetyPlane.recoveryNonce());
+        bytes32 actionHash = safetyPlane.computeRecoveryActionHash(actionType, targetId, safetyPlane.recoveryNonce());
         vm.prank(guardian);
         safetyPlane.approveRecoveryAction(actionHash);
         vm.prank(address(0x2002));
@@ -611,6 +610,8 @@ contract AgiN1GateFacadeTest is Test {
         AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
 
+        _approveSafetyPlaneQuorum(safetyPlane.RECOVERY_SET_HEARTBEAT_RELAYER(), keccak256(abi.encode(relayer)));
+        vm.prank(address(0x2002));
         safetyPlane.setHeartbeatRelayer(relayer);
         _setHeartbeatConfigWithQuorum(true, 120);
 
@@ -798,7 +799,11 @@ contract AgiN1GateFacadeTest is Test {
         bytes32 v1Id = modelRegistry.registerAndPromote(versionedName, v1, address(mockModel));
         bytes32 v2Id = modelRegistry.registerAndPromote(versionedName, v2, address(mockModel));
         modelRegistry.pinModelVersion(versionedName, v1);
+        _approveSafetyPlaneQuorum(safetyPlane.RECOVERY_SET_MODEL_ALLOWED(), keccak256(abi.encode(v1Id, true)));
+        vm.prank(address(0x2002));
         safetyPlane.setModelAllowed(v1Id, true);
+        _approveSafetyPlaneQuorum(safetyPlane.RECOVERY_SET_MODEL_ALLOWED(), keccak256(abi.encode(v2Id, true)));
+        vm.prank(address(0x2002));
         safetyPlane.setModelAllowed(v2Id, true);
 
         // Registrar política apontando para v1Id.
@@ -1606,7 +1611,9 @@ contract AgiN1GateFacadeTest is Test {
         );
         strictFacade.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
         strictFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
-        _approveSafetyPlaneQuorum(safetyPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(strictFacade))));
+        _approveSafetyPlaneQuorum(
+            safetyPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(strictFacade)))
+        );
         vm.prank(address(0x2002));
         safetyPlane.setAuthorizedGate(address(strictFacade));
 

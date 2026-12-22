@@ -91,10 +91,21 @@ impl AzureOpenAiProvider {
         api_version: &str,
         api_key: &str,
     ) -> Result<Self, String> {
-        crate::validate_outbound_url(endpoint, true)
+        Self::new_with_policy(endpoint, deployment, api_version, api_key, true)
+    }
+
+    /// Construtor com política explícita de egress (`SafeEgressResolver` + `Policy::none()`).
+    pub fn new_with_policy(
+        endpoint: &str,
+        deployment: &str,
+        api_version: &str,
+        api_key: &str,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
+        crate::validate_outbound_url(endpoint, allow_loopback)
             .map_err(|e| format!("AZURE_OPENAI_ENDPOINT rejected: {e}"))?;
         Ok(Self {
-            client: crate::build_egress_client(Duration::from_secs(30))
+            client: crate::build_egress_client(Duration::from_secs(30), allow_loopback, None)
                 .map_err(|e| format!("http client: {e}"))?,
             endpoint: endpoint.trim_end_matches('/').to_string(),
             deployment: deployment.into(),
@@ -115,15 +126,20 @@ impl AzureOpenAiProvider {
                 .ok_or_else(|| missing(var))
         };
         let endpoint = required("AZURE_OPENAI_ENDPOINT")?;
-        crate::validate_outbound_url(&endpoint, crate::allow_loopback_upstreams_from_env())
-            .map_err(|e| format!("AZURE_OPENAI_ENDPOINT rejected: {e}"))?;
+        let allow_loopback = crate::allow_loopback_upstreams_from_env();
         let deployment = required("AZURE_OPENAI_DEPLOYMENT")?;
         let api_key = required("AZURE_OPENAI_API_KEY")?;
         let api_version =
             std::env::var("AZURE_OPENAI_API_VERSION").unwrap_or_else(|_| "2024-10-21".into());
         let embedding_deployment = required("AZURE_OPENAI_EMBEDDING_DEPLOYMENT")?;
-        Ok(Self::new(&endpoint, &deployment, &api_version, &api_key)?
-            .with_embedding_deployment(&embedding_deployment))
+        Ok(Self::new_with_policy(
+            &endpoint,
+            &deployment,
+            &api_version,
+            &api_key,
+            allow_loopback,
+        )?
+        .with_embedding_deployment(&embedding_deployment))
     }
 
     /// Select a separate embedding model deployment.

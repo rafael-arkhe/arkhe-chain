@@ -86,6 +86,8 @@ export const LEGACY_LOW_CONTRAST_BORDER_CLASSES = [
 
 export const MIN_TARGET_HEIGHT_CLASS = 'min-h-6';
 export const MIN_TARGET_SQUARE_CLASSES = ['min-w-6', 'min-h-6'] as const;
+const ACCEPTED_MIN_HEIGHT_CLASSES = [MIN_TARGET_HEIGHT_CLASS, 'min-h-[24px]'] as const;
+const ACCEPTED_MIN_WIDTH_CLASSES = ['min-w-6', 'min-w-[24px]'] as const;
 
 export function expectMelodicControlBorder(
   element: Element | null,
@@ -113,11 +115,14 @@ export function expectMinTargetSizeClasses(
 ): void {
   expect(element, `Elemento esperado ausente (${label})`).toBeTruthy();
   const classList = element!.classList;
-  const required = mode === 'square' ? MIN_TARGET_SQUARE_CLASSES : [MIN_TARGET_HEIGHT_CLASS];
-  for (const cls of required) {
+  expect(
+    ACCEPTED_MIN_HEIGHT_CLASSES.some((cls) => classList.contains(cls)),
+    `Esperada classe de alvo mínimo >= 24px (${ACCEPTED_MIN_HEIGHT_CLASSES.join(' ou ')}, WCAG 2.2 SC 2.5.8) em ${label}`,
+  ).toBe(true);
+  if (mode === 'square') {
     expect(
-      classList.contains(cls),
-      `Esperada classe de alvo mínimo >= 24px (${cls}, WCAG 2.2 SC 2.5.8) em ${label}`,
+      ACCEPTED_MIN_WIDTH_CLASSES.some((cls) => classList.contains(cls)),
+      `Esperada classe de alvo mínimo >= 24px (${ACCEPTED_MIN_WIDTH_CLASSES.join(' ou ')}, WCAG 2.2 SC 2.5.8) em ${label}`,
     ).toBe(true);
   }
   expect(classList.contains('py-0.5'), `Classe py-0.5 subdimensionada não permitida em ${label}`).toBe(false);

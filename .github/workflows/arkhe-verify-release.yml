@@ -490,28 +490,23 @@ jobs:
       image_repository: ${{ needs.docker-image.outputs.oci_image_name }}
       image_digest: ${{ needs.docker-image.outputs.oci_image_digest }}
 
-  release-evidence-ledger-gate:
-    name: release-evidence-ledger-gate
+  release-train-gate:
+    name: release-train-gate
+    needs: [verify-published-release]
     if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Verify release gate manifest and evidence ledger (technical_preview)
-        run: |
-          python3 scripts/check_release_gates.py --check
-          python3 scripts/verify_release_evidence.py --evaluate-release-train --tier technical_preview --tag "${GITHUB_REF_NAME}"
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-train-gate.yml
+    with:
+      tier: technical_preview
+      tag: ${{ github.ref_name }}
 
   publish-release:
     name: publish-github-release
-    needs: [docker-image, sign-and-attest-release, verify-published-release, release-evidence-ledger-gate]
+    needs: [docker-image, sign-and-attest-release, verify-published-release, release-train-gate]
     if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
     permissions:
       contents: write

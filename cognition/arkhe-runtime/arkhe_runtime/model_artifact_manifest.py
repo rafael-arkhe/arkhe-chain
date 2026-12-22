@@ -427,6 +427,36 @@ class ArtifactProvenanceBlock:
 
 
 @dataclass(frozen=True)
+class HarnessArtifactBlock:
+    """Bloco imutável de digests SHA-256 do harness (prompts, skills e política de tools)."""
+
+    prompt_bundle_sha256: str
+    skills_digest_sha256: str
+    tool_policy_sha256: str
+
+    def to_canonical_dict(self) -> dict[str, str]:
+        """Valida em modo fail-closed e serializa os digests SHA-256 do harness."""
+        prompt_bundle_sha256 = _require_non_zero_hex(
+            self.prompt_bundle_sha256, "prompt_bundle_sha256", length=64
+        )
+        skills_digest_sha256 = _require_non_zero_hex(
+            self.skills_digest_sha256, "skills_digest_sha256", length=64
+        )
+        tool_policy_sha256 = _require_non_zero_hex(
+            self.tool_policy_sha256, "tool_policy_sha256", length=64
+        )
+        return {
+            "prompt_bundle_sha256": prompt_bundle_sha256,
+            "skills_digest_sha256": skills_digest_sha256,
+            "tool_policy_sha256": tool_policy_sha256,
+        }
+
+    def compute_harness_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do bloco `HarnessArtifactBlock`."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
 class ModelArtifactManifest:
     """Contrato imutável e assinado de artefato de pré-treino integrado ao `ModelRegistry`."""
 
@@ -443,6 +473,7 @@ class ModelArtifactManifest:
     tokenizer_digest: str
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
+    harness: HarnessArtifactBlock | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
 
     def canonical_unsigned_payload(self) -> dict[str, Any]:
@@ -493,7 +524,7 @@ class ModelArtifactManifest:
             self.tokenizer_digest, "tokenizer_digest", length=64
         )
         seed = _require_strict_non_neg_int(self.seed, "seed")
-        return {
+        payload: dict[str, Any] = {
             "arch_contract_digest": arch_contract_digest,
             "architecture": self.architecture.to_canonical_dict(),
             "dataset_manifest_blake3": dataset_manifest_blake3,
@@ -508,6 +539,14 @@ class ModelArtifactManifest:
             "tokenizer_digest": tokenizer_digest,
             "weights_sha256": weights_sha256,
         }
+        if self.harness is not None:
+            if not isinstance(self.harness, HarnessArtifactBlock):
+                raise ModelArtifactManifestError(
+                    "harness deve ser instância válida de HarnessArtifactBlock.",
+                    reason="invalid_harness_artifact_block",
+                )
+            payload["harness"] = self.harness.to_canonical_dict()
+        return payload
 
     def compute_manifest_digest(self) -> str:
         """Calcula o digest SHA-256 canônico da carga não assinada do manifesto."""
@@ -746,6 +785,7 @@ __all__ = [
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
     "ArtifactProvenanceBlock",
+    "HarnessArtifactBlock",
     "ModelArtifactManifest",
     "ModelArtifactManifestError",
     "ModelPinRecord",

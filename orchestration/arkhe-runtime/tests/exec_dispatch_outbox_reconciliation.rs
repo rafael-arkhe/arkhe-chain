@@ -26,11 +26,14 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     acal_monitor::AcalMonitorService,
     control_plane::InMemoryBrokerDispatchEnqueue,
-    effect_ledger::EffectLedgerState,
+    effect_ledger::{EffectLedgerState, EffectLedgerTransitionRecord},
     exec_dispatch::{
-        deterministic_idempotency_key, DurableDispatchOutbox, ExecAdapterCapabilityExecutor,
-        ExternalProviderReceipt, FileDurableDispatchOutbox, HttpExternalProviderClient,
-        HttpExternalProviderConfig, HttpProviderEndpointConfig, OutboxReconciliationSource,
+        compute_provider_receipt_digest, deterministic_idempotency_key, load_outbox_file,
+        DispatchOutboxEntry, DispatchOutboxError, DurableDispatchOutbox,
+        ExecAdapterCapabilityExecutor, ExternalProviderReceipt, ExternalProviderRequest,
+        FileDurableDispatchOutbox, HttpExternalProviderClient, HttpExternalProviderConfig,
+        HttpProviderEndpointConfig, OutboxReconciliationSource, OutboxStorageFormat,
+        OutboxWalCompactionConfig,
     },
     http_auth::{FencingEpochGuard, JtiReplayCache},
     policy::RuntimePolicyResolver,
@@ -817,5 +820,307 @@ async fn from_env_rejects_in_memory_outbox_with_http_provider_and_readyz_blocks_
     );
 
     server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_dispatch_wal_actor_concurrent_non_blocking_compaction_and_post_restart_replay() {
+    let outbox_path = temp_outbox_path("wal-concurrent");
+    let token = "host-provider-secret-token-wal-05";
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(
+            &outbox_path,
+            OutboxWalCompactionConfig {
+                min_obsolete_records: 4,
+            },
+        )
+        .expect("outbox WAL deve abrir"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 5);
+    let executor = Arc::new(
+        ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+            .with_provider(client.clone())
+            .with_outbox(outbox.clone()),
+    );
+
+    // 1. Dispara 12 intenções distintas concorrentemente enquanto uma tarefa paralela
+    //    consulta o outbox (evidenciando ausência de bloqueio de worker Tokio).
+    let intents: Vec<WorkIntent> = (0..12)
+        .map(|i| {
+            local_intent(
+                "concurrent-agent",
+                format!("req-wal-concurrent-{i}").as_bytes(),
+            )
+        })
+        .collect();
+
+    let probe_outbox = Arc::clone(&outbox);
+    let probe_task = tokio::spawn(async move {
+        let mut observed_polls = 0usize;
+        for _ in 0..20 {
+            let _ = DurableDispatchOutbox::pending_reconciliation_count(probe_outbox.as_ref())
+                .await
+                .expect("consulta concorrente ao actor WAL não pode falhar");
+            observed_polls += 1;
+            tokio::task::yield_now().await;
+        }
+        observed_polls
+    });
+
+    let mut handles = Vec::with_capacity(intents.len());
+    for intent in intents.clone() {
+        let exec = Arc::clone(&executor);
+        handles.push(tokio::spawn(async move { exec.execute(&intent).await }));
+    }
+
+    let mut first_receipts = Vec::with_capacity(intents.len());
+    for handle in handles {
+        let bytes = handle
+            .await
+            .expect("tarefa concorrente não pode sofrer panic")
+            .expect("despacho concorrente deve confirmar Commit");
+        first_receipts.push(bytes);
+    }
+    assert_eq!(probe_task.await.unwrap(), 20);
+    assert_eq!(calls.lock().unwrap().len(), intents.len());
+
+    // 2. Verifica formato NDJSON append-only em disco e que a compactação periódica
+    //    reduziu o número de linhas abaixo das 24 transições totais (12 Execute + 12 Commit).
+    let loaded = load_outbox_file(&outbox_path).expect("WAL NDJSON deve recarregar");
+    assert_eq!(loaded.format, OutboxStorageFormat::AppendOnlyWal);
+    assert_eq!(loaded.entries.len(), intents.len());
+    assert!(
+        loaded.wal_record_count < intents.len() * 2,
+        "compactação periódica deve manter wal_record_count ({}) abaixo das {} transições brutas",
+        loaded.wal_record_count,
+        intents.len() * 2
+    );
+
+    // 3. Simula reinício pós-restart reabrindo o outbox a partir do WAL em disco e
+    //    valida replay idempotente concorrente com 0 chamadas HTTP adicionais.
+    drop(executor);
+    drop(outbox);
+    let reopened = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path).expect("reabertura pós-restart deve suceder"),
+    );
+    assert_eq!(
+        DurableDispatchOutbox::pending_reconciliation_count(reopened.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+
+    let restarted_executor = Arc::new(
+        ExecAdapterCapabilityExecutor::default_with_store(store)
+            .with_provider(client)
+            .with_outbox(reopened.clone()),
+    );
+
+    let mut replay_handles = Vec::with_capacity(intents.len());
+    for (idx, intent) in intents.into_iter().enumerate() {
+        let exec = Arc::clone(&restarted_executor);
+        let expected = first_receipts[idx].clone();
+        replay_handles.push(tokio::spawn(async move {
+            let replayed = exec
+                .execute(&intent)
+                .await
+                .expect("replay pós-restart deve suceder");
+            assert_eq!(replayed, expected);
+        }));
+    }
+    for handle in replay_handles {
+        handle.await.unwrap();
+    }
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        12,
+        "replay pós-restart não pode disparar nenhuma chamada HTTP adicional"
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+}
+
+#[tokio::test]
+async fn exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal(
+) {
+    let outbox_path = temp_outbox_path("legacy-upgrade");
+
+    let intent_committed = local_intent("legacy-alice", b"req-legacy-committed-1");
+    let key_committed = deterministic_idempotency_key(&intent_committed);
+    let receipt_committed = ExternalProviderReceipt {
+        provider_id: "legacy-provider".into(),
+        receipt_id: "legacy-rcpt-1".into(),
+        status: Some("settled".into()),
+        raw: json!({"source": "legacy-snapshot"}),
+    };
+    let receipt_digest = compute_provider_receipt_digest(&receipt_committed).unwrap();
+
+    let make_req = |intent: &WorkIntent, key: &str| ExternalProviderRequest {
+        intent_digest: intent.digest().to_hex(),
+        operation_id: key.to_owned(),
+        idempotency_key: key.to_owned(),
+        requested_by: intent.requested_by.clone(),
+        intent_type: format!("{:?}", intent.intent_type),
+        target: intent.target.to_hex(),
+        parameters_digest: intent.parameters_digest.to_hex(),
+        analysis_digest: Digest32::blake3(b"TEST:LEGACY:ANALYSIS\0", key.as_bytes()).to_hex(),
+        source_digest: Digest32::blake3(b"TEST:LEGACY:SRC\0", key.as_bytes()).to_hex(),
+        output_digest: Digest32::blake3(b"TEST:LEGACY:OUT\0", key.as_bytes()).to_hex(),
+        invariant_id: "invariant.no-direct-identifier".into(),
+        module_id: "arkhe-exec-adapter-host".into(),
+    };
+
+    let intent_pending = local_intent("legacy-bob", b"req-legacy-pending-2");
+    let key_pending = deterministic_idempotency_key(&intent_pending);
+
+    let mut legacy_map = BTreeMap::new();
+    legacy_map.insert(
+        key_committed.clone(),
+        DispatchOutboxEntry {
+            idempotency_key: key_committed.clone(),
+            state: EffectLedgerState::Commit,
+            fence: 2,
+            request: make_req(&intent_committed, &key_committed),
+            receipt_digest: Some(receipt_digest.clone()),
+            receipt: Some(receipt_committed),
+            reason: None,
+            transitions: vec![
+                EffectLedgerTransitionRecord::new(
+                    &key_committed,
+                    EffectLedgerState::Prepare,
+                    EffectLedgerState::Execute,
+                    1,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                EffectLedgerTransitionRecord::new(
+                    &key_committed,
+                    EffectLedgerState::Execute,
+                    EffectLedgerState::Commit,
+                    2,
+                    Some(receipt_digest),
+                    None,
+                )
+                .unwrap(),
+            ],
+        },
+    );
+    legacy_map.insert(
+        key_pending.clone(),
+        DispatchOutboxEntry {
+            idempotency_key: key_pending.clone(),
+            state: EffectLedgerState::ReconciliationRequired,
+            fence: 2,
+            request: make_req(&intent_pending, &key_pending),
+            receipt_digest: None,
+            receipt: None,
+            reason: Some("timeout legado antes da migração WAL".into()),
+            transitions: vec![
+                EffectLedgerTransitionRecord::new(
+                    &key_pending,
+                    EffectLedgerState::Prepare,
+                    EffectLedgerState::Execute,
+                    1,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                EffectLedgerTransitionRecord::new(
+                    &key_pending,
+                    EffectLedgerState::Execute,
+                    EffectLedgerState::ReconciliationRequired,
+                    2,
+                    None,
+                    Some("timeout legado antes da migração WAL".into()),
+                )
+                .unwrap(),
+            ],
+        },
+    );
+
+    // 1. Persiste snapshot JSON legado (pretty-printed) em disco e valida detecção retrocompatível.
+    fs::write(
+        &outbox_path,
+        serde_json::to_vec_pretty(&legacy_map).unwrap(),
+    )
+    .unwrap();
+    let pre_loaded = load_outbox_file(&outbox_path).expect("snapshot JSON legado deve carregar");
+    assert_eq!(pre_loaded.format, OutboxStorageFormat::LegacyJsonSnapshot);
+    assert_eq!(pre_loaded.entries.len(), 2);
+
+    // 2. Abre o actor WAL sobre o snapshot legado, verifica leitura e reconcilia a entrada pendente
+    //    (acionando upgrade atômico para NDJSON WAL).
+    let outbox = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect("FileDurableDispatchOutbox deve abrir snapshot JSON legado");
+    assert_eq!(
+        DurableDispatchOutbox::pending_reconciliation_count(&outbox)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        outbox
+            .get_entry(&key_committed)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        EffectLedgerState::Commit
+    );
+
+    let reconciled_receipt = ExternalProviderReceipt {
+        provider_id: "legacy-provider".into(),
+        receipt_id: "legacy-reconciled-2".into(),
+        status: Some("reconciled".into()),
+        raw: json!({"migrated": true}),
+    };
+    let updated = outbox
+        .mark_committed(&key_pending, &reconciled_receipt)
+        .await
+        .expect("transição sobre snapshot legado deve migrar atomicamente para WAL NDJSON");
+    assert_eq!(updated.state, EffectLedgerState::Commit);
+    assert_eq!(updated.fence, 3);
+    drop(outbox);
+
+    // 3. Reabre após upgrade e verifica formato WAL NDJSON e preservação de ambas as entradas.
+    let post_loaded = load_outbox_file(&outbox_path).expect("arquivo migrado deve ser WAL NDJSON");
+    assert_eq!(post_loaded.format, OutboxStorageFormat::AppendOnlyWal);
+    assert_eq!(post_loaded.entries.len(), 2);
+
+    let reopened = FileDurableDispatchOutbox::open(&outbox_path).unwrap();
+    assert_eq!(
+        DurableDispatchOutbox::pending_reconciliation_count(&reopened)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        reopened
+            .get_entry(&key_pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .fence,
+        3
+    );
+    drop(reopened);
+
+    // 4. Fail-closed: linha WAL corrompida deve impedir a reabertura.
+    let mut corrupted = fs::read_to_string(&outbox_path).unwrap();
+    corrupted.push_str("{\"kind\":\"upsert_entry\",\"schema_version\":1,\"entry\":{TRUNCATED\n");
+    fs::write(&outbox_path, corrupted).unwrap();
+    let err = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect_err("WAL NDJSON corrompido deve falhar fechado na abertura");
+    assert!(
+        matches!(err, DispatchOutboxError::Storage(_)),
+        "esperado DispatchOutboxError::Storage, obtido: {err:?}"
+    );
+
     let _ = fs::remove_file(&outbox_path);
 }

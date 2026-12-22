@@ -48,6 +48,10 @@ AZURE_AKS_MAIN_TF = INFRA_DIR / "modules/azure-aks/main.tf"
 ARGOCD_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
 WORKFLOW_PATH = ROOT / ".github/workflows/multicloud-validate.yml"
 
+SPIFFE_PRINCIPAL_RE = re.compile(
+    r"^spiffe://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?/ns/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/sa/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+)
+
 DUMMY_DIGEST = "sha256:" + "a" * 64
 
 
@@ -293,7 +297,7 @@ def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
         "environments/dev/main.tf deve propagar data_subnet_id = var.azure_data_subnet_id para module.aks."
     )
 
-    # 3. Overlays de produção (values-aws.yaml e values-azure.yaml): serviceMesh mTLS STRICT + ciliumL7 ativos
+    # 3. Overlays de produção (values-aws.yaml e values-azure.yaml): serviceMesh Cilium mTLS STRICT + ciliumL7 ativos
     helm = shutil.which("helm")
     for cloud in ("aws", "azure"):
         overlay_path = CHART / f"values-{cloud}.yaml"
@@ -302,9 +306,20 @@ def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
         assert isinstance(sm, dict) and sm.get("enabled") is True, (
             f"values-{cloud}.yaml deve ativar serviceMesh.enabled: true em produção."
         )
+        assert sm.get("provider") == "cilium", (
+            f"values-{cloud}.yaml deve definir serviceMesh.provider: cilium (compatível com CNI sidecarless)."
+        )
         assert sm.get("mtlsMode") == "STRICT", (
             f"values-{cloud}.yaml deve exigir serviceMesh.mtlsMode: STRICT em produção."
         )
+        principals = sm.get("allowedPrincipals")
+        assert isinstance(principals, list) and len(principals) >= 1, (
+            f"values-{cloud}.yaml deve declarar lista não-vazia de serviceMesh.allowedPrincipals SPIFFE."
+        )
+        for principal in principals:
+            assert isinstance(principal, str) and SPIFFE_PRINCIPAL_RE.match(principal), (
+                f"values-{cloud}.yaml contém principal SPIFFE inválido em serviceMesh.allowedPrincipals: {principal!r}"
+            )
         cilium = overlay.get("ciliumL7")
         assert isinstance(cilium, dict) and cilium.get("enabled") is True, (
             f"values-{cloud}.yaml deve ativar ciliumL7.enabled: true em produção."
@@ -319,17 +334,25 @@ def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
             )
             assert tpl_res.returncode == 0, tpl_res.stderr
             docs = [d for d in yaml.safe_load_all(tpl_res.stdout) if isinstance(d, dict)]
-            peer_auths = [d for d in docs if d.get("kind") == "PeerAuthentication"]
-            authz_policies = [d for d in docs if d.get("kind") == "AuthorizationPolicy"]
             cilium_docs = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy"]
-            assert len(peer_auths) == 1 and peer_auths[0]["spec"]["mtls"]["mode"] == "STRICT", (
-                f"values-{cloud}.yaml deve renderizar PeerAuthentication STRICT por padrão."
+            mesh_cnps = [
+                d
+                for d in cilium_docs
+                if d.get("metadata", {}).get("labels", {}).get("security.arkhe.io/mesh-provider")
+                == "cilium"
+            ]
+            l7_cnps = [d for d in cilium_docs if d not in mesh_cnps]
+            assert len(mesh_cnps) == 1, (
+                f"values-{cloud}.yaml deve renderizar CiliumNetworkPolicy de mesh Cilium por padrão."
             )
-            assert len(authz_policies) >= 1, (
-                f"values-{cloud}.yaml deve renderizar AuthorizationPolicy default-deny por padrão."
+            assert (
+                mesh_cnps[0]["metadata"]["labels"].get("security.arkhe.io/mtls-mode") == "strict"
+            ), f"values-{cloud}.yaml deve renderizar Cilium mesh mTLS STRICT por padrão."
+            assert mesh_cnps[0]["spec"]["ingress"][0]["authentication"]["mode"] == "required", (
+                f"values-{cloud}.yaml deve exigir authentication.mode=required no CiliumNetworkPolicy de mesh."
             )
-            assert len(cilium_docs) == 1, (
-                f"values-{cloud}.yaml deve renderizar CiliumNetworkPolicy por padrão."
+            assert len(l7_cnps) == 1, (
+                f"values-{cloud}.yaml deve renderizar CiliumNetworkPolicy L7 por padrão."
             )
 
     # 4. ArgoCD AppProject: permite sync de cilium.io/CiliumNetworkPolicy no namespace alvo
@@ -363,7 +386,11 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
 
         for cloud in ("aws", "azure"):
             res = subprocess.run(
-                _helm_cmd("template", cloud, ["--set", "ciliumL7.enabled=false"]),
+                _helm_cmd(
+                    "template",
+                    cloud,
+                    ["--set", "ciliumL7.enabled=false", "--set", "serviceMesh.enabled=false"],
+                ),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -384,6 +411,8 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
 
         for cloud in ("aws", "azure"):
             enable_args = [
+                "--set",
+                "serviceMesh.enabled=false",
                 "--set",
                 "ciliumL7.enabled=true",
                 "--set",
@@ -683,6 +712,8 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
                     "--set",
                     "serviceMesh.enabled=true",
                     "--set",
+                    "serviceMesh.provider=istio",
+                    "--set",
                     "serviceMesh.mtlsMode=PERMISSIVE",
                     "--set",
                     "serviceMesh.allowUnsafePermissive=true",
@@ -740,6 +771,7 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
         self.assertIn('resource "azurerm_network_security_group" "data_plane"', azure_tf)
         self.assertIn('resource "azurerm_network_watcher_flow_log" "workload_plane"', azure_tf)
         self.assertIn('resource "azurerm_network_watcher_flow_log" "data_plane"', azure_tf)
+        self.assertIn("AllowWorkloadToDataPgBouncer", azure_tf)
         self.assertIn("DenyPublicToData", azure_tf)
         self.assertIn("DenyInternetOutbound", azure_tf)
 
