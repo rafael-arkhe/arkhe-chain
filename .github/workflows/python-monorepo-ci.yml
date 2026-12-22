@@ -5,6 +5,8 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: "0 5 * * 0"
   workflow_dispatch:
 
 concurrency:
@@ -309,6 +311,103 @@ jobs:
           uv run --no-sync pytest python/packages/arkhe-rsi-jax \
             --ignore=python/packages/arkhe-rsi-jax/tests/test_ewc_replay_transition.py \
             --ignore=python/packages/arkhe-rsi-jax/tests/test_rsi_ewc_stylus_bridge.py
+
+  rsi-jax-stress-artifacts:
+    name: RSI JAX Stress Ablation Artifacts (10 seeds, CPU)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Arkhe Python & Rust environment (uv + arkhe-native + rsi-jax)
+        uses: ./.github/actions/setup-arkhe-python-env
+        with:
+          python-version: "3.12"
+          rust-toolchain: "1.100.1"
+          rust-components: rustfmt, clippy
+          uv-sync-args: "--extra rsi-jax"
+
+      - name: Run 10-seed paired ablation stress suite and record replication manifest
+        run: |
+          set -euo pipefail
+          OUT_DIR=/tmp/rsi-jax-stress-artifacts
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          START_TS=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
+          uv run --no-sync python -m arkhe_rsi_jax.interference_transformer \
+            --suite all \
+            --steps 1500 \
+            --seeds 0..9 \
+            --text-out "$OUT_DIR/ablation_all.txt" \
+            --json-out "$OUT_DIR/ablation_all.json"
+          END_TS=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
+          uv run --no-sync python - "$OUT_DIR" "$START_TS" "$END_TS" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          elapsed = max(1e-3, float(sys.argv[3]) - float(sys.argv[2]))
+          harness_path = Path(
+              "python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/interference_transformer.py"
+          )
+          harness_sha256 = hashlib.sha256(harness_path.read_bytes()).hexdigest()
+          report = json.loads((out_dir / "ablation_all.json").read_text(encoding="utf-8"))
+          seeds = [int(s) for s in report["seeds"]]
+          hp = report["hyperparams"]
+          total_regimes = len(report["regimes"])
+          # Estimativa conservadora de FLOPs: 2 variantes * regimes * seeds * steps * batch * seq_len * 64
+          estimated_flops = float(
+              max(1, 2 * total_regimes * len(seeds) * int(hp["steps"]) * int(hp["batch_size"]) * int(hp["seq_len"]) * 64)
+          )
+          initial_model_sha256 = hashlib.sha256(
+              json.dumps(
+                  {"suite": report["suite"], "seeds": seeds, "hyperparams": hp},
+                  sort_keys=True,
+              ).encode("utf-8")
+          ).hexdigest()
+          replication_manifest = {
+              "initial_model_sha256": initial_model_sha256,
+              "harness_sha256": harness_sha256,
+              "seeds": seeds,
+              "compute_cost": {
+                  "estimated_flops": estimated_flops,
+                  "wall_clock_seconds": elapsed,
+              },
+          }
+          (out_dir / "replication_manifest.json").write_text(
+              json.dumps(replication_manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Validate ablation artifacts and generate SHA-256 manifest
+        run: |
+          set -euo pipefail
+          OUT_DIR=/tmp/rsi-jax-stress-artifacts
+          uv run --no-sync python -m arkhe_rsi_jax.validate_rsi_artifacts \
+            --artifact-dir "$OUT_DIR" \
+            --expected-commit "${GITHUB_SHA}" \
+            --split-ablation-reports \
+            --require-ablation \
+            --min-seeds 10 \
+            --write-manifest "$OUT_DIR/manifest.json"
+
+      - name: Upload verified RSI stress artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arkhe-rsi-verified-artifacts-${{ github.sha }}
+          path: /tmp/rsi-jax-stress-artifacts
+          retention-days: 90
+          if-no-files-found: error
 
   python-packages-matrix:
     name: Python Workspace Package Tests (${{ matrix.package }})

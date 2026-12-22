@@ -589,3 +589,343 @@ async fn omninode_chunk_reads_and_health_do_not_starve_tokio_workers() {
     hanging_health_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn omninode_binary_admits_snapshot_peer_and_rejects_untrusted_peer() {
+    use arkhe_consensus_core::ValidatorRegistry;
+    use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
+    use arkhe_p2p_guard::{ed25519_pubkey_from_keypair, StakeAdmissionConfig};
+    use omninode_service::admission::AdmissionSnapshotFile;
+    use omninode_service::libp2p_transport::{load_or_create_persistent_keypair, send_request};
+    use omninode_service::server::{OmniNodeRequest, OmniNodeResponse};
+    use std::collections::HashSet;
+
+    let dir = unique_temp_dir("admission-snapshot-e2e");
+    let db_path = dir.join("omninode_chunks.db");
+    let identity_path = dir.join("omninode-identity.key");
+    let snapshot_path = dir.join("admission_snapshot.cbor");
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+
+    let server_identity =
+        load_or_create_persistent_keypair(&identity_path).expect("criar identidade do servidor");
+    let server_peer_id = server_identity.public().to_peer_id();
+
+    let authorized_kp = Libp2pKeypair::generate_ed25519();
+    let authorized_peer_id = authorized_kp.public().to_peer_id();
+    let authorized_pk =
+        ed25519_pubkey_from_keypair(&authorized_kp).expect("chave pública Ed25519 autorizada");
+
+    let backup_kp = Libp2pKeypair::generate_ed25519();
+    let backup_pk =
+        ed25519_pubkey_from_keypair(&backup_kp).expect("chave pública Ed25519 de backup");
+
+    let low_stake_kp = Libp2pKeypair::generate_ed25519();
+    let low_stake_pk =
+        ed25519_pubkey_from_keypair(&low_stake_kp).expect("chave pública Ed25519 baixo stake");
+
+    let untrusted_kp = Libp2pKeypair::generate_ed25519();
+
+    let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tracker
+        .enroll_validator(authorized_pk, 250_000, 1)
+        .expect("inscrever validador autorizado")
+        .record_successes(10);
+    tracker
+        .enroll_validator(backup_pk, 250_000, 1)
+        .expect("inscrever validador de backup")
+        .record_successes(10);
+    tracker
+        .enroll_validator(low_stake_pk, 100_000, 1)
+        .expect("inscrever validador com stake abaixo do limiar configurado")
+        .record_successes(10);
+
+    let mut registry = ValidatorRegistry::new();
+    registry
+        .onboard_bonded("val-authorized", authorized_pk, 250_000)
+        .expect("registrar validador autorizado");
+    registry
+        .onboard_bonded("val-backup", backup_pk, 250_000)
+        .expect("registrar validador de backup");
+    registry
+        .onboard_bonded("val-low-stake", low_stake_pk, 100_000)
+        .expect("registrar validador baixo stake");
+
+    let rep_snap_v1 =
+        ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot v1");
+    let pinned_root = rep_snap_v1.reputation_state_root();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let admission_config = StakeAdmissionConfig {
+        min_bonded_stake: 200_000,
+        min_reputation_bps: 5_000,
+        max_snapshot_age_secs: 300,
+        max_snapshot_future_skew_secs: 30,
+        current_epoch: 5,
+    };
+
+    let write_snapshot_atomic = |file: &AdmissionSnapshotFile| {
+        let bytes = file
+            .to_canonical_cbor()
+            .expect("codificar snapshot em CBOR canônico");
+        let tmp_path = dir.join("admission_snapshot.cbor.tmp");
+        std::fs::write(&tmp_path, &bytes).expect("gravar snapshot temporário");
+        std::fs::rename(&tmp_path, &snapshot_path).expect("publicar snapshot atomicamente");
+    };
+
+    let snap_file_v1 = AdmissionSnapshotFile {
+        reputation_snapshot: rep_snap_v1,
+        validator_registry: Some(registry.clone()),
+        captured_at_unix_secs: now_unix,
+        expected_reputation_state_root: Some(pinned_root),
+        config: Some(admission_config),
+    };
+    write_snapshot_atomic(&snap_file_v1);
+
+    // 1. Subida inicial com raiz pinada divergente deve abortar fail-closed (exit 1).
+    let wrong_root = arkhe_core::hash_blake3(b"divergent-startup-root").to_hex();
+    let bad_root_status = Command::new(bin)
+        .env("OMNINODE_STORAGE_PATH", &db_path)
+        .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
+        .env("OMNINODE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("OMNINODE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("OMNINODE_ADMISSION_SNAPSHOT_PATH", &snapshot_path)
+        .env("OMNINODE_EXPECTED_REPUTATION_ROOT", &wrong_root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar omninode-service com raiz divergente");
+    assert_eq!(
+        bad_root_status.code(),
+        Some(1),
+        "omninode-service deve abortar com código 1 quando OMNINODE_EXPECTED_REPUTATION_ROOT diverge"
+    );
+
+    // 2. Subida inicial com snapshot válido + root pinning + reload periódico (1s) + /readyz estrito.
+    let bind_addr = free_loopback_addr();
+    let health_addr = free_loopback_addr();
+    let remote_addr: omninode_service::Multiaddr =
+        format!("/ip4/127.0.0.1/tcp/{}", bind_addr.port())
+            .parse()
+            .expect("multiaddr válido");
+
+    let mut child = Command::new(bin)
+        .env("OMNINODE_STORAGE_PATH", &db_path)
+        .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
+        .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
+        .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
+        .env("OMNINODE_ADMISSION_SNAPSHOT_PATH", &snapshot_path)
+        .env("OMNINODE_EXPECTED_REPUTATION_ROOT", pinned_root.to_hex())
+        .env("OMNINODE_ADMISSION_RELOAD_SECS", "1")
+        .env("OMNINODE_REQUIRE_ADMISSION_SNAPSHOT", "true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar binário omninode-service com snapshot anti-Sybil");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready_body = String::new();
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok((200, body)) = http_get(health_addr, "/readyz").await {
+            ready_body = body;
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "omninode-service não ficou pronto em /readyz com snapshot válido"
+    );
+    let ready_json: serde_json::Value =
+        serde_json::from_str(ready_body.trim()).expect("JSON de /readyz");
+    assert_eq!(ready_json["ready"], true);
+    assert_eq!(ready_json["components"]["admission_snapshot"], "ready");
+
+    // 3. Peer autorizado no snapshot recebe OmniNodeResponse::ChainStatus via libp2p real.
+    let ok_resp = send_request(
+        &authorized_kp,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("peer autorizado no snapshot deve receber resposta ChainStatus");
+    assert!(
+        matches!(ok_resp, OmniNodeResponse::ChainStatus { .. }),
+        "esperado OmniNodeResponse::ChainStatus, obtido: {ok_resp:?}"
+    );
+
+    // 4. Peer fora do snapshot e peer com stake insuficiente são rejeitados.
+    let untrusted_res = send_request(
+        &untrusted_kp,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(
+        untrusted_res.is_err(),
+        "peer fora do snapshot deveria ser rejeitado, obtido: {untrusted_res:?}"
+    );
+
+    let low_stake_res = send_request(
+        &low_stake_kp,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(
+        low_stake_res.is_err(),
+        "peer com stake insuficiente deveria ser rejeitado, obtido: {low_stake_res:?}"
+    );
+
+    // 5. Atualiza o snapshot em disco revogando (jailed) o peer autorizado sem restart.
+    let mut jailed_set = HashSet::new();
+    jailed_set.insert(authorized_peer_id.to_string());
+    let rep_snap_revoked =
+        ReputationStateSnapshot::from_tracker(&tracker, &jailed_set).expect("snapshot revogado");
+    assert_eq!(
+        rep_snap_revoked.reputation_state_root(),
+        pinned_root,
+        "jailed_validators preserva reputation_state_root pinado"
+    );
+    let snap_file_revoked = AdmissionSnapshotFile {
+        reputation_snapshot: rep_snap_revoked,
+        validator_registry: Some(registry),
+        captured_at_unix_secs: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        expected_reputation_state_root: Some(pinned_root),
+        config: Some(admission_config),
+    };
+    write_snapshot_atomic(&snap_file_revoked);
+
+    let reload_deadline = Instant::now() + Duration::from_secs(6);
+    let mut revoked_observed = false;
+    while Instant::now() < reload_deadline {
+        let res = send_request(
+            &authorized_kp,
+            server_peer_id,
+            remote_addr.clone(),
+            &OmniNodeRequest::ChainStatus,
+        )
+        .await;
+        if res.is_err() {
+            revoked_observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        revoked_observed,
+        "reloader deveria revogar peer autorizado sem restart após atualização do snapshot"
+    );
+
+    // Peer de backup continua admitido após a recarga válida.
+    let backup_resp = send_request(
+        &backup_kp,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("peer de backup deve permanecer admitido após recarga válida");
+    assert!(matches!(backup_resp, OmniNodeResponse::ChainStatus { .. }));
+
+    // 6. Grava snapshot com reputation_state_root divergente -> reloader degrada para InvalidStateRoot e /readyz retorna 503.
+    let mut tampered_tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tampered_tracker
+        .enroll_validator(backup_pk, 500_000, 1)
+        .expect("inscrever validador adulterado")
+        .record_successes(10);
+    let tampered_rep_snap =
+        ReputationStateSnapshot::from_tracker(&tampered_tracker, &HashSet::new())
+            .expect("snapshot adulterado");
+    assert_ne!(tampered_rep_snap.reputation_state_root(), pinned_root);
+    let tampered_file = AdmissionSnapshotFile {
+        reputation_snapshot: tampered_rep_snap,
+        validator_registry: None,
+        captured_at_unix_secs: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        expected_reputation_state_root: None,
+        config: Some(admission_config),
+    };
+    write_snapshot_atomic(&tampered_file);
+
+    let degrade_deadline = Instant::now() + Duration::from_secs(6);
+    let mut degraded_readyz = false;
+    while Instant::now() < degrade_deadline {
+        if let Ok((503, body)) = http_get(health_addr, "/readyz").await {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+                if json["components"]["admission_snapshot"] == "unavailable" {
+                    degraded_readyz = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        degraded_readyz,
+        "/readyz deveria retornar 503 (admission_snapshot=unavailable) após falha de root pinning na recarga"
+    );
+
+    let backup_after_tamper = send_request(
+        &backup_kp,
+        server_peer_id,
+        remote_addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(
+        backup_after_tamper.is_err(),
+        "após degradação para InvalidStateRoot, todos os pares devem ser recusados (fail-closed)"
+    );
+
+    // 7. Encerra o processo com SIGTERM e valida código de saída 0.
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("enviar SIGTERM ao omninode-service");
+        assert!(kill_status.success());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let exit_status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .expect("consultar saída do omninode-service")
+            {
+                break status;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "omninode-service não encerrou após SIGTERM"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "omninode-service deve sair com código 0 após SIGTERM"
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

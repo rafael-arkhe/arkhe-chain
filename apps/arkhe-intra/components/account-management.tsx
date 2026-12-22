@@ -2,7 +2,7 @@
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
-import { api, signLocally } from '@/lib/client';
+import { api, buildRecoveryLink, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
 import { resolveDefaultAccountAction } from '@/lib/governance-action';
@@ -460,18 +460,41 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 Código de uso único
                 <input readOnly type="password" value={token} autoComplete="off" />
               </label>
-              <CopyButton
-                value={token}
-                label="Copiar código"
-                copiedLabel="Copiado"
-                copiedAnnouncement="Código copiado. Oriente a pessoa a abrir /recuperar."
-                failedAnnouncement="Não foi possível copiar o código."
-                className="button secondary"
-                onCopySuccess={() => {
-                  setSuccess('Código copiado. Oriente a pessoa a abrir /recuperar.');
-                }}
-                onCopyError={() => setError('Não foi possível copiar o código.')}
-              />
+              <div className="directory-drawer-buttons">
+                <CopyButton
+                  value={buildRecoveryLink(
+                    typeof window !== 'undefined' ? window.location.origin : '',
+                    token,
+                  )}
+                  label="Copiar link de recuperação"
+                  copiedLabel="Link de recuperação copiado"
+                  copiedAnnouncement="Link de recuperação copiado para a área de transferência."
+                  failedAnnouncement="Não foi possível copiar o link de recuperação. Confira a permissão do navegador."
+                  className="button"
+                  onCopySuccess={() => {
+                    setSuccess(
+                      'Link de recuperação copiado. Envie por canal confiável para abrir /recuperar com o código preenchido.',
+                    );
+                  }}
+                  onCopyError={() =>
+                    setError(
+                      'Não foi possível copiar o link de recuperação. Confira a permissão do navegador.',
+                    )
+                  }
+                />
+                <CopyButton
+                  value={token}
+                  label="Copiar código"
+                  copiedLabel="Código copiado"
+                  copiedAnnouncement="Código de recuperação copiado para a área de transferência."
+                  failedAnnouncement="Não foi possível copiar o código."
+                  className="button secondary"
+                  onCopySuccess={() => {
+                    setSuccess('Código de recuperação copiado.');
+                  }}
+                  onCopyError={() => setError('Não foi possível copiar o código.')}
+                />
+              </div>
               <p>A recuperação ainda exige sua aprovação assinada após a prova de posse.</p>
             </div>
           ) : null}
