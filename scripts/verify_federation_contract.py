@@ -20,10 +20,412 @@ CANONICAL_PROTO_RELPATH = (
     "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
 )
 CANONICAL_BUF_YAML_RELPATH = "integration/arkhe-federation-proto/buf.yaml"
+CANONICAL_OOD_HARNESS_CONTRACT_RELPATH = "deploy/federation/ood-eval-harness-contract.v1.json"
+QUADRATIC_OOD_HARNESS_CONTRACT_CANDIDATES: tuple[str, ...] = (
+    "deploy/federation/ood-eval-harness-contract.v1.json",
+    "spec/ood-eval-harness-contract.v1.json",
+)
+CANONICAL_OOD_HARNESS_SOURCE_RELPATH = (
+    "cognition/arkhe-runtime/arkhe_runtime/cognitive_candidate_pipeline.py"
+)
+HARNESS_CONTRACT_SCHEMA_VERSION = "arkhe.f3.unified-ood-harness.v1"
+HARNESS_CONTRACT_PROTOCOL_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
+HARNESS_CONTRACT_RUNNER_ID = "arkhe-unified-ood-harness-v1"
+REQUIRED_OOD_HARNESS_CONTRACT_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "protocol_version",
+    "runner_id",
+    "shared_across_domains",
+    "domain_specific_plugins_allowed",
+    "required_record_fields",
+    "harness_code_hash",
+    "contract_digest",
+)
+REQUIRED_OOD_HARNESS_RECORD_FIELDS: tuple[str, ...] = (
+    "contract_version",
+    "runner_id",
+    "harness_code_hash",
+    "domains_evaluated",
+    "domain_harness_hashes",
+    "plugins_enabled",
+    "domain_scaffolding_overrides",
+    "execution_digest",
+)
 DEFAULT_MIN_CANONICAL_PROTO_SHA = "99f5102a51da721f136adef7b4166fd79172885d"
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
+
+
+def _canonical_json_bytes(payload: object) -> bytes:
+    """Serializa payload em JSON canônico UTF-8 determinístico para cálculo de digest SHA-256."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class HarnessContractParity:
+    """Regra de paridade fail-closed do contrato de harness único de avaliação OOD entre repositórios."""
+
+    schema_version: str = HARNESS_CONTRACT_SCHEMA_VERSION
+    protocol_version: str = HARNESS_CONTRACT_PROTOCOL_VERSION
+    runner_id: str = HARNESS_CONTRACT_RUNNER_ID
+    required_fields: tuple[str, ...] = REQUIRED_OOD_HARNESS_CONTRACT_FIELDS
+    required_record_fields: tuple[str, ...] = REQUIRED_OOD_HARNESS_RECORD_FIELDS
+    shared_across_domains: bool = True
+    domain_specific_plugins_allowed: bool = False
+    manifest_relpath: str = CANONICAL_OOD_HARNESS_CONTRACT_RELPATH
+    peer_manifest_candidates: tuple[str, ...] = QUADRATIC_OOD_HARNESS_CONTRACT_CANDIDATES
+    source_relpath: str = CANONICAL_OOD_HARNESS_SOURCE_RELPATH
+
+    def __post_init__(self) -> None:
+        if not self.schema_version.strip():
+            raise ValueError("HarnessContractParity exige schema_version não vazio")
+        if not self.protocol_version.strip():
+            raise ValueError("HarnessContractParity exige protocol_version não vazio")
+        if not self.runner_id.strip():
+            raise ValueError("HarnessContractParity exige runner_id não vazio")
+        if not self.required_fields:
+            raise ValueError("HarnessContractParity exige required_fields não vazio")
+        if not self.required_record_fields:
+            raise ValueError("HarnessContractParity exige required_record_fields não vazio")
+
+    def canonical_harness_code_hash(self) -> str:
+        """Retorna o digest SHA-256 canônico idêntico ao `UnifiedOodHarnessRunner.canonical_default()`."""
+        spec = {
+            "contract_version": self.schema_version,
+            "protocol_version": self.protocol_version,
+            "runner_id": self.runner_id,
+            "shared_across_domains": self.shared_across_domains,
+            "domain_specific_plugins_allowed": self.domain_specific_plugins_allowed,
+        }
+        return hashlib.sha256(_canonical_json_bytes(spec)).hexdigest()
+
+    def compute_contract_digest(self, payload: Mapping[str, object]) -> str:
+        """Calcula o digest SHA-256 determinístico do manifesto de contrato (excluindo `contract_digest`)."""
+        filtered = {key: value for key, value in payload.items() if key != "contract_digest"}
+        return hashlib.sha256(_canonical_json_bytes(filtered)).hexdigest()
+
+    def canonical_manifest_payload(self) -> dict[str, object]:
+        """Gera o documento JSON canônico do contrato de harness único de avaliação OOD."""
+        base: dict[str, object] = {
+            "schema_version": self.schema_version,
+            "protocol_version": self.protocol_version,
+            "runner_id": self.runner_id,
+            "shared_across_domains": self.shared_across_domains,
+            "domain_specific_plugins_allowed": self.domain_specific_plugins_allowed,
+            "required_record_fields": list(self.required_record_fields),
+            "harness_code_hash": self.canonical_harness_code_hash(),
+        }
+        base["contract_digest"] = self.compute_contract_digest(base)
+        return base
+
+    def validate_contract_document(self, doc: object, *, label: str) -> list[str]:
+        """Valida schema, campos obrigatórios, invariantes e digests de um documento de contrato."""
+        errors: list[str] = []
+        if not isinstance(doc, Mapping):
+            return [f"[{label}] contrato de harness OOD deve ser um objeto JSON válido"]
+
+        expected_keys = set(self.required_fields)
+        actual_keys = set(doc.keys())
+        missing = sorted(expected_keys - actual_keys)
+        if missing:
+            errors.append(
+                f"[{label}] campo(s) obrigatório(s) ausente(s) no contrato de harness OOD: "
+                f"{', '.join(missing)}"
+            )
+        unknown = sorted(actual_keys - expected_keys)
+        if unknown:
+            errors.append(
+                f"[{label}] campo(s) desconhecido(s) no contrato de harness OOD: "
+                f"{', '.join(unknown)}"
+            )
+
+        schema_ver = doc.get("schema_version")
+        if schema_ver != self.schema_version:
+            errors.append(
+                f"[{label}] schema_version divergente no contrato de harness OOD: "
+                f"esperado {self.schema_version!r}, obtido {schema_ver!r}"
+            )
+
+        proto_ver = doc.get("protocol_version")
+        if proto_ver != self.protocol_version:
+            errors.append(
+                f"[{label}] protocol_version divergente no contrato de harness OOD: "
+                f"esperado {self.protocol_version!r}, obtido {proto_ver!r}"
+            )
+
+        runner_id = doc.get("runner_id")
+        if runner_id != self.runner_id:
+            errors.append(
+                f"[{label}] runner_id divergente no contrato de harness OOD: "
+                f"esperado {self.runner_id!r}, obtido {runner_id!r}"
+            )
+
+        shared = doc.get("shared_across_domains")
+        if not isinstance(shared, bool) or shared is not self.shared_across_domains:
+            errors.append(
+                f"[{label}] shared_across_domains inválido no contrato de harness OOD: "
+                f"esperado {self.shared_across_domains!r}, obtido {shared!r}"
+            )
+
+        plugins_allowed = doc.get("domain_specific_plugins_allowed")
+        if (
+            not isinstance(plugins_allowed, bool)
+            or plugins_allowed is not self.domain_specific_plugins_allowed
+        ):
+            errors.append(
+                f"[{label}] domain_specific_plugins_allowed inválido no contrato de harness OOD: "
+                f"esperado {self.domain_specific_plugins_allowed!r}, obtido {plugins_allowed!r}"
+            )
+
+        rec_fields = doc.get("required_record_fields")
+        if not isinstance(rec_fields, list) or not all(
+            isinstance(item, str) for item in rec_fields
+        ):
+            errors.append(
+                f"[{label}] required_record_fields deve ser uma lista de strings no contrato de harness OOD"
+            )
+        else:
+            if len(rec_fields) != len(set(rec_fields)):
+                errors.append(
+                    f"[{label}] required_record_fields contém campos duplicados no contrato de harness OOD"
+                )
+            expected_record_set = set(self.required_record_fields)
+            actual_record_set = set(rec_fields)
+            missing_rec = sorted(expected_record_set - actual_record_set)
+            extra_rec = sorted(actual_record_set - expected_record_set)
+            if missing_rec:
+                errors.append(
+                    f"[{label}] required_record_fields omite campo(s) obrigatório(s): "
+                    f"{', '.join(missing_rec)}"
+                )
+            if extra_rec:
+                errors.append(
+                    f"[{label}] required_record_fields contém campo(s) divergente(s): "
+                    f"{', '.join(extra_rec)}"
+                )
+
+        expected_code_hash = self.canonical_harness_code_hash()
+        code_hash = doc.get("harness_code_hash")
+        if not isinstance(code_hash, str) or not SHA256_HEX_RE.match(code_hash):
+            errors.append(
+                f"[{label}] harness_code_hash deve ser SHA-256 hexadecimal minúsculo de 64 caracteres "
+                f"(obtido {code_hash!r})"
+            )
+        elif code_hash != expected_code_hash:
+            errors.append(
+                f"[{label}] harness_code_hash divergente no contrato de harness OOD: "
+                f"esperado {expected_code_hash}, obtido {code_hash}"
+            )
+
+        contract_digest = doc.get("contract_digest")
+        if not isinstance(contract_digest, str) or not SHA256_HEX_RE.match(contract_digest):
+            errors.append(
+                f"[{label}] contract_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres "
+                f"(obtido {contract_digest!r})"
+            )
+        else:
+            computed_digest = self.compute_contract_digest(doc)
+            if contract_digest != computed_digest:
+                errors.append(
+                    f"[{label}] contract_digest adulterado ou divergente no contrato de harness OOD: "
+                    f"esperado {computed_digest}, obtido {contract_digest}"
+                )
+
+        return errors
+
+    def validate_source_alignment(
+        self,
+        source_content: str,
+        manifest_doc: Mapping[str, object],
+        *,
+        label: str,
+    ) -> list[str]:
+        """Valida alinhamento entre o código-fonte canônico do harness OOD e o manifesto federado."""
+        errors: list[str] = []
+        schema_ver = manifest_doc.get("schema_version")
+        proto_ver = manifest_doc.get("protocol_version")
+        runner_id = manifest_doc.get("runner_id")
+
+        if (
+            isinstance(schema_ver, str)
+            and f'UNIFIED_OOD_HARNESS_CONTRACT_VERSION = "{schema_ver}"' not in source_content
+        ):
+            errors.append(
+                f"[{label}] UNIFIED_OOD_HARNESS_CONTRACT_VERSION diverge do manifesto "
+                f"(esperado {schema_ver!r})"
+            )
+
+        if (
+            isinstance(proto_ver, str)
+            and f'COGNITIVE_RUNTIME_INTEGRATION_VERSION = "{proto_ver}"' not in source_content
+        ):
+            errors.append(
+                f"[{label}] COGNITIVE_RUNTIME_INTEGRATION_VERSION diverge do manifesto "
+                f"(esperado {proto_ver!r})"
+            )
+
+        if isinstance(runner_id, str) and f'"{runner_id}"' not in source_content:
+            errors.append(
+                f"[{label}] runner_id {runner_id!r} não encontrado no código-fonte canônico do harness OOD"
+            )
+
+        record_match = re.search(
+            r"class\s+OodHarnessExecutionRecord\b.*?(?=\n@dataclass|\nclass\s+|\Z)",
+            source_content,
+            flags=re.DOTALL,
+        )
+        if not record_match:
+            errors.append(
+                f"[{label}] classe obrigatória OodHarnessExecutionRecord ausente no código-fonte canônico"
+            )
+        else:
+            record_block = record_match.group(0)
+            for field_name in self.required_record_fields:
+                if not re.search(
+                    rf"^\s+{re.escape(field_name)}\s*:", record_block, flags=re.MULTILINE
+                ):
+                    errors.append(
+                        f"[{label}] campo obrigatório '{field_name}' ausente em OodHarnessExecutionRecord"
+                    )
+
+        return errors
+
+    def _load_manifest_file(
+        self, path: Path, *, label: str
+    ) -> tuple[dict[str, object] | None, list[str]]:
+        if not path.is_file():
+            return None, [f"[{label}] manifesto do contrato de harness OOD ausente: {path}"]
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, [
+                f"[{label}] falha ao ler/decodificar JSON do contrato de harness OOD ({path}): {exc}"
+            ]
+        if not isinstance(raw, dict):
+            return None, [
+                f"[{label}] manifesto do contrato de harness OOD deve ser objeto JSON: {path}"
+            ]
+        return raw, []
+
+    def _discover_peer_manifest(self, quadratic_dir: Path) -> Path | None:
+        for relpath in self.peer_manifest_candidates:
+            candidate = quadratic_dir / relpath
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _compare_contract_docs(
+        self,
+        canonical_doc: Mapping[str, object],
+        peer_doc: Mapping[str, object],
+        *,
+        peer_label: str,
+    ) -> list[str]:
+        errors: list[str] = []
+        for field_name in self.required_fields:
+            if canonical_doc.get(field_name) != peer_doc.get(field_name):
+                errors.append(
+                    f"[{peer_label}] paridade violada para '{field_name}': "
+                    f"arkhe-chain={canonical_doc.get(field_name)!r}, "
+                    f"{peer_label}={peer_doc.get(field_name)!r}"
+                )
+        return errors
+
+    def verify(
+        self,
+        chain_dir: Path,
+        *,
+        quadratic_dir: Path | None = None,
+        federated_manifest_path: Path | None = None,
+        require_peer_manifest: bool = False,
+    ) -> tuple[list[str], dict[str, object]]:
+        """Executa a checagem de paridade fail-closed entre `arkhe-chain` e `quadratic-agi`/manifesto federado."""
+        resolved_chain = chain_dir.resolve()
+        chain_manifest_path = resolved_chain / self.manifest_relpath
+        errors: list[str] = []
+        parity_targets: list[str] = ["arkhe-chain"]
+        parity_mode = "federated_manifest"
+
+        chain_doc, load_errors = self._load_manifest_file(
+            chain_manifest_path,
+            label=f"arkhe-chain/{self.manifest_relpath}",
+        )
+        errors.extend(load_errors)
+        if chain_doc is not None:
+            errors.extend(
+                self.validate_contract_document(
+                    chain_doc,
+                    label=f"arkhe-chain/{self.manifest_relpath}",
+                )
+            )
+            source_path = resolved_chain / self.source_relpath
+            if source_path.is_file():
+                errors.extend(
+                    self.validate_source_alignment(
+                        source_path.read_text(encoding="utf-8"),
+                        chain_doc,
+                        label=f"arkhe-chain/{self.source_relpath}",
+                    )
+                )
+
+        peer_targets: list[tuple[str, Path]] = []
+        if quadratic_dir is not None:
+            resolved_quad = quadratic_dir.resolve()
+            discovered_peer = self._discover_peer_manifest(resolved_quad)
+            if discovered_peer is not None:
+                rel_label = discovered_peer.relative_to(resolved_quad).as_posix()
+                peer_targets.append((f"quadratic-agi/{rel_label}", discovered_peer))
+                parity_mode = "cross_repo"
+            elif require_peer_manifest:
+                expected_peer = resolved_quad / self.peer_manifest_candidates[0]
+                errors.append(
+                    f"[quadratic-agi] manifesto obrigatório do contrato de harness OOD ausente: {expected_peer}"
+                )
+
+        if federated_manifest_path is not None:
+            resolved_fed = federated_manifest_path.resolve()
+            peer_targets.append((f"federated-manifest:{resolved_fed}", resolved_fed))
+            if parity_mode != "cross_repo":
+                parity_mode = "federated_manifest"
+
+        for peer_label, peer_path in peer_targets:
+            parity_targets.append(peer_label)
+            peer_doc, peer_load_errors = self._load_manifest_file(peer_path, label=peer_label)
+            errors.extend(peer_load_errors)
+            if peer_doc is not None:
+                errors.extend(self.validate_contract_document(peer_doc, label=peer_label))
+                if chain_doc is not None:
+                    errors.extend(
+                        self._compare_contract_docs(chain_doc, peer_doc, peer_label=peer_label)
+                    )
+
+        report: dict[str, object] = {
+            "status": "ok" if not errors else "failed",
+            "schema_version": self.schema_version,
+            "protocol_version": self.protocol_version,
+            "runner_id": self.runner_id,
+            "manifest_path": str(chain_manifest_path),
+            "harness_code_hash": (
+                chain_doc.get("harness_code_hash")
+                if chain_doc is not None
+                else self.canonical_harness_code_hash()
+            ),
+            "contract_digest": (
+                chain_doc.get("contract_digest") if chain_doc is not None else None
+            ),
+            "required_fields_count": len(self.required_fields),
+            "required_record_fields_count": len(self.required_record_fields),
+            "parity_mode": parity_mode,
+            "parity_targets": parity_targets,
+        }
+        return errors, report
 
 
 @dataclass(frozen=True)
@@ -980,18 +1382,84 @@ def _discover_quadratic_agi_dir(arkhe_dir: Path, chain_dir: Path) -> Path | None
     return None
 
 
+def validate_federation_contract(
+    chain_dir: Path,
+    *,
+    quadratic_dir: Path | None = None,
+    federated_manifest_path: Path | None = None,
+    harness_rule: HarnessContractParity | None = None,
+    enforce_harness_parity: bool | None = None,
+) -> tuple[list[str], dict[str, object] | None]:
+    """Substitui a checagem parcial de protos pela validação completa (Protobuf + HarnessContractParity)."""
+    errors: list[str] = []
+    chain_proto = chain_dir / CANONICAL_PROTO_RELPATH
+    chain_proto_lib_rs = chain_dir / "integration/arkhe-federation-proto/src/lib.rs"
+
+    if chain_proto.is_file():
+        content = chain_proto.read_text(encoding="utf-8")
+        for msg in REQUIRED_MESSAGES:
+            if msg not in content:
+                errors.append(f"missing required canonical message '{msg}' in federation.proto")
+        for field in REQUIRED_ACAL_ATTESTATION_FIELDS:
+            if field not in content:
+                errors.append(
+                    f"missing required AcalEpistemicAttestation field '{field}' in federation.proto"
+                )
+        if content.count("AcalEpistemicAttestation acal_attestation =") < 3:
+            errors.append(
+                "AcalEpistemicAttestation acal_attestation must be embedded in AuthorityToken, CoherenceReport, and CorrelatedAuditRecord"
+            )
+        for svc in REQUIRED_SERVICES:
+            if svc not in content:
+                errors.append(f"missing required canonical service '{svc}' in federation.proto")
+        lib_rs_content = (
+            chain_proto_lib_rs.read_text(encoding="utf-8") if chain_proto_lib_rs.is_file() else None
+        )
+        errors.extend(validate_ood_hold_state_contract(content, lib_rs_content))
+
+    rule = harness_rule or HarnessContractParity()
+    should_check_harness = enforce_harness_parity
+    if should_check_harness is None:
+        has_chain_manifest = (chain_dir / rule.manifest_relpath).is_file()
+        has_chain_source = (chain_dir / rule.source_relpath).is_file()
+        has_peer_manifest = quadratic_dir is not None and any(
+            (quadratic_dir / rel).is_file() for rel in rule.peer_manifest_candidates
+        )
+        should_check_harness = (
+            has_chain_manifest
+            or has_chain_source
+            or has_peer_manifest
+            or federated_manifest_path is not None
+        )
+
+    harness_report: dict[str, object] | None = None
+    if should_check_harness:
+        harness_errors, harness_report = rule.verify(
+            chain_dir,
+            quadratic_dir=quadratic_dir,
+            federated_manifest_path=federated_manifest_path,
+        )
+        errors.extend(harness_errors)
+
+    return errors, harness_report
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Verify canonical Protobuf contract parity, WIRE_JSON breaking-change compatibility, "
-            "and cross-repo arkhe-federation-proto pin convergence across arkhe, arkhe-chain, and quadratic-agi."
+            "Verify canonical Protobuf contract parity, OOD eval harness contract parity, "
+            "WIRE_JSON breaking-change compatibility, and cross-repo arkhe-federation-proto "
+            "pin convergence across arkhe, arkhe-chain, and quadratic-agi."
         )
     )
     parser.add_argument(
         "arkhe_repo_dir",
         nargs="?",
         default=None,
-        help="Path to local rafael-arkhe/arkhe checkout (optional when using --check-breaking standalone)",
+        help=(
+            "Path to local rafael-arkhe/arkhe checkout "
+            "(optional when using --check-breaking or --check-harness-parity standalone)"
+        ),
     )
     parser.add_argument(
         "arkhe_chain_repo_dir",
@@ -1014,12 +1482,25 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chain-dir",
         default=None,
-        help="Path to local rafael-arkhe/arkhe-chain checkout (default: repository root when using --check-breaking)",
+        help=(
+            "Path to local rafael-arkhe/arkhe-chain checkout "
+            "(default: repository root when using standalone checks)"
+        ),
     )
     parser.add_argument(
         "--min-canonical-sha",
         default=None,
         help="Override minimum canonical commit SHA for integration/arkhe-federation-proto",
+    )
+    parser.add_argument(
+        "--harness-manifest",
+        default=None,
+        help="Optional path to an external/federated OOD eval harness contract JSON manifest to verify parity against.",
+    )
+    parser.add_argument(
+        "--check-harness-parity",
+        action="store_true",
+        help="Run standalone HarnessContractParity validation on arkhe-chain and optional quadratic-agi/federated manifest.",
     )
     parser.add_argument(
         "--check-breaking",
@@ -1041,14 +1522,37 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    federated_manifest_path = (
+        Path(args.harness_manifest).resolve() if args.harness_manifest is not None else None
+    )
 
     if args.arkhe_repo_dir is None:
-        if args.check_breaking is None:
+        if args.check_breaking is None and not args.check_harness_parity:
             parser.error(
-                "arkhe_repo_dir and arkhe_chain_repo_dir are required unless --check-breaking is specified"
+                "arkhe_repo_dir and arkhe_chain_repo_dir are required unless "
+                "--check-breaking or --check-harness-parity is specified"
             )
         default_chain_dir = Path(__file__).resolve().parent.parent
         chain_dir = Path(args.chain_dir or default_chain_dir).resolve()
+
+        if args.check_harness_parity and args.check_breaking is None:
+            explicit_quadratic = args.quadratic_agi_dir_flag or args.quadratic_agi_repo_dir
+            quadratic_dir = (
+                Path(explicit_quadratic).resolve() if explicit_quadratic is not None else None
+            )
+            rule = HarnessContractParity()
+            harness_errors, harness_report = rule.verify(
+                chain_dir,
+                quadratic_dir=quadratic_dir,
+                federated_manifest_path=federated_manifest_path,
+            )
+            print(json.dumps(harness_report, indent=2, sort_keys=True))
+            if harness_errors:
+                for err in harness_errors:
+                    print(f"FAIL: {err}", file=sys.stderr)
+                return 1
+            return 0
+
         rc, report = check_proto_breaking_against_ref(
             chain_dir,
             args.check_breaking,
@@ -1083,7 +1587,6 @@ def main(argv: list[str] | None = None) -> int:
     chain_proto = (
         chain_dir / "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
     )
-    chain_proto_lib_rs = chain_dir / "integration/arkhe-federation-proto/src/lib.rs"
 
     errors: list[str] = []
     if not chain_proto.is_file():
@@ -1121,27 +1624,13 @@ def main(argv: list[str] | None = None) -> int:
         errors.extend(pin_errors)
         min_canonical_sha = pin_policy.min_canonical_sha
 
-    if chain_proto.is_file():
-        content = chain_proto.read_text(encoding="utf-8")
-        for msg in REQUIRED_MESSAGES:
-            if msg not in content:
-                errors.append(f"missing required canonical message '{msg}' in federation.proto")
-        for field in REQUIRED_ACAL_ATTESTATION_FIELDS:
-            if field not in content:
-                errors.append(
-                    f"missing required AcalEpistemicAttestation field '{field}' in federation.proto"
-                )
-        if content.count("AcalEpistemicAttestation acal_attestation =") < 3:
-            errors.append(
-                "AcalEpistemicAttestation acal_attestation must be embedded in AuthorityToken, CoherenceReport, and CorrelatedAuditRecord"
-            )
-        for svc in REQUIRED_SERVICES:
-            if svc not in content:
-                errors.append(f"missing required canonical service '{svc}' in federation.proto")
-        lib_rs_content = (
-            chain_proto_lib_rs.read_text(encoding="utf-8") if chain_proto_lib_rs.is_file() else None
-        )
-        errors.extend(validate_ood_hold_state_contract(content, lib_rs_content))
+    contract_errors, harness_report = validate_federation_contract(
+        chain_dir,
+        quadratic_dir=repo_dirs.get("quadratic-agi"),
+        federated_manifest_path=federated_manifest_path,
+        enforce_harness_parity=True if args.check_harness_parity else None,
+    )
+    errors.extend(contract_errors)
 
     # Verify broken runtime-reference package has been removed from arkhe.
     orphan_pkg = arkhe_dir / "verification/arkhe-proof-release/runtime-reference"
@@ -1196,6 +1685,8 @@ def main(argv: list[str] | None = None) -> int:
         "min_canonical_proto_sha": min_canonical_sha,
         "pinned_proto_revs": observed_pins,
     }
+    if harness_report is not None:
+        output_payload["harness_contract_parity"] = harness_report
     if breaking_report is not None:
         output_payload["breaking_check"] = breaking_report
     print(json.dumps(output_payload))
