@@ -1598,3 +1598,125 @@ test('assistente_guards_clear_conversation_with_confirm_dialog', () => {
   );
 });
 
+test('DocumentDetail uses JsonReceiptFileInput with size cap, pt-BR parse error, and input reset', async () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  const receiptInputSrc = readFileSync(join(root, 'components/json-receipt-file-input.tsx'), 'utf8');
+
+  // 1. DocumentDetail importa e usa JsonReceiptFileInput, sem formulário inline nem JSON.parse bruto
+  assert.match(
+    docDetailSrc,
+    /import\s*\{[^}]*\bJsonReceiptFileInput\b[^}]*\}\s*from\s*['"]\.\/json-receipt-file-input['"]/,
+    'document-detail.tsx deve importar JsonReceiptFileInput de ./json-receipt-file-input',
+  );
+  assert.match(
+    docDetailSrc,
+    /<JsonReceiptFileInput[\s\S]*?title="Reconciliar ancoragem"[\s\S]*?label="Recibo Rekor JSON"[\s\S]*?submitLabel="Validar recibo"[\s\S]*?busy=\{busy\}[\s\S]*?documents\/\$\{id\}\/reconcile/,
+    'document-detail.tsx deve montar JsonReceiptFileInput para reconciliação de ancoragem com busy={busy}',
+  );
+  assert.equal(
+    docDetailSrc.includes('JSON.parse(await file.text())'),
+    false,
+    'document-detail.tsx não deve chamar JSON.parse(await file.text()) bruto inline',
+  );
+  assert.equal(
+    /<input[^>]*name="receipt"/.test(docDetailSrc),
+    false,
+    'document-detail.tsx não deve manter <input type="file" name="receipt"> inline',
+  );
+
+  // 2. Contrato estrutural de JsonReceiptFileInput: interface, limite antes de file.text(), disabled, reset e erro pt-BR
+  assert.ok(
+    receiptInputSrc.includes('export interface JsonReceiptFileInputProps'),
+    'json-receipt-file-input.tsx deve exportar JsonReceiptFileInputProps',
+  );
+  assert.ok(
+    receiptInputSrc.includes('export const DEFAULT_MAX_RECEIPT_BYTES = 256 * 1024;'),
+    'json-receipt-file-input.tsx deve definir DEFAULT_MAX_RECEIPT_BYTES = 256 * 1024 (256 KiB)',
+  );
+  assert.equal(
+    /className="[^"]*(?:^|\s)card(?:\s|")/.test(receiptInputSrc),
+    false,
+    'json-receipt-file-input.tsx não deve usar classe órfã .card',
+  );
+
+  const sizeCheckIndex = receiptInputSrc.indexOf('file.size > maxBytes');
+  const fileTextIndex = receiptInputSrc.indexOf('await file.text()');
+  assert.ok(
+    sizeCheckIndex !== -1 && fileTextIndex !== -1 && sizeCheckIndex < fileTextIndex,
+    'JsonReceiptFileInput deve validar file.size > maxBytes antes de chamar await file.text()',
+  );
+  assert.match(
+    receiptInputSrc,
+    /<input[\s\S]*?type="file"[\s\S]*?disabled=\{isBusy\}/,
+    'JsonReceiptFileInput deve aplicar disabled ao <input type="file"> quando busy',
+  );
+  assert.match(
+    receiptInputSrc,
+    /<button[\s\S]*?disabled=\{isBusy\}/,
+    'JsonReceiptFileInput deve aplicar disabled ao botão de envio quando busy',
+  );
+  assert.match(
+    receiptInputSrc,
+    /finally\s*\{[\s\S]*?input\.value\s*=\s*''/,
+    'JsonReceiptFileInput deve limpar input.value = "" no bloco finally após a submissão',
+  );
+  assert.ok(
+    receiptInputSrc.includes('Arquivo JSON inválido. Verifique o conteúdo do recibo e tente novamente.'),
+    'JsonReceiptFileInput deve fornecer mensagem pt-BR legível para erro de JSON.parse',
+  );
+  assert.ok(
+    receiptInputSrc.includes('{localError ? <Notice error>{localError}</Notice> : null}'),
+    'JsonReceiptFileInput deve exibir erro de validação/leitura em <Notice error>',
+  );
+
+  // 3. Verificação executável da função pura readJsonReceiptFile
+  const helperMatch = receiptInputSrc.match(
+    /export\s+async\s+function\s+readJsonReceiptFile\s*\([\s\S]*?\)\s*:\s*Promise<Record<string,\s*unknown>>\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(helperMatch, 'json-receipt-file-input.tsx deve exportar readJsonReceiptFile');
+  const helperBody = helperMatch[1].replace(/\s+as\s+Record<string,\s*unknown>/g, '').replace(/let parsed:\s*unknown;/g, 'let parsed;');
+  const readJsonReceiptFile = new Function(
+    'file',
+    'maxBytes = 262144',
+    `return (async () => {${helperBody}})();`,
+  );
+
+  let textCalledOnOversized = false;
+  await assert.rejects(
+    () =>
+      readJsonReceiptFile(
+        {
+          size: 300 * 1024,
+          text: async () => {
+            textCalledOnOversized = true;
+            return '{}';
+          },
+        },
+        256 * 1024,
+      ),
+    /excede o limite máximo de 256 KiB/i,
+  );
+  assert.equal(
+    textCalledOnOversized,
+    false,
+    'readJsonReceiptFile não deve invocar file.text() quando file.size > maxBytes',
+  );
+
+  await assert.rejects(
+    () => readJsonReceiptFile({ size: 12, text: async () => '{invalido' }),
+    /Arquivo JSON inválido/i,
+  );
+
+  await assert.rejects(
+    () => readJsonReceiptFile({ size: 2, text: async () => '[]' }),
+    /objeto válido/i,
+  );
+
+  const valid = await readJsonReceiptFile({
+    size: 28,
+    text: async () => '{"entry-1":{"logIndex":7}}',
+  });
+  assert.deepEqual(valid, { 'entry-1': { logIndex: 7 } });
+});
+
+
