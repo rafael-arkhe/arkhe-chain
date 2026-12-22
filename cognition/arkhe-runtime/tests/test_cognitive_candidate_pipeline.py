@@ -1643,8 +1643,21 @@ def test_blocks_domain_specific_scaffolding_plugins() -> None:
 
 def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -> None:
     """Teste consumidor: runner PyTorch μP reduz loss, separa Muon/AdamW e emite MuPCoordinateCheckSpec aceito pelo pipeline."""
+    from arkhe_runtime.experiment_contract import PRETRAINING_1B_PLUS_VOCAB_RANGE
+    from arkhe_runtime.pretraining_arch_contract import (
+        MUP_COORDINATE_CHECK_MAX_DRIFT,
+        CoordinateCheckEvidence,
+        MuPCoordinateCheckSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        validate_arch_optimizer_contract,
+    )
     from arkhe_runtime.pretraining_mup_runner import (
+        SCALE_PRESETS,
+        MuPCoordinateCheckResult,
         PretrainingDependencyError,
+        QatBitllmExportReport,
+        WidthProbeMeasurement,
         WSDSchedule,
         build_scale_config,
         build_verified_pretraining_contract,
@@ -1660,9 +1673,158 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
     assert cpu_cfg.mup_enabled is True
     assert cpu_cfg.n_heads % cpu_cfg.n_kv_heads == 0
 
+    vocab_min_1b, vocab_max_1b = PRETRAINING_1B_PLUS_VOCAB_RANGE
+    for scale_key in ("1b", "3b", "8b"):
+        preset = SCALE_PRESETS[scale_key]
+        assert preset.vocab_size == 64_000
+        assert vocab_min_1b <= preset.vocab_size <= vocab_max_1b
+
     schedule = WSDSchedule(peak_lr=3e-3, warmup_steps=2, stable_steps=4, decay_steps=2)
     assert schedule.lr_at(0) < schedule.lr_at(1) == schedule.lr_at(2)
     assert schedule.lr_at(schedule.total_steps - 1) < schedule.peak_lr
+
+    # Verifica compatibilidade retroativa de evidence_payload + ponte to_coordinate_check_evidence()
+    # e validação fail-closed no pipeline mesmo sem PyTorch instalado.
+    legacy_measurements = (
+        WidthProbeMeasurement(
+            width=64,
+            total_params=100_000,
+            best_lr=3e-3,
+            initial_loss=5.5,
+            final_loss=4.8,
+            mean_activation_rms=1.0,
+            lr_final_losses={"0.001": 5.0, "0.003": 4.8, "0.01": 5.1},
+        ),
+        WidthProbeMeasurement(
+            width=128,
+            total_params=250_000,
+            best_lr=3e-3,
+            initial_loss=5.5,
+            final_loss=4.7,
+            mean_activation_rms=1.05,
+            lr_final_losses={"0.001": 4.95, "0.003": 4.7, "0.01": 5.05},
+        ),
+        WidthProbeMeasurement(
+            width=256,
+            total_params=600_000,
+            best_lr=3e-3,
+            initial_loss=5.5,
+            final_loss=4.6,
+            mean_activation_rms=1.10,
+            lr_final_losses={"0.001": 4.9, "0.003": 4.6, "0.01": 5.0},
+        ),
+    )
+    legacy_payload = {
+        "compute_dtype": "BF16",
+        "device": "cpu",
+        "lr_grid": [0.001, 0.003, 0.01],
+        "measured_widths": [64, 128, 256],
+        "mup_enabled": True,
+        "optimal_lr_drift": 0.0,
+        "rms_ratio": 1.1,
+        "seed": 17,
+    }
+    legacy_result = MuPCoordinateCheckResult(
+        spec=MuPCoordinateCheckSpec(
+            mup_enabled=True,
+            coordinate_check_passed=True,
+            transfer_ladder_scales_m=(50, 200, 500),
+            transfer_ladder_widths=(512, 1024, 2048),
+            optimal_lr_drift=0.0,
+            max_optimal_lr_drift=MUP_COORDINATE_CHECK_MAX_DRIFT,
+            hyperparams_exported=True,
+            evidence=None,
+            evidence_digest="a" * 64,
+            measured_widths=(64, 128, 256),
+        ),
+        measurements=legacy_measurements,
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2,
+            stable_steps=4,
+            decay_steps=2,
+            muon_param_groups=("hidden_2d_matrices",),
+            adamw_param_groups=("embeddings", "lm_head", "1d_norms_and_biases"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+        qat_export=QatBitllmExportReport(
+            quantized_layer_count=4,
+            ternary_weight_count=1024,
+            mean_abs_scale=0.1,
+            export_digest="b" * 64,
+        ),
+        evidence_payload=legacy_payload,
+    )
+    assert legacy_result.evidence_payload is legacy_payload
+    measured_evidence = legacy_result.to_coordinate_check_evidence()
+    assert isinstance(measured_evidence, CoordinateCheckEvidence)
+    assert measured_evidence.widths == (64, 128, 256)
+    assert measured_evidence.lr_grid == (0.001, 0.003, 0.01)
+
+    verified_contract = build_verified_pretraining_contract(
+        legacy_result,
+        require_measured_mup_evidence=True,
+    )
+    assert verified_contract.mup_coordinate_check.evidence is not None
+    assert (
+        verified_contract.mup_coordinate_check.evidence_digest
+        == verified_contract.mup_coordinate_check.evidence.canonical_digest()
+    )
+    validate_arch_optimizer_contract(verified_contract, require_measured_mup_evidence=True)
+
+    # Remover CoordinateCheckEvidence mantendo evidence_digest deve falhar fechado no consumidor
+    orphan_contract = replace(
+        verified_contract,
+        mup_coordinate_check=replace(verified_contract.mup_coordinate_check, evidence=None),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_orphan:
+        validate_arch_optimizer_contract(orphan_contract, require_measured_mup_evidence=True)
+    assert exc_orphan.value.reason == "mup_evidence_missing_for_digest"
+
+    roster = _make_roster()
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    base_manifest = _make_manifest()
+    verified_manifest = replace(
+        base_manifest,
+        pretraining_arch_contract=verified_contract,
+        cognitive_prereg_contract=_make_prereg(base_manifest, priv_hex),
+    )
+    verified_baseline = _make_baseline(verified_manifest)
+    verified_pipeline = CognitiveCandidatePipeline(
+        manifest=verified_manifest,
+        roster=roster,
+        baseline=verified_baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        require_pretraining_arch_contract=True,
+    )
+    verified_ckpt = verified_pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    verified_intake = verified_pipeline.bind_candidate(_make_proposal(verified_baseline))
+    _, verified_verdict = verified_pipeline.evaluate_candidate(
+        verified_intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert verified_verdict.status is ProtocolVerdictStatus.PASSED
+    verified_decision = verified_pipeline.decide_promotion(
+        verified_intake,
+        verified_verdict,
+        checkpoint=verified_ckpt,
+        decided_at=1_700_000_200,
+        replication_evidence=_make_clean_third_party_replication(
+            verified_manifest, verified_verdict.budget_result.usage
+        ),
+    )
+    assert verified_decision.promoted is True
+    assert verified_decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
 
     try:
         import torch  # noqa: F401
@@ -1690,11 +1852,11 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
     assert smoke.qat_export.quantized_layer_count > 0
     assert len(smoke.qat_export.export_digest) == 64
 
-    # 2. Coordinate check μP multi-largura em CPU emitindo MuPCoordinateCheckSpec com evidence_digest real
+    # 2. Coordinate check μP multi-largura em CPU emitindo MuPCoordinateCheckSpec com CoordinateCheckEvidence real
     coord = run_pytorch_mup_coordinate_check(
         cpu_cfg,
         measured_widths=(64, 128, 256),
-        lr_grid=(2e-3, 5e-3),
+        lr_grid=(1e-3, 3e-3, 1e-2),
         warmup_steps=2,
         stable_steps=4,
         decay_steps=2,
@@ -1705,16 +1867,14 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
     )
     assert coord.spec.coordinate_check_passed is True
     assert coord.spec.hyperparams_exported is True
+    assert coord.spec.max_optimal_lr_drift == MUP_COORDINATE_CHECK_MAX_DRIFT
     assert coord.spec.measured_widths == (64, 128, 256)
-    assert coord.spec.evidence_digest is not None
+    assert coord.spec.evidence is not None
+    assert coord.to_coordinate_check_evidence() == coord.spec.evidence
+    assert coord.spec.evidence_digest == coord.spec.evidence.canonical_digest()
     assert len(coord.spec.evidence_digest) == 64
 
-    contract = build_verified_pretraining_contract(coord)
-    roster = _make_roster()
-    priv_hex, pub_hex = _make_keypair()
-    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
-
-    base_manifest = _make_manifest()
+    contract = build_verified_pretraining_contract(coord, require_measured_mup_evidence=True)
     manifest = replace(
         base_manifest,
         pretraining_arch_contract=contract,

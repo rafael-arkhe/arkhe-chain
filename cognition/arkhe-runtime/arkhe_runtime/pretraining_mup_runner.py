@@ -40,6 +40,7 @@ from arkhe_runtime.pretraining_arch_contract import (
     REQUIRED_LR_SCHEDULE,
     REQUIRED_MASTER_ACCUMULATOR_DTYPE,
     ArchitectureSpec,
+    CoordinateCheckEvidence,
     MuPCoordinateCheckSpec,
     NumericPrecisionSpec,
     OptimizerPartitionSpec,
@@ -390,6 +391,12 @@ class MuPCoordinateCheckResult:
     numeric_precision: NumericPrecisionSpec
     qat_export: QatBitllmExportReport
     evidence_payload: dict[str, Any]
+
+    def to_coordinate_check_evidence(self) -> CoordinateCheckEvidence:
+        """Converte o resultado medido em `CoordinateCheckEvidence` canônico preservando `evidence_payload`."""
+        raise NotImplementedError(
+            "Conversão para CoordinateCheckEvidence pendente de implementação."
+        )
 
 
 def _newton_schulz_orthogonalize(grad: Any, *, steps: int = 5, eps: float = 1e-7) -> Any:
@@ -1087,6 +1094,7 @@ def build_verified_pretraining_contract(
     target_active_params: int | None = None,
     architecture_family: str = "dense_transformer",
     router_z_loss_coeff: float = 0.0,
+    require_measured_mup_evidence: bool = True,
 ) -> PretrainingArchitectureOptimizerContract:
     """Constrói e valida fail-closed um `PretrainingArchitectureOptimizerContract` a partir de evidência real."""
     active_params = target_total_params if target_active_params is None else target_active_params
