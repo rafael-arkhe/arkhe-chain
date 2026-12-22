@@ -11,6 +11,7 @@ import {
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  openExternalPortalUrl,
   pickNextAlertThreshold,
   resolvePanelState,
   toAlertRowDrafts,
@@ -505,3 +506,68 @@ test('billing UI surface contracts: invoice status filter, ID/period search, CSV
     'contextual empty state must provide Limpar filtros recovery button',
   );
 });
+
+test('openExternalPortalUrl validates http(s) protocol and distinguishes opened vs blocked pop-ups', () => {
+  const calls = [];
+  const fakeWindow = { closed: false };
+
+  const openedHttps = openExternalPortalUrl(
+    'https://billing.stripe.com/p/session/test_123',
+    (url, target, features) => {
+      calls.push({ url, target, features });
+      return fakeWindow;
+    },
+  );
+  assert.equal(openedHttps, 'opened');
+  assert.deepEqual(calls, [
+    {
+      url: 'https://billing.stripe.com/p/session/test_123',
+      target: '_blank',
+      features: 'noopener,noreferrer',
+    },
+  ]);
+
+  const openedHttp = openExternalPortalUrl('http://127.0.0.1:4242/portal', () => fakeWindow);
+  assert.equal(openedHttp, 'opened');
+
+  // Pop-up blocked: window.open returns null or undefined or throws
+  assert.equal(
+    openExternalPortalUrl('https://billing.stripe.com/p/session/blocked', () => null),
+    'blocked',
+  );
+  assert.equal(
+    openExternalPortalUrl('https://billing.stripe.com/p/session/blocked', () => undefined),
+    'blocked',
+  );
+  assert.equal(
+    openExternalPortalUrl('https://billing.stripe.com/p/session/blocked', () => {
+      throw new Error('popup blocked');
+    }),
+    'blocked',
+  );
+
+  // Invalid or unsafe protocols must return invalid and never call openFn
+  let unsafeCalls = 0;
+  const spy = () => {
+    unsafeCalls += 1;
+    return fakeWindow;
+  };
+  for (const badUrl of [
+    '',
+    '   ',
+    'not-a-url',
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'ftp://billing.stripe.com/portal',
+  ]) {
+    assert.equal(
+      openExternalPortalUrl(badUrl, spy),
+      'invalid',
+      `expected invalid for url=${JSON.stringify(badUrl)}`,
+    );
+  }
+  assert.equal(unsafeCalls, 0, 'openFn must never be called for invalid or non-http(s) URLs');
+});
+
