@@ -401,6 +401,65 @@ CI_EXCLUDED_NON_PR_JOBS: tuple[str, ...] = (
     "adversarial-attest",
 )
 
+# Contrato da política hermética para jobs de replicação e avaliação no CI
+# (Eixo 2 — replicação independente sem vazamento de cache/rede/estado).
+HERMETIC_REPLICATION_WORKFLOWS: tuple[str, ...] = (
+    "reusable-architecture-guard.yml",
+    "nightly-rag-eval.yml",
+)
+HERMETIC_FORBIDDEN_CACHE_ACTIONS: tuple[str, ...] = (
+    "actions/cache",
+    "actions/cache/restore",
+    "actions/cache/save",
+    "swatinem/rust-cache",
+    "mozilla-actions/sccache-action",
+    "rafael-arkhe/arkhe/.github/actions/setup-rust-ci",
+)
+HERMETIC_REQUIRED_CACHE_ISOLATION_ENV: tuple[tuple[str, str], ...] = (
+    ("ARKHE_HERMETIC_CACHE_ISOLATION", "1"),
+    ("PIP_NO_CACHE_DIR", "1"),
+    ("UV_NO_CACHE", "1"),
+    ("SCCACHE_DISABLE", "1"),
+)
+HERMETIC_REQUIRED_NO_NETWORK_ENV: tuple[tuple[str, str], ...] = (
+    ("ARKHE_HERMETIC_NO_NETWORK", "1"),
+    ("CARGO_NET_OFFLINE", "true"),
+    ("PIP_NO_INDEX", "1"),
+    ("UV_OFFLINE", "1"),
+    ("HF_HUB_OFFLINE", "1"),
+    ("TRANSFORMERS_OFFLINE", "1"),
+    ("HTTP_PROXY", ""),
+    ("HTTPS_PROXY", ""),
+    ("ALL_PROXY", ""),
+    ("NO_PROXY", "*"),
+)
+_SHA40_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+_HERMETIC_FORBIDDEN_NETWORK_CMD_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:curl|wget|aria2c|httpie)\b",
+    re.MULTILINE,
+)
+_HERMETIC_CLEANUP_CMD_RE = re.compile(
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class HermeticReplicationPolicy:
+    """Contrato declarativo de isolamento hermético para jobs de replicação/avaliação no CI."""
+
+    forbidden_cache_actions: tuple[str, ...] = HERMETIC_FORBIDDEN_CACHE_ACTIONS
+    required_cache_isolation_env: tuple[tuple[str, str], ...] = (
+        HERMETIC_REQUIRED_CACHE_ISOLATION_ENV
+    )
+    required_no_network_env: tuple[tuple[str, str], ...] = HERMETIC_REQUIRED_NO_NETWORK_ENV
+    require_ephemeral_cache_dir: bool = True
+    require_cleanup_always: bool = True
+    require_sha40_pins: bool = True
+    forbid_continue_on_error: bool = True
+
+
+DEFAULT_HERMETIC_REPLICATION_POLICY = HermeticReplicationPolicy()
+
 _NEEDS_RESULT_EXPR_RE = re.compile(r"^\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}$")
 _PERMISSIVE_SKIP_OR_NEUTRAL_RE = re.compile(
     r"""(?:\bskipped\b|\bneutral\b)\s*["']?\s*(?:\)|\]|&&|\|\|)"""
@@ -991,6 +1050,328 @@ def audit_ci_aggregator_fail_closed(path: Path, display_path: str | None = None)
     return violations
 
 
+def _normalize_env_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _merge_env_dicts(*envs: Any) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for env_block in envs:
+        if not isinstance(env_block, dict):
+            continue
+        for key, raw_val in env_block.items():
+            norm = _normalize_env_value(raw_val)
+            if norm is not None:
+                merged[str(key)] = norm
+    return merged
+
+
+def _is_continue_on_error_enabled(obj: dict[str, Any]) -> bool:
+    raw = obj.get("continue-on-error")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() == "true"
+    return False
+
+
+def audit_hermetic_replication_policy(
+    path: Path,
+    display_path: str | None = None,
+    policy: HermeticReplicationPolicy = DEFAULT_HERMETIC_REPLICATION_POLICY,
+) -> list[Violation]:
+    """Audita de forma fail-closed o contrato hermético de jobs de replicação/avaliação.
+
+    Exige simultaneamente:
+    1. Proibição de compartilhamento de cache (sem actions/cache, rust-cache, sccache ou
+       ``with.cache`` compartilhado) + variáveis explícitas de isolamento de cache e
+       diretório efêmero por execução (``XDG_CACHE_HOME`` sob ``runner.temp``).
+    2. Isolamento de rede / modo offline obrigatório na fase de avaliação (sem comandos
+       de rede como ``curl``/``wget`` nos passos herméticos de avaliação).
+    3. Limpeza determinística de ambiente (``if: always()`` sem ``continue-on-error``)
+       removendo caches/temporários efêmeros.
+    4. Higiene de CI: ``concurrency``, ``permissions`` sem escrita indevida, pinagem SHA-40
+       e ausência de ``continue-on-error: true``.
+    """
+    label = display_path or str(path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [Violation(label, "", f"FAIL_CLOSED: failed to read workflow file: {exc}")]
+
+    yaml_exc_types: tuple[type[BaseException], ...] = (
+        (_StdlibYamlError, yaml.YAMLError) if yaml is not None else (_StdlibYamlError,)
+    )
+    try:
+        data = _load_yaml_document(raw_text)
+    except yaml_exc_types as exc:
+        return [Violation(label, "", f"FAIL_CLOSED: YAML parse error: {exc}")]
+
+    if not isinstance(data, dict):
+        return [Violation(label, "", "FAIL_CLOSED: workflow root document must be a YAML mapping")]
+
+    violations: list[Violation] = []
+
+    concurrency = data.get("concurrency")
+    if not isinstance(concurrency, dict) or not str(concurrency.get("group") or "").strip():
+        violations.append(
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED: hermetic replication workflow must declare top-level 'concurrency.group'",
+            )
+        )
+
+    top_permissions = data.get("permissions")
+    if top_permissions is None:
+        violations.append(
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED: hermetic replication workflow must declare explicit minimal 'permissions'",
+            )
+        )
+    else:
+        top_writes = find_write_permissions(top_permissions)
+        if top_writes:
+            violations.append(
+                Violation(
+                    label,
+                    "",
+                    "FAIL_CLOSED: hermetic replication workflow must not declare top-level write permissions "
+                    f"({', '.join(top_writes)})",
+                )
+            )
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        violations.append(
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED: hermetic replication workflow must declare at least one job",
+            )
+        )
+        return violations
+
+    top_env = data.get("env")
+    forbidden_cache_set = {a.lower() for a in policy.forbidden_cache_actions}
+
+    for job_name, job_def in jobs.items():
+        job_id = str(job_name)
+        if not isinstance(job_def, dict):
+            violations.append(
+                Violation(label, job_id, "FAIL_CLOSED: job definition must be a YAML mapping")
+            )
+            continue
+
+        if policy.forbid_continue_on_error and _is_continue_on_error_enabled(job_def):
+            violations.append(
+                Violation(
+                    label,
+                    job_id,
+                    "FAIL_CLOSED: hermetic replication job must not set continue-on-error: true",
+                )
+            )
+
+        job_writes = find_write_permissions(job_def.get("permissions"))
+        if job_writes:
+            violations.append(
+                Violation(
+                    label,
+                    job_id,
+                    "FAIL_CLOSED: hermetic replication job must use least-privilege permissions "
+                    f"(found: {', '.join(job_writes)})",
+                )
+            )
+
+        job_env = _merge_env_dicts(top_env, job_def.get("env"))
+
+        # 1. Isolamento de cache no nível do job
+        for req_key, req_val in policy.required_cache_isolation_env:
+            actual = job_env.get(req_key)
+            if actual != req_val:
+                violations.append(
+                    Violation(
+                        label,
+                        job_id,
+                        f"FAIL_CLOSED: missing or invalid cache isolation env "
+                        f"{req_key}={req_val!r} (got {actual!r})",
+                    )
+                )
+
+        if policy.require_ephemeral_cache_dir:
+            xdg_cache = job_env.get("XDG_CACHE_HOME", "")
+            if "runner.temp" not in xdg_cache or "hermetic" not in xdg_cache.lower():
+                violations.append(
+                    Violation(
+                        label,
+                        job_id,
+                        "FAIL_CLOSED: job must isolate XDG_CACHE_HOME under runner.temp "
+                        f"(e.g. '${{{{ runner.temp }}}}/hermetic-cache', got {xdg_cache!r})",
+                    )
+                )
+
+        steps = job_def.get("steps")
+        if not isinstance(steps, list) or not steps:
+            violations.append(
+                Violation(
+                    label,
+                    job_id,
+                    "FAIL_CLOSED: hermetic replication job must declare executable 'steps'",
+                )
+            )
+            continue
+
+        offline_eval_steps = 0
+        cleanup_steps = 0
+
+        for idx, step in enumerate(steps, start=1):
+            if not isinstance(step, dict):
+                violations.append(
+                    Violation(
+                        label,
+                        job_id,
+                        f"FAIL_CLOSED: step #{idx} must be a YAML mapping",
+                    )
+                )
+                continue
+
+            step_name = str(step.get("name") or f"step #{idx}")
+
+            if policy.forbid_continue_on_error and _is_continue_on_error_enabled(step):
+                violations.append(
+                    Violation(
+                        label,
+                        job_id,
+                        f"FAIL_CLOSED: step '{step_name}' must not set continue-on-error: true",
+                    )
+                )
+
+            uses_val = step.get("uses")
+            if isinstance(uses_val, str) and uses_val.strip():
+                uses_clean = uses_val.strip()
+                action_base = uses_clean.split("@", 1)[0].strip().lower()
+                if action_base in forbidden_cache_set:
+                    violations.append(
+                        Violation(
+                            label,
+                            job_id,
+                            f"FAIL_CLOSED: shared cache action forbidden in hermetic replication job "
+                            f"('{uses_clean}' in step '{step_name}')",
+                        )
+                    )
+                if (
+                    policy.require_sha40_pins
+                    and not uses_clean.startswith("./")
+                    and not _SHA40_USES_RE.match(uses_clean)
+                ):
+                    violations.append(
+                        Violation(
+                            label,
+                            job_id,
+                            f"FAIL_CLOSED: action '{uses_clean}' in step '{step_name}' must be pinned to a 40-char SHA",
+                        )
+                    )
+
+            with_block = step.get("with")
+            if isinstance(with_block, dict):
+                cache_opt = with_block.get("cache")
+                if cache_opt is not None and str(cache_opt).strip() not in ("", "false", "none"):
+                    violations.append(
+                        Violation(
+                            label,
+                            job_id,
+                            f"FAIL_CLOSED: shared cache input 'with.cache={cache_opt!r}' is forbidden "
+                            f"in step '{step_name}'",
+                        )
+                    )
+                sccache_opt = with_block.get("enable-sccache")
+                if sccache_opt is True or (
+                    isinstance(sccache_opt, str) and sccache_opt.strip().lower() == "true"
+                ):
+                    violations.append(
+                        Violation(
+                            label,
+                            job_id,
+                            f"FAIL_CLOSED: shared sccache ('with.enable-sccache={sccache_opt!r}') is forbidden "
+                            f"in step '{step_name}'",
+                        )
+                    )
+
+            run_script = str(step.get("run") or "")
+            step_env = _merge_env_dicts(job_env, step.get("env"))
+
+            # 2. Verificação de isolamento de rede / offline nos passos de avaliação
+            has_no_network_marker = step_env.get("ARKHE_HERMETIC_NO_NETWORK") == "1"
+            if has_no_network_marker and run_script:
+                missing_offline = [
+                    f"{k}={v!r} (got {step_env.get(k)!r})"
+                    for k, v in policy.required_no_network_env
+                    if step_env.get(k) != v
+                ]
+                if missing_offline:
+                    violations.append(
+                        Violation(
+                            label,
+                            job_id,
+                            f"FAIL_CLOSED: step '{step_name}' declares ARKHE_HERMETIC_NO_NETWORK=1 "
+                            f"but misses required offline env: {', '.join(missing_offline)}",
+                        )
+                    )
+                elif _HERMETIC_FORBIDDEN_NETWORK_CMD_RE.search(run_script):
+                    violations.append(
+                        Violation(
+                            label,
+                            job_id,
+                            f"FAIL_CLOSED: offline evaluation step '{step_name}' must not invoke "
+                            "network fetch tools (curl/wget/aria2c/httpie)",
+                        )
+                    )
+                else:
+                    offline_eval_steps += 1
+
+            # 3. Verificação de limpeza determinística de ambiente (if: always())
+            step_if = strip_gha_expression_wrapper(str(step.get("if") or ""))
+            if (
+                step_if == "always()"
+                and run_script
+                and _HERMETIC_CLEANUP_CMD_RE.search(run_script)
+                and (
+                    "hermetic" in run_script.lower()
+                    or "xdg_cache_home" in run_script.lower()
+                    or "runner_temp" in run_script.lower()
+                )
+            ):
+                cleanup_steps += 1
+
+        if offline_eval_steps == 0:
+            violations.append(
+                Violation(
+                    label,
+                    job_id,
+                    "FAIL_CLOSED: hermetic replication job must execute evaluation in at least one "
+                    "no-network/offline step declaring all required offline environment variables",
+                )
+            )
+
+        if policy.require_cleanup_always and cleanup_steps == 0:
+            violations.append(
+                Violation(
+                    label,
+                    job_id,
+                    "FAIL_CLOSED: hermetic replication job must include a deterministic environment "
+                    "cleanup step with `if: always()` removing isolated hermetic cache/temp directories",
+                )
+            )
+
+    return violations
+
+
 def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> list[Violation]:
     if not workflows_dir.is_dir():
         return [
@@ -1024,6 +1405,8 @@ def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> l
         violations.extend(audit_workflow_file(wf_path, display_path=display))
         if wf_path.name == CI_WORKFLOW_FILENAME:
             violations.extend(audit_ci_aggregator_fail_closed(wf_path, display_path=display))
+        if wf_path.name in HERMETIC_REPLICATION_WORKFLOWS:
+            violations.extend(audit_hermetic_replication_policy(wf_path, display_path=display))
     return violations
 
 
@@ -1056,6 +1439,8 @@ def main(argv: list[str] | None = None) -> int:
             violations.extend(audit_workflow_file(file_path))
             if file_path.name == CI_WORKFLOW_FILENAME:
                 violations.extend(audit_ci_aggregator_fail_closed(file_path))
+            if file_path.name in HERMETIC_REPLICATION_WORKFLOWS:
+                violations.extend(audit_hermetic_replication_policy(file_path))
         checked_desc = f"{len(args.files)} workflow file(s)"
     else:
         violations = audit_workflows_dir(args.workflows_dir, repo_root=repo_root)
