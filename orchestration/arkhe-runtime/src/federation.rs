@@ -20,6 +20,7 @@ use crate::emergent_aggregator::{
     CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
     FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
 };
+use crate::evm_governance_hub::FleetOodDemotionReporter;
 use crate::federation_pool::{
     spawn_mtls_refresher, EwmaHubHealthTracker, HubHealthConfig, HubHealthSnapshot,
     HubHealthTracker,
@@ -159,6 +160,10 @@ pub const DEFAULT_COGNITION_HEDGE_DELAY: Duration = Duration::from_millis(150);
 
 /// Limite padrão de tentativas simultâneas em voo para requisições hedged de cognição (Camada 2).
 pub const DEFAULT_MAX_HEDGED_ATTEMPTS: usize = 2;
+
+/// Janela de época (em segundos) utilizada para agrupar reportes OOD da frota L10 no
+/// gancho `AegisPolicyRegistry.reportFleetOodShift`.
+pub const FLEET_OOD_EPOCH_WINDOW_SECS: u64 = 300;
 
 /// Relatório de pré-aquecimento dos canais mTLS persistentes de todos os hubs regionais.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,6 +678,8 @@ pub enum FederationError {
     SeamS7PublicationFailed { reason: String },
     #[error("FAIL_CLOSED: Seam S7 cascade revocation failed: {reason}")]
     SeamS7RevocationFailed { reason: String },
+    #[error("FAIL_CLOSED: fleet OOD demotion hook report failed: {reason}")]
+    FleetOodReportFailed { reason: String },
 }
 
 impl FederationError {
@@ -695,6 +702,7 @@ impl FederationError {
             Self::ReceiptVerificationFailed(_) => "RECEIPT_VERIFICATION_FAILED",
             Self::SeamS7PublicationFailed { .. } => "SEAM_S7_PUBLICATION_FAILED",
             Self::SeamS7RevocationFailed { .. } => "SEAM_S7_REVOCATION_FAILED",
+            Self::FleetOodReportFailed { .. } => "FLEET_OOD_REPORT_FAILED",
         }
     }
 }
@@ -1693,6 +1701,8 @@ pub struct FederationCoordinator {
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
     seam_s7_prereg_refutation_hash: [u8; 32],
     active_seam_s7_authorities: Mutex<Vec<PublishedSeamS7Authority>>,
+    fleet_ood_reporter: Option<Arc<dyn FleetOodDemotionReporter>>,
+    fleet_ood_policy_id: Option<[u8; 32]>,
 }
 
 impl FederationCoordinator {
@@ -1759,6 +1769,8 @@ impl FederationCoordinator {
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
             seam_s7_prereg_refutation_hash: [0u8; 32],
             active_seam_s7_authorities: Mutex::new(Vec::new()),
+            fleet_ood_reporter: None,
+            fleet_ood_policy_id: None,
         })
     }
 
@@ -1791,6 +1803,73 @@ impl FederationCoordinator {
     pub fn with_seam_s7_prereg_refutation_hash(mut self, prereg_refutation_hash: [u8; 32]) -> Self {
         self.seam_s7_prereg_refutation_hash = prereg_refutation_hash;
         self
+    }
+
+    /// Acopla um [`FleetOodDemotionReporter`] para reportar desvios OOD/quarentena da frota L10
+    /// ao gancho `AegisPolicyRegistry.reportFleetOodShift`.
+    #[must_use]
+    pub fn with_fleet_ood_reporter(mut self, reporter: Arc<dyn FleetOodDemotionReporter>) -> Self {
+        self.fleet_ood_reporter = Some(reporter);
+        self
+    }
+
+    /// Configura o `policy_id` (nunca nulo) monitorado pelo gancho
+    /// `AegisPolicyRegistry.reportFleetOodShift`.
+    #[must_use]
+    pub fn with_fleet_ood_policy_id(mut self, policy_id: [u8; 32]) -> Self {
+        self.fleet_ood_policy_id = Some(policy_id);
+        self
+    }
+
+    /// Submete `report_fleet_ood_shift` ao [`FleetOodDemotionReporter`] configurado quando o
+    /// coordenador L10 processa um sinal OOD/quarentena de frota, falhando fechado em erro
+    /// ou ausência de `policy_id` válido.
+    pub async fn report_fleet_ood_shift_if_configured(
+        &self,
+        correlation_id: &str,
+        ood_evidence_digest: [u8; 32],
+        epoch: u64,
+    ) -> Result<Option<String>, FederationError> {
+        let Some(ref reporter) = self.fleet_ood_reporter else {
+            return Ok(None);
+        };
+        let policy_id = self.fleet_ood_policy_id.unwrap_or([0u8; 32]);
+        let instance_id = keccak256_bytes(self.config.instance_id.as_bytes());
+        match reporter
+            .report_fleet_ood_shift(policy_id, instance_id, ood_evidence_digest, epoch)
+            .await
+        {
+            Ok(tx_hash) => {
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "fleet_ood_demotion_report",
+                        ood_evidence_digest,
+                        "",
+                        &format!(
+                            "policy_id={};epoch={epoch};tx={tx_hash}",
+                            hex::encode(policy_id)
+                        ),
+                    )
+                    .await;
+                Ok(Some(tx_hash))
+            }
+            Err(err) => {
+                let fed_err = FederationError::FleetOodReportFailed {
+                    reason: err.to_string(),
+                };
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "fleet_ood_demotion_report",
+                        ood_evidence_digest,
+                        fed_err.error_code(),
+                        &fed_err.to_string(),
+                    )
+                    .await;
+                Err(fed_err)
+            }
+        }
     }
 
     /// Retorna cópia dos tokens `AuthorityToken` ativos atualmente ancorados no Seam S7.
@@ -2560,6 +2639,12 @@ impl FederationCoordinator {
         if active {
             self.cascade_revoke_seam_s7_authorities(&order.order_id, order_digest, &order.reason)
                 .await?;
+            if order.ood_hold_state != OodHoldState::Nominal as i32 {
+                let ood_epoch = u64::try_from(order.issued_at_unix.max(0)).unwrap_or(0)
+                    / FLEET_OOD_EPOCH_WINDOW_SECS;
+                self.report_fleet_ood_shift_if_configured(&order.order_id, order_digest, ood_epoch)
+                    .await?;
+            }
         }
 
         let mut ack = QuarantineAck {
@@ -3454,7 +3539,7 @@ impl FederationCoordinator {
                 signature: Vec::new(),
                 ood_hold_state: OodHoldState::OodHold as i32,
             };
-            sign_quarantine_order(&mut order, &self.config.runtime_signing_key);
+            let order_digest = sign_quarantine_order(&mut order, &self.config.runtime_signing_key);
             let snapshot = quarantine_order_to_snapshot(&order);
             let _ = self
                 .quarantine_ledger
@@ -3483,6 +3568,11 @@ impl FederationCoordinator {
                         now_unix,
                     },
                 ])
+                .await;
+            let ood_epoch = u64::try_from(order.issued_at_unix.max(0)).unwrap_or(0)
+                / FLEET_OOD_EPOCH_WINDOW_SECS;
+            let _ = self
+                .report_fleet_ood_shift_if_configured(&order.order_id, order_digest, ood_epoch)
                 .await;
             let err = FederationError::ContractRejected {
                 stage: "acal_monitor",
@@ -4406,6 +4496,13 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
 
             self.coordinator
                 .cascade_revoke_seam_s7_authorities(&order.order_id, order_digest, &order.reason)
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+
+            let ood_epoch = u64::try_from(order.issued_at_unix.max(0)).unwrap_or(0)
+                / FLEET_OOD_EPOCH_WINDOW_SECS;
+            self.coordinator
+                .report_fleet_ood_shift_if_configured(&order.order_id, order_digest, ood_epoch)
                 .await
                 .map_err(|e| Status::unavailable(e.to_string()))?;
 

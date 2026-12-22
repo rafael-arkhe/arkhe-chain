@@ -162,6 +162,7 @@ pub struct EvmGovernanceHubClient {
     rpc_url: String,
     addresses: EvmHubAddresses,
     http: Client,
+    ood_reporter_sender: Option<String>,
 }
 
 impl EvmGovernanceHubClient {
@@ -171,7 +172,16 @@ impl EvmGovernanceHubClient {
             rpc_url: rpc_url.into(),
             addresses,
             http: Client::new(),
+            ood_reporter_sender: None,
         }
+    }
+
+    /// Configura o remetente autorizado (`relayer` ou `authorizedIssuer`) utilizado ao invocar
+    /// `AegisPolicyRegistry.reportFleetOodShift` via trait [`FleetOodDemotionReporter`].
+    #[must_use]
+    pub fn with_ood_reporter_sender(mut self, sender: impl Into<String>) -> Self {
+        self.ood_reporter_sender = Some(sender.into());
+        self
     }
 
     /// Retorna os endereços configurados do hub EVM.
@@ -349,6 +359,59 @@ impl EvmGovernanceHubClient {
         .await
     }
 
+    /// Submete um reporte de desvio OOD da frota L10 ao gancho
+    /// `AegisPolicyRegistry.reportFleetOodShift(bytes32,bytes32,bytes32,uint64)`
+    /// com validação fail-closed de remetente e entradas não nulas.
+    pub async fn report_fleet_ood_shift(
+        &self,
+        sender: &str,
+        policy_id: [u8; 32],
+        instance_id: [u8; 32],
+        ood_evidence_digest: [u8; 32],
+        epoch: u64,
+    ) -> Result<Value, EvmHubError> {
+        if sender.trim().is_empty() {
+            return Err(EvmHubError::InvalidInput(
+                "remetente de reportFleetOodShift não pode ser vazio".into(),
+            ));
+        }
+        FleetOodShiftReport {
+            policy_id,
+            instance_id,
+            ood_evidence_digest,
+            epoch,
+        }
+        .validate()?;
+
+        let calldata = format!(
+            "0x{SEL_REPORT_FLEET_OOD_SHIFT}{}{}{}{epoch:064x}",
+            hex::encode(policy_id),
+            hex::encode(instance_id),
+            hex::encode(ood_evidence_digest),
+        );
+        self.send_transaction_and_wait(
+            sender,
+            Some(&self.addresses.aegis_policy_registry),
+            &calldata,
+        )
+        .await
+    }
+
+    /// Consulta o estágio gradual atual de uma política no `AegisPolicyRegistry`
+    /// (`getPolicyStage(bytes32)` -> `uint8`), falhando fechado para `policy_id == [0u8; 32]`.
+    pub async fn get_policy_stage(&self, policy_id: [u8; 32]) -> Result<u8, EvmHubError> {
+        if policy_id == [0u8; 32] {
+            return Err(EvmHubError::InvalidInput(
+                "policy_id não pode ser zero ([0u8; 32])".into(),
+            ));
+        }
+        let calldata = format!("0x{SEL_GET_POLICY_STAGE}{}", hex::encode(policy_id));
+        let raw = self
+            .eth_call(&self.addresses.aegis_policy_registry, &calldata)
+            .await?;
+        decode_abi_u8(&raw)
+    }
+
     /// Consulta se o disjuntor global do `SafetyPlane` está acionado (`circuitBreakerTripped()`).
     pub async fn is_circuit_breaker_tripped(&self) -> Result<bool, EvmHubError> {
         let raw = self
@@ -439,6 +502,50 @@ impl EvmGovernanceHubClient {
             evm_chain_id,
             evm_block_number,
         })
+    }
+}
+
+#[async_trait]
+impl FleetOodDemotionReporter for EvmGovernanceHubClient {
+    async fn report_fleet_ood_shift(
+        &self,
+        policy_id: [u8; 32],
+        instance_id: [u8; 32],
+        ood_evidence_digest: [u8; 32],
+        epoch: u64,
+    ) -> Result<String, EvmHubError> {
+        let sender = self
+            .ood_reporter_sender
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                EvmHubError::InvalidInput(
+                    "remetente autorizado (with_ood_reporter_sender) não configurado para reportFleetOodShift"
+                        .into(),
+                )
+            })?;
+        let receipt = EvmGovernanceHubClient::report_fleet_ood_shift(
+            self,
+            sender,
+            policy_id,
+            instance_id,
+            ood_evidence_digest,
+            epoch,
+        )
+        .await?;
+        receipt
+            .get("transactionHash")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                EvmHubError::InvalidResponse(
+                    "recibo de reportFleetOodShift sem transactionHash".into(),
+                )
+            })
+    }
+
+    async fn get_policy_stage(&self, policy_id: [u8; 32]) -> Result<u8, EvmHubError> {
+        EvmGovernanceHubClient::get_policy_stage(self, policy_id).await
     }
 }
 
@@ -628,6 +735,20 @@ fn decode_abi_bytes32(raw: &[u8]) -> Result<[u8; 32], EvmHubError> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&raw[..32]);
     Ok(out)
+}
+
+fn decode_abi_u8(raw: &[u8]) -> Result<u8, EvmHubError> {
+    if raw.len() < 32 {
+        return Err(EvmHubError::InvalidResponse(
+            "retorno ABI uint8 menor que 32 bytes".into(),
+        ));
+    }
+    if raw[..31].iter().any(|&b| b != 0) {
+        return Err(EvmHubError::InvalidResponse(
+            "retorno ABI uint8 excede 8 bits".into(),
+        ));
+    }
+    Ok(raw[31])
 }
 
 fn decode_abi_u64(raw: &[u8]) -> Result<u64, EvmHubError> {
