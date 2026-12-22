@@ -24,8 +24,9 @@ use crate::evm_governance_hub::FleetOodDemotionReporter;
 use crate::federation_config::parse_env_bool_strict;
 pub use crate::federation_config::{
     EffectProfile, EvidenceAnchorEndpoint, FederatedExecutionOutcome, FederationAuditEvent,
-    FederationConfig, FederationError, PrewarmReport, PublishedSeamS7Authority,
-    RegionalHubEndpoint, SeamS7EnvelopeConfig, SeamS7PublisherConfig,
+    FederationConfig, FederationError, FleetOodReporterConfig, PrewarmReport,
+    PublishedSeamS7Authority, RegionalHubEndpoint, SeamS7EnvelopeConfig, SeamS7PublisherConfig,
+    DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS, DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS,
     DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6, DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
 };
 use crate::federation_pool::{

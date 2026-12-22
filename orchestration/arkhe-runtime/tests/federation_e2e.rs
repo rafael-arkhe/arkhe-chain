@@ -807,6 +807,7 @@ async fn spawn_mesh_with_options(
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1454,6 +1455,7 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1804,6 +1806,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1832,6 +1835,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2511,6 +2515,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     let coordinator = FederationCoordinator::try_new(cfg)
         .unwrap()
@@ -3408,6 +3413,7 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -3652,6 +3658,7 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();

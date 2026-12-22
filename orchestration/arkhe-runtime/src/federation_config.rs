@@ -91,6 +91,7 @@ pub struct FederationConfig {
     pub correlated_audit_path: Option<PathBuf>,
     pub emergent_policy_budget: EmergentPolicyBudget,
     pub seam_s7: Option<SeamS7PublisherConfig>,
+    pub fleet_ood_reporter: Option<FleetOodReporterConfig>,
 }
 
 /// Fail-closed errors returned when any layer of the federated pipeline rejects or fails.
@@ -157,6 +158,35 @@ pub struct SeamS7PublisherConfig {
     pub strict: bool,
     pub envelope: SeamS7EnvelopeConfig,
     pub prereg_refutation_hash: [u8; 32],
+}
+
+/// Timeout padrão de conexão HTTP (ms) do cliente JSON-RPC `FleetOodDemotionReporter`.
+pub const DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS: u64 = 5_000;
+
+/// Timeout padrão de requisição HTTP (ms) do cliente JSON-RPC `FleetOodDemotionReporter`.
+pub const DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+
+/// Configuração fail-closed do reporter L10 -> L8 (`AegisPolicyRegistry.reportFleetOodShift`)
+/// carregada a partir das variáveis de ambiente canônicas:
+/// - `ARKHE_FLEET_OOD_RPC_URL`: URL JSON-RPC (`http://` ou `https://`, sem redirecionamentos).
+/// - `ARKHE_FLEET_OOD_REGISTRY_ADDRESS`: endereço EVM hex de 20 bytes não nulo do `AegisPolicyRegistry`.
+/// - `ARKHE_FLEET_OOD_REPORTER_SENDER`: endereço EVM hex de 20 bytes não nulo do remetente/signer autorizado (nunca chave privada bruta).
+/// - `ARKHE_FLEET_OOD_POLICY_ID`: identificador `bytes32` hex não nulo da política monitorada.
+/// - `ARKHE_FLEET_OOD_STRICT`: booleano opcional (`true`/`1` ou `false`/`0`).
+/// - `ARKHE_FLEET_OOD_CONNECT_TIMEOUT_MS` / `ARKHE_FLEET_OOD_REQUEST_TIMEOUT_MS`: timeouts HTTP opcionais (> 0).
+///
+/// Regra fail-closed: quando `ARKHE_FLEET_OOD_STRICT=true` ou quando qualquer configuração
+/// parcial `ARKHE_FLEET_OOD_*` for fornecida, a ausência ou erro de parse de qualquer campo
+/// obrigatório falha o startup (`Err(...)`) em vez de degradar silenciosamente para `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetOodReporterConfig {
+    pub rpc_url: String,
+    pub registry_address: String,
+    pub reporter_sender: String,
+    pub policy_id: [u8; 32],
+    pub connect_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub strict: bool,
 }
 
 /// Registro em memória de um `AuthorityToken` L8/S7 publicado on-chain e elegível para
@@ -343,6 +373,9 @@ impl FederationConfig {
         }
         if let Some(ref seam_s7) = self.seam_s7 {
             seam_s7.validate()?;
+        }
+        if let Some(ref fleet_ood) = self.fleet_ood_reporter {
+            fleet_ood.validate()?;
         }
         Ok(())
     }
@@ -585,6 +618,7 @@ impl FederationConfig {
             correlated_audit_path,
             emergent_policy_budget,
             seam_s7,
+            fleet_ood_reporter: None,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(Some(cfg))
@@ -823,6 +857,45 @@ impl SeamS7PublisherConfig {
         if self.envelope.token_ttl_secs == 0 {
             return Err(FederationError::InvalidConfig(
                 "seam_s7.envelope.token_ttl_secs deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl FleetOodReporterConfig {
+    /// Valida em modo fail-closed os parâmetros de conexão, endereços EVM, `policy_id` não nulo
+    /// e timeouts positivos do reporter L10 -> `AegisPolicyRegistry`.
+    pub fn validate(&self) -> Result<(), FederationError> {
+        let rpc = self.rpc_url.trim();
+        if !(rpc.starts_with("http://") || rpc.starts_with("https://")) {
+            return Err(FederationError::InvalidConfig(
+                "fleet_ood_reporter.rpc_url deve iniciar com http:// ou https://".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.registry_address) {
+            return Err(FederationError::InvalidConfig(
+                "fleet_ood_reporter.registry_address deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.reporter_sender) {
+            return Err(FederationError::InvalidConfig(
+                "fleet_ood_reporter.reporter_sender deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if self.policy_id == [0u8; 32] {
+            return Err(FederationError::InvalidConfig(
+                "fleet_ood_reporter.policy_id não pode ser nulo ([0u8; 32])".into(),
+            ));
+        }
+        if self.connect_timeout_ms == 0 {
+            return Err(FederationError::InvalidConfig(
+                "fleet_ood_reporter.connect_timeout_ms deve ser maior que zero".into(),
+            ));
+        }
+        if self.request_timeout_ms == 0 {
+            return Err(FederationError::InvalidConfig(
+                "fleet_ood_reporter.request_timeout_ms deve ser maior que zero".into(),
             ));
         }
         Ok(())

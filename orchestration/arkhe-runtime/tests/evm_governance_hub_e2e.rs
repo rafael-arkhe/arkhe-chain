@@ -358,6 +358,7 @@ fn build_test_federation_config(
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     }
 }
 
