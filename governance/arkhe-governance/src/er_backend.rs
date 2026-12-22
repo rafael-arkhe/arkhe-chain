@@ -132,9 +132,8 @@ pub struct DuckDbBackend {
 #[cfg(feature = "duckdb-backend")]
 impl DuckDbBackend {
     pub fn new() -> Result<Self, ErBackendError> {
-        let conn = duckdb::Connection::open_in_memory().expect("in-memory DuckDB");
-        conn.execute_batch("CREATE TABLE invariants (idx INTEGER, action TEXT);")
-            .expect("create table");
+        let conn = duckdb::Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE invariants (idx BIGINT, action TEXT);")?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
         })
@@ -157,33 +156,40 @@ impl ErBackend for DuckDbBackend {
         &self,
         invariants: &[Invariant],
     ) -> Result<Vec<(usize, usize)>, ErBackendError> {
-        let conn = self.conn.lock().expect("DuckDB lock poisoned");
-        conn.execute_batch("DELETE FROM invariants;")
-            .expect("clear table");
-        let mut stmt = conn
-            .prepare("INSERT INTO invariants VALUES (?, ?)")
-            .expect("prepare insert");
-        for (i, inv) in invariants.iter().enumerate() {
-            stmt.execute(duckdb::params![i as i64, inv.action.to_ascii_lowercase()])
-                .expect("insert");
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| ErBackendError::LockPoisoned(err.to_string()))?;
+        conn.execute_batch("DELETE FROM invariants;")?;
+        {
+            let mut appender = conn.appender("invariants")?;
+            for (i, inv) in invariants.iter().enumerate() {
+                let idx = i64::try_from(i).map_err(|err| {
+                    ErBackendError::InvalidData(format!("invalid invariant index {i}: {err}"))
+                })?;
+                let action = inv.action.to_ascii_lowercase();
+                appender.append_row(duckdb::params![idx, action])?;
+            }
+            appender.flush()?;
         }
-        drop(stmt);
-        let mut stmt = conn
-            .prepare(
-                "SELECT a.idx, b.idx FROM invariants a
-                 JOIN invariants b ON a.action = b.action AND a.idx < b.idx
-                 ORDER BY a.idx, b.idx",
-            )
-            .expect("prepare join");
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as usize,
-                    row.get::<_, i64>(1)? as usize,
-                ))
-            })
-            .expect("query");
-        Ok(rows.map(|r| r.expect("row")).collect())
+        let mut stmt = conn.prepare(
+            "SELECT a.idx, b.idx FROM invariants a
+             JOIN invariants b ON a.action = b.action AND a.idx < b.idx
+             ORDER BY a.idx, b.idx",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        let mut pairs = Vec::new();
+        for row in rows {
+            let (left, right) = row?;
+            let left = usize::try_from(left).map_err(|err| {
+                ErBackendError::InvalidData(format!("invalid left index {left}: {err}"))
+            })?;
+            let right = usize::try_from(right).map_err(|err| {
+                ErBackendError::InvalidData(format!("invalid right index {right}: {err}"))
+            })?;
+            pairs.push((left, right));
+        }
+        Ok(pairs)
     }
 
     fn comparison_vector(&self, a: &Invariant, b: &Invariant) -> ComparisonVector {
