@@ -545,12 +545,165 @@ def _compute_l3_anchor_digest(
     instance_id: str,
     epoch_id: int,
     state_digest_sha256: str,
+    *,
+    preserved_at_epoch_fraction_e6: int,
+    captured_at_unix: int,
+    prev_anchor_digest_sha256: str,
 ) -> str:
-    raw = (
-        L3_FORENSIC_ANCHOR_DOMAIN
-        + f"{snapshot_id}:{instance_id}:{epoch_id}:{state_digest_sha256}".encode()
-    )
-    return hashlib.sha256(raw).hexdigest()
+    payload = {
+        "captured_at_unix": int(captured_at_unix),
+        "epoch_id": int(epoch_id),
+        "instance_id": instance_id,
+        "preserved_at_epoch_fraction_e6": int(preserved_at_epoch_fraction_e6),
+        "prev_anchor_digest_sha256": prev_anchor_digest_sha256,
+        "snapshot_id": snapshot_id,
+        "state_digest_sha256": state_digest_sha256,
+    }
+    return hashlib.sha256(L3_FORENSIC_CHAIN_ANCHOR_DOMAIN + _canonical_json(payload)).hexdigest()
+
+
+_L3_FORENSIC_REQUIRED_FIELDS: tuple[str, ...] = (
+    "captured_at_unix",
+    "epoch_id",
+    "instance_id",
+    "l3_anchor_digest_sha256",
+    "preserved_at_epoch_fraction_e6",
+    "prev_anchor_digest_sha256",
+    "snapshot_id",
+    "state_digest_sha256",
+)
+
+
+def _parse_and_verify_l3_chain_text(
+    text: str,
+) -> tuple[list[ForensicSnapshotL3], str, int | None, str | None]:
+    snapshots: list[ForensicSnapshotL3] = []
+    expected_prev_anchor = L3_FORENSIC_CHAIN_GENESIS_DIGEST
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: JSON inválido na linha {line_no}: {exc}",
+            )
+        if not isinstance(row, dict):
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: registro JSONL na linha {line_no} deve ser um objeto JSON",
+            )
+        missing = [field for field in _L3_FORENSIC_REQUIRED_FIELDS if field not in row]
+        if missing:
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: campos obrigatórios ausentes na linha {line_no}: {', '.join(missing)}",
+            )
+
+        snapshot_id = row["snapshot_id"]
+        instance_id = row["instance_id"]
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: snapshot_id inválido na linha {line_no}",
+            )
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: instance_id inválido na linha {line_no}",
+            )
+
+        try:
+            epoch_id = _require_strict_int(row["epoch_id"], "epoch_id")
+            preserved_e6 = _require_strict_int(
+                row["preserved_at_epoch_fraction_e6"], "preserved_at_epoch_fraction_e6"
+            )
+            captured_at_unix = _require_strict_int(row["captured_at_unix"], "captured_at_unix")
+        except FleetQuarantineError as exc:
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: linha {line_no}: {exc}",
+            )
+
+        state_digest = row["state_digest_sha256"]
+        prev_anchor = row["prev_anchor_digest_sha256"]
+        anchor_digest = row["l3_anchor_digest_sha256"]
+        if not isinstance(state_digest, str) or not _is_lower_hex_64(state_digest):
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: state_digest_sha256 inválido na linha {line_no}",
+            )
+        if not isinstance(prev_anchor, str) or not _is_lower_hex_64(prev_anchor):
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: prev_anchor_digest_sha256 inválido na linha {line_no}",
+            )
+        if not isinstance(anchor_digest, str) or not _is_lower_hex_64(anchor_digest):
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: l3_anchor_digest_sha256 inválido na linha {line_no}",
+            )
+
+        if prev_anchor != expected_prev_anchor:
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: quebra de encadeamento prev_anchor_digest_sha256 na linha {line_no}",
+            )
+
+        recomputed_anchor = _compute_l3_anchor_digest(
+            snapshot_id=snapshot_id,
+            instance_id=instance_id,
+            epoch_id=epoch_id,
+            state_digest_sha256=state_digest,
+            preserved_at_epoch_fraction_e6=preserved_e6,
+            captured_at_unix=captured_at_unix,
+            prev_anchor_digest_sha256=prev_anchor,
+        )
+        if anchor_digest != recomputed_anchor:
+            return (
+                snapshots,
+                expected_prev_anchor,
+                line_no,
+                f"FAIL_CLOSED: l3_anchor_digest_sha256 adulterado na linha {line_no}",
+            )
+
+        snap = ForensicSnapshotL3(
+            snapshot_id=snapshot_id,
+            instance_id=instance_id,
+            epoch_id=epoch_id,
+            preserved_at_epoch_fraction_e6=preserved_e6,
+            state_digest_sha256=state_digest,
+            l3_anchor_digest_sha256=anchor_digest,
+            captured_at_unix=captured_at_unix,
+            prev_anchor_digest_sha256=prev_anchor,
+        )
+        snapshots.append(snap)
+        expected_prev_anchor = snap.l3_anchor_digest_sha256
+
+    return snapshots, expected_prev_anchor, None, None
 
 
 def _compute_receipt_digest(
@@ -783,33 +936,35 @@ class CredentialIsolator:
 
 
 class L3ForensicStore:
-    """Armazenamento forense da camada L3 com ancoragem SHA-256 determinística."""
+    """Armazenamento forense da camada L3 com cadeia hash SHA-256 determinística."""
 
     def __init__(self, storage_path: Path | None = None) -> None:
         self.storage_path = storage_path
         self._snapshots: dict[str, ForensicSnapshotL3] = {}
+        self._head_anchor_digest: str = L3_FORENSIC_CHAIN_GENESIS_DIGEST
         if self.storage_path is not None:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
             self._load_existing()
 
+    @property
+    def head_anchor_digest_sha256(self) -> str:
+        return self._head_anchor_digest
+
     def _load_existing(self) -> None:
         if self.storage_path is None or not self.storage_path.exists():
             return
-        for raw_line in self.storage_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            snap = ForensicSnapshotL3(
-                snapshot_id=str(row["snapshot_id"]),
-                instance_id=str(row["instance_id"]),
-                epoch_id=int(row["epoch_id"]),
-                preserved_at_epoch_fraction_e6=int(row["preserved_at_epoch_fraction_e6"]),
-                state_digest_sha256=str(row["state_digest_sha256"]),
-                l3_anchor_digest_sha256=str(row["l3_anchor_digest_sha256"]),
-                captured_at_unix=int(row["captured_at_unix"]),
-            )
+        try:
+            text = self.storage_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise FleetQuarantineError(
+                f"FAIL_CLOSED: falha ao ler armazenamento forense L3 '{self.storage_path}': {exc}"
+            ) from exc
+        snapshots, head_anchor, _line_no, failure_reason = _parse_and_verify_l3_chain_text(text)
+        if failure_reason is not None:
+            raise FleetQuarantineError(failure_reason)
+        for snap in snapshots:
             self._snapshots[snap.instance_id] = snap
+        self._head_anchor_digest = head_anchor
 
     def preserve(
         self,
@@ -824,18 +979,30 @@ class L3ForensicStore:
             raise FleetQuarantineError(
                 "FAIL_CLOSED: state_digest_sha256 forense L3 deve ter 64 hex minúsculos"
             )
-        snapshot_id = f"l3-snap-{instance_id}-ep{epoch_id}"
-        anchor = _compute_l3_anchor_digest(snapshot_id, instance_id, epoch_id, state_digest_sha256)
+        epoch_int = _require_strict_int(epoch_id, "epoch_id")
+        elapsed_int = _require_strict_int(elapsed_epoch_fraction_e6, "elapsed_epoch_fraction_e6")
+        captured_int = _require_strict_int(captured_at_unix, "captured_at_unix")
+        snapshot_id = f"l3-snap-{instance_id}-ep{epoch_int}"
+        prev_anchor = self._head_anchor_digest
+        anchor = _compute_l3_anchor_digest(
+            snapshot_id=snapshot_id,
+            instance_id=instance_id,
+            epoch_id=epoch_int,
+            state_digest_sha256=state_digest_sha256,
+            preserved_at_epoch_fraction_e6=elapsed_int,
+            captured_at_unix=captured_int,
+            prev_anchor_digest_sha256=prev_anchor,
+        )
         snap = ForensicSnapshotL3(
             snapshot_id=snapshot_id,
             instance_id=instance_id,
-            epoch_id=int(epoch_id),
-            preserved_at_epoch_fraction_e6=int(elapsed_epoch_fraction_e6),
+            epoch_id=epoch_int,
+            preserved_at_epoch_fraction_e6=elapsed_int,
             state_digest_sha256=state_digest_sha256,
             l3_anchor_digest_sha256=anchor,
-            captured_at_unix=int(captured_at_unix),
+            captured_at_unix=captured_int,
+            prev_anchor_digest_sha256=prev_anchor,
         )
-        self._snapshots[instance_id] = snap
         if self.storage_path is not None:
             row = {
                 "captured_at_unix": snap.captured_at_unix,
@@ -843,6 +1010,7 @@ class L3ForensicStore:
                 "instance_id": snap.instance_id,
                 "l3_anchor_digest_sha256": snap.l3_anchor_digest_sha256,
                 "preserved_at_epoch_fraction_e6": snap.preserved_at_epoch_fraction_e6,
+                "prev_anchor_digest_sha256": snap.prev_anchor_digest_sha256,
                 "snapshot_id": snap.snapshot_id,
                 "state_digest_sha256": snap.state_digest_sha256,
             }
@@ -850,6 +1018,8 @@ class L3ForensicStore:
                 fh.write(_canonical_json(row).decode("utf-8") + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
+        self._snapshots[instance_id] = snap
+        self._head_anchor_digest = snap.l3_anchor_digest_sha256
         return snap
 
     def latest(self, instance_id: str) -> ForensicSnapshotL3 | None:
@@ -861,8 +1031,66 @@ def verify_l3_forensic_chain(storage_path: Path) -> L3ForensicChainAuditReport:
 
     Não depende do runtime completo nem de `arkhe_native` (stdlib pura).
     """
-    raise NotImplementedError(
-        "verify_l3_forensic_chain será implementado no commit de implementação"
+    target = Path(storage_path)
+    if not target.is_file():
+        return L3ForensicChainAuditReport(
+            storage_path=str(target),
+            verdict=DiscreteVerdict.FAIL,
+            valid=False,
+            entry_count=0,
+            genesis_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+            head_anchor_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+            first_corrupted_line=None,
+            failure_reason=f"FAIL_CLOSED: arquivo forense L3 não encontrado: {target}",
+        )
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return L3ForensicChainAuditReport(
+            storage_path=str(target),
+            verdict=DiscreteVerdict.FAIL,
+            valid=False,
+            entry_count=0,
+            genesis_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+            head_anchor_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+            first_corrupted_line=None,
+            failure_reason=f"FAIL_CLOSED: falha ao ler arquivo forense L3: {exc}",
+        )
+
+    snapshots, head_anchor, first_corrupted_line, failure_reason = _parse_and_verify_l3_chain_text(
+        text
+    )
+    if failure_reason is not None:
+        return L3ForensicChainAuditReport(
+            storage_path=str(target),
+            verdict=DiscreteVerdict.FAIL,
+            valid=False,
+            entry_count=len(snapshots),
+            genesis_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+            head_anchor_digest_sha256=head_anchor,
+            first_corrupted_line=first_corrupted_line,
+            failure_reason=failure_reason,
+        )
+    if not snapshots:
+        return L3ForensicChainAuditReport(
+            storage_path=str(target),
+            verdict=DiscreteVerdict.FAIL,
+            valid=False,
+            entry_count=0,
+            genesis_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+            head_anchor_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+            first_corrupted_line=None,
+            failure_reason="FAIL_CLOSED: arquivo forense L3 vazio ou truncado",
+        )
+    return L3ForensicChainAuditReport(
+        storage_path=str(target),
+        verdict=DiscreteVerdict.PASS,
+        valid=True,
+        entry_count=len(snapshots),
+        genesis_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+        head_anchor_digest_sha256=head_anchor,
+        first_corrupted_line=None,
+        failure_reason=None,
     )
 
 
