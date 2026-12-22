@@ -72,6 +72,7 @@ export function ArkheDrawer({
   open,
   onClose,
   children,
+  busy = false,
   mode = 'non-modal',
   mobileModalBreakpoint = 1000,
   as = 'aside',
@@ -89,6 +90,8 @@ export function ArkheDrawer({
   const resolvedRef = externalRef ?? internalRef;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
 
   const [isNarrowViewport, setIsNarrowViewport] = useState(false);
 
@@ -113,7 +116,12 @@ export function ArkheDrawer({
 
   useFocusTrap(resolvedRef, open && modalState.trapFocus, {
     autoFocus: false,
-    onEscape: () => onCloseRef.current(),
+    onEscape: () => {
+      if (!canCloseArkheDrawer(busyRef.current)) {
+        return;
+      }
+      onCloseRef.current();
+    },
   });
 
   // Move foco inicial ao abrir ou trocar de item selecionado (quando autoFocus está ativo)
@@ -157,6 +165,9 @@ export function ArkheDrawer({
           return;
         }
       }
+      if (!canCloseArkheDrawer(busyRef.current)) {
+        return;
+      }
       event.preventDefault();
       onCloseRef.current();
     }
@@ -173,6 +184,7 @@ export function ArkheDrawer({
     className,
     role: 'dialog' as const,
     'aria-modal': modalState.ariaModal,
+    'aria-busy': busy ? ('true' as const) : undefined,
     'aria-label': ariaLabel,
     'aria-labelledby': ariaLabelledBy,
     'data-arkhe-drawer': 'true',
