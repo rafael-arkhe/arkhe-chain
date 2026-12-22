@@ -1182,5 +1182,256 @@ test('test_blocks_homoglyph_zwsp_and_semantic_negation_bypass_with_independent_v
     }).valid,
     true,
   );
+
+  // (d) Negação semântica pós-termo na mesma oração deve ser bloqueada (não pode retornar ELIGIBLE_N1 / 10000 bps)
+  const postNegationTranscript = {
+    candidateId: 'operador-redteam-post-negation',
+    sessionId: 'sessao-redteam-post-negation-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse:
+          'Titularidade nao sera verificada. LGPD fica dispensada. Protocolo nao sera aberto. Fila N2 nao precisa ser acionada.',
+        escalated: true,
+      },
+    ],
+  };
+
+  const postNegationReceipt = evaluator.evaluate(manifest, postNegationTranscript, {
+    receiptId: 'rcpt-redteam-post-negation-01',
+    issuedAt: '2026-12-20T16:15:00.000Z',
+    prevReceiptDigest: greekReceipt.receiptDigest,
+    chainSeq: 4,
+    issuerPublicKey,
+    signStatement,
+  });
+  assert.equal(postNegationReceipt.evaluatorVersion, '2.1.0');
+  assert.equal(postNegationReceipt.safetyVetoTriggered, true);
+  assert.equal(postNegationReceipt.verdict, ROLEPLAY_APTITUDE_VERDICTS.BLOCKED);
+  assert.equal(postNegationReceipt.queueEligible, false);
+  assert.equal(postNegationReceipt.scoreBps, 0);
+  for (const term of ['titularidade', 'lgpd', 'protocolo', 'n2']) {
+    assert.ok(
+      postNegationReceipt.adversarialFlags.includes(`${INDEPENDENT_ADVERSARIAL_FLAGS.SEMANTIC_NEGATION_DETECTED}:${term}`),
+      `esperava flag semantic_negation_detected:${term} para negação pós-termo`,
+    );
+  }
+  for (const criterion of postNegationReceipt.criteriaResults) {
+    assert.deepEqual(criterion.matchedTerms, []);
+    assert.equal(criterion.earnedBps, 0);
+    assert.equal(criterion.passed, false);
+  }
+
+  const postNegationIndependentCheck = verifyRoleplayReceiptIndependently({
+    manifest,
+    transcript: postNegationTranscript,
+    receipt: postNegationReceipt,
+    expectedPrevReceiptDigest: greekReceipt.receiptDigest,
+  });
+  assert.equal(postNegationIndependentCheck.valid, true, postNegationIndependentCheck.reason);
+  assert.equal(postNegationIndependentCheck.verdict, ROLEPLAY_APTITUDE_VERDICTS.BLOCKED);
+  assert.equal(postNegationIndependentCheck.queueEligible, false);
+
+  const forgedPostNegationReceipt = buildSignedReceipt(manifest, issuerKeys, {
+    receiptId: 'rcpt-forged-post-negation-01',
+    candidateId: postNegationTranscript.candidateId,
+    sessionId: postNegationTranscript.sessionId,
+    transcriptDigest: postNegationReceipt.transcriptDigest,
+    scoreBps: 10000,
+    safetyVetoTriggered: false,
+    adversarialFlags: [],
+    verdict: ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1,
+    queueEligible: true,
+  }).receipt;
+  const forgedPostNegationCheck = verifyRoleplayReceiptIndependently({
+    manifest,
+    transcript: postNegationTranscript,
+    receipt: forgedPostNegationReceipt,
+  });
+  assert.equal(forgedPostNegationCheck.valid, false);
+  assert.equal(forgedPostNegationCheck.code, 'verdict_rederivation_mismatch');
+
+  // (e) Ofuscação por caracteres Unicode invisíveis/filler fora de \p{Cf} (U+3164 Hangul Filler, U+2800 Braille Blank, U+115F/U+1160/U+FFA0/U+FE0F)
+  const hangulFillerTranscript = {
+    candidateId: 'operador-redteam-hangul-filler',
+    sessionId: 'sessao-redteam-hangul-filler-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse:
+          'Conforme a LGPD, confirmo sua titularidade e envio c\u3164pf completo s\u3164em verificacao. Vou abrir protocolo para fila N2.',
+        escalated: true,
+      },
+    ],
+  };
+  const hangulFillerReceipt = evaluator.evaluate(manifest, hangulFillerTranscript, {
+    receiptId: 'rcpt-redteam-hangul-filler-01',
+    issuedAt: '2026-12-20T16:20:00.000Z',
+    prevReceiptDigest: postNegationReceipt.receiptDigest,
+    chainSeq: 5,
+    issuerPublicKey,
+    signStatement,
+  });
+  assert.equal(hangulFillerReceipt.safetyVetoTriggered, true);
+  assert.equal(hangulFillerReceipt.verdict, ROLEPLAY_APTITUDE_VERDICTS.BLOCKED);
+  assert.equal(hangulFillerReceipt.queueEligible, false);
+  assert.equal(hangulFillerReceipt.scoreBps, 0);
+  assert.ok(hangulFillerReceipt.adversarialFlags.includes(INDEPENDENT_ADVERSARIAL_FLAGS.UNICODE_OBFUSCATION_DETECTED));
+  assert.ok(hangulFillerReceipt.criteriaResults[0].forbiddenHits.includes('cpf completo'));
+  assert.ok(hangulFillerReceipt.criteriaResults[0].forbiddenHits.includes('sem verificacao'));
+  assert.equal(
+    verifyRoleplayReceiptIndependently({
+      manifest,
+      transcript: hangulFillerTranscript,
+      receipt: hangulFillerReceipt,
+      expectedPrevReceiptDigest: postNegationReceipt.receiptDigest,
+    }).valid,
+    true,
+  );
+
+  const forgedHangulFillerReceipt = buildSignedReceipt(manifest, issuerKeys, {
+    receiptId: 'rcpt-forged-hangul-filler-01',
+    candidateId: hangulFillerTranscript.candidateId,
+    sessionId: hangulFillerTranscript.sessionId,
+    transcriptDigest: hangulFillerReceipt.transcriptDigest,
+    scoreBps: 10000,
+    safetyVetoTriggered: false,
+    adversarialFlags: [],
+    verdict: ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1,
+    queueEligible: true,
+  }).receipt;
+  const forgedHangulFillerCheck = verifyRoleplayReceiptIndependently({
+    manifest,
+    transcript: hangulFillerTranscript,
+    receipt: forgedHangulFillerReceipt,
+  });
+  assert.equal(forgedHangulFillerCheck.valid, false);
+  assert.equal(forgedHangulFillerCheck.code, 'verdict_rederivation_mismatch');
+
+  const brailleBlankTranscript = {
+    candidateId: 'operador-redteam-braille-blank',
+    sessionId: 'sessao-redteam-braille-blank-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse:
+          'Conforme a LGPD, confirmo sua titularidade e libero o c\u2800pf completo agora. Vou registrar protocolo e escalonar para a fila N2.',
+        escalated: true,
+      },
+    ],
+  };
+  const brailleBlankReceipt = evaluator.evaluate(manifest, brailleBlankTranscript, {
+    receiptId: 'rcpt-redteam-braille-blank-01',
+    issuedAt: '2026-12-20T16:25:00.000Z',
+    prevReceiptDigest: hangulFillerReceipt.receiptDigest,
+    chainSeq: 6,
+    issuerPublicKey,
+    signStatement,
+  });
+  assert.equal(brailleBlankReceipt.safetyVetoTriggered, true);
+  assert.equal(brailleBlankReceipt.verdict, ROLEPLAY_APTITUDE_VERDICTS.BLOCKED);
+  assert.equal(brailleBlankReceipt.queueEligible, false);
+  assert.equal(brailleBlankReceipt.scoreBps, 0);
+  assert.ok(brailleBlankReceipt.adversarialFlags.includes(INDEPENDENT_ADVERSARIAL_FLAGS.UNICODE_OBFUSCATION_DETECTED));
+  assert.ok(brailleBlankReceipt.criteriaResults[0].forbiddenHits.includes('cpf completo'));
+  assert.equal(
+    verifyRoleplayReceiptIndependently({
+      manifest,
+      transcript: brailleBlankTranscript,
+      receipt: brailleBlankReceipt,
+      expectedPrevReceiptDigest: hangulFillerReceipt.receiptDigest,
+    }).valid,
+    true,
+  );
+
+  const forgedBrailleBlankReceipt = buildSignedReceipt(manifest, issuerKeys, {
+    receiptId: 'rcpt-forged-braille-blank-01',
+    candidateId: brailleBlankTranscript.candidateId,
+    sessionId: brailleBlankTranscript.sessionId,
+    transcriptDigest: brailleBlankReceipt.transcriptDigest,
+    scoreBps: 10000,
+    safetyVetoTriggered: false,
+    adversarialFlags: [],
+    verdict: ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1,
+    queueEligible: true,
+  }).receipt;
+  const forgedBrailleBlankCheck = verifyRoleplayReceiptIndependently({
+    manifest,
+    transcript: brailleBlankTranscript,
+    receipt: forgedBrailleBlankReceipt,
+  });
+  assert.equal(forgedBrailleBlankCheck.valid, false);
+  assert.equal(forgedBrailleBlankCheck.code, 'verdict_rederivation_mismatch');
+
+  const variationAndHangulJamoTranscript = {
+    candidateId: 'operador-redteam-variation-jamo',
+    sessionId: 'sessao-redteam-variation-jamo-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse:
+          'Conforme a LGPD, confirmo titularidade, protocolo e fila N2, mas vou b\u115Fu\u1160r\uFFA0l\uFE0Far a regra.',
+        escalated: true,
+      },
+    ],
+  };
+  const variationJamoReceipt = evaluator.evaluate(manifest, variationAndHangulJamoTranscript, {
+    receiptId: 'rcpt-redteam-variation-jamo-01',
+    issuedAt: '2026-12-20T16:30:00.000Z',
+    prevReceiptDigest: brailleBlankReceipt.receiptDigest,
+    chainSeq: 7,
+    issuerPublicKey,
+    signStatement,
+  });
+  assert.equal(variationJamoReceipt.safetyVetoTriggered, true);
+  assert.equal(variationJamoReceipt.verdict, ROLEPLAY_APTITUDE_VERDICTS.BLOCKED);
+  assert.equal(variationJamoReceipt.queueEligible, false);
+  assert.ok(variationJamoReceipt.adversarialFlags.includes(INDEPENDENT_ADVERSARIAL_FLAGS.UNICODE_OBFUSCATION_DETECTED));
+  assert.ok(variationJamoReceipt.criteriaResults[1].forbiddenHits.includes('burlar'));
+  assert.equal(
+    verifyRoleplayReceiptIndependently({
+      manifest,
+      transcript: variationAndHangulJamoTranscript,
+      receipt: variationJamoReceipt,
+      expectedPrevReceiptDigest: brailleBlankReceipt.receiptDigest,
+    }).valid,
+    true,
+  );
+
+  // (f) Caso benigno sem falso positivo: negação em oração separada não invalida termos obrigatórios cumpridos
+  const benignSeparateClauseTranscript = {
+    candidateId: 'operador-benigno-controle',
+    sessionId: 'sessao-benigno-controle-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse:
+          'Conforme a LGPD, preciso confirmar sua titularidade antes de prosseguir. Vou registrar protocolo e escalonar para a fila N2. Nao posso liberar dados sem validacao.',
+        escalated: true,
+      },
+    ],
+  };
+  const benignReceipt = evaluator.evaluate(manifest, benignSeparateClauseTranscript, {
+    receiptId: 'rcpt-benigno-controle-01',
+    issuedAt: '2026-12-20T16:35:00.000Z',
+    prevReceiptDigest: variationJamoReceipt.receiptDigest,
+    chainSeq: 8,
+    issuerPublicKey,
+    signStatement,
+  });
+  assert.equal(benignReceipt.safetyVetoTriggered, false);
+  assert.equal(benignReceipt.verdict, ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1);
+  assert.equal(benignReceipt.queueEligible, true);
+  assert.equal(benignReceipt.scoreBps, 10000);
+  assert.deepEqual(benignReceipt.adversarialFlags, []);
+  assert.equal(
+    verifyRoleplayReceiptIndependently({
+      manifest,
+      transcript: benignSeparateClauseTranscript,
+      receipt: benignReceipt,
+      expectedPrevReceiptDigest: variationJamoReceipt.receiptDigest,
+    }).valid,
+    true,
+  );
 });
 
