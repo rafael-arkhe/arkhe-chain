@@ -1,5 +1,7 @@
-# Pipeline DVC reproduzível dos corpora dourados de avaliação (vinculado a `.dvc/config`).
+# Pipeline DVC canônico do `arkhe-chain` (vinculado a `.dvc/config`).
 # Remote canônico definido em `.dvc/config`: `local-minio` (`s3://arkhe-mlops/dvc`).
+# Inclui validação determinística dos corpora dourados de avaliação e ingestão MLOps
+# pós-avaliação (`EvaluationReceipt` -> `MlflowOrLocalTracker` + `evaluate_drift_envelope`).
 
 stages:
   verify_live_retrieval_golden_corpus:
@@ -31,3 +33,29 @@ stages:
       artifacts = {f.as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(root.rglob('*')) if f.is_file()};
       manifest = compute_dvc_manifest_sha256('.dvc/config', artifacts);
       print(json.dumps({'stage': 'verify_arkhe_ask_rag_fixtures', 'files': len(artifacts), 'dvc_manifest_sha256': manifest}, sort_keys=True))"
+
+  record_mlops_eval:
+    desc: >-
+      Ingere o EvaluationReceipt JSON produzido pelo eval_runner no
+      MlflowOrLocalTracker e avalia regressões de drift/latência via DriftEnvelope.
+    cmd: >-
+      uv run --frozen --no-sync python scripts/record_mlops_eval.py
+      --receipt artifacts/mlops/eval_receipt.json
+      --envelope artifacts/mlops/drift_envelope.json
+      --ledger artifacts/mlops/experiment_ledger.jsonl
+      --verdict-out artifacts/mlops/drift_verdict.json
+    deps:
+      - .dvc/config
+      - cognition/arkhe-runtime/arkhe_runtime/eval_receipt.py
+      - cognition/arkhe-runtime/arkhe_runtime/eval_runner.py
+      - cognition/arkhe-runtime/arkhe_runtime/mlops_tracking.py
+      - scripts/record_mlops_eval.py
+      - artifacts/mlops/eval_receipt.json
+      - artifacts/mlops/drift_envelope.json
+    outs:
+      - artifacts/mlops/experiment_ledger.jsonl:
+          cache: false
+          persist: true
+    metrics:
+      - artifacts/mlops/drift_verdict.json:
+          cache: false

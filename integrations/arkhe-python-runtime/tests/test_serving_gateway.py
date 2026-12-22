@@ -519,3 +519,149 @@ def test_gateway_auth_rate_limit_and_upstream_503_fail_closed() -> None:
         await mock_client.aclose()
 
     asyncio.run(_run())
+
+
+def test_vllm_sse_streaming_and_cancellation() -> None:
+    """Garante contrato TTFT baixo no gateway vLLM SSE e cancelamento limpo do upstream."""
+    upstream_closed = False
+    verify_calls = 0
+
+    class _DelayedVllmStream(httpx.AsyncByteStream):
+        def __init__(self, *, delay_after_first: float) -> None:
+            self._delay_after_first = delay_after_first
+
+        async def __aiter__(self):
+            first = json.dumps({"choices": [{"delta": {"content": "O protocolo "}}]})
+            yield f"data: {first}\n\n".encode()
+            await asyncio.sleep(self._delay_after_first)
+            second = json.dumps({"choices": [{"delta": {"content": "usa ML-DSA-65."}}]})
+            yield f"data: {second}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self) -> None:
+            nonlocal upstream_closed
+            upstream_closed = True
+
+    class _CountingVerifier(ArkheNativeCitationVerifier):
+        async def verify(self, **kwargs: Any):
+            nonlocal verify_calls
+            verify_calls += 1
+            return await super().verify(**kwargs)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        delay = 0.05 if "cancelar" not in body["messages"][0]["content"] else 5.0
+        return httpx.Response(
+            200,
+            stream=_DelayedVllmStream(delay_after_first=delay),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def _run() -> None:
+        nonlocal upstream_closed, verify_calls
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            ),
+            upstream_client=mock_client,
+            verifier=_CountingVerifier(),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            # 1) Streaming incremental vLLM SSE: primeiro token emite ttft_ms antes do segundo token atrasado.
+            async with client.stream(
+                "POST",
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-ttft",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": ServingBackend.VLLM.value,
+                    "prompt": "Qual assinatura pós-quântica?",
+                    "evidence": [{"id": "ev-1", "text": "O protocolo Arkhe usa ML-DSA-65."}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                assert resp.headers.get("x-arkhe-stream-mode") == "low-ttft-live"
+                raw_lines = [line async for line in resp.aiter_lines()]
+            events = _parse_sse_events("\n".join(raw_lines))
+            token_events = [e for e in events if e["event"] == StreamEventType.TOKEN.value]
+            assert [e["delta"] for e in token_events] == ["O protocolo ", "usa ML-DSA-65."]
+            assert isinstance(token_events[0]["ttft_ms"], float)
+            assert token_events[0]["ttft_ms"] >= 0.0
+            assert token_events[0]["ttft_ms"] < 50.0
+            assert events[-2]["event"] == StreamEventType.CITATION_VERIFIED.value
+            assert events[-1]["event"] == StreamEventType.DONE.value
+            assert events[-1]["ttft_ms"] == token_events[0]["ttft_ms"]
+            assert verify_calls == 1
+
+        # 2) Cancelamento real via ASGI http.disconnect após o primeiro token:
+        #    encerra o upstream imediatamente sem aguardar o segundo token nem executar verificador.
+        upstream_closed = False
+        verify_calls = 0
+        body_bytes = json.dumps(
+            {
+                "tenant_id": "tenant-ttft",
+                "model": "qwen2.5-7b-instruct",
+                "backend": ServingBackend.VLLM.value,
+                "prompt": "Caso cancelar após primeiro token.",
+                "evidence": [{"id": "ev-1", "text": "O protocolo Arkhe usa ML-DSA-65."}],
+            }
+        ).encode()
+        sent_request = False
+        disconnect_ready = asyncio.Event()
+        captured_chunks: list[bytes] = []
+        response_status: int | None = None
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal sent_request
+            if not sent_request:
+                sent_request = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await disconnect_ready.wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(message: dict[str, Any]) -> None:
+            nonlocal response_status
+            if message["type"] == "http.response.start":
+                response_status = int(message["status"])
+            elif message["type"] == "http.response.body":
+                chunk = bytes(message.get("body", b""))
+                if chunk:
+                    captured_chunks.append(chunk)
+                    disconnect_ready.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/serving/stream",
+            "raw_path": b"/v1/serving/stream",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body_bytes)).encode()),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("gateway.test", 80),
+        }
+        cancel_started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(app(scope, _receive, _send), timeout=2.0)
+        cancel_elapsed = asyncio.get_running_loop().time() - cancel_started
+
+        assert response_status == 200
+        assert cancel_elapsed < 2.0
+        first_events = _parse_sse_events(b"".join(captured_chunks).decode("utf-8"))
+        assert len(first_events) == 1
+        assert first_events[0]["event"] == StreamEventType.TOKEN.value
+        assert first_events[0]["delta"] == "O protocolo "
+        assert isinstance(first_events[0]["ttft_ms"], float)
+        assert upstream_closed is True
+        assert verify_calls == 0
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())

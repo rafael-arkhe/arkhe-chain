@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.experiment_contract import PRETRAINING_1B_PLUS_VOCAB_RANGE
 from arkhe_runtime.isoflop_scaling_fitter import (
     FLOPS_PER_PARAM_TOKEN,
     MIN_POINTS_PER_ISOFLOP_RUNG,
@@ -36,10 +37,13 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 from arkhe_runtime.pretraining_arch_contract import (
     ALLOWED_COMPUTE_DTYPES,
     FORBIDDEN_MUON_GROUP_TOKENS,
+    MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO,
+    MUP_COORDINATE_CHECK_MAX_DRIFT,
     REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M,
     REQUIRED_LR_SCHEDULE,
     REQUIRED_MASTER_ACCUMULATOR_DTYPE,
     ArchitectureSpec,
+    CoordinateCheckEvidence,
     MuPCoordinateCheckSpec,
     NumericPrecisionSpec,
     OptimizerPartitionSpec,
@@ -50,6 +54,7 @@ from arkhe_runtime.pretraining_arch_contract import (
 )
 
 PRETRAINING_MUP_RUNNER_VERSION = "arkhe.f1.pretraining-mup-runner.v1"
+_SCALE_1B_PLUS_PRESETS: frozenset[str] = frozenset({"1b", "3b", "8b"})
 
 
 class PretrainingDependencyError(ImportError):
@@ -219,7 +224,7 @@ SCALE_PRESETS: dict[str, MuPModelConfig] = {
         z_loss_coeff=1e-4,
     ),
     "1b": MuPModelConfig(
-        vocab_size=32_000,
+        vocab_size=64_000,
         d_model=2048,
         base_d_model=256,
         n_layers=20,
@@ -234,7 +239,7 @@ SCALE_PRESETS: dict[str, MuPModelConfig] = {
         z_loss_coeff=1e-4,
     ),
     "3b": MuPModelConfig(
-        vocab_size=32_000,
+        vocab_size=64_000,
         d_model=3072,
         base_d_model=256,
         n_layers=26,
@@ -249,7 +254,7 @@ SCALE_PRESETS: dict[str, MuPModelConfig] = {
         z_loss_coeff=1e-4,
     ),
     "8b": MuPModelConfig(
-        vocab_size=32_000,
+        vocab_size=64_000,
         d_model=4096,
         base_d_model=256,
         n_layers=32,
@@ -274,7 +279,16 @@ def build_scale_config(scale_label: str, **overrides: Any) -> MuPModelConfig:
             f"Preset de escala desconhecido: {scale_label!r}. Disponíveis: {sorted(SCALE_PRESETS)}.",
             reason="unknown_scale_preset",
         )
-    return replace(SCALE_PRESETS[key], **overrides)
+    cfg = replace(SCALE_PRESETS[key], **overrides)
+    if key in _SCALE_1B_PLUS_PRESETS:
+        min_vocab, max_vocab = PRETRAINING_1B_PLUS_VOCAB_RANGE
+        if not (min_vocab <= cfg.vocab_size <= max_vocab):
+            raise PretrainingArchContractError(
+                f"Preset '{key}' (>= 1B) exige vocab_size na faixa obrigatória "
+                f"[{min_vocab}, {max_vocab}]; recebido {cfg.vocab_size}.",
+                reason="vocab_size_out_of_scale_band",
+            )
+    return cfg
 
 
 @dataclass(frozen=True)
@@ -389,7 +403,7 @@ class MuPCoordinateCheckResult:
     optimizer_partition: OptimizerPartitionSpec
     numeric_precision: NumericPrecisionSpec
     qat_export: QatBitllmExportReport
-    evidence_payload: dict[str, Any]
+    evidence: CoordinateCheckEvidence
 
 
 def _newton_schulz_orthogonalize(grad: Any, *, steps: int = 5, eps: float = 1e-7) -> Any:
@@ -949,15 +963,15 @@ def run_mup_coordinate_check(
     seed: int = 17,
     transfer_ladder_scales_m: tuple[int, ...] = REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M,
     transfer_ladder_widths: tuple[int, ...] = (512, 1024, 2048),
-    max_optimal_lr_drift: float = 0.15,
-    max_activation_rms_ratio: float = 3.0,
+    max_optimal_lr_drift: float = MUP_COORDINATE_CHECK_MAX_DRIFT,
+    max_activation_rms_ratio: float = MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO,
 ) -> MuPCoordinateCheckResult:
     """Executa coordinate check μP real em múltiplas larguras e emite `MuPCoordinateCheckSpec` verificado."""
     widths_tuple = tuple(int(w) for w in measured_widths)
-    if len(widths_tuple) < 2:
+    if len(widths_tuple) < 3:
         raise PretrainingArchContractError(
-            "Coordinate check μP exige ao menos 2 larguras em measured_widths.",
-            reason="mup_evidence_requires_measured_widths",
+            "Coordinate check μP exige ao menos 3 larguras em measured_widths.",
+            reason="insufficient_coordinate_check_widths",
         )
     for prev, curr in zip(widths_tuple, widths_tuple[1:]):
         if curr <= prev:
@@ -965,11 +979,18 @@ def run_mup_coordinate_check(
                 f"measured_widths deve ser estritamente crescente: {widths_tuple!r}.",
                 reason="unordered_measured_widths",
             )
-    if not lr_grid:
+    lr_grid_tuple = tuple(float(lr) for lr in lr_grid)
+    if len(lr_grid_tuple) < 3:
         raise PretrainingArchContractError(
-            "lr_grid não pode ser vazio no coordinate check μP.",
-            reason="empty_lr_grid",
+            "Coordinate check μP exige lr_grid com ao menos 3 pontos.",
+            reason="insufficient_coordinate_check_lr_grid",
         )
+    for prev_lr, curr_lr in zip(lr_grid_tuple, lr_grid_tuple[1:]):
+        if not math.isfinite(prev_lr) or not math.isfinite(curr_lr) or curr_lr <= prev_lr:
+            raise PretrainingArchContractError(
+                f"lr_grid deve ser estritamente crescente e finito: {lr_grid_tuple!r}.",
+                reason="unordered_lr_grid",
+            )
 
     measurements: list[WidthProbeMeasurement] = []
     last_summary: PretrainingRunSummary | None = None
@@ -977,12 +998,12 @@ def run_mup_coordinate_check(
     for width in widths_tuple:
         width_cfg = base_config.with_width(width)
         lr_losses: dict[str, float] = {}
-        best_lr = float(lr_grid[0])
+        best_lr = lr_grid_tuple[0]
         best_summary: PretrainingRunSummary | None = None
 
-        for lr_val in lr_grid:
+        for lr_val in lr_grid_tuple:
             sched = WSDSchedule(
-                peak_lr=float(lr_val),
+                peak_lr=lr_val,
                 warmup_steps=warmup_steps,
                 stable_steps=stable_steps,
                 decay_steps=decay_steps,
@@ -995,10 +1016,10 @@ def run_mup_coordinate_check(
                 seq_len=seq_len,
                 seed=seed,
             )
-            lr_losses[f"{float(lr_val):.6g}"] = summary.final_loss
+            lr_losses[f"{lr_val:.6g}"] = summary.final_loss
             if best_summary is None or summary.final_loss < best_summary.final_loss:
                 best_summary = summary
-                best_lr = float(lr_val)
+                best_lr = lr_val
 
         assert best_summary is not None
         last_summary = best_summary
@@ -1021,7 +1042,7 @@ def run_mup_coordinate_check(
 
     rms_values = [m.mean_activation_rms for m in measurements]
     min_rms = max(min(rms_values), 1e-6)
-    rms_ratio = max(rms_values) / min_rms
+    rms_ratio = max(1.0, max(rms_values) / min_rms)
     all_losses_dropped = all(
         math.isfinite(m.final_loss) and m.final_loss < m.initial_loss for m in measurements
     )
@@ -1030,32 +1051,27 @@ def run_mup_coordinate_check(
         base_config.mup_enabled
         and all_losses_dropped
         and optimal_lr_drift <= max_optimal_lr_drift
-        and rms_ratio <= max_activation_rms_ratio
+        and rms_ratio <= min(max_activation_rms_ratio, MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO)
     )
 
-    evidence_payload: dict[str, Any] = {
-        "compute_dtype": base_config.compute_dtype,
-        "device": device,
-        "measured_widths": list(widths_tuple),
-        "measurements": [
-            {
-                "best_lr": round(m.best_lr, 9),
-                "final_loss": round(m.final_loss, 6),
-                "initial_loss": round(m.initial_loss, 6),
-                "lr_final_losses": m.lr_final_losses,
-                "mean_activation_rms": round(m.mean_activation_rms, 6),
-                "total_params": m.total_params,
-                "width": m.width,
-            }
-            for m in measurements
-        ],
-        "mup_enabled": base_config.mup_enabled,
-        "optimal_lr_drift": round(optimal_lr_drift, 9),
-        "rms_ratio": round(rms_ratio, 6),
-        "runner_version": PRETRAINING_MUP_RUNNER_VERSION,
-        "seed": seed,
-    }
-    evidence_digest = hashlib.sha256(canonical_json_bytes(evidence_payload)).hexdigest()
+    evidence = CoordinateCheckEvidence(
+        parameterization="mup" if base_config.mup_enabled else "sp",
+        widths=widths_tuple,
+        lr_grid=lr_grid_tuple,
+        optimal_lrs_by_width=tuple((m.width, m.best_lr) for m in measurements),
+        act_norm_rms_by_width=tuple((m.width, m.mean_activation_rms) for m in measurements),
+        optimal_lr_drift=round(optimal_lr_drift, 9),
+        max_act_norm_ratio=round(rms_ratio, 9),
+        coordinate_check_passed=passed,
+        seed=seed,
+        steps_per_trial=warmup_steps + stable_steps + decay_steps,
+        z_loss_coeff=base_config.z_loss_coeff,
+        muon_param_groups=last_summary.optimizer_partition.muon_param_groups,
+        adamw_param_groups=last_summary.optimizer_partition.adamw_param_groups,
+        lr_schedule=last_summary.optimizer_partition.lr_schedule,
+        master_accumulator_dtype=last_summary.numeric_precision.master_accumulator_dtype,
+    )
+    evidence_digest = evidence.canonical_digest()
 
     spec = MuPCoordinateCheckSpec(
         mup_enabled=base_config.mup_enabled,
@@ -1065,6 +1081,7 @@ def run_mup_coordinate_check(
         optimal_lr_drift=round(optimal_lr_drift, 9),
         max_optimal_lr_drift=max_optimal_lr_drift,
         hyperparams_exported=passed,
+        evidence=evidence,
         evidence_digest=evidence_digest,
         measured_widths=widths_tuple,
     )
@@ -1075,7 +1092,7 @@ def run_mup_coordinate_check(
         optimizer_partition=last_summary.optimizer_partition,
         numeric_precision=last_summary.numeric_precision,
         qat_export=last_summary.qat_export,
-        evidence_payload=evidence_payload,
+        evidence=evidence,
     )
 
 
@@ -1087,6 +1104,7 @@ def build_verified_pretraining_contract(
     target_active_params: int | None = None,
     architecture_family: str = "dense_transformer",
     router_z_loss_coeff: float = 0.0,
+    require_measured_mup_evidence: bool = True,
 ) -> PretrainingArchitectureOptimizerContract:
     """Constrói e valida fail-closed um `PretrainingArchitectureOptimizerContract` a partir de evidência real."""
     active_params = target_total_params if target_active_params is None else target_active_params
@@ -1106,7 +1124,10 @@ def build_verified_pretraining_contract(
         optimizer_partition=coord_result.optimizer_partition,
         numeric_precision=coord_result.numeric_precision,
     )
-    return validate_arch_optimizer_contract(contract)
+    return validate_arch_optimizer_contract(
+        contract,
+        require_measured_mup_evidence=require_measured_mup_evidence,
+    )
 
 
 def run_empirical_isoflop_ladder(

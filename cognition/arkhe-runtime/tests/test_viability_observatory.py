@@ -2200,6 +2200,21 @@ def test_pretraining_mup_runner_isoflop_ladder_cli_and_fail_closed(
     import json
 
     from arkhe_runtime import pretraining_mup_runner as runner
+    from arkhe_runtime.pretraining_arch_contract import (
+        MUP_COORDINATE_CHECK_MAX_DRIFT,
+        REQUIRED_LR_SCHEDULE,
+        REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchContractError,
+        validate_arch_optimizer_contract,
+    )
+
+    # 0. Fail-closed sem torch: presets 1b/3b/8b com vocab_size < 64_000 devem ser rejeitados.
+    for scale_label in ("1b", "3b", "8b"):
+        with pytest.raises(PretrainingArchContractError) as exc_vocab:
+            runner.build_scale_config(scale_label, vocab_size=32_000)
+        assert exc_vocab.value.reason == "vocab_size_out_of_scale_band"
 
     # 1. Sem PyTorch instalado, --isoflop-ladder falha fechado com código 2 e FAIL_CLOSED no stderr.
     def _raise_missing_torch() -> object:
@@ -2219,10 +2234,13 @@ def test_pretraining_mup_runner_isoflop_ladder_cli_and_fail_closed(
         schedule: runner.WSDSchedule,
         **kwargs: object,
     ) -> runner.PretrainingRunSummary:
-        del schedule, kwargs
+        del kwargs
         total_params = config.d_model * config.n_layers * 100
-        # Perda convexa em função da largura para garantir sinal empírico estruturado.
-        loss = 2.5 + 0.05 * ((config.d_model - 128) / 64.0) ** 2 - 0.1 * config.n_layers
+        # Perda convexa em função da largura e LR para garantir sinal empírico estruturado.
+        lr_penalty = abs(schedule.peak_lr - 3e-3) * 10.0
+        loss = (
+            2.5 + 0.05 * ((config.d_model - 128) / 64.0) ** 2 - 0.1 * config.n_layers + lr_penalty
+        )
         return runner.PretrainingRunSummary(
             config=config,
             device="cpu",
@@ -2233,11 +2251,28 @@ def test_pretraining_mup_runner_isoflop_ladder_cli_and_fail_closed(
             final_loss=max(0.5, loss),
             loss_history=(loss + 0.3, max(0.5, loss)),
             z_loss_history=(1e-4, 1e-4),
-            lr_history=(1e-3, 3e-3),
+            lr_history=(1e-3, schedule.peak_lr),
             mean_activation_rms=1.0,
-            optimizer_partition=None,  # type: ignore[arg-type]
-            numeric_precision=None,  # type: ignore[arg-type]
-            qat_export=None,  # type: ignore[arg-type]
+            optimizer_partition=OptimizerPartitionSpec(
+                lr_schedule=REQUIRED_LR_SCHEDULE,
+                warmup_steps=schedule.warmup_steps,
+                stable_steps=schedule.stable_steps,
+                decay_steps=schedule.decay_steps,
+                muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_proj"),
+                adamw_param_groups=("token_embeddings", "lm_head", "norm_and_1d_params"),
+            ),
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype=config.compute_dtype,
+                master_accumulator_dtype=REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+                z_loss_coeff=config.z_loss_coeff,
+            ),
+            qat_export=runner.QatBitllmExportReport(
+                quantized_layer_count=4,
+                total_params=total_params,
+                quantized_params=total_params // 2,
+                layer_scales={"block0.proj": 0.05},
+                export_digest="a" * 64,
+            ),
         )
 
     monkeypatch.setattr(runner, "run_pretraining_steps", _fake_run_steps)
@@ -2252,3 +2287,19 @@ def test_pretraining_mup_runner_isoflop_ladder_cli_and_fail_closed(
     assert all(len(r["points"]) >= 3 for r in payload["rungs"])
     computes = [r["compute_flops"] for r in payload["rungs"]]
     assert computes[0] < computes[1] < computes[2]
+
+    # 3. Coordinate check μP sem torch real emite CoordinateCheckEvidence canônica e passa com require_measured_mup_evidence=True.
+    coord = runner.run_mup_coordinate_check(runner.build_scale_config("cpu_1m"))
+    assert coord.spec.max_optimal_lr_drift == MUP_COORDINATE_CHECK_MAX_DRIFT
+    assert coord.spec.evidence is not None
+    assert coord.spec.evidence_digest == coord.spec.evidence.canonical_digest()
+    contract = runner.build_verified_pretraining_contract(coord)
+    assert (
+        validate_arch_optimizer_contract(contract, require_measured_mup_evidence=True) == contract
+    )
+
+    # 4. Fail-closed: build_verified_pretraining_contract rejeita spec sem CoordinateCheckEvidence.
+    coord_without_evidence = replace(coord, spec=replace(coord.spec, evidence=None))
+    with pytest.raises(PretrainingArchContractError) as exc_missing_ev:
+        runner.build_verified_pretraining_contract(coord_without_evidence)
+    assert exc_missing_ev.value.reason == "mup_evidence_missing_for_digest"
