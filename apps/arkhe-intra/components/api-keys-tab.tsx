@@ -674,7 +674,7 @@ export function ApiKeysTab() {
         id="api-key-action-dialog"
         open={Boolean(pendingAction)}
         onOpenChange={open => {
-          if (!open && !busy) {
+          if (!open) {
             closeActionDialog();
           }
         }}
@@ -690,6 +690,7 @@ export function ApiKeysTab() {
         }
         closeLabel="Fechar confirmação"
         className="directory-action-drawer"
+        busy={busy}
         error={actionError}
         returnFocusTo={actionTriggerRef}
       >

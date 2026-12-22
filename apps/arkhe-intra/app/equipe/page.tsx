@@ -660,6 +660,7 @@ function EquipeContent() {
         description="Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite concede governança."
         closeLabel="Fechar convite em lote"
         className="equipe-batch-dialog"
+        busy={busy}
         error={batchDrawerError}
         success={batchDrawerSuccess}
         returnFocusTo={lastBatchTriggerRef}
@@ -1231,6 +1232,7 @@ function EquipeContent() {
             description={selectedMember?.email}
             closeLabel="Fechar painel"
             className="equipe-drawer"
+            busy={busy}
             error={memberDrawerError}
             success={memberDrawerSuccess}
             returnFocusTo={lastMemberTriggerRef}

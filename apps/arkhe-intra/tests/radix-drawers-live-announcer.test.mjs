@@ -229,3 +229,71 @@ test('governance modals render inline feedback, sync revoked account action, and
     );
   }
 });
+
+test('SlideOverDialog blocks Escape, backdrop click, and close button while busy', () => {
+  const slideOver = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
+  const equipe = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  const accountMgmt = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  const apiKeysTab = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
+
+  assert.match(slideOver, /\bbusy\?:\s*boolean;/, 'SlideOverDialogProps must expose optional busy?: boolean');
+  assert.match(slideOver, /\bbusy\s*=\s*false,/, 'SlideOverDialog must default busy to false');
+  assert.match(
+    slideOver,
+    /function handleOpenChange\(nextOpen:\s*boolean\)\s*\{\s*if \(!nextOpen && busy\) return;\s*onOpenChange\(nextOpen\);\s*\}/,
+    'SlideOverDialog must ignore close transitions in onOpenChange while busy',
+  );
+  assert.match(
+    slideOver,
+    /<Dialog\.Root open=\{open\} onOpenChange=\{handleOpenChange\}>/,
+    'SlideOverDialog must wire handleOpenChange to Dialog.Root',
+  );
+  assert.match(
+    slideOver,
+    /onEscapeKeyDown=\{event => \{\s*if \(busy\) event\.preventDefault\(\);\s*\}\}/,
+    'SlideOverDialog must intercept onEscapeKeyDown while busy',
+  );
+  assert.match(
+    slideOver,
+    /onPointerDownOutside=\{event => \{\s*if \(busy\) event\.preventDefault\(\);\s*\}\}/,
+    'SlideOverDialog must intercept onPointerDownOutside while busy',
+  );
+  assert.match(
+    slideOver,
+    /<Dialog\.Close asChild>[\s\S]*?<button[\s\S]*?disabled=\{busy\}[\s\S]*?<\/Dialog\.Close>/,
+    'SlideOverDialog must disable the Dialog.Close button while busy',
+  );
+
+  // All mutating consumers must propagate busy={busy} to SlideOverDialog
+  assert.match(
+    equipe,
+    /<SlideOverDialog[\s\S]*?id="equipe-batch-dialog"[\s\S]*?busy=\{busy\}/,
+    '#equipe-batch-dialog must propagate busy={busy} to SlideOverDialog',
+  );
+  assert.match(
+    equipe,
+    /<SlideOverDialog[\s\S]*?id="equipe-member-dialog"[\s\S]*?busy=\{busy\}/,
+    '#equipe-member-dialog must propagate busy={busy} to SlideOverDialog',
+  );
+  assert.match(
+    accountMgmt,
+    /<SlideOverDialog[\s\S]*?id="directory-action-dialog"[\s\S]*?busy=\{busy\}/,
+    '#directory-action-dialog must propagate busy={busy} to SlideOverDialog',
+  );
+  assert.match(
+    apiKeysTab,
+    /<SlideOverDialog[\s\S]*?id="api-key-action-dialog"[\s\S]*?busy=\{busy\}/,
+    '#api-key-action-dialog must propagate busy={busy} to SlideOverDialog',
+  );
+
+  // ApiKeysTab must delegate the busy close guard to SlideOverDialog instead of duplicating it
+  const apiKeyDialogProps = apiKeysTab.slice(
+    apiKeysTab.indexOf('id="api-key-action-dialog"'),
+    apiKeysTab.indexOf('returnFocusTo={actionTriggerRef}', apiKeysTab.indexOf('id="api-key-action-dialog"')),
+  );
+  assert.equal(
+    apiKeyDialogProps.includes('!open && !busy'),
+    false,
+    'ApiKeysTab must remove duplicated ad-hoc (!open && !busy) guard from SlideOverDialog onOpenChange',
+  );
+});

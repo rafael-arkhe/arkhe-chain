@@ -308,6 +308,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
         description={target?.email}
         closeLabel="Fechar painel de ação"
         className="directory-action-drawer"
+        busy={busy}
         error={error}
         success={success}
         returnFocusTo={actionTriggerRef}
