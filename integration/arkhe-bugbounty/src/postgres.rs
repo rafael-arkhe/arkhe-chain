@@ -23,12 +23,13 @@ impl PgOperations {
         if tenant.trim().is_empty() {
             return Err(Error::Journal("tenant required".into()));
         }
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(url)
-            .await
-            .map_err(db)?;
+        let pool = arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(
+            5,
+            std::time::Duration::from_secs(5),
+        )
+        .connect(url)
+        .await
+        .map_err(db)?;
         let privileged:bool=sqlx::query_scalar("SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb FROM pg_roles WHERE rolname=current_user").fetch_one(&pool).await.map_err(db)?;
         if privileged {
             return Err(Error::Journal("runtime role must not bypass RLS".into()));
