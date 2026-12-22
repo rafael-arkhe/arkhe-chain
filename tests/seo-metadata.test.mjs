@@ -89,6 +89,68 @@ test('contrato .lighthouserc.json declara budgets estritos de CWV e SEO', () => 
   assert.ok(seoOpts?.minScore >= 0.9, 'categories:seo deve ser >= 0.9');
 });
 
+test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao package.json/Makefile', () => {
+  const lhciPath = path.join(ROOT_DIR, '.lighthouserc.json');
+  assert.ok(existsSync(lhciPath), '.lighthouserc.json ausente na raiz');
+
+  const config = JSON.parse(readFileSync(lhciPath, 'utf8'));
+  const urls = config?.ci?.collect?.url;
+  assert.ok(Array.isArray(urls), 'ci.collect.url deve ser um array de URLs');
+
+  const requiredTargets = [
+    { label: 'site/', url: 'http://127.0.0.1:4173/arkhe-chain/' },
+    { label: 'arkhe-intra', url: 'http://127.0.0.1:3003/' },
+    { label: 'arkhe-enterprise', url: 'http://127.0.0.1:3004/' },
+    { label: 'arkhe-govtech', url: 'http://127.0.0.1:3012/' },
+    { label: 'melodic-lab', url: 'http://127.0.0.1:3001/' },
+  ];
+
+  for (const target of requiredTargets) {
+    assert.ok(
+      urls.includes(target.url),
+      `.lighthouserc.json deve cobrir ${target.label} (${target.url}) em ci.collect.url`,
+    );
+  }
+
+  const pkgPath = path.join(ROOT_DIR, 'package.json');
+  assert.ok(existsSync(pkgPath), 'package.json ausente na raiz');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const scripts = pkg?.scripts ?? {};
+
+  assert.equal(
+    typeof scripts['test:seo'],
+    'string',
+    'package.json deve declarar script test:seo',
+  );
+  assert.match(
+    scripts['test:seo'],
+    /tests\/seo-metadata\.test\.mjs/,
+    'package.json scripts["test:seo"] deve executar tests/seo-metadata.test.mjs',
+  );
+
+  assert.equal(
+    typeof scripts['check:lhci'],
+    'string',
+    'package.json deve declarar script check:lhci',
+  );
+  assert.match(
+    scripts['check:lhci'],
+    /\.lighthouserc\.json/,
+    'package.json scripts["check:lhci"] deve referenciar .lighthouserc.json',
+  );
+
+  const makefilePath = path.join(ROOT_DIR, 'Makefile');
+  assert.ok(existsSync(makefilePath), 'Makefile ausente na raiz');
+  const makefile = readFileSync(makefilePath, 'utf8');
+  const validateBlockMatch = makefile.match(/^validate:[^\n]*\n((?:\t[^\n]*\n?)*)/m);
+  assert.ok(validateBlockMatch, 'Makefile deve declarar alvo validate');
+  assert.match(
+    validateBlockMatch[1],
+    /\btest:seo\b/,
+    'Makefile alvo validate deve acoplar test:seo',
+  );
+});
+
 test('site/ declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
   const siteDir = path.join(ROOT_DIR, 'site');
   const robotsPath = path.join(siteDir, 'public', 'robots.txt');
