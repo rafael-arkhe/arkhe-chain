@@ -34,6 +34,19 @@ import { RevisionComparator } from './revision-comparator';
 
 type DecisionTab = 'approve' | 'request_changes';
 
+export const MAX_RECEIPT_JSON_BYTES = 256 * 1024;
+
+export type ReceiptJsonValidationErrorCode = 'missing' | 'oversized' | 'invalid_json';
+
+export type ReceiptJsonValidationResult =
+  | { ok: true; payload: Record<string, unknown> }
+  | { ok: false; code: ReceiptJsonValidationErrorCode; error: string };
+
+export interface ReceiptJsonFileLike {
+  readonly size: number;
+  text(): Promise<string>;
+}
+
 export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: boolean }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
