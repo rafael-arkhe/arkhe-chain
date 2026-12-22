@@ -93,6 +93,16 @@ REQUIRED_L10_SIDECAR_ALERTS: tuple[tuple[str, str], ...] = (
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
+ZERO_TRUST_MATRIX_MTLS_DRIFT = "ZERO_TRUST_MATRIX_MTLS_DRIFT"
+CHART_CLOUD_VALUES_REL_PATHS: tuple[str, ...] = (
+    "ops/multicloud/charts/arkhe-service/values-aws.yaml",
+    "ops/multicloud/charts/arkhe-service/values-azure.yaml",
+)
+_MARKDOWN_DECORATION_RE = re.compile(r"[*`]+")
+ZERO_TRUST_MATRIX_STALE_MTLS_RE = re.compile(
+    r"mtls[^\n]*n[ãa]o\s+implantad[ao][^\n]*chart",
+    flags=re.IGNORECASE,
+)
 
 REQUIRED_ZERO_TRUST_BOUNDARIES: tuple[str, ...] = (
     "Ingress Edge",
