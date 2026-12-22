@@ -15,8 +15,12 @@ use arkhe_ollama::{Config as OllamaConfig, OllamaClient};
 use arkhe_rag::ncm_harness::ClaimData;
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const MAX_STREAM_RESPONSE_BYTES: usize = 1024 * 1024;
 
 const GROUNDED_SYSTEM_PROMPT: &str = "Answer ONLY with a JSON object \
     {\"answer\": string, \"claims\": [{\"text\": string, \"evidence_id\": string}]}. \
@@ -89,22 +93,69 @@ fn parse_grounded_answer(raw: &str) -> Result<GeneratedAnswer, String> {
     })
 }
 
+fn build_streaming_http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(timeout_seconds))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "falha ao inicializar cliente HTTP de streaming".to_string())
+}
+
+fn parse_openai_non_streaming_content(payload: &Value) -> Result<String, String> {
+    let choice = payload
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "vllm: resposta sem choices".to_string())?;
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
+        return Err("vllm: resposta bloqueada por filtro de conteúdo".into());
+    }
+    let message = choice
+        .get("message")
+        .ok_or_else(|| "vllm: choice sem objeto message".to_string())?;
+    if message
+        .get("tool_calls")
+        .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err("vllm: tool_calls não permitidos em inferência grounded".into());
+    }
+    let content = message
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "vllm: message.content ausente ou vazio".to_string())?;
+    Ok(content.to_string())
+}
+
 /// Provedor [`LlmProvider`] apoiado em [`OllamaClient`] com validação fail-closed
 /// de `model_digest` antes e depois da inferência.
 pub struct OllamaLlmProvider {
     client: OllamaClient,
+    stream_client: reqwest::Client,
 }
 
 impl OllamaLlmProvider {
     /// Constrói o adapter Ollama a partir de [`OllamaConfig`].
     pub fn new(config: OllamaConfig) -> Result<Self, String> {
+        let timeout_seconds = config.timeout_seconds;
         let client = OllamaClient::new(config).map_err(|e| format!("ollama config: {e}"))?;
-        Ok(Self { client })
+        let stream_client = build_streaming_http_client(timeout_seconds)?;
+        Ok(Self {
+            client,
+            stream_client,
+        })
     }
 
     /// Constrói o adapter envolvendo um [`OllamaClient`] já inicializado.
     pub fn from_client(client: OllamaClient) -> Self {
-        Self { client }
+        let stream_client = build_streaming_http_client(client.config().timeout_seconds)
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            stream_client,
+        }
     }
 
     /// Retorna referência ao cliente `arkhe-ollama` subjacente.
@@ -128,27 +179,183 @@ impl LlmProvider for OllamaLlmProvider {
             .map_err(|e| format!("ollama: {e}"))?;
         parse_grounded_answer(&completion.content)
     }
+
+    async fn stream_answer(
+        &self,
+        query: &str,
+        chunks: &[StoredChunk],
+        delta_tx: mpsc::Sender<String>,
+    ) -> Result<GeneratedAnswer, String> {
+        let user = format_grounded_user_prompt(query, chunks);
+        if GROUNDED_SYSTEM_PROMPT.len() + user.len() > 32 * 1024 {
+            return Err("ollama: prompt excede 32 KiB".into());
+        }
+        self.client
+            .validate_model()
+            .await
+            .map_err(|e| format!("ollama: {e}"))?;
+
+        let cfg = self.client.config();
+        let url = format!("{}/api/chat", cfg.base_url.trim_end_matches('/'));
+        let request = json!({
+            "model": cfg.model,
+            "stream": true,
+            "think": false,
+            "keep_alive": "5m",
+            "messages": [
+                { "role": "system", "content": GROUNDED_SYSTEM_PROMPT },
+                { "role": "user", "content": user }
+            ],
+            "format": grounded_answer_json_schema(),
+            "options": {
+                "temperature": 0,
+                "num_ctx": cfg.context_tokens,
+                "num_predict": cfg.max_output_tokens
+            }
+        });
+
+        let mut response = self
+            .stream_client
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|_| "ollama: indisponível ou timeout durante streaming".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("ollama: HTTP {}", response.status().as_u16()));
+        }
+
+        let mut line_buf = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut accumulated = String::new();
+        let mut completed = false;
+
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "ollama: falha ao ler stream NDJSON".to_string())?
+        {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_STREAM_RESPONSE_BYTES {
+                return Err("ollama: stream excede limite de 1 MiB".into());
+            }
+            line_buf.extend_from_slice(&chunk);
+
+            while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                let line = std::str::from_utf8(&raw_line)
+                    .map_err(|_| "ollama: linha NDJSON UTF-8 inválida".to_string())?
+                    .trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let done =
+                    process_ollama_ndjson_line(line, &cfg.model, &mut accumulated, &delta_tx)
+                        .await?;
+                if done {
+                    completed = true;
+                    break;
+                }
+            }
+            if completed {
+                break;
+            }
+        }
+
+        if !completed && !line_buf.is_empty() {
+            let tail = std::str::from_utf8(&line_buf)
+                .map_err(|_| "ollama: cauda NDJSON UTF-8 inválida".to_string())?
+                .trim();
+            if !tail.is_empty() {
+                completed =
+                    process_ollama_ndjson_line(tail, &cfg.model, &mut accumulated, &delta_tx)
+                        .await?;
+            }
+        }
+
+        if !completed {
+            return Err("ollama: stream encerrado antes de done=true".into());
+        }
+
+        self.client
+            .validate_model()
+            .await
+            .map_err(|e| format!("ollama: {e}"))?;
+        parse_grounded_answer(&accumulated)
+    }
+}
+
+async fn process_ollama_ndjson_line(
+    line: &str,
+    expected_model: &str,
+    accumulated: &mut String,
+    delta_tx: &mpsc::Sender<String>,
+) -> Result<bool, String> {
+    let value: Value =
+        serde_json::from_str(line).map_err(|e| format!("ollama: JSON NDJSON inválido: {e}"))?;
+    if value.get("error").is_some() {
+        return Err("ollama: provedor retornou erro no stream".into());
+    }
+    if value.get("model").and_then(Value::as_str) != Some(expected_model) {
+        return Err("ollama: modelo divergente no frame NDJSON".into());
+    }
+    let done = value.get("done").and_then(Value::as_bool).unwrap_or(false);
+    if done
+        && value
+            .get("done_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r != "stop")
+    {
+        return Err("ollama: geração truncada ou interrompida".into());
+    }
+    if let Some(message) = value.get("message") {
+        if message.get("role").and_then(Value::as_str) != Some("assistant")
+            || message
+                .get("tool_calls")
+                .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err("ollama: role ou tool_calls inesperados no stream".into());
+        }
+        if let Some(piece) = message.get("content").and_then(Value::as_str) {
+            if !piece.is_empty() {
+                accumulated.push_str(piece);
+                if !done && delta_tx.send(piece.to_string()).await.is_err() {
+                    return Err("ollama: cliente desconectou durante stream".into());
+                }
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// Provedor [`LlmProvider`] compatível com vLLM/OpenAI apoiado diretamente em
 /// [`OpenAiCompatibleAdapter`] de `integration/arkhe-ollama`.
 pub struct VllmOpenAiCompatibleProvider<T: HttpTransport = ReqwestHttpTransport> {
     adapter: OpenAiCompatibleAdapter<T>,
+    stream_client: Option<reqwest::Client>,
 }
 
 impl VllmOpenAiCompatibleProvider<ReqwestHttpTransport> {
     /// Constrói o adapter vLLM/OpenAI-compatible usando transporte `reqwest` fail-closed.
     pub fn new(config: RemoteProviderConfig) -> Result<Self, String> {
+        let timeout_seconds = config.timeout_seconds;
         let adapter =
             OpenAiCompatibleAdapter::new(config).map_err(|e| format!("vllm adapter: {e}"))?;
-        Ok(Self { adapter })
+        let stream_client = build_streaming_http_client(timeout_seconds)?;
+        Ok(Self {
+            adapter,
+            stream_client: Some(stream_client),
+        })
     }
 }
 
 impl<T: HttpTransport> VllmOpenAiCompatibleProvider<T> {
     /// Constrói o adapter envolvendo um [`OpenAiCompatibleAdapter`] (incluindo transporte injetável).
     pub fn from_adapter(adapter: OpenAiCompatibleAdapter<T>) -> Self {
-        Self { adapter }
+        Self {
+            adapter,
+            stream_client: None,
+        }
     }
 
     /// Retorna referência ao [`OpenAiCompatibleAdapter`] subjacente.
@@ -173,6 +380,161 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
             .map_err(|e| format!("vllm: {e}"))?;
         parse_grounded_answer(&content)
     }
+
+    async fn stream_answer(
+        &self,
+        query: &str,
+        chunks: &[StoredChunk],
+        delta_tx: mpsc::Sender<String>,
+    ) -> Result<GeneratedAnswer, String> {
+        let Some(ref client) = self.stream_client else {
+            return self.answer(query, chunks).await;
+        };
+
+        let cfg = self.adapter.config();
+        let user = format_grounded_user_prompt(query, chunks);
+        let body = json!({
+            "model": cfg.model_id,
+            "messages": [
+                { "role": "system", "content": GROUNDED_SYSTEM_PROMPT },
+                { "role": "user", "content": user }
+            ],
+            "temperature": 0,
+            "max_tokens": cfg.default_max_output_tokens.clamp(1, 65_536),
+            "stream": true,
+            "response_format": { "type": "json_object" }
+        });
+
+        let mut req_builder = client
+            .post(cfg.endpoint_url("chat/completions"))
+            .header("Authorization", format!("Bearer {}", cfg.api_key.expose()))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json");
+        for (name, value) in &cfg.extra_headers {
+            req_builder = req_builder.header(name.as_str(), value.as_str());
+        }
+
+        let mut response = req_builder.json(&body).send().await.map_err(|err| {
+            let sanitized = cfg.api_key.redact_in(&err.to_string());
+            format!("vllm: falha ao iniciar stream SSE: {sanitized}")
+        })?;
+        if !response.status().is_success() {
+            return Err(format!("vllm: HTTP {}", response.status().as_u16()));
+        }
+
+        let is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if !is_sse {
+            let mut raw = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| "vllm: falha ao ler resposta HTTP".to_string())?
+            {
+                if raw.len().saturating_add(chunk.len()) > MAX_STREAM_RESPONSE_BYTES {
+                    return Err("vllm: resposta excede limite de 1 MiB".into());
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            let payload: Value = serde_json::from_slice(&raw)
+                .map_err(|e| format!("vllm: JSON de resposta inválido: {e}"))?;
+            let content = parse_openai_non_streaming_content(&payload)?;
+            return parse_grounded_answer(&content);
+        }
+
+        let mut line_buf = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut accumulated = String::new();
+        let mut saw_done = false;
+
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "vllm: falha ao ler frame SSE upstream".to_string())?
+        {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_STREAM_RESPONSE_BYTES {
+                return Err("vllm: stream SSE excede limite de 1 MiB".into());
+            }
+            line_buf.extend_from_slice(&chunk);
+
+            while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                let line = std::str::from_utf8(&raw_line)
+                    .map_err(|_| "vllm: linha SSE UTF-8 inválida".to_string())?
+                    .trim_end_matches(['\r', '\n']);
+                if process_vllm_sse_line(line, &mut accumulated, &delta_tx).await? {
+                    saw_done = true;
+                    break;
+                }
+            }
+            if saw_done {
+                break;
+            }
+        }
+
+        if !saw_done && !line_buf.is_empty() {
+            let tail = std::str::from_utf8(&line_buf)
+                .map_err(|_| "vllm: cauda SSE UTF-8 inválida".to_string())?
+                .trim_end_matches(['\r', '\n']);
+            let _ = process_vllm_sse_line(tail, &mut accumulated, &delta_tx).await?;
+        }
+
+        if accumulated.trim().is_empty() {
+            return Err("vllm: stream SSE encerrado sem conteúdo textual".into());
+        }
+        parse_grounded_answer(&accumulated)
+    }
+}
+
+async fn process_vllm_sse_line(
+    line: &str,
+    accumulated: &mut String,
+    delta_tx: &mpsc::Sender<String>,
+) -> Result<bool, String> {
+    let Some(raw_data) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let payload = raw_data.trim();
+    if payload.is_empty() {
+        return Ok(false);
+    }
+    if payload == "[DONE]" {
+        return Ok(true);
+    }
+    let frame: Value =
+        serde_json::from_str(payload).map_err(|e| format!("vllm: frame SSE JSON inválido: {e}"))?;
+    let Some(choice) = frame
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(false);
+    };
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
+        return Err("vllm: resposta bloqueada por filtro de conteúdo".into());
+    }
+    if let Some(delta) = choice.get("delta") {
+        if delta
+            .get("tool_calls")
+            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err("vllm: tool_calls não permitidos em inferência grounded".into());
+        }
+        if let Some(piece) = delta.get("content").and_then(Value::as_str) {
+            if !piece.is_empty() {
+                accumulated.push_str(piece);
+                if delta_tx.send(piece.to_string()).await.is_err() {
+                    return Err("vllm: cliente desconectou durante stream SSE".into());
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Par selecionado de provedor LLM e embedder opcional.
