@@ -159,6 +159,7 @@ pub struct AuditOptions {
     pub generated_at_utc: Option<String>,
     pub hil_orin: bool,
     pub trt_engine_path: Option<PathBuf>,
+    pub trt_engine_sha256: Option<String>,
     pub stereo_dataset_dir: Option<PathBuf>,
     pub worker_command: Option<PathBuf>,
     pub pacer_profile: PacerProfile,
@@ -181,6 +182,7 @@ impl AuditOptions {
             trt_engine_path: std::env::var("ARKHE_TRT_ENGINE_PATH")
                 .ok()
                 .map(PathBuf::from),
+            trt_engine_sha256: std::env::var("ARKHE_TRT_ENGINE_SHA256").ok(),
             stereo_dataset_dir: std::env::var("ARKHE_STEREO_DATASET_DIR")
                 .ok()
                 .map(PathBuf::from),
@@ -646,6 +648,9 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         let mut trt_cfg = TensorRtYoloV8Config::default();
         if let Some(ref engine_path) = options.trt_engine_path {
             trt_cfg.engine_path = engine_path.clone();
+        }
+        if let Some(ref engine_sha256) = options.trt_engine_sha256 {
+            trt_cfg.expected_engine_sha256 = Some(engine_sha256.clone());
         }
         if let Some(ref worker) = options.worker_command {
             trt_cfg.worker_command = worker.clone();
