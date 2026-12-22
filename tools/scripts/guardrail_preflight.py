@@ -19,6 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from check_harness_manifest import check_harness_manifest  # noqa: E402
+
 TOML_ERR_LINE_RE = re.compile(r"\(at line (\d+)")
 CI_PYTHON_GUARDRAIL_RE = re.compile(
     r"\bpython3?\s+((?:tools/scripts|scripts(?:/ci)?)/(?:check_[A-Za-z0-9_]+\.py|[A-Za-z0-9_]+_guard\.py))\b([^\n]*)"
@@ -342,6 +348,20 @@ def validate_ci_guardrail_parity(root: Path) -> int:
     return 0
 
 
+def validate_harness_manifest(root: Path) -> int:
+    violations = check_harness_manifest(root)
+    if violations:
+        for violation in violations:
+            print(violation.format_annotation(), file=sys.stderr)
+        print(
+            f"FAIL: harness-manifest found {len(violations)} violation(s).",
+            file=sys.stderr,
+        )
+        return 1
+    print("ok: harness-manifest validated AGENTS.md budget and pinned prompt/skill digests.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Unified fast local preflight gate for rafael-arkhe/arkhe-chain."
@@ -356,6 +376,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run only the local [ci-parity] check and exit.",
     )
+    parser.add_argument(
+        "--only-harness-manifest",
+        action="store_true",
+        help="Run only the static [harness-manifest] check and exit.",
+    )
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
 
@@ -363,12 +388,20 @@ def main(argv: list[str] | None = None) -> int:
         print("[guardrail-preflight] running ci-parity...")
         return validate_ci_guardrail_parity(root)
 
+    if args.only_harness_manifest:
+        print("[guardrail-preflight] running harness-manifest...")
+        return validate_harness_manifest(root)
+
     print("[guardrail-preflight] running toml-preflight...")
     if validate_cargo_tomls(root) != 0:
         return 1
 
     print("[guardrail-preflight] running ci-parity...")
     if validate_ci_guardrail_parity(root) != 0:
+        return 1
+
+    print("[guardrail-preflight] running harness-manifest...")
+    if validate_harness_manifest(root) != 0:
         return 1
 
     failed: list[str] = []
@@ -386,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"ok: guardrail-preflight passed (toml-preflight + ci-parity + {len(PREFLIGHT_STEPS)} check(s))."
+        f"ok: guardrail-preflight passed (toml-preflight + ci-parity + harness-manifest + {len(PREFLIGHT_STEPS)} check(s))."
     )
     return 0
 

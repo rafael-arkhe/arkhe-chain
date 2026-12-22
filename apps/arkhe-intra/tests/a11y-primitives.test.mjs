@@ -449,32 +449,47 @@ test('ConfirmDialog restores focus via fallbackFocusRef when trigger unmounts an
 });
 
 test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.tsx expose tabIndex={-1} (WCAG 2.2 SC 2.4.1)', () => {
-  const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
-  assert.ok(
-    shell.includes('<a className="skip" href="#conteudo">'),
-    'shell.tsx must render skip-link targeting #conteudo',
-  );
-  assert.match(
-    shell,
-    /<main\s+id="conteudo"\s+tabIndex=\{-1\}\s+className="main-content">/,
-    'shell.tsx <main id="conteudo"> must set tabIndex={-1} so skip-link focus lands on main content',
-  );
+  const targets = [
+    {
+      relPath: 'components/shell.tsx',
+      tagName: 'main',
+      id: 'conteudo',
+      skipHref: '#conteudo',
+    },
+    {
+      relPath: 'app/verificar/pix/page.tsx',
+      tagName: 'main',
+      id: 'conteudo',
+      skipHref: null,
+    },
+    {
+      relPath: 'app/registro/page.tsx',
+      tagName: 'section',
+      id: 'registration-content',
+      skipHref: '#registration-content',
+    },
+  ];
 
-  const publicPix = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.match(
-    publicPix,
-    /<main\s+id="conteudo"\s+tabIndex=\{-1\}\s+className="e02-page">/,
-    'verificar/pix/page.tsx <main id="conteudo"> must set tabIndex={-1}',
-  );
-
-  const registro = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
-  assert.ok(
-    registro.includes('<a className="skip" href="#registration-content">'),
-    'registro/page.tsx must render skip-link targeting #registration-content',
-  );
-  assert.match(
-    registro,
-    /<section\s+className="registration-content"\s+id="registration-content"\s+tabIndex=\{-1\}>/,
-    'registro/page.tsx #registration-content target must set tabIndex={-1}',
-  );
+  for (const { relPath, tagName, id, skipHref } of targets) {
+    const source = stripComments(readFileSync(join(root, relPath), 'utf8'));
+    if (skipHref) {
+      assert.ok(
+        source.includes(`href="${skipHref}"`),
+        `${relPath} must render a skip-link pointing to ${skipHref} (SC 2.4.1)`,
+      );
+    }
+    const matchingTags = extractOpeningTags(source, tagName).filter((tag) =>
+      new RegExp(`\\bid\\s*=\\s*["']${id}["']`).test(tag),
+    );
+    assert.equal(
+      matchingTags.length,
+      1,
+      `${relPath} must render exactly one <${tagName} id="${id}"> skip-link target (SC 2.4.1)`,
+    );
+    assert.match(
+      matchingTags[0],
+      /\btabIndex\s*=\s*\{\s*-1\s*\}/,
+      `${relPath} <${tagName} id="${id}"> skip-link target must declare tabIndex={-1} so focus moves programmatically on skip-link activation (WCAG 2.2 SC 2.4.1)`,
+    );
+  }
 });

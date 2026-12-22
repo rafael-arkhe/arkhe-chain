@@ -150,6 +150,7 @@ class StreamEvent(BaseModel):
     error_code: str | None = None
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)
+    ttft_ms: float | None = Field(default=None, ge=0.0)
     fail_closed: bool = Field(default=True)
 
 

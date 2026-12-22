@@ -268,3 +268,69 @@ tests:
       - eval_time: 6m
         alertname: ArkheSocSafetySidecarVetoSpike
         exp_alerts: []
+
+  # Cenário positivo: disparo dos alertas de ponto cego PB-IR-05 (up == 0 por >= 2m em targets loopback CG-7)
+  - interval: 1m
+    input_series:
+      - series: 'up{job="arkhe-jules-daemon",instance="127.0.0.1:9100"}'
+        values: '1 0 0 0 0 0 0'
+      - series: 'up{job="arkhe-jules-safety-sidecar",instance="127.0.0.1:9101"}'
+        values: '1 0 0 0 0 0 0'
+
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArkheSocJulesDaemonDown
+        exp_alerts:
+          - exp_labels:
+              job: arkhe-jules-daemon
+              instance: "127.0.0.1:9100"
+              severity: critical
+              soc: "true"
+              siem: arkhe-jules
+              category: telemetry-blindspot
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Alvo de métricas arkhe-jules-daemon indisponível (127.0.0.1:9100)"
+              description: "O alvo Prometheus loopback arkhe-jules-daemon está fora do ar há mais de 2 minutos, criando ponto cego na detecção de quarentena L10 (PB-IR-05)."
+              runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 4m
+        alertname: ArkheSocSafetySidecarDown
+        exp_alerts:
+          - exp_labels:
+              job: arkhe-jules-safety-sidecar
+              instance: "127.0.0.1:9101"
+              severity: critical
+              soc: "true"
+              siem: arkhe-safety-sidecar
+              category: telemetry-blindspot
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Alvo de métricas arkhe-jules-safety-sidecar indisponível (127.0.0.1:9101)"
+              description: "O alvo Prometheus loopback arkhe-jules-safety-sidecar está fora do ar há mais de 2 minutos, criando ponto cego na detecção do Safety Sidecar (PB-IR-05)."
+              runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+  # Cenário negativo: queda transitória < 2m nos alvos loopback PB-IR-05 não deve disparar
+  - interval: 1m
+    input_series:
+      - series: 'up{job="arkhe-jules-daemon",instance="127.0.0.1:9100"}'
+        values: '1 0 1 1 1 1 1 1'
+      - series: 'up{job="arkhe-jules-safety-sidecar",instance="127.0.0.1:9101"}'
+        values: '1 0 1 1 1 1 1 1'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArkheSocJulesDaemonDown
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocSafetySidecarDown
+        exp_alerts: []

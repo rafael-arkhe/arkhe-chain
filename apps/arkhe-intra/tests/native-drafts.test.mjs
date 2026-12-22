@@ -21,6 +21,7 @@ const build = async (path, value) => JSON.parse(execFileSync(path, [], { input: 
 test('native draft: real Rust identities, persisted retry, canonical readback and version isolation', async () => {
   const doc = createDocument(author, { title: 'Minuta', department: 'Jurídico', body: 'Texto reservado.' });
   const posts = []; let lost = true, corrupt = false;
+  let inFlightGets = 0, maxConcurrentGets = 0;
   let expected;
   const bridge = createNativeDraftBridge({ config: () => config, build,
     send: async (_cfg, path, payload) => {
@@ -30,6 +31,10 @@ test('native draft: real Rust identities, persisted retry, canonical readback an
         if (lost) { lost = false; throw new Error('response lost after remote commit'); }
         return Buffer.from(JSON.stringify({ record_hash: 'a'.repeat(64), intent_digest: expected.intent_digest, worker_digest: expected.worker_digest }));
       }
+      inFlightGets++;
+      maxConcurrentGets = Math.max(maxConcurrentGets, inFlightGets);
+      await new Promise(resolve => setImmediate(resolve));
+      inFlightGets--;
       if (path.startsWith('/objects/WorkIntent/')) return Buffer.from(corrupt ? '00' : expected.intent_cbor, 'hex');
       if (path.startsWith('/objects/WorkerExecutionRecord/')) return Buffer.from(expected.worker_cbor, 'hex');
       return Buffer.from(JSON.stringify({ record_hash: Array(32).fill(170), subject: Array.from(Buffer.from(expected.intent_digest, 'hex')), payload_digest: Array.from(Buffer.from(expected.worker_digest, 'hex')) }));
@@ -47,6 +52,7 @@ test('native draft: real Rust identities, persisted retry, canonical readback an
   corrupt = false;
   const receipt = await bridge.register(author, doc.id);
   assert.equal(receipt.record_hash, 'a'.repeat(64));
+  assert.equal(maxConcurrentGets, 3, 'post-/work readbacks must execute concurrently via Promise.all');
   assert.equal(new Set(posts).size, 1, 'ambiguous delivery must reuse exact persisted bytes');
   await bridge.register(author, doc.id);
   assert.equal(posts.length, 3, 'confirmed request must not be posted again');
@@ -71,6 +77,7 @@ test('Rust adapter rejects malformed content and binds actor and exact content',
 test('default bridge uses authenticated loopback HTTP and excludes operator credentials from export', async () => {
   const doc = createDocument(author, { title: 'HTTP', department: 'Teste', body: 'Documento.' });
   let requests = 0;
+  let failOnce = true;
   const server = createServer(async (req, res) => {
     requests++;
     assert.equal(req.headers.authorization, 'Bearer ' + config.token);
@@ -78,6 +85,12 @@ test('default bridge uses authenticated loopback HTTP and excludes operator cred
     if (req.url === '/work') {
       const chunks = []; for await (const part of req) chunks.push(part);
       assert.deepEqual(JSON.parse(Buffer.concat(chunks)), prepared.proposal);
+      if (failOnce) {
+        failOnce = false;
+        res.writeHead(503, { 'Content-Type': 'text/plain' });
+        res.end('native runtime unavailable');
+        return;
+      }
       res.end(JSON.stringify({ record_hash: 'b'.repeat(64), intent_digest: prepared.intent_digest, worker_digest: prepared.worker_digest }));
     } else if (req.url.startsWith('/objects/')) {
       res.end(Buffer.from(req.url.includes('/WorkIntent/') ? prepared.intent_cbor : prepared.worker_cbor, 'hex'));
@@ -90,6 +103,26 @@ test('default bridge uses authenticated loopback HTTP and excludes operator cred
   try {
     writeFileSync(path, JSON.stringify({ ...config, endpoint: `http://127.0.0.1:${server.address().port}/` }));
     const bridge = createNativeDraftBridge();
+    const originalFetch = globalThis.fetch;
+    let bodyCanceled = false;
+    globalThis.fetch = async (...args) => {
+      const response = await originalFetch(...args);
+      if (!response.ok && response.body) {
+        const originalCancel = response.body.cancel.bind(response.body);
+        response.body.cancel = (...cancelArgs) => {
+          bodyCanceled = true;
+          return originalCancel(...cancelArgs);
+        };
+      }
+      return response;
+    };
+    try {
+      await assert.rejects(bridge.register(author, doc.id), { status: 503 });
+      assert.equal(bodyCanceled, true, 'non-ok response body must be canceled before throwing');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    requests = 0;
     const receipt = await bridge.register(author, doc.id);
     assert.equal(receipt.record_hash, 'b'.repeat(64));
     assert.equal(requests, 4);
