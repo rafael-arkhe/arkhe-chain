@@ -28,7 +28,6 @@ import struct
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -46,23 +45,20 @@ from arkhe_runtime.eval_receipt import (
     sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
+    ALLOWED_FINETUNING_METHODS,
     ALLOWED_FINETUNING_QUANTIZATION_BITS,
     ALLOWED_QLORA_QUANTIZATION_BITS,
     ContaminationFilterSpec,
     ExperimentContractError,
     FineTuningAdapterArtifact,
     FineTuningDatasetManifestF1,
+    FineTuningMethod,
+    coerce_finetuning_method,
     validate_finetuning_dataset_contamination,
-)
-from arkhe_runtime.experiment_contract import (
-    FineTuningMethod as ContractFineTuningMethod,
 )
 from arkhe_runtime.independent_assurance import (
     AssuranceGateStatus,
-    PretrainingPromotionBundle,
-)
-from arkhe_runtime.independent_assurance import (
-    FineTuningPromotionBundle as AdapterFineTuningPromotionBundle,
+    FineTuningPromotionBundle,
 )
 from arkhe_runtime.mlops_tracking import (
     ALLOWED_COMMIT_SHA_LENGTHS,
@@ -87,17 +83,6 @@ FINETUNING_PROMOTION_INVARIANT = MODEL_ARTIFACT_INVARIANT
 
 DEFAULT_MIN_OOD_F6_SCORE: float = 0.70
 ALLOWED_RAY_BACKENDS: frozenset[str] = frozenset({"ray", "local"})
-
-
-class FineTuningMethod(str, Enum):
-    """Métodos suportados pelo pipeline distribuído de fine-tuning."""
-
-    SFT = "sft"
-    QLORA = "qlora"
-    DPO = "dpo"
-
-
-ALLOWED_FINETUNING_METHODS: frozenset[str] = frozenset(m.value for m in FineTuningMethod)
 
 
 class FineTuningPipelineError(ValueError):
@@ -226,14 +211,18 @@ def _require_finite_float(
     return fval
 
 
-def _normalize_method(value: FineTuningMethod | str) -> str:
-    raw = value.value if isinstance(value, FineTuningMethod) else str(value).strip().lower()
-    if raw not in ALLOWED_FINETUNING_METHODS:
+def _normalize_method_enum(value: FineTuningMethod | str) -> FineTuningMethod:
+    try:
+        return coerce_finetuning_method(value)
+    except ExperimentContractError as exc:
         raise FineTuningPipelineError(
             f"Método de fine-tuning inválido: {value!r}. Permitidos: {sorted(ALLOWED_FINETUNING_METHODS)}.",
             reason="invalid_finetuning_method",
-        )
-    return raw
+        ) from exc
+
+
+def _normalize_method(value: FineTuningMethod | str) -> str:
+    return _normalize_method_enum(value).value
 
 
 def _normalize_metrics_map(metrics: Mapping[str, Any]) -> dict[str, float]:
@@ -275,6 +264,7 @@ class FineTuningJobSpec:
     seed: int = 42
     num_shards: int = 2
     min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE
+    tokenizer_digest: str | None = None
     schema_version: str = FINETUNING_JOB_SPEC_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -284,7 +274,7 @@ class FineTuningJobSpec:
                 f"schema_version incompatível em FineTuningJobSpec: {self.schema_version!r}.",
                 reason="invalid_job_spec_schema_version",
             )
-        return {
+        canonical: dict[str, Any] = {
             "base_model_id": _require_immutable_identifier(self.base_model_id, "base_model_id"),
             "base_weights_sha256": _require_non_zero_hex(
                 self.base_weights_sha256, "base_weights_sha256"
@@ -335,6 +325,11 @@ class FineTuningJobSpec:
                 self.target_model_version, "target_model_version"
             ),
         }
+        if self.tokenizer_digest is not None:
+            canonical["tokenizer_digest"] = _require_non_zero_hex(
+                self.tokenizer_digest, "tokenizer_digest"
+            )
+        return canonical
 
     def compute_spec_digest(self) -> str:
         """Calcula o digest SHA-256 canônico da especificação do job."""
@@ -396,188 +391,9 @@ class OodF6EvaluationEvidence:
         return sha256_canonical(self.to_canonical_dict())
 
 
-@dataclass(frozen=True)
-class FineTuningPromotionSignature:
-    """Bloco de assinatura Ed25519 do `FineTuningPromotionBundle`."""
-
-    signer_id: str
-    signer_pubkey_hex: str
-    signature_hex: str
-    signed_at: int
-    bundle_digest: str
-    algorithm: str = MODEL_ARTIFACT_SIGNATURE_ALGORITHM
-
-    def to_canonical_dict(self) -> dict[str, Any]:
-        if self.algorithm != MODEL_ARTIFACT_SIGNATURE_ALGORITHM:
-            raise FineTuningPipelineError(
-                f"Algoritmo de assinatura inválido: {self.algorithm!r}.",
-                reason="invalid_signature_algorithm",
-            )
-        return {
-            "algorithm": self.algorithm,
-            "bundle_digest": _require_non_zero_hex(self.bundle_digest, "bundle_digest"),
-            "signature_hex": _require_non_zero_hex(
-                self.signature_hex, "signature_hex", allowed_lengths=frozenset({128})
-            ),
-            "signed_at": _require_pos_int(self.signed_at, "signed_at"),
-            "signer_id": _require_non_empty_str(self.signer_id, "signer_id"),
-            "signer_pubkey_hex": _require_non_zero_hex(self.signer_pubkey_hex, "signer_pubkey_hex"),
-        }
-
-
-@dataclass(frozen=True)
-class FineTuningPromotionBundle:
-    """Bundle assinado em Ed25519 para promoção fail-closed no `PretrainingModelRegistry`."""
-
-    job_id: str
-    method: FineTuningMethod | str
-    base_model_id: str
-    target_model_id: str
-    target_model_version: str
-    base_weights_sha256: str
-    finetuned_weights_sha256: str
-    f1_dataset_manifest_blake3: str
-    f1_experiment_hash: str
-    dvc_manifest_sha256: str
-    mlflow_run_id: str
-    mlflow_record_digest: str
-    ray_backend: str
-    f2_independent_eval_digest: str
-    f6_assurance_verdict: AssuranceGateStatus
-    f6_decision_digest: str
-    ood_score: float
-    retention_score: float
-    ece: float
-    external_replication_count: int
-    train_loss: float
-    eval_loss: float
-    evidence_metrics: Mapping[str, float]
-    global_agi_validated: bool = False
-    schema_version: str = FINETUNING_PROMOTION_BUNDLE_SCHEMA_VERSION
-    signature: FineTuningPromotionSignature | None = None
-
-    def to_unsigned_canonical_dict(self) -> dict[str, Any]:
-        """Valida estruturalmente em modo fail-closed e serializa o payload sem assinatura."""
-        if self.schema_version != FINETUNING_PROMOTION_BUNDLE_SCHEMA_VERSION:
-            raise FineTuningPipelineError(
-                f"schema_version incompatível em FineTuningPromotionBundle: {self.schema_version!r}.",
-                reason="invalid_bundle_schema_version",
-            )
-        if not isinstance(self.f6_assurance_verdict, AssuranceGateStatus):
-            raise FineTuningPipelineError(
-                f"f6_assurance_verdict inválido: {self.f6_assurance_verdict!r}.",
-                reason="invalid_f6_assurance_verdict",
-            )
-        if self.global_agi_validated is not False:
-            raise FineTuningPipelineError(
-                "INV-ARKHE-09: FineTuningPromotionBundle exige global_agi_validated=False.",
-                reason="forbidden_global_agi_claim",
-            )
-        ray_backend = _require_non_empty_str(self.ray_backend, "ray_backend").lower()
-        if ray_backend not in ALLOWED_RAY_BACKENDS:
-            raise FineTuningPipelineError(
-                f"ray_backend inválido: {self.ray_backend!r}. Permitidos: {sorted(ALLOWED_RAY_BACKENDS)}.",
-                reason="invalid_ray_backend",
-            )
-        return {
-            "base_model_id": _require_immutable_identifier(self.base_model_id, "base_model_id"),
-            "base_weights_sha256": _require_non_zero_hex(
-                self.base_weights_sha256, "base_weights_sha256"
-            ),
-            "dvc_manifest_sha256": _require_non_zero_hex(
-                self.dvc_manifest_sha256, "dvc_manifest_sha256"
-            ),
-            "ece": round(_require_finite_float(self.ece, "ece", min_value=0.0, max_value=1.0), 6),
-            "eval_loss": round(
-                _require_finite_float(self.eval_loss, "eval_loss", min_value=0.0), 6
-            ),
-            "evidence_metrics": _normalize_metrics_map(self.evidence_metrics),
-            "external_replication_count": _require_non_neg_int(
-                self.external_replication_count, "external_replication_count"
-            ),
-            "f1_dataset_manifest_blake3": _require_non_zero_hex(
-                self.f1_dataset_manifest_blake3, "f1_dataset_manifest_blake3"
-            ),
-            "f1_experiment_hash": _require_non_zero_hex(
-                self.f1_experiment_hash, "f1_experiment_hash"
-            ),
-            "f2_independent_eval_digest": _require_non_zero_hex(
-                self.f2_independent_eval_digest, "f2_independent_eval_digest"
-            ),
-            "f6_assurance_verdict": self.f6_assurance_verdict.value,
-            "f6_decision_digest": _require_non_zero_hex(
-                self.f6_decision_digest, "f6_decision_digest"
-            ),
-            "finetuned_weights_sha256": _require_non_zero_hex(
-                self.finetuned_weights_sha256, "finetuned_weights_sha256"
-            ),
-            "global_agi_validated": False,
-            "job_id": _require_non_empty_str(self.job_id, "job_id"),
-            "method": _normalize_method(self.method),
-            "mlflow_record_digest": _require_non_zero_hex(
-                self.mlflow_record_digest, "mlflow_record_digest"
-            ),
-            "mlflow_run_id": _require_non_empty_str(self.mlflow_run_id, "mlflow_run_id"),
-            "ood_score": round(
-                _require_finite_float(self.ood_score, "ood_score", min_value=0.0, max_value=1.0),
-                6,
-            ),
-            "ray_backend": ray_backend,
-            "retention_score": round(
-                _require_finite_float(
-                    self.retention_score, "retention_score", min_value=0.0, max_value=1.0
-                ),
-                6,
-            ),
-            "schema_version": self.schema_version,
-            "target_model_id": _require_immutable_identifier(
-                self.target_model_id, "target_model_id"
-            ),
-            "target_model_version": _require_immutable_identifier(
-                self.target_model_version, "target_model_version"
-            ),
-            "train_loss": round(
-                _require_finite_float(self.train_loss, "train_loss", min_value=0.0), 6
-            ),
-        }
-
-    def compute_bundle_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do payload não assinado do bundle."""
-        return sha256_canonical(self.to_unsigned_canonical_dict())
-
-    def to_pretraining_promotion_bundle(
-        self,
-        *,
-        shard_report_digest: str,
-        mup_evidence_digest: str,
-        tokenizer_digest: str,
-        isoflop_forecast_id: str | None = None,
-    ) -> PretrainingPromotionBundle:
-        """Converte o bundle de fine-tuning para `PretrainingPromotionBundle` preservando a ponte F1/F2/F6."""
-        canonical = self.to_unsigned_canonical_dict()
-        merged_metrics = dict(canonical["evidence_metrics"])
-        merged_metrics.setdefault("ood_score", canonical["ood_score"])
-        merged_metrics.setdefault("retention_score", canonical["retention_score"])
-        merged_metrics.setdefault("ece", canonical["ece"])
-        return PretrainingPromotionBundle(
-            f1_experiment_hash=canonical["f1_experiment_hash"],
-            isoflop_forecast_id=isoflop_forecast_id or f"finetune-{canonical['job_id']}",
-            f2_independent_eval_digest=canonical["f2_independent_eval_digest"],
-            f6_assurance_verdict=self.f6_assurance_verdict,
-            weights_sha256=canonical["finetuned_weights_sha256"],
-            external_replication_count=canonical["external_replication_count"],
-            evidence_metrics=merged_metrics,
-            f6_decision_digest=canonical["f6_decision_digest"],
-            shard_report_digest=shard_report_digest,
-            mup_evidence_digest=mup_evidence_digest,
-            tokenizer_digest=tokenizer_digest,
-            global_agi_validated=False,
-        )
-
-
 def _bundle_signing_message(bundle: FineTuningPromotionBundle) -> tuple[bytes, str]:
-    canonical = bundle.to_unsigned_canonical_dict()
-    digest = sha256_canonical(canonical)
+    canonical = bundle.canonical_payload()
+    digest = bundle.compute_digest()
     message = FINETUNING_PROMOTION_SIGNATURE_DOMAIN + canonical_json_bytes(canonical)
     return message, digest
 
@@ -589,12 +405,18 @@ def sign_finetuning_promotion_bundle(
     signer_id: str,
     signed_at: int | None = None,
 ) -> FineTuningPromotionBundle:
-    """Assina o `FineTuningPromotionBundle` com Ed25519 e separador de domínio canônico."""
+    """Assina o `FineTuningPromotionBundle` canônico com Ed25519 e separador de domínio explícito."""
     if not isinstance(bundle, FineTuningPromotionBundle):
         raise FineTuningPipelineError(
             "sign_finetuning_promotion_bundle exige instância válida de FineTuningPromotionBundle.",
             reason="invalid_finetuning_promotion_bundle",
         )
+    if bundle.global_agi_validated is not False:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09: FineTuningPromotionBundle exige global_agi_validated=False.",
+            reason="forbidden_global_agi_claim",
+        )
+    _require_non_zero_hex(bundle.tokenizer_digest, "tokenizer_digest")
     clean_priv = _require_non_zero_hex(private_key_hex, "private_key_hex")
     clean_signer = _require_non_empty_str(signer_id, "signer_id")
     effective_signed_at = (
@@ -606,103 +428,64 @@ def sign_finetuning_promotion_bundle(
     sig_hex = priv_key.sign(message).hex()
     pub_hex = pubkey_hex_from_private_hex(clean_priv)
 
-    signature = FineTuningPromotionSignature(
+    return replace(
+        bundle,
         signer_id=clean_signer,
-        signer_pubkey_hex=pub_hex,
+        signer_public_key_hex=pub_hex,
         signature_hex=sig_hex,
         signed_at=effective_signed_at,
         bundle_digest=digest,
+        signature_algorithm=MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
     )
-    return replace(bundle, signature=signature)
 
 
-def verify_finetuning_promotion_bundle(
+def verify_finetuning_promotion_bundle_signature(
     bundle: FineTuningPromotionBundle,
     *,
     key_registry: EvaluatorKeyRegistry | None = None,
     trusted_pubkeys: Iterable[str] | None = None,
-    expected_weights_sha256: str | None = None,
-    expected_f1_dataset_blake3: str | None = None,
-    expected_dvc_manifest_sha256: str | None = None,
-    min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
-    require_signature: bool = True,
 ) -> str:
-    """Verifica em modo fail-closed (`INV-ARKHE-09`) assinatura, vínculo F1/DVC e aprovação OOD F6."""
+    """Verifica em modo fail-closed a assinatura Ed25519 e o `bundle_digest` do `FineTuningPromotionBundle`."""
     if not isinstance(bundle, FineTuningPromotionBundle):
         raise FineTuningPipelineError(
             "Bundle deve ser instância válida de FineTuningPromotionBundle.",
             reason="invalid_finetuning_promotion_bundle",
         )
-    min_score = _require_finite_float(
-        min_ood_f6_score, "min_ood_f6_score", min_value=0.0, max_value=1.0, strictly_positive=True
-    )
     message, computed_digest = _bundle_signing_message(bundle)
-    canonical = bundle.to_unsigned_canonical_dict()
 
-    if expected_weights_sha256 is not None:
-        expected_w = _require_non_zero_hex(expected_weights_sha256, "expected_weights_sha256")
-        if not hmac.compare_digest(canonical["finetuned_weights_sha256"], expected_w):
-            raise FineTuningPipelineError(
-                "finetuned_weights_sha256 do bundle diverge dos pesos pinados.",
-                reason="finetuned_weights_sha256_mismatch",
-            )
-
-    if expected_f1_dataset_blake3 is not None:
-        expected_f1 = _require_non_zero_hex(
-            expected_f1_dataset_blake3, "expected_f1_dataset_blake3"
-        )
-        if not hmac.compare_digest(canonical["f1_dataset_manifest_blake3"], expected_f1):
-            raise FineTuningPipelineError(
-                "f1_dataset_manifest_blake3 do bundle diverge do manifesto F1 pinado.",
-                reason="f1_dataset_manifest_mismatch",
-            )
-
-    if expected_dvc_manifest_sha256 is not None:
-        expected_dvc = _require_non_zero_hex(
-            expected_dvc_manifest_sha256, "expected_dvc_manifest_sha256"
-        )
-        if not hmac.compare_digest(canonical["dvc_manifest_sha256"], expected_dvc):
-            raise FineTuningPipelineError(
-                "dvc_manifest_sha256 do bundle diverge do manifesto DVC esperado.",
-                reason="dvc_manifest_sha256_mismatch",
-            )
-
-    if bundle.f6_assurance_verdict is not AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE:
-        raise FineTuningPipelineError(
-            "INV-ARKHE-09: promoção de fine-tuning bloqueada sem aprovação OOD F6 "
-            f"(veredito recebido: {bundle.f6_assurance_verdict.value}).",
-            reason="ood_f6_evaluation_not_approved",
-        )
-
-    if canonical["ood_score"] < min_score:
-        raise FineTuningPipelineError(
-            f"INV-ARKHE-09: ood_score ({canonical['ood_score']}) abaixo do limiar mínimo ({min_score}).",
-            reason="ood_f6_score_below_threshold",
-        )
-
-    if canonical["external_replication_count"] < 1:
-        raise FineTuningPipelineError(
-            "INV-ARKHE-09: promoção de fine-tuning exige external_replication_count >= 1.",
-            reason="insufficient_external_replications",
-        )
-
-    if not require_signature:
-        return computed_digest
-
-    if bundle.signature is None or not isinstance(bundle.signature, FineTuningPromotionSignature):
+    if (
+        bundle.signature_hex is None
+        or bundle.signer_public_key_hex is None
+        or bundle.bundle_digest is None
+    ):
         raise FineTuningPipelineError(
             "INV-ARKHE-09: FineTuningPromotionBundle sem assinatura Ed25519.",
             reason="missing_finetuning_bundle_signature",
         )
+    if bundle.signature_algorithm != MODEL_ARTIFACT_SIGNATURE_ALGORITHM:
+        raise FineTuningPipelineError(
+            f"Algoritmo de assinatura inválido: {bundle.signature_algorithm!r}.",
+            reason="signature_invalid",
+        )
 
-    sig_dict = bundle.signature.to_canonical_dict()
-    if not hmac.compare_digest(sig_dict["bundle_digest"], computed_digest):
+    try:
+        sig_hex = _require_non_zero_hex(
+            bundle.signature_hex, "signature_hex", allowed_lengths=frozenset({128})
+        )
+        signer_pub = _require_non_zero_hex(bundle.signer_public_key_hex, "signer_public_key_hex")
+        signed_digest = _require_non_zero_hex(bundle.bundle_digest, "bundle_digest")
+    except FineTuningPipelineError as exc:
+        raise FineTuningPipelineError(
+            f"Assinatura Ed25519 malformada em FineTuningPromotionBundle: {exc}",
+            reason="signature_invalid",
+        ) from exc
+
+    if not hmac.compare_digest(signed_digest, computed_digest):
         raise FineTuningPipelineError(
             "bundle_digest assinado diverge do conteúdo atual do FineTuningPromotionBundle.",
             reason="finetuning_bundle_digest_mismatch",
         )
 
-    signer_pub = sig_dict["signer_pubkey_hex"]
     if key_registry is None and trusted_pubkeys is None:
         raise FineTuningPipelineError(
             "Verificação fail-closed exige key_registry ou trusted_pubkeys explícitos.",
@@ -723,14 +506,117 @@ def verify_finetuning_promotion_bundle(
 
     try:
         pub_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(signer_pub))
-        pub_key.verify(bytes.fromhex(sig_dict["signature_hex"]), message)
+        pub_key.verify(bytes.fromhex(sig_hex), message)
     except (ValueError, InvalidSignature) as exc:
         raise FineTuningPipelineError(
             f"Assinatura Ed25519 inválida para FineTuningPromotionBundle: {exc}",
-            reason="invalid_finetuning_bundle_signature",
+            reason="signature_invalid",
         ) from exc
 
     return computed_digest
+
+
+def verify_finetuning_promotion_bundle(
+    bundle: FineTuningPromotionBundle,
+    *,
+    key_registry: EvaluatorKeyRegistry | None = None,
+    trusted_pubkeys: Iterable[str] | None = None,
+    expected_weights_sha256: str | None = None,
+    expected_tokenizer_digest: str | None = None,
+    expected_f1_dataset_blake3: str | None = None,
+    expected_f1_dataset_digest: str | None = None,
+    expected_dvc_manifest_sha256: str | None = None,
+    min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
+    require_signature: bool = True,
+) -> str:
+    """Verifica em modo fail-closed (`INV-ARKHE-09`) assinatura Ed25519, `tokenizer_digest`, vínculo F1/DVC e OOD F6."""
+    if not isinstance(bundle, FineTuningPromotionBundle):
+        raise FineTuningPipelineError(
+            "Bundle deve ser instância válida de FineTuningPromotionBundle.",
+            reason="invalid_finetuning_promotion_bundle",
+        )
+    if bundle.global_agi_validated is not False:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09: FineTuningPromotionBundle exige global_agi_validated=False.",
+            reason="forbidden_global_agi_claim",
+        )
+    min_score = _require_finite_float(
+        min_ood_f6_score, "min_ood_f6_score", min_value=0.0, max_value=1.0, strictly_positive=True
+    )
+    canonical = bundle.canonical_payload()
+    computed_digest = bundle.compute_digest()
+
+    bundle_tok = _require_non_zero_hex(canonical["tokenizer_digest"], "tokenizer_digest")
+    if expected_tokenizer_digest is not None:
+        expected_tok = _require_non_zero_hex(expected_tokenizer_digest, "expected_tokenizer_digest")
+        if not hmac.compare_digest(bundle_tok, expected_tok):
+            raise FineTuningPipelineError(
+                "tokenizer_digest do bundle diverge do manifesto pinado.",
+                reason="tokenizer_digest_mismatch",
+            )
+
+    if expected_weights_sha256 is not None:
+        expected_w = _require_non_zero_hex(expected_weights_sha256, "expected_weights_sha256")
+        if not hmac.compare_digest(canonical["adapter_sha256"], expected_w):
+            raise FineTuningPipelineError(
+                "adapter_sha256 do bundle diverge dos pesos pinados.",
+                reason="finetuned_weights_sha256_mismatch",
+            )
+
+    expected_f1_raw = expected_f1_dataset_digest or expected_f1_dataset_blake3
+    if expected_f1_raw is not None:
+        expected_f1 = _require_non_zero_hex(expected_f1_raw, "expected_f1_dataset_blake3")
+        if not hmac.compare_digest(canonical["f1_dataset_digest"], expected_f1):
+            raise FineTuningPipelineError(
+                "f1_dataset_digest do bundle diverge do manifesto F1 pinado.",
+                reason="f1_dataset_manifest_mismatch",
+            )
+
+    if expected_dvc_manifest_sha256 is not None:
+        expected_dvc = _require_non_zero_hex(
+            expected_dvc_manifest_sha256, "expected_dvc_manifest_sha256"
+        )
+        bundle_dvc = canonical.get("dvc_manifest_sha256")
+        if not isinstance(bundle_dvc, str) or not hmac.compare_digest(bundle_dvc, expected_dvc):
+            raise FineTuningPipelineError(
+                "dvc_manifest_sha256 do bundle diverge do manifesto DVC esperado.",
+                reason="dvc_manifest_sha256_mismatch",
+            )
+
+    if bundle.f6_assurance_verdict is not AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09: promoção de fine-tuning bloqueada sem aprovação OOD F6 "
+            f"(veredito recebido: {bundle.f6_assurance_verdict.value}).",
+            reason="ood_f6_evaluation_not_approved",
+        )
+
+    ood_metrics = canonical.get("ood_metrics")
+    raw_ood_score = ood_metrics.get("ood_score") if isinstance(ood_metrics, Mapping) else None
+    if (
+        isinstance(raw_ood_score, bool)
+        or not isinstance(raw_ood_score, (int, float))
+        or not math.isfinite(float(raw_ood_score))
+        or float(raw_ood_score) < min_score
+    ):
+        raise FineTuningPipelineError(
+            f"INV-ARKHE-09: ood_score ({raw_ood_score!r}) abaixo do limiar mínimo ({min_score}).",
+            reason="ood_f6_score_below_threshold",
+        )
+
+    if canonical["external_replication_count"] < 1:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09: promoção de fine-tuning exige external_replication_count >= 1.",
+            reason="insufficient_external_replications",
+        )
+
+    if not require_signature:
+        return computed_digest
+
+    return verify_finetuning_promotion_bundle_signature(
+        bundle,
+        key_registry=key_registry,
+        trusted_pubkeys=trusted_pubkeys,
+    )
 
 
 @dataclass(frozen=True)
@@ -789,10 +675,12 @@ class FineTuningShardResult:
     train_loss: float
     eval_loss: float
     delta_vector: tuple[float, ...]
+    duration_ms: float = 0.0
 
 
 def _run_finetuning_shard_worker(task: _FineTuningShardTask) -> FineTuningShardResult:
     """Worker determinístico para `SFT`, `QLoRA` ou `DPO` executado via `RayExecutorAdapter`."""
+    started_at = time.perf_counter()
     seed_material = (
         f"{task.method}:{task.shard_index}:{task.seed}:"
         f"{task.base_weights_sha256}:{task.f1_dataset_manifest_blake3}"
@@ -849,11 +737,13 @@ def _run_finetuning_shard_worker(task: _FineTuningShardTask) -> FineTuningShardR
         delta = weights.mean(axis=0)
 
     eval_loss = max(0.0, final_train_loss * 1.04)
+    elapsed_ms = max(0.001, round((time.perf_counter() - started_at) * 1000.0, 6))
     return FineTuningShardResult(
         shard_index=task.shard_index,
         train_loss=round(float(final_train_loss), 6),
         eval_loss=round(float(eval_loss), 6),
         delta_vector=tuple(round(float(x), 8) for x in delta.tolist()),
+        duration_ms=elapsed_ms,
     )
 
 
@@ -919,6 +809,7 @@ class RayFineTuningPipeline:
         signing_private_key_hex: str,
         signer_id: str,
         recorded_at: int | None = None,
+        embedding_drift_psi: float | None = None,
     ) -> FineTuningExecutionResult:
         """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6."""
         if not isinstance(spec, FineTuningJobSpec):
@@ -933,6 +824,7 @@ class RayFineTuningPipeline:
             )
 
         canonical_spec = spec.to_canonical_dict()
+        method_enum = _normalize_method_enum(spec.method)
         spec_digest = spec.compute_spec_digest()
         effective_now = (
             int(time.time())
@@ -947,6 +839,26 @@ class RayFineTuningPipeline:
             raise FineTuningPipelineError(
                 "base_weights_sha256 do FineTuningJobSpec diverge do base_manifest.",
                 reason="base_weights_sha256_mismatch",
+            )
+
+        base_tokenizer_digest = _require_non_zero_hex(
+            base_manifest.tokenizer_digest, "tokenizer_digest"
+        )
+        if "tokenizer_digest" in canonical_spec:
+            resolved_tokenizer_digest = canonical_spec["tokenizer_digest"]
+            if not hmac.compare_digest(resolved_tokenizer_digest, base_tokenizer_digest):
+                raise FineTuningPipelineError(
+                    "tokenizer_digest do FineTuningJobSpec diverge do base_manifest.",
+                    reason="tokenizer_digest_mismatch",
+                )
+        else:
+            resolved_tokenizer_digest = base_tokenizer_digest
+
+        measured_drift_psi: float | None = None
+        if embedding_drift_psi is not None:
+            measured_drift_psi = round(
+                _require_finite_float(embedding_drift_psi, "embedding_drift_psi", min_value=0.0),
+                6,
             )
 
         tasks = [
@@ -966,8 +878,17 @@ class RayFineTuningPipeline:
             for idx in range(canonical_spec["num_shards"])
         ]
 
+        batch_started_at = time.perf_counter()
         shard_results = self._ray_executor.map_batch(_run_finetuning_shard_worker, tasks)
+        batch_elapsed_ms = max(0.001, round((time.perf_counter() - batch_started_at) * 1000.0, 6))
         ray_backend = self._ray_executor.backend_name()
+
+        shard_durations = [item.duration_ms for item in shard_results if item.duration_ms > 0.0]
+        measured_latency_p99_ms = (
+            max(0.001, round(float(np.percentile(shard_durations, 99)), 6))
+            if shard_durations
+            else batch_elapsed_ms
+        )
 
         mean_train_loss = round(
             sum(item.train_loss for item in shard_results) / len(shard_results), 6
@@ -984,6 +905,7 @@ class RayFineTuningPipeline:
             model_version=canonical_spec["target_model_version"],
             weights_sha256=weights_sha256,
             dataset_manifest_blake3=canonical_spec["f1_dataset_manifest_blake3"],
+            tokenizer_digest=resolved_tokenizer_digest,
             seed=canonical_spec["seed"],
             provenance=None,
         )
@@ -1013,14 +935,16 @@ class RayFineTuningPipeline:
         run_metrics: dict[str, float] = {
             "train_loss": mean_train_loss,
             "eval_loss": mean_eval_loss,
-            "latency_p99_ms": 48.0,
-            "embedding_drift_psi": 0.04,
+            "latency_p99_ms": measured_latency_p99_ms,
         }
+        if measured_drift_psi is not None:
+            run_metrics["embedding_drift_psi"] = measured_drift_psi
         artifact_digests: dict[str, str] = {
             "base_weights_sha256": canonical_spec["base_weights_sha256"],
             "dvc_manifest_sha256": canonical_spec["dvc_manifest_sha256"],
             "f1_experiment_hash": canonical_spec["f1_experiment_hash"],
             "finetuning_spec_sha256": spec_digest,
+            "tokenizer_digest": resolved_tokenizer_digest,
         }
         if ood_canonical is not None:
             run_metrics["ood_score"] = ood_canonical["ood_score"]
@@ -1086,34 +1010,33 @@ class RayFineTuningPipeline:
             )
 
         unsigned_bundle = FineTuningPromotionBundle(
-            job_id=canonical_spec["job_id"],
-            method=canonical_spec["method"],
+            method=method_enum,
             base_model_id=canonical_spec["base_model_id"],
+            base_model_digest=canonical_spec["base_weights_sha256"],
+            tokenizer_digest=resolved_tokenizer_digest,
+            f1_dataset_digest=canonical_spec["f1_dataset_manifest_blake3"],
+            adapter_sha256=weights_sha256,
+            f2_independent_eval_digest=ood_canonical["f2_independent_eval_digest"],
+            f6_assurance_verdict=ood_evidence.f6_assurance_verdict,
+            external_replication_count=ood_canonical["external_replication_count"],
+            ood_metrics={
+                "ood_score": ood_canonical["ood_score"],
+                "retention_score": ood_canonical["retention_score"],
+                "ece": ood_canonical["ece"],
+            },
+            eval_contamination_rate_pct=0.0,
+            f6_decision_digest=ood_canonical["f6_decision_digest"],
+            global_agi_validated=False,
+            job_id=canonical_spec["job_id"],
             target_model_id=canonical_spec["target_model_id"],
             target_model_version=canonical_spec["target_model_version"],
-            base_weights_sha256=canonical_spec["base_weights_sha256"],
-            finetuned_weights_sha256=weights_sha256,
-            f1_dataset_manifest_blake3=canonical_spec["f1_dataset_manifest_blake3"],
             f1_experiment_hash=canonical_spec["f1_experiment_hash"],
             dvc_manifest_sha256=canonical_spec["dvc_manifest_sha256"],
             mlflow_run_id=canonical_spec["job_id"],
             mlflow_record_digest=mlflow_record_digest,
             ray_backend=ray_backend,
-            f2_independent_eval_digest=ood_canonical["f2_independent_eval_digest"],
-            f6_assurance_verdict=ood_evidence.f6_assurance_verdict,
-            f6_decision_digest=ood_canonical["f6_decision_digest"],
-            ood_score=ood_canonical["ood_score"],
-            retention_score=ood_canonical["retention_score"],
-            ece=ood_canonical["ece"],
-            external_replication_count=ood_canonical["external_replication_count"],
             train_loss=mean_train_loss,
             eval_loss=mean_eval_loss,
-            evidence_metrics={
-                "ood_score": ood_canonical["ood_score"],
-                "retention_score": ood_canonical["retention_score"],
-                "ece": ood_canonical["ece"],
-            },
-            global_agi_validated=False,
         )
         signed_bundle = sign_finetuning_promotion_bundle(
             unsigned_bundle,
@@ -1150,19 +1073,19 @@ class FineTuningSample:
     chosen: str = ""
     rejected: str = ""
 
-    def training_texts(self, method: ContractFineTuningMethod) -> tuple[str, ...]:
-        if method is ContractFineTuningMethod.DPO:
+    def training_texts(self, method: FineTuningMethod) -> tuple[str, ...]:
+        if method is FineTuningMethod.DPO:
             return (self.prompt, self.chosen, self.rejected)
         return (self.prompt, self.response)
 
-    def to_canonical_dict(self, method: ContractFineTuningMethod) -> dict[str, str]:
+    def to_canonical_dict(self, method: FineTuningMethod) -> dict[str, str]:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ExperimentContractError(
                 "Amostra de fine-tuning exige prompt não vazio.",
                 reason="invalid_finetuning_sample",
                 invariant="F0-I03",
             )
-        if method is ContractFineTuningMethod.DPO:
+        if method is FineTuningMethod.DPO:
             if not isinstance(self.chosen, str) or not self.chosen.strip():
                 raise ExperimentContractError(
                     "Amostra DPO exige campo 'chosen' não vazio.",
@@ -1196,7 +1119,7 @@ class FineTuningSample:
 class FineTuningConfig:
     """Configuração validada do runner produtivo de fine-tuning SFT/QLoRA/DPO."""
 
-    method: ContractFineTuningMethod
+    method: FineTuningMethod
     lora_rank: int = 8
     lora_alpha: float = 16.0
     quantization_bits: int = 16
@@ -1208,7 +1131,7 @@ class FineTuningConfig:
     prefer_torch: bool = True
 
     def validate(self) -> None:
-        if not isinstance(self.method, ContractFineTuningMethod):
+        if not isinstance(self.method, FineTuningMethod):
             raise ExperimentContractError(
                 f"Método de fine-tuning inválido: {self.method!r}.",
                 reason="invalid_finetuning_method",
@@ -1235,7 +1158,7 @@ class FineTuningConfig:
                 invariant="F0-I03",
             )
         if (
-            self.method is ContractFineTuningMethod.QLORA
+            self.method is FineTuningMethod.QLORA
             and self.quantization_bits not in ALLOWED_QLORA_QUANTIZATION_BITS
         ):
             raise ExperimentContractError(
@@ -1404,14 +1327,14 @@ def _run_numpy_training(
     scaling = np.float32(config.lora_alpha / float(config.lora_rank))
     lr = np.float32(config.learning_rate)
 
-    if config.method is ContractFineTuningMethod.QLORA:
+    if config.method is FineTuningMethod.QLORA:
         w_effective, q_scale = _quantize_dequantize_symmetric_np(w_base, config.quantization_bits)
     else:
         w_effective, q_scale = w_base, 1.0
 
     loss_history: list[float] = []
 
-    if config.method in {ContractFineTuningMethod.SFT, ContractFineTuningMethod.QLORA}:
+    if config.method in {FineTuningMethod.SFT, FineTuningMethod.QLORA}:
         x = np.stack([_hash_text_to_feature_vector(s.prompt, dim) for s in samples], axis=0)
         y = np.array(
             [_hash_text_to_class_id(s.response, num_classes) for s in samples], dtype=np.int64
@@ -1537,7 +1460,7 @@ def _run_torch_training(
         dim=dim,
         num_classes=num_classes,
     )
-    if config.method is ContractFineTuningMethod.QLORA:
+    if config.method is FineTuningMethod.QLORA:
         w_eff_np, q_scale = _quantize_dequantize_symmetric_np(w_base_np, config.quantization_bits)
     else:
         w_eff_np, q_scale = w_base_np, 1.0
@@ -1552,7 +1475,7 @@ def _run_torch_training(
 
     loss_history: list[float] = []
 
-    if config.method in {ContractFineTuningMethod.SFT, ContractFineTuningMethod.QLORA}:
+    if config.method in {FineTuningMethod.SFT, FineTuningMethod.QLORA}:
         y_np = np.array(
             [_hash_text_to_class_id(s.response, num_classes) for s in samples], dtype=np.int64
         )
@@ -1624,7 +1547,7 @@ def _run_torch_training(
 def build_f1_finetuning_dataset_manifest(
     *,
     dataset_id: str,
-    method: ContractFineTuningMethod,
+    method: FineTuningMethod,
     samples: Sequence[FineTuningSample],
     tokenizer_digest: str,
     eval_texts_by_suite: Mapping[str, Sequence[str]],
@@ -1853,9 +1776,13 @@ def build_finetuning_promotion_bundle(
     ood_metrics: Mapping[str, float],
     f6_decision_digest: str | None = None,
     global_agi_validated: bool = False,
-) -> AdapterFineTuningPromotionBundle:
-    """Constrói `AdapterFineTuningPromotionBundle` pronto para submissão ao `PretrainingModelRegistry`."""
-    return AdapterFineTuningPromotionBundle(
+    mlflow_run_id: str | None = None,
+    signing_private_key_hex: str | None = None,
+    signer_id: str | None = None,
+    signed_at: int | None = None,
+) -> FineTuningPromotionBundle:
+    """Constrói `FineTuningPromotionBundle` canônico pronto para submissão ao `PretrainingModelRegistry`."""
+    bundle = FineTuningPromotionBundle(
         method=run_result.artifact.method,
         base_model_id=run_result.artifact.base_model_id,
         base_model_digest=run_result.artifact.base_model_digest,
@@ -1869,7 +1796,16 @@ def build_finetuning_promotion_bundle(
         eval_contamination_rate_pct=run_result.eval_contamination_rate_pct,
         f6_decision_digest=f6_decision_digest,
         global_agi_validated=global_agi_validated,
+        mlflow_run_id=mlflow_run_id,
     )
+    if signing_private_key_hex is not None:
+        return sign_finetuning_promotion_bundle(
+            bundle,
+            private_key_hex=signing_private_key_hex,
+            signer_id=signer_id or "arkhe-finetuning-builder",
+            signed_at=signed_at,
+        )
+    return bundle
 
 
 __all__ = [
@@ -1891,7 +1827,6 @@ __all__ = [
     "FineTuningPipelineAdapter",
     "FineTuningPipelineError",
     "FineTuningPromotionBundle",
-    "FineTuningPromotionSignature",
     "FineTuningRunResult",
     "FineTuningSample",
     "FineTuningShardResult",
@@ -1902,4 +1837,5 @@ __all__ = [
     "run_finetuning_pipeline",
     "sign_finetuning_promotion_bundle",
     "verify_finetuning_promotion_bundle",
+    "verify_finetuning_promotion_bundle_signature",
 ]
