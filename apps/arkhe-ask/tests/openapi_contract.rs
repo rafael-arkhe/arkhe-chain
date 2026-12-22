@@ -18,7 +18,12 @@ struct FailingStore;
 
 #[async_trait]
 impl ChunkStore for FailingStore {
-    async fn search(&self, _tenant_id: &str, _query: &str) -> Result<Vec<StoredChunk>, String> {
+    async fn retrieve(
+        &self,
+        _tenant_id: &str,
+        _query: &str,
+        _k: usize,
+    ) -> Result<Vec<StoredChunk>, String> {
         Err(
             "sqlx::Error(Database): relation secret_chunks_table password=supersecret_db_pass"
                 .into(),

@@ -2656,12 +2656,20 @@ fn assert_response_matches_openapi(
     status: &str,
     payload: &Value,
 ) {
-    let schema = doc["paths"][path][method]["responses"][status]["content"]["application/json"]
-        ["schema"]
-        .clone();
+    let content = &doc["paths"][path][method]["responses"][status]["content"];
+    let media_type = if status.starts_with('4') || status.starts_with('5') {
+        if content.get("application/problem+json").is_some() {
+            "application/problem+json"
+        } else {
+            "application/json"
+        }
+    } else {
+        "application/json"
+    };
+    let schema = content[media_type]["schema"].clone();
     assert!(
         !schema.is_null(),
-        "missing OpenAPI response schema for {method} {path} ({status})"
+        "missing OpenAPI response schema for {method} {path} ({status}) [{media_type}]"
     );
     if let Err(err) = validate_value_against_schema(
         doc,
