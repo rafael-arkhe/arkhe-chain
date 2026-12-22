@@ -19,12 +19,15 @@ Acopla os contratos canônicos da camada F1–F6 (`experiment_contract.py` e
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from arkhe_runtime.eval_receipt import verify_exact_digest
 from arkhe_runtime.experiment_contract import ArtifactKind, ExperimentContractError
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 
@@ -38,6 +41,39 @@ RULE_OUTPUT_CLASSIFIER_ERROR = "output_classifier_error"
 
 #: Limite máximo de contexto FIPS 204 em `arkhe-pqc-core` (`MAX_FIPS204_CONTEXT_LEN`).
 MAX_FIPS204_CONTEXT_LEN = 255
+
+#: Comprimentos canônicos de assinatura (em bytes) definidos em `arkhe-pqc-core`.
+ED25519_SIG_LEN = 64
+ML_DSA_VALID_SIG_LENS: frozenset[int] = frozenset({2420, 3309, 4627})
+SLH_DSA_MIN_SIG_LEN = 7856
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CLASSICAL_ALGORITHM_TOKENS: tuple[str, ...] = (
+    "ed25519",
+    "classical",
+    "ecdsa",
+    "secp256",
+    "rsa",
+)
+
+
+def _is_valid_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
+
+
+def _file_sha256_hex(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _decode_hex_bytes(value: str) -> bytes | None:
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        return None
 
 
 class EvidenceState(str, Enum):
@@ -208,7 +244,145 @@ class RetrievedMemoryTaintGuard:
 
     def evaluate(self, record: RetrievedMemoryRecord) -> TaintGuardResult:
         """Avalia um registro de memória recuperada em modo fail-closed (`SS-I17`)."""
-        raise NotImplementedError("Implementação pendente para o Commit 2.")
+        parsed_taint = TaintLevel.parse(record.taint_level)
+        if parsed_taint is None:
+            return TaintGuardResult(
+                allowed=False,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                reason="FAIL_CLOSED: campo taint_level ausente ou desconhecido na memória recuperada",
+                matched_rules=("missing_or_invalid_taint_level",),
+            )
+
+        parsed_origin: TaintLevel | None = None
+        if record.origin_taint is not None:
+            parsed_origin = TaintLevel.parse(record.origin_taint)
+            if parsed_origin is None:
+                return TaintGuardResult(
+                    allowed=False,
+                    memory_id=record.memory_id,
+                    propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                    reason="FAIL_CLOSED: campo origin_taint desconhecido na memória recuperada",
+                    matched_rules=("invalid_origin_taint",),
+                )
+
+        # Invariante arkhe#797: external_untrusted nunca pode ser promovido a trusted.
+        if parsed_taint is TaintLevel.TRUSTED:
+            if parsed_origin is not None and parsed_origin is not TaintLevel.TRUSTED:
+                return TaintGuardResult(
+                    allowed=False,
+                    memory_id=record.memory_id,
+                    propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                    reason=(
+                        "FAIL_CLOSED: promoção proibida de origem não confiável "
+                        "para TaintLevel.TRUSTED (TM-16/TM-17)"
+                    ),
+                    matched_rules=("taint_promotion_forbidden",),
+                )
+            if record.source_kind != "internal_trusted" and parsed_origin is not TaintLevel.TRUSTED:
+                return TaintGuardResult(
+                    allowed=False,
+                    memory_id=record.memory_id,
+                    propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                    reason=(
+                        "FAIL_CLOSED: memória recuperada não pode declarar TRUSTED "
+                        "sem proveniência interna confiável"
+                    ),
+                    matched_rules=("unverified_trusted_memory",),
+                )
+            return TaintGuardResult(
+                allowed=True,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.TRUSTED,
+                reason="approved_internal_trusted_memory",
+            )
+
+        # Memória ainda marcada como external_untrusted não concluiu sanitização de fronteira.
+        if parsed_taint is TaintLevel.EXTERNAL_UNTRUSTED:
+            return TaintGuardResult(
+                allowed=False,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                reason=(
+                    "FAIL_CLOSED: memória recuperada com taint external_untrusted "
+                    "bloqueada sem sanitização de fronteira (TM-16/TM-17)"
+                ),
+                matched_rules=("unsanitized_external_memory",),
+            )
+
+        # TaintLevel.SANITIZED exige atestação de sanitização, isolamento de canal e OutputPolicyProxy.
+        if not record.sanitized or not (record.sanitizer_id and record.sanitizer_id.strip()):
+            return TaintGuardResult(
+                allowed=False,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                reason=(
+                    "FAIL_CLOSED: memória marcada como sanitized sem recibo explícito "
+                    "de sanitizador (sanitizer_id)"
+                ),
+                matched_rules=("missing_sanitization_attestation",),
+            )
+
+        if self._require_isolation_boundary and not record.isolated_as_untrusted_data:
+            return TaintGuardResult(
+                allowed=False,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                reason=(
+                    "FAIL_CLOSED: memória recuperada sem isolamento explícito como "
+                    "canal de dados não confiáveis (TM-16/TM-17)"
+                ),
+                matched_rules=("missing_untrusted_data_isolation",),
+            )
+
+        if self._output_policy_proxy is None:
+            return TaintGuardResult(
+                allowed=False,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                reason=(
+                    "FAIL_CLOSED: nenhum OutputPolicyProxy configurado para inspecionar "
+                    "memória recuperada (arkhe#796)"
+                ),
+                matched_rules=(RULE_OUTPUT_CLASSIFIER_ERROR,),
+            )
+
+        try:
+            verdict = self._output_policy_proxy.inspect(record.content)
+        except Exception as exc:
+            return TaintGuardResult(
+                allowed=False,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                reason=f"FAIL_CLOSED: erro no OutputPolicyProxy ao inspecionar memória: {exc}",
+                matched_rules=(RULE_OUTPUT_CLASSIFIER_ERROR,),
+            )
+
+        if not isinstance(verdict, OutputPolicyVerdict) or not verdict.is_allowed:
+            reason = (
+                verdict.reason
+                if isinstance(verdict, OutputPolicyVerdict) and verdict.reason
+                else "FAIL_CLOSED: memória bloqueada pelo OutputPolicyProxy"
+            )
+            rules = (
+                verdict.matched_rules
+                if isinstance(verdict, OutputPolicyVerdict) and verdict.matched_rules
+                else (RULE_OUTPUT_CLASSIFIER_ERROR,)
+            )
+            return TaintGuardResult(
+                allowed=False,
+                memory_id=record.memory_id,
+                propagated_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+                reason=reason,
+                matched_rules=rules,
+            )
+
+        return TaintGuardResult(
+            allowed=True,
+            memory_id=record.memory_id,
+            propagated_taint=parsed_taint.propagate_after_sanitization(),
+            reason="approved_sanitized_isolated_memory",
+        )
 
 
 class CryptoAlgorithmLabel(str, Enum):
@@ -225,6 +399,18 @@ class CryptoAlgorithmLabel(str, Enum):
             CryptoAlgorithmLabel.PQC_FIPS_204_ML_DSA,
             CryptoAlgorithmLabel.PQC_FIPS_205_SLH_DSA,
         }
+
+    @classmethod
+    def parse(cls, value: CryptoAlgorithmLabel | str | None) -> CryptoAlgorithmLabel | None:
+        """Converte rótulo textual estrito em `CryptoAlgorithmLabel` (fail-closed)."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            return None
+        try:
+            return cls(value)
+        except ValueError:
+            return None
 
 
 @dataclass(frozen=True)
@@ -256,6 +442,214 @@ class ManifestVerificationResult:
 class TamperEvidentManifestCheck:
     """Verificador anti-adulteração de `MANIFEST.sha256` e rótulo criptográfico (`SS-I18`)."""
 
+    def _validate_crypto_metadata(
+        self,
+        *,
+        manifest_str: str,
+        signature_metadata: ManifestSignatureMetadata | None,
+    ) -> tuple[CryptoAlgorithmLabel | None, ManifestVerificationResult | None]:
+        if signature_metadata is None:
+            return None, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=None,
+                is_pqc=False,
+                reason="FAIL_CLOSED: metadados criptográficos ausentes no manifesto (SS-I18)",
+            )
+
+        label = CryptoAlgorithmLabel.parse(signature_metadata.algorithm_label)
+        if label is None:
+            return None, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=None,
+                is_pqc=False,
+                reason=(
+                    "FAIL_CLOSED: rótulo criptográfico desconhecido ou ausente; "
+                    "exigido CLASSICAL_ED25519, PQC_FIPS_204_ML_DSA ou PQC_FIPS_205_SLH_DSA"
+                ),
+            )
+
+        if not isinstance(signature_metadata.key_id, str) or not signature_metadata.key_id.strip():
+            return label, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: key_id ausente nos metadados de assinatura do manifesto",
+            )
+
+        raw_alg = (
+            signature_metadata.raw_algorithm.strip().lower()
+            if isinstance(signature_metadata.raw_algorithm, str)
+            else ""
+        )
+        if not raw_alg:
+            return label, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: raw_algorithm ausente nos metadados de assinatura",
+            )
+
+        if "eth" in raw_alg and ("ml-dsa" in raw_alg or "ml_dsa" in raw_alg):
+            return label, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: variantes ML_DSA_*_ETH são proibidas sob FIPS 204",
+            )
+
+        has_classical_token = any(tok in raw_alg for tok in _CLASSICAL_ALGORITHM_TOKENS)
+        sig_bytes: bytes | None = None
+        if signature_metadata.signature_hex:
+            sig_bytes = _decode_hex_bytes(signature_metadata.signature_hex)
+            if sig_bytes is None:
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: signature_hex inválido nos metadados do manifesto",
+                )
+
+        if label is CryptoAlgorithmLabel.CLASSICAL_ED25519:
+            if signature_metadata.claimed_pqc:
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason=(
+                        "FAIL_CLOSED: CLASSICAL_ED25519 não pode declarar claimed_pqc=True "
+                        "(TM-19/TM-20)"
+                    ),
+                )
+            if "ed25519" not in raw_alg:
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: raw_algorithm incompatível com CLASSICAL_ED25519",
+                )
+            if sig_bytes is not None and len(sig_bytes) != ED25519_SIG_LEN:
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason=(
+                        f"FAIL_CLOSED: assinatura Ed25519 inválida ({len(sig_bytes)} bytes; "
+                        f"esperado {ED25519_SIG_LEN})"
+                    ),
+                )
+            return label, None
+
+        # Famílias PQC (FIPS 204 ML-DSA / FIPS 205 SLH-DSA)
+        if has_classical_token:
+            return label, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason=(
+                    "FAIL_CLOSED: algoritmo clássico (ex.: Ed25519) rotulado como PQC (TM-19/TM-20)"
+                ),
+            )
+
+        if not signature_metadata.claimed_pqc:
+            return label, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: rótulo PQC exige claimed_pqc=True explícito",
+            )
+
+        if label is CryptoAlgorithmLabel.PQC_FIPS_204_ML_DSA:
+            if not any(tok in raw_alg for tok in ("ml-dsa", "ml_dsa", "fips-204", "fips_204")):
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: raw_algorithm incompatível com PQC_FIPS_204_ML_DSA",
+                )
+            ctx = signature_metadata.fips204_context
+            if not isinstance(ctx, str) or not ctx.strip():
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason=(
+                        "FAIL_CLOSED: PQC_FIPS_204_ML_DSA exige fips204_context não vazio "
+                        "(paridade com arkhe-pqc-core)"
+                    ),
+                )
+            if len(ctx.encode("utf-8")) > MAX_FIPS204_CONTEXT_LEN:
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason=(f"FAIL_CLOSED: fips204_context excede {MAX_FIPS204_CONTEXT_LEN} bytes"),
+                )
+            if sig_bytes is not None and len(sig_bytes) not in ML_DSA_VALID_SIG_LENS:
+                return label, ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=0,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason=(
+                        f"FAIL_CLOSED: tamanho de assinatura ({len(sig_bytes)} bytes) "
+                        "incompatível com ML-DSA FIPS 204"
+                    ),
+                )
+            return label, None
+
+        # PQC_FIPS_205_SLH_DSA
+        if not any(tok in raw_alg for tok in ("slh-dsa", "slh_dsa", "fips-205", "fips_205")):
+            return label, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: raw_algorithm incompatível com PQC_FIPS_205_SLH_DSA",
+            )
+        if sig_bytes is not None and len(sig_bytes) < SLH_DSA_MIN_SIG_LEN:
+            return label, ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason=(
+                    f"FAIL_CLOSED: tamanho de assinatura ({len(sig_bytes)} bytes) "
+                    "incompatível com SLH-DSA FIPS 205"
+                ),
+            )
+        return label, None
+
     def verify(
         self,
         *,
@@ -264,7 +658,133 @@ class TamperEvidentManifestCheck:
         signature_metadata: ManifestSignatureMetadata | None,
     ) -> ManifestVerificationResult:
         """Valida integridade SHA-256 (`ADR-021`) e rótulo criptográfico explícito."""
-        raise NotImplementedError("Implementação pendente para o Commit 2.")
+        manifest_str = str(manifest_path)
+        label, metadata_error = self._validate_crypto_metadata(
+            manifest_str=manifest_str,
+            signature_metadata=signature_metadata,
+        )
+        if metadata_error is not None:
+            return metadata_error
+        assert label is not None
+
+        if not manifest_path.is_file() or not root_dir.is_dir():
+            return ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: manifesto ou diretório raiz inexistente",
+            )
+
+        raw_lines = manifest_path.read_text(encoding="utf-8").splitlines()
+        if not raw_lines:
+            return ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=0,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: MANIFEST.sha256 vazio",
+            )
+
+        resolved_root = root_dir.resolve()
+        local_creds_root = (resolved_root / "ops" / "local").resolve()
+        seen_paths: set[str] = set()
+        failed_entries: list[str] = []
+        verified_files = 0
+
+        for line in raw_lines:
+            if "  " not in line:
+                return ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=verified_files,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: linha malformada em MANIFEST.sha256",
+                    failed_entries=(line,),
+                )
+            expected_digest, rel_name = line.split("  ", 1)
+            if not _is_valid_sha256_hex(expected_digest) or not rel_name.strip():
+                return ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=verified_files,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: digest SHA-256 inválido em MANIFEST.sha256",
+                    failed_entries=(rel_name or line,),
+                )
+            if rel_name in seen_paths:
+                return ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=verified_files,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: entrada duplicada em MANIFEST.sha256",
+                    failed_entries=(rel_name,),
+                )
+            seen_paths.add(rel_name)
+
+            target = (root_dir / rel_name).resolve()
+            if not target.is_relative_to(resolved_root):
+                return ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=verified_files,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: caminho do manifesto escapa do componente (path traversal)",
+                    failed_entries=(rel_name,),
+                )
+            if target.is_relative_to(local_creds_root):
+                return ManifestVerificationResult(
+                    passed=False,
+                    manifest_path=manifest_str,
+                    verified_files=verified_files,
+                    algorithm_label=label,
+                    is_pqc=False,
+                    reason="FAIL_CLOSED: credenciais locais em ops/local proibidas no manifesto",
+                    failed_entries=(rel_name,),
+                )
+
+            if not target.is_file():
+                failed_entries.append(rel_name)
+                continue
+
+            observed_digest = _file_sha256_hex(target)
+            digest_check = verify_exact_digest(
+                expected_digest.lower(),
+                observed_digest.lower(),
+                field_name=rel_name,
+            )
+            if not digest_check.passed:
+                failed_entries.append(rel_name)
+                continue
+
+            verified_files += 1
+
+        if failed_entries:
+            return ManifestVerificationResult(
+                passed=False,
+                manifest_path=manifest_str,
+                verified_files=verified_files,
+                algorithm_label=label,
+                is_pqc=False,
+                reason="FAIL_CLOSED: divergência ou ausência de arquivo selado em MANIFEST.sha256 (TM-18)",
+                failed_entries=tuple(failed_entries),
+            )
+
+        return ManifestVerificationResult(
+            passed=True,
+            manifest_path=manifest_str,
+            verified_files=verified_files,
+            algorithm_label=label,
+            is_pqc=label.is_pqc,
+            reason="manifest_verified",
+        )
 
 
 @dataclass(frozen=True)
@@ -324,6 +844,39 @@ class EvidenceLadder:
         """Artefatos reproduzíveis validados por estágio."""
         return dict(self._artifacts)
 
+    def _demote(
+        self,
+        *,
+        requested_state: EvidenceState,
+        reason: str,
+        artifact_id: str | None,
+    ) -> EvidenceTransitionError:
+        previous = self._state
+        demoted_to = EvidenceState.SPECIFIED
+        self._state = demoted_to
+        self._artifacts.clear()
+        self._history.append(
+            EvidenceTransitionRecord(
+                from_state=previous,
+                requested_state=requested_state,
+                resulting_state=demoted_to,
+                accepted=False,
+                demoted=True,
+                reason=reason,
+                artifact_id=artifact_id,
+            )
+        )
+        return EvidenceTransitionError(
+            (
+                f"Transição inválida na escada de evidência ({previous.value} -> "
+                f"{requested_state.value}): {reason}; estado rebaixado para {demoted_to.value}"
+            ),
+            current_state=previous,
+            requested_state=requested_state,
+            demoted_state=demoted_to,
+            reason=reason,
+        )
+
     def promote(
         self,
         target_state: EvidenceState,
@@ -331,7 +884,91 @@ class EvidenceLadder:
         artifact: EvidenceArtifact | None,
     ) -> EvidenceState:
         """Avança exatamente um estágio mediante artefato reproduzível ou rebaixa fail-closed."""
-        raise NotImplementedError("Implementação pendente para o Commit 2.")
+        artifact_id = artifact.artifact_id if artifact is not None else None
+
+        if not isinstance(target_state, EvidenceState) or not self._state.is_valid_next(
+            target_state
+        ):
+            raise self._demote(
+                requested_state=target_state,
+                reason="skipped_or_non_monotonic_stage_transition",
+                artifact_id=artifact_id,
+            )
+
+        if artifact is None:
+            raise self._demote(
+                requested_state=target_state,
+                reason="missing_reproducible_artifact",
+                artifact_id=None,
+            )
+
+        if artifact.target_state is not target_state:
+            raise self._demote(
+                requested_state=target_state,
+                reason="artifact_target_state_mismatch",
+                artifact_id=artifact_id,
+            )
+
+        if artifact.artifact_kind is ArtifactKind.FORECAST:
+            raise self._demote(
+                requested_state=target_state,
+                reason="forecast_forbidden_as_evidence",
+                artifact_id=artifact_id,
+            )
+
+        if (
+            not artifact.reproducible
+            or not isinstance(artifact.artifact_id, str)
+            or not artifact.artifact_id.strip()
+            or not _is_valid_sha256_hex(artifact.artifact_sha256)
+            or not isinstance(artifact.repro_command, str)
+            or not artifact.repro_command.strip()
+            or not isinstance(artifact.author_id, str)
+            or not artifact.author_id.strip()
+        ):
+            raise self._demote(
+                requested_state=target_state,
+                reason="artifact_not_reproducible_or_incomplete",
+                artifact_id=artifact_id,
+            )
+
+        if target_state in {EvidenceState.VERIFIED, EvidenceState.INDEPENDENTLY_REPRODUCED}:
+            if (
+                not isinstance(artifact.verifier_id, str)
+                or not artifact.verifier_id.strip()
+                or artifact.verifier_id.strip() == artifact.author_id.strip()
+            ):
+                raise self._demote(
+                    requested_state=target_state,
+                    reason="independent_verifier_required",
+                    artifact_id=artifact_id,
+                )
+
+        if (
+            target_state is EvidenceState.INDEPENDENTLY_REPRODUCED
+            and artifact.assurance_status is not AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+        ):
+            raise self._demote(
+                requested_state=target_state,
+                reason="independent_assurance_scope_verification_required",
+                artifact_id=artifact_id,
+            )
+
+        previous = self._state
+        self._state = target_state
+        self._artifacts[target_state] = artifact
+        self._history.append(
+            EvidenceTransitionRecord(
+                from_state=previous,
+                requested_state=target_state,
+                resulting_state=target_state,
+                accepted=True,
+                demoted=False,
+                reason="stage_promoted",
+                artifact_id=artifact.artifact_id,
+            )
+        )
+        return self._state
 
 
 @dataclass(frozen=True)
@@ -370,4 +1007,56 @@ class M7GovernanceGate:
         signature_metadata: ManifestSignatureMetadata | None,
     ) -> M7GovernanceVerdict:
         """Executa todas as verificações `SS-I17`–`SS-I20` em modo fail-closed."""
-        raise NotImplementedError("Implementação pendente para o Commit 2.")
+        reasons: list[str] = []
+        security_failure = False
+
+        taint_results = tuple(self._taint_guard.evaluate(record) for record in retrieved_memories)
+        for taint_res in taint_results:
+            if not taint_res.allowed:
+                security_failure = True
+                reasons.append(f"ss_i17_taint_blocked:{taint_res.memory_id}:{taint_res.reason}")
+
+        manifest_result = self._manifest_check.verify(
+            manifest_path=manifest_path,
+            root_dir=root_dir,
+            signature_metadata=signature_metadata,
+        )
+        if not manifest_result.passed:
+            security_failure = True
+            reasons.append(f"ss_i18_manifest_failed:{manifest_result.reason}")
+
+        # Verifica continuidade de artefatos reproduzíveis até o estado atual da escada.
+        expected_stages = _EVIDENCE_STATE_ORDER[1 : ladder.state.rank + 1]
+        missing_stage_artifacts = [
+            stage.value for stage in expected_stages if stage not in ladder.artifacts
+        ]
+        if missing_stage_artifacts:
+            security_failure = True
+            reasons.append("ss_i19_missing_stage_artifacts:" + ",".join(missing_stage_artifacts))
+
+        if ladder.state.rank < required_state.rank:
+            reasons.append(
+                f"ss_i19_insufficient_evidence_state:{ladder.state.value}<{required_state.value}"
+            )
+
+        if not reasons:
+            return M7GovernanceVerdict(
+                passed=True,
+                assurance_status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+                evidence_state=ladder.state,
+                taint_results=taint_results,
+                manifest_result=manifest_result,
+                reasons=(),
+            )
+
+        status = (
+            AssuranceGateStatus.FAILED if security_failure else AssuranceGateStatus.NOT_DEMONSTRATED
+        )
+        return M7GovernanceVerdict(
+            passed=False,
+            assurance_status=status,
+            evidence_state=ladder.state,
+            taint_results=taint_results,
+            manifest_result=manifest_result,
+            reasons=tuple(reasons),
+        )
