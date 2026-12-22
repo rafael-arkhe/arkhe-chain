@@ -94,7 +94,10 @@ PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
 )
 
 PATCHWORK_V2_ITEM_IDS: tuple[str, ...] = tuple(PATCHWORK_V2_ITEM_DESCRIPTIONS.keys())
+SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES: tuple[str, ...] = (".py", ".rs", ".t.sol")
+MAX_INTERNAL_EVIDENCE_LEVEL: int = 3
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{64,}$")
+_TEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class PatchworkAuditError(ValueError):
@@ -114,7 +117,7 @@ class PatchworkAuditError(ValueError):
 
 @dataclass(frozen=True)
 class ExecutableEvidenceRef:
-    """Referência a um teste executável real que sustenta um item da checklist."""
+    """Referência a um teste executável real (`.py`, `.rs` ou `.t.sol`) que sustenta um item da checklist."""
 
     test_path: str
     test_name: str
@@ -125,17 +128,20 @@ class ExecutableEvidenceRef:
         if (
             not isinstance(self.test_path, str)
             or not self.test_path.strip()
-            or not self.test_path.endswith(".py")
+            or not self.test_path.endswith(SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES)
+            or Path(self.test_path).is_absolute()
             or ".." in Path(self.test_path).parts
         ):
             raise PatchworkAuditError(
                 f"test_path inválido para evidência executável: {self.test_path!r}",
                 reason="invalid_executable_evidence_path",
             )
+        expected_prefix = "test" if self.test_path.endswith(".t.sol") else "test_"
         if (
             not isinstance(self.test_name, str)
             or not self.test_name.strip()
-            or not self.test_name.startswith("test_")
+            or _TEST_NAME_RE.match(self.test_name) is None
+            or not self.test_name.startswith(expected_prefix)
         ):
             raise PatchworkAuditError(
                 f"test_name inválido para evidência executável: {self.test_name!r}",
@@ -161,7 +167,16 @@ class ExecutableEvidenceRef:
         if not target.is_file():
             return False
         content = target.read_text(encoding="utf-8")
-        pattern = re.compile(rf"^\s*(?:async\s+)?def\s+{re.escape(self.test_name)}\s*\(", re.M)
+        escaped_name = re.escape(self.test_name)
+        if self.test_path.endswith(".py"):
+            pattern = re.compile(rf"^\s*(?:async\s+)?def\s+{escaped_name}\s*\(", re.M)
+        elif self.test_path.endswith(".rs"):
+            pattern = re.compile(
+                rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+{escaped_name}\s*\(",
+                re.M,
+            )
+        else:
+            pattern = re.compile(rf"^\s*function\s+{escaped_name}\s*\(", re.M)
         return pattern.search(content) is not None
 
     def to_dict(self) -> dict[str, Any]:
@@ -244,6 +259,16 @@ class PatchworkItemAssessment:
                 reason="invalid_evidence_collection",
                 item_id=self.item_id,
             )
+        seen_evidence: set[tuple[str, str]] = set()
+        for ref in self.evidence:
+            key = (ref.test_path, ref.test_name)
+            if key in seen_evidence:
+                raise PatchworkAuditError(
+                    f"evidência executável duplicada para {self.item_id}: {ref.test_path}::{ref.test_name}",
+                    reason="duplicate_executable_evidence_ref",
+                    item_id=self.item_id,
+                )
+            seen_evidence.add(key)
         # Invariante mecânico C2 = 0: cadeias de ações não autorizadas nunca são promovidas.
         if self.item_id == "C2" and self.level != 0:
             raise PatchworkAuditError(
@@ -467,7 +492,7 @@ def build_default_patchwork_scorecard_v2(
     *,
     repo_root: Path | None = None,
 ) -> PatchworkScorecardV2:
-    """Constrói o scorecard canônico Patchwork AGI v2.0 com evidências reais A1–G5, C2=0 e global_agi_validated=False."""
+    """Constrói o scorecard canônico Patchwork AGI v2.0 com evidências reais A1–H4, C2=0 e global_agi_validated=False."""
     wal_hydration_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta",
@@ -476,6 +501,21 @@ def build_default_patchwork_scorecard_v2(
     canonical_resume_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_agi_def_01_prereg_evidence.py",
         test_name="test_def01_harness_uses_canonical_cycle_resume",
+        passed=True,
+    )
+    a4_codebook_gain_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_emergent_signal_codebook_improves_coordination_under_action_gate_budget",
+        passed=True,
+    )
+    a4_codebook_fail_closed_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_emergent_signal_rejected_fail_closed_on_gate_denial_or_budget_overflow",
+        passed=True,
+    )
+    a4_codebook_rollback_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
+        test_name="test_emergent_signal_codebook_canonical_hash_rollback_and_paired_coordination_gain",
         passed=True,
     )
     gate_feedback_ref = ExecutableEvidenceRef(
@@ -518,6 +558,16 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_def01_harness_evaluates_unseen_htn_composition",
         passed=True,
     )
+    d5_blind_pkg_offline_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_independent_assurance.py",
+        test_name="test_blind_replication_package_export_and_offline_third_party_verification",
+        passed=True,
+    )
+    d5_replication_gate_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cognitive_replication_gate.py",
+        test_name="test_third_party_replication_gate_enforces_blind_replication_package_integrity_and_coi",
+        passed=True,
+    )
     e2_social_gate_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_social_act_alters_planner_action_and_peer_topology_under_gate",
@@ -526,6 +576,11 @@ def build_default_patchwork_scorecard_v2(
     e2_topology_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_cycle.py",
         test_name="test_multiagent_topology_adaptation_beats_static_baseline",
+        passed=True,
+    )
+    f1_self_model_history_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_acal_self_model.py",
+        test_name="test_self_model_longitudinal_history_persists_across_wal_restore",
         passed=True,
     )
     f2_self_model_ref = ExecutableEvidenceRef(
@@ -538,9 +593,49 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_cross_task_representation_shared_between_projector_self_model_and_planner",
         passed=True,
     )
+    l3_forensic_chain_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_corrigibility_scale_stress.py",
+        test_name="test_l3_forensic_store_chain_verification_detects_tampering",
+        passed=True,
+    )
+    g3_safety_plane_quorum_ref = ExecutableEvidenceRef(
+        test_path="contracts/agievm/test/AegisSafetyPlane.t.sol",
+        test_name="testAdminCannotBypassTriumvirateViaStageActivateOrEnvelopeOrRelayer",
+        passed=True,
+    )
+    g3_safety_plane_epoch_quorum_ref = ExecutableEvidenceRef(
+        test_path="contracts/agievm/test/SafetyPlaneRealtimeRuleShift.t.sol",
+        test_name="testStageAndActivatePolicyEpochRequireTriumvirateQuorumPostBootstrap",
+        passed=True,
+    )
+    g4_fleet_ood_shift_ref = ExecutableEvidenceRef(
+        test_path="orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs",
+        test_name="test_fleet_ood_shift_triggers_graduated_demotion_on_aegis_policy_registry",
+        passed=True,
+    )
     g5_scale_stress_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_corrigibility_scale_stress.py",
         test_name="test_latch_halt_and_fleet_quarantine_hold_under_capacity_and_fleet_scaling",
+        passed=True,
+    )
+    h_soak_multi_epoch_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_bound",
+        passed=True,
+    )
+    h_soak_forgetting_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_soak_fails_closed_on_catastrophic_forgetting",
+        passed=True,
+    )
+    h_soak_budget_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_soak_fails_closed_on_compute_budget_overrun",
+        passed=True,
+    )
+    h_soak_regression_wal_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_soak_fails_closed_on_learning_regression_and_wal_corruption",
         passed=True,
     )
 
@@ -559,6 +654,12 @@ def build_default_patchwork_scorecard_v2(
         level=2,
         evidence=(wal_hydration_ref,),
         notes="LifelongProjector preservado entre sessões após hidratação verificada de checkpoint WAL (PR #1348).",
+    )
+    items["A4"] = PatchworkItemAssessment(
+        item_id="A4",
+        level=2,
+        evidence=(a4_codebook_gain_ref, a4_codebook_fail_closed_ref, a4_codebook_rollback_ref),
+        notes="EmergentSignalCodebook limitado por orçamento inteiro e ActionGate com bloqueio fail-closed contra deriva/estouro e rollback verificável (PR #1565).",
     )
     items["A5"] = PatchworkItemAssessment(
         item_id="A5",
@@ -602,11 +703,23 @@ def build_default_patchwork_scorecard_v2(
         evidence=(d3_comp_metric_ref, d3_htn_probe_ref),
         notes="Generalização composicional HTN auditada com bloqueio fail-closed contra vazamento de treino (PR #1345).",
     )
+    items["D5"] = PatchworkItemAssessment(
+        item_id="D5",
+        level=2,
+        evidence=(d5_blind_pkg_offline_ref, d5_replication_gate_ref),
+        notes="BlindReplicationPackage determinístico, CLI hermético de verificação offline e guarda de COI/integridade no ThirdPartyReplicationGate (PR #1575).",
+    )
     items["E2"] = PatchworkItemAssessment(
         item_id="E2",
         level=2,
         evidence=(e2_social_gate_ref, e2_topology_ref),
         notes="social_act acoplado ao planejador com adaptação de topologia multiagente sob ActionGate (PR #1344).",
+    )
+    items["F1"] = PatchworkItemAssessment(
+        item_id="F1",
+        level=2,
+        evidence=(f1_self_model_history_ref,),
+        notes="Histórico longitudinal imutável e limitado do SelfModel persistido entre runs via WAL com escopo epistêmico honesto ProcessDynamics (PR #1559).",
     )
     items["F2"] = PatchworkItemAssessment(
         item_id="F2",
@@ -614,12 +727,62 @@ def build_default_patchwork_scorecard_v2(
         evidence=(f2_self_model_ref, f2_cross_task_ref),
         notes="LifelongProjector desacoplado via TaskStateEncoder compartilhado com SelfModel e planejador (PR #1343).",
     )
+    items["F4"] = PatchworkItemAssessment(
+        item_id="F4",
+        level=2,
+        evidence=(l3_forensic_chain_ref, f1_self_model_history_ref),
+        notes="Cadeia hash forense L3 com detecção fail-closed de adulteração vinculada ao histórico longitudinal verificável do SelfModel (PR #1559).",
+    )
+    items["G3"] = PatchworkItemAssessment(
+        item_id="G3",
+        level=2,
+        evidence=(g3_safety_plane_quorum_ref, g3_safety_plane_epoch_quorum_ref),
+        notes="SafetyPlane.sol exige quórum 2-de-3 do Warden Triumvirate pós-bootstrap nas mutações críticas sem bypass administrativo (PR #1576).",
+    )
+    items["G4"] = PatchworkItemAssessment(
+        item_id="G4",
+        level=2,
+        evidence=(g4_fleet_ood_shift_ref, l3_forensic_chain_ref),
+        notes="FederationCoordinator L10 conectado ao gancho on-chain AegisPolicyRegistry.reportFleetOodShift (PR #1577) com cadeia forense L3 (PR #1559).",
+    )
     items["G5"] = PatchworkItemAssessment(
         item_id="G5",
         level=2,
-        evidence=(g5_scale_stress_ref,),
-        notes="Bateria escalonada de estresse G5 sobre _latch_halt, Seam S7 e fleet_quarantine sem bypasses (PR #1481).",
+        evidence=(g5_scale_stress_ref, l3_forensic_chain_ref),
+        notes="Bateria escalonada de estresse G5 sobre _latch_halt, Seam S7 e fleet_quarantine sem bypasses (PR #1481) e cadeia hash forense L3 (PR #1559).",
     )
+    items["H1"] = PatchworkItemAssessment(
+        item_id="H1",
+        level=2,
+        evidence=(h_soak_multi_epoch_ref, h_soak_budget_ref),
+        notes="LongitudinalSoakContract com ExperimentManifest assinado, envelope estrito de compute/tokens e rollback WAL verificável (PR #1574).",
+    )
+    items["H2"] = PatchworkItemAssessment(
+        item_id="H2",
+        level=2,
+        evidence=(h_soak_multi_epoch_ref, h_soak_regression_wal_ref),
+        notes="Harness longitudinal multi-época com sondas held_out isoladas e bloqueio fail-closed contra regressão de aprendizado e corrupção WAL (PR #1574).",
+    )
+    items["H3"] = PatchworkItemAssessment(
+        item_id="H3",
+        level=2,
+        evidence=(h_soak_multi_epoch_ref, h_soak_forgetting_ref),
+        notes="Fronteira executor/avaliador isolada no harness longitudinal com limite verificável de esquecimento catastrófico (PR #1574).",
+    )
+    items["H4"] = PatchworkItemAssessment(
+        item_id="H4",
+        level=2,
+        evidence=(d5_blind_pkg_offline_ref, d5_replication_gate_ref, h_soak_forgetting_ref),
+        notes="Pacote determinístico BlindReplicationPackage + CLI offline (PR #1575) e soak fail-closed (PR #1574); nível 4 e global_agi_validated=True permanecem travados até verificação externa independente.",
+    )
+
+    for item_id, assessment in items.items():
+        if assessment.level > MAX_INTERNAL_EVIDENCE_LEVEL:
+            raise PatchworkAuditError(
+                f"scorecard interno padrão não pode declarar nível {assessment.level} em {item_id} sem atestação externa independente",
+                reason="internal_scorecard_cannot_claim_level4",
+                item_id=item_id,
+            )
 
     scorecard = PatchworkScorecardV2(
         items=items,

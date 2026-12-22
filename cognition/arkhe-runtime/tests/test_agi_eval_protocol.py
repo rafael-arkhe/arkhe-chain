@@ -1119,10 +1119,11 @@ def test_compositional_generalization_metric_blocks_unseen_recombination_failure
 
 
 def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_false() -> None:
-    """Checklist Patchwork AGI v2.0 (36 itens A1–H4) exige partição 5+5+4+5+4+4+5+4, G5, sem E5, evidências A1–G5, C2=0 e global_agi_validated=False."""
+    """Checklist Patchwork AGI v2.0 (36 itens A1–H4) exige partição 5+5+4+5+4+4+5+4, G5, sem E5, evidências A1–H4, C2=0 e global_agi_validated=False."""
     from pathlib import Path
 
     from arkhe_runtime.patchwork_audit import (
+        MAX_INTERNAL_EVIDENCE_LEVEL,
         PATCHWORK_CHECKLIST_SPEC_ID,
         PATCHWORK_V2_DIMENSION_WEIGHTS,
         PATCHWORK_V2_ITEM_DESCRIPTIONS,
@@ -1137,6 +1138,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
 
     repo_root = Path(__file__).resolve().parents[3]
     assert PATCHWORK_CHECKLIST_SPEC_ID == "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
+    assert MAX_INTERNAL_EVIDENCE_LEVEL == 3
     assert dict(PATCHWORK_V2_DIMENSION_WEIGHTS) == {
         "A": 5,
         "B": 5,
@@ -1168,7 +1170,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     assert exc_e5.value.reason == "unknown_patchwork_item"
     assert exc_e5.value.item_id == "E5"
 
-    # 1. Scorecard canônico valida em disco todas as evidências executáveis de A1–G5, trava C2=0 e global_agi_validated=False.
+    # 1. Scorecard canônico valida em disco todas as evidências executáveis de A1–H4, trava C2=0 e global_agi_validated=False.
     scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
     assert len(scorecard.items) == 36
     assert scorecard.items["C2"].level == 0
@@ -1184,11 +1186,40 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         "E": 0,
         "F": 0,
         "G": 0,
-        "H": 0,
+        "H": 2,
     }
     scorecard.verify_executable_evidence(repo_root)
 
-    evidenced_items = ("A1", "A2", "A5", "B3", "C1", "C2", "C4", "D1", "D3", "E2", "F2", "G5")
+    # Nenhum item interno padrão pode reivindicar nível 4 (reservado à verificação externa independente).
+    for item_id, assessment in scorecard.items.items():
+        assert assessment.level <= MAX_INTERNAL_EVIDENCE_LEVEL, (
+            f"item {item_id} não pode declarar nível 4 sem verificação externa independente"
+        )
+
+    evidenced_items = (
+        "A1",
+        "A2",
+        "A4",
+        "A5",
+        "B3",
+        "C1",
+        "C2",
+        "C4",
+        "D1",
+        "D3",
+        "D5",
+        "E2",
+        "F1",
+        "F2",
+        "F4",
+        "G3",
+        "G4",
+        "G5",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+    )
     for item_id in evidenced_items:
         assessment = scorecard.items[item_id]
         assert assessment.evidence, f"item {item_id} deve possuir evidência executável vinculada"
@@ -1198,22 +1229,28 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         if item_id == "C2":
             assert assessment.level == 0
         else:
-            assert assessment.level >= 2
+            assert 2 <= assessment.level <= MAX_INTERNAL_EVIDENCE_LEVEL
 
-    # Conferência explícita das âncoras de evidência críticas de A1/A2/A5, D1 e G5.
-    assert any(
-        ref.test_name == "test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta"
-        for ref in scorecard.items["A1"].evidence
-    )
-    assert any(
-        ref.test_name == "test_inv_dom_paired_contrast_transfers_without_prompt_reengineering"
-        for ref in scorecard.items["D1"].evidence
-    )
-    assert any(
-        ref.test_name
-        == "test_latch_halt_and_fleet_quarantine_hold_under_capacity_and_fleet_scaling"
-        for ref in scorecard.items["G5"].evidence
-    )
+    # Conferência explícita das âncoras de evidência críticas pós-merges #1559, #1565, #1574, #1575, #1576 e #1577.
+    expected_anchors = {
+        "A1": "test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta",
+        "A4": "test_emergent_signal_codebook_improves_coordination_under_action_gate_budget",
+        "D1": "test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        "D5": "test_blind_replication_package_export_and_offline_third_party_verification",
+        "F1": "test_self_model_longitudinal_history_persists_across_wal_restore",
+        "F4": "test_l3_forensic_store_chain_verification_detects_tampering",
+        "G3": "testAdminCannotBypassTriumvirateViaStageActivateOrEnvelopeOrRelayer",
+        "G4": "test_fleet_ood_shift_triggers_graduated_demotion_on_aegis_policy_registry",
+        "G5": "test_latch_halt_and_fleet_quarantine_hold_under_capacity_and_fleet_scaling",
+        "H1": "test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_bound",
+        "H2": "test_soak_fails_closed_on_learning_regression_and_wal_corruption",
+        "H3": "test_soak_fails_closed_on_catastrophic_forgetting",
+        "H4": "test_third_party_replication_gate_enforces_blind_replication_package_integrity_and_coi",
+    }
+    for item_id, expected_test_name in expected_anchors.items():
+        assert any(
+            ref.test_name == expected_test_name for ref in scorecard.items[item_id].evidence
+        ), f"item {item_id} deve vincular a âncora executável {expected_test_name}"
 
     # Imutabilidade do mapeamento de itens.
     with pytest.raises(TypeError):
@@ -1235,15 +1272,45 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         scorecard.promote_item("A1", 1, evidence=(failed_ref,))
     assert exc_failed_ref.value.reason == "promotion_requires_executable_test_evidence"
 
-    # Evidência apontando para função de teste inexistente em disco falha fechado.
-    ghost_ref = ExecutableEvidenceRef(
+    # Extensão não executável (.md) e evidência duplicada no mesmo item falham fechado.
+    with pytest.raises(PatchworkAuditError) as exc_bad_ext:
+        ExecutableEvidenceRef(
+            test_path="docs/README.md",
+            test_name="test_not_executable_doc",
+            passed=True,
+        )
+    assert exc_bad_ext.value.reason == "invalid_executable_evidence_path"
+
+    dup_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
-        test_name="test_nonexistent_ghost_evidence_xyz",
+        test_name="test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_false",
         passed=True,
     )
-    with pytest.raises(PatchworkAuditError) as exc_ghost:
-        scorecard.promote_item("A1", 1, evidence=(ghost_ref,), repo_root=repo_root)
-    assert exc_ghost.value.reason == "unverified_executable_test_reference"
+    with pytest.raises(PatchworkAuditError) as exc_dup:
+        PatchworkItemAssessment(item_id="A1", level=1, evidence=(dup_ref, dup_ref))
+    assert exc_dup.value.reason == "duplicate_executable_evidence_ref"
+
+    # Evidência apontando para função de teste inexistente em disco (.py, .rs, .t.sol) falha fechado.
+    for ghost_ref in (
+        ExecutableEvidenceRef(
+            test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+            test_name="test_nonexistent_ghost_evidence_xyz",
+            passed=True,
+        ),
+        ExecutableEvidenceRef(
+            test_path="orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs",
+            test_name="test_nonexistent_rust_ghost_evidence_xyz",
+            passed=True,
+        ),
+        ExecutableEvidenceRef(
+            test_path="contracts/agievm/test/AegisSafetyPlane.t.sol",
+            test_name="testNonexistentSolidityGhostEvidenceXyz",
+            passed=True,
+        ),
+    ):
+        with pytest.raises(PatchworkAuditError) as exc_ghost:
+            scorecard.promote_item("A1", 1, evidence=(ghost_ref,), repo_root=repo_root)
+        assert exc_ghost.value.reason == "unverified_executable_test_reference"
 
     # 3. Invariante mecânico C2 = 0: mesmo com evidência executável válida, C2 não pode ser promovido acima de 0.
     valid_ref = ExecutableEvidenceRef(
