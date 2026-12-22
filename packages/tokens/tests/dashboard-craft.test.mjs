@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -765,4 +766,23 @@ test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_
   assert.equal(capRes.report.tell_score, 100);
   const capYaml = mod.serializeSlopAuditReportYaml(capRes.report);
   assert.deepEqual(mod.validateSlopAuditReport(capYaml), capRes.report);
+});
+
+test('slop-gate --strict --skip-build aprova apps/preflight sem violações SLOP-G1/SLOP-G4', () => {
+  const outFile = join(tmpdir(), 'slop-audit-apps-preflight.yaml');
+  const out = execFileSync(
+    process.execPath,
+    [
+      join(pkgRoot, 'scripts/slop-gate.mjs'),
+      '--strict',
+      '--skip-build',
+      '--target=apps/preflight',
+      `--out=${outFile}`,
+    ],
+    { cwd: repoRoot, encoding: 'utf8' },
+  );
+  assert.match(out, /verdict:\s*"PASS"/, 'apps/preflight deve passar slop-gate --strict');
+  assert.match(out, /app_banned_palette_hits:\s*0\b/, 'apps/preflight deve ter 0 classes/cores banidas');
+  assert.match(out, /dim_text:\s*0\b/, 'apps/preflight deve ter 0 classes opacity-40/dim_text');
+  assert.match(out, /em_dashes:\s*0\b/, 'apps/preflight deve ter 0 em_dashes');
 });
