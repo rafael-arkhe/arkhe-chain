@@ -3,6 +3,8 @@
 //! Substitua o contrato de exemplo abaixo pela lógica do domínio mantendo
 //! validação *fail-closed* nas fronteiras públicas.
 
+#![deny(missing_docs, missing_debug_implementations)]
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -15,6 +17,7 @@ pub fn healthcheck() -> &'static str {
 }
 
 /// Erros determinísticos de validação do contrato do serviço.
+#[non_exhaustive]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ServiceError {
     /// O identificador de carga útil está vazio ou contém apenas espaços.
@@ -25,13 +28,16 @@ pub enum ServiceError {
 /// Entrada mínima de contrato para o serviço.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRequest {
+    /// Identificador único da requisição a ser validado em modo *fail-closed*.
     pub request_id: String,
 }
 
 /// Resposta determinística emitida pelo serviço após validação.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceResponse {
+    /// Identificador normalizado (sem espaços nas extremidades) da requisição aceita.
     pub request_id: String,
+    /// Indica se a requisição foi aceita após passar pelas invariantes do contrato.
     pub accepted: bool,
 }
 

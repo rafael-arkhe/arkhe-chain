@@ -15,6 +15,10 @@ on:
         description: "Diretório de trabalho relativo onde reside o workspace Cargo (padrão: raiz '.')"
         type: string
         default: "."
+      fuzz_target:
+        description: "Alvo opcional em fuzz/Cargo.toml (cargo-fuzz) para compilar e executar smoke-test determinístico"
+        type: string
+        default: ""
       rust_toolchain:
         description: "Versão da toolchain Rust fixada (padrão: 1.100.1)"
         type: string
@@ -109,6 +113,20 @@ jobs:
           fi
           cargo clippy --locked -p "${PACKAGE}" --all-targets "${feature_args[@]}" -- -D warnings
 
+      - name: Validar documentação Rust (cargo doc --no-deps --locked)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE: ${{ inputs.package }}
+          FEATURES: ${{ inputs.features }}
+        run: |
+          set -euo pipefail
+          feature_args=()
+          if [[ -n "${FEATURES}" ]]; then
+            feature_args=(--features "${FEATURES}")
+          fi
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p "${PACKAGE}" "${feature_args[@]}"
+
       - name: Executar testes (cargo test --locked)
         shell: bash
         working-directory: ${{ inputs.working_directory }}
@@ -122,3 +140,14 @@ jobs:
             feature_args=(--features "${FEATURES}")
           fi
           cargo test --locked -p "${PACKAGE}" "${feature_args[@]}"
+
+      - name: Validar alvo cargo-fuzz opcional
+        if: ${{ inputs.fuzz_target != '' }}
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          FUZZ_TARGET: ${{ inputs.fuzz_target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p arkhe-chain-fuzz --bin "${FUZZ_TARGET}"
+          cargo run --locked -p arkhe-chain-fuzz --bin "${FUZZ_TARGET}"
