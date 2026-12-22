@@ -26,6 +26,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Enforce locked dependency installs guard
+        run: python3 scripts/check_workflow_permissions.py .github/workflows/p2p-zk-contracts.yml
       - name: Resolve Cargo dependency graph and extra paths
         id: detect
         uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
@@ -48,6 +50,8 @@ jobs:
             contracts/p2p/**
             p2p/scripts/**
             architecture-registry.toml
+            scripts/check_workflow_permissions.py
+            scripts/tests/test_p2p_zk_locked_deps.py
             .github/actions/setup-foundry/**
             .github/workflows/p2p-zk-contracts.yml
             .github/workflows/reusable-foundry-ci.yml
