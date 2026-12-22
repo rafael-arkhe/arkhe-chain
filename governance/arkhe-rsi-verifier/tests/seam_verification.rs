@@ -1,10 +1,11 @@
 use arkhe_p2p_core::hash_blake3;
 use arkhe_rsi_verifier::{
     compute_bundle_header_digest, compute_nostr_state_digest, compute_policy_digest,
-    CanonicalRsiVerifier, ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
-    RsiEvidenceVerifier, RsiNostrContent, RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord,
-    RsiVerificationPolicy, RsiVerifierError, SignedRsiEvidenceEnvelope, StepMetrics,
-    WindingAccumulatorState, FIXED_POINT_SCALE, NOSTR_KIND_RSI_EVIDENCE,
+    CanonicalRsiVerifier, ConvergenceBounds, HarnessSelectionCandidate, HarnessSelectionMode,
+    RsiEvidenceBundle, RsiEvidenceError, RsiEvidenceVerifier, RsiNostrContent, RsiNostrEvent,
+    RsiStepDeltaPayload, RsiStepDeltaRecord, RsiVerificationPolicy, RsiVerifierError,
+    SelectionDeterministicMetrics, SelectionRegressionGuard, SignedRsiEvidenceEnvelope,
+    StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE, NOSTR_KIND_RSI_EVIDENCE,
     RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use ed25519_dalek::SigningKey;
@@ -478,4 +479,139 @@ fn seam_routes_v2_and_v3_certified_envelopes_fail_closed() {
         .unwrap()
         .insert("unexpected_field".into(), serde_json::json!(true));
     assert!(serde_json::from_value::<NeuralAbstractionCertificate>(cert_val).is_err());
+}
+
+#[test]
+fn seam_rejects_candidate_selection_regressing_below_baseline() {
+    let bounds = ConvergenceBounds::default();
+    let (baseline_bundle, nostr_pk) =
+        build_bundle_with_step([31u8; 32], bounds, 1_000_250, 0, 12_000, 4_000);
+    let (cand_bundle_1, _) =
+        build_bundle_with_step([31u8; 32], bounds, 1_000_200, 0, 11_500, 4_000);
+    let (cand_bundle_2, _) =
+        build_bundle_with_step([31u8; 32], bounds, 1_000_150, 0, 11_000, 4_000);
+
+    let ed_sk = SigningKey::from_bytes(&[41u8; 32]);
+    let baseline_env = SignedRsiEvidenceEnvelope::sign(baseline_bundle, &ed_sk).unwrap();
+    let cand_env_1 = SignedRsiEvidenceEnvelope::sign(cand_bundle_1, &ed_sk).unwrap();
+    let cand_env_2 = SignedRsiEvidenceEnvelope::sign(cand_bundle_2, &ed_sk).unwrap();
+
+    let policy = RsiVerificationPolicy::new(
+        vec![ed_sk.verifying_key().to_bytes()],
+        vec![nostr_pk],
+        bounds,
+    );
+    let verifier = CanonicalRsiVerifier::new(policy);
+    let guard = SelectionRegressionGuard::new(&verifier);
+
+    let baseline = HarnessSelectionCandidate {
+        candidate_id: "baseline-v1",
+        metrics: SelectionDeterministicMetrics {
+            convergence_score_bps: 9_400,
+            brier_score_ppm: 18_000,
+        },
+        envelope: &baseline_env,
+    };
+
+    // 1. Seleção paralela: todos os envelopes são válidos, mas até o melhor candidato regride em convergence_score_bps.
+    let parallel_candidates = [
+        HarnessSelectionCandidate {
+            candidate_id: "parallel-cand-low",
+            metrics: SelectionDeterministicMetrics {
+                convergence_score_bps: 9_050,
+                brier_score_ppm: 16_000,
+            },
+            envelope: &cand_env_1,
+        },
+        HarnessSelectionCandidate {
+            candidate_id: "parallel-cand-best-but-regressed",
+            metrics: SelectionDeterministicMetrics {
+                convergence_score_bps: 9_350,
+                brier_score_ppm: 15_000,
+            },
+            envelope: &cand_env_2,
+        },
+    ];
+    let parallel_err = guard
+        .select_parallel(&baseline, &parallel_candidates)
+        .expect_err("seleção paralela cujo melhor candidato fica abaixo da baseline deve falhar");
+    assert_eq!(
+        parallel_err.reason_code(),
+        "selection_regression_below_baseline"
+    );
+    assert!(matches!(
+        parallel_err,
+        RsiVerifierError::SelectionRegressionBelowBaseline {
+            mode: HarnessSelectionMode::Parallel,
+            ..
+        }
+    ));
+
+    // 2. Seleção sequencial: propagação de restrições eleva brier_score_ppm na etapa 2 acima da baseline.
+    let sequential_chain = [
+        HarnessSelectionCandidate {
+            candidate_id: "seq-step-1-ok",
+            metrics: SelectionDeterministicMetrics {
+                convergence_score_bps: 9_500,
+                brier_score_ppm: 17_000,
+            },
+            envelope: &cand_env_1,
+        },
+        HarnessSelectionCandidate {
+            candidate_id: "seq-step-2-brier-regressed",
+            metrics: SelectionDeterministicMetrics {
+                convergence_score_bps: 9_650,
+                brier_score_ppm: 19_500,
+            },
+            envelope: &cand_env_2,
+        },
+    ];
+    let sequential_err = guard
+        .select_sequential(&baseline, &sequential_chain)
+        .expect_err("seleção sequencial com regressão de brier_score_ppm deve falhar");
+    assert_eq!(
+        sequential_err.reason_code(),
+        "selection_regression_below_baseline"
+    );
+    assert!(matches!(
+        sequential_err,
+        RsiVerifierError::SelectionRegressionBelowBaseline {
+            mode: HarnessSelectionMode::Sequential,
+            ..
+        }
+    ));
+
+    // 3. Candidato superior à baseline com envelope corrompido deve falhar fechado nas invariantes de envelope.
+    let mut tampered_env = cand_env_2.clone();
+    tampered_env.bundle.seed = 9_999;
+    let tampered_candidate = HarnessSelectionCandidate {
+        candidate_id: "tampered-high-score",
+        metrics: SelectionDeterministicMetrics {
+            convergence_score_bps: 9_900,
+            brier_score_ppm: 10_000,
+        },
+        envelope: &tampered_env,
+    };
+    assert!(matches!(
+        guard.select_parallel(&baseline, &[tampered_candidate]),
+        Err(RsiVerifierError::EnvelopeDigestMismatch { .. })
+    ));
+
+    // 4. Candidato válido sem regressão em seleção paralela é aprovado com veredito tipado.
+    let winner = HarnessSelectionCandidate {
+        candidate_id: "parallel-winner",
+        metrics: SelectionDeterministicMetrics {
+            convergence_score_bps: 9_600,
+            brier_score_ppm: 14_000,
+        },
+        envelope: &cand_env_2,
+    };
+    let verdict = guard
+        .select_parallel(&baseline, &[parallel_candidates[0].clone(), winner])
+        .expect("candidato válido sem regressão deve emitir HarnessSelectionVerdict");
+    assert_eq!(verdict.mode, HarnessSelectionMode::Parallel);
+    assert_eq!(verdict.evaluated_candidates, 2);
+    assert_eq!(verdict.selected_candidate_id, "parallel-winner");
+    assert_eq!(verdict.convergence_delta_bps, 200);
+    assert_eq!(verdict.brier_improvement_ppm, 4_000);
 }

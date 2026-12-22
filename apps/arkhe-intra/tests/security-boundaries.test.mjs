@@ -349,3 +349,208 @@ test('DAST HTTP: defensive security headers present on API, error, next.config a
   assert.ok(middlewareSrc.includes("require-trusted-types-for 'script'"));
 });
 
+async function ensureTestCredentials() {
+  const { existsSync } = await import('node:fs');
+  const credPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json');
+  if (!existsSync(credPath)) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {
+      env: process.env,
+      stdio: 'pipe',
+    });
+  }
+  return JSON.parse(readFileSync(credPath, 'utf8'));
+}
+
+test('solana-swap rejects metadata, plaintext non-loopback, and credentialed gateway URLs', async () => {
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { validateOutboundGatewayUrl } = await import('../lib/http.mjs');
+  const { POST } = await import('../app/api/solana-swap/route.ts');
+
+  const credentials = await ensureTestCredentials();
+  db().exec('DELETE FROM login_attempts');
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const ownerSession = login(ownerCred.email, ownerCred.password);
+
+  const prevUrl = process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
+  const prevToken = process.env.ARKHE_SOLANA_SWAP_TOKEN;
+  const prevAllowLoopback = process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
+  const prevNodeEnv = process.env.NODE_ENV;
+  const intraOrigin = process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
+
+  try {
+    process.env.ARKHE_SOLANA_SWAP_TOKEN = 'synthetic-solana-swap-token';
+    process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS = '1';
+
+    const rejectedGatewayUrls = [
+      'http://169.254.169.254',
+      'https://169.254.169.254',
+      'https://[::ffff:169.254.169.254]',
+      'https://metadata.google.internal',
+      'https://[fe80::1]',
+      'https://0.0.0.0',
+      'https://[::]',
+      'http://gateway.arkhe.example',
+      'https://user:pass@gateway.arkhe.example',
+      'http://user:pass@127.0.0.1:4100',
+    ];
+
+    for (const badGatewayUrl of rejectedGatewayUrls) {
+      process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL = badGatewayUrl;
+      const req = new Request(`${intraOrigin}/api/solana-swap`, {
+        method: 'POST',
+        headers: {
+          Origin: intraOrigin,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({ action: 'health' }),
+      });
+      const res = await POST(req);
+      assert.equal(res.status, 503, `Gateway URL deveria ser rejeitada com 503: ${badGatewayUrl}`);
+      const payload = await res.json();
+      assert.equal(payload.configured, false, `configured deve ser false para: ${badGatewayUrl}`);
+    }
+
+    // Em produção sem ARKHE_ALLOW_LOOPBACK_UPSTREAMS=1, loopback também é rejeitado.
+    delete process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
+    process.env.NODE_ENV = 'production';
+    process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL = 'http://127.0.0.1:4100';
+    const prodLoopbackRes = await POST(
+      new Request(`${intraOrigin}/api/solana-swap`, {
+        method: 'POST',
+        headers: {
+          Origin: intraOrigin,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({ action: 'health' }),
+      }),
+    );
+    assert.equal(prodLoopbackRes.status, 503);
+    assert.equal((await prodLoopbackRes.json()).configured, false);
+
+    // Controles positivos no contrato reutilizável
+    assert.equal(validateOutboundGatewayUrl('https://gateway.arkhe.example/'), 'https://gateway.arkhe.example');
+    assert.equal(
+      validateOutboundGatewayUrl('http://127.0.0.1:4100/', { allowLoopback: true }),
+      'http://127.0.0.1:4100',
+    );
+  } finally {
+    if (prevUrl === undefined) delete process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
+    else process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.ARKHE_SOLANA_SWAP_TOKEN;
+    else process.env.ARKHE_SOLANA_SWAP_TOKEN = prevToken;
+    if (prevAllowLoopback === undefined) delete process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
+    else process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS = prevAllowLoopback;
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+  }
+});
+
+test('solana-swap rejects 3xx redirects and oversized upstream responses', async () => {
+  const { createServer } = await import('node:http');
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { POST } = await import('../app/api/solana-swap/route.ts');
+
+  const credentials = await ensureTestCredentials();
+  db().exec('DELETE FROM login_attempts');
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const ownerSession = login(ownerCred.email, ownerCred.password);
+
+  let redirectedHit = false;
+  const upstreamServer = createServer((req, res) => {
+    const port = upstreamServer.address().port;
+    if (req.url === '/v1/solana/swap/health') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${port}/v1/solana/swap/redirect-target` });
+      res.end();
+      return;
+    }
+    if (req.url === '/v1/solana/swap/redirect-target') {
+      redirectedHit = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, redirected: true }));
+      return;
+    }
+    if (req.url === '/v1/solana/swap/checkpoint') {
+      // Resposta chunked (sem Content-Length) excedendo 2 MiB
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      res.write('{"blob":"');
+      for (let i = 0; i < 34; i += 1) {
+        res.write(chunk);
+      }
+      res.end('"}');
+      return;
+    }
+    if (req.url === '/v1/solana/swap/public-keys') {
+      // Resposta com Content-Length excedendo 2 MiB
+      const oversized = Buffer.alloc(2 * 1024 * 1024 + 1024, 0x62);
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'Content-Length': String(oversized.byteLength),
+      });
+      res.end(oversized);
+      return;
+    }
+    if (req.url === '/v1/solana/swap/policy') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, policyVersion: 'v1' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(resolve => upstreamServer.listen(0, '127.0.0.1', resolve));
+  const { port } = upstreamServer.address();
+  const prevUrl = process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
+  const prevToken = process.env.ARKHE_SOLANA_SWAP_TOKEN;
+  const prevAllowLoopback = process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
+  const intraOrigin = process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
+
+  const makeReq = action =>
+    new Request(`${intraOrigin}/api/solana-swap`, {
+      method: 'POST',
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${ownerSession.token}`,
+      },
+      body: JSON.stringify({ action }),
+    });
+
+  try {
+    process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL = `http://127.0.0.1:${port}`;
+    process.env.ARKHE_SOLANA_SWAP_TOKEN = 'synthetic-solana-swap-token';
+    process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS = '1';
+
+    // Controle positivo: resposta pequena 200 JSON funciona normalmente
+    const okRes = await POST(makeReq('policy'));
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(await okRes.json(), { ok: true, policyVersion: 'v1' });
+
+    // Redirecionamento 3xx deve ser bloqueado com 502 sem seguir o Location
+    const redirectRes = await POST(makeReq('health'));
+    assert.equal(redirectRes.status, 502, '3xx redirect deve retornar 502');
+    assert.equal(redirectedHit, false, 'redirect target nunca deve ser acessado');
+
+    // Resposta chunked > 2 MiB deve ser bloqueada com 502
+    const chunkedOversizedRes = await POST(makeReq('checkpoint'));
+    assert.equal(chunkedOversizedRes.status, 502, 'resposta chunked > 2 MiB deve retornar 502');
+
+    // Resposta com Content-Length > 2 MiB deve ser bloqueada com 502
+    const clOversizedRes = await POST(makeReq('public-keys'));
+    assert.equal(clOversizedRes.status, 502, 'resposta com Content-Length > 2 MiB deve retornar 502');
+  } finally {
+    if (prevUrl === undefined) delete process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
+    else process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.ARKHE_SOLANA_SWAP_TOKEN;
+    else process.env.ARKHE_SOLANA_SWAP_TOKEN = prevToken;
+    if (prevAllowLoopback === undefined) delete process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
+    else process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS = prevAllowLoopback;
+    await new Promise(resolve => upstreamServer.close(resolve));
+  }
+});
+

@@ -30,6 +30,7 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.PLATFORM_BILLING_REL,
         rg.DESIGN_PARTNERS_REL,
         rg.SALESFORCE_ROOT_WORKFLOW_REL,
+        rg.SALESFORCE_PROMOTE_WORKFLOW_REL,
         rg.SALESFORCE_OPERATIONS_REL,
         rg.SALESFORCE_IMPLEMENTATION_REL,
         rg.ONPREM_PROFILE_REL,
@@ -801,6 +802,81 @@ class ReleaseGatesTests(unittest.TestCase):
                     any(wf_rel in err and "needs" in err for err in mut_errors),
                     msg=f"Expected failure when removing release-train-gate from needs in {wf_rel}, got {mut_errors}",
                 )
+
+    def test_publish_and_promote_workflows_require_release_evidence_ledger_gate(self) -> None:
+        required_workflows = (
+            (rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL, "publish-release", "technical_preview"),
+            (rg.WINDOWS_RELEASE_WORKFLOW_REL, "publish-release", "commercial_ga"),
+            (rg.SALESFORCE_PROMOTE_WORKFLOW_REL, "promote", "commercial_ga"),
+        )
+        for wf_rel, target_job, expected_tier in required_workflows:
+            wf_path = ROOT / wf_rel
+            self.assertTrue(wf_path.is_file(), msg=f"Missing workflow: {wf_rel}")
+            jobs = rg._parse_workflow_jobs(wf_path.read_text(encoding="utf-8"))
+            self.assertIn(
+                rg.RELEASE_TRAIN_GATE_JOB_ID,
+                jobs,
+                msg=f"{wf_rel} must define job `{rg.RELEASE_TRAIN_GATE_JOB_ID}`",
+            )
+            self.assertIn(target_job, jobs, msg=f"{wf_rel} missing target job `{target_job}`")
+            needs = rg._extract_job_needs(jobs[target_job])
+            self.assertIn(
+                rg.RELEASE_TRAIN_GATE_JOB_ID,
+                needs,
+                msg=f"{wf_rel}: `{target_job}` must depend on `{rg.RELEASE_TRAIN_GATE_JOB_ID}`",
+            )
+            self.assertIn(
+                rg.REUSABLE_RELEASE_TRAIN_GATE_USES,
+                jobs[rg.RELEASE_TRAIN_GATE_JOB_ID],
+                msg=f"{wf_rel}: `{rg.RELEASE_TRAIN_GATE_JOB_ID}` must call `{rg.REUSABLE_RELEASE_TRAIN_GATE_USES}`",
+            )
+            self.assertIn(
+                f"tier: {expected_tier}",
+                jobs[rg.RELEASE_TRAIN_GATE_JOB_ID],
+                msg=f"{wf_rel}: `{rg.RELEASE_TRAIN_GATE_JOB_ID}` must pass `tier: {expected_tier}`",
+            )
+
+        gate_jobs = rg._parse_workflow_jobs(
+            (ROOT / rg.RELEASE_TRAIN_WORKFLOW_REL).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            rg._job_has_valid_evidence_ledger_commands(
+                gate_jobs[rg.RELEASE_TRAIN_LEDGER_GATE_JOB],
+            ),
+            [],
+        )
+        self.assertEqual(rg.check_release_workflow_ledger_gates(ROOT), [])
+
+        # Mutation check: removing the gate from `needs:` or removing verify_release_evidence.py must fail closed
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            win_wf = repo / rg.WINDOWS_RELEASE_WORKFLOW_REL
+            original_win = win_wf.read_text(encoding="utf-8")
+            mutated_needs = original_win.replace(f", {rg.RELEASE_TRAIN_GATE_JOB_ID}", "").replace(
+                f"- {rg.RELEASE_TRAIN_GATE_JOB_ID}", ""
+            )
+            win_wf.write_text(mutated_needs, encoding="utf-8")
+            needs_errors = rg.check_release_workflow_ledger_gates(repo)
+            self.assertTrue(
+                any(rg.WINDOWS_RELEASE_WORKFLOW_REL in err for err in needs_errors),
+                msg=needs_errors,
+            )
+            win_wf.write_text(original_win, encoding="utf-8")
+
+            gate_wf = repo / rg.RELEASE_TRAIN_WORKFLOW_REL
+            original_gate = gate_wf.read_text(encoding="utf-8")
+            gate_wf.write_text(
+                original_gate.replace("--evaluate-release-train", "--dry-run"),
+                encoding="utf-8",
+            )
+            cmd_errors = rg.check_release_workflow_ledger_gates(repo)
+            self.assertTrue(
+                any(
+                    rg.RELEASE_TRAIN_WORKFLOW_REL in err and "verify_release_evidence.py" in err
+                    for err in cmd_errors
+                ),
+                msg=cmd_errors,
+            )
 
 
 if __name__ == "__main__":

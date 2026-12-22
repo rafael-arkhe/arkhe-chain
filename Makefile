@@ -1,8 +1,9 @@
-.PHONY: doctor bootstrap verify-static check-contracts verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit
+.PHONY: doctor bootstrap verify-static check-contracts verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit validate compile package verify install deploy pipeline-local
 BASE_REF ?= origin/main
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
 PR_QUEUE_ARGS ?=
+DEPLOY_CONFIRM ?= 0
 
 doctor:
 	python3 scripts/dev_doctor.py
@@ -77,3 +78,29 @@ wasm-check:
 	pnpm verify:wasm
 	pnpm build:adapters
 	pnpm test:adapters
+
+# Pipeline canônico local de 7 estágios (camada fina de delegação fail-closed)
+validate: verify-static fmt
+	python3 tools/scripts/check_repo_hygiene.py
+	python3 scripts/check_pt_br_locale.py
+	python3 scripts/verify_spec_lock.py
+
+compile:
+	cargo build --workspace --locked
+
+package: node-build
+	cargo build --workspace --release --locked
+
+verify: check-contracts cognition-conformance
+	python3 scripts/check_release_gates.py --check
+
+install: bootstrap
+
+deploy: verify
+	@if [ "$(DEPLOY_CONFIRM)" != "1" ]; then \
+		echo "ERRO (fail-closed): deploy remoto bloqueado por padrão. Defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
+		exit 1; \
+	fi
+	@echo "Portões de verify aprovados e DEPLOY_CONFIRM=1 confirmado; utilize o workflow de release fixado por SHA-40 para publicação remota."
+
+pipeline-local: validate compile test package verify install

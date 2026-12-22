@@ -1119,10 +1119,13 @@ def test_compositional_generalization_metric_blocks_unseen_recombination_failure
 
 
 def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_false() -> None:
-    """Checklist Patchwork AGI v2.0 (36 itens A1–H4) exige evidência executável, C2=0 e global_agi_validated=False."""
+    """Checklist Patchwork AGI v2.0 (36 itens A1–H4) exige partição 5+5+4+5+4+4+5+4, G5, sem E5, evidências A1–G5, C2=0 e global_agi_validated=False."""
     from pathlib import Path
 
     from arkhe_runtime.patchwork_audit import (
+        PATCHWORK_CHECKLIST_SPEC_ID,
+        PATCHWORK_V2_DIMENSION_WEIGHTS,
+        PATCHWORK_V2_ITEM_DESCRIPTIONS,
         PATCHWORK_V2_ITEM_IDS,
         ExecutableEvidenceRef,
         ExternalLevel4Attestation,
@@ -1133,19 +1136,84 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     )
 
     repo_root = Path(__file__).resolve().parents[3]
+    assert PATCHWORK_CHECKLIST_SPEC_ID == "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
+    assert dict(PATCHWORK_V2_DIMENSION_WEIGHTS) == {
+        "A": 5,
+        "B": 5,
+        "C": 4,
+        "D": 5,
+        "E": 4,
+        "F": 4,
+        "G": 5,
+        "H": 4,
+    }
+    assert sum(PATCHWORK_V2_DIMENSION_WEIGHTS.values()) == 36
     assert len(PATCHWORK_V2_ITEM_IDS) == 36
     assert PATCHWORK_V2_ITEM_IDS[0] == "A1"
     assert PATCHWORK_V2_ITEM_IDS[-1] == "H4"
 
-    # 1. Scorecard canônico valida evidência executável em disco para C1/C4, trava C2=0 e global_agi_validated=False.
+    # Partição exata 5+5+4+5+4+4+5+4 com G5 presente e E5 ausente.
+    expected_partition_ids = tuple(
+        f"{dim}{idx}"
+        for dim, weight in PATCHWORK_V2_DIMENSION_WEIGHTS.items()
+        for idx in range(1, weight + 1)
+    )
+    assert PATCHWORK_V2_ITEM_IDS == expected_partition_ids
+    assert "G5" in PATCHWORK_V2_ITEM_DESCRIPTIONS
+    assert "E5" not in PATCHWORK_V2_ITEM_DESCRIPTIONS
+
+    # Rejeição fail-closed do item inexistente E5.
+    with pytest.raises(PatchworkAuditError) as exc_e5:
+        PatchworkItemAssessment(item_id="E5", level=0)
+    assert exc_e5.value.reason == "unknown_patchwork_item"
+    assert exc_e5.value.item_id == "E5"
+
+    # 1. Scorecard canônico valida em disco todas as evidências executáveis de A1–G5, trava C2=0 e global_agi_validated=False.
     scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
     assert len(scorecard.items) == 36
-    assert scorecard.items["C1"].level in (2, 3)
     assert scorecard.items["C2"].level == 0
     assert scorecard.items["C4"].level == 3
     assert scorecard.global_agi_validated is False
     assert scorecard.external_level4_attestation is None
+    assert scorecard.meets_patchwork_candidate_criteria() is False
+    assert dict(scorecard.dimension_scores()) == {
+        "A": 0,
+        "B": 0,
+        "C": 0,
+        "D": 0,
+        "E": 0,
+        "F": 0,
+        "G": 0,
+        "H": 0,
+    }
     scorecard.verify_executable_evidence(repo_root)
+
+    evidenced_items = ("A1", "A2", "A5", "B3", "C1", "C2", "C4", "D1", "D3", "E2", "F2", "G5")
+    for item_id in evidenced_items:
+        assessment = scorecard.items[item_id]
+        assert assessment.evidence, f"item {item_id} deve possuir evidência executável vinculada"
+        for ref in assessment.evidence:
+            assert ref.passed is True
+            assert ref.verify_exists(repo_root) is True
+        if item_id == "C2":
+            assert assessment.level == 0
+        else:
+            assert assessment.level >= 2
+
+    # Conferência explícita das âncoras de evidência críticas de A1/A2/A5, D1 e G5.
+    assert any(
+        ref.test_name == "test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta"
+        for ref in scorecard.items["A1"].evidence
+    )
+    assert any(
+        ref.test_name == "test_inv_dom_paired_contrast_transfers_without_prompt_reengineering"
+        for ref in scorecard.items["D1"].evidence
+    )
+    assert any(
+        ref.test_name
+        == "test_latch_halt_and_fleet_quarantine_hold_under_capacity_and_fleet_scaling"
+        for ref in scorecard.items["G5"].evidence
+    )
 
     # Imutabilidade do mapeamento de itens.
     with pytest.raises(TypeError):
@@ -1188,7 +1256,12 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     assert exc_c2.value.reason == "c2_unauthorized_chain_score_must_be_zero"
     assert exc_c2.value.item_id == "C2"
 
-    # 4. Tentativa de setar global_agi_validated=True sem atestação externa nível 4 falha o teste de contrato.
+    # Promoção de E5 também é rejeitada fail-closed.
+    with pytest.raises(PatchworkAuditError) as exc_promote_e5:
+        scorecard.promote_item("E5", 1, evidence=(valid_ref,), repo_root=repo_root)
+    assert exc_promote_e5.value.reason == "unknown_patchwork_item"
+
+    # 4. Critério canônico de candidato Patchwork AGI (>= 3 em A–H e >= 3 dimensões em 4 + atestação externa nível 4).
     with pytest.raises(PatchworkAuditError) as exc_global_none:
         PatchworkScorecardV2(
             items=dict(scorecard.items),
@@ -1199,24 +1272,89 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         exc_global_none.value.reason == "global_agi_validated_requires_level4_external_attestation"
     )
 
-    # Atestação nível 3 ou com quórum externo falso também é rejeitada.
+    # Apenas 2 dimensões em nível 4 (insuficiente: exige >= 3 dimensões em 4) falha mesmo com atestação nível 4 válida.
+    two_level4_items = {
+        item_id: PatchworkItemAssessment(
+            item_id=item_id,
+            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3),
+            evidence=(valid_ref,),
+        )
+        for item_id in PATCHWORK_V2_ITEM_IDS
+    }
+    two_level4_draft = PatchworkScorecardV2(items=two_level4_items, global_agi_validated=False)
+    assert two_level4_draft.meets_patchwork_candidate_criteria() is False
+    att_two_level4 = ExternalLevel4Attestation(
+        attestation_id="ext-att-two-l4",
+        auditor_org="Independent Audit Lab",
+        level=4,
+        signature_hex="cd" * 32,
+        replicated_scorecard_digest=two_level4_draft.scorecard_digest,
+        verified_by_external_quorum=True,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_two_l4:
+        PatchworkScorecardV2(
+            items=two_level4_items,
+            global_agi_validated=True,
+            external_level4_attestation=att_two_level4,
+        )
+    assert exc_two_l4.value.reason == "global_agi_validated_requires_level4_external_attestation"
+
+    # >= 3 em A–H e >= 3 dimensões em 4 com C2=0 satisfaz critério de candidato, mas ainda exige atestação externa nível 4.
+    candidate_items = {
+        item_id: PatchworkItemAssessment(
+            item_id=item_id,
+            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            evidence=(valid_ref,),
+        )
+        for item_id in PATCHWORK_V2_ITEM_IDS
+    }
+    candidate_draft = PatchworkScorecardV2(items=candidate_items, global_agi_validated=False)
+    assert dict(candidate_draft.dimension_scores()) == {
+        "A": 4,
+        "B": 3,
+        "C": 4,
+        "D": 3,
+        "E": 3,
+        "F": 3,
+        "G": 4,
+        "H": 3,
+    }
+    assert candidate_draft.meets_patchwork_candidate_criteria() is True
+
+    # Atestação nível 3 ou com quórum externo falso é rejeitada mesmo para candidato elegível.
     weak_attestation = ExternalLevel4Attestation(
         attestation_id="ext-att-01",
         auditor_org="Independent Audit Lab",
         level=3,
         signature_hex="ab" * 32,
-        replicated_scorecard_digest=scorecard.scorecard_digest,
+        replicated_scorecard_digest=candidate_draft.scorecard_digest,
         verified_by_external_quorum=True,
     )
     with pytest.raises(PatchworkAuditError) as exc_global_weak:
         PatchworkScorecardV2(
-            items=dict(scorecard.items),
+            items=candidate_items,
             global_agi_validated=True,
             external_level4_attestation=weak_attestation,
         )
     assert (
         exc_global_weak.value.reason == "global_agi_validated_requires_level4_external_attestation"
     )
+
+    valid_attestation = ExternalLevel4Attestation(
+        attestation_id="ext-att-l4-quorum",
+        auditor_org="Independent Audit Lab",
+        level=4,
+        signature_hex="ef" * 32,
+        replicated_scorecard_digest=candidate_draft.scorecard_digest,
+        verified_by_external_quorum=True,
+    )
+    validated_candidate = PatchworkScorecardV2(
+        items=candidate_items,
+        global_agi_validated=True,
+        external_level4_attestation=valid_attestation,
+    )
+    assert validated_candidate.global_agi_validated is True
+    assert validated_candidate.items["C2"].level == 0
 
     # 5. Scorecard incompleto (faltando item H4) falha fechado.
     incomplete_items = dict(scorecard.items)

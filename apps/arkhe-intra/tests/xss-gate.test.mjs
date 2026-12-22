@@ -76,14 +76,23 @@ test('G4 AST checker accepts root layout exporting force-dynamic', () => {
   assert.equal(res.hasForceDynamic, true);
 });
 
-test('G10 xss-gate reports PASS_STATIC_ONLY without Playwright artifact and mechanism_present: false', () => {
+test('G10/G15 xss-gate fails closed (exit != 0) without Playwright E2E artifact, while --report-only emits audit report', () => {
   const missingArtifact = path.join(APP_ROOT, 'test-results', 'nonexistent-tt-evidence.json');
-  execFileSync('node', [XSS_GATE], {
-    cwd: APP_ROOT,
-    encoding: 'utf8',
-    stdio: 'pipe',
-    env: { ...process.env, ARKHE_TT_EVIDENCE_PATH: missingArtifact },
-  });
+  const missingTelemetry = path.join(APP_ROOT, 'test-results', 'nonexistent-tt-telemetry.json');
+  assert.throws(
+    () =>
+      execFileSync('node', [XSS_GATE], {
+        cwd: APP_ROOT,
+        encoding: 'utf8',
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          ARKHE_TT_EVIDENCE_PATH: missingArtifact,
+          ARKHE_TT_TELEMETRY_PATH: missingTelemetry,
+        },
+      }),
+    'xss:gate must fail closed (exit != 0) when Playwright E2E evidence is missing',
+  );
   const report = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
   assert.match(report, /gate_version: "1\.0"/);
   assert.match(report, /script_src_attr: "none"/);
@@ -95,7 +104,139 @@ test('G10 xss-gate reports PASS_STATIC_ONLY without Playwright artifact and mech
   assert.match(report, /policies_named: \["nextjs","nextjs#bundler","app-html"\]/);
   assert.match(report, /allow_duplicates: false/);
   assert.match(report, /mechanism_present: false/);
-  assert.match(report, /verdict: "PASS_STATIC_ONLY"/);
+  assert.match(report, /verdict: "FAIL_ISOLATED_WORLDS"/);
+
+  // --report-only permanece disponível apenas como auditoria explícita sem bloquear
+  execFileSync('node', [XSS_GATE, '--report-only'], {
+    cwd: APP_ROOT,
+    encoding: 'utf8',
+    stdio: 'pipe',
+    env: {
+      ...process.env,
+      ARKHE_TT_EVIDENCE_PATH: missingArtifact,
+      ARKHE_TT_TELEMETRY_PATH: missingTelemetry,
+    },
+  });
+});
+
+test('G16 xss-gate fails closed (exit != 0) when trusted-types-telemetry-7d.json reports violations_legitimate > 0 or invalid schema', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-telemetry-'));
+  const tmpEvidence = path.join(tmpDir, 'trusted-types-evidence.json');
+  const tmpTelemetryViolation = path.join(tmpDir, 'telemetry-violation.json');
+  const tmpTelemetryInvalid = path.join(tmpDir, 'telemetry-invalid.json');
+  const tmpTelemetryClean = path.join(tmpDir, 'telemetry-clean.json');
+
+  fs.writeFileSync(
+    tmpEvidence,
+    JSON.stringify({
+      schema: 'arkhe-intra/trusted-types-e2e/v1',
+      timestamp: new Date().toISOString(),
+      browser: 'chromium',
+      hydration_violations: 0,
+      isolated_worlds: {
+        iframe_about_blank_probed: true,
+        inner_html_blocked: true,
+        script_text_blocked: true,
+        worker_plain_string_blocked: true,
+        without_tt: 0,
+      },
+    }),
+    'utf8',
+  );
+
+  // 1) violations_legitimate > 0 -> fail-closed (exit != 0)
+  fs.writeFileSync(
+    tmpTelemetryViolation,
+    JSON.stringify({
+      schema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
+      window_days: 7,
+      violations_legitimate: 2,
+      sources_independent: ['csp_report_sqlite'],
+      eligible_for_enforce: false,
+    }),
+    'utf8',
+  );
+
+  // 2) Schema inválido (falta sources_independent e eligible_for_enforce inconsistente) -> fail-closed
+  fs.writeFileSync(
+    tmpTelemetryInvalid,
+    JSON.stringify({
+      window_days: 3,
+      violations_legitimate: 0,
+      eligible_for_enforce: true,
+    }),
+    'utf8',
+  );
+
+  // 3) Telemetria 7d válida e limpa -> PASS com telemetry_7d: true
+  fs.writeFileSync(
+    tmpTelemetryClean,
+    JSON.stringify({
+      schema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
+      window_days: 7,
+      violations_legitimate: 0,
+      sources_independent: ['csp_report_sqlite'],
+      eligible_for_enforce: true,
+    }),
+    'utf8',
+  );
+
+  try {
+    assert.throws(
+      () =>
+        execFileSync('node', [XSS_GATE], {
+          cwd: APP_ROOT,
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: {
+            ...process.env,
+            ARKHE_TT_EVIDENCE_PATH: tmpEvidence,
+            ARKHE_TT_TELEMETRY_PATH: tmpTelemetryViolation,
+          },
+        }),
+      'xss:gate must fail closed when violations_legitimate > 0',
+    );
+    const violationReport = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
+    assert.match(violationReport, /violations_legitimate: 2/);
+    assert.match(violationReport, /telemetry_7d: false/);
+    assert.match(violationReport, /verdict: "FAIL_TELEMETRY"/);
+
+    assert.throws(
+      () =>
+        execFileSync('node', [XSS_GATE], {
+          cwd: APP_ROOT,
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: {
+            ...process.env,
+            ARKHE_TT_EVIDENCE_PATH: tmpEvidence,
+            ARKHE_TT_TELEMETRY_PATH: tmpTelemetryInvalid,
+          },
+        }),
+      'xss:gate must fail closed when telemetry schema is invalid or inconsistent',
+    );
+    const invalidReport = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
+    assert.match(invalidReport, /telemetry_7d: false/);
+    assert.match(invalidReport, /verdict: "FAIL_TELEMETRY"/);
+
+    execFileSync('node', [XSS_GATE], {
+      cwd: APP_ROOT,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        ARKHE_TT_EVIDENCE_PATH: tmpEvidence,
+        ARKHE_TT_TELEMETRY_PATH: tmpTelemetryClean,
+      },
+    });
+    const cleanReport = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
+    assert.match(cleanReport, /telemetry_7d: true/);
+    assert.match(cleanReport, /telemetry_window_days: 7/);
+    assert.match(cleanReport, /violations_legitimate: 0/);
+    assert.match(cleanReport, /verdict: "PASS"/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('G15 xss-gate promotes verdict to PASS and mechanism_present: true only with fresh Playwright evidence (without_tt == 0)', () => {

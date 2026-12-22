@@ -109,6 +109,20 @@ jobs:
           fi
           cargo clippy --locked -p "${PACKAGE}" --all-targets "${feature_args[@]}" -- -D warnings
 
+      - name: Validar documentação pública (cargo doc --no-deps --locked)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE: ${{ inputs.package }}
+          FEATURES: ${{ inputs.features }}
+        run: |
+          set -euo pipefail
+          feature_args=()
+          if [[ -n "${FEATURES}" ]]; then
+            feature_args=(--features "${FEATURES}")
+          fi
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p "${PACKAGE}" "${feature_args[@]}"
+
       - name: Executar testes (cargo test --locked)
         shell: bash
         working-directory: ${{ inputs.working_directory }}

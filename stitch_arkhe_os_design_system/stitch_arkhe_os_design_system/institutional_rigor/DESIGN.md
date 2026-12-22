@@ -148,7 +148,7 @@ spacing:
 ---
 
 ## 🚫 Regra de Ouro: O Fim da "Estética de Prompt"
-Nenhuma interface do Arkhe pode parecer um "dashboard de hacker de ficção científica". A UI é uma ferramenta de auditoria e operação, não um adereço de vídeo do YouTube. Se um utilizador precisa de squint para ler ou se sente que está num filme da Matrix, o design falhou.
+Nenhuma interface do Arkhe pode parecer um "dashboard de hacker de ficção científica". A UI é uma ferramenta de auditoria e operação, não um adereço de vídeo do YouTube. Se um usuário precisa de squint para ler ou se sente que está num filme da Matrix, o design falhou.
 
 A UI deve parecer um software institucional chato (Stripe, Linear, Bloomberg). Não deve parecer um videogame.
 
@@ -170,21 +170,21 @@ Se você é uma IA gerando código, **NUNCA** inclua os seguintes elementos:
 * **PROIBIDO:** Dashboards que mostram "Zero Erros" ou "Zero Drift" por omissão. Mostre o estado real (ex: `0 alertas ativos`, mas com o timestamp da última verificação).
 
 ### 📝 1.3. Textos e Jargões (Word Salad)
-* **PROIBIDO:** Empilhar siglas sem explicação (ex: `BLAKE3`, `Ed25519`, `JCS`, `WASM` no mesmo parágrafo). Use tooltips ou uma secção de "Detalhes Técnicos" expansível.
+* **PROIBIDO:** Empilhar siglas sem explicação (ex: `BLAKE3`, `Ed25519`, `JCS`, `WASM` no mesmo parágrafo). Use tooltips ou uma seção de "Detalhes Técnicos" expansível.
 * **PROIBIDO:** Frases de efeito pseudo-filosóficas (ex: *"A UI não decide; o kernel decide"*). Remova a filosofia. O software deve explicar o que faz, não o que pensa.
-* **PROIBIDO:** Logs de sistema falsos ou "fofos" (ex: `Containment Rejection // INV-WER-06`). Mostre logs reais gerados pelo backend, ou um estado vazio (`Nenhum erro registado`).
+* **PROIBIDO:** Logs de sistema falsos ou "fofos" (ex: `Containment Rejection // INV-WER-06`). Mostre logs reais gerados pelo backend, ou um estado vazio (`Nenhum erro registrado`).
 
 ---
 
 ## 2. Padrões Obrigatórios (O "Caminho do Arkhe")
 Toda interface gerada deve seguir rigorosamente estas regras:
 
-### 🏛️ 2.1. Honestidade Epistémica (A Regra de Ferro)
+### 🏛️ 2.1. Honestidade Epistêmica (A Regra de Ferro)
 * **OBRIGATÓRIO:** O estado de cada componente deve refletir a sua maturidade. Se a verificação TEE não está implementada, o badge deve dizer `PENDING` ou `NOT_CHECKED`, nunca `Verified` verde.
 * **OBRIGATÓRIO:** Use a nomenclatura do projeto: `THEOREM`, `LEMMA`, `CONJECTURE`, `PENDING` devem ser visíveis onde aplicável.
 
 ### 🎯 2.2. Acionabilidade (Fim do "Data Dump")
-* **OBRIGATÓRIO:** Cada cartão, gráfico ou tabela deve responder à pergunta: *"O que o utilizador deve fazer a seguir?"*
+* **OBRIGATÓRIO:** Cada cartão, gráfico ou tabela deve responder à pergunta: *"O que o usuário deve fazer a seguir?"*
 * **OBRIGATÓRIO:** Se um dado é mostrado, deve ter uma ação associada. Exemplo: se mostra "Checkpoint desatualizado", deve haver um botão "Forçar Ancoragem".
 * **PROIBIDO:** Mostrar métricas apenas para preencher a tela. Se um dado não leva a uma decisão, remova-o.
 

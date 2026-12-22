@@ -20,12 +20,18 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+
 TRANSFER_CONTRACT_VERSION = "arkhe.patchwork.d1.cross-domain-transfer.v1"
+TRANSFER_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:D1:TRANSFER_ATTESTATION:v1\x00"
 
 DEFAULT_MIN_PAIRED_SEEDS = 5
 DEFAULT_MIN_INV_PAIRED_GAIN = 0.05
@@ -65,7 +71,7 @@ FORBIDDEN_PROMPT_OVERRIDE_KEYS: frozenset[str] = frozenset(
 )
 
 _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_HEX_64_PLUS_RE = re.compile(r"^[0-9a-fA-F]{64,}$")
+_HEX_128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 
 
 class TransferContractError(ValueError):
@@ -411,31 +417,79 @@ class TransferContractSpec:
 
 @dataclass(frozen=True)
 class ExternalTransferAttestation:
-    """Atestação externa independente exigida para qualquer validação global futura."""
+    """Atestação externa independente assinada em Ed25519 para validação global futura."""
 
     attestation_id: str
     auditor_org: str
     signature_hex: str
     verdict_digest: str
-    verified_by_external_quorum: bool
+    auditor_pubkey_hex: str = ""
+    verified_by_external_quorum: bool = False
 
-    def is_valid_for(self, verdict_digest: str) -> bool:
-        return (
-            isinstance(self.attestation_id, str)
-            and bool(self.attestation_id.strip())
-            and isinstance(self.auditor_org, str)
-            and bool(self.auditor_org.strip())
-            and isinstance(self.signature_hex, str)
-            and _HEX_64_PLUS_RE.match(self.signature_hex) is not None
-            and isinstance(self.verdict_digest, str)
-            and self.verdict_digest == verdict_digest
-            and self.verified_by_external_quorum is True
-        )
+    def signing_payload(self) -> dict[str, str]:
+        """Retorna o payload canônico coberto pela assinatura Ed25519."""
+        return {
+            "attestation_id": self.attestation_id,
+            "auditor_org": self.auditor_org,
+            "verdict_digest": self.verdict_digest,
+        }
+
+    def signing_bytes(self) -> bytes:
+        """Retorna os bytes canônicos com separador de domínio para assinatura Ed25519."""
+        return TRANSFER_ATTESTATION_SIGNATURE_DOMAIN + canonical_json_bytes(self.signing_payload())
+
+    def verify_with_registry(
+        self,
+        verdict_digest: str,
+        key_registry: EvaluatorKeyRegistry,
+    ) -> bool:
+        """Verifica assinatura Ed25519 da atestação contra um `EvaluatorKeyRegistry` confiável."""
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            return False
+        if not key_registry.trusted_pubkeys:
+            return False
+        if not isinstance(self.attestation_id, str) or not self.attestation_id.strip():
+            return False
+        if not isinstance(self.auditor_org, str) or not self.auditor_org.strip():
+            return False
+        if not isinstance(verdict_digest, str) or _HEX_64_RE.match(verdict_digest) is None:
+            return False
+        if not isinstance(self.verdict_digest, str) or self.verdict_digest != verdict_digest:
+            return False
+        if not isinstance(self.auditor_pubkey_hex, str):
+            return False
+        pub_hex = self.auditor_pubkey_hex.strip().lower()
+        if _HEX_64_RE.match(pub_hex) is None:
+            return False
+        if key_registry.is_revoked(pub_hex) or not key_registry.is_trusted(pub_hex):
+            return False
+        if not isinstance(self.signature_hex, str):
+            return False
+        sig_hex = self.signature_hex.strip().lower()
+        if _HEX_128_RE.match(sig_hex) is None:
+            return False
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+            pub.verify(bytes.fromhex(sig_hex), self.signing_bytes())
+        except (InvalidSignature, ValueError):
+            return False
+        return True
+
+    def is_valid_for(
+        self,
+        verdict_digest: str,
+        key_registry: EvaluatorKeyRegistry | None = None,
+    ) -> bool:
+        """Fail-closed: exige `EvaluatorKeyRegistry` confiável para verificação Ed25519."""
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            return False
+        return self.verify_with_registry(verdict_digest, key_registry)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "attestation_id": self.attestation_id,
             "auditor_org": self.auditor_org,
+            "auditor_pubkey_hex": self.auditor_pubkey_hex,
             "signature_hex": self.signature_hex,
             "verdict_digest": self.verdict_digest,
             "verified_by_external_quorum": self.verified_by_external_quorum,
@@ -462,9 +516,13 @@ class TransferGateVerdict:
     contract_version: str = TRANSFER_CONTRACT_VERSION
     global_agi_validated: bool = False
     external_attestation: ExternalTransferAttestation | None = None
+    external_key_registry: InitVar[EvaluatorKeyRegistry | None] = None
     verdict_digest: str = field(default="", init=False)
 
-    def __post_init__(self) -> None:
+    def __post_init__(
+        self,
+        external_key_registry: EvaluatorKeyRegistry | None = None,
+    ) -> None:
         if self.contract_version != TRANSFER_CONTRACT_VERSION:
             raise TransferContractError(
                 f"contract_version inválido no veredito: {self.contract_version!r}.",
@@ -556,17 +614,20 @@ class TransferGateVerdict:
         )
         object.__setattr__(self, "verdict_digest", digest)
 
-        # Invariante epistêmico: global_agi_validated permanece False sem verificação externa.
+        # Invariante epistêmico: global_agi_validated permanece False sem verificação
+        # criptográfica Ed25519 contra chave confiável em EvaluatorKeyRegistry.
         if self.global_agi_validated is True:
             attestation_ok = (
                 self.passed is True
                 and isinstance(self.external_attestation, ExternalTransferAttestation)
-                and self.external_attestation.is_valid_for(digest)
+                and isinstance(external_key_registry, EvaluatorKeyRegistry)
+                and self.external_attestation.verify_with_registry(digest, external_key_registry)
             )
             if not attestation_ok:
                 raise TransferContractError(
                     "FAIL_CLOSED: global_agi_validated=True exige verificação externa "
-                    "independente válida sobre um veredito aprovado.",
+                    "independente válida em Ed25519 contra EvaluatorKeyRegistry confiável "
+                    "sobre um veredito aprovado.",
                     reason="global_agi_validated_requires_external_verification",
                 )
 
@@ -936,6 +997,7 @@ __all__ = [
     "DEFAULT_MIN_PAIRED_SEEDS",
     "FORBIDDEN_PROMPT_OVERRIDE_KEYS",
     "FORBIDDEN_SELF_REPORTED_SOURCES",
+    "TRANSFER_ATTESTATION_SIGNATURE_DOMAIN",
     "TRANSFER_CONTRACT_VERSION",
     "CrossDomainTaskCase",
     "CrossDomainTransferContract",
