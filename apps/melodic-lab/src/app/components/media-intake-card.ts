@@ -29,6 +29,14 @@ import {
 } from '../services/media-ingestion.service';
 import { MAX_MIDI_NOTES, ParsedMidiTrack } from '../services/midi-parser';
 
+export type CliCopyState = 'idle' | 'copied' | 'error';
+
+export const CLI_COPY_RESET_MS = 2500;
+
+export function escapeCliArg(value: string): string {
+  return `"${value}"`;
+}
+
 interface WaveformBar {
   x: number;
   y: number;
@@ -504,7 +512,9 @@ export class MediaIntakeCard {
   readonly isIngesting = signal<boolean>(false);
   readonly progress = signal<MediaIngestionProgress | null>(null);
   readonly cardError = signal<string>('');
-  readonly cliCopied = signal<boolean>(false);
+  readonly cliCopyState = signal<CliCopyState>('idle');
+  readonly cliCopyError = signal<string>('');
+  readonly cliCopied = computed(() => this.cliCopyState() === 'copied');
   readonly statusAnnouncement = signal<string>('');
 
   private activeController: AbortController | null = null;
@@ -698,7 +708,8 @@ export class MediaIntakeCard {
   async handleFile(file: File): Promise<void> {
     this.cancelIngestion();
     this.cardError.set('');
-    this.cliCopied.set(false);
+    this.cliCopyState.set('idle');
+    this.cliCopyError.set('');
 
     const controller = new AbortController();
     this.activeController = controller;
@@ -811,7 +822,8 @@ export class MediaIntakeCard {
     this.cancelIngestion();
     this.media.set(null);
     this.cardError.set('');
-    this.cliCopied.set(false);
+    this.cliCopyState.set('idle');
+    this.cliCopyError.set('');
     this.announceStatus(`Arquivo do Alvo ${this.side()} removido.`);
     this.focusElementAfterRender(this.fileInputId());
   }
@@ -834,13 +846,13 @@ export class MediaIntakeCard {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(cmd);
       }
-      this.cliCopied.set(true);
+      this.cliCopyState.set('copied');
       this.announceStatus(
         `Comando CLI do Alvo ${this.side()} copiado para a área de transferência.`,
         true,
       );
     } catch {
-      this.cliCopied.set(false);
+      this.cliCopyState.set('idle');
     }
   }
 
