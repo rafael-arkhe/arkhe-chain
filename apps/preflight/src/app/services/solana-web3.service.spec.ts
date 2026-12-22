@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { webcrypto } from 'node:crypto';
-import { SolanaWeb3Service } from './solana-web3.service';
+import { SolanaRpcHttpError, SolanaWeb3Service } from './solana-web3.service';
 import { base58Decode, base58Encode } from './crypto-utils';
 import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
@@ -90,5 +90,50 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect(() => signedMemoTransaction(new Uint8Array([1, 2, 3]), new Uint8Array(32))).toThrow(
       'Assinatura Ed25519 inválida.'
     );
+  });
+
+  it('rejects non-OK HTML proxy mutation without SyntaxError', async () => {
+    const service = new SolanaWeb3Service();
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('<html><body><h1>502 Bad Gateway</h1></body></html>', {
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: { 'Content-Type': 'text/html' }
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    let caught: unknown;
+    try {
+      await service.callRpc('sendTransaction', ['dGVzdA==']);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(caught).not.toBeInstanceOf(SyntaxError);
+    expect(caught).toBeInstanceOf(SolanaRpcHttpError);
+    const httpError = caught as SolanaRpcHttpError;
+    expect(httpError.status).toBe(502);
+    expect(httpError.message).toContain('502');
+  });
+
+  it('preserves structured JSON error message on non-OK proxy mutation', async () => {
+    const service = new SolanaWeb3Service();
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'Origem não permitida.' }), {
+        status: 403,
+        statusText: 'Forbidden',
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(service.callRpc('requestAirdrop', ['pub', 1000])).rejects.toMatchObject({
+      name: 'SolanaRpcHttpError',
+      status: 403,
+      message: expect.stringContaining('Origem não permitida.')
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

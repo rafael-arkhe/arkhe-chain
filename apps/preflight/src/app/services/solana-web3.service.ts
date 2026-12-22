@@ -170,8 +170,25 @@ export class SolanaWeb3Service {
     // Mutations use a single request: a lost response must never cause automatic resubmission.
     if (['sendTransaction', 'requestAirdrop'].includes(method)) {
       const response = await fetch('/api/solana-proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rpcUrl, body: payload }), signal: AbortSignal.timeout(15000) });
+      if (!response.ok) {
+        const bodyText = (await response.text().catch(() => '')).trim();
+        let detail = '';
+        if (bodyText) {
+          try {
+            const parsed = JSON.parse(bodyText) as { error?: string | { message?: string } };
+            detail = typeof parsed.error === 'string' ? parsed.error : parsed.error?.message || '';
+          } catch {
+            if (!/^</.test(bodyText)) detail = bodyText.slice(0, 200);
+          }
+        }
+        throw new SolanaRpcHttpError(
+          response.status,
+          response.statusText,
+          detail ? `Proxy Solana HTTP ${response.status}: ${detail}` : undefined
+        );
+      }
       const json = await response.json();
-      if (!response.ok || json.error) throw new Error(json.error?.message || json.error || 'Falha na requisição Solana.');
+      if (json.error) throw new Error(json.error?.message || json.error || 'Falha na requisição Solana.');
       return json.result as T;
     }
 
@@ -207,7 +224,7 @@ export class SolanaWeb3Service {
     });
 
     if (!proxyResponse.ok) {
-      throw new Error(`Proxy Solana HTTP ${proxyResponse.status}: ${proxyResponse.statusText}`);
+      throw new SolanaRpcHttpError(proxyResponse.status, proxyResponse.statusText);
     }
 
     const proxyJson = await proxyResponse.json();
