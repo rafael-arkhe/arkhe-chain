@@ -20,6 +20,11 @@
 pub use crate::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode,
 };
+pub use crate::journal_sink::{
+    shm_journal_path_for_disk, JournalSink, JournalSinkConfig, JournalSinkTelemetry,
+    ShmDiskCheckpointSink, CHECKPOINT_QUEUE_OVERFLOW_ERROR, DEFAULT_CHECKPOINT_QUEUE_MAX_ENTRIES,
+    JOURNAL_SHM_DIR_ENV,
+};
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 pub use crate::kill_switch_shm::{
     kill_switch_shm_path_for_db, update_cross_process_kill_switch, KillSwitchShm,
@@ -1810,11 +1815,11 @@ const JOURNAL_HEADER_MAGIC: &[u8; 8] = b"ARKHAAE1";
 /// Versão canônica do esquema binário do journal.
 const JOURNAL_SCHEMA_VERSION: u32 = 1;
 /// Tamanho fixo do cabeçalho do journal em bytes.
-const JOURNAL_HEADER_BYTES: usize = 64;
+pub(crate) const JOURNAL_HEADER_BYTES: usize = 64;
 /// Magic de cada registro append-only do journal.
 const JOURNAL_ENTRY_MAGIC: &[u8; 4] = b"AAER";
 /// Tamanho fixo de cada registro do journal em bytes.
-const JOURNAL_ENTRY_BYTES: usize = 160;
+pub(crate) const JOURNAL_ENTRY_BYTES: usize = 160;
 /// Capacidade inicial pré-alocada de registros no arquivo binário.
 const DEFAULT_JOURNAL_CAPACITY_ENTRIES: u64 = 32_768;
 /// Mensagem determinística de erro quando o journal mmap já possui lock exclusivo ativo.
@@ -2030,26 +2035,26 @@ fn decode_journal_entry(
 }
 
 #[cfg(unix)]
-fn write_exact_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn write_exact_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(buf, offset)
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
 }
 
 #[cfg(not(unix))]
-fn write_exact_at(mut file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn write_exact_at(mut file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(buf)
 }
 
 #[cfg(not(unix))]
-fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)
@@ -2110,7 +2115,6 @@ impl BuildHasher for NonceBuildHasher {
 }
 
 struct MmapJournalInner {
-    file: File,
     capacity_entries: u64,
     next_sequence: u64,
     entries: HashMap<[u8; 32], DurableNonceEntry, NonceBuildHasher>,
@@ -2119,28 +2123,18 @@ struct MmapJournalInner {
     decoded_entries: Vec<DurableNonceEntry>,
 }
 
-#[cfg(test)]
-#[derive(Default)]
-struct MmapJournalSyncTelemetry {
-    creation_sync_all_barriers: AtomicU64,
-    parent_dir_syncs: AtomicU64,
-    expansion_sync_all_barriers: AtomicU64,
-    forced_sync_data_calls: AtomicU64,
-    steady_state_sync_data_calls: AtomicU64,
-}
-
-/// Journal binário append-only pré-alocado com CRC32C e group commit adaptativo
-/// lock-free sobre ring-buffer [`RtFrameShm`] (`fdatasync` síncrono pré-despacho
-/// preservando `AAE-2`, `AAE-3` e orçamento RT `AAE-6`).
+/// Journal binário append-only pré-alocado com CRC32C, escrita síncrona em memória
+/// compartilhada persistente (`/dev/shm` ou backend DAX) no hot path de 1 kHz e
+/// checkpointing assíncrono em lote para o disco via [`JournalSink`] (`AAE-2`, `AAE-3`, `AAE-6`).
 pub struct MmapNonceJournal {
     path: PathBuf,
     inner: Mutex<MmapJournalInner>,
+    sink: Box<dyn JournalSink>,
     ring: RtFrameShm,
     leader_active: AtomicBool,
     last_error: RwLock<Option<String>>,
     healthy: AtomicBool,
-    #[cfg(test)]
-    sync_telemetry: Arc<MmapJournalSyncTelemetry>,
+    telemetry: Arc<JournalSinkTelemetry>,
 }
 
 impl MmapNonceJournal {
@@ -2152,6 +2146,16 @@ impl MmapNonceJournal {
     pub fn open_with_capacity(
         path: impl Into<PathBuf>,
         initial_capacity: u64,
+    ) -> Result<Self, String> {
+        Self::open_with_config(path, initial_capacity, JournalSinkConfig::default())
+    }
+
+    /// Abre ou inicializa o journal com configuração explícita de SHM/DAX e limite de fila
+    /// de checkpoint assíncrono em disco (fail-closed).
+    pub fn open_with_config(
+        path: impl Into<PathBuf>,
+        initial_capacity: u64,
+        sink_config: JournalSinkConfig,
     ) -> Result<Self, String> {
         let path = path.into();
         if path.as_os_str().is_empty() {
@@ -2179,8 +2183,7 @@ impl MmapNonceJournal {
             }
         }
 
-        #[cfg(test)]
-        let sync_telemetry = Arc::new(MmapJournalSyncTelemetry::default());
+        let telemetry = Arc::new(JournalSinkTelemetry::default());
 
         let meta_len = file
             .metadata()
@@ -2194,8 +2197,7 @@ impl MmapNonceJournal {
                 .map_err(|e| format!("falha ao pré-alocar journal mmap: {e}"))?;
             file.sync_all()
                 .map_err(|e| format!("falha no fsync de pré-alocação do journal mmap: {e}"))?;
-            #[cfg(test)]
-            sync_telemetry
+            telemetry
                 .creation_sync_all_barriers
                 .fetch_add(1, Ordering::Relaxed);
             let header = encode_journal_header(capacity);
@@ -2203,20 +2205,17 @@ impl MmapNonceJournal {
                 .map_err(|e| format!("falha ao gravar cabeçalho do journal mmap: {e}"))?;
             file.sync_all()
                 .map_err(|e| format!("falha no fsync inicial do cabeçalho do journal mmap: {e}"))?;
-            #[cfg(test)]
-            sync_telemetry
+            telemetry
                 .creation_sync_all_barriers
                 .fetch_add(1, Ordering::Relaxed);
             sync_parent_dir(&path)
                 .map_err(|e| format!("falha no fsync do diretório pai do journal mmap: {e}"))?;
-            #[cfg(all(test, unix))]
-            sync_telemetry
-                .parent_dir_syncs
-                .fetch_add(1, Ordering::Relaxed);
+            #[cfg(unix)]
+            telemetry.parent_dir_syncs.fetch_add(1, Ordering::Relaxed);
             (
                 capacity,
                 0u64,
-                HashMap::with_capacity_and_hasher(4096, NonceBuildHasher),
+                HashMap::with_capacity_and_hasher(16_384, NonceBuildHasher),
             )
         } else {
             if meta_len < JOURNAL_HEADER_BYTES as u64 {
@@ -2225,14 +2224,14 @@ impl MmapNonceJournal {
             let mut header_buf = [0u8; JOURNAL_HEADER_BYTES];
             read_exact_at(&file, &mut header_buf, 0)
                 .map_err(|e| format!("falha ao ler cabeçalho do journal mmap: {e}"))?;
-            let cap = decode_journal_header(&header_buf)?;
+            let mut cap = decode_journal_header(&header_buf)?;
             let expected_min = (JOURNAL_HEADER_BYTES as u64) + cap * (JOURNAL_ENTRY_BYTES as u64);
             if meta_len < expected_min {
                 return Err(format!(
                     "journal mmap truncado: tamanho {meta_len} menor que o esperado {expected_min}"
                 ));
             }
-            let mut map = HashMap::with_capacity_and_hasher(4096, NonceBuildHasher);
+            let mut map = HashMap::with_capacity_and_hasher(16_384, NonceBuildHasher);
             let mut seq = 0u64;
             let mut slot_buf = [0u8; JOURNAL_ENTRY_BYTES];
             while seq < cap {
@@ -2246,8 +2245,99 @@ impl MmapNonceJournal {
                 map.insert(decoded.nonce.0, decoded);
                 seq += 1;
             }
+
+            // Reidrata entradas gravadas no SHM persistente que ainda não haviam concluído
+            // checkpoint em disco antes de um crash abrupto (fail-closed em CRC32C).
+            let shm_path = shm_journal_path_for_disk(&path, sink_config.shm_dir.as_deref());
+            if shm_path.exists() {
+                let shm_file = OpenOptions::new().read(true).open(&shm_path).map_err(|e| {
+                    format!(
+                        "falha ao abrir SHM persistente {} para recuperação: {e}",
+                        shm_path.display()
+                    )
+                })?;
+                let shm_len = shm_file
+                    .metadata()
+                    .map_err(|e| format!("falha ao inspecionar metadados do SHM: {e}"))?
+                    .len();
+                if shm_len >= JOURNAL_HEADER_BYTES as u64 {
+                    let mut shm_header = [0u8; JOURNAL_HEADER_BYTES];
+                    read_exact_at(&shm_file, &mut shm_header, 0)
+                        .map_err(|e| format!("falha ao ler cabeçalho do SHM: {e}"))?;
+                    let shm_cap = decode_journal_header(&shm_header)?;
+                    let mut recovered_raw = Vec::new();
+                    let mut recovered_entries = Vec::new();
+                    let mut shm_seq = seq;
+                    while shm_seq < shm_cap {
+                        let offset =
+                            (JOURNAL_HEADER_BYTES as u64) + shm_seq * (JOURNAL_ENTRY_BYTES as u64);
+                        if offset + (JOURNAL_ENTRY_BYTES as u64) > shm_len {
+                            break;
+                        }
+                        read_exact_at(&shm_file, &mut slot_buf, offset).map_err(|e| {
+                            format!("falha ao ler entrada {shm_seq} do SHM persistente: {e}")
+                        })?;
+                        if slot_buf.iter().all(|&b| b == 0) {
+                            break;
+                        }
+                        let decoded = decode_journal_entry(shm_seq, &slot_buf)?;
+                        recovered_raw.extend_from_slice(&slot_buf);
+                        recovered_entries.push(decoded);
+                        shm_seq += 1;
+                    }
+                    if !recovered_entries.is_empty() {
+                        let needed_end = seq.saturating_add(recovered_entries.len() as u64);
+                        if needed_end > cap {
+                            while cap < needed_end {
+                                cap = cap.saturating_add(16_384);
+                            }
+                            let new_len =
+                                (JOURNAL_HEADER_BYTES as u64) + cap * (JOURNAL_ENTRY_BYTES as u64);
+                            file.set_len(new_len).map_err(|e| {
+                                format!(
+                                    "falha ao expandir journal em disco na recuperação SHM: {e}"
+                                )
+                            })?;
+                            file.sync_all().map_err(|e| {
+                                format!("falha no fsync de expansão na recuperação SHM: {e}")
+                            })?;
+                            let new_header = encode_journal_header(cap);
+                            write_exact_at(&file, &new_header, 0).map_err(|e| {
+                                format!("falha ao atualizar cabeçalho na recuperação SHM: {e}")
+                            })?;
+                            file.sync_all().map_err(|e| {
+                                format!("falha no fsync de cabeçalho na recuperação SHM: {e}")
+                            })?;
+                        }
+                        let start_offset =
+                            (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
+                        write_exact_at(&file, &recovered_raw, start_offset).map_err(|e| {
+                            format!(
+                                "falha ao gravar entradas recuperadas do SHM no journal em disco: {e}"
+                            )
+                        })?;
+                        file.sync_all().map_err(|e| {
+                            format!("falha no fsync após recuperação do SHM em disco: {e}")
+                        })?;
+                        for entry in recovered_entries {
+                            map.insert(entry.nonce.0, entry);
+                            seq += 1;
+                        }
+                    }
+                }
+            }
             (cap, seq, map)
         };
+
+        let header = encode_journal_header(capacity_entries);
+        let sink = ShmDiskCheckpointSink::start(
+            file,
+            &path,
+            capacity_entries,
+            &header,
+            &sink_config,
+            Arc::clone(&telemetry),
+        )?;
 
         let shm_path = rt_frame_shm_path_for_journal(&path);
         let ring = RtFrameShm::open_or_init(&shm_path).map_err(|e| {
@@ -2260,30 +2350,39 @@ impl MmapNonceJournal {
         Ok(Self {
             path,
             inner: Mutex::new(MmapJournalInner {
-                file,
                 capacity_entries,
                 next_sequence,
                 entries,
-                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 64),
+                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 128),
                 drain_buf: Vec::with_capacity(128),
                 decoded_entries: Vec::with_capacity(128),
             }),
+            sink: Box::new(sink),
             ring,
             leader_active: AtomicBool::new(false),
             last_error: RwLock::new(None),
             healthy: AtomicBool::new(true),
-            #[cfg(test)]
-            sync_telemetry,
+            telemetry,
         })
     }
 
+    /// Retorna a telemetria atômica de sincronização e checkpoint do journal.
+    pub fn telemetry(&self) -> Arc<JournalSinkTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
     #[cfg(test)]
-    fn sync_telemetry(&self) -> Arc<MmapJournalSyncTelemetry> {
-        Arc::clone(&self.sync_telemetry)
+    fn sync_telemetry(&self) -> Arc<JournalSinkTelemetry> {
+        self.telemetry()
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna o número atual de entradas pendentes na fila de checkpoint em disco.
+    pub fn pending_checkpoint_entries(&self) -> usize {
+        self.sink.pending_checkpoint_entries()
     }
 
     fn record_error(&self, err: &str) {
@@ -2317,44 +2416,16 @@ impl MmapNonceJournal {
                 while new_cap < needed_end {
                     new_cap = new_cap.saturating_add(16_384);
                 }
-                let new_len =
-                    (JOURNAL_HEADER_BYTES as u64) + new_cap * (JOURNAL_ENTRY_BYTES as u64);
-                guard.file.set_len(new_len).map_err(|e| {
-                    let msg = format!("falha ao expandir journal mmap: {e}");
-                    self.record_error(&msg);
-                    msg
-                })?;
-                guard.file.sync_all().map_err(|e| {
-                    let msg = format!("falha no fsync de expansão de tamanho do journal mmap: {e}");
-                    self.record_error(&msg);
-                    msg
-                })?;
-                #[cfg(test)]
-                self.sync_telemetry
-                    .expansion_sync_all_barriers
-                    .fetch_add(1, Ordering::Relaxed);
                 let header = encode_journal_header(new_cap);
-                write_exact_at(&guard.file, &header, 0).map_err(|e| {
-                    let msg = format!("falha ao atualizar cabeçalho do journal mmap: {e}");
-                    self.record_error(&msg);
-                    msg
-                })?;
-                guard.file.sync_all().map_err(|e| {
-                    let msg =
-                        format!("falha no fsync de cabeçalho após expansão do journal mmap: {e}");
-                    self.record_error(&msg);
-                    msg
-                })?;
-                #[cfg(test)]
-                self.sync_telemetry
-                    .expansion_sync_all_barriers
-                    .fetch_add(1, Ordering::Relaxed);
+                self.sink
+                    .expand_capacity(new_cap, &header)
+                    .inspect_err(|msg| {
+                        self.record_error(msg);
+                    })?;
                 guard.capacity_entries = new_cap;
             }
 
             let start_seq = guard.next_sequence;
-            let start_offset =
-                (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
             guard.write_buf.clear();
             guard.write_buf.reserve(batch_len * JOURNAL_ENTRY_BYTES);
             for idx in 0..batch_len {
@@ -2368,37 +2439,22 @@ impl MmapNonceJournal {
                 guard.write_buf.extend_from_slice(&encoded);
                 guard.decoded_entries.push(entry);
             }
-            write_exact_at(&guard.file, &guard.write_buf, start_offset).map_err(|e| {
-                let msg = format!(
-                    "falha ao gravar lote a partir da entrada {start_seq} no journal mmap: {e}"
-                );
-                self.record_error(&msg);
-                msg
-            })?;
+            let requires_sync = force_sync
+                || guard
+                    .drain_buf
+                    .iter()
+                    .any(|item| item.kind == RtFrameKind::NonceReserveSync);
+            self.sink
+                .write_rt_batch(start_seq, &guard.write_buf, batch_len, requires_sync)
+                .inspect_err(|msg| {
+                    self.record_error(msg);
+                })?;
         }
 
-        let needs_sync = force_sync
-            || guard
-                .drain_buf
-                .iter()
-                .any(|item| item.kind == RtFrameKind::NonceReserveSync);
-        if needs_sync {
-            guard.file.sync_data().map_err(|e| {
-                let msg = format!("falha no fdatasync em grupo do journal mmap: {e}");
-                self.record_error(&msg);
-                msg
+        if force_sync {
+            self.sink.flush_disk_checkpoint().inspect_err(|msg| {
+                self.record_error(msg);
             })?;
-            #[cfg(test)]
-            {
-                self.sync_telemetry
-                    .steady_state_sync_data_calls
-                    .fetch_add(1, Ordering::Relaxed);
-                if force_sync {
-                    self.sync_telemetry
-                        .forced_sync_data_calls
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
         }
 
         let decoded_len = guard.decoded_entries.len();
@@ -2527,7 +2583,7 @@ impl MmapNonceJournal {
                 return self.run_leader_loop(Some(my_ticket), false);
             }
             spins = spins.saturating_add(1);
-            if spins < 1_536 {
+            if spins < 64 {
                 std::hint::spin_loop();
             } else {
                 std::thread::yield_now();
@@ -2582,10 +2638,13 @@ impl DurableNonceJournal for MmapNonceJournal {
         if !self.healthy.load(Ordering::Acquire) {
             return Err((
                 BlockedCode::BlockedDependencyUnavailable,
-                "journal mmap indisponível ou corrompido".into(),
+                self.current_error()
+                    .unwrap_or_else(|| "journal mmap indisponível ou corrompido".into()),
             ));
         }
-        Ok(())
+        self.sink
+            .health_check()
+            .map_err(|err| (BlockedCode::BlockedDependencyUnavailable, err))
     }
 
     fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
@@ -2644,6 +2703,7 @@ impl DurableNonceJournal for MmapNonceJournal {
 
     fn abort_handle(&self) {
         self.healthy.store(false, Ordering::Release);
+        self.sink.abort();
     }
 }
 
@@ -5891,11 +5951,8 @@ mod contract_tests {
                 "caminho quente sem expansão não deve executar sync_all de expansão"
             );
             assert!(
-                telemetry
-                    .steady_state_sync_data_calls
-                    .load(Ordering::Acquire)
-                    >= 64,
-                "reserve_uncertain em regime permanente deve manter fdatasync/sync_data"
+                telemetry.rt_shm_writes.load(Ordering::Acquire) >= 64,
+                "reserve_uncertain em regime permanente deve manter escrita síncrona em SHM RT"
             );
 
             // Escreve além da capacidade inicial (64), forçando expansão + barreiras sync_all.
@@ -5916,6 +5973,14 @@ mod contract_tests {
                 telemetry.expansion_sync_all_barriers.load(Ordering::Acquire),
                 2,
                 "expansão de capacidade deve executar duas barreiras sync_all (set_len e cabeçalho)"
+            );
+            journal.sync_all().unwrap();
+            assert!(
+                telemetry
+                    .steady_state_sync_data_calls
+                    .load(Ordering::Acquire)
+                    >= 1,
+                "checkpoint assíncrono em disco deve executar fdatasync/sync_data em lote"
             );
         }
 
@@ -6014,6 +6079,145 @@ mod contract_tests {
         drop(reopened);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_nonce_journal_fails_closed_when_checkpoint_queue_exceeds_limit() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-backpressure-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let config = JournalSinkConfig::default().with_max_pending_entries(2);
+        let journal = MmapNonceJournal::open_with_config(&path, 64, config).unwrap();
+        journal.sink.set_checkpoint_paused_for_test(true);
+
+        let make_entry = |id: u8| DurableNonceEntry {
+            nonce: Digest32([id; 32]),
+            proposal_hash: Digest32([id.wrapping_add(1); 32]),
+            state_hash: Digest32([id.wrapping_add(2); 32]),
+            context_id: Digest32([id.wrapping_add(3); 32]),
+            consumed_at_ns: (id as i64) * 1_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+
+        journal.reserve_uncertain(&make_entry(1)).unwrap();
+        journal.reserve_uncertain(&make_entry(2)).unwrap();
+        assert_eq!(journal.pending_checkpoint_entries(), 2);
+
+        let err = journal
+            .reserve_uncertain(&make_entry(3))
+            .expect_err("exceder max_pending_entries na fila de checkpoint deve falhar fechado");
+        assert!(
+            err.contains(CHECKPOINT_QUEUE_OVERFLOW_ERROR),
+            "erro inesperado ao estourar fila de checkpoint: {err}"
+        );
+        assert!(
+            journal.health_check().is_err(),
+            "health_check deve falhar fechado após estouro da fila de checkpoint"
+        );
+
+        drop(journal);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(shm_journal_path_for_disk(&path, None));
+        let _ = std::fs::remove_file(rt_frame_shm_path_for_journal(&path));
+    }
+
+    #[test]
+    fn mmap_nonce_journal_recovers_uncheckpointed_shm_entries_after_abrupt_abort() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-shm-recover-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0x5A; 32]),
+            proposal_hash: Digest32([0x6B; 32]),
+            state_hash: Digest32([0x7C; 32]),
+            context_id: Digest32([0x8D; 32]),
+            consumed_at_ns: 77_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+
+        {
+            let journal = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+            // Pausa o worker de checkpoint em disco para garantir que a entrada fique
+            // somente no SHM persistente antes do abort abrupto.
+            journal.sink.set_checkpoint_paused_for_test(true);
+            journal.reserve_uncertain(&entry).unwrap();
+            assert_eq!(journal.pending_checkpoint_entries(), 1);
+            // Simula queda abrupta sem flush de checkpoint em disco.
+            journal.abort_handle();
+        }
+
+        // Reabertura deve recuperar a entrada diretamente do SHM persistente e consolidá-la em disco.
+        {
+            let reopened = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+            let uncertain = reopened.list_uncertain().unwrap();
+            assert_eq!(uncertain.len(), 1);
+            assert_eq!(uncertain[0].nonce, entry.nonce);
+            let replayed = reopened.replay_entries().unwrap();
+            assert_eq!(replayed.len(), 1);
+            assert_eq!(replayed[0].state, NonceRecordState::Uncertain);
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(shm_journal_path_for_disk(&path, None));
+        let _ = std::fs::remove_file(rt_frame_shm_path_for_journal(&path));
+    }
+
+    #[test]
+    fn mmap_nonce_journal_shm_hot_path_latency_stays_within_rt_budget() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-rt-lat-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let journal = MmapNonceJournal::open_with_capacity(&path, 4096).unwrap();
+
+        let make_entry = |i: u64| DurableNonceEntry {
+            nonce: Digest32::blake3(b"RT-NONCE\0", &i.to_le_bytes()),
+            proposal_hash: Digest32::blake3(b"RT-PROP\0", &i.to_le_bytes()),
+            state_hash: Digest32::blake3(b"RT-STATE\0", &i.to_le_bytes()),
+            context_id: Digest32::blake3(b"RT-CTX\0", &i.to_le_bytes()),
+            consumed_at_ns: (i as i64) + 1,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+
+        // Aquecimento
+        journal.reserve_uncertain(&make_entry(0)).unwrap();
+        journal.mark_completed(&make_entry(0)).unwrap();
+
+        let ops = 1_000usize;
+        let mut latencies_ns = Vec::with_capacity(ops);
+        for i in 1..=ops as u64 {
+            let entry = make_entry(i);
+            let start = std::time::Instant::now();
+            journal.reserve_uncertain(&entry).unwrap();
+            journal.mark_completed(&entry).unwrap();
+            latencies_ns.push(start.elapsed().as_nanos());
+        }
+        latencies_ns.sort_unstable();
+        let p50_us = (latencies_ns[ops / 2] as f64) / 1_000.0;
+        let p99_us = (latencies_ns[(ops * 99) / 100] as f64) / 1_000.0;
+        let max_us = (*latencies_ns.last().unwrap() as f64) / 1_000.0;
+        println!(
+            "=== MmapNonceJournal SHM RT ({ops} ops) === p50={p50_us:.2}us p99={p99_us:.2}us max={max_us:.2}us"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            p99_us <= 50.0,
+            "latência p99 do MmapNonceJournal em SHM RT ({p99_us:.2} us) excedeu 50 us"
+        );
+
+        journal.sync_all().unwrap();
+        drop(journal);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(shm_journal_path_for_disk(&path, None));
+        let _ = std::fs::remove_file(rt_frame_shm_path_for_journal(&path));
     }
 
     #[test]

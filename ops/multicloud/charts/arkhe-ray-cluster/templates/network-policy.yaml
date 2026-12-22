@@ -1,0 +1,175 @@
+{{- $name := .Release.Name -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $enabled := true -}}
+{{- if hasKey $np "enabled" -}}
+  {{- $enabled = $np.enabled -}}
+{{- end -}}
+{{- $allowUnsafeDisable := false -}}
+{{- if hasKey $np "allowUnsafeDisable" -}}
+  {{- $allowUnsafeDisable = $np.allowUnsafeDisable -}}
+{{- end -}}
+{{- if not $enabled -}}
+  {{- if not $allowUnsafeDisable -}}
+    {{- fail "networkPolicy.enabled=false requires explicit networkPolicy.allowUnsafeDisable=true" -}}
+  {{- end -}}
+{{- else -}}
+{{- $defaultDeny := true -}}
+{{- if hasKey $np "defaultDeny" -}}
+  {{- $defaultDeny = $np.defaultDeny -}}
+{{- end -}}
+{{- if not $defaultDeny -}}
+  {{- fail "networkPolicy.defaultDeny must be true when networkPolicy.enabled=true" -}}
+{{- end -}}
+{{- $ingress := $np.ingress | default dict -}}
+{{- $egress := $np.egress | default dict -}}
+{{- $allowIngressIntraRelease := true -}}
+{{- if hasKey $ingress "allowIntraRelease" -}}
+  {{- $allowIngressIntraRelease = $ingress.allowIntraRelease -}}
+{{- end -}}
+{{- $allowEgressIntraRelease := true -}}
+{{- if hasKey $egress "allowIntraRelease" -}}
+  {{- $allowEgressIntraRelease = $egress.allowIntraRelease -}}
+{{- end -}}
+{{- $allowDns := true -}}
+{{- if hasKey $egress "allowDns" -}}
+  {{- $allowDns = $egress.allowDns -}}
+{{- end -}}
+{{- $authNs := $ingress.authorizedNamespaceSelector | default dict -}}
+{{- $authPod := $ingress.authorizedPodSelector | default dict -}}
+{{- $hasAuthorizedPeer := or (gt (len $authNs) 0) (gt (len $authPod) 0) -}}
+{{- $ingressExtra := $ingress.extraRules | default list -}}
+{{- $egressExtra := $egress.extraRules | default list -}}
+{{- range $idx, $rule := $ingressExtra -}}
+  {{- range $pidx, $peer := ($rule.from | default list) -}}
+    {{- if and $peer.ipBlock (or (eq $peer.ipBlock.cidr "0.0.0.0/0") (eq $peer.ipBlock.cidr "::/0")) (eq (len ($peer.ipBlock.except | default list)) 0) -}}
+      {{- fail (printf "networkPolicy.ingress.extraRules[%d].from[%d].ipBlock.cidr must not allow unrestricted %s" $idx $pidx $peer.ipBlock.cidr) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- range $idx, $rule := $egressExtra -}}
+  {{- range $pidx, $peer := ($rule.to | default list) -}}
+    {{- if and $peer.ipBlock (or (eq $peer.ipBlock.cidr "0.0.0.0/0") (eq $peer.ipBlock.cidr "::/0")) (eq (len ($peer.ipBlock.except | default list)) 0) -}}
+      {{- fail (printf "networkPolicy.egress.extraRules[%d].to[%d].ipBlock.cidr must not allow unrestricted %s" $idx $pidx $peer.ipBlock.cidr) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $hasIngressRules := or $allowIngressIntraRelease $hasAuthorizedPeer (gt (len $ingressExtra) 0) -}}
+{{- $hasEgressRules := or $allowEgressIntraRelease $allowDns (gt (len $egressExtra) 0) -}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-default-deny" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/part-of: arkhe
+    security.arkhe.io/policy: default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-allow-explicit" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/part-of: arkhe
+    security.arkhe.io/policy: allow-explicit
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+    matchExpressions:
+      - key: arkhe.io/quarantine
+        operator: NotIn
+        values:
+          - "true"
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if $hasIngressRules }}
+  ingress:
+    {{- if or $allowIngressIntraRelease $hasAuthorizedPeer }}
+    - from:
+        {{- if $allowIngressIntraRelease }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+            matchExpressions:
+              - key: arkhe.io/quarantine
+                operator: NotIn
+                values:
+                  - "true"
+        {{- end }}
+        {{- if $hasAuthorizedPeer }}
+        {{- $authPeer := dict }}
+        {{- if gt (len $authNs) 0 }}
+          {{- $_ := set $authPeer "namespaceSelector" (dict "matchLabels" $authNs) }}
+        {{- end }}
+        {{- if gt (len $authPod) 0 }}
+          {{- $_ := set $authPeer "podSelector" (dict "matchLabels" $authPod) }}
+        {{- end }}
+        - {{ toYaml $authPeer | nindent 10 | trim }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 8265
+        - protocol: TCP
+          port: 10001
+    {{- end }}
+    {{- with $ingressExtra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if $hasEgressRules }}
+  egress:
+    {{- if $allowEgressIntraRelease }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+            matchExpressions:
+              - key: arkhe.io/quarantine
+                operator: NotIn
+                values:
+                  - "true"
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 8265
+        - protocol: TCP
+          port: 10001
+    {{- end }}
+    {{- if $allowDns }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml ($egress.dnsNamespaceSelector | default (dict "kubernetes.io/metadata.name" "kube-system")) | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml ($egress.dnsPodSelector | default (dict "k8s-app" "kube-dns")) | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- with $egressExtra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- else }}
+  egress: []
+  {{- end }}
+{{- end }}

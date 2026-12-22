@@ -490,9 +490,23 @@ jobs:
       image_repository: ${{ needs.docker-image.outputs.oci_image_name }}
       image_digest: ${{ needs.docker-image.outputs.oci_image_digest }}
 
+  release-train-gate:
+    name: release-train-gate
+    needs: [verify-published-release]
+    if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-train-gate.yml
+    with:
+      tier: technical_preview
+      tag: ${{ github.ref_name }}
+
   publish-release:
     name: publish-github-release
-    needs: [docker-image, sign-and-attest-release, verify-published-release]
+    needs: [docker-image, sign-and-attest-release, verify-published-release, release-train-gate]
     if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
     permissions:
       contents: write

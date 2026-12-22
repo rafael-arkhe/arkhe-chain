@@ -219,6 +219,16 @@ async fn ask_stream_uses_openai_compatible_adapter_and_refuses_unverified_claims
         content_type.starts_with("text/event-stream"),
         "Content-Type esperado text/event-stream, obtido: {content_type}"
     );
+    let stream_mode = response
+        .headers()
+        .get(arkhe_ask::ASK_STREAM_MODE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(
+        stream_mode,
+        arkhe_ask::ASK_STREAM_MODE_VERIFIED_ONLY,
+        "POST /v1/ask/stream deve explicitar modo verified-only"
+    );
     let body = String::from_utf8(
         response
             .into_body()
@@ -229,6 +239,12 @@ async fn ask_stream_uses_openai_compatible_adapter_and_refuses_unverified_claims
             .to_vec(),
     )
     .unwrap();
+    let rendered_metrics = arkhe_observability::render_metrics();
+    assert!(
+        rendered_metrics.contains(arkhe_ask::ASK_STREAM_TTFT_MS_METRIC),
+        "métrica {} deve ser registrada após POST /v1/ask/stream:\n{rendered_metrics}",
+        arkhe_ask::ASK_STREAM_TTFT_MS_METRIC
+    );
     let frames = parse_sse_frames(&body);
     assert!(
         frames.iter().any(|f| f.event == "delta"),

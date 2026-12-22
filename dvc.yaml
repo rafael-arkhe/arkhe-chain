@@ -1,0 +1,31 @@
+# Pipeline DVC canônico de ingestão MLOps pós-avaliação (`arkhe-chain`).
+# Consome o `EvaluationReceipt` JSON emitido por `arkhe_runtime.eval_runner`,
+# registra a execução em `MlflowOrLocalTracker` e aplica o portão fail-closed
+# `evaluate_drift_envelope` contra o `DriftEnvelope` configurado.
+
+stages:
+  record_mlops_eval:
+    desc: >-
+      Ingere o EvaluationReceipt JSON produzido pelo eval_runner no
+      MlflowOrLocalTracker e avalia regressões de drift/latência via DriftEnvelope.
+    cmd: >-
+      uv run --frozen --no-sync python scripts/record_mlops_eval.py
+      --receipt artifacts/mlops/eval_receipt.json
+      --envelope artifacts/mlops/drift_envelope.json
+      --ledger artifacts/mlops/experiment_ledger.jsonl
+      --verdict-out artifacts/mlops/drift_verdict.json
+    deps:
+      - .dvc/config
+      - cognition/arkhe-runtime/arkhe_runtime/eval_receipt.py
+      - cognition/arkhe-runtime/arkhe_runtime/eval_runner.py
+      - cognition/arkhe-runtime/arkhe_runtime/mlops_tracking.py
+      - scripts/record_mlops_eval.py
+      - artifacts/mlops/eval_receipt.json
+      - artifacts/mlops/drift_envelope.json
+    outs:
+      - artifacts/mlops/experiment_ledger.jsonl:
+          cache: false
+          persist: true
+    metrics:
+      - artifacts/mlops/drift_verdict.json:
+          cache: false

@@ -21,7 +21,7 @@ import {ArkheFormFieldComponent} from '@arkhe/preflight-a11y';
             <button
               type="button"
               (click)="recalculateHash.emit()"
-              class="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium border border-cyan-500/30 flex items-center gap-1 cursor-pointer">
+              class="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium border preflight-control-border flex items-center gap-1 cursor-pointer">
               <mat-icon class="text-xs" aria-hidden="true" svgIcon="calculate"></mat-icon>
               <span>Recalcular Hashes Canônicos</span>
             </button>

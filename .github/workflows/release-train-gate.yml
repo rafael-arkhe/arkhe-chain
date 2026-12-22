@@ -31,6 +31,22 @@ on:
         type: choice
         options: [azure-trusted-signing, digicert-keylocker]
         default: azure-trusted-signing
+  workflow_call:
+    inputs:
+      tier:
+        description: "Target release tier to evaluate (technical_preview | commercial_ga)"
+        required: true
+        type: string
+      tag:
+        description: "Candidate release tag to evaluate (defaults to github.ref_name when omitted)"
+        required: false
+        default: ""
+        type: string
+      signing_provider:
+        description: "Hardware-backed Windows signing provider (used for commercial_ga)"
+        required: false
+        default: "azure-trusted-signing"
+        type: string
 
 permissions:
   contents: read
@@ -52,8 +68,8 @@ jobs:
         id: tier
         shell: bash
         env:
-          INPUT_TIER: ${{ inputs.release_tier }}
-          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_TIER: ${{ inputs.tier || inputs.release_tier }}
+          INPUT_TAG: ${{ inputs.tag || inputs.release_tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -64,6 +80,10 @@ jobs:
             TIER="technical_preview"
           else
             TIER="commercial_ga"
+          fi
+          if [ "$TIER" != "technical_preview" ] && [ "$TIER" != "commercial_ga" ]; then
+            echo "ERROR: Invalid release tier '${TIER}' (expected 'technical_preview' or 'commercial_ga')." >&2
+            exit 1
           fi
           echo "tier=${TIER}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"

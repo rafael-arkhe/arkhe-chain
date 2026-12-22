@@ -13,6 +13,7 @@ import { ReportExportView } from './components/report-export-view';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { PipelineService } from './services/pipeline.service';
 import { I18nService } from './services/i18n.service';
+import { ArkheControlButtonDirective } from './shared/accessible-control-button';
 import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
 
 export type MelodicTabKey = 'workbench' | 'calibration' | 'report' | 'cases' | 'youtube';
@@ -41,6 +42,7 @@ export type DeferredPanelKey =
     CalibrationView,
     ReportExportView,
     YoutubeMusicExplorer,
+    ArkheControlButtonDirective,
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',

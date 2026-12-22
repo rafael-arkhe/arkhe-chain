@@ -123,6 +123,14 @@ license = "Apache-2.0 OR MIT"
 layer = "kernel"
 description = "Portão de contenção e corretor de ações canônico da AGI"
 
+[reserved_crates.arkhe-l10n]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "kernel/arkhe-l10n"
+min_rev = "871ee0305cd0971c164188749a6345d7352ae1df"
+license = "Apache-2.0 OR MIT"
+layer = "kernel"
+description = "Catálogo i18n canônico embutido em tempo de compilação (pt-BR, pt-PT, en-US) com precedência ARKHE_LANG -> LANG -> pt-BR"
+
 [reserved_crates.arkhe-governance]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "governance/arkhe-governance"
@@ -401,21 +409,6 @@ wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-l10n]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-l10n"
-wave = 2
-frozen = true
-target_removal_version = "0.3.0-wave2"
-sunset_date = "2027-02-28"
-sunset_owner = "rafael-arkhe/arkhe-chain"
-consolidation_status = "parcial-arkhe-502-faltam-arkhe-os-e-quadratic-agi"
-tracking_prs = ["rafael-arkhe/arkhe#502"]
-legacy_paths = [
-    { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
-    { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-p2p]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import subprocess
 import sys
@@ -846,11 +847,12 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertNotIn("arkhe-storage", deprecated)
         self.assertNotIn("arkhe-evidence-client", deprecated)
         self.assertNotIn("arkhe-evidence-service", deprecated)
+        self.assertNotIn("arkhe-l10n", deprecated)
         self.assertIn("arkhe-observability", registry.get("reserved_crates", {}))
+        self.assertIn("arkhe-l10n", registry.get("reserved_crates", {}))
 
         # Todos os crates remanescentes da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
         wave2_crates = [
-            "arkhe-l10n",
             "arkhe-tee",
         ]
         for crate_name in wave2_crates:
@@ -871,6 +873,69 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("sunset_date", str(ctx.exception))
+
+    def test_wave2_arkhe_l10n_duplicates_eliminated(self) -> None:
+        """Garante que arkhe-l10n foi consolidado na fonte canônica e rejeita novas cópias locais fail-closed."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        # 1. Entrada transitória removida e crate reservado exclusivamente para rafael-arkhe/arkhe-chain:kernel/arkhe-l10n.
+        self.assertNotIn("arkhe-l10n", registry.get("deprecated_duplicates", {}))
+        reserved_entry = registry.get("reserved_crates", {}).get("arkhe-l10n")
+        self.assertIsNotNone(reserved_entry, msg="[reserved_crates.arkhe-l10n] ausente no registro")
+        assert reserved_entry is not None
+        self.assertEqual(reserved_entry.get("owner_repo"), "rafael-arkhe/arkhe-chain")
+        self.assertEqual(reserved_entry.get("canonical_path"), "kernel/arkhe-l10n")
+
+        # 2. Qualquer cópia local de arkhe-l10n nos repositórios satélites (inclusive os caminhos legados) falha fechado.
+        forbidden_copies = [
+            ("rafael-arkhe/arkhe-os", "crates/arkhe-l10n"),
+            ("rafael-arkhe/quadratic-agi", "arkhe/crates/arkhe-l10n"),
+            ("rafael-arkhe/arkhe-solana", "crates/arkhe-l10n"),
+            ("rafael-arkhe/arkhe", "crates/arkhe-l10n"),
+        ]
+        for repo_name, rel_dir in forbidden_copies:
+            with self.subTest(repo=repo_name, path=rel_dir):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    dup_dir = root / rel_dir
+                    dup_dir.mkdir(parents=True, exist_ok=True)
+                    (dup_dir / "Cargo.toml").write_text(
+                        '[package]\nname = "arkhe-l10n"\nversion = "0.1.0"\n',
+                        encoding="utf-8",
+                    )
+                    errors = check_architecture_registry.validate_repository(
+                        root, repo_name, REGISTRY_PATH
+                    )
+                    self.assertTrue(
+                        any(
+                            "arkhe-l10n" in err
+                            and repo_name in err
+                            and "rafael-arkhe/arkhe-chain:kernel/arkhe-l10n" in err
+                            for err in errors
+                        ),
+                        msg=errors,
+                    )
+
+        # 3. Cópia fora do caminho canônico em arkhe-chain também falha fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            rogue = root / "crates/arkhe-l10n"
+            rogue.mkdir(parents=True, exist_ok=True)
+            (rogue / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-l10n"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any(
+                    "arkhe-l10n" in err and "fora do caminho canônico" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
 
     def test_f1_f6_empirical_eval_modules_registered_canonically(self) -> None:
         expected_modules = [
@@ -1612,6 +1677,33 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
             proc_ok = subprocess.run(cmd, capture_output=True, text=True, check=False)
             self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stdout + proc_ok.stderr)
+
+    def test_architecture_validators_have_no_duplicate_top_level_defs(self) -> None:
+        """Falha fechado se validadores arquiteturais definirem símbolos de nível superior duplicados."""
+        target_scripts = (
+            ROOT / "scripts/check_architecture_registry.py",
+            ROOT / "scripts/check_architecture.py",
+        )
+        duplicates: list[str] = []
+        for script_path in target_scripts:
+            self.assertTrue(script_path.is_file(), msg=f"Script ausente: {script_path}")
+            tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+            occurrences: dict[str, list[int]] = {}
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    occurrences.setdefault(node.name, []).append(node.lineno)
+            rel_path = script_path.relative_to(ROOT)
+            for name, lines in occurrences.items():
+                if len(lines) > 1:
+                    joined_lines = "/".join(str(line) for line in lines)
+                    duplicates.append(f"{rel_path}: {name} (linhas {joined_lines})")
+
+        self.assertEqual(
+            duplicates,
+            [],
+            msg="Definições de nível superior duplicadas/sombreadas detectadas:\n"
+            + "\n".join(f"- {item}" for item in duplicates),
+        )
 
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:

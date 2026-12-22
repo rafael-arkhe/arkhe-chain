@@ -120,9 +120,10 @@
           <!-- Quick Custom Melodic Comparator Button -->
           <button
             type="button"
+            appControlButton
             aria-label="Abrir Comparador de Entrada Personalizada"
             (click)="openCustomModal()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
           >
             <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="edit_note"></mat-icon>
             <span class="hidden sm:inline">Comparador Personalizado</span>
@@ -200,8 +201,9 @@
                 </div>
                 <button
                   type="button"
+                  appControlButton
                   (click)="reloadPage()"
-                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                  class="px-3 py-1.5 rounded-lg border bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
                 >
                   Recarregar página
                 </button>
@@ -230,8 +232,9 @@
                 </div>
                 <button
                   type="button"
+                  appControlButton
                   (click)="reloadPage()"
-                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                  class="px-3 py-1.5 rounded-lg border bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
                 >
                   Recarregar página
                 </button>
@@ -288,8 +291,9 @@
                 </div>
                 <button
                   type="button"
+                  appControlButton
                   (click)="reloadPage()"
-                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                  class="px-3 py-1.5 rounded-lg border bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
                 >
                   Recarregar página
                 </button>
@@ -372,8 +376,9 @@
                 </div>
                 <button
                   type="button"
+                  appControlButton
                   (click)="reloadPage()"
-                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                  class="px-3 py-1.5 rounded-lg border bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
                 >
                   Recarregar página
                 </button>
@@ -419,8 +424,9 @@
                   <span>{{ loadError }}</span>
                   <button
                     type="button"
+                    appControlButton
                     (click)="pipeline.ensureAllPresetsLoaded()"
-                    class="px-3 py-1 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-100 transition cursor-pointer shrink-0"
+                    class="px-3 py-1 rounded-lg border bg-rose-500/15 hover:bg-rose-500/25 text-rose-100 transition cursor-pointer shrink-0"
                   >
                     Tentar novamente
                   </button>
@@ -431,9 +437,10 @@
                 @for (preset of pipeline.presets(); track preset.id) {
                   <button
                     type="button"
+                    appControlButton
                     (click)="selectCasePreset(preset.id)"
                     class="p-4 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between space-y-3 w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
-                    [class]="!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 melodic-control-border'"
+                    [class]="!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 ring-1 ring-amber-500/30' : 'bg-slate-950'"
                   >
                     <div>
                       <div class="flex items-center justify-between text-[10px] text-slate-400">
@@ -490,8 +497,9 @@
                   </div>
                   <button
                     type="button"
+                    appControlButton
                     (click)="reloadPage()"
-                    class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                    class="px-3 py-1.5 rounded-lg border bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
                   >
                     Recarregar página
                   </button>
@@ -517,9 +525,10 @@
                 </div>
                 <button
                   type="button"
+                  appControlButton
                   data-testid="open-cases-from-youtube-empty-state"
                   (click)="selectTab('cases')"
-                  class="flex items-center gap-2 px-4 py-2 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-xs font-mono font-bold transition cursor-pointer"
+                  class="flex items-center gap-2 px-4 py-2 rounded-lg border bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-xs font-mono font-bold transition cursor-pointer"
                 >
                   <mat-icon class="text-base text-sky-400" aria-hidden="true" svgIcon="folder_special"></mat-icon>
                   <span>Abrir Biblioteca de Casos</span>
