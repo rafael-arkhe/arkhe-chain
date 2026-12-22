@@ -332,3 +332,72 @@ def test_deterministic_eviction_zeroizes_warm_blocks_under_pressure() -> None:
     assert st.eviction_count >= 1
     assert st.zeroized_block_count >= 1
     assert ctrl.verify_invariants().passed is True
+
+
+def test_pinned_hot_blocks_fail_closed_when_eviction_impossible() -> None:
+    """Garante falha fechada quando todos os blocos HOT estão pinned e há pressão de memória (SS-I2/TM-03)."""
+    ctx = _tenant_ctx("tenant-pinned")
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),  # hot=2000 B, warm=1000 B
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=11,
+    )
+    for idx in range(2):
+        payload = bytes([80 + idx]) * 1000
+        blk = _make_block(
+            f"pin-{idx}", tenant_id="tenant-pinned", epoch=1, payload=payload, sequence_slot=idx
+        )
+        ctrl.allocate_block(blk, payload=payload, security_context=ctx, pinned=True)
+
+    overflow_payload = b"Z" * 1000
+    overflow_blk = _make_block(
+        "pin-overflow", tenant_id="tenant-pinned", epoch=1, payload=overflow_payload
+    )
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I2"):
+        ctrl.allocate_block(overflow_blk, payload=overflow_payload, security_context=ctx)
+
+
+def test_rag_coupling_rejects_missing_tenant_clearance_and_non_finite_scores() -> None:
+    """Valida paridade fail-closed com `cognition/arkhe-rag/src/retrieval.rs` (SS-I7/TM-06)."""
+    ctx = _tenant_ctx("tenant-rag", roles=frozenset({"ops"}), clearance=ClearanceLevel.INTERNAL)
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=5,
+    )
+    report = ctrl.authorize_retrieval_for_kv(
+        [
+            RetrievalChunkBinding(
+                chunk_id="chunk-nan",
+                score=float("nan"),
+                text="inválido",
+                tenant_id="tenant-rag",
+                clearance_level=ClearanceLevel.PUBLIC,
+            ),
+            RetrievalChunkBinding(
+                chunk_id="chunk-no-tenant",
+                score=0.5,
+                text="sem tenant",
+                tenant_id=None,
+                clearance_level=ClearanceLevel.PUBLIC,
+            ),
+            RetrievalChunkBinding(
+                chunk_id="chunk-no-clearance",
+                score=0.5,
+                text="sem clearance",
+                tenant_id="tenant-rag",
+                clearance_level=None,
+            ),
+        ],
+        security_context=ctx,
+    )
+    assert report.authorized == ()
+    assert {r.chunk_id: r.reason for r in report.rejections} == {
+        "chunk-nan": ChunkRejectionReason.INVALID_CHUNK_METADATA,
+        "chunk-no-tenant": ChunkRejectionReason.MISSING_TENANT_ID,
+        "chunk-no-clearance": ChunkRejectionReason.MISSING_CLEARANCE_LEVEL,
+    }
