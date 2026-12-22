@@ -1643,6 +1643,13 @@ def test_blocks_domain_specific_scaffolding_plugins() -> None:
 
 def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -> None:
     """Teste consumidor: runner PyTorch μP reduz loss, separa Muon/AdamW e emite MuPCoordinateCheckSpec aceito pelo pipeline."""
+    import inspect
+
+    from arkhe_runtime.experiment_contract import PRETRAINING_1B_PLUS_VOCAB_RANGE
+    from arkhe_runtime.pretraining_arch_contract import (
+        MUP_COORDINATE_CHECK_MAX_DRIFT,
+        validate_arch_optimizer_contract,
+    )
     from arkhe_runtime.pretraining_mup_runner import (
         PretrainingDependencyError,
         WSDSchedule,
@@ -1659,6 +1666,19 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
     assert cpu_cfg.qk_norm is True
     assert cpu_cfg.mup_enabled is True
     assert cpu_cfg.n_heads % cpu_cfg.n_kv_heads == 0
+
+    min_1b_vocab, max_1b_vocab = PRETRAINING_1B_PLUS_VOCAB_RANGE
+    for scale_label in ("1b", "3b", "8b"):
+        scale_cfg = build_scale_config(scale_label)
+        assert scale_cfg.vocab_size == 64_000
+        assert scale_cfg.vocab_size in range(min_1b_vocab, max_1b_vocab + 1)
+
+    coord_sig = inspect.signature(run_pytorch_mup_coordinate_check)
+    assert coord_sig.parameters["max_optimal_lr_drift"].default == MUP_COORDINATE_CHECK_MAX_DRIFT
+
+    contract_sig = inspect.signature(build_verified_pretraining_contract)
+    assert "require_measured_mup_evidence" in contract_sig.parameters
+    assert contract_sig.parameters["require_measured_mup_evidence"].default is True
 
     schedule = WSDSchedule(peak_lr=3e-3, warmup_steps=2, stable_steps=4, decay_steps=2)
     assert schedule.lr_at(0) < schedule.lr_at(1) == schedule.lr_at(2)
@@ -1690,11 +1710,11 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
     assert smoke.qat_export.quantized_layer_count > 0
     assert len(smoke.qat_export.export_digest) == 64
 
-    # 2. Coordinate check μP multi-largura em CPU emitindo MuPCoordinateCheckSpec com evidence_digest real
+    # 2. Coordinate check μP multi-largura em CPU emitindo MuPCoordinateCheckSpec com CoordinateCheckEvidence canônica
     coord = run_pytorch_mup_coordinate_check(
         cpu_cfg,
         measured_widths=(64, 128, 256),
-        lr_grid=(2e-3, 5e-3),
+        lr_grid=(1e-3, 3e-3, 1e-2),
         warmup_steps=2,
         stable_steps=4,
         decay_steps=2,
@@ -1705,11 +1725,17 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
     )
     assert coord.spec.coordinate_check_passed is True
     assert coord.spec.hyperparams_exported is True
+    assert coord.spec.max_optimal_lr_drift == MUP_COORDINATE_CHECK_MAX_DRIFT
     assert coord.spec.measured_widths == (64, 128, 256)
+    assert coord.spec.evidence is not None
     assert coord.spec.evidence_digest is not None
     assert len(coord.spec.evidence_digest) == 64
+    assert coord.spec.evidence_digest == coord.spec.evidence.canonical_digest()
 
     contract = build_verified_pretraining_contract(coord)
+    assert (
+        validate_arch_optimizer_contract(contract, require_measured_mup_evidence=True) == contract
+    )
     roster = _make_roster()
     priv_hex, pub_hex = _make_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))

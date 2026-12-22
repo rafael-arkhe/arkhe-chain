@@ -27,7 +27,7 @@ function collectSourceFiles(dir: string): string[] {
 function loadRegisteredIconKeys(registryFile: string): Set<string> {
   const source = readFileSync(registryFile, 'utf-8');
   const keys = new Set<string>();
-  const matches = source.matchAll(/^\s+([a-z0-9_]+):\s*svg\(/gm);
+  const matches = source.matchAll(/^\s+([a-z0-9_]+):\s*(?:\r?\n\s*)?(?:svg\(|['"]<svg\b)/gm);
   for (const match of matches) {
     keys.add(match[1]);
   }
@@ -127,4 +127,65 @@ test('all <mat-icon> usages in Preflight use registered svgIcon names with zero 
   }
 
   assert.equal(matIconCount, 83, `Expected 83 <mat-icon> usages in Preflight, found ${matIconCount}`);
+});
+
+test('bypassSecurityTrustHtml is restricted to static literal SVGs in preflight-icons.ts', () => {
+  const allowlistedIconsFile = join(srcRoot, 'app', 'icons', 'preflight-icons.ts');
+  const allSrcFiles = collectSourceFiles(srcRoot);
+
+  for (const file of allSrcFiles) {
+    const content = readFileSync(file, 'utf-8');
+    if (content.includes('bypassSecurityTrustHtml')) {
+      assert.equal(
+        file,
+        allowlistedIconsFile,
+        `Unexpected bypassSecurityTrustHtml usage outside allowlisted icon module: ${file}`,
+      );
+    }
+  }
+
+  const iconsSource = readFileSync(allowlistedIconsFile, 'utf-8');
+  assert.doesNotMatch(
+    iconsSource,
+    /\$\{/,
+    'preflight-icons.ts must not use template interpolation (${...}) for SVG literals',
+  );
+
+  const trustCalls = [...iconsSource.matchAll(/bypassSecurityTrustHtml\(([^)]+)\)/g)];
+  assert.equal(trustCalls.length, 1, 'Expected exactly one bypassSecurityTrustHtml call in preflight-icons.ts');
+  assert.equal(trustCalls[0][1].trim(), 'PREFLIGHT_ICONS[name]');
+
+  const registryMatch = iconsSource.match(
+    /export const PREFLIGHT_ICONS\s*=\s*\{([\s\S]*?)\}\s*as const\b/,
+  );
+  assert.ok(registryMatch, 'Expected PREFLIGHT_ICONS to be declared with `as const`');
+
+  const registryBody = registryMatch[1];
+  assert.doesNotMatch(registryBody, /`/, 'PREFLIGHT_ICONS must use static string literals, not template strings');
+
+  const literalEntries = [...registryBody.matchAll(/^\s+([a-z0-9_]+):\s*\r?\n?\s*'(<svg\b[^']*<\/svg>)',/gm)];
+  const registeredKeys = loadRegisteredIconKeys(allowlistedIconsFile);
+  assert.equal(
+    literalEntries.length,
+    registeredKeys.size,
+    `Expected all ${registeredKeys.size} PREFLIGHT_ICONS entries to be static '<svg ...>...</svg>' literals, found ${literalEntries.length}`,
+  );
+
+  const forbiddenSvgPatterns: readonly [string, RegExp][] = [
+    ['<script', /<script\b/i],
+    ['inline event handler (on*=)', /\bon[a-z]+\s*=/i],
+    ['javascript: URI', /javascript:/i],
+    ['<foreignObject', /<foreignobject\b/i],
+    ['template interpolation (${...})', /\$\{/],
+  ];
+
+  for (const [, iconName, svgMarkup] of literalEntries) {
+    for (const [label, pattern] of forbiddenSvgPatterns) {
+      assert.doesNotMatch(
+        svgMarkup,
+        pattern,
+        `Forbidden ${label} found in static SVG icon "${iconName}"`,
+      );
+    }
+  }
 });

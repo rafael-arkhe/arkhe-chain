@@ -10,6 +10,10 @@ import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkSanitizerWorkspace } from './check-sanitizer-version.mjs';
 import { checkRootLayoutSource } from './check-root-layout-dynamic.mjs';
+import {
+  closeCspReportStore,
+  evaluatePersistedPromotionWindow,
+} from '../lib/csp-report.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -82,23 +86,153 @@ function readRecentPlaywrightEvidence() {
   }
 }
 
+export function validateTelemetry7dPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { valid: false, reason: 'telemetry_not_object' };
+  }
+  const windowDays = raw.window_days;
+  const violationsLegitimate = raw.violations_legitimate;
+  const sourcesIndependent = raw.sources_independent;
+  const eligibleForEnforce = raw.eligible_for_enforce;
+
+  if (typeof windowDays !== 'number' || !Number.isFinite(windowDays) || windowDays < 0) {
+    return { valid: false, reason: 'invalid_window_days' };
+  }
+  if (
+    typeof violationsLegitimate !== 'number' ||
+    !Number.isInteger(violationsLegitimate) ||
+    violationsLegitimate < 0
+  ) {
+    return { valid: false, reason: 'invalid_violations_legitimate' };
+  }
+  if (
+    !Array.isArray(sourcesIndependent) ||
+    sourcesIndependent.length === 0 ||
+    !sourcesIndependent.every((s) => typeof s === 'string' && s.trim().length > 0)
+  ) {
+    return { valid: false, reason: 'invalid_sources_independent' };
+  }
+  if (typeof eligibleForEnforce !== 'boolean') {
+    return { valid: false, reason: 'invalid_eligible_for_enforce' };
+  }
+  if (eligibleForEnforce && (windowDays < 7 || violationsLegitimate > 0)) {
+    return { valid: false, reason: 'inconsistent_eligible_for_enforce' };
+  }
+
+  return {
+    valid: true,
+    reason: 'valid',
+    windowDays,
+    violationsLegitimate,
+    sourcesIndependent,
+    eligibleForEnforce,
+  };
+}
+
+export function exportTelemetry7d(options = {}) {
+  const dataDir = options.dataDir ?? process.env.ARKHE_INTRA_DATA_DIR;
+  const outputPath =
+    options.outputPath ?? process.env.ARKHE_TT_TELEMETRY_PATH ?? DEFAULT_TELEMETRY_PATH;
+  const evalOptions = { dataDir };
+  if (typeof options.now === 'number' && Number.isFinite(options.now)) {
+    evalOptions.now = options.now;
+  }
+  if (typeof options.windowDays === 'number' && options.windowDays > 0) {
+    evalOptions.windowDays = options.windowDays;
+  }
+
+  try {
+    const evaluation = evaluatePersistedPromotionWindow(evalOptions);
+    const observedWindowDays = Math.max(
+      evaluation.completeDays,
+      evaluation.observedDaysInWindow,
+    );
+    const payload = {
+      schema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
+      source: 'csp-reports.sqlite',
+      window_days: observedWindowDays,
+      target_window_days: evaluation.windowDays,
+      complete_days: evaluation.completeDays,
+      observed_days_in_window: evaluation.observedDaysInWindow,
+      violations_legitimate: evaluation.violations_legitimate,
+      unknown_requires_review: evaluation.counts.UNKNOWN_REQUIRES_REVIEW,
+      sources_independent: ['csp_report_sqlite'],
+      eligible_for_enforce: Boolean(evaluation.eligible),
+      reason: evaluation.reason,
+      counts: evaluation.counts,
+    };
+
+    const validation = validateTelemetry7dPayload(payload);
+    if (!validation.valid) {
+      throw new Error(`Exported telemetry failed schema validation: ${validation.reason}`);
+    }
+
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    fs.writeFileSync(outputPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    return { outputPath, payload };
+  } finally {
+    closeCspReportStore(dataDir);
+  }
+}
+
 function readTelemetry7dEvidence() {
   const telemetryPath = process.env.ARKHE_TT_TELEMETRY_PATH || DEFAULT_TELEMETRY_PATH;
   if (!fs.existsSync(telemetryPath)) {
-    return { verified: false, windowDays: 0, violationsLegitimate: null };
+    return {
+      present: false,
+      schemaValid: false,
+      verified: false,
+      windowDays: 0,
+      violationsLegitimate: null,
+      eligibleForEnforce: false,
+      sourcesIndependent: [],
+      reason: 'no_telemetry_artifact',
+      path: rel(telemetryPath),
+    };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(telemetryPath, 'utf8'));
-    const windowDays = Number(raw?.window_days ?? 0);
-    const violationsLegitimate = Number(raw?.violations_legitimate ?? -1);
-    const verified = windowDays >= 7 && violationsLegitimate === 0;
+    const validation = validateTelemetry7dPayload(raw);
+    if (!validation.valid) {
+      return {
+        present: true,
+        schemaValid: false,
+        verified: false,
+        windowDays: 0,
+        violationsLegitimate: null,
+        eligibleForEnforce: false,
+        sourcesIndependent: [],
+        reason: validation.reason,
+        path: rel(telemetryPath),
+      };
+    }
+    const verified =
+      validation.windowDays >= 7 &&
+      validation.violationsLegitimate === 0 &&
+      validation.eligibleForEnforce === true;
     return {
+      present: true,
+      schemaValid: true,
       verified,
-      windowDays: Number.isFinite(windowDays) ? windowDays : 0,
-      violationsLegitimate: Number.isFinite(violationsLegitimate) && violationsLegitimate >= 0 ? violationsLegitimate : null,
+      windowDays: validation.windowDays,
+      violationsLegitimate: validation.violationsLegitimate,
+      eligibleForEnforce: validation.eligibleForEnforce,
+      sourcesIndependent: validation.sourcesIndependent,
+      reason: verified ? 'verified_telemetry_7d' : 'telemetry_not_eligible',
+      path: rel(telemetryPath),
     };
   } catch {
-    return { verified: false, windowDays: 0, violationsLegitimate: null };
+    return {
+      present: true,
+      schemaValid: false,
+      verified: false,
+      windowDays: 0,
+      violationsLegitimate: null,
+      eligibleForEnforce: false,
+      sourcesIndependent: [],
+      reason: 'unreadable_telemetry_artifact',
+      path: rel(telemetryPath),
+    };
   }
 }
 
@@ -452,7 +586,9 @@ export function run() {
   // G15-G18: live Playwright E2E isolated-worlds & hydration evidence + 3-source promotion contract
   const e2eEvidence = readRecentPlaywrightEvidence();
   const telemetry7d = readTelemetry7dEvidence();
+  let hasG15Violation = false;
   if (e2eEvidence.present && e2eEvidence.fresh && e2eEvidence.withoutTt > 0) {
+    hasG15Violation = true;
     violations.push({
       gate: 'G15',
       code: 'REJECTED_ISOLATED_WORLDS_BYPASS',
@@ -461,6 +597,7 @@ export function run() {
     });
   }
   if (e2eEvidence.present && e2eEvidence.fresh && e2eEvidence.hydrationViolations !== null && e2eEvidence.hydrationViolations > 0) {
+    hasG15Violation = true;
     violations.push({
       gate: 'G15',
       code: 'REJECTED_TRUSTED_TYPES_HYDRATION_VIOLATION',
@@ -468,7 +605,30 @@ export function run() {
       match: `hydration_violations=${e2eEvidence.hydrationViolations} (expected 0)`,
     });
   }
-  const staticGateGreen = violations.filter(v => !['G10', 'G15'].includes(v.gate)).length === 0;
+  if (!e2eEvidence.mechanismPresent && !hasG15Violation) {
+    violations.push({
+      gate: 'G15',
+      code: 'REJECTED_MISSING_E2E_EVIDENCE',
+      file: e2eEvidence.path,
+      match: `Playwright E2E evidence required (reason=${e2eEvidence.reason})`,
+    });
+  }
+  if (telemetry7d.present && !telemetry7d.schemaValid) {
+    violations.push({
+      gate: 'G16',
+      code: 'REJECTED_INVALID_TELEMETRY_SCHEMA',
+      file: telemetry7d.path,
+      match: `Invalid 7d telemetry schema (reason=${telemetry7d.reason})`,
+    });
+  } else if (telemetry7d.violationsLegitimate !== null && telemetry7d.violationsLegitimate > 0) {
+    violations.push({
+      gate: 'G16',
+      code: 'REJECTED_LEGITIMATE_CSP_VIOLATIONS',
+      file: telemetry7d.path,
+      match: `violations_legitimate=${telemetry7d.violationsLegitimate} (expected 0)`,
+    });
+  }
+  const staticGateGreen = violations.filter(v => !['G10', 'G15', 'G16'].includes(v.gate)).length === 0;
 
   // G4: AST-based root layout dynamic-rendering check (replaces regex)
   const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
@@ -509,13 +669,15 @@ export function run() {
                   ? 'FAIL_REPORT_ONLY'
                   : violations.some(v => v.gate === 'G15')
                     ? 'FAIL_ISOLATED_WORLDS'
-                    : violations.some(v => v.gate === 'G6')
-                      ? 'FAIL_PROBE'
-                      : violations.length > 0
-                        ? 'FAIL_ESCAPE_HATCH'
-                        : e2eEvidence.mechanismPresent && e2eEvidence.withoutTt === 0
-                          ? 'PASS'
-                          : 'PASS_STATIC_ONLY';
+                    : violations.some(v => v.gate === 'G16')
+                      ? 'FAIL_TELEMETRY'
+                      : violations.some(v => v.gate === 'G6')
+                        ? 'FAIL_PROBE'
+                        : violations.length > 0
+                          ? 'FAIL_ESCAPE_HATCH'
+                          : e2eEvidence.mechanismPresent && e2eEvidence.withoutTt === 0
+                            ? 'PASS'
+                            : 'PASS_STATIC_ONLY';
 
   const yaml = [
     'xss_audit:',
@@ -605,6 +767,25 @@ export function run() {
   }
 }
 
+function parseCliOption(argv, flag) {
+  const idx = argv.indexOf(flag);
+  if (idx === -1 || idx + 1 >= argv.length) return undefined;
+  return argv[idx + 1];
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
-  run();
+  if (flags.has('--export-telemetry')) {
+    const dataDir = parseCliOption(args, '--data-dir');
+    const outputPath = parseCliOption(args, '--out');
+    const nowRaw = parseCliOption(args, '--now');
+    const now = nowRaw !== undefined ? Number(nowRaw) : undefined;
+    if (nowRaw !== undefined && !Number.isFinite(now)) {
+      console.error(`Invalid --now value: ${nowRaw}`);
+      process.exit(1);
+    }
+    const { payload } = exportTelemetry7d({ dataDir, outputPath, now });
+    console.log(JSON.stringify(payload, null, 2));
+  } else {
+    run();
+  }
 }

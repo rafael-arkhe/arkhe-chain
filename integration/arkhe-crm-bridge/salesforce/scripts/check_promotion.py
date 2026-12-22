@@ -1,8 +1,57 @@
-"""Fail closed if manual approval or exact-commit QA validation cannot be established."""
+"""Fail closed if manual approval, exact-commit QA validation, or production release ledger cannot be established."""
 
 import json
 import os
+import subprocess
+import sys
 import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+RELEASE_EVIDENCE_VERIFIER = REPO_ROOT / "scripts" / "verify_release_evidence.py"
+
+
+def verify_production_release_evidence(
+    *,
+    repo_root: Path = REPO_ROOT,
+    ledger_dir: Path | None = None,
+    tag: str | None = None,
+) -> None:
+    """Fail closed unless `evidence/release-ledger/` approves `commercial_ga`."""
+    verifier = repo_root / "scripts" / "verify_release_evidence.py"
+    if not verifier.is_file():
+        raise SystemExit(
+            f"Production promotion blocked (commercial_ga): missing verifier at {verifier}"
+        )
+
+    cmd = [
+        sys.executable,
+        str(verifier),
+        "--evaluate-release-train",
+        "--tier",
+        "commercial_ga",
+        "--root",
+        str(repo_root),
+    ]
+    resolved_ledger = ledger_dir
+    if resolved_ledger is None:
+        env_ledger = os.environ.get("ARKHE_RELEASE_LEDGER_DIR", "").strip()
+        if env_ledger:
+            resolved_ledger = Path(env_ledger)
+    if resolved_ledger is not None:
+        cmd.extend(["--ledger-dir", str(resolved_ledger)])
+
+    effective_tag = (tag or os.environ.get("GITHUB_REF_NAME", "")).strip()
+    if effective_tag:
+        cmd.extend(["--tag", effective_tag])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SystemExit(
+            "Production promotion blocked: release evidence ledger did not approve "
+            f"commercial_ga (exit {proc.returncode}): {detail}"
+        )
 
 
 def get(path):
@@ -21,6 +70,8 @@ def main():
     repo = os.environ["GITHUB_REPOSITORY"]
     sha = os.environ["GITHUB_SHA"]
     environment = os.environ["TARGET_ENVIRONMENT"]
+    if environment == "production":
+        verify_production_release_evidence()
     config = get(f"repos/{repo}/environments/{environment}")
     if not any(
         rule.get("type") == "required_reviewers" and rule.get("reviewers")

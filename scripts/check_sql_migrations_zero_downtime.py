@@ -112,6 +112,7 @@ HISTORICAL_STORAGE_SQL_MIGRATIONS: frozenset[str] = frozenset(
 )
 
 # Allowlist explícita para as migrações históricas de apps/arkhe-custody já aplicadas.
+# Novas migrações (a partir de 20261221000003) NÃO entram aqui e devem cumprir o gate zero-downtime.
 HISTORICAL_ARKHE_CUSTODY_MIGRATIONS: frozenset[str] = frozenset(
     {
         "apps/arkhe-custody/migrations/20261201000001_custody_records.sql",
@@ -459,10 +460,7 @@ def lint_migration_text(
         created_index = _extract_created_index_name(text)
         if created_index is not None:
             previous_origin = active_indexes.get(created_index)
-            if (
-                previous_origin is not None
-                and RULE_DUPLICATE_INDEX_DEFINITION not in allowed
-            ):
+            if previous_origin is not None and RULE_DUPLICATE_INDEX_DEFINITION not in allowed:
                 findings.append(
                     LintFinding(
                         file=filename,
@@ -560,9 +558,7 @@ def lint_migrations_dir(
         if use_baseline and sql_file.name in frozen_baseline:
             _update_active_indexes(sql_file.name, content, active_indexes)
             continue
-        findings.extend(
-            lint_migration_text(sql_file.name, content, prior_indexes=active_indexes)
-        )
+        findings.extend(lint_migration_text(sql_file.name, content, prior_indexes=active_indexes))
         _update_active_indexes(sql_file.name, content, active_indexes)
     return findings
 
@@ -594,9 +590,7 @@ def run_lint(
                 _update_active_indexes(rel_path, content, active_indexes)
                 continue
             checked_files.append(rel_path)
-            violations.extend(
-                lint_migration_text(rel_path, content, prior_indexes=active_indexes)
-            )
+            violations.extend(lint_migration_text(rel_path, content, prior_indexes=active_indexes))
             _update_active_indexes(rel_path, content, active_indexes)
 
     status = "ok" if not violations else "failed"

@@ -261,17 +261,34 @@ $$ LANGUAGE plpgsql;
 
     def test_repo_historical_allowlist_is_exact_and_clean(self) -> None:
         self.assertEqual(
-            set(linter.DEFAULT_MIGRATION_DIRS),
-            {
+            linter.DEFAULT_MIGRATION_DIRS,
+            (
                 "apps/arkhe-ask/migrations",
                 "storage/sql/migrations",
                 "apps/arkhe-custody/migrations",
                 "integration/arkhe-ritual/migrations",
-            },
+            ),
         )
         self.assertEqual(len(linter.HISTORICAL_ARKHE_ASK_MIGRATIONS), 16)
-        self.assertEqual(len(linter.HISTORICAL_ARKHE_CUSTODY_MIGRATIONS), 2)
-        self.assertEqual(len(linter.HISTORICAL_ARKHE_RITUAL_MIGRATIONS), 3)
+        self.assertEqual(
+            linter.HISTORICAL_ARKHE_CUSTODY_MIGRATIONS,
+            frozenset(
+                {
+                    "apps/arkhe-custody/migrations/20261201000001_custody_records.sql",
+                    "apps/arkhe-custody/migrations/20261215000002_custody_records_rls.sql",
+                }
+            ),
+        )
+        self.assertEqual(
+            linter.HISTORICAL_ARKHE_RITUAL_MIGRATIONS,
+            frozenset(
+                {
+                    "integration/arkhe-ritual/migrations/20261201000001_ritual.sql",
+                    "integration/arkhe-ritual/migrations/20261201000002_stripe_test.sql",
+                    "integration/arkhe-ritual/migrations/20261219000003_tenant_mmr_state.sql",
+                }
+            ),
+        )
         self.assertNotIn(
             "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
             linter.HISTORICAL_MIGRATIONS_ALLOWLIST,
@@ -289,10 +306,35 @@ $$ LANGUAGE plpgsql;
             "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
             report.checked_files,
         )
+        self.assertEqual(set(report.allowlisted_files), set(linter.HISTORICAL_MIGRATIONS_ALLOWLIST))
         payload = report.to_dict()
         self.assertEqual(payload["schema_version"], linter.SCHEMA_VERSION)
         # Garante serialização JSON limpa.
         json.dumps(payload)
+
+    def test_default_dirs_reject_blocking_migrations_in_custody_and_ritual(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            for rel_dir in ("apps/arkhe-custody/migrations", "integration/arkhe-ritual/migrations"):
+                mig_dir = repo / rel_dir
+                mig_dir.mkdir(parents=True)
+                (mig_dir / "20261222000099_blocking.sql").write_text(
+                    "CREATE INDEX idx_blocking ON example_tbl (id);\n",
+                    encoding="utf-8",
+                )
+
+            report = linter.run_lint(repo)
+            self.assertEqual(report.status, "failed")
+            violating_files = {v.file for v in report.violations}
+            self.assertIn(
+                "apps/arkhe-custody/migrations/20261222000099_blocking.sql", violating_files
+            )
+            self.assertIn(
+                "integration/arkhe-ritual/migrations/20261222000099_blocking.sql", violating_files
+            )
+            rules = {v.rule for v in report.violations}
+            self.assertIn(linter.RULE_MISSING_LOCK_TIMEOUT, rules)
+            self.assertIn(linter.RULE_NON_CONCURRENT_INDEX, rules)
 
     def test_default_cli_passes_with_frozen_baseline_and_fails_closed_on_new_violation(
         self,
@@ -340,7 +382,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
     ON public.calibration_pairs (tenant_id, cohort_digest, pair_sequence ASC);
 """
-        inline_findings = linter.lint_migration_text("20261221000099_dup_inline.sql", inline_dup_sql)
+        inline_findings = linter.lint_migration_text(
+            "20261221000099_dup_inline.sql", inline_dup_sql
+        )
         self.assertEqual(
             [f.rule for f in inline_findings],
             [linter.RULE_DUPLICATE_INDEX_DEFINITION],
@@ -369,7 +413,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 encoding="utf-8",
             )
 
-            report = linter.run_lint(repo, migration_dirs=("storage/sql/migrations",), allowlist=frozenset())
+            report = linter.run_lint(
+                repo, migration_dirs=("storage/sql/migrations",), allowlist=frozenset()
+            )
             self.assertEqual(report.status, "failed")
             dup_violations = [
                 v for v in report.violations if v.rule == linter.RULE_DUPLICATE_INDEX_DEFINITION
