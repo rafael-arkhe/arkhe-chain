@@ -58,7 +58,7 @@ O plano classifica como demonstradas várias coisas que o código não sustenta.
 | Rollback (`prev_release_digest`) rejeitado | LEMMA | **PENDING** | O campo existe e está no digest; nenhuma verificação de cadeia foi implementada |
 | Transporte adversário: Hashtree, Blossom, Radicle, GitHub | LEMMA | **LEMMA só para Hashtree/Blossom/Nostr**; Radicle e GitHub PENDING | `integration/arkhe-p2p/tests/` |
 | IdentityBinding | PENDING (mês 3) | **LEMMA com chaves de teste** | Feito (D2): `evidence/arkhe-wormgraph/tests/binding.rs`, verificação cruzada com o crate `nostr` |
-| `proptest` para CBOR | — | **ausente** | `proptest` só em 2 ficheiros de `arkhe-verify-core`; nenhum em `arkhe-core` |
+| `proptest` para CBOR | — | **ausente** | `proptest` só em 2 arquivos de `arkhe-verify-core`; nenhum em `arkhe-core` |
 | `tests/golden/`, `test-keys/` com ML-DSA, "26 fixtures do piloto" | — | **não existem** | Vetores estão em `tests/*.json`; não há chaves ML-DSA no tree |
 | Pipelines `pr-checks`, `integration`, `e2e-release`, `supply-chain` | — | **não existem com esses nomes** | Jobs reais: `kernel-and-contracts`, `surfaces-and-wasm`, `persistent-runtime`, `cognition-*`, `ai-security`; `security.yml` |
 | Zephyr "é a ferramenta certa" | LEMMA | **decisão, não lema** | Nenhuma integração Jira/Zephyr no tree |
@@ -131,7 +131,7 @@ Ordenado pelo que sobe o CFC sem escrever produto novo:
    (CF-05, CF-10, CF-11, CF-12): +4 fluxos, só YAML.
 3. **Pôr o tree num repositório git e reexecutar o CI remoto**, para que
    "coberto" volte a significar "verde agora" (CF-01, CF-03).
-4. **Teste de unicidade de domínios** sobre todos os literais `AKG:*` e registo
+4. **Teste de unicidade de domínios** sobre todos os literais `AKG:*` e registro
    dos 193 em falta; decidir `AKG:CHECKPOINT:v1` duplicado.
 5. Verificação de cadeia `prev_release_digest` (CF-13) — pequena, entra com D3.
 
