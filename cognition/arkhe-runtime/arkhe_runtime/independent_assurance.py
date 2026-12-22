@@ -5063,6 +5063,17 @@ def verify_pretraining_promotion_eligibility(
     if mup_digest is None:
         reasons.append("missing_mup_evidence_digest")
 
+    raw_tokenizer_digest = bundle.tokenizer_digest
+    if raw_tokenizer_digest is None or (
+        isinstance(raw_tokenizer_digest, str) and not raw_tokenizer_digest.strip()
+    ):
+        tokenizer_digest = None
+        reasons.append("missing_tokenizer_digest")
+    else:
+        tokenizer_digest = _normalize_sha256_hex(raw_tokenizer_digest)
+        if tokenizer_digest is None:
+            reasons.append("invalid_tokenizer_digest")
+
     if (
         shard_report is not None
         and shard_verification_report is not None
@@ -5170,6 +5181,20 @@ def verify_pretraining_promotion_eligibility(
                         and not hmac.compare_digest(mup_digest, manifest_mup_digest)
                     ):
                         reasons.append("mup_evidence_digest_mismatch")
+                if f1_manifest.pretraining_data_contract is not None:
+                    manifest_tokenizer_digest = _normalize_sha256_hex(
+                        getattr(
+                            getattr(f1_manifest.pretraining_data_contract, "tokenizer", None),
+                            "frozen_sha256",
+                            None,
+                        )
+                    )
+                    if (
+                        manifest_tokenizer_digest is not None
+                        and tokenizer_digest is not None
+                        and not hmac.compare_digest(tokenizer_digest, manifest_tokenizer_digest)
+                    ):
+                        reasons.append("tokenizer_digest_mismatch")
 
     # Verificação cruzada F1 (ShardVerificationReport em disco).
     if effective_shard_report is not None:
