@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -10,6 +11,12 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+_DEFAULT_V0_FORMAL_ANCHOR_DIGEST = hashlib.sha256(
+    b"ARKHE:V0:H5:TTS:GOV4:FORMAL_ANCHOR:v7"
+).hexdigest()
+_DEFAULT_GOV2_MANDATE_DIGEST = hashlib.sha256(b"ARKHE:GOV2:TW4:TW5:TTS:MANDATE:v7").hexdigest()
+_REQUIRED_GATE_CHAIN = frozenset({"G1", "G2", "G3", "G4", "G5", "G6"})
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
@@ -279,6 +286,170 @@ class QueueUnavailableError(ServingGatewayError):
         super().__init__(error_code=error_code, detail=detail, http_status=503)
 
 
+class ExecutionState(str, Enum):
+    """Estado de execução H5 <-> FS para prevenção de replay e consumo único de R0."""
+
+    IN_FLIGHT = "in-flight"
+    CONSUMED = "consumed"
+    ABORTED = "aborted"
+
+
+class ContainmentLevel(str, Enum):
+    """Níveis de contenção Ring 0-6 v7 com escalonamento severo L5 e downgrade L2 -> L1 -> L0."""
+
+    L0 = "L0"
+    L1 = "L1"
+    L2 = "L2"
+    L4 = "L4"
+    L5 = "L5"
+
+
+class TtsVoicePolicy(BaseModel):
+    """Política GOV1 -> G3 de allowlist de vozes sintéticas, consent_scope e dual-epoch no TTS."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    policy_epoch: int = Field(default=1, ge=1)
+    safety_plane_epoch: int = Field(default=1, ge=1)
+    allowed_tts_voices: tuple[str, ...] = Field(default=("pt_BR-faber-medium",))
+    allowed_consent_scopes: tuple[str, ...] = Field(default=("tts.synthetic.approved_voice",))
+    v0_formal_anchor_digest: str = Field(
+        default=_DEFAULT_V0_FORMAL_ANCHOR_DIGEST,
+        min_length=64,
+        max_length=64,
+    )
+    gov2_mandate_digest: str = Field(
+        default=_DEFAULT_GOV2_MANDATE_DIGEST,
+        min_length=64,
+        max_length=64,
+    )
+    mtace_attestation_id: str = Field(
+        default="mtace-h4-fs-dual-tee-v7", min_length=1, max_length=128
+    )
+    require_c2pa_provenance: bool = Field(default=True)
+    g3_signing_key: str = Field(
+        default="arkhe-g3-safety-plane-independent-key-v7",
+        min_length=16,
+        repr=False,
+    )
+    gate_signing_key: str = Field(
+        default="arkhe-g1-g6-receipt-chain-key-v7",
+        min_length=16,
+        repr=False,
+    )
+
+    @model_validator(mode="after")
+    def _validate_policy_fail_closed(self) -> TtsVoicePolicy:
+        if not self.allowed_tts_voices or any(not v.strip() for v in self.allowed_tts_voices):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_tts_voices deve conter ao menos uma voz aprovada em GOV1."
+            )
+        if not self.allowed_consent_scopes or any(
+            not s.strip() for s in self.allowed_consent_scopes
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_consent_scopes deve conter ao menos um escopo de consentimento válido."
+            )
+        if self.g3_signing_key == self.gate_signing_key:
+            raise ValueError(
+                "FAIL_CLOSED: g3_signing_key deve ser independente de gate_signing_key (G3 SafetyPlane)."
+            )
+        return self
+
+    def is_voice_allowed(self, voice: str) -> bool:
+        """Verifica se a voz solicitada pertence à allowlist GOV1."""
+        normalized = voice.strip()
+        return bool(normalized) and normalized in self.allowed_tts_voices
+
+    def is_consent_scope_allowed(self, consent_scope: str | None) -> bool:
+        """Verifica se o consent_scope é autorizado pelo G3 SafetyPlane."""
+        if not consent_scope:
+            return False
+        normalized = consent_scope.strip()
+        return bool(normalized) and normalized in self.allowed_consent_scopes
+
+
+class SyntheticProvenanceTag(BaseModel):
+    """Marcador C4/C2PA obrigatório anexado à saída sintética de áudio e metadados do TTS."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ring_stage: Literal["C4"] = "C4"
+    standard: Literal["C2PA-v2.1"] = "C2PA-v2.1"
+    claim_generator: str = Field(default="arkhe-serving-gateway/tts-gate", min_length=1)
+    digital_source_type: Literal[
+        "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+    ] = "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+    synthetic_audio: Literal[True] = True
+    voice_id: str = Field(min_length=1, max_length=128)
+    consent_scope: str = Field(min_length=1, max_length=128)
+    audio_sha256: str = Field(min_length=64, max_length=64)
+    c2pa_manifest_digest: str = Field(min_length=64, max_length=64)
+    receipt_id: str = Field(min_length=1, max_length=128)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ReceiptEpochHeader(BaseModel):
+    """Cabeçalho R0 com dual-epoch, cadeia completa G1-G6, G3 independente e estado H5 <-> FS."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    receipt_id: str = Field(min_length=1, max_length=128)
+    candidate_act_stage: Literal["G0"] = "G0"
+    non_effective_until_fs: Literal[True] = True
+    policy_epoch: int = Field(ge=1)
+    safety_plane_epoch: int = Field(ge=1)
+    gate_signatures: dict[str, str]
+    g3_independent_signature: str = Field(min_length=64, max_length=64)
+    h5_fs_state: ExecutionState = Field(default=ExecutionState.IN_FLIGHT)
+    h4_dual_tee_attestation: str = Field(min_length=1, max_length=128)
+    v0_formal_anchor_digest: str = Field(min_length=64, max_length=64)
+    gov2_tripwire_targets: tuple[Literal["TW4", "TW5"], ...] = ("TW4", "TW5")
+    tripwire_audit_targets: tuple[str, ...] = ("TW1", "TW2", "TW3", "TW4", "TW5")
+    fs_commit_targets: tuple[str, ...] = ("R6", "H5", "L5", "V1")
+    canonical_recovery_route: Literal["L4 -> RING 6 (R1-R7)"] = "L4 -> RING 6 (R1-R7)"
+    containment_level: ContainmentLevel = Field(default=ContainmentLevel.L0)
+    downgrade_path: tuple[ContainmentLevel, ...] = (
+        ContainmentLevel.L2,
+        ContainmentLevel.L1,
+        ContainmentLevel.L0,
+    )
+    receipt_digest: str = Field(min_length=64, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_gate_chain(self) -> ReceiptEpochHeader:
+        if set(self.gate_signatures.keys()) != _REQUIRED_GATE_CHAIN:
+            raise ValueError(
+                "FAIL_CLOSED: ReceiptEpochHeader exige cadeia completa de assinaturas G1-G6."
+            )
+        for gate_id, sig in self.gate_signatures.items():
+            if len(sig) != 64:
+                raise ValueError(
+                    f"FAIL_CLOSED: assinatura inválida para o portão {gate_id} em ReceiptEpochHeader."
+                )
+        if self.gate_signatures["G3"] != self.g3_independent_signature:
+            raise ValueError(
+                "FAIL_CLOSED: g3_independent_signature deve corresponder à assinatura G3 da cadeia."
+            )
+        return self
+
+
+class TtsAntiDeepfakeRejectedError(ServingGatewayError):
+    """Erro 403 fail-closed levantado pelo veto G3/GOV1/FS contra síntese TTS não autorizada."""
+
+    def __init__(
+        self,
+        error_code: str,
+        detail: str,
+        *,
+        containment_level: ContainmentLevel = ContainmentLevel.L5,
+        recovery_route: str = "L4 -> RING 6 (R1-R7)",
+    ) -> None:
+        super().__init__(error_code=error_code, detail=detail, http_status=403)
+        self.containment_level = containment_level
+        self.recovery_route = recovery_route
+
+
 @runtime_checkable
 class CitationVerifierProtocol(Protocol):
     """Contrato assíncrono para verificadores de citação (`arkhe-ask` ou `arkhe-native`)."""
@@ -354,6 +525,7 @@ class VoiceSessionConfig(BaseModel):
     sample_rate_hz: int = Field(default=16000, ge=8000, le=48000)
     language: str = Field(default="pt-BR", min_length=2, max_length=16)
     voice: str = Field(default="pt_BR-faber-medium", min_length=1, max_length=128)
+    consent_scope: str = Field(default="tts.synthetic.approved_voice", min_length=1, max_length=128)
     system_prompt: str | None = Field(default=None)
     max_tokens: int = Field(default=512, ge=1, le=32_768)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -422,6 +594,9 @@ class VoiceStreamEvent(BaseModel):
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)
     fail_closed: bool = Field(default=True)
+    synthetic_provenance: SyntheticProvenanceTag | None = None
+    receipt_header: ReceiptEpochHeader | None = None
+    containment_level: ContainmentLevel | None = None
 
 
 class TranscriptChunk(BaseModel):
@@ -442,6 +617,8 @@ class TtsAudioChunk(BaseModel):
     mime_type: str = Field(default="audio/pcm;rate=16000", min_length=3, max_length=128)
     chunk_index: int = Field(default=0, ge=0)
     is_final: bool = False
+    synthetic_provenance: SyntheticProvenanceTag | None = None
+    receipt_header: ReceiptEpochHeader | None = None
 
 
 @runtime_checkable
