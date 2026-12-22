@@ -2,12 +2,12 @@
 
 use crate::emergent_aggregator::EmergentPolicyBudget;
 use arkhe_core::formal_proof::AuthorityToken as CoreAuthorityToken;
-use arkhe_federation_proto::{CrossValidationAttestation, MtlsMaterials};
-use arkhe_lease_distributor::OnChainOperationalEnvelope;
+use arkhe_federation_proto::{CrossValidationAttestation, MtlsMaterials, DEFAULT_RPC_TIMEOUT};
+use arkhe_lease_distributor::{keccak256_bytes, OnChainOperationalEnvelope};
 use arkhe_verify_core::federation::{FederatedReceiptBundle, VerifiedFederatedReceipt};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{collections::HashSet, env, net::SocketAddr, path::PathBuf, time::Duration};
 use thiserror::Error;
 
 /// Relatório de pré-aquecimento dos canais mTLS persistentes de todos os hubs regionais.
@@ -200,3 +200,641 @@ pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
 
 /// Limiar padrão de divergência de calibração anti-mimetismo entre instâncias da frota (`100_000` = 10%).
 pub const DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6: u64 = 100_000;
+
+fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
+    let raw =
+        env::var(var).map_err(|_| format!("FAIL_CLOSED: {var} is required for federation"))?;
+    let bytes =
+        hex::decode(raw.trim()).map_err(|e| format!("FAIL_CLOSED: invalid hex in {var}: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("FAIL_CLOSED: {var} must be 32 bytes (64 hex chars)"))?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|e| format!("FAIL_CLOSED: invalid Ed25519 verifying key in {var}: {e}"))
+}
+
+fn decode_signing_key_env(var: &str) -> Result<SigningKey, String> {
+    let raw =
+        env::var(var).map_err(|_| format!("FAIL_CLOSED: {var} is required for federation"))?;
+    let bytes =
+        hex::decode(raw.trim()).map_err(|e| format!("FAIL_CLOSED: invalid hex in {var}: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("FAIL_CLOSED: {var} must be 32 bytes (64 hex chars)"))?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+impl FederationConfig {
+    /// Validates the multi-hub quorum policy and mTLS materials in fail-closed mode.
+    ///
+    /// Rejects:
+    /// - `quorum_k == 0`, `quorum_k > quorum_n`, or `quorum_n != regional_hubs.len()`
+    /// - empty `instance_id` or `region_id`
+    /// - empty mTLS CA, leaf certificate, or private key
+    /// - duplicate `hub_id`, duplicate `hub_verifying_key`, or duplicate `verifier_verifying_key`
+    /// - non-`https://` hub endpoints
+    pub fn validate(&self) -> Result<(), FederationError> {
+        if self.instance_id.trim().is_empty() || self.region_id.trim().is_empty() {
+            return Err(FederationError::InvalidConfig(
+                "instance_id and region_id must be non-empty".into(),
+            ));
+        }
+        if self.regional_hubs.is_empty() {
+            return Err(FederationError::InvalidConfig(
+                "regional_hubs must contain at least one hub".into(),
+            ));
+        }
+        if self.quorum_k == 0 || self.quorum_k > self.quorum_n {
+            return Err(FederationError::InvalidConfig(format!(
+                "invalid quorum policy: k={} must satisfy 1 <= k <= n (n={})",
+                self.quorum_k, self.quorum_n
+            )));
+        }
+        if self.quorum_n != self.regional_hubs.len() {
+            return Err(FederationError::InvalidConfig(format!(
+                "quorum_n ({}) does not match regional_hubs.len() ({})",
+                self.quorum_n,
+                self.regional_hubs.len()
+            )));
+        }
+        if self.mtls.ca_cert_pem.is_empty()
+            || self.mtls.cert_pem.is_empty()
+            || self.mtls.key_pem.is_empty()
+        {
+            return Err(FederationError::InvalidConfig(
+                "mTLS materials (ca_cert_pem, cert_pem, key_pem) must be non-empty".into(),
+            ));
+        }
+
+        let mut hub_ids = HashSet::new();
+        let mut hub_keys = HashSet::new();
+        let mut verifier_keys = HashSet::new();
+
+        for hub in &self.regional_hubs {
+            if hub.hub_id.trim().is_empty() || hub.region_id.trim().is_empty() {
+                return Err(FederationError::InvalidConfig(
+                    "each regional hub must specify non-empty hub_id and region_id".into(),
+                ));
+            }
+            if !hub_ids.insert(hub.hub_id.clone()) {
+                return Err(FederationError::InvalidConfig(format!(
+                    "duplicate hub_id '{}' in regional_hubs",
+                    hub.hub_id
+                )));
+            }
+            if !hub_keys.insert(hub.hub_verifying_key.to_bytes()) {
+                return Err(FederationError::InvalidConfig(format!(
+                    "duplicate hub_verifying_key detected for hub '{}'",
+                    hub.hub_id
+                )));
+            }
+            if !verifier_keys.insert(hub.verifier_verifying_key.to_bytes()) {
+                return Err(FederationError::InvalidConfig(format!(
+                    "duplicate verifier_verifying_key detected for hub '{}'",
+                    hub.hub_id
+                )));
+            }
+            if !hub.cognition_url.starts_with("https://")
+                || !hub.verifier_url.starts_with("https://")
+            {
+                return Err(FederationError::InvalidConfig(format!(
+                    "hub '{}' endpoints must use https:// (mTLS)",
+                    hub.hub_id
+                )));
+            }
+            if let Some(ref q_url) = hub.quarantine_url {
+                if !q_url.starts_with("https://") {
+                    return Err(FederationError::InvalidConfig(format!(
+                        "hub '{}' quarantine_url must use https:// (mTLS)",
+                        hub.hub_id
+                    )));
+                }
+                if hub
+                    .quarantine_server_domain
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(FederationError::InvalidConfig(format!(
+                        "hub '{}' quarantine_server_domain is required when quarantine_url is set",
+                        hub.hub_id
+                    )));
+                }
+            }
+        }
+        if self.quarantine_listen_addr.is_some() {
+            if self.quarantine_allowed_peers.is_empty() {
+                return Err(FederationError::InvalidConfig(
+                    "quarantine_allowed_peers must be non-empty when quarantine_listen_addr is configured".into(),
+                ));
+            }
+            if self
+                .correlated_audit_path
+                .as_ref()
+                .map(|p| p.as_os_str().is_empty())
+                .unwrap_or(true)
+            {
+                return Err(FederationError::InvalidConfig(
+                    "correlated_audit_path is required when quarantine_listen_addr is configured"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(ref seam_s7) = self.seam_s7 {
+            seam_s7.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Loads federation configuration from environment variables.
+    /// Returns `Ok(None)` when `ARKHE_COGNITION_GRPC_URL` is unset.
+    /// Fails closed (`Err`) if federation is enabled but any required mTLS/key variable is missing.
+    pub fn from_env(tenant_id: &str) -> Result<Option<Self>, String> {
+        let Ok(cognition_url) = env::var("ARKHE_COGNITION_GRPC_URL") else {
+            return Ok(None);
+        };
+        if cognition_url.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let cognition_server_domain = env::var("ARKHE_COGNITION_SERVER_DOMAIN")
+            .unwrap_or_else(|_| "cognition.arkhe.local".into());
+
+        let ca_path = env::var("ARKHE_FEDERATION_MTLS_CA_CERT")
+            .map_err(|_| "FAIL_CLOSED: ARKHE_FEDERATION_MTLS_CA_CERT is required")?;
+        let cert_path = env::var("ARKHE_FEDERATION_MTLS_CERT")
+            .map_err(|_| "FAIL_CLOSED: ARKHE_FEDERATION_MTLS_CERT is required")?;
+        let key_path = env::var("ARKHE_FEDERATION_MTLS_KEY")
+            .map_err(|_| "FAIL_CLOSED: ARKHE_FEDERATION_MTLS_KEY is required")?;
+
+        let mtls = MtlsMaterials {
+            ca_cert_pem: std::fs::read(&ca_path)
+                .map_err(|e| format!("FAIL_CLOSED: failed to read {ca_path}: {e}"))?,
+            cert_pem: std::fs::read(&cert_path)
+                .map_err(|e| format!("FAIL_CLOSED: failed to read {cert_path}: {e}"))?,
+            key_pem: std::fs::read(&key_path)
+                .map_err(|e| format!("FAIL_CLOSED: failed to read {key_path}: {e}"))?,
+        };
+
+        let cognition_verifying_key = decode_verifying_key_env("ARKHE_COGNITION_PUBKEY_HEX")?;
+        let gateway_verifying_key = decode_verifying_key_env("ARKHE_GATEWAY_PUBKEY_HEX")?;
+        let runtime_signing_key = decode_signing_key_env("ARKHE_RUNTIME_SIGNING_KEY_HEX")?;
+
+        let instance_id =
+            env::var("ARKHE_INSTANCE_ID").unwrap_or_else(|_| "arkhe-runtime-1".into());
+        let region_id = env::var("ARKHE_REGION_ID").unwrap_or_else(|_| "region-default".into());
+        let hub_id = env::var("ARKHE_HUB_ID").unwrap_or_else(|_| "hub-primary".into());
+
+        let evidence_anchor = match env::var("ARKHE_EVIDENCE_ANCHOR_GRPC_URL") {
+            Ok(url) if !url.trim().is_empty() => Some(EvidenceAnchorEndpoint {
+                url,
+                server_domain: env::var("ARKHE_EVIDENCE_ANCHOR_SERVER_DOMAIN")
+                    .unwrap_or_else(|_| "anchor.arkhe.local".into()),
+                verifying_key: decode_verifying_key_env("ARKHE_EVIDENCE_ANCHOR_PUBKEY_HEX")?,
+            }),
+            _ => None,
+        };
+
+        let rpc_timeout = env::var("ARKHE_FEDERATION_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_RPC_TIMEOUT);
+
+        let quarantine_listen_addr = match env::var("ARKHE_QUARANTINE_LISTEN_ADDR") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                Some(raw.trim().parse::<SocketAddr>().map_err(|e| {
+                    format!("FAIL_CLOSED: invalid ARKHE_QUARANTINE_LISTEN_ADDR: {e}")
+                })?)
+            }
+            _ => None,
+        };
+        let quarantine_allowed_peers: Vec<String> = env::var("ARKHE_QUARANTINE_ALLOWED_PEERS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let correlated_audit_raw = env::var("ARKHE_CORRELATED_AUDIT_PATH").map_err(|_| {
+            "FAIL_CLOSED: ARKHE_CORRELATED_AUDIT_PATH is required for durable L10 federation audit"
+        })?;
+        if correlated_audit_raw.trim().is_empty() {
+            return Err("FAIL_CLOSED: ARKHE_CORRELATED_AUDIT_PATH must be non-empty".into());
+        }
+        let correlated_audit_path = Some(PathBuf::from(correlated_audit_raw.trim()));
+        let emergent_policy_budget = EmergentPolicyBudget::from_env()?;
+
+        let (regional_hubs, quorum_k, mut trusted_quarantine_signers) = if let Ok(raw_quorum) =
+            env::var("ARKHE_VERIFIER_QUORUM")
+        {
+            let mut hubs = Vec::new();
+            let mut signers = vec![gateway_verifying_key];
+            for (idx, entry) in raw_quorum
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let parts: Vec<&str> = entry.split('|').collect();
+                if parts.len() != 3 && parts.len() != 5 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM entries must be url|domain|pubkey_hex[|quarantine_url|quarantine_domain]"
+                            .into(),
+                    );
+                }
+                let key_bytes = hex::decode(parts[2].trim())
+                    .map_err(|e| format!("FAIL_CLOSED: invalid quorum pubkey hex: {e}"))?;
+                let arr: [u8; 32] = key_bytes
+                    .try_into()
+                    .map_err(|_| "FAIL_CLOSED: quorum pubkey must be 32 bytes".to_string())?;
+                let verifying_key = VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| format!("FAIL_CLOSED: invalid quorum Ed25519 key: {e}"))?;
+                if !signers.contains(&verifying_key) {
+                    signers.push(verifying_key);
+                }
+                let (q_url, q_domain) = if parts.len() == 5 {
+                    let u = parts[3].trim();
+                    let d = parts[4].trim();
+                    if u.is_empty() || d.is_empty() {
+                        return Err(
+                            "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM quarantine_url and quarantine_domain must be non-empty when provided".into(),
+                        );
+                    }
+                    (Some(u.to_string()), Some(d.to_string()))
+                } else {
+                    (
+                        env::var(format!("ARKHE_HUB_{idx}_QUARANTINE_URL"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        env::var(format!("ARKHE_HUB_{idx}_QUARANTINE_SERVER_DOMAIN"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    )
+                };
+                hubs.push(RegionalHubEndpoint {
+                    hub_id: format!("{hub_id}-{idx}"),
+                    region_id: region_id.clone(),
+                    cognition_url: cognition_url.clone(),
+                    cognition_server_domain: cognition_server_domain.clone(),
+                    cognition_verifying_key,
+                    verifier_url: parts[0].trim().to_string(),
+                    verifier_server_domain: parts[1].trim().to_string(),
+                    verifier_verifying_key: verifying_key,
+                    evidence_anchor: if idx == 0 {
+                        evidence_anchor.clone()
+                    } else {
+                        None
+                    },
+                    quarantine_url: q_url,
+                    quarantine_server_domain: q_domain,
+                    hub_verifying_key: verifying_key,
+                });
+            }
+            if hubs.is_empty() {
+                return Err("FAIL_CLOSED: ARKHE_VERIFIER_QUORUM is empty".into());
+            }
+            let k = env::var("ARKHE_VERIFIER_QUORUM_THRESHOLD")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&k| k >= 1)
+                .unwrap_or_else(|| (hubs.len() / 2) + 1);
+            (hubs, k, signers)
+        } else {
+            let verifier_url = env::var("ARKHE_VERIFIER_GRPC_URL").map_err(|_| {
+                "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM or ARKHE_VERIFIER_GRPC_URL is required"
+            })?;
+            let verifier_server_domain = env::var("ARKHE_VERIFIER_SERVER_DOMAIN")
+                .unwrap_or_else(|_| "verifier.arkhe.local".into());
+            let verifier_verifying_key = decode_verifying_key_env("ARKHE_VERIFIER_PUBKEY_HEX")?;
+            let q_url = env::var("ARKHE_QUARANTINE_GRPC_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let q_domain = env::var("ARKHE_QUARANTINE_SERVER_DOMAIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let hub = RegionalHubEndpoint {
+                hub_id,
+                region_id: region_id.clone(),
+                cognition_url,
+                cognition_server_domain,
+                cognition_verifying_key,
+                verifier_url,
+                verifier_server_domain,
+                verifier_verifying_key,
+                evidence_anchor,
+                quarantine_url: q_url,
+                quarantine_server_domain: q_domain,
+                hub_verifying_key: verifier_verifying_key,
+            };
+            (
+                vec![hub],
+                1,
+                vec![gateway_verifying_key, verifier_verifying_key],
+            )
+        };
+
+        if let Ok(extra_signers) = env::var("ARKHE_TRUSTED_QUARANTINE_KEYS_HEX") {
+            for entry in extra_signers
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let bytes = hex::decode(entry).map_err(|e| {
+                    format!("FAIL_CLOSED: invalid hex in ARKHE_TRUSTED_QUARANTINE_KEYS_HEX: {e}")
+                })?;
+                let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                    "FAIL_CLOSED: ARKHE_TRUSTED_QUARANTINE_KEYS_HEX entries must be 32 bytes"
+                        .to_string()
+                })?;
+                let vk = VerifyingKey::from_bytes(&arr).map_err(|e| {
+                    format!("FAIL_CLOSED: invalid Ed25519 key in ARKHE_TRUSTED_QUARANTINE_KEYS_HEX: {e}")
+                })?;
+                if !trusted_quarantine_signers.contains(&vk) {
+                    trusted_quarantine_signers.push(vk);
+                }
+            }
+        }
+
+        let seam_s7 = SeamS7PublisherConfig::from_env()?;
+        let quorum_n = regional_hubs.len();
+        let cfg = Self {
+            instance_id,
+            region_id,
+            regional_hubs,
+            quorum_k,
+            quorum_n,
+            trusted_quarantine_signers,
+            gateway_verifying_key,
+            runtime_signing_key,
+            mtls,
+            tenant_id: tenant_id.to_string(),
+            rpc_timeout,
+            quarantine_listen_addr,
+            quarantine_allowed_peers,
+            correlated_audit_path,
+            emergent_policy_budget,
+            seam_s7,
+        };
+        cfg.validate().map_err(|e| e.to_string())?;
+        Ok(Some(cfg))
+    }
+}
+
+impl FederationError {
+    #[must_use]
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidConfig(_) => "INVALID_CONFIG",
+            Self::NetworkQuarantined { .. } => "NETWORK_QUARANTINED",
+            Self::ProtocolVersionMismatch { .. } => "PROTOCOL_VERSION_MISMATCH",
+            Self::ContractRejected { .. } => "CONTRACT_REJECTED",
+            Self::ServiceUnavailable { .. } => "SERVICE_UNAVAILABLE",
+            Self::QuorumNotMet { .. } => "QUORUM_NOT_MET",
+            Self::FormalVerdictRejected { .. } => "FORMAL_VERDICT_REJECTED",
+            Self::ContainmentRejected(_) => "CONTAINMENT_REJECTED",
+            Self::AcalEpistemicViolation { .. } => "ACAL_EPISTEMIC_VIOLATION",
+            Self::EmergentInvariantViolated { .. } => "EMERGENT_INVARIANT_VIOLATED",
+            Self::EvidenceCommitFailed(_) => "EVIDENCE_COMMIT_FAILED",
+            Self::AuditSinkFailed(_) => "AUDIT_SINK_FAILED",
+            Self::ExecutionFailed(_) => "EXECUTION_FAILED",
+            Self::ReceiptVerificationFailed(_) => "RECEIPT_VERIFICATION_FAILED",
+            Self::SeamS7PublicationFailed { .. } => "SEAM_S7_PUBLICATION_FAILED",
+            Self::SeamS7RevocationFailed { .. } => "SEAM_S7_REVOCATION_FAILED",
+            Self::FleetOodReportFailed { .. } => "FLEET_OOD_REPORT_FAILED",
+        }
+    }
+}
+
+impl Default for SeamS7EnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            chain_id: 421_614,
+            max_latency_ms: 5_000,
+            hardware_profile_hash: keccak256_bytes(b"ARKHE_SEAM_S7_DEFAULT_HARDWARE_PROFILE_V1"),
+            token_ttl_secs: 300,
+        }
+    }
+}
+
+fn is_valid_non_zero_evm_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    let Some(hex_part) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    else {
+        return false;
+    };
+    if hex_part.len() != 40 {
+        return false;
+    }
+    match hex::decode(hex_part) {
+        Ok(bytes) if bytes.len() == 20 => bytes.iter().any(|&b| b != 0),
+        _ => false,
+    }
+}
+
+fn decode_non_zero_bytes32_env(var: &str) -> Result<[u8; 32], String> {
+    let raw = env::var(var)
+        .map_err(|_| format!("FAIL_CLOSED: {var} é obrigatório para publicação Seam S7"))?;
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes =
+        hex::decode(hex_part).map_err(|e| format!("FAIL_CLOSED: hex inválido em {var}: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("FAIL_CLOSED: {var} deve ter 32 bytes (64 caracteres hex)"))?;
+    if arr == [0u8; 32] {
+        return Err(format!("FAIL_CLOSED: {var} não pode ser nulo ([0u8; 32])"));
+    }
+    Ok(arr)
+}
+
+pub(crate) fn parse_env_bool_strict(var: &str) -> Result<Option<bool>, String> {
+    let Ok(raw) = env::var(var) else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    match normalized.as_str() {
+        "1" | "true" => Ok(Some(true)),
+        "0" | "false" => Ok(Some(false)),
+        _ => Err(format!(
+            "FAIL_CLOSED: valor booleano inválido em {var}: '{raw}'"
+        )),
+    }
+}
+
+impl SeamS7PublisherConfig {
+    /// Carrega a configuração do publicador off-chain L9 -> Seam S7 a partir das variáveis
+    /// de ambiente `ARKHE_SEAM_S7_*`. Retorna `Ok(None)` somente quando nenhuma variável
+    /// `ARKHE_SEAM_S7_*` está definida e `ARKHE_SEAM_S7_STRICT` não está ativo.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let strict = parse_env_bool_strict("ARKHE_SEAM_S7_STRICT")?.unwrap_or(false);
+        let rpc_url = env::var("ARKHE_SEAM_S7_RPC_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let contract_address = env::var("ARKHE_SEAM_S7_CONTRACT_ADDRESS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let governance_from = env::var("ARKHE_SEAM_S7_GOVERNANCE_FROM")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let has_prereg = env::var("ARKHE_SEAM_S7_PREREG_REFUTATION_HASH")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_chain_id = env::var("ARKHE_SEAM_S7_CHAIN_ID")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_max_latency = env::var("ARKHE_SEAM_S7_MAX_LATENCY_MS")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_hw_profile = env::var("ARKHE_SEAM_S7_HARDWARE_PROFILE_HASH")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+
+        if !strict
+            && rpc_url.is_none()
+            && contract_address.is_none()
+            && governance_from.is_none()
+            && !has_prereg
+            && !has_chain_id
+            && !has_max_latency
+            && !has_hw_profile
+        {
+            return Ok(None);
+        }
+
+        let rpc_url = rpc_url.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_SEAM_S7_RPC_URL é obrigatório quando Seam S7 está habilitado"
+                .to_string()
+        })?;
+        let contract_address = contract_address.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_SEAM_S7_CONTRACT_ADDRESS é obrigatório quando Seam S7 está habilitado"
+                .to_string()
+        })?;
+        let governance_from = governance_from.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_SEAM_S7_GOVERNANCE_FROM é obrigatório quando Seam S7 está habilitado"
+                .to_string()
+        })?;
+        let prereg_refutation_hash =
+            decode_non_zero_bytes32_env("ARKHE_SEAM_S7_PREREG_REFUTATION_HASH")?;
+
+        let default_envelope = SeamS7EnvelopeConfig::default();
+        let chain_id = match env::var("ARKHE_SEAM_S7_CHAIN_ID") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("FAIL_CLOSED: ARKHE_SEAM_S7_CHAIN_ID inválido: {e}"))?,
+            _ => default_envelope.chain_id,
+        };
+        let max_latency_ms = match env::var("ARKHE_SEAM_S7_MAX_LATENCY_MS") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("FAIL_CLOSED: ARKHE_SEAM_S7_MAX_LATENCY_MS inválido: {e}"))?,
+            _ => default_envelope.max_latency_ms,
+        };
+        let hardware_profile_hash = if has_hw_profile {
+            decode_non_zero_bytes32_env("ARKHE_SEAM_S7_HARDWARE_PROFILE_HASH")?
+        } else {
+            default_envelope.hardware_profile_hash
+        };
+
+        let cfg = Self {
+            rpc_url,
+            contract_address,
+            governance_from,
+            strict,
+            envelope: SeamS7EnvelopeConfig {
+                chain_id,
+                max_latency_ms,
+                hardware_profile_hash,
+                token_ttl_secs: default_envelope.token_ttl_secs,
+            },
+            prereg_refutation_hash,
+        };
+        cfg.validate()
+            .map_err(|e| format!("FAIL_CLOSED: configuração Seam S7 inválida: {e}"))?;
+        Ok(Some(cfg))
+    }
+
+    /// Valida em modo fail-closed os parâmetros de conexão, endereços EVM, envelope e
+    /// `prereg_refutation_hash` não nulo do publicador Seam S7.
+    pub fn validate(&self) -> Result<(), FederationError> {
+        let rpc = self.rpc_url.trim();
+        if !(rpc.starts_with("http://") || rpc.starts_with("https://")) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.rpc_url deve iniciar com http:// ou https://".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.contract_address) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.contract_address deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.governance_from) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.governance_from deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if self.prereg_refutation_hash == [0u8; 32] {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.prereg_refutation_hash não pode ser nulo ([0u8; 32])".into(),
+            ));
+        }
+        if self.envelope.chain_id == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.chain_id deve ser maior que zero".into(),
+            ));
+        }
+        if self.envelope.max_latency_ms == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.max_latency_ms deve ser maior que zero".into(),
+            ));
+        }
+        if self.envelope.hardware_profile_hash == [0u8; 32] {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.hardware_profile_hash não pode ser nulo ([0u8; 32])".into(),
+            ));
+        }
+        if self.envelope.token_ttl_secs == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.token_ttl_secs deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for EffectProfile {
+    fn default() -> Self {
+        Self {
+            risk_cost_e6: 100_000,
+            resource_delta_e6: 100_000,
+            blast_radius_bps: 500,
+        }
+    }
+}
