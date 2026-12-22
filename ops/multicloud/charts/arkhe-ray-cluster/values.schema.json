@@ -119,7 +119,7 @@
       "properties": {
         "serviceType": {
           "type": "string",
-          "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
+          "enum": ["ClusterIP"]
         },
         "rayStartParams": {
           "type": "object",

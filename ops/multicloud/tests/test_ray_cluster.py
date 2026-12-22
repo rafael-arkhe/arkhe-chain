@@ -37,6 +37,7 @@ class RayClusterChartTests(unittest.TestCase):
 
         values_text = VALUES_PATH.read_text(encoding="utf-8")
         self.assertIn("headGroupSpec:", values_text)
+        self.assertIn("serviceType: ClusterIP", values_text)
         self.assertIn("workerGroupSpecs:", values_text)
         self.assertIn("gpuCount: 0", values_text)
 
@@ -44,6 +45,12 @@ class RayClusterChartTests(unittest.TestCase):
         self.assertEqual(schema["type"], "object")
         self.assertIn("headGroupSpec", schema["required"])
         self.assertIn("workerGroupSpecs", schema["required"])
+        service_type_enum = schema["properties"]["headGroupSpec"]["properties"]["serviceType"][
+            "enum"
+        ]
+        self.assertEqual(service_type_enum, ["ClusterIP"])
+        self.assertNotIn("NodePort", service_type_enum)
+        self.assertNotIn("LoadBalancer", service_type_enum)
         self.assertEqual(
             schema["properties"]["worker"]["properties"]["gpuCount"]["minimum"],
             0,
@@ -58,6 +65,11 @@ class RayClusterChartTests(unittest.TestCase):
         self.assertIn("apiVersion: ray.io/v1", tpl_text)
         self.assertIn("kind: RayCluster", tpl_text)
         self.assertIn("nvidia.com/gpu", tpl_text)
+        self.assertEqual(tpl_text.count("readOnlyRootFilesystem: true"), 2)
+        head_section, sep, worker_section = tpl_text.partition("workerGroupSpecs:")
+        self.assertTrue(sep, "template must declare workerGroupSpecs")
+        self.assertIn("readOnlyRootFilesystem: true", head_section)
+        self.assertIn("readOnlyRootFilesystem: true", worker_section)
 
         workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("ops/multicloud/charts/arkhe-ray-cluster", workflow_text)
@@ -86,6 +98,8 @@ class RayClusterChartTests(unittest.TestCase):
         self.assertEqual(tpl_res.returncode, 0, tpl_res.stderr)
         self.assertIn("apiVersion: ray.io/v1", tpl_res.stdout)
         self.assertIn("kind: RayCluster", tpl_res.stdout)
+        self.assertIn("serviceType: ClusterIP", tpl_res.stdout)
+        self.assertEqual(tpl_res.stdout.count("readOnlyRootFilesystem: true"), 2)
         self.assertNotIn("nvidia.com/gpu", tpl_res.stdout)
 
     def test_gpu_profile_renders_requests_limits_and_toleration(self) -> None:
@@ -160,6 +174,14 @@ class RayClusterChartTests(unittest.TestCase):
             (
                 ["--set", "headGroupSpec.serviceType=InvalidType"],
                 "invalid headGroupSpec.serviceType",
+            ),
+            (
+                ["--set", "headGroupSpec.serviceType=NodePort"],
+                "NodePort headGroupSpec.serviceType",
+            ),
+            (
+                ["--set", "headGroupSpec.serviceType=LoadBalancer"],
+                "LoadBalancer headGroupSpec.serviceType",
             ),
         ]
 
