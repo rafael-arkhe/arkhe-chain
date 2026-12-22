@@ -23,6 +23,13 @@ import {
   stepSubstrateIndex,
   formatSparklineSummary,
   formatMmrSummary,
+  MODAL_IDS,
+  SHORTCUT_HELP_ITEMS,
+  requiresControlConfirmation,
+  getCriticalControlMeta,
+  isShortcutsHelpKey,
+  formatEventPayloadJson,
+  ModalManager,
 } from './a11y.js';
 'use strict';
 
@@ -429,6 +436,7 @@ export function recordGoalShiftMarker(rawMarker, doc = typeof document !== 'unde
       eventType: marker.stabilized ? 'success' : 'warn',
       topic: '/cathedral/events',
       metric: 'goal_shift',
+      payload: marker,
     });
   }
   renderAllEpisodeTimelines(doc);
@@ -963,13 +971,22 @@ function renderEventLog({ scrollToBottom = false } = {}) {
     fragment.appendChild(empty);
   } else {
     for (const item of visibleEvents) {
-      const div = document.createElement('div');
-      div.className = 'entry' + (item.kind ? ' ' + item.kind : '');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'entry entry-btn' + (item.kind ? ' ' + item.kind : '');
+      btn.setAttribute(
+        'aria-label',
+        translateIfLoaded('chladni.modal.event_inspect_aria', {
+          timestamp: item.timestamp,
+          message: item.message,
+        }) || `Inspecionar evento de ${item.timestamp}: ${item.message}`,
+      );
       const tsSpan = document.createElement('span');
       tsSpan.className = 'ts';
       tsSpan.textContent = `[${item.timestamp}]`;
-      div.append(tsSpan, ` ${item.message}`);
-      fragment.appendChild(div);
+      btn.append(tsSpan, ` ${item.message}`);
+      btn.addEventListener('click', () => openEventInspectModal(item, btn));
+      fragment.appendChild(btn);
     }
   }
 
@@ -1024,6 +1041,7 @@ function addLog(entry, kind = '', meta = {}) {
     topic: meta.topic || '',
     source: meta.source || '',
     metric: meta.metric || '',
+    payload: meta.payload !== undefined ? meta.payload : null,
   };
   const result = streamBuffer.push(record);
   if (result.rendered) {
@@ -1105,7 +1123,12 @@ function sendControl(metric, value) {
         timestamp: new Date().toISOString(),
       },
     }));
-    addLog(`Comando enviado, aguardando resposta: ${metric}`);
+    addLog(`Comando enviado, aguardando resposta: ${metric}`, '', {
+      topic: '/cathedral/control',
+      source: 'dashboard',
+      metric,
+      payload: value || {},
+    });
     toast('Comando enviado; execução ainda não confirmada', 'info', 2000);
   } catch (e) {
     addLog(`Falha ao enviar: ${e.message}`, 'error');
@@ -1397,6 +1420,7 @@ function updateSignal(data, doc = typeof document !== 'undefined' ? document : n
       topic: data.topic,
       source: data.source || '',
       metric: data.metric || '',
+      payload: data,
     });
   }
 
@@ -2154,8 +2178,248 @@ function toggleShortcuts() {
   syncShortcutToggleUI();
 }
 
+// ═══════════════════════════════════════════════════════════════
+// ACCESSIBLE MODALS — confirmation, shortcuts help, event inspect
+// ═══════════════════════════════════════════════════════════════
+const modalManager = new ModalManager();
+let pendingControlConfirmation = null;
+let activeInspectedEvent = null;
+
+function resolveDoc(doc) {
+  return doc || (typeof document !== 'undefined' ? document : null);
+}
+
+export function getModalState() {
+  return {
+    ...modalManager.getSnapshot(),
+    pendingControl: pendingControlConfirmation
+      ? { metric: pendingControlConfirmation.metric, value: pendingControlConfirmation.value }
+      : null,
+    inspectedEvent: activeInspectedEvent,
+  };
+}
+
+export function closeActiveModal({ restoreFocus = true } = {}) {
+  return modalManager.close({ restoreFocus });
+}
+
+export function renderShortcutsHelpTable(doc = null) {
+  const targetDoc = resolveDoc(doc);
+  if (!targetDoc) return;
+  const tbody = targetDoc.getElementById('shortcutsHelpBody');
+  if (!tbody) return;
+  const rows = SHORTCUT_HELP_ITEMS.map((item) => {
+    const tr = targetDoc.createElement('tr');
+    const tdKey = targetDoc.createElement('td');
+    const kbd = targetDoc.createElement('kbd');
+    kbd.textContent = item.keys;
+    tdKey.appendChild(kbd);
+    const tdDesc = targetDoc.createElement('td');
+    tdDesc.textContent = translateIfLoaded(item.descKey) || item.fallbackDesc;
+    tr.append(tdKey, tdDesc);
+    return tr;
+  });
+  tbody.replaceChildren(...rows);
+}
+
+export function openShortcutsHelpModal(trigger = null, doc = null) {
+  const targetDoc = resolveDoc(doc);
+  if (!targetDoc) return false;
+  const modalEl = targetDoc.getElementById(MODAL_IDS.SHORTCUTS_HELP);
+  if (!modalEl) return false;
+  renderShortcutsHelpTable(targetDoc);
+  const closeBtn = targetDoc.getElementById('shortcutsHelpClose');
+  const fallbackTrigger = targetDoc.getElementById('shortcutHelpBtn');
+  const resolvedTrigger = (trigger && trigger !== targetDoc.body) ? trigger : (fallbackTrigger || trigger);
+  return modalManager.open(modalEl, {
+    modalId: MODAL_IDS.SHORTCUTS_HELP,
+    trigger: resolvedTrigger,
+    initialFocus: closeBtn,
+  });
+}
+
+export function openEventInspectModal(eventRecord, trigger = null, doc = null) {
+  const targetDoc = resolveDoc(doc);
+  if (!targetDoc || !eventRecord) return false;
+  const modalEl = targetDoc.getElementById(MODAL_IDS.EVENT_INSPECT);
+  if (!modalEl) return false;
+
+  activeInspectedEvent = eventRecord;
+  const setText = (id, val) => {
+    const el = targetDoc.getElementById(id);
+    if (el) el.textContent = val || '—';
+  };
+  setText('eventInspectTimestamp', eventRecord.timestamp || '—');
+  setText('eventInspectType', eventRecord.eventType || eventRecord.kind || 'info');
+  setText('eventInspectTopic', eventRecord.topic || '—');
+  setText('eventInspectSource', eventRecord.source || '—');
+  setText('eventInspectMetric', eventRecord.metric || '—');
+  setText('eventInspectMessage', eventRecord.message || '—');
+
+  const payloadEl = targetDoc.getElementById('eventInspectPayload');
+  if (payloadEl) {
+    const structuredPayload = {
+      timestamp: eventRecord.timestamp || null,
+      eventType: eventRecord.eventType || eventRecord.kind || 'info',
+      topic: eventRecord.topic || null,
+      source: eventRecord.source || null,
+      metric: eventRecord.metric || null,
+      message: eventRecord.message || '',
+      payload: eventRecord.payload !== undefined ? eventRecord.payload : null,
+    };
+    payloadEl.textContent = formatEventPayloadJson(structuredPayload);
+  }
+
+  const closeBtn = targetDoc.getElementById('eventInspectClose');
+  return modalManager.open(modalEl, {
+    modalId: MODAL_IDS.EVENT_INSPECT,
+    trigger: trigger || targetDoc.activeElement || null,
+    initialFocus: closeBtn,
+    onClose: () => {
+      activeInspectedEvent = null;
+    },
+  });
+}
+
+export function copyEventInspectPayload(doc = null) {
+  const targetDoc = resolveDoc(doc);
+  const payloadEl = targetDoc?.getElementById?.('eventInspectPayload');
+  if (!payloadEl) return;
+  copyTextToClipboard(payloadEl.textContent || '');
+}
+
+export function requestControlExecution(metric, value = {}, trigger = null, { doc = null, executeControl = sendControl } = {}) {
+  if (!requiresControlConfirmation(metric)) {
+    executeControl(metric, value);
+    return { confirmed: true, modalOpened: false };
+  }
+  const targetDoc = resolveDoc(doc);
+  const modalEl = targetDoc?.getElementById?.(MODAL_IDS.CONFIRM_CONTROL);
+  if (!modalEl) {
+    return { confirmed: false, modalOpened: false };
+  }
+  const meta = getCriticalControlMeta(metric);
+  const titleEl = targetDoc.getElementById('confirmControlTitle');
+  const impactEl = targetDoc.getElementById('confirmControlImpact');
+  const cmdEl = targetDoc.getElementById('confirmControlCommand');
+  const cancelBtn = targetDoc.getElementById('confirmControlCancel');
+  const confirmBtn = targetDoc.getElementById('confirmControlConfirm');
+
+  if (titleEl) titleEl.textContent = translateIfLoaded(meta.titleKey) || meta.fallbackTitle;
+  if (impactEl) impactEl.textContent = translateIfLoaded(meta.impactKey) || meta.fallbackImpact;
+  if (cmdEl) cmdEl.textContent = metric;
+  if (cancelBtn) cancelBtn.textContent = translateIfLoaded('chladni.modal.confirm_cancel') || 'Cancelar';
+  if (confirmBtn) confirmBtn.textContent = translateIfLoaded(meta.confirmKey) || meta.fallbackConfirm;
+
+  pendingControlConfirmation = { metric, value, executeControl };
+  modalManager.open(modalEl, {
+    modalId: MODAL_IDS.CONFIRM_CONTROL,
+    trigger: trigger || targetDoc.activeElement || null,
+    initialFocus: cancelBtn,
+    onClose: () => {
+      pendingControlConfirmation = null;
+    },
+  });
+  return { confirmed: false, modalOpened: true };
+}
+
+export function confirmPendingControl() {
+  if (!pendingControlConfirmation) return false;
+  const { metric, value, executeControl } = pendingControlConfirmation;
+  pendingControlConfirmation = null;
+  modalManager.close({ restoreFocus: true });
+  executeControl(metric, value);
+  return true;
+}
+
+function syncModalI18n(doc = null) {
+  const targetDoc = resolveDoc(doc);
+  if (!targetDoc) return;
+  const setText = (id, key, fallback) => {
+    const el = targetDoc.getElementById(id);
+    if (el) el.textContent = translateIfLoaded(key) || fallback;
+  };
+  const setAttr = (id, attr, key, fallback) => {
+    const el = targetDoc.getElementById(id);
+    if (el) el.setAttribute(attr, translateIfLoaded(key) || fallback);
+  };
+
+  setText('shortcutHelpBtnLabel', 'chladni.a11y.shortcuts_help_label', 'Atalhos (?)');
+  setAttr('shortcutHelpBtn', 'aria-label', 'chladni.a11y.shortcuts_help_aria', 'Abrir ajuda de atalhos de teclado (atalho ?)');
+  setAttr('shortcutHelpBtn', 'title', 'chladni.a11y.shortcuts_help_title', 'Ajuda de atalhos de teclado (?)');
+
+  for (const closeId of ['confirmControlClose', 'shortcutsHelpClose', 'eventInspectClose']) {
+    setAttr(closeId, 'aria-label', 'chladni.modal.close_aria', 'Fechar janela modal');
+  }
+  setText('confirmControlCancel', 'chladni.modal.confirm_cancel', 'Cancelar');
+  setText('shortcutsHelpTitle', 'chladni.modal.shortcuts_title', 'Atalhos de Teclado');
+  setText(
+    'shortcutsHelpNote',
+    'chladni.modal.shortcuts_note',
+    'Com atalhos de tecla única desligados (padrão WCAG 2.2 SC 2.1.4), utilize Alt+Shift junto com a tecla correspondente. Pressione Esc para fechar.',
+  );
+  setText('shortcutsColKeys', 'chladni.modal.shortcuts_col_keys', 'Atalho');
+  setText('shortcutsColAction', 'chladni.modal.shortcuts_col_action', 'Ação');
+  setText('shortcutsHelpDone', 'common.close', 'Fechar');
+
+  setText('eventInspectTitle', 'chladni.modal.event_title', 'Inspeção detalhada do evento');
+  setText('eventFieldTimestampLabel', 'chladni.modal.event_field_timestamp', 'Horário');
+  setText('eventFieldTypeLabel', 'chladni.modal.event_field_type', 'Tipo');
+  setText('eventFieldTopicLabel', 'chladni.modal.event_field_topic', 'Tópico');
+  setText('eventFieldSourceLabel', 'chladni.modal.event_field_source', 'Origem');
+  setText('eventFieldMetricLabel', 'chladni.modal.event_field_metric', 'Métrica');
+  setText('eventFieldMessageLabel', 'chladni.modal.event_field_message', 'Mensagem');
+  setText('eventFieldPayloadLabel', 'chladni.modal.event_field_payload', 'Payload JSON');
+  setText('eventInspectCopy', 'chladni.modal.event_copy_json', 'Copiar JSON');
+  setText('eventInspectDone', 'common.close', 'Fechar');
+  renderShortcutsHelpTable(targetDoc);
+}
+
+function initModals() {
+  const bindDialogBackdropAndCancel = (modalId) => {
+    const dialogEl = document.getElementById(modalId);
+    if (!dialogEl) return;
+    dialogEl.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      modalManager.close({ restoreFocus: true });
+    });
+    dialogEl.addEventListener('click', (e) => {
+      if (e.target === dialogEl) {
+        modalManager.close({ restoreFocus: true });
+      }
+    });
+  };
+
+  bindDialogBackdropAndCancel(MODAL_IDS.CONFIRM_CONTROL);
+  bindDialogBackdropAndCancel(MODAL_IDS.SHORTCUTS_HELP);
+  bindDialogBackdropAndCancel(MODAL_IDS.EVENT_INSPECT);
+
+  document.getElementById('confirmControlClose')?.addEventListener('click', () => modalManager.close({ restoreFocus: true }));
+  document.getElementById('confirmControlCancel')?.addEventListener('click', () => modalManager.close({ restoreFocus: true }));
+  document.getElementById('confirmControlConfirm')?.addEventListener('click', confirmPendingControl);
+
+  document.getElementById('shortcutHelpBtn')?.addEventListener('click', (e) => openShortcutsHelpModal(e.currentTarget));
+  document.getElementById('shortcutsHelpClose')?.addEventListener('click', () => modalManager.close({ restoreFocus: true }));
+  document.getElementById('shortcutsHelpDone')?.addEventListener('click', () => modalManager.close({ restoreFocus: true }));
+
+  document.getElementById('eventInspectClose')?.addEventListener('click', () => modalManager.close({ restoreFocus: true }));
+  document.getElementById('eventInspectDone')?.addEventListener('click', () => modalManager.close({ restoreFocus: true }));
+  document.getElementById('eventInspectCopy')?.addEventListener('click', () => copyEventInspectPayload());
+
+  syncModalI18n();
+}
+
 if (hasDom) {
   document.addEventListener('keydown', (e) => {
+  if (modalManager.isOpen) {
+    modalManager.handleKeydown(e);
+    return;
+  }
+  if (isShortcutsHelpKey(e)) {
+    e.preventDefault();
+    openShortcutsHelpModal(e.target || document.activeElement);
+    return;
+  }
   // Require Alt+Shift modifiers per WCAG 2.2 SC 2.1.4 and ignore when typing in interactive controls
   if (e.repeat || e.ctrlKey || e.metaKey || !e.altKey || !e.shiftKey || e.target?.closest?.('input,textarea,select,button,a,[contenteditable]')) return;
   const key = (e.key === ' ' || e.code === 'Space')
@@ -2174,7 +2438,7 @@ if (hasDom) {
       break;
     case 'r':
       e.preventDefault();
-      sendControl('reset');
+      requestControlExecution('reset', {}, document.activeElement);
       break;
     case 'a':
       e.preventDefault();
@@ -2241,15 +2505,13 @@ function exportState() {
  *   emite `toast(t('chladni.runtime.copy_failed'), 'error', 1500)` sem lançar exceção.
  * - Em sucesso, emite `toast(t('chladni.runtime.copy_success'), 'success', 1500)`.
  */
-export function copyResponse() {
-  const pre = document.querySelector('#controlResponse pre');
-  if (!pre) return;
+function copyTextToClipboard(text) {
   if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
     toast(t('chladni.runtime.copy_failed'), 'error', 1500);
     return;
   }
   try {
-    const result = navigator.clipboard.writeText(pre.textContent);
+    const result = navigator.clipboard.writeText(text);
     if (result && typeof result.then === 'function') {
       result.then(
         () => toast(t('chladni.runtime.copy_success'), 'success', 1500),
@@ -2261,6 +2523,12 @@ export function copyResponse() {
   } catch {
     toast(t('chladni.runtime.copy_failed'), 'error', 1500);
   }
+}
+
+export function copyResponse() {
+  const pre = document.querySelector('#controlResponse pre');
+  if (!pre) return;
+  copyTextToClipboard(pre.textContent);
 }
 
 function toggleTheme() {
@@ -2280,6 +2548,7 @@ if (hasDom) {
   renderSubstratesList();
   renderReplicationDiffPanel(state.replicationDiff);
   initEventStreamControls();
+  initModals();
   renderOodRecoveryPanel(state.oodRecovery);
   window.__arkheReplicationDiff = {
     updateReplicationDiff,
@@ -2292,7 +2561,7 @@ if (hasDom) {
   const shortcutToggleEl = document.getElementById('shortcutToggle');
   if (shortcutToggleEl) shortcutToggleEl.addEventListener('click', toggleShortcuts);
   syncShortcutToggleUI();
-  document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
+  document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>requestControlExecution(button.dataset.control,JSON.parse(button.dataset.value),button)));
   document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
   window.addEventListener('pagehide',()=>{connectionMachine.transition({ type: 'INTENTIONAL_CLOSE', now: Date.now() });clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
   async function refreshIntegration(){
@@ -2308,6 +2577,7 @@ if (hasDom) {
     document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
     syncShortcutToggleUI();
     syncEventStreamControls();
+    syncModalI18n();
     renderOodRecoveryPanel(state.oodRecovery);
     renderReplicationDiffPanel(state.replicationDiff);
     updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
