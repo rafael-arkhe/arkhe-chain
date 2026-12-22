@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
+import struct
+import zlib
 from typing import Any
 
 import httpx
@@ -665,3 +670,279 @@ def test_vllm_sse_streaming_and_cancellation() -> None:
         await mock_client.aclose()
 
     asyncio.run(_run())
+
+
+def _build_minimal_png(width: int = 16, height: int = 12, extra_chunk_bytes: int = 0) -> bytes:
+    """Constrói um PNG mínimo válido com dimensões configuráveis para testes determinísticos."""
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw_scanline = b"\x00" + (b"\x00\x00\x00" * max(1, min(width, 4)))
+    idat = zlib.compress(raw_scanline)
+    parts = [b"\x89PNG\r\n\x1a\n", _chunk(b"IHDR", ihdr), _chunk(b"IDAT", idat)]
+    if extra_chunk_bytes > 0:
+        parts.append(_chunk(b"tEXt", b"k\x00" + (b"x" * extra_chunk_bytes)))
+    parts.append(_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def test_vision_extract_enforces_payload_cap_and_returns_grounded_regions() -> None:
+    """Valida limites de payload/resolução/MIME, auth/rate-limit/503 e regiões ancoradas ao `image_sha256`."""
+    upstream_calls: list[tuple[str, dict[str, Any]]] = []
+    signing_key = b"arkhe-vision-test-signing-key-32b"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        upstream_calls.append((str(request.url), body))
+        if request.url.path == "/v1/chat/completions":
+            structured = {
+                "extracted_text": "Contrato Arkhe #42\nAssinatura ML-DSA-65",
+                "regions": [
+                    {
+                        "region_id": "reg-header",
+                        "label": "heading",
+                        "text": "Contrato Arkhe #42",
+                        "bbox": [0.05, 0.05, 0.90, 0.25],
+                        "confidence": 0.98,
+                    },
+                    {
+                        "region_id": "reg-sig",
+                        "label": "paragraph",
+                        "text": "Assinatura ML-DSA-65",
+                        "bbox": [0.05, 0.30, 0.85, 0.55],
+                        "confidence": 0.95,
+                    },
+                ],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": json.dumps(structured)}}
+                    ]
+                },
+            )
+        if request.url.path == "/api/chat":
+            structured_ollama = {
+                "extracted_text": "Recibo Ollama Vision",
+                "regions": [
+                    {
+                        "region_id": "ol-1",
+                        "label": "text",
+                        "text": "Recibo Ollama Vision",
+                        "bbox": [0.1, 0.1, 0.8, 0.4],
+                        "confidence": 0.91,
+                    }
+                ],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "message": {"role": "assistant", "content": json.dumps(structured_ollama)},
+                    "done": True,
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        png_bytes = _build_minimal_png(width=32, height=24)
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        expected_sha256 = hashlib.sha256(png_bytes).hexdigest()
+
+        oversized_png = _build_minimal_png(width=32, height=24, extra_chunk_bytes=512)
+        oversized_b64 = base64.b64encode(oversized_png).decode("ascii")
+
+        highres_png = _build_minimal_png(width=2048, height=1024)
+        highres_b64 = base64.b64encode(highres_png).decode("ascii")
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                ollama_base_url="http://ollama.local",
+                api_bearer_token="token-visao",
+                rate_limit_requests=10,
+                rate_limit_window_seconds=60.0,
+                max_vision_payload_bytes=256,
+                max_vision_width=1024,
+                max_vision_height=1024,
+                max_vision_pixels=1_048_576,
+                vision_signing_key=signing_key,
+            ),
+            upstream_client=mock_client,
+        )
+        headers = {"Authorization": "Bearer token-visao"}
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            # 1) Reutilização de auth -> 401 sem token.
+            unauth = await client.post(
+                "/v1/serving/vision/extract",
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert unauth.status_code == 401
+
+            # 2) Payload acima do teto de bytes -> 413 fail-closed sem chamar upstream.
+            too_large = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": oversized_b64,
+                },
+            )
+            assert too_large.status_code == 413
+            assert too_large.json()["error"] == "payload_too_large"
+            assert too_large.json()["fail_closed"] is True
+            assert len(upstream_calls) == 0
+
+            # 3) Resolução acima do limite -> 422 fail-closed.
+            too_high_res = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": highres_b64,
+                },
+            )
+            assert too_high_res.status_code == 422
+            assert too_high_res.json()["error"] == "resolution_exceeded"
+            assert too_high_res.json()["fail_closed"] is True
+
+            # 4) MIME não permitido -> 422; cabeçalho forjado -> 422.
+            bad_mime = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/svg+xml",
+                    "image_base64": png_b64,
+                },
+            )
+            assert bad_mime.status_code == 422
+
+            forged_header = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/png",
+                    "image_base64": base64.b64encode(b"not-a-png-header-at-all").decode("ascii"),
+                },
+            )
+            assert forged_header.status_code == 422
+            assert forged_header.json()["error"] == "invalid_image_header"
+
+            # 5) Caminho feliz vLLM: retorna GroundedDocumentResult assinado e ancorado ao image_sha256.
+            vllm_resp = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                    "expected_image_sha256": expected_sha256,
+                },
+            )
+            assert vllm_resp.status_code == 200
+            vllm_body = vllm_resp.json()
+            assert vllm_body["fail_closed"] is True
+            result = vllm_body["result"]
+            assert result["image_sha256"] == expected_sha256
+            assert result["width"] == 32
+            assert result["height"] == 24
+            assert result["payload_bytes"] == len(png_bytes)
+            assert len(result["regions"]) == 2
+            assert all(r["image_sha256"] == expected_sha256 for r in result["regions"])
+            assert result["signature_alg"] == "hmac-sha256"
+            expected_sig = hmac.new(
+                signing_key,
+                b"AKG:VISION:SIGN:v1\0"
+                + expected_sha256.encode("ascii")
+                + result["record_digest"].encode("ascii"),
+                hashlib.sha256,
+            ).hexdigest()
+            assert hmac.compare_digest(result["signature"], expected_sig)
+
+            # 6) Caminho feliz Ollama vision.
+            ollama_resp = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "llava:7b",
+                    "backend": ServingBackend.OLLAMA.value,
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert ollama_resp.status_code == 200
+            ollama_res = ollama_resp.json()["result"]
+            assert ollama_res["image_sha256"] == expected_sha256
+            assert ollama_res["regions"][0]["image_sha256"] == expected_sha256
+            assert ollama_res["regions"][0]["text"] == "Recibo Ollama Vision"
+
+        await mock_client.aclose()
+
+        # 7) Fail-closed 503 quando backend VLM/OCR está indisponível + rate limit 429.
+        def failing_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("vlm offline", request=request)
+
+        failing_client = httpx.AsyncClient(transport=httpx.MockTransport(failing_handler))
+        offline_app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                rate_limit_requests=1,
+                rate_limit_window_seconds=60.0,
+            ),
+            upstream_client=failing_client,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=offline_app), base_url="http://gateway.test"
+        ) as client:
+            down = await client.post(
+                "/v1/serving/vision/extract",
+                json={
+                    "tenant_id": "tenant-down",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert down.status_code == 503
+            assert down.json()["fail_closed"] is True
+
+            limited = await client.post(
+                "/v1/serving/vision/extract",
+                json={
+                    "tenant_id": "tenant-down",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert limited.status_code == 429
+
+        await failing_client.aclose()
+
+    asyncio.run(_run())
+    assert any("/v1/chat/completions" in url for url, _ in upstream_calls)
+    assert any("/api/chat" in url for url, _ in upstream_calls)
