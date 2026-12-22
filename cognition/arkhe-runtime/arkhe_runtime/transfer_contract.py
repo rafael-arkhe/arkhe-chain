@@ -25,6 +25,9 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 
 TRANSFER_CONTRACT_VERSION = "arkhe.patchwork.d1.cross-domain-transfer.v1"
@@ -441,8 +444,36 @@ class ExternalTransferAttestation:
         key_registry: EvaluatorKeyRegistry,
     ) -> bool:
         """Verifica assinatura Ed25519 da atestação contra um `EvaluatorKeyRegistry` confiável."""
-        del verdict_digest, key_registry
-        return False
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            return False
+        if not key_registry.trusted_pubkeys:
+            return False
+        if not isinstance(self.attestation_id, str) or not self.attestation_id.strip():
+            return False
+        if not isinstance(self.auditor_org, str) or not self.auditor_org.strip():
+            return False
+        if not isinstance(verdict_digest, str) or _HEX_64_RE.match(verdict_digest) is None:
+            return False
+        if not isinstance(self.verdict_digest, str) or self.verdict_digest != verdict_digest:
+            return False
+        if not isinstance(self.auditor_pubkey_hex, str):
+            return False
+        pub_hex = self.auditor_pubkey_hex.strip().lower()
+        if _HEX_64_RE.match(pub_hex) is None:
+            return False
+        if key_registry.is_revoked(pub_hex) or not key_registry.is_trusted(pub_hex):
+            return False
+        if not isinstance(self.signature_hex, str):
+            return False
+        sig_hex = self.signature_hex.strip().lower()
+        if _HEX_128_RE.match(sig_hex) is None:
+            return False
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+            pub.verify(bytes.fromhex(sig_hex), self.signing_bytes())
+        except (InvalidSignature, ValueError):
+            return False
+        return True
 
     def is_valid_for(
         self,
