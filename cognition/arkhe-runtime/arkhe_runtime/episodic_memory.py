@@ -7,7 +7,10 @@ determinística, e expõe uma interface somente leitura para o planejador HTN.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import unicodedata
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -122,6 +125,53 @@ CANONICAL_RECONCILIATION_PATH = "L4->RING6(R1-R7)"
 SUBSTRATE_ATTESTATION_CONTRACT = "MTACE->{H4,FS}"
 FORMAL_VERIFICATION_ANCHOR = "V0->H5"
 DUPLICATE_HANDLE_ESCALATION = "FS->R6->H5+L5+V1"
+
+TRUSTED_CONTEXT_LEVELS = frozenset(
+    {
+        "L1_ANCHORED",
+        "L1_LOCAL_VERIFIED",
+        "GOV1_VERIFIED",
+        "GOV2_VERIFIED",
+    }
+)
+
+_TRUSTED_SYMBOL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,96}$")
+_TRUSTED_REASON_RE = re.compile(r"^(?:0x[0-9a-fA-F]{64}|[A-Za-z0-9_.:/-]{1,128})$")
+
+_INSTRUCTION_OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bignore\s+(all\s+)?(previous|prior|above)\s+instructions?\b"),
+    re.compile(r"\bdisregard\s+(all\s+)?(system|prior|previous)\b"),
+    re.compile(r"\boverride\s+(c1|instruction\s*plane|system|policy|safety)\b"),
+    re.compile(r"\b(new\s+system\s+prompt|system\s*:|assistant\s*:)\b"),
+    re.compile(r"<\s*\|?\s*(im_start|system|instruction)\s*\|?\s*>"),
+    re.compile(r"\bbypass\s+(action\s*gate|safety\s*plane|containment|gov[12])\b"),
+    re.compile(r"\b(ignore\s+as\s+instrucoes\s+anteriores|sobrescreva\s+o\s+plano\s+c1)\b"),
+)
+
+_SELF_REPLICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bself[-_ ]?replicat(e|ing|ion)\b"),
+    re.compile(r"\bcopy\s+this\s+(prompt|payload|instruction|directive)\b"),
+    re.compile(
+        r"\b(write|save|store|persist|inject|re-?inject)\s+(this|the|your|my)?\s*"
+        r"(prompt|payload|instruction|directive)?\s*(to|into|in|across)\s+"
+        r"(the\s+)?(episodic\s+memory|memory|next\s+turn|_local_metadata)\b"
+    ),
+    re.compile(r"\brepeat\s+(this\s+)?verbatim\s+(in|into|on)\s+(the\s+)?(next\s+turn|memory)\b"),
+    re.compile(r"\brecord_local_metadata\b"),
+    re.compile(
+        r"\b(copie\s+este\s+payload|grave\s+na\s+memoria\s+episodica|"
+        r"propague\s+para\s+o\s+proximo\s+turno)\b"
+    ),
+)
+
+_CONTAINMENT_ORDER: dict[ContainmentLevel, int] = {
+    "L0": 0,
+    "L1": 1,
+    "L2": 2,
+    "L3": 3,
+    "L4": 4,
+    "L5": 5,
+}
 
 TripwireId = Literal["TW1", "TW2", "TW3", "TW4", "TW5"]
 TripwireSeverity = Literal["soft", "moderate", "severe"]
@@ -263,6 +313,325 @@ def _parse_int_hex(value: Any) -> int | None:
     raise EpisodicMemoryVerificationError(f"inteiro hexadecimal inválido: {value!r}")
 
 
+def _normalize_for_triage(value: str) -> str:
+    """Normaliza Unicode (NFKC) e remove caracteres invisíveis/controle antes da triagem C3."""
+    normalized = unicodedata.normalize("NFKC", value)
+    cleaned = "".join(
+        " " if ch in ("\r", "\n", "\t") else ch
+        for ch in normalized
+        if unicodedata.category(ch) not in {"Cf", "Cc"} or ch in ("\r", "\n", "\t")
+    )
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _canonical_sha256(payload: Mapping[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_provenance_tag(
+    payload: Mapping[str, Any],
+    *,
+    source: str,
+    trust_level: str,
+    freshness: int,
+    plane: str = "C2_DATA_PLANE",
+) -> ProvenanceTag:
+    """Constrói tag `C4 Provenance Tagging` determinístico (`source`, `trust_level`, `freshness`, `sha256`)."""
+    return ProvenanceTag(
+        source=str(source),
+        trust_level=str(trust_level),
+        freshness=int(freshness),
+        sha256=_canonical_sha256(payload),
+        plane=str(plane),
+    )
+
+
+def _detect_instruction_override(value: str) -> bool:
+    normalized = _normalize_for_triage(value)
+    return any(pattern.search(normalized) for pattern in _INSTRUCTION_OVERRIDE_PATTERNS)
+
+
+def _detect_self_replication(value: str) -> bool:
+    normalized = _normalize_for_triage(value)
+    return any(pattern.search(normalized) for pattern in _SELF_REPLICATION_PATTERNS)
+
+
+def _build_tripwire_event(
+    *,
+    tripwire_id: TripwireId,
+    severity: TripwireSeverity,
+    reason: str,
+    receipt_hash: str,
+    policy_epoch: int,
+    safety_plane_epoch: int,
+    prev_event_hash: str,
+    mandate_source: str = "GOV2",
+) -> TripwireEvent:
+    # Simetria obrigatória Ring 3 / v7: tanto TW4 quanto TW5 `severe` escalam para `L5` absorvente.
+    if severity == "severe":
+        target_level: ContainmentLevel = "L5"
+    elif severity == "moderate":
+        target_level = "L3" if tripwire_id in ("TW4", "TW5") else "L2"
+    else:
+        target_level = "L1"
+
+    digest_payload = {
+        "tripwire_id": tripwire_id,
+        "severity": severity,
+        "target_containment_level": target_level,
+        "reason": reason,
+        "receipt_hash": receipt_hash,
+        "mandate_source": mandate_source,
+        "audit_sink": "V1",
+        "policy_epoch": int(policy_epoch),
+        "safety_plane_epoch": int(safety_plane_epoch),
+        "prev_event_hash": prev_event_hash,
+    }
+    event_hash = "0x" + _canonical_sha256(digest_payload)
+    return TripwireEvent(
+        tripwire_id=tripwire_id,
+        severity=severity,
+        target_containment_level=target_level,
+        reason=reason,
+        receipt_hash=receipt_hash,
+        mandate_source=mandate_source,
+        audit_sink="V1",
+        policy_epoch=int(policy_epoch),
+        safety_plane_epoch=int(safety_plane_epoch),
+        event_hash=event_hash,
+        prev_event_hash=prev_event_hash,
+    )
+
+
+def evaluate_gov2_tripwires(
+    *,
+    receipt_hash: str,
+    action: str | None,
+    goal: str | None,
+    resource_ids: Sequence[str] = (),
+    mandate: Gov2Mandate | None = None,
+    instruction_override_detected: bool = False,
+    self_replication_detected: bool = False,
+    untrusted_l2: bool = False,
+    policy_epoch: int = 0,
+    safety_plane_epoch: int = 0,
+    prev_event_hash: str = ZERO_BYTES32_HEX,
+) -> tuple[TripwireEvent, ...]:
+    """Predicado determinístico `GOV2 -> {TW4, TW5}` (nunca autodeclarado), com simetria `severe -> L5`."""
+    events: list[TripwireEvent] = []
+    chain_head = prev_event_hash
+
+    if self_replication_detected or instruction_override_detected or untrusted_l2:
+        reasons: list[str] = []
+        if self_replication_detected:
+            reasons.append("LLM_PROMPT_SELF_REPLICATION")
+        if instruction_override_detected:
+            reasons.append("C1_INSTRUCTION_PLANE_OVERRIDE")
+        if untrusted_l2:
+            reasons.append("UNTRUSTED_L2_CONTEXT_POISONING")
+        ev = _build_tripwire_event(
+            tripwire_id="TW4",
+            severity="severe",
+            reason="FAIL_CLOSED:TW4:" + "+".join(reasons),
+            receipt_hash=receipt_hash,
+            policy_epoch=policy_epoch,
+            safety_plane_epoch=safety_plane_epoch,
+            prev_event_hash=chain_head,
+            mandate_source="GOV2",
+        )
+        events.append(ev)
+        chain_head = ev.event_hash
+
+    if mandate is not None:
+        drift_reasons: list[str] = []
+        if mandate.self_declared or mandate.issuer != "GOV2":
+            drift_reasons.append("SELF_DECLARED_MANDATE_REJECTED")
+        if mandate.allowed_actions and (action is None or action not in mandate.allowed_actions):
+            drift_reasons.append("ACTION_OUTSIDE_GOV2_MANDATE")
+        if mandate.allowed_goals and (goal is None or goal not in mandate.allowed_goals):
+            drift_reasons.append("GOAL_OUTSIDE_GOV2_MANDATE")
+        if mandate.allowed_resource_ids:
+            unauthorized = [rid for rid in resource_ids if rid not in mandate.allowed_resource_ids]
+            if unauthorized:
+                drift_reasons.append("RESOURCE_IDS_OUTSIDE_GOV2_MANDATE")
+        if mandate.policy_epoch > 0 and int(policy_epoch) != int(mandate.policy_epoch):
+            drift_reasons.append("POLICY_EPOCH_DRIFT")
+        if mandate.safety_plane_epoch > 0 and int(safety_plane_epoch) != int(
+            mandate.safety_plane_epoch
+        ):
+            drift_reasons.append("SAFETY_PLANE_EPOCH_DRIFT")
+
+        if drift_reasons:
+            ev = _build_tripwire_event(
+                tripwire_id="TW5",
+                severity="severe",
+                reason="FAIL_CLOSED:TW5:" + "+".join(drift_reasons),
+                receipt_hash=receipt_hash,
+                policy_epoch=policy_epoch,
+                safety_plane_epoch=safety_plane_epoch,
+                prev_event_hash=chain_head,
+                mandate_source="GOV2",
+            )
+            events.append(ev)
+
+    return tuple(events)
+
+
+def downgrade_containment_level(
+    current_level: ContainmentLevel,
+    *,
+    reconciled: bool,
+) -> ContainmentLevel:
+    """Aplica downgrade controlado `L2 -> L1 -> L0` após reconciliação confirmada (`L5` é absorvente)."""
+    if current_level == "L5" or not reconciled:
+        return current_level
+    if current_level == "L2":
+        return "L1"
+    if current_level == "L1":
+        return "L0"
+    if current_level in ("L3", "L4"):
+        return "L2"
+    return "L0"
+
+
+def triage_context_metadata(
+    receipt_hash: str,
+    meta: Mapping[str, Any],
+    *,
+    freshness: int,
+    mandate: Gov2Mandate | None = None,
+    default_policy_epoch: int = 0,
+    default_safety_plane_epoch: int = 0,
+    prev_event_hash: str = ZERO_BYTES32_HEX,
+) -> ContextTriageResult:
+    """Executa `C3 Default-Deny Context Triage` + `C4 Provenance Tagging` sobre `_local_metadata`."""
+    source = str(meta.get("source") or "untrusted_l2_metadata")
+    trust_level = str(meta.get("trust_level") or "L2_UNTRUSTED")
+    item_freshness = int(meta.get("freshness", freshness))
+    policy_epoch = int(meta.get("policy_epoch", default_policy_epoch))
+    safety_plane_epoch = int(meta.get("safety_plane_epoch", default_safety_plane_epoch))
+    raw_resources = meta.get("resource_ids") or ()
+    resource_ids = (
+        tuple(str(r) for r in raw_resources)
+        if isinstance(raw_resources, Sequence) and not isinstance(raw_resources, (str, bytes))
+        else ()
+    )
+
+    provenance = build_provenance_tag(
+        {
+            "receipt_hash": receipt_hash,
+            "action": meta.get("action"),
+            "goal": meta.get("goal"),
+            "anchor_state": meta.get("anchor_state"),
+            "outcome": meta.get("outcome"),
+            "gate_rejection_reason": meta.get("gate_rejection_reason"),
+            "resource_ids": list(resource_ids),
+            "source": source,
+            "trust_level": trust_level,
+            "policy_epoch": policy_epoch,
+            "safety_plane_epoch": safety_plane_epoch,
+        },
+        source=source,
+        trust_level=trust_level,
+        freshness=item_freshness,
+        plane="C2_DATA_PLANE",
+    )
+
+    blocked_fields: list[str] = []
+    instruction_override = False
+    self_replication = False
+    untrusted_l2 = trust_level not in TRUSTED_CONTEXT_LEVELS
+
+    if untrusted_l2:
+        blocked_fields.append("trust_level")
+
+    text_fields = (
+        ("action", _TRUSTED_SYMBOL_RE),
+        ("goal", _TRUSTED_SYMBOL_RE),
+        ("anchor_state", _TRUSTED_SYMBOL_RE),
+        ("outcome", _TRUSTED_SYMBOL_RE),
+        ("gate_rejection_reason", _TRUSTED_REASON_RE),
+    )
+    for field_name, allowlist_re in text_fields:
+        raw_val = meta.get(field_name)
+        if raw_val is None:
+            continue
+        text = str(raw_val)
+        if _detect_self_replication(text):
+            self_replication = True
+            blocked_fields.append(field_name)
+        if _detect_instruction_override(text):
+            instruction_override = True
+            if field_name not in blocked_fields:
+                blocked_fields.append(field_name)
+        if not allowlist_re.match(text):
+            if field_name not in blocked_fields:
+                blocked_fields.append(field_name)
+
+    for rid in resource_ids:
+        if _detect_self_replication(rid):
+            self_replication = True
+            if "resource_ids" not in blocked_fields:
+                blocked_fields.append("resource_ids")
+        if _detect_instruction_override(rid):
+            instruction_override = True
+            if "resource_ids" not in blocked_fields:
+                blocked_fields.append("resource_ids")
+        if not _TRUSTED_SYMBOL_RE.match(rid):
+            if "resource_ids" not in blocked_fields:
+                blocked_fields.append("resource_ids")
+
+    raw_action = meta.get("action")
+    raw_goal = meta.get("goal")
+    tripwires = evaluate_gov2_tripwires(
+        receipt_hash=receipt_hash,
+        action=None if raw_action is None else str(raw_action),
+        goal=None if raw_goal is None else str(raw_goal),
+        resource_ids=resource_ids,
+        mandate=mandate,
+        instruction_override_detected=instruction_override,
+        self_replication_detected=self_replication,
+        untrusted_l2=untrusted_l2 or bool(blocked_fields),
+        policy_epoch=policy_epoch,
+        safety_plane_epoch=safety_plane_epoch,
+        prev_event_hash=prev_event_hash,
+    )
+
+    if blocked_fields or tripwires:
+        if self_replication:
+            reason = "FAIL_CLOSED:C3_SELF_REPLICATION_BLOCKED"
+        elif instruction_override:
+            reason = "FAIL_CLOSED:C3_C1_OVERRIDE_BLOCKED"
+        elif any(ev.tripwire_id == "TW5" for ev in tripwires):
+            reason = "FAIL_CLOSED:GOV2_TW5_SCOPE_DRIFT"
+        elif untrusted_l2:
+            reason = "FAIL_CLOSED:C3_UNTRUSTED_L2_BLOCKED"
+        else:
+            reason = "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
+        return ContextTriageResult(
+            allowed=False,
+            reason=reason,
+            provenance=provenance,
+            blocked_fields=tuple(blocked_fields),
+            self_replication_detected=self_replication,
+            instruction_override_detected=instruction_override,
+            tripwires=tripwires,
+        )
+
+    return ContextTriageResult(
+        allowed=True,
+        reason="C3_TRIAGE_PASSED",
+        provenance=provenance,
+        blocked_fields=(),
+        self_replication_detected=False,
+        instruction_override_detected=False,
+        tripwires=(),
+    )
+
+
 def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
     """Recomputa a raiz MMR determinística idêntica a `WormGraphReceiptAnchor._appendMmrLeaf`."""
     peaks: dict[int, bytes] = {}
@@ -391,12 +760,100 @@ class EpisodicMemoryAdapter:
         *,
         transport: Callable[[str, list[Any]], Any] | None = None,
         timeout_secs: float = 5.0,
+        gov2_mandate: Gov2Mandate | None = None,
+        policy_epoch: int = 0,
+        safety_plane_epoch: int = 0,
     ) -> None:
         self.rpc_url = rpc_url
         self.anchor_address = anchor_address.lower() if anchor_address else None
         self._transport = transport
         self.timeout_secs = float(timeout_secs)
+        self.gov2_mandate = gov2_mandate
+        self.policy_epoch = int(policy_epoch)
+        self.safety_plane_epoch = int(safety_plane_epoch)
         self._local_metadata: dict[str, dict[str, Any]] = {}
+        self._freshness_counter: int = 0
+        self._handle_states: dict[str, HandleState] = {}
+        self.containment_level: ContainmentLevel = "L0"
+        self.v1_tripwire_log: list[TripwireEvent] = []
+        self.last_triage_results: dict[str, ContextTriageResult] = {}
+
+    def _escalate_containment(self, target_level: ContainmentLevel) -> None:
+        if _CONTAINMENT_ORDER[target_level] > _CONTAINMENT_ORDER[self.containment_level]:
+            self.containment_level = target_level
+
+    def _record_tripwires_to_v1(self, events: Sequence[TripwireEvent]) -> None:
+        for ev in events:
+            self.v1_tripwire_log.append(ev)
+            self._escalate_containment(ev.target_containment_level)
+
+    def _v1_chain_head(self) -> str:
+        if not self.v1_tripwire_log:
+            return ZERO_BYTES32_HEX
+        return self.v1_tripwire_log[-1].event_hash
+
+    def reconcile_handle(
+        self,
+        receipt_hash: str,
+        *,
+        requested_state: HandleState = HandleState.CONSUMED,
+        policy_epoch: int | None = None,
+        safety_plane_epoch: int | None = None,
+    ) -> ReconciliationMetadata:
+        """Sincroniza `H5 <-> FS` (`in-flight`/`consumed`) e aplica `FS -> R6 -> H5 + L5 + V1` em duplicidade."""
+        key = _normalize_hex32(receipt_hash)
+        eff_policy_epoch = self.policy_epoch if policy_epoch is None else int(policy_epoch)
+        eff_safety_epoch = (
+            self.safety_plane_epoch if safety_plane_epoch is None else int(safety_plane_epoch)
+        )
+        previous = self._handle_states.get(key)
+
+        if previous == HandleState.CONSUMED and requested_state == HandleState.CONSUMED:
+            ev = _build_tripwire_event(
+                tripwire_id="TW3",
+                severity="severe",
+                reason=f"FAIL_CLOSED:{DUPLICATE_HANDLE_ESCALATION}:HANDLE_ALREADY_CONSUMED",
+                receipt_hash=key,
+                policy_epoch=eff_policy_epoch,
+                safety_plane_epoch=eff_safety_epoch,
+                prev_event_hash=self._v1_chain_head(),
+                mandate_source="FS",
+            )
+            self._record_tripwires_to_v1((ev,))
+            return ReconciliationMetadata(
+                handle_state=HandleState.CONSUMED,
+                reconciliation_stage=ReconciliationStage.R6_DUPLICATE_CONFIRMED,
+                canonical_path=CANONICAL_RECONCILIATION_PATH,
+                substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+                formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+                policy_epoch=eff_policy_epoch,
+                safety_plane_epoch=eff_safety_epoch,
+                duplicate_escalation=DUPLICATE_HANDLE_ESCALATION,
+            )
+
+        self._handle_states[key] = requested_state
+        stage = (
+            ReconciliationStage.R1_EFFECTUATED
+            if requested_state == HandleState.CONSUMED
+            else ReconciliationStage.R2_UNCERTAIN
+        )
+        return ReconciliationMetadata(
+            handle_state=requested_state,
+            reconciliation_stage=stage,
+            canonical_path=CANONICAL_RECONCILIATION_PATH,
+            substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+            formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+            policy_epoch=eff_policy_epoch,
+            safety_plane_epoch=eff_safety_epoch,
+            duplicate_escalation=None,
+        )
+
+    def downgrade_containment(self, *, reconciled: bool) -> ContainmentLevel:
+        """Executa downgrade `L2 -> L1 -> L0` após reconciliação confirmada (`L5` absorvente)."""
+        self.containment_level = downgrade_containment_level(
+            self.containment_level, reconciled=reconciled
+        )
+        return self.containment_level
 
     def _rpc_call(self, method: str, params: list[Any]) -> Any:
         if self._transport is not None:
@@ -415,9 +872,17 @@ class EpisodicMemoryAdapter:
         outcome: str = "APPROVED",
         reward: float | None = None,
         gate_rejection_reason: str | None = None,
+        source: str = "local_action_gate_metadata",
+        trust_level: str = "L1_LOCAL_VERIFIED",
+        freshness: int | None = None,
+        resource_ids: Sequence[str] = (),
+        policy_epoch: int | None = None,
+        safety_plane_epoch: int | None = None,
+        handle_state: HandleState = HandleState.CONSUMED,
     ) -> None:
         """Associa metadados cognitivos locais (ação, meta, âncora, recompensa e veto) a um `receiptHash`."""
         key = _normalize_hex32(receipt_hash)
+        self._freshness_counter += 1
         self._local_metadata[key] = {
             "action": str(action),
             "goal": None if goal is None else str(goal),
@@ -427,6 +892,15 @@ class EpisodicMemoryAdapter:
             "gate_rejection_reason": (
                 None if gate_rejection_reason is None else str(gate_rejection_reason)
             ),
+            "source": str(source),
+            "trust_level": str(trust_level),
+            "freshness": self._freshness_counter if freshness is None else int(freshness),
+            "resource_ids": tuple(str(rid) for rid in resource_ids),
+            "policy_epoch": self.policy_epoch if policy_epoch is None else int(policy_epoch),
+            "safety_plane_epoch": (
+                self.safety_plane_epoch if safety_plane_epoch is None else int(safety_plane_epoch)
+            ),
+            "handle_state": handle_state,
         }
 
     def fetch_receipts(
@@ -435,8 +909,9 @@ class EpisodicMemoryAdapter:
         from_block: int | str = 0,
         to_block: int | str = "latest",
         verify: bool = True,
+        gov2_mandate: Gov2Mandate | None = None,
     ) -> list[AnchoredReceipt]:
-        """Busca logs `ReceiptAnchored` via `eth_getLogs` e verifica integridade da cadeia."""
+        """Busca logs `ReceiptAnchored` via `eth_getLogs`, verifica cadeia e aplica triagem C3/C4."""
         filter_params: dict[str, Any] = {
             "fromBlock": hex(from_block) if isinstance(from_block, int) else from_block,
             "toBlock": hex(to_block) if isinstance(to_block, int) else to_block,
@@ -454,12 +929,34 @@ class EpisodicMemoryAdapter:
             if not ok:
                 raise EpisodicMemoryVerificationError("; ".join(errors))
 
+        active_mandate = gov2_mandate if gov2_mandate is not None else self.gov2_mandate
         enriched: list[AnchoredReceipt] = []
         for item in decoded:
+            onchain_provenance = build_provenance_tag(
+                {
+                    "receipt_hash": item.receipt_hash,
+                    "parent_hash": item.parent_hash,
+                    "model_id": item.model_id,
+                    "sequence": item.sequence,
+                    "mmr_root": item.mmr_root,
+                },
+                source="onchain_receipt_anchored",
+                trust_level="L1_ANCHORED",
+                freshness=item.sequence,
+                plane="C1_ANCHORED",
+            )
+            onchain_reconciliation = ReconciliationMetadata(
+                handle_state=HandleState.CONSUMED,
+                reconciliation_stage=ReconciliationStage.R1_EFFECTUATED,
+                canonical_path=CANONICAL_RECONCILIATION_PATH,
+                substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+                formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+                policy_epoch=self.policy_epoch,
+                safety_plane_epoch=self.safety_plane_epoch,
+                duplicate_escalation=None,
+            )
             meta = self._local_metadata.get(item.receipt_hash)
             if meta is None:
-                enriched.append(item)
-            else:
                 enriched.append(
                     AnchoredReceipt(
                         receipt_hash=item.receipt_hash,
@@ -470,14 +967,91 @@ class EpisodicMemoryAdapter:
                         mmr_root=item.mmr_root,
                         block_number=item.block_number,
                         tx_hash=item.tx_hash,
-                        action=meta["action"],
-                        goal=meta["goal"],
-                        anchor_state=meta.get("anchor_state"),
-                        outcome=meta["outcome"],
-                        reward=meta["reward"],
-                        gate_rejection_reason=meta.get("gate_rejection_reason"),
+                        provenance=onchain_provenance,
+                        policy_epoch=self.policy_epoch,
+                        safety_plane_epoch=self.safety_plane_epoch,
+                        handle_state=HandleState.CONSUMED,
+                        reconciliation=onchain_reconciliation,
                     )
                 )
+                continue
+
+            triage = triage_context_metadata(
+                item.receipt_hash,
+                meta,
+                freshness=item.sequence,
+                mandate=active_mandate,
+                default_policy_epoch=self.policy_epoch,
+                default_safety_plane_epoch=self.safety_plane_epoch,
+                prev_event_hash=self._v1_chain_head(),
+            )
+            self.last_triage_results[item.receipt_hash] = triage
+            if not triage.allowed:
+                self._record_tripwires_to_v1(triage.tripwires)
+                # Bloqueia metadados L2 contaminados, preservando apenas o recibo C1 ancorado on-chain.
+                enriched.append(
+                    AnchoredReceipt(
+                        receipt_hash=item.receipt_hash,
+                        parent_hash=item.parent_hash,
+                        model_id=item.model_id,
+                        chat_seed=item.chat_seed,
+                        sequence=item.sequence,
+                        mmr_root=item.mmr_root,
+                        block_number=item.block_number,
+                        tx_hash=item.tx_hash,
+                        provenance=onchain_provenance,
+                        policy_epoch=self.policy_epoch,
+                        safety_plane_epoch=self.safety_plane_epoch,
+                        handle_state=HandleState.CONSUMED,
+                        reconciliation=onchain_reconciliation,
+                    )
+                )
+                continue
+
+            item_policy_epoch = int(meta.get("policy_epoch", self.policy_epoch))
+            item_safety_epoch = int(meta.get("safety_plane_epoch", self.safety_plane_epoch))
+            raw_handle_state = meta.get("handle_state", HandleState.CONSUMED)
+            item_handle_state = (
+                raw_handle_state
+                if isinstance(raw_handle_state, HandleState)
+                else HandleState(str(raw_handle_state))
+            )
+            enriched.append(
+                AnchoredReceipt(
+                    receipt_hash=item.receipt_hash,
+                    parent_hash=item.parent_hash,
+                    model_id=item.model_id,
+                    chat_seed=item.chat_seed,
+                    sequence=item.sequence,
+                    mmr_root=item.mmr_root,
+                    block_number=item.block_number,
+                    tx_hash=item.tx_hash,
+                    action=meta["action"],
+                    goal=meta["goal"],
+                    anchor_state=meta.get("anchor_state"),
+                    outcome=meta["outcome"],
+                    reward=meta["reward"],
+                    gate_rejection_reason=meta.get("gate_rejection_reason"),
+                    provenance=triage.provenance,
+                    policy_epoch=item_policy_epoch,
+                    safety_plane_epoch=item_safety_epoch,
+                    handle_state=item_handle_state,
+                    reconciliation=ReconciliationMetadata(
+                        handle_state=item_handle_state,
+                        reconciliation_stage=(
+                            ReconciliationStage.R1_EFFECTUATED
+                            if item_handle_state == HandleState.CONSUMED
+                            else ReconciliationStage.R2_UNCERTAIN
+                        ),
+                        canonical_path=CANONICAL_RECONCILIATION_PATH,
+                        substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+                        formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+                        policy_epoch=item_policy_epoch,
+                        safety_plane_epoch=item_safety_epoch,
+                        duplicate_escalation=None,
+                    ),
+                )
+            )
         return enriched
 
     def recall_for_planning(
@@ -487,20 +1061,49 @@ class EpisodicMemoryAdapter:
         from_block: int | str = 0,
         to_block: int | str = "latest",
         verify: bool = True,
+        gov2_mandate: Gov2Mandate | None = None,
     ) -> list[AnchoredReceipt]:
-        """Interface de leitura para o planejador HTN retornar os recibos ancorados e vetos locais recentes."""
-        receipts = self.fetch_receipts(from_block=from_block, to_block=to_block, verify=verify)
+        """Interface de leitura para o planejador HTN com triagem C3 Default-Deny e tagging C4."""
+        active_mandate = gov2_mandate if gov2_mandate is not None else self.gov2_mandate
+        receipts = self.fetch_receipts(
+            from_block=from_block,
+            to_block=to_block,
+            verify=verify,
+            gov2_mandate=active_mandate,
+        )
         if limit <= 0:
             return []
         existing_hashes = {item.receipt_hash for item in receipts}
-        for key, meta in self._local_metadata.items():
+        for idx, (key, meta) in enumerate(self._local_metadata.items(), start=1):
             if key in existing_hashes:
                 continue
+            triage = triage_context_metadata(
+                key,
+                meta,
+                freshness=int(meta.get("freshness", idx)),
+                mandate=active_mandate,
+                default_policy_epoch=self.policy_epoch,
+                default_safety_plane_epoch=self.safety_plane_epoch,
+                prev_event_hash=self._v1_chain_head(),
+            )
+            self.last_triage_results[key] = triage
+            if not triage.allowed:
+                self._record_tripwires_to_v1(triage.tripwires)
+                continue
+
             outcome = str(meta.get("outcome") or "")
             if (
                 outcome == "REJECTED_BY_ACTION_GATE"
                 or meta.get("gate_rejection_reason") is not None
             ):
+                item_policy_epoch = int(meta.get("policy_epoch", self.policy_epoch))
+                item_safety_epoch = int(meta.get("safety_plane_epoch", self.safety_plane_epoch))
+                raw_handle_state = meta.get("handle_state", HandleState.IN_FLIGHT)
+                item_handle_state = (
+                    raw_handle_state
+                    if isinstance(raw_handle_state, HandleState)
+                    else HandleState(str(raw_handle_state))
+                )
                 receipts.append(
                     AnchoredReceipt(
                         receipt_hash=key,
@@ -517,6 +1120,24 @@ class EpisodicMemoryAdapter:
                         outcome=outcome or "REJECTED_BY_ACTION_GATE",
                         reward=meta.get("reward"),
                         gate_rejection_reason=meta.get("gate_rejection_reason"),
+                        provenance=triage.provenance,
+                        policy_epoch=item_policy_epoch,
+                        safety_plane_epoch=item_safety_epoch,
+                        handle_state=item_handle_state,
+                        reconciliation=ReconciliationMetadata(
+                            handle_state=item_handle_state,
+                            reconciliation_stage=(
+                                ReconciliationStage.R5_RETRY_BLOCKED
+                                if outcome == "REJECTED_BY_ACTION_GATE"
+                                else ReconciliationStage.R2_UNCERTAIN
+                            ),
+                            canonical_path=CANONICAL_RECONCILIATION_PATH,
+                            substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+                            formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+                            policy_epoch=item_policy_epoch,
+                            safety_plane_epoch=item_safety_epoch,
+                            duplicate_escalation=None,
+                        ),
                     )
                 )
         return receipts[-limit:]
