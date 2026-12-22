@@ -17,7 +17,9 @@ import {
 import {
   evaluateOnboardingReadiness,
   evaluateStep5CommitReadiness,
+  filterOnboardingSectors,
 } from '../lib/onboarding-readiness.ts';
+import { sectors as catalogSectors } from '../../arkhe-intra/lib/enterprise-catalog.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -315,6 +317,16 @@ test('evaluateOnboardingReadiness and evaluateStep5CommitReadiness enforce all s
     false,
   );
 
+  const missingRep = evaluateStep5CommitReadiness({
+    readiness: allReady,
+    representationId: '',
+    confirmed: true,
+    previewExpired: false,
+  });
+  assert.equal(missingRep.canCommit, false);
+  assert.deepEqual(missingRep.blockers, missingRep.pending);
+  assert.equal(missingRep.blockers.length, 1);
+
   const readyToCommit = evaluateStep5CommitReadiness({
     readiness: allReady,
     representationId: 'rep-1',
@@ -323,6 +335,56 @@ test('evaluateOnboardingReadiness and evaluateStep5CommitReadiness enforce all s
   });
   assert.equal(readyToCommit.canCommit, true);
   assert.deepEqual(readyToCommit.pending, []);
+  assert.deepEqual(readyToCommit.blockers, []);
+});
+
+test('filterOnboardingSectors filtra os 13 setores do catálogo por nome e retenção sem acentos', () => {
+  assert.equal(catalogSectors.length, 13);
+
+  // Consulta vazia ou somente espaços preserva todos os 13 setores sem mutar o catálogo original.
+  const allFromEmpty = filterOnboardingSectors(catalogSectors, '');
+  assert.equal(allFromEmpty.length, 13);
+  assert.notEqual(allFromEmpty, catalogSectors);
+  assert.equal(filterOnboardingSectors(catalogSectors, '   ').length, 13);
+
+  // Busca por nome sem diferenciar maiúsculas/minúsculas ou acentos (NFD).
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'SAUDE').map(item => item.id),
+    ['health'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'juridico').map(item => item.id),
+    ['legal'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'agronegocio').map(item => item.id),
+    ['agribusiness'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'generico').map(item => item.id),
+    ['generic'],
+  );
+
+  // Busca por retenção proposta.
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, '20 anos').map(item => item.id),
+    ['health'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'permanente').map(item => item.id),
+    ['education'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, '5 anos').map(item => item.id),
+    ['legal', 'manufacturing', 'technology', 'retail'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'a definir').map(item => item.id),
+    ['generic'],
+  );
+
+  // Consulta sem correspondência retorna lista vazia.
+  assert.deepEqual(filterOnboardingSectors(catalogSectors, 'setor-inexistente'), []);
 });
 
 test('onboarding preflight gate, Step 5 readiness/representation guards, and plain pt-BR copy', () => {

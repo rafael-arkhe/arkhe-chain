@@ -35,7 +35,35 @@ export type Step5CommitInput = {
 export type Step5CommitReadiness = {
   canCommit: boolean;
   pending: string[];
+  blockers: string[];
 };
+
+export type OnboardingSectorLike = {
+  id: string;
+  name: string;
+  retention: string;
+};
+
+function normalizeSectorSearchText(value: string): string {
+  return String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function filterOnboardingSectors<T extends OnboardingSectorLike>(
+  sectors: readonly T[],
+  query: string,
+): T[] {
+  const normalizedQuery = normalizeSectorSearchText(query);
+  if (!normalizedQuery) return [...sectors];
+  return sectors.filter(
+    sector =>
+      normalizeSectorSearchText(sector.name).includes(normalizedQuery) ||
+      normalizeSectorSearchText(sector.retention).includes(normalizedQuery),
+  );
+}
 
 export function evaluateOnboardingReadiness(
   input: OnboardingReadinessInput,
@@ -118,5 +146,5 @@ export function evaluateStep5CommitReadiness(
     input.confirmed &&
     !input.previewExpired;
 
-  return { canCommit, pending };
+  return { canCommit, pending, blockers: pending };
 }
