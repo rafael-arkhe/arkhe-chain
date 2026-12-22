@@ -1,0 +1,124 @@
+"""Testes consumidores de vetor dourado canônico JCS (RFC 8785 + SHA-256) para pré-registro."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from arkhe_runtime import experiment_contract as ec
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
+    ExperimentContractError,
+    PosthocMetricRedefinitionError,
+    sign_cognitive_prereg_contract,
+    verify_cognitive_prereg_contract,
+)
+
+GOLDEN_VECTOR_PATH = Path(__file__).resolve().parents[3] / "tests" / "vectors" / "prereg_jcs_v1.json"
+
+
+def _load_golden_vectors() -> dict[str, Any]:
+    assert GOLDEN_VECTOR_PATH.is_file(), f"Vetor dourado ausente: {GOLDEN_VECTOR_PATH}"
+    return json.loads(GOLDEN_VECTOR_PATH.read_text(encoding="utf-8"))
+
+
+def test_prereg_jcs_digest_matches_golden_vector() -> None:
+    """Valida serialização JCS (RFC 8785) e digests SHA-256 de pré-registro contra vetor dourado cross-language."""
+    doc = _load_golden_vectors()
+    assert doc["schema_version"] == ec.PREREG_JCS_GOLDEN_VECTOR_SCHEMA_VERSION
+    assert doc["standard"] == "RFC 8785 (JCS) + SHA-256"
+
+    # 1. Vetor cross-language Python/Rust (inteiros seguros, UTF-8 literal pt-BR e ordenação UTF-16)
+    cross = doc["prereg_integer_utf16_cross_language"]
+    cross_bytes = ec.jcs_canonical_bytes(cross["payload"])
+    assert cross_bytes == cross["canonical_jcs_utf8"].encode("utf-8")
+    assert ec.sha256_jcs_canonical(cross["payload"]) == cross["sha256_hex"]
+    assert (
+        ec.verify_prereg_jcs_digest(
+            cross["payload"],
+            cross["sha256_hex"],
+            field_name="prereg_integer_utf16_cross_language",
+        )
+        == cross["sha256_hex"]
+    )
+
+    cross_prereg = sign_cognitive_prereg_contract(
+        contract_id="prereg-cross-lang-v1",
+        experiment_id="exp-cross-lang-v1",
+        metric_names=cross["payload"]["metric_names"],
+        thresholds=cross["payload"]["thresholds"],
+        registered_at=1_760_000_010,
+        signer_private_key_hex=doc["cognitive_prereg_f2_default"]["signer_private_key_hex"],
+    )
+    assert cross_prereg.metrics_thresholds_digest == cross["sha256_hex"]
+    assert cross_prereg.compute_metrics_thresholds_digest() == cross["sha256_hex"]
+
+    # 2. Vetor completo CognitivePreregContract F2 (métricas, limiares, assinatura Ed25519 e digest canônico)
+    f2 = doc["cognitive_prereg_f2_default"]
+    assert tuple(f2["metric_names"]) == DEFAULT_F2_PREREG_METRICS
+    assert f2["thresholds"] == dict(DEFAULT_F2_PREREG_THRESHOLDS)
+
+    prereg = sign_cognitive_prereg_contract(
+        contract_id=f2["contract_id"],
+        experiment_id=f2["experiment_id"],
+        metric_names=f2["metric_names"],
+        thresholds=f2["thresholds"],
+        registered_at=f2["registered_at"],
+        signer_private_key_hex=f2["signer_private_key_hex"],
+    )
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[f2["signer_pubkey_hex"]])
+    verified = verify_cognitive_prereg_contract(
+        prereg,
+        key_registry=registry,
+        expected_experiment_id=f2["experiment_id"],
+    )
+
+    assert (
+        ec.jcs_canonical_bytes(verified.canonical_metrics_thresholds_payload())
+        == f2["metrics_thresholds_jcs_utf8"].encode("utf-8")
+    )
+    assert verified.metrics_thresholds_digest == f2["metrics_thresholds_digest"]
+    assert (
+        ec.jcs_canonical_bytes(verified.signing_payload())
+        == f2["signing_payload_jcs_utf8"].encode("utf-8")
+    )
+    assert verified.signer_pubkey_hex == f2["signer_pubkey_hex"]
+    assert verified.signature_hex == f2["signature_hex"]
+    assert verified.canonical_digest() == f2["canonical_digest"]
+
+    # 3. Casos de borda RFC 8785 (-0.0 -> 0, 1.0 -> 1, 1e-7, 1e+21, escapes C0, UTF-8 e UTF-16)
+    edge = doc["jcs_edge_cases"]
+    edge_payload = dict(edge["payload"])
+    edge_payload["zero_neg"] = -0.0
+    edge_payload["whole_float"] = 1.0
+    assert ec.jcs_canonical_bytes(edge_payload) == edge["canonical_jcs_utf8"].encode("utf-8")
+    assert ec.sha256_jcs_canonical(edge_payload) == edge["sha256_hex"]
+
+
+def test_prereg_jcs_rejects_tampered_digest_and_invalid_values_fail_closed() -> None:
+    """Rejeita fail-closed digest divergente, números não finitos, inteiros inseguros e chaves não string."""
+    doc = _load_golden_vectors()
+    cross = doc["prereg_integer_utf16_cross_language"]
+
+    tampered_digest = ("0" if cross["sha256_hex"][0] != "0" else "1") + cross["sha256_hex"][1:]
+    with pytest.raises(PosthocMetricRedefinitionError) as exc_mismatch:
+        ec.verify_prereg_jcs_digest(cross["payload"], tampered_digest)
+    assert exc_mismatch.value.reason == "prereg_jcs_digest_mismatch"
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError) as exc_nf:
+            ec.jcs_canonical_bytes({"threshold": non_finite})
+        assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
+
+    for unsafe_int in (ec.JCS_MAX_SAFE_INT + 1, -(ec.JCS_MAX_SAFE_INT + 1)):
+        with pytest.raises(ExperimentContractError) as exc_int:
+            ec.jcs_canonical_bytes({"registered_at": unsafe_int})
+        assert exc_int.value.reason == "invalid_jcs_unsafe_integer"
+
+    with pytest.raises(ExperimentContractError) as exc_key:
+        ec.jcs_canonical_bytes({1: "invalid"})
+    assert exc_key.value.reason == "invalid_jcs_object_key"
