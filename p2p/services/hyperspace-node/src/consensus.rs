@@ -1,3 +1,4 @@
+use crate::bootstrap::HyperspaceBootstrapConfig;
 use crate::handshake::{
     read_handshake_v2, HandshakeError, HandshakeNonceCache, IpConnectionLimiter, P2pHandshakeV2,
     P2pHandshakeValidator, DEFAULT_MAX_TOTAL_CONNECTIONS,
@@ -822,7 +823,7 @@ pub enum ConsensusAdmissionError {
 }
 
 /// Authenticated peer endpoint in the Mysticeti DAG cluster.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerEndpoint {
     pub node_id: String,
     pub addr: SocketAddr,
@@ -1273,6 +1274,49 @@ impl MysticetiConsensusEngine {
             .map_err(|_| ConsensusAdmissionError::LockPoisoned("trusted_mmr_ed25519_keys"))?;
         if !ed_keys.contains(&ed25519_key) {
             ed_keys.push(ed25519_key);
+        }
+        Ok(())
+    }
+
+    /// Aplica o manifesto de bootstrap P2P validado (peers, ACL de clientes, chaves AFiR/MMR
+    /// e política de confiança de gateway L4) antes do início do servidor P2P.
+    pub fn apply_bootstrap_config(
+        &mut self,
+        cfg: &HyperspaceBootstrapConfig,
+    ) -> Result<(), ConsensusAdmissionError> {
+        for peer in &cfg.peers {
+            self.add_peer(peer.clone())?;
+        }
+        for client_pk in &cfg.allowed_clients {
+            self.allow_client(*client_pk);
+        }
+        for afir_key in &cfg.trusted_afir_keys {
+            self.add_trusted_afir_key(afir_key.clone())?;
+        }
+        if !cfg.trusted_mmr_pqc_keys.is_empty() {
+            let mut pqc_keys = self
+                .trusted_mmr_pqc_keys
+                .lock()
+                .map_err(|_| ConsensusAdmissionError::LockPoisoned("trusted_mmr_pqc_keys"))?;
+            for key in &cfg.trusted_mmr_pqc_keys {
+                if !pqc_keys.contains(key) {
+                    pqc_keys.push(key.clone());
+                }
+            }
+        }
+        if !cfg.trusted_mmr_ed25519_keys.is_empty() {
+            let mut ed_keys = self
+                .trusted_mmr_ed25519_keys
+                .lock()
+                .map_err(|_| ConsensusAdmissionError::LockPoisoned("trusted_mmr_ed25519_keys"))?;
+            for key in &cfg.trusted_mmr_ed25519_keys {
+                if !ed_keys.contains(key) {
+                    ed_keys.push(*key);
+                }
+            }
+        }
+        if let Some(policy) = &cfg.gateway_policy {
+            self.gateway_policy = policy.clone();
         }
         Ok(())
     }
