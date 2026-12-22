@@ -404,14 +404,47 @@ test('onboarding preflight gate, Step 5 readiness/representation guards, and pla
   assert.match(onboardingSource, /Continuar em modo de pré-visualização/);
   assert.match(onboardingSource, /readiness\.blockers\.map/);
 
-  // Step 5 submit guard and disabled Confirmar perfil button require readiness.canCommit + representationId.
+  // Step 5 submit guard and disabled Confirmar perfil button derive from evaluateStep5CommitReadiness (no inline duplicate).
   assert.match(
     onboardingSource,
     /if \(!readiness\.canCommit \|\| !representationId \|\| !preview \|\| !confirmed \|\| isPreviewExpired\(preview\) \|\| busy\) return;/,
   );
   assert.match(
     onboardingSource,
-    /\(step === 5 && \(!readiness\.canCommit \|\| !representationId \|\| !confirmed \|\| previewExpired\)\)/,
+    /import\s*\{[\s\S]*evaluateStep5CommitReadiness[\s\S]*filterOnboardingSectors[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-readiness['"]/,
+  );
+  assert.equal(
+    onboardingSource.includes('!readiness.canCommit || !representationId || !confirmed || previewExpired'),
+    false,
+    'Duplicate inline Step 5 disabled expression must be deleted in favor of step5Readiness.canCommit',
+  );
+  assert.match(
+    onboardingSource,
+    /\(step === 5 && !step5Readiness\.canCommit\)/,
+  );
+  assert.match(
+    onboardingSource,
+    /role="status"[\s\S]*aria-label="Requisitos pendentes para confirmar o perfil"[\s\S]*step5Readiness\.blockers\.map/,
+  );
+  assert.match(
+    onboardingSource,
+    /filterOnboardingSectors\(data\.sectors,\s*sectorQuery\)/,
+  );
+  assert.match(
+    onboardingSource,
+    /<label htmlFor="onboarding-sector-search">/,
+  );
+  assert.match(
+    onboardingSource,
+    /id="onboarding-sector-search"[\s\S]*type="search"/,
+  );
+  assert.match(
+    onboardingSource,
+    /Limpar filtro/,
+  );
+  assert.match(
+    onboardingSource,
+    /Limpar busca/,
   );
 
   // Plain pt-BR copy in onboarding and footer.

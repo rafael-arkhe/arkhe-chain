@@ -2,12 +2,13 @@
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ArrowRight, Check, CheckCircle2, Eye, LockKeyhole, RefreshCw } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, CheckCircle2, Eye, LockKeyhole, RefreshCw, Search, X } from 'lucide-react';
 import { resolveSurfaceUrls } from '@arkhe/ui';
 import { ApiError, api } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
 import { suggestSector } from '@intra/lib/enterprise-catalog.mjs';
 import { canJumpToOnboardingStep, clearOnboardingDraft, isPreviewExpired, loadOnboardingDraft, resolveRestoredStep, saveOnboardingDraft } from '@/lib/onboarding-draft';
+import { evaluateOnboardingReadiness, evaluateStep5CommitReadiness, filterOnboardingSectors } from '@/lib/onboarding-readiness';
 import { useEnterprise } from './enterprise-context';
 import { RepresentationDeclaration } from './enterprise-representation';
 
@@ -37,14 +38,25 @@ export function EnterpriseOnboarding() {
   const [representationId, setRepresentationId] = useState('');
   const [commitConflict, setCommitConflict] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [sectorQuery, setSectorQuery] = useState('');
   const previewRequest = useRef<{ payload: string; key: string } | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const sectorSearchRef = useRef<HTMLInputElement>(null);
   const readiness = data.onboardingReadiness;
   const sector = data.sectors.find(item => item.id === sectorId);
   const suggestion = data.sectors.find(item => item.id === suggestSector(cnae));
+  const filteredSectors = filterOnboardingSectors(data.sectors, sectorQuery);
+  const hasSectorQuery = sectorQuery.length > 0;
+  const selectedSectorHidden = Boolean(sector && !filteredSectors.some(item => item.id === sector.id));
   const input = { company, cnpj, cnae, sectorId, departments, integrations };
   const coreUrl = resolveSurfaceUrls().core;
   const previewExpired = isPreviewExpired(preview, now);
+  const step5Readiness = evaluateStep5CommitReadiness({
+    readiness: evaluateOnboardingReadiness(data),
+    representationId,
+    confirmed,
+    previewExpired,
+  });
 
   useEffect(() => {
     if (data.profile || done) {
@@ -135,9 +147,120 @@ export function EnterpriseOnboarding() {
   }
   return <><div className="ent-heading"><div><p className="ent-eyebrow">ONBOARDING / ORGANIZAÇÃO</p><h1>Um ambiente que fala sua linguagem.</h1><p>Conheça o perfil antes de confirmar qualquer configuração.</p></div><span className="ent-label">{step + 1} / {steps.length}</span></div><ol className="ent-steps" aria-label="Etapas da configuração">{steps.map((label, index) => { const completed = canJumpToOnboardingStep(step, index); return <li key={label} aria-current={step === index ? 'step' : undefined} className={completed ? 'complete' : ''}>{completed ? <button type="button" className="ent-step-button" disabled={busy} onClick={() => go(index)} aria-label={`Voltar para etapa ${index + 1}: ${label}`}><span aria-hidden="true"><Check size={14} /></span>{label}</button> : <><span aria-hidden="true">{index + 1}</span>{label}</>}</li>; })}</ol><form className="ent-panel ent-wizard" onSubmit={event => { event.preventDefault(); if (step === 1) void generate(2); else if (step === 4) void generate(5); else if (step === 5) void commit(); else go(step + 1); }}><h2 ref={heading} tabIndex={-1}>{steps[step]}</h2>
   {step === 0 ? <><p>Informe os dados cadastrais. Na confirmação, o servidor consulta CNPJ, razão social e CNAE na API Serpro; divergências bloqueiam o registro.</p><label>Razão social<input autoComplete="organization" value={company} onChange={event => setCompany(event.target.value)} required minLength={2} maxLength={180} placeholder="Nome da sua organização" /></label><div className="ent-form-grid"><label>CNPJ numérico ou alfanumérico<input inputMode="text" autoCapitalize="characters" spellCheck={false} value={cnpj} onChange={event => setCnpj(event.target.value)} required maxLength={18} placeholder="12.ABC.345/01DE-35" /></label><label>CNAE principal<input inputMode="numeric" value={cnae} onChange={event => setCnae(event.target.value)} required pattern="(?:[0-9]{7}|[0-9]{4}-[0-9]/[0-9]{2})" maxLength={9} placeholder="6201-5/01" /></label></div>{suggestion ? <p className="ent-info">Setor sugerido pelo prefixo CNAE: <strong>{suggestion.name}</strong>. Confirme na próxima etapa.</p> : null}</> : null}
-  {step === 1 ? <><p>Selecione o setor principal. O CNAE oferece uma sugestão; a escolha é sua.</p>{suggestion ? <button type="button" className="ent-button secondary" onClick={() => setSectorId(suggestion.id)}>Usar sugestão: {suggestion.name}</button> : null}<fieldset className="ent-fieldset"><legend>Setor principal</legend><div className="ent-sector-grid">{data.sectors.map(item => <label key={item.id} className={'ent-choice ' + (sectorId === item.id ? 'selected' : '')}><input type="radio" name="sector" required value={item.id} checked={sectorId === item.id} onChange={() => setSectorId(item.id)} /><div><strong>{item.name}</strong><small>Retenção proposta: {item.retention}</small></div></label>)}</div></fieldset></> : null}
+  {step === 1 ? (
+    <>
+      <p>Selecione o setor principal. O CNAE oferece uma sugestão; a escolha é sua.</p>
+      {suggestion ? (
+        <button
+          type="button"
+          className="ent-button secondary"
+          onClick={() => {
+            setSectorId(suggestion.id);
+            setSectorQuery('');
+          }}
+        >
+          Usar sugestão: {suggestion.name}
+        </button>
+      ) : null}
+      <div className="ent-search-toolbar">
+        <label htmlFor="onboarding-sector-search">Buscar setor por nome ou retenção</label>
+        <div className="ent-search-controls">
+          <div className="ent-search-field">
+            <Search size={16} aria-hidden="true" />
+            <input
+              id="onboarding-sector-search"
+              ref={sectorSearchRef}
+              className="ent-search-input"
+              type="search"
+              value={sectorQuery}
+              onChange={event => setSectorQuery(event.target.value)}
+              placeholder="Ex.: Saúde, Financeiro, 10 anos, Permanente…"
+            />
+          </div>
+          {hasSectorQuery ? (
+            <button
+              type="button"
+              className="ent-button secondary"
+              onClick={() => {
+                setSectorQuery('');
+                sectorSearchRef.current?.focus();
+              }}
+            >
+              <X size={16} aria-hidden="true" />
+              Limpar filtro
+            </button>
+          ) : null}
+        </div>
+        <p className="ent-search-meta" aria-live="polite">
+          {filteredSectors.length === 1
+            ? `1 de ${data.sectors.length} setores exibido`
+            : `${filteredSectors.length} de ${data.sectors.length} setores exibidos`}
+        </p>
+      </div>
+      {selectedSectorHidden && sector ? (
+        <p className="ent-info" role="status">
+          Setor selecionado: <strong>{sector.name}</strong> (oculto pelo filtro atual; será mantido ao limpar a busca).
+        </p>
+      ) : null}
+      <fieldset className="ent-fieldset">
+        <legend>Setor principal</legend>
+        {filteredSectors.length === 0 ? (
+          <div className="ent-empty-state">
+            <p>
+              Nenhum setor encontrado para <strong>{sectorQuery.trim()}</strong>.
+            </p>
+            <button
+              type="button"
+              className="ent-button secondary"
+              onClick={() => {
+                setSectorQuery('');
+                sectorSearchRef.current?.focus();
+              }}
+            >
+              Limpar busca
+            </button>
+          </div>
+        ) : (
+          <div className="ent-sector-grid">
+            {filteredSectors.map(item => (
+              <label key={item.id} className={'ent-choice ' + (sectorId === item.id ? 'selected' : '')}>
+                <input
+                  type="radio"
+                  name="sector"
+                  required={!sectorId}
+                  value={item.id}
+                  checked={sectorId === item.id}
+                  onChange={() => setSectorId(item.id)}
+                />
+                <div>
+                  <strong>{item.name}</strong>
+                  <small>Retenção proposta: {item.retention}</small>
+                </div>
+              </label>
+            ))}
+          </div>
+        )}
+      </fieldset>
+    </>
+  ) : null}
   {step === 2 || step === 5 ? <><div className="ent-preview-heading"><Eye size={26} /><div><p className="ent-eyebrow">PRÉ-VISUALIZAÇÃO OBRIGATÓRIA</p><h3>{preview?.configuration.sectorSnapshot.name}</h3></div><span className="ent-label">PROPOSTA</span></div><p>{preview?.configuration.company} · CNPJ {preview?.configuration.cnpj}</p><dl className="ent-details"><div><dt>Retenção proposta</dt><dd>{sector?.retention}</dd></div><div><dt>Requisito de chaves</dt><dd>{sector?.keys}</dd></div><div><dt>Âncoras propostas</dt><dd>{sector?.anchors} · {sector?.batch}</dd></div><div><dt>Revisão proposta</dt><dd>{sector?.review}</dd></div><div><dt>Quota de referência</dt><dd>{sector?.documentsPerMonth === null ? sector.id === 'generic' ? 'A definir' : 'Sob contrato' : `${sector?.documentsPerMonth.toLocaleString('pt-BR')} documentos / mês`}</dd></div></dl><h3>Evidências previstas no preset</h3><div className="ent-tags">{sector?.evidence.map(item => <code key={item}>{item}</code>)}</div><p className="ent-info">Estes requisitos orientam uma futura implantação. Confirmar registra a configuração e não ativa retenção, quotas, HSM, RBB ou validações regulatórias.</p>{step === 5 ? <><dl className="ent-details"><div><dt>Departamentos</dt><dd>{departments.map(id => data.personas.find(item => item.id === id)?.name).join(', ')}</dd></div><div><dt>Integrações desejadas</dt><dd>{integrations.map(id => data.integrations.find(item => item.id === id)?.name).join(', ') || 'Nenhuma'}</dd></div></dl><p className="ent-label">CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO (SHA-256)</p><code className="ent-hash">{preview?.previewHash}</code><p className={previewExpired || commitConflict ? 'ent-alert' : 'ent-muted'} role={previewExpired || commitConflict ? 'alert' : undefined}>{previewExpired || commitConflict ? 'Preview expirado ou substituído. Clique em "Atualizar preview" para gerar um novo prazo sem perder os dados preenchidos.' : `Preview válido até ${preview ? new Date(preview.expiresAt).toLocaleTimeString('pt-BR') : '—'}. Se expirar, clique em "Atualizar preview" para renovar sem perder os dados preenchidos.`}</p><p className="ent-info">{readiness.canCommit ? 'A confirmação exige consulta cadastral ativa na Receita Federal (Serpro) com dados coincidentes.' : 'Confirmação indisponível neste servidor: conclua os requisitos pendentes abaixo para habilitar o registro definitivo.'} A consulta não comprova que você representa a empresa.</p>{!readiness.canCommit ? <section className="ent-panel" aria-label="Bloqueios de confirmação no servidor"><h3>Requisitos pendentes para confirmar</h3><dl className="ent-details">{readiness.blockers.map(blocker => <div key={blocker.code}><dt>{blocker.title}</dt><dd>{blocker.detail}</dd></div>)}</dl></section> : null}{preview ? <RepresentationDeclaration key={`${preview.previewHash}-${preview.expiresAt}`} preview={preview} onRecorded={setRepresentationId} /> : null}<label className="ent-check"><input type="checkbox" required checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /><span>Revisei o preview e autorizo a consulta do CNPJ informado à API Serpro para confirmar este perfil imutável. Entendo que os controles setoriais ainda não estão ativos.</span></label></> : null}</> : null}
   {step === 3 ? <><p>Departamentos da organização. Cada usuário escolhe suas próprias personas; permissões permanecem vinculadas à conta.</p><fieldset className="ent-fieldset"><legend>Departamentos da organização</legend><div className="ent-persona-grid">{data.personas.map(item => <label key={item.id} className={'ent-choice ' + (departments.includes(item.id) ? 'selected' : '')}><input type="checkbox" checked={departments.includes(item.id)} onChange={event => setDepartments(values => event.target.checked ? [...values, item.id] : values.filter(id => id !== item.id))} /><div><strong>{item.name}</strong><small>{item.description}</small></div></label>)}</div></fieldset></> : null}
   {step === 4 ? <><p>Registre as integrações desejadas. Esta etapa não conecta serviços nem solicita credenciais.</p><fieldset className="ent-fieldset"><legend>Integrações desejadas</legend><div className="ent-persona-grid">{data.integrations.map(item => <label className={'ent-choice ' + (integrations.includes(item.id) ? 'selected' : '')} key={item.id}><input type="checkbox" checked={integrations.includes(item.id)} onChange={event => setIntegrations(values => event.target.checked ? [...values, item.id] : values.filter(id => id !== item.id))} /><div><strong>{item.name}</strong><small>Disponibilidade: não integrado</small></div></label>)}</div></fieldset></> : null}
-  {error ? <p className="ent-alert" role="alert">{error}</p> : null}<div className="ent-wizard-actions">{step > 0 ? <button className="ent-button secondary" type="button" disabled={busy} onClick={() => go(step - 1)}><ArrowLeft size={16} />Voltar</button> : <Link href="/" className="ent-text-link">Voltar ao painel</Link>}{step === 5 ? <button className="ent-button secondary" type="button" disabled={busy} onClick={() => void generate(5)}><RefreshCw size={16} />Atualizar preview</button> : null}<button className="ent-button" type="submit" disabled={busy || (step === 1 && !sectorId) || (step === 3 && !departments.length) || (step === 5 && (!readiness.canCommit || !representationId || !confirmed || previewExpired))}>{busy ? 'Processando…' : step === 5 ? 'Confirmar perfil' : step === 1 || step === 4 ? 'Gerar preview' : 'Continuar'}<ArrowRight size={16} /></button></div></form></>;
+  {error ? <p className="ent-alert" role="alert">{error}</p> : null}
+  {step === 5 && !step5Readiness.canCommit ? (
+    <section
+      className="ent-panel"
+      role="status"
+      aria-live="polite"
+      aria-label="Requisitos pendentes para confirmar o perfil"
+    >
+      <h3>Pendências para habilitar a confirmação</h3>
+      <ul>
+        {step5Readiness.blockers.map(blocker => (
+          <li key={blocker}>{blocker}</li>
+        ))}
+      </ul>
+    </section>
+  ) : null}
+  <div className="ent-wizard-actions">{step > 0 ? <button className="ent-button secondary" type="button" disabled={busy} onClick={() => go(step - 1)}><ArrowLeft size={16} />Voltar</button> : <Link href="/" className="ent-text-link">Voltar ao painel</Link>}{step === 5 ? <button className="ent-button secondary" type="button" disabled={busy} onClick={() => void generate(5)}><RefreshCw size={16} />Atualizar preview</button> : null}<button className="ent-button" type="submit" disabled={busy || (step === 1 && !sectorId) || (step === 3 && !departments.length) || (step === 5 && !step5Readiness.canCommit)}>{busy ? 'Processando…' : step === 5 ? 'Confirmar perfil' : step === 1 || step === 4 ? 'Gerar preview' : 'Continuar'}<ArrowRight size={16} /></button></div></form></>;
 }
