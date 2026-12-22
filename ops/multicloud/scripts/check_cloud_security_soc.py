@@ -13,7 +13,7 @@ Audita de forma fail-closed:
      em portas sensíveis/administrativas, permitindo apenas 80/443 em LB público);
    - postura privada de clusters EKS/AKS.
 3. Stack Falco/SIEM, Prometheus, Alertmanager e Playbooks IR em `ops/`:
-   - validade sintática e cobertura das 5 regras de detecção em runtime Falco;
+   - validade sintática e cobertura das 6 regras de detecção em runtime Falco;
    - alertas Prometheus correspondentes em `soc-security-rules.yml`, incluindo `runbook_url`
      apontando para seção existente em `ops/runbooks/ir-playbooks.md` e metas `mttd_target`/`mttr_target`;
    - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`;
@@ -83,6 +83,12 @@ REQUIRED_FALCO_RULES: tuple[str, ...] = (
     "Arkhe Write Below System Binary Dir",
     "Arkhe Unexpected Egress Connection",
     "Arkhe Container Privilege Escalation",
+    "Arkhe Audit Log or Evidence Tampering",
+)
+
+REQUIRED_INDICATOR_REMOVAL_ALERT = (
+    "ArkheSocIndicatorRemovalDetected",
+    "Arkhe Audit Log or Evidence Tampering",
 )
 
 REQUIRED_L10_SIDECAR_ALERTS: tuple[tuple[str, str], ...] = (
@@ -1108,6 +1114,7 @@ def audit_falco_and_prometheus_soc(
         else:
             all_exprs: list[str] = []
             found_alerts_by_name: dict[str, str] = {}
+            found_alert_rules_by_name: dict[str, dict[str, Any]] = {}
             for group in groups:
                 if not isinstance(group, dict):
                     continue
@@ -1118,6 +1125,7 @@ def audit_falco_and_prometheus_soc(
                     expr = str(rule.get("expr", "")).strip()
                     all_exprs.append(expr)
                     found_alerts_by_name[alert_name] = expr
+                    found_alert_rules_by_name[alert_name] = rule
                     labels = rule.get("labels") or {}
                     annotations = rule.get("annotations") or {}
                     if not expr:
@@ -1262,6 +1270,38 @@ def audit_falco_and_prometheus_soc(
                             ),
                         )
                     )
+            ind_alert, ind_falco_rule = REQUIRED_INDICATOR_REMOVAL_ALERT
+            ind_rule_obj = found_alert_rules_by_name.get(ind_alert)
+            ind_labels = (
+                (ind_rule_obj.get("labels") or {}) if isinstance(ind_rule_obj, dict) else {}
+            )
+            ind_annotations = (
+                (ind_rule_obj.get("annotations") or {}) if isinstance(ind_rule_obj, dict) else {}
+            )
+            ind_runbook_expected = f"{IR_PLAYBOOK_REL_PATH}#{ind_alert}"
+            if (
+                ind_alert not in found_alerts_by_name
+                or ind_falco_rule not in found_alerts_by_name[ind_alert]
+                or ind_labels.get("category") != "defense_evasion"
+                or ind_labels.get("mitre_atlas_tactic") != "defense_evasion"
+                or ind_labels.get("mitre_atlas_technique") != "indicator_removal"
+                or ind_labels.get("severity") != "critical"
+                or str(ind_labels.get("soc", "")).lower() != "true"
+                or ind_labels.get("pager") != "oncall-soc"
+                or str(ind_annotations.get("runbook_url", "")).strip() != ind_runbook_expected
+            ):
+                findings.append(
+                    Finding(
+                        "PROM_SOC_INDICATOR_REMOVAL_ALERT_MISSING",
+                        _rel(soc_rules_path, base),
+                        (
+                            f"Alerta obrigatório MITRE ATLAS Indicator Removal `{ind_alert}` "
+                            f"(regra Falco `{ind_falco_rule}`, labels defense_evasion/indicator_removal "
+                            f"e runbook `{ind_runbook_expected}`) ausente ou incompleto em "
+                            "soc-security-rules.yml."
+                        ),
+                    )
+                )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():
