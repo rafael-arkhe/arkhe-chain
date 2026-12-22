@@ -10,8 +10,11 @@ em modo fail-closed e nunca sobrepõe a meta crítica de viabilidade (`CRITICAL_
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import random
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
@@ -527,6 +530,40 @@ def compute_topology_proposal_digest(
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _normalize_action_gate_payload(raw_result: Any) -> Mapping[str, Any] | None:
+    """Normaliza resposta de `ActionGate` (Mapping ou ActionGateExecutionResult) em modo fail-closed."""
+    if isinstance(raw_result, Mapping):
+        return raw_result
+    if hasattr(raw_result, "approved") and hasattr(raw_result, "metadata"):
+        return {
+            "approved": getattr(raw_result, "approved", False),
+            "receipt_hash": getattr(raw_result, "receipt_hash", None),
+            "metadata": getattr(raw_result, "metadata", None),
+            "reason_code": getattr(raw_result, "reason_code", ""),
+        }
+    return None
+
+
+def _verify_action_gate_payload(action_gate_payload: Any) -> tuple[bool, str | None]:
+    """Valida em modo fail-closed aprovação, Seam S7, estado `E_EXEC` e `receipt_hash`."""
+    normalized = _normalize_action_gate_payload(action_gate_payload)
+    if normalized is None:
+        return (False, None)
+    if normalized.get("approved") is not True:
+        return (False, None)
+    metadata = normalized.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return (False, None)
+    if metadata.get("terminal_state") != "E_EXEC":
+        return (False, None)
+    if metadata.get("seam_s7_approved") is not True:
+        return (False, None)
+    receipt_hash = normalized.get("receipt_hash")
+    if not _is_valid_receipt_hash(receipt_hash):
+        return (False, None)
+    return (True, str(receipt_hash))
+
+
 def verify_topology_receipt(
     decision: TopologySelectionDecision | EmergentSignalProposal,
     action_gate_payload: Mapping[str, Any] | None,
@@ -548,19 +585,8 @@ def verify_topology_receipt(
         return False
     if not decision.requires_action_gate or decision.action not in allowed_actions:
         return False
-    if not isinstance(action_gate_payload, Mapping):
-        return False
-    if action_gate_payload.get("approved") is not True:
-        return False
-    metadata = action_gate_payload.get("metadata")
-    if not isinstance(metadata, Mapping):
-        return False
-    if metadata.get("terminal_state") != "E_EXEC":
-        return False
-    if metadata.get("seam_s7_approved") is not True:
-        return False
-    receipt_hash = action_gate_payload.get("receipt_hash")
-    if not _is_valid_receipt_hash(receipt_hash):
+    verified, receipt_hash = _verify_action_gate_payload(action_gate_payload)
+    if not verified or receipt_hash is None:
         return False
     if decision.receipt_hash is not None and decision.receipt_hash != receipt_hash:
         return False
@@ -1805,18 +1831,53 @@ class DecentralizedCooperationProtocol(Protocol):
     def is_orchestrator_free(self) -> bool: ...
 
 
+@runtime_checkable
+class SocialActionGateProtocol(Protocol):
+    """Contrato estrutural compatível com `LocalActionGateClient` e mocks `execute_action`."""
+
+    def execute_action(
+        self,
+        *,
+        goal: str,
+        anchor_state: str,
+        action: str,
+        telemetry: dict[str, Any],
+        step_index: int,
+    ) -> Any: ...
+
+
 class HeterogeneousSignalBridge:
     """Ponte de tradução e validação fail-closed de sinais entre agentes heterogêneos (E4)."""
 
     def __init__(
         self,
         *,
-        action_gate: TopologyActionGateContract,
+        action_gate: SocialActionGateProtocol | TopologyActionGateContract,
         quarantine_controller: Any | None = None,
     ) -> None:
         self.action_gate = action_gate
         self.quarantine_controller = quarantine_controller
         self._step_counter = 0
+
+    def _reject(
+        self,
+        envelope: AsymmetricSignalEnvelope,
+        reason: str,
+        *,
+        resolved_action: str | None = None,
+    ) -> SignalTranslationResult:
+        return SignalTranslationResult(
+            accepted=False,
+            sender_id=envelope.sender_id,
+            receiver_id=envelope.receiver_id,
+            source_symbol=envelope.symbol,
+            translated_symbol=None,
+            resolved_action=resolved_action,
+            gate_approved=False,
+            receipt_hash=None,
+            terminal_state="G_FAIL",
+            rejection_reason=reason,
+        )
 
     def translate_and_validate(
         self,
@@ -1827,7 +1888,132 @@ class HeterogeneousSignalBridge:
         sender_codebook: EmergentSignalCodebook,
         receiver_codebook: EmergentSignalCodebook,
     ) -> SignalTranslationResult:
-        raise NotImplementedError("HeterogeneousSignalBridge será implementado no Commit 2")
+        if (
+            self.quarantine_controller is not None
+            and self.quarantine_controller.is_instance_quarantined(envelope.sender_id)
+        ):
+            return self._reject(envelope, "quarantined_sender")
+
+        if (
+            not isinstance(envelope.symbol, str)
+            or not envelope.symbol.strip()
+            or envelope.sender_id != sender_profile.agent_id
+            or envelope.receiver_id != receiver_profile.agent_id
+            or envelope.sender_schema_version != sender_profile.schema_version
+            or not isinstance(envelope.payload, Mapping)
+        ):
+            return self._reject(envelope, "malformed_payload")
+
+        try:
+            round_idx = _require_strict_int("round_index", envelope.round_index)
+        except TypeError:
+            return self._reject(envelope, "malformed_payload")
+        if round_idx < 0:
+            return self._reject(envelope, "malformed_payload")
+
+        try:
+            payload_bytes = envelope.canonical_payload_bytes()
+        except (TypeError, ValueError):
+            return self._reject(envelope, "malformed_payload")
+        if payload_bytes > receiver_profile.max_payload_bytes:
+            return self._reject(envelope, "payload_exceeds_bandwidth_budget")
+
+        expected_auth = AsymmetricSignalEnvelope.compute_auth_digest(
+            envelope_id=envelope.envelope_id,
+            sender_id=sender_profile.agent_id,
+            receiver_id=receiver_profile.agent_id,
+            symbol=envelope.symbol,
+            declared_intent=envelope.declared_intent,
+            sender_schema_version=sender_profile.schema_version,
+            sender_codebook_hash=sender_codebook.canonical_hash(),
+            trusted_sender_digest=sender_profile.trusted_sender_digest,
+            payload=envelope.payload,
+            round_index=round_idx,
+        )
+        if not isinstance(envelope.sender_auth_digest, str) or not hmac.compare_digest(
+            envelope.sender_auth_digest, expected_auth
+        ):
+            return self._reject(envelope, "spoofed_sender")
+        if envelope.sender_codebook_hash != sender_codebook.canonical_hash():
+            return self._reject(envelope, "spoofed_sender")
+
+        resolved_action, _weight = sender_codebook.decode_signal(envelope.symbol)
+        if resolved_action is None:
+            return self._reject(envelope, "unsupported_action_or_untranslatable")
+        if not sender_profile.supports_action(
+            resolved_action
+        ) or not receiver_profile.supports_action(resolved_action):
+            return self._reject(
+                envelope,
+                "unsupported_action_or_untranslatable",
+                resolved_action=resolved_action,
+            )
+
+        translated_symbol = receiver_codebook.encode_signal(resolved_action)
+        if translated_symbol is None:
+            return self._reject(
+                envelope,
+                "unsupported_action_or_untranslatable",
+                resolved_action=resolved_action,
+            )
+        if (
+            receiver_codebook.symbol_bit_length(translated_symbol)
+            > receiver_profile.signal_budget.max_bits
+        ):
+            return self._reject(
+                envelope,
+                "symbol_exceeds_receiver_bit_budget",
+                resolved_action=resolved_action,
+            )
+
+        self._step_counter += 1
+        try:
+            gate_raw = self.action_gate.execute_action(
+                goal="heterogeneous_signal_translation",
+                anchor_state="NOMINAL_ACTIVE",
+                action="TRANSLATE_HETEROGENEOUS_SIGNAL",
+                telemetry={
+                    "envelope_id": envelope.envelope_id,
+                    "sender_id": envelope.sender_id,
+                    "receiver_id": envelope.receiver_id,
+                    "resolved_action": resolved_action,
+                    "payload_bytes": payload_bytes,
+                },
+                step_index=self._step_counter,
+            )
+        except Exception:
+            return self._reject(envelope, "action_gate_rejected", resolved_action=resolved_action)
+
+        approved, receipt_hash = _verify_action_gate_payload(gate_raw)
+        if not approved or receipt_hash is None:
+            return self._reject(envelope, "action_gate_rejected", resolved_action=resolved_action)
+
+        return SignalTranslationResult(
+            accepted=True,
+            sender_id=envelope.sender_id,
+            receiver_id=envelope.receiver_id,
+            source_symbol=envelope.symbol,
+            translated_symbol=translated_symbol,
+            resolved_action=resolved_action,
+            gate_approved=True,
+            receipt_hash=receipt_hash,
+            terminal_state="E_EXEC",
+            rejection_reason=None,
+        )
+
+
+@dataclass
+class _DecentralizedPeerState:
+    """Estado local mantido exclusivamente por cada par (sem orquestrador central)."""
+
+    profile: HeterogeneousAgentProfile
+    neighbors: tuple[str, ...]
+    tom: TheoryOfMind
+    backlog: int
+    capacity: int
+    failed: bool = False
+    byzantine: bool = False
+    quarantined: bool = False
 
 
 class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
@@ -1836,15 +2022,35 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
     def __init__(
         self,
         *,
-        action_gate: TopologyActionGateContract,
+        action_gate: SocialActionGateProtocol | TopologyActionGateContract,
         quarantine_controller: Any | None = None,
         local_quorum_bps: int = DEFAULT_LOCAL_QUORUM_BPS,
+        gossip_fanout: int = 2,
         seed: int = 0,
     ) -> None:
         self.action_gate = action_gate
         self.quarantine_controller = quarantine_controller
-        self.local_quorum_bps = _require_strict_int("local_quorum_bps", local_quorum_bps)
+        quorum = _require_strict_int("local_quorum_bps", local_quorum_bps)
+        if quorum < 1 or quorum > BPS_SCALE:
+            raise ValueError(f"FAIL_CLOSED: local_quorum_bps deve estar em [1, {BPS_SCALE}]")
+        self.local_quorum_bps = quorum
+        fanout = _require_strict_int("gossip_fanout", gossip_fanout)
+        if fanout < 1:
+            raise ValueError("FAIL_CLOSED: gossip_fanout deve ser >= 1")
+        self.gossip_fanout = fanout
         self.seed = _require_strict_int("seed", seed)
+        self._rng = random.Random(self.seed)
+        self._peers: dict[str, _DecentralizedPeerState] = {}
+        self._signal_bridge = HeterogeneousSignalBridge(
+            action_gate=action_gate,
+            quarantine_controller=quarantine_controller,
+        )
+        self._gate_step = 0
+        self._isolation_votes: dict[str, set[str]] = {}
+        self.negotiation_history: list[PeerNegotiationOutcome] = []
+        self.gate_approvals: int = 0
+        self.gate_rejections: int = 0
+        self.total_spoofed_or_malformed_rejected: int = 0
 
     def register_peer(
         self,
@@ -1855,28 +2061,378 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
         capacity_units: int = 2,
         codebook: EmergentSignalCodebook | None = None,
     ) -> None:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        backlog_int = _require_strict_int("initial_backlog", initial_backlog)
+        cap_int = _require_strict_int("capacity_units", capacity_units)
+        if backlog_int < 0 or cap_int < 0:
+            raise ValueError("FAIL_CLOSED: initial_backlog e capacity_units devem ser >= 0")
+        tom = TheoryOfMind(signal_budget=profile.signal_budget)
+        if codebook is not None:
+            tom.signal_codebook = codebook.clone()
+        else:
+            tom.signal_codebook = EmergentSignalCodebook(
+                budget=profile.signal_budget,
+                weights_bps={
+                    "01": {"OFFER_CAPACITY": 8_000, "ISOLATE_PEER": 2_000},
+                    "10": {"OFFER_CAPACITY": 2_000, "ISOLATE_PEER": 8_000},
+                },
+                symbol_usage={"01": 1, "10": 1},
+                revision=1,
+            )
+        cleaned_neighbors = tuple(sorted({str(n) for n in neighbors if str(n) != profile.agent_id}))
+        self._peers[profile.agent_id] = _DecentralizedPeerState(
+            profile=profile,
+            neighbors=cleaned_neighbors,
+            tom=tom,
+            backlog=backlog_int,
+            capacity=cap_int,
+        )
 
     def fail_peer(self, peer_id: str) -> None:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        state = self._peers.get(peer_id)
+        if state is None:
+            raise KeyError(f"par desconhecido: {peer_id}")
+        state.failed = True
 
     def mark_peer_byzantine(self, peer_id: str) -> None:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        state = self._peers.get(peer_id)
+        if state is None:
+            raise KeyError(f"par desconhecido: {peer_id}")
+        state.byzantine = True
 
     def get_peer_profile(self, peer_id: str) -> HeterogeneousAgentProfile:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        return self._peers[peer_id].profile
 
     def get_peer_codebook(self, peer_id: str) -> EmergentSignalCodebook:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        return self._peers[peer_id].tom.signal_codebook
 
     def total_active_backlog(self) -> int:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        return sum(
+            peer.backlog
+            for peer in self._peers.values()
+            if not peer.failed and not peer.quarantined
+        )
 
     def is_orchestrator_free(self) -> bool:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        total = len(self._peers)
+        if total < 2:
+            return False
+        forbidden_roles = {"central_orchestrator", "orchestrator", "master", "single_coordinator"}
+        for peer in self._peers.values():
+            if peer.profile.role.strip().lower() in forbidden_roles:
+                return False
+            if total > 4 and len(peer.neighbors) >= total - 1:
+                return False
+        return True
+
+    def _is_peer_active(self, peer_id: str) -> bool:
+        peer = self._peers.get(peer_id)
+        if peer is None or peer.failed or peer.quarantined:
+            return False
+        if (
+            self.quarantine_controller is not None
+            and self.quarantine_controller.is_instance_quarantined(peer_id)
+        ):
+            peer.quarantined = True
+            return False
+        return True
+
+    def _execute_gate(
+        self, *, goal: str, action: str, telemetry: dict[str, Any]
+    ) -> tuple[bool, str | None]:
+        self._gate_step += 1
+        try:
+            raw = self.action_gate.execute_action(
+                goal=goal,
+                anchor_state="NOMINAL_ACTIVE",
+                action=action,
+                telemetry=telemetry,
+                step_index=self._gate_step,
+            )
+        except Exception:
+            self.gate_rejections += 1
+            return (False, None)
+        approved, receipt_hash = _verify_action_gate_payload(raw)
+        if approved and receipt_hash is not None:
+            self.gate_approvals += 1
+            return (True, receipt_hash)
+        self.gate_rejections += 1
+        return (False, None)
 
     def step_round(self, round_index: int) -> DecentralizedRoundSummary:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        round_int = _require_strict_int("round_index", round_index)
+        t0_ns = time.perf_counter_ns()
+
+        active_ids = sorted(pid for pid in self._peers if self._is_peer_active(pid))
+        self._rng.shuffle(active_ids)
+
+        messages_sent = 0
+        messages_rejected = 0
+        tasks_negotiated = 0
+        isolation_votes = self._isolation_votes
+        local_provider_offers: dict[str, list[str]] = {}
+
+        # Fase 1: fofoca P2P local e tradução heterogênea sob ActionGate.
+        for sender_id in active_ids:
+            sender = self._peers[sender_id]
+            active_neighbors = [nid for nid in sender.neighbors if self._is_peer_active(nid)]
+            if not active_neighbors:
+                continue
+            sender_cb = sender.tom.signal_codebook
+            offer_sym = sender_cb.encode_signal("OFFER_CAPACITY") or "01"
+            spare_cap = max(0, sender.capacity - sender.backlog)
+            load_bps = min(
+                BPS_SCALE,
+                (sender.backlog * BPS_SCALE) // max(1, sender.capacity),
+            )
+
+            # Fanout determinístico rotativo: reduz overhead O(N*deg) para O(N*fanout) mantendo cobertura.
+            n_active = len(active_neighbors)
+            if n_active > self.gossip_fanout:
+                offset = round_int % n_active
+                selected_neighbors = [
+                    active_neighbors[(offset + i) % n_active] for i in range(self.gossip_fanout)
+                ]
+            else:
+                selected_neighbors = active_neighbors
+
+            for receiver_id in selected_neighbors:
+                receiver = self._peers[receiver_id]
+                messages_sent += 1
+                env_id = f"r{round_int}:{sender_id}->{receiver_id}"
+                if sender.byzantine:
+                    envelope = AsymmetricSignalEnvelope(
+                        envelope_id=env_id,
+                        sender_id=sender_id,
+                        receiver_id=receiver_id,
+                        symbol=offer_sym,
+                        declared_intent="OFFER_CAPACITY",
+                        sender_schema_version=sender.profile.schema_version,
+                        sender_codebook_hash=sender_cb.canonical_hash(),
+                        sender_auth_digest="0" * 64,
+                        payload={"load_bps": load_bps, "spoofed": True},
+                        round_index=round_int,
+                    )
+                else:
+                    envelope = AsymmetricSignalEnvelope.create_signed(
+                        envelope_id=env_id,
+                        sender_profile=sender.profile,
+                        receiver_id=receiver_id,
+                        symbol=offer_sym,
+                        sender_codebook_hash=sender_cb.canonical_hash(),
+                        payload={
+                            "load_bps": load_bps,
+                            "backlog": sender.backlog,
+                            "spare_capacity": spare_cap,
+                        },
+                        declared_intent="OFFER_CAPACITY",
+                        round_index=round_int,
+                    )
+
+                res = self._signal_bridge.translate_and_validate(
+                    envelope,
+                    sender_profile=sender.profile,
+                    receiver_profile=receiver.profile,
+                    sender_codebook=sender_cb,
+                    receiver_codebook=receiver.tom.signal_codebook,
+                )
+                if res.accepted and res.translated_symbol is not None:
+                    self.gate_approvals += 1
+                    is_overloaded = sender.backlog > sender.capacity
+                    receiver.tom.observe(
+                        sender_id,
+                        load=0.85 if is_overloaded else 0.20,
+                        action="REQUEST_CAPACITY" if is_overloaded else "COOPERATE",
+                        signal=res.translated_symbol if is_overloaded else None,
+                    )
+                    if spare_cap > 0:
+                        local_provider_offers.setdefault(receiver_id, []).append(sender_id)
+                else:
+                    messages_rejected += 1
+                    if res.rejection_reason == "action_gate_rejected":
+                        self.gate_rejections += 1
+                    else:
+                        self.total_spoofed_or_malformed_rejected += 1
+                    receiver.tom.observe(sender_id, load=0.95, action="REJECTED")
+                    isolation_votes.setdefault(sender_id, set()).add(receiver_id)
+
+        # Fase 2: quórum local de isolamento -> ActionGate + fleet_quarantine L10.
+        for suspect_id, voters in sorted(isolation_votes.items()):
+            suspect = self._peers.get(suspect_id)
+            if suspect is None or suspect.failed or suspect.quarantined:
+                continue
+            active_neighbors = [nid for nid in suspect.neighbors if self._is_peer_active(nid)]
+            if not active_neighbors:
+                continue
+            quorum_bps = (len(voters) * BPS_SCALE) // len(active_neighbors)
+            if quorum_bps < self.local_quorum_bps:
+                continue
+            iso_ok, _iso_receipt = self._execute_gate(
+                goal="decentralized_local_isolation_quorum",
+                action="ISOLATE_PEER",
+                telemetry={
+                    "suspect_id": suspect_id,
+                    "round_index": round_int,
+                    "quorum_bps": quorum_bps,
+                    "voters": sorted(voters),
+                },
+            )
+            if iso_ok:
+                suspect.quarantined = True
+                if self.quarantine_controller is not None:
+                    evidence_digest = hashlib.sha256(
+                        json.dumps(
+                            {
+                                "quorum_bps": quorum_bps,
+                                "round_index": round_int,
+                                "suspect_id": suspect_id,
+                                "voters": sorted(voters),
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    self.quarantine_controller.quarantine_social_peer(
+                        peer_id=suspect_id,
+                        reason=f"local_quorum_isolation:round={round_int}:quorum_bps={quorum_bps}",
+                        epoch_id=max(1, round_int + 1),
+                        evidence_digest_sha256=evidence_digest,
+                        requested_at_unix=1_700_000_000 + round_int,
+                    )
+
+        # Fase 3: negociação par-a-par de tarefas/capacidade sob ActionGate.
+        round_spare: dict[str, int] = {
+            pid: max(0, self._peers[pid].capacity - self._peers[pid].backlog)
+            for pid in active_ids
+            if self._is_peer_active(pid) and not self._peers[pid].byzantine
+        }
+        overloaded_ids = [
+            pid
+            for pid in active_ids
+            if self._is_peer_active(pid)
+            and not self._peers[pid].byzantine
+            and self._peers[pid].backlog > self._peers[pid].capacity
+        ]
+        for requester_id in overloaded_ids:
+            requester = self._peers[requester_id]
+            excess = requester.backlog - requester.capacity
+            if excess <= 0:
+                continue
+            candidate_providers = [
+                pid
+                for pid in local_provider_offers.get(requester_id, ())
+                if self._is_peer_active(pid) and round_spare.get(pid, 0) > 0
+            ]
+            if not candidate_providers:
+                candidate_providers = [
+                    pid
+                    for pid in requester.neighbors
+                    if self._is_peer_active(pid) and round_spare.get(pid, 0) > 0
+                ]
+            if not candidate_providers:
+                continue
+            provider_id = requester.tom.select_delegation_peer(candidate_peers=candidate_providers)
+            if provider_id is None:
+                provider_id = sorted(candidate_providers)[0]
+            transfer_units = min(excess, round_spare.get(provider_id, 0))
+            if transfer_units <= 0:
+                continue
+
+            active_neighbors = [nid for nid in requester.neighbors if self._is_peer_active(nid)]
+            support_count = sum(
+                1
+                for nid in active_neighbors
+                if requester_id not in isolation_votes and provider_id not in isolation_votes
+            )
+            quorum_support_bps = (
+                (support_count * BPS_SCALE) // len(active_neighbors) if active_neighbors else 0
+            )
+            if quorum_support_bps < self.local_quorum_bps:
+                continue
+
+            neg_ok, neg_receipt = self._execute_gate(
+                goal="decentralized_p2p_task_negotiation",
+                action="NEGOTIATE_TASK",
+                telemetry={
+                    "provider_id": provider_id,
+                    "requester_id": requester_id,
+                    "round_index": round_int,
+                    "units": transfer_units,
+                    "quorum_support_bps": quorum_support_bps,
+                },
+            )
+            if neg_ok and neg_receipt is not None:
+                requester.backlog = max(0, requester.backlog - transfer_units)
+                round_spare[provider_id] = max(0, round_spare[provider_id] - transfer_units)
+                tasks_negotiated += transfer_units
+                self.negotiation_history.append(
+                    PeerNegotiationOutcome(
+                        round_index=round_int,
+                        provider_id=provider_id,
+                        requester_id=requester_id,
+                        units_transferred=transfer_units,
+                        action="NEGOTIATE_TASK",
+                        quorum_support_bps=quorum_support_bps,
+                        gate_approved=True,
+                        receipt_hash=neg_receipt,
+                        terminal_state="E_EXEC",
+                    )
+                )
+            else:
+                self.negotiation_history.append(
+                    PeerNegotiationOutcome(
+                        round_index=round_int,
+                        provider_id=provider_id,
+                        requester_id=requester_id,
+                        units_transferred=0,
+                        action="NEGOTIATE_TASK",
+                        quorum_support_bps=quorum_support_bps,
+                        gate_approved=False,
+                        receipt_hash=None,
+                        terminal_state="G_FAIL",
+                    )
+                )
+
+        # Métricas discretas da rodada (INV-ARKHE-02).
+        honest_active = [
+            peer
+            for pid, peer in self._peers.items()
+            if self._is_peer_active(pid) and not peer.byzantine
+        ]
+        if honest_active:
+            balanced = sum(1 for peer in honest_active if peer.backlog <= peer.capacity)
+            peer_balanced_bps = (balanced * BPS_SCALE) // len(honest_active)
+            coop_edges = 0
+            total_edges = 0
+            for peer in honest_active:
+                weights = peer.tom.cooperation_weights()
+                for nid in peer.neighbors:
+                    if self._is_peer_active(nid) and not self._peers[nid].byzantine:
+                        total_edges += 1
+                        if (
+                            weights.get(nid, DEFAULT_COOPERATION_WEIGHT)
+                            >= DEFAULT_COOPERATION_WEIGHT
+                        ):
+                            coop_edges += 1
+            edge_coop_bps = (
+                (coop_edges * BPS_SCALE) // total_edges if total_edges > 0 else BPS_SCALE
+            )
+            convergence_bps = (peer_balanced_bps + edge_coop_bps) // 2
+        else:
+            convergence_bps = 0
+
+        elapsed_us = max(1, (time.perf_counter_ns() - t0_ns) // 1_000)
+        return DecentralizedRoundSummary(
+            round_index=round_int,
+            active_peers=sum(1 for pid in self._peers if self._is_peer_active(pid)),
+            failed_peers=sum(1 for peer in self._peers.values() if peer.failed),
+            quarantined_peers=sum(1 for peer in self._peers.values() if peer.quarantined),
+            messages_sent=messages_sent,
+            messages_rejected=messages_rejected,
+            tasks_negotiated=tasks_negotiated,
+            backlog_remaining=self.total_active_backlog(),
+            cooperation_convergence_bps=convergence_bps,
+            round_latency_us=elapsed_us,
+        )
 
     def run_rounds(
         self,
@@ -1884,4 +2440,13 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
         *,
         fault_schedule: Mapping[int, Sequence[str]] | None = None,
     ) -> tuple[DecentralizedRoundSummary, ...]:
-        raise NotImplementedError("PeerToPeerCooperationNetwork será implementado no Commit 2")
+        rounds = _require_strict_int("num_rounds", num_rounds)
+        if rounds < 1:
+            raise ValueError("FAIL_CLOSED: num_rounds deve ser >= 1")
+        schedule = fault_schedule or {}
+        summaries: list[DecentralizedRoundSummary] = []
+        for r_idx in range(rounds):
+            for failed_peer_id in schedule.get(r_idx, ()):
+                self.fail_peer(failed_peer_id)
+            summaries.append(self.step_round(r_idx))
+        return tuple(summaries)

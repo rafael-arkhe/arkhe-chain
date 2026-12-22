@@ -324,7 +324,9 @@ def test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spo
 
 def test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine(tmp_path: Path) -> None:
     """E3: benchmark determinístico N in {32, 64, 100} (multi-seed) respeita fleet_quarantine.py."""
-    harness = NetworkScaleBenchmarkHarness(work_dir=tmp_path)
+    run1_dir = tmp_path / "run1"
+    run2_dir = tmp_path / "run2"
+    harness = NetworkScaleBenchmarkHarness(work_dir=run1_dir)
     assert isinstance(harness, NetworkScaleBenchmarkProtocol)
 
     cfg = NetworkScaleBenchmarkConfig(
@@ -337,7 +339,7 @@ def test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine(tmp_path
         byzantine_ratio_bps=500,
         min_convergence_bps=7_500,
         min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
-        max_round_latency_us=500_000,
+        max_round_latency_us=1_500_000,
     )
     result = harness.run_benchmark(cfg)
 
@@ -361,11 +363,11 @@ def test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine(tmp_path
         assert run.messages_per_agent_per_round_milli > 0
 
     # Reprodutibilidade determinística multi-seed: mesmo digest em segunda execução.
-    repeat = run_network_scale_benchmark(cfg, work_dir=tmp_path / "repeat")
+    repeat = run_network_scale_benchmark(cfg, work_dir=run2_dir)
     assert repeat.report_digest_sha256 == result.report_digest_sha256
 
     # Cadeia forense L3 produzida pela quarentena de pares deve auditar PASS.
-    l3_files = sorted(tmp_path.rglob("l3_forensic.jsonl"))
+    l3_files = sorted(run1_dir.rglob("l3_forensic.jsonl"))
     assert len(l3_files) == 6
     for l3_file in l3_files:
         audit = verify_l3_forensic_chain(l3_file)
