@@ -2244,10 +2244,23 @@ function exportState() {
 export function copyResponse() {
   const pre = document.querySelector('#controlResponse pre');
   if (!pre) return;
-  navigator.clipboard.writeText(pre.textContent).then(
-    () => toast(t('chladni.runtime.copy_success'), 'success', 1500),
-    () => toast(t('chladni.runtime.copy_failed'), 'error', 1500)
-  );
+  if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    toast(t('chladni.runtime.copy_failed'), 'error', 1500);
+    return;
+  }
+  try {
+    const result = navigator.clipboard.writeText(pre.textContent);
+    if (result && typeof result.then === 'function') {
+      result.then(
+        () => toast(t('chladni.runtime.copy_success'), 'success', 1500),
+        () => toast(t('chladni.runtime.copy_failed'), 'error', 1500)
+      );
+    } else {
+      toast(t('chladni.runtime.copy_success'), 'success', 1500);
+    }
+  } catch {
+    toast(t('chladni.runtime.copy_failed'), 'error', 1500);
+  }
 }
 
 function toggleTheme() {
