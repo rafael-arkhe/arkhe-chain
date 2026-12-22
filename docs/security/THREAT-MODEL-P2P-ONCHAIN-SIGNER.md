@@ -43,20 +43,26 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
     "Estado canônico da cadeia, snapshots persistidos e trilhas de replay/auditoria (kernel/arkhe-chain)",
     "Chunks de tensores/artefatos endereçados por conteúdo BLAKE3/CIDv1 (arkhe-omninode-client)",
     "Recibos de inferência e entrega AFIR (arkhe-afir) e quórum BFT de governança (arkhe-openclaw)",
-    "Integridade de liquidação e supervisão on-chain (ArkheValidityBridge.sol, contracts/agievm, xclock-heartbeat-supervisor e arkhe-juno-relayer)"
+    "Integridade de liquidação, hierarquia L7 (SafetyPlane/Guardian/Warden Triumvirate) e resiliência RPC fail-closed (ArkheValidityBridge.sol, contracts/agievm, xclock-heartbeat-supervisor, agievm-client e arkhe-juno-relayer)"
   ],
   "trust_boundaries": [
     "Peers P2P não confiáveis -> p2p/crates/l1-distribution/arkhe-omninode-client (fetch e verificação CIDv1/BLAKE3)",
     "Provedores de inferência -> p2p/crates/l2-provenance/arkhe-afir (recibos ML-DSA-65 e blindagem de salt)",
     "Validadores potencialmente bizantinos -> p2p/crates/l4-governance/arkhe-openclaw e kernel/arkhe-chain (quórum BFT > 2/3)",
-    "Relayers off-chain (quadratic-agi/packages/arkhe-juno-relayer) -> contratos EVM/CosmWasm (ArkheValidityBridge, ActionGate, xclock-heartbeat-supervisor)",
+    "Relayers e clientes off-chain (quadratic-agi/packages/arkhe-juno-relayer e quadratic-agi/packages/agievm-client) -> contratos EVM/CosmWasm (ArkheValidityBridge, ActionGate, SafetyPlane, xclock-heartbeat-supervisor)",
     "Operador / ambiente de execução -> material de assinatura em memória vs requisito de custódia KMS/HSM"
   ],
   "external_refs": [
     "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/relayer.py",
     "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/crypto.py",
     "quadratic-agi/packages/arkhe-juno-relayer/tests/test_relayer_crash_reconciliation.py",
-    "quadratic-agi/packages/arkhe-juno-relayer/tests/test_crypto_and_mmr.py"
+    "quadratic-agi/packages/arkhe-juno-relayer/tests/test_crypto_and_mmr.py",
+    "quadratic-agi/packages/arkhe-juno-relayer/tests/test_relayer_transports.py::test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_timeout",
+    "quadratic-agi/packages/agievm-client/src/agievm_client/client.py::RpcResiliencePolicy",
+    "quadratic-agi/packages/agievm-client/src/agievm_client/client.py::_is_transient_rpc_error",
+    "quadratic-agi/packages/agievm-client/src/agievm_client/client.py::SafetyPlaneClient",
+    "quadratic-agi/packages/agievm-client/src/agievm_client/client.py::EnvelopeRecoveryProof",
+    "quadratic-agi/packages/agievm-client/tests/test_rpc_resilience.py::test_failover_recovers_on_transient_503_and_does_not_retry_rejected_reason"
   ],
   "threats": [
     {
@@ -138,7 +144,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
     {
       "id": "P2P-D-01",
       "stride_category": "Denial of Service",
-      "entry_point": "Inundação do mempool (kernel/arkhe-chain), indisponibilidade do verificador ZK/RPC e ausência de heartbeat ou estouro de gás em xclock-heartbeat-supervisor",
+      "entry_point": "Inundação do mempool (kernel/arkhe-chain), indisponibilidade ou lentidão de endpoints RPC/verificador ZK (agievm-client / arkhe-juno-relayer) e ausência de heartbeat ou estouro de gás em xclock-heartbeat-supervisor",
       "mitigation_ref": [
         "kernel/arkhe-chain/src/halt.rs",
         "kernel/arkhe-chain/src/contingency.rs",
@@ -151,26 +157,32 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
         "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/ttl_jail_envelope.rs",
         "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs"
       ],
-      "residual_risk": "Parada fail-closed e jail por TTL preservam segurança em detrimento de vivacidade; recuperação operacional exige intervenção coordenada e redundância de validadores/relayers.",
+      "residual_risk": "Parada fail-closed, failover multi-endpoint com SLA de timeout (5s AGIEVM / 10s Juno, zero retries em REJECTED_*/SAFETY_VETO/WARDEN_HOLD/G_FAIL) e jail por TTL preservam segurança em detrimento de vivacidade; recuperação operacional exige intervenção coordenada e redundância de validadores/relayers.",
       "owner_role": "Engenharia de Protocolo / SRE"
     },
     {
       "id": "P2P-E-01",
       "stride_category": "Elevation of Privilege",
-      "entry_point": "Tentativa de troca não autorizada de verificador em ArkheValidityBridge.sol, bypass de ActionGate.sol / AegisPolicyRegistry.sol ou unjail não autorizado em xclock-heartbeat-supervisor",
+      "entry_point": "Tentativa de troca não autorizada de verificador em ArkheValidityBridge.sol, bypass de ActionGate.sol / AegisPolicyRegistry.sol, contenção cross-domain ou mutação administrativa/desescalada sem quórum 2-de-3 e EnvelopeRecoveryProof em SafetyPlane.sol, ou unjail não autorizado em xclock-heartbeat-supervisor",
       "mitigation_ref": [
         "contracts/ArkheValidityBridge.sol",
         "contracts/agievm/src/ActionGate.sol",
         "contracts/agievm/src/AegisPolicyRegistry.sol",
+        "contracts/agievm/src/SafetyPlane.sol::canPerformContainment",
+        "contracts/agievm/src/SafetyPlane.sol::configureWardenTriumvirate",
+        "contracts/agievm/src/SafetyPlane.sol::approveRecoveryAction",
+        "contracts/agievm/src/SafetyPlane.sol::verifyRecoveryProof",
         "contracts/cosmwasm/xclock-heartbeat-supervisor/src/contract.rs"
       ],
       "verification_test": [
         "kernel/arkhe-chain/tests/validity_bridge.rs",
         "contracts/agievm/test/ActionGate.t.sol",
-        "contracts/agievm/test/AegisSafetyPlane.t.sol",
+        "contracts/agievm/test/AegisSafetyPlane.t.sol::test_guardian_domain_matrix_rejects_cross_domain_containment",
+        "contracts/agievm/test/AegisSafetyPlane.t.sol::test_admin_mutations_require_triumvirate_quorum_after_bootstrap",
+        "contracts/agievm/test/AegisSafetyPlane.t.sol::testDeescalationRevertsWithoutSignedEnvelopeRecoveryProof",
         "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs"
       ],
-      "residual_risk": "O endereço imutável governance da bridge deve ser um multisig com timelock em produção; uma chave única comprometeria a atualização do verificador ZK.",
+      "residual_risk": "O endereço imutável governance da bridge deve ser um multisig com timelock em produção e o Warden Triumvirate 2-de-3 deve ser configurado imediatamente no bootstrap do SafetyPlane; chaves únicas sem custódia HSM comprometeriam atualizações críticas.",
       "owner_role": "Segurança de Smart Contracts"
     }
   ]

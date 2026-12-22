@@ -38,19 +38,19 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
 ```json stride-threat-model
 {
   "schema_version": "1.0",
-  "surface": "APIs HTTP, RAG, Runtime Cognitivo, MCP de Proveniência e IPC (arkhe-chain <-> quadratic-agi)",
+  "surface": "APIs HTTP, RAG, Runtime Cognitivo, MCP de Proveniência, CRM Bridge e IPC/mTLS (arkhe-chain <-> quadratic-agi)",
   "assets": [
     "Sessões HTTP, cookies HttpOnly/SameSite e chaves de API (apps/arkhe-intra, apps/arkhe-ask, arkhe-provenance-mcp)",
-    "Segredos HMAC-SHA256 delegados e objetivos do broker cognitivo (cognition/arkhe-runtime)",
-    "Documentos internos, rascunhos privados, trilhas de auditoria e bancos com RLS multi-tenant",
+    "Segredos HMAC-SHA256 delegados, políticas mTLS STRICT leste-oeste e objetivos do broker cognitivo (cognition/arkhe-runtime, ops/multicloud/charts/arkhe-service)",
+    "Documentos internos, rascunhos privados, trilhas de auditoria, bancos com RLS multi-tenant e checkpoints MMR/SQLite do CRM Bridge (integration/arkhe-crm-bridge)",
     "Corpus RAG, ACLs de leitores e citações ancoradas (cognition/arkhe-rag::authorized_retrieval)",
     "Processo local de inferência Ollama (askOllama) e fronteira IPC do ContainmentGate (arkhe-jules-daemon / arkhe-jules-safety-sidecar)"
   ],
   "trust_boundaries": [
     "Navegador / cliente externo -> apps/arkhe-intra (sessões, CSP e POST /api/csp-report)",
-    "Cliente HTTP -> apps/arkhe-ask e packaging/core/crates/arkhe-provenance-mcp (auth, RLS e recibos)",
+    "Cliente HTTP -> apps/arkhe-ask, packaging/core/crates/arkhe-provenance-mcp e integration/arkhe-crm-bridge (auth, RLS, recibos e testemunha externa anti-rollback SQLite)",
     "Identidade autenticada -> cognition/arkhe-rag (authorized_retrieval) -> prompt -> askOllama",
-    "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado e gate.py) -> ContainmentGate",
+    "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado e gate.py) e malha mTLS STRICT (service-mesh-mtls.yaml) -> ContainmentGate",
     "Consumidores IPC/HTTP em quadratic-agi (arkhe-jules-daemon <-> arkhe-jules-safety-sidecar) -> política fail-closed, quarentena L10 e fronteira loopback CG-7 (OTLP e /metrics)"
   ],
   "external_refs": [
@@ -71,14 +71,19 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     {
       "id": "API-S-01",
       "stride_category": "Spoofing",
-      "entry_point": "POST /v1/advisory e POST /v2/advisory em cognition/arkhe-runtime e consumidores HTTP/IPC em quadratic-agi (arkhe-jules-daemon)",
+      "entry_point": "POST /v1/advisory e POST /v2/advisory em cognition/arkhe-runtime, tráfego leste-oeste entre pods (arkhe-service) e consumidores HTTP/IPC em quadratic-agi (arkhe-jules-daemon)",
       "mitigation_ref": [
-        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py::verify_advisory_hmac"
+        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py::verify_advisory_hmac",
+        "ops/multicloud/charts/arkhe-service/templates/service-mesh-mtls.yaml",
+        "ops/multicloud/charts/arkhe-service/values-aws.yaml",
+        "ops/multicloud/charts/arkhe-service/values-azure.yaml"
       ],
       "verification_test": [
-        "cognition/arkhe-runtime/tests/test_broker_service.py"
+        "cognition/arkhe-runtime/tests/test_broker_service.py",
+        "ops/multicloud/tests/test_network_zerotrust_mesh.py::test_mtls_strict_and_l7_authz_fail_closed",
+        "ops/multicloud/tests/test_network_zerotrust_mesh.py::test_terraform_sg_nsg_attachment_and_prod_mesh_enabled"
       ],
-      "residual_risk": "Comprometimento do segredo HMAC compartilhado exige rotação coordenada entre broker e consumidores IPC; mTLS em malha de produção continua dependente da camada de infraestrutura.",
+      "residual_risk": "Comprometimento do segredo HMAC compartilhado exige rotação coordenada entre broker e consumidores IPC; os manifestos mTLS STRICT estão habilitados em values-aws.yaml/values-azure.yaml, mas a operação contínua do control plane SPIFFE/mesh e a configuração de allowedPrincipals concretos permanecem requisitos de ambiente produtivo.",
       "owner_role": "Engenharia de Runtime"
     },
     {
@@ -101,17 +106,23 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     {
       "id": "API-T-01",
       "stride_category": "Tampering",
-      "entry_point": "Injeção indireta no corpus RAG (cognition/arkhe-rag) e adulteração de resposta ou argumentos de processo em askOllama (apps/arkhe-intra)",
+      "entry_point": "Injeção indireta no corpus RAG (cognition/arkhe-rag), adulteração de resposta ou argumentos de processo em askOllama (apps/arkhe-intra) e rollback completo ou fork do banco SQLite de checkpoints no CRM Bridge (integration/arkhe-crm-bridge)",
       "mitigation_ref": [
         "cognition/arkhe-rag/src/lib.rs::authorized_retrieval",
-        "apps/arkhe-intra/lib/ollama.mjs::askOllama"
+        "apps/arkhe-intra/lib/ollama.mjs::askOllama",
+        "integration/arkhe-crm-bridge/src/witness.rs::ExternalCheckpointWitness",
+        "integration/arkhe-crm-bridge/src/witness.rs::FileCheckpointWitness",
+        "integration/arkhe-crm-bridge/src/witness.rs::validate_monotonicity",
+        "integration/arkhe-crm-bridge/src/witness.rs::ERR_ROLLBACK_DETECTED"
       ],
       "verification_test": [
         "cognition/arkhe-rag/tests/adversarial.rs",
         "cognition/arkhe-rag/tests/behavioral_adversarial.rs",
-        "apps/arkhe-intra/tests/security-boundaries.test.mjs"
+        "apps/arkhe-intra/tests/security-boundaries.test.mjs",
+        "integration/arkhe-crm-bridge/tests/protocol_v2.rs::test_store_rejects_full_sqlite_rollback_against_external_witness",
+        "integration/arkhe-crm-bridge/tests/protocol_v2.rs::test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness"
       ],
-      "residual_risk": "Controles determinísticos bloqueiam swap de modelo, tools inesperadas e ACL adulterada, mas não provam imunidade semântica completa contra jailbreaks de modelo.",
+      "residual_risk": "Controles determinísticos bloqueiam swap de modelo, tools inesperadas, ACL adulterada e rollback de SQLite contra FileCheckpointWitness (--witness), mas não provam imunidade semântica completa contra jailbreaks de modelo e exigem armazenamento independente para a testemunha externa em produção.",
       "owner_role": "Segurança de IA"
     },
     {
@@ -167,14 +178,16 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     {
       "id": "API-E-01",
       "stride_category": "Elevation of Privilege",
-      "entry_point": "Tentativa de escalada de autoridade via proposta cognitiva em cognition/arkhe-runtime ou bypass de ContainmentGate via arkhe-jules-daemon / arkhe-jules-safety-sidecar",
+      "entry_point": "Tentativa de escalada de autoridade via proposta cognitiva em cognition/arkhe-runtime, bypass de ContainmentGate via arkhe-jules-daemon / arkhe-jules-safety-sidecar ou retenção de tráfego por pod em quarentena (arkhe.io/quarantine=true)",
       "mitigation_ref": [
         "cognition/arkhe-runtime/arkhe_runtime/gate.py",
-        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py"
+        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py",
+        "ops/multicloud/charts/arkhe-service/templates/service-mesh-mtls.yaml"
       ],
       "verification_test": [
         "cognition/arkhe-runtime/tests/test_gate_invariants.py",
-        "cognition/arkhe-runtime/tests/test_broker_service.py"
+        "cognition/arkhe-runtime/tests/test_broker_service.py",
+        "ops/multicloud/tests/test_ir_tabletop_chaos.py::test_quarantined_pod_excluded_from_allow_policies_and_service_endpoints"
       ],
       "residual_risk": "Permissões operacionais do host e isolamento de processo (seccomp/Landlock/Firecracker) precisam permanecer ativos em produção para impedir evasão fora do runtime.",
       "owner_role": "Segurança / Plataforma"
