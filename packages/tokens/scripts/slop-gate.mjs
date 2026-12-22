@@ -6,9 +6,13 @@
  * Modes:
  *   default:   Ratchet mode — fails G0 if @arkhe/tokens tests fail, and fails
  *              any metric with a net-new regression (current > slop_baseline.json).
+ *   --all-apps: Audits all 6 web apps against their per-app baselines in slop_baseline.json.
  *   --strict:  Release mode — enforces hard gates + absolute tell_score <= threshold.
- *   --report-only: Writes slop_audit_report.yaml without exiting non-zero.
+ *   --report-only: Prints/writes slop_audit_report.yaml without exiting non-zero.
  *   --update-baseline: Lowers (never raises) slop_baseline.json when metrics improve.
+ *   --baseline=<path>: Custom baseline JSON file (defaults to packages/tokens/slop_baseline.json).
+ *   --out=<path>: Write YAML report to a specific file path.
+ *   --write-report: Write slop_audit_report.yaml inside the target directory (single-target mode).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,25 +24,37 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(PKG_ROOT, '..', '..');
 const DTCG_DIR = path.join(PKG_ROOT, 'src', 'dtcg');
-const BASELINE_PATH = path.join(PKG_ROOT, 'slop_baseline.json');
+
+const ALL_WEB_APPS = [
+  'apps/arkhe-intra',
+  'apps/arkhe-enterprise',
+  'apps/arkhe-govtech',
+  'apps/preflight',
+  'apps/melodic-lab',
+  'apps/chladni-dashboard',
+];
 
 const args = process.argv.slice(2);
 const flags = new Set(args);
+const ALL_APPS = flags.has('--all-apps');
 const REPORT_ONLY = flags.has('--report-only');
-const SKIP_BUILD = flags.has('--skip-build');
+const SKIP_BUILD = flags.has('--skip-build') || process.env.SLOP_GATE_IN_G0 === '1';
 const STRICT = flags.has('--strict');
 const UPDATE_BASELINE = flags.has('--update-baseline');
+const WRITE_REPORT = flags.has('--write-report');
 const targetArg = args.find(a => a.startsWith('--target='));
+const baselineArg = args.find(a => a.startsWith('--baseline='));
 const thresholdArg = args.find(a => a.startsWith('--threshold='));
 const outArg = args.find(a => a.startsWith('--out='));
 
-const TARGET_DIR = targetArg
-  ? path.resolve(REPO_ROOT, targetArg.split('=')[1])
-  : path.join(REPO_ROOT, 'apps', 'arkhe-intra');
-const REPORT_PATH = outArg
-  ? path.resolve(REPO_ROOT, outArg.split('=')[1])
-  : path.join(TARGET_DIR, 'slop_audit_report.yaml');
-const THRESHOLD = thresholdArg ? Number(thresholdArg.split('=')[1]) : 25;
+const BASELINE_PATH = baselineArg
+  ? path.resolve(REPO_ROOT, baselineArg.slice('--baseline='.length))
+  : path.join(PKG_ROOT, 'slop_baseline.json');
+
+const OUT_PATH = outArg
+  ? path.resolve(REPO_ROOT, outArg.slice('--out='.length))
+  : null;
+const THRESHOLD = thresholdArg ? Number(thresholdArg.slice('--threshold='.length)) : 25;
 
 // Policy constants aligned with SLOP-I1..I28
 const MIN_UI_FONT_PX = 13;
@@ -87,60 +103,59 @@ function collectAllowedHex(node, out = new Set()) {
   return out;
 }
 
-function run() {
-  const failures = [];
-  const dtcgFiles = ['primitives.tokens.json', 'semantic.tokens.json', 'surfaces.tokens.json']
-    .map(f => path.join(DTCG_DIR, f));
-
-  // G0: Validate W3C DTCG contract parses cleanly and separate primitive inventory vs semantic refs
-  let combinedDtcg = '';
-  const allowedHex = new Set();
-  const dtcgInventory = [];
-  const dtcgSemanticRefs = [];
-  const bannedRefNames = ['palette.violet.'];
-  try {
-    for (const file of dtcgFiles) {
-      const raw = fs.readFileSync(file, 'utf8');
-      const base = path.basename(file);
-      combinedDtcg += raw;
-      const parsed = JSON.parse(raw);
-      collectAllowedHex(parsed, allowedHex);
-      if (base === 'primitives.tokens.json') {
-        for (const m of raw.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
-          if (BANNED_DEFAULT_ACCENT_HEX.has(m[0].toLowerCase())) {
-            dtcgInventory.push(m[0].toLowerCase());
-          }
-        }
-      } else {
-        for (const ref of bannedRefNames) {
-          for (const _m of raw.matchAll(new RegExp(ref.replace('.', '\\.'), 'g'))) {
-            dtcgSemanticRefs.push(ref + '*');
-          }
-        }
-        for (const m of raw.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
-          if (BANNED_DEFAULT_ACCENT_HEX.has(m[0].toLowerCase())) {
-            dtcgSemanticRefs.push(m[0].toLowerCase());
-          }
-        }
+function resolveBaselineEntry(baseline, targetLabel, targetDir) {
+  if (!baseline || typeof baseline !== 'object') return null;
+  const relLabel = rel(targetDir);
+  if (baseline.targets && typeof baseline.targets === 'object') {
+    for (const candidate of [targetLabel, relLabel, targetDir]) {
+      if (candidate && baseline.targets[candidate]?.metrics) {
+        return {
+          key: candidate,
+          commit: baseline.targets[candidate].commit ?? baseline.commit ?? 'none',
+          metrics: baseline.targets[candidate].metrics,
+          isTargetMap: true,
+        };
       }
     }
-  } catch (err) {
-    console.error('SLOP-G0 REJECTED_BUILD: invalid DTCG tokens:', err.message);
-    process.exit(1);
+    return null;
+  }
+  if (baseline.metrics && (!baseline.target || baseline.target === targetLabel || baseline.target === relLabel || baseline.target === targetDir)) {
+    return {
+      key: baseline.target ?? relLabel,
+      commit: baseline.commit ?? 'none',
+      metrics: baseline.metrics,
+      isTargetMap: false,
+    };
+  }
+  return null;
+}
+
+function auditTarget(targetSpec, shared) {
+  const {
+    combinedDtcg,
+    allowedHex,
+    dtcgInventory,
+    dtcgSemanticRefs,
+    g0TestsOk,
+    commitHash,
+    baseline,
+  } = shared;
+
+  const targetDir = path.resolve(REPO_ROOT, targetSpec);
+  const targetRel = fs.existsSync(targetDir) && !path.isAbsolute(targetSpec)
+    ? targetSpec.replace(/\\/g, '/')
+    : rel(targetDir);
+  const failures = [];
+
+  if (!g0TestsOk) {
+    failures.push({ gate: 'G0', code: 'REJECTED_BUILD', detail: '@arkhe/tokens tests failed' });
+  }
+  if (!fs.existsSync(targetDir)) {
+    failures.push({ gate: 'G0', code: 'REJECTED_MISSING_TARGET', detail: `target not found: ${targetSpec}` });
   }
 
-  let g0TestsOk = true;
-  if (!SKIP_BUILD) {
-    try {
-      execSync('node --test tests/*.test.mjs', { cwd: PKG_ROOT, stdio: 'pipe' });
-    } catch {
-      g0TestsOk = false;
-      failures.push({ gate: 'G0', code: 'REJECTED_BUILD', detail: '@arkhe/tokens tests failed' });
-    }
-  }
-
-  const cssFiles = walk(TARGET_DIR, ['.css']);
-  const tsxFiles = walk(TARGET_DIR, ['.tsx', '.ts']).filter(f => !f.endsWith('.d.ts'));
+  const cssFiles = walk(targetDir, ['.css']);
+  const tsxFiles = walk(targetDir, ['.tsx', '.ts']).filter(f => !f.endsWith('.d.ts'));
 
   const uncontractedHex = new Set();
   let appBannedPaletteHits = 0;
@@ -242,7 +257,7 @@ function run() {
   }
 
   let competingLibs = 0;
-  const targetPkgPath = path.join(TARGET_DIR, 'package.json');
+  const targetPkgPath = path.join(targetDir, 'package.json');
   if (fs.existsSync(targetPkgPath)) {
     const pkg = JSON.parse(fs.readFileSync(targetPkgPath, 'utf8'));
     const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies });
@@ -297,24 +312,42 @@ function run() {
   };
   const tellScoreRaw = Object.values(breakdown).reduce((a, b) => a + b, 0);
 
-  // Ratchet check against frozen slop_baseline.json
+  // Ratchet check against frozen slop_baseline.json (fail-closed when baseline entry is missing)
   const regressions = [];
   const improvements = [];
-  let baseline = null;
-  if (fs.existsSync(BASELINE_PATH)) {
-    baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
+  let baselineUpdated = false;
+  const baselineEntry = resolveBaselineEntry(baseline, targetSpec, targetDir);
+
+  if (baselineEntry) {
     for (const [k, v] of Object.entries(current)) {
-      const b = baseline.metrics?.[k];
+      const b = baselineEntry.metrics?.[k];
       if (typeof b === 'number') {
         if (v > b) regressions.push({ metric: k, baseline: b, current: v });
         else if (v < b) improvements.push({ metric: k, baseline: b, current: v });
       }
     }
     if (UPDATE_BASELINE && regressions.length === 0 && improvements.length > 0) {
-      baseline.commit = gitCommit();
-      for (const imp of improvements) baseline.metrics[imp.metric] = imp.current;
-      fs.writeFileSync(BASELINE_PATH, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+      if (baselineEntry.isTargetMap) {
+        baseline.targets[baselineEntry.key].commit = commitHash;
+        for (const imp of improvements) {
+          baseline.targets[baselineEntry.key].metrics[imp.metric] = imp.current;
+        }
+        if (baseline.target === baselineEntry.key && baseline.metrics) {
+          baseline.commit = commitHash;
+          for (const imp of improvements) baseline.metrics[imp.metric] = imp.current;
+        }
+      } else {
+        baseline.commit = commitHash;
+        for (const imp of improvements) baseline.metrics[imp.metric] = imp.current;
+      }
+      baselineUpdated = true;
     }
+  } else if (!STRICT) {
+    failures.push({
+      gate: 'G6',
+      code: 'REJECTED_MISSING_BASELINE',
+      detail: `no baseline entry for ${targetRel} in ${rel(BASELINE_PATH)}`,
+    });
   }
 
   if (STRICT) {
@@ -351,12 +384,12 @@ function run() {
 
   const yaml = [
     'slop_audit:',
-    `  target: "${rel(TARGET_DIR)}"`,
+    `  target: "${targetRel}"`,
     `  mode: "${STRICT ? 'strict' : 'ratchet'}"`,
-    `  commit: "${gitCommit()}"`,
+    `  commit: "${commitHash}"`,
     `  token_source: "packages/tokens/src/dtcg/*.tokens.json"`,
     `  design_spec_hash: "${sha256(combinedDtcg)}"`,
-    `  baseline_commit: "${baseline?.commit ?? 'none'}"`,
+    `  baseline_commit: "${baselineEntry?.commit ?? 'none'}"`,
     `  g0_tokens_tests_ok: ${g0TestsOk}`,
     `  tell_score_raw: ${tellScoreRaw} # uncapped; 0 is spotless (strict threshold: ${THRESHOLD})`,
     `  tell_score_breakdown: ${JSON.stringify(breakdown)}`,
@@ -375,15 +408,116 @@ function run() {
     '',
   ].join('\n');
 
-  fs.writeFileSync(REPORT_PATH, yaml, 'utf8');
-  console.log(yaml);
-  if (notes.length) {
-    console.log('Notes:');
-    for (const n of notes.slice(0, 15)) console.log(' -', n);
+  return { targetDir, targetRel, yaml, notes, failures, tellScoreRaw, baselineUpdated };
+}
+
+function run() {
+  const dtcgFiles = ['primitives.tokens.json', 'semantic.tokens.json', 'surfaces.tokens.json']
+    .map(f => path.join(DTCG_DIR, f));
+
+  // G0: Validate W3C DTCG contract parses cleanly and separate primitive inventory vs semantic refs
+  let combinedDtcg = '';
+  const allowedHex = new Set();
+  const dtcgInventory = [];
+  const dtcgSemanticRefs = [];
+  const bannedRefNames = ['palette.violet.'];
+  try {
+    for (const file of dtcgFiles) {
+      const raw = fs.readFileSync(file, 'utf8');
+      const base = path.basename(file);
+      combinedDtcg += raw;
+      const parsed = JSON.parse(raw);
+      collectAllowedHex(parsed, allowedHex);
+      if (base === 'primitives.tokens.json') {
+        for (const m of raw.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
+          if (BANNED_DEFAULT_ACCENT_HEX.has(m[0].toLowerCase())) {
+            dtcgInventory.push(m[0].toLowerCase());
+          }
+        }
+      } else {
+        for (const ref of bannedRefNames) {
+          for (const _m of raw.matchAll(new RegExp(ref.replace('.', '\\.'), 'g'))) {
+            dtcgSemanticRefs.push(ref + '*');
+          }
+        }
+        for (const m of raw.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
+          if (BANNED_DEFAULT_ACCENT_HEX.has(m[0].toLowerCase())) {
+            dtcgSemanticRefs.push(m[0].toLowerCase());
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error('SLOP-G0 REJECTED_BUILD: invalid DTCG tokens:', err.message);
+    process.exit(1);
   }
-  if (failures.length) {
-    console.error('Gate failures:', failures.map(f => `${f.gate}:${f.code}(${f.detail})`).join(', '));
-    if (!REPORT_ONLY) process.exit(STRICT ? Math.min(255, tellScoreRaw || 1) : 1);
+
+  let g0TestsOk = true;
+  if (!SKIP_BUILD) {
+    try {
+      execSync('node --test tests/*.test.mjs', {
+        cwd: PKG_ROOT,
+        stdio: 'pipe',
+        env: { ...process.env, SLOP_GATE_IN_G0: '1' },
+      });
+    } catch {
+      g0TestsOk = false;
+    }
+  }
+
+  let baseline = null;
+  if (fs.existsSync(BASELINE_PATH)) {
+    baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
+  }
+
+  const targetList = targetArg
+    ? [targetArg.slice('--target='.length)]
+    : ALL_APPS
+      ? ALL_WEB_APPS
+      : ['apps/arkhe-intra'];
+
+  const shared = {
+    combinedDtcg,
+    allowedHex,
+    dtcgInventory,
+    dtcgSemanticRefs,
+    g0TestsOk,
+    commitHash: gitCommit(),
+    baseline,
+  };
+
+  const results = targetList.map(t => auditTarget(t, shared));
+  const anyBaselineUpdated = results.some(r => r.baselineUpdated);
+  if (anyBaselineUpdated && baseline) {
+    fs.writeFileSync(BASELINE_PATH, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+  }
+
+  const combinedYaml = results.map(r => r.yaml).join('---\n');
+  if (OUT_PATH) {
+    fs.writeFileSync(OUT_PATH, combinedYaml, 'utf8');
+  } else if (WRITE_REPORT && results.length === 1) {
+    fs.writeFileSync(path.join(results[0].targetDir, 'slop_audit_report.yaml'), results[0].yaml, 'utf8');
+  }
+
+  let maxFailScore = 0;
+  const allFailures = [];
+  for (const r of results) {
+    console.log(r.yaml);
+    if (r.notes.length) {
+      console.log(`Notes (${r.targetRel}):`);
+      for (const n of r.notes.slice(0, 15)) console.log(' -', n);
+    }
+    if (r.failures.length) {
+      maxFailScore = Math.max(maxFailScore, r.tellScoreRaw || 1);
+      for (const f of r.failures) {
+        allFailures.push(`[${r.targetRel}] ${f.gate}:${f.code}(${f.detail})`);
+      }
+    }
+  }
+
+  if (allFailures.length) {
+    console.error('Gate failures:', allFailures.join(', '));
+    if (!REPORT_ONLY) process.exit(STRICT ? Math.min(255, maxFailScore || 1) : 1);
   }
 }
 

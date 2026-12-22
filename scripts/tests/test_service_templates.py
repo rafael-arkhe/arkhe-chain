@@ -210,16 +210,12 @@ class ServiceTemplatesTests(unittest.TestCase):
             self.assertIn("features", cargo_data)
             self.assertEqual(cargo_data["dependencies"].get("serde"), {"workspace": True})
             self.assertEqual(cargo_data["dependencies"].get("thiserror"), {"workspace": True})
+            self.assertEqual(cargo_data["dev-dependencies"].get("proptest"), {"workspace": True})
             self.assertEqual(cargo_data["dev-dependencies"].get("serde_json"), {"workspace": True})
             self.assertNotIn(
                 "proptest",
                 cargo_data.get("dependencies", {}),
                 "Template Rust não deve incluir proptest por padrão em [dependencies]",
-            )
-            self.assertNotIn(
-                "proptest",
-                cargo_data.get("dev-dependencies", {}),
-                "Template Rust não deve incluir proptest por padrão em [dev-dependencies]",
             )
             self.assertNotIn(
                 "libfuzzer-sys",
@@ -245,23 +241,27 @@ class ServiceTemplatesTests(unittest.TestCase):
             self.assertTrue(lib_rs.is_file())
             lib_text = lib_rs.read_text(encoding="utf-8")
             self.assertNotIn("{{", lib_text)
-            self.assertIn(
-                "#![deny(missing_docs, missing_debug_implementations)]",
+            self.assertIn("#![deny(missing_docs, missing_debug_implementations)]", lib_text)
+            self.assertRegex(
                 lib_text,
+                r"#\[non_exhaustive\]\s+(?:#\[[^\]]+\]\s+)*pub enum ServiceError\b",
+                "ServiceError deve declarar #[non_exhaustive] conforme as Rust API Guidelines",
             )
-            self.assertIn("#[non_exhaustive]", lib_text)
+
+            contract_rs = rust_dst / "tests" / "contract.rs"
+            self.assertTrue(contract_rs.is_file())
+            contract_text = contract_rs.read_text(encoding="utf-8")
+            self.assertIn("use arkhe_demo_service::", contract_text)
+            self.assertIn("proptest!", contract_text)
+            self.assertNotIn("{{", contract_text)
 
             readme_md = rust_dst / "README.md"
             self.assertTrue(readme_md.is_file())
             readme_text = readme_md.read_text(encoding="utf-8")
             self.assertNotIn("{{", readme_text)
             self.assertIn('RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked', readme_text)
-
-            contract_rs = rust_dst / "tests" / "contract.rs"
-            self.assertTrue(contract_rs.is_file())
-            contract_text = contract_rs.read_text(encoding="utf-8")
-            self.assertIn("use arkhe_demo_service::", contract_text)
-            self.assertNotIn("{{", contract_text)
+            self.assertIn("cargo-fuzz", readme_text)
+            self.assertIn("fuzz/Cargo.toml", readme_text)
 
             # 2. Instanciar e validar template canônico Python (`templates/python-package/template`)
             py_dst = tmp_root / "arkhe-demo-pkg"
@@ -330,9 +330,11 @@ class ServiceTemplatesTests(unittest.TestCase):
 
         wf_call = wf["on"]["workflow_call"]
         inputs = wf_call["inputs"]
-        for required_input in ("package", "features", "working_directory"):
+        for required_input in ("package", "features", "working_directory", "fuzz_target"):
             self.assertIn(required_input, inputs)
         self.assertTrue(inputs["package"].get("required"))
+        self.assertFalse(inputs["fuzz_target"].get("required", False))
+        self.assertEqual(inputs["fuzz_target"].get("default"), "")
         self.assertIn("outputs", wf_call)
         self.assertIn("package", wf_call["outputs"])
         self.assertIn("working_directory", wf_call["outputs"])
@@ -346,9 +348,9 @@ class ServiceTemplatesTests(unittest.TestCase):
         self.assertIn("cargo fmt", run_script)
         self.assertIn("--check", run_script)
         self.assertIn("cargo clippy --locked", run_script)
-        self.assertIn('RUSTDOCFLAGS="-D warnings"', run_script)
-        self.assertIn("cargo doc --no-deps --locked", run_script)
+        self.assertIn('RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked', run_script)
         self.assertIn("cargo test --locked -p", run_script)
+        self.assertIn("arkhe-chain-fuzz", run_script)
 
     def test_reusable_python_package_workflow_interface_and_security(self) -> None:
         """Valida inputs, outputs, permissões mínimas, SHA-pinning e comandos do workflow Python."""

@@ -1,7 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(root));
@@ -1454,107 +1455,14 @@ writeFileSync(join(distDir, 'index.js'), buildIndexJs(), 'utf8');
 writeFileSync(join(distDir, 'index.d.ts'), buildIndexDts(), 'utf8');
 
 if (process.argv.includes('--gate')) {
-  const strict = process.argv.includes('--strict');
-  const mod = await import(pathToFileURL(join(distDir, 'index.js')).href);
-  const surfaceCssFiles = [
-    { name: 'apps/chladni-dashboard', rel: 'apps/chladni-dashboard/public/dashboard.css' },
-    { name: 'apps/preflight', rel: 'apps/preflight/src/styles.css' },
-    { name: 'apps/arkhe-intra/auditoria', rel: 'apps/arkhe-intra/app/auditoria.css' },
-    { name: 'apps/arkhe-intra/billing', rel: 'apps/arkhe-intra/app/billing.css' },
-  ]
-    .filter((entry) => existsSync(join(repoRoot, entry.rel)))
-    .map((entry) => ({ name: entry.name, css: readFileSync(join(repoRoot, entry.rel), 'utf8') }));
-
-  const counters = mod.measureSurfaceSlopCounters(surfaceCssFiles);
-  const templateFiles = [
-    'apps/chladni-dashboard/public/index.html',
-    'apps/preflight/src/app/app.html',
-    'apps/preflight/src/app/components/cockpit-tab.component.ts',
-    'apps/preflight/src/app/components/c2pa-tab.component.ts',
-    'apps/preflight/src/app/components/solana-tab.component.ts',
-    'apps/arkhe-intra/components/ui.tsx',
-    'apps/arkhe-intra/components/shell.tsx',
-  ]
-    .filter((rel) => existsSync(join(repoRoot, rel)))
-    .map((rel) => readFileSync(join(repoRoot, rel), 'utf8'))
-    .join('\n');
-
-  const contrastPairs = [];
-  for (const mode of ['dark', 'light']) {
-    const palette = dashboardCraft.chart[mode];
-    const bg = palette.surface.$value;
-    for (const key of ['border', 'gridline', 'seriesPrimary', 'seriesSecondary', 'seriesSuccess', 'seriesWarning', 'seriesDanger']) {
-      contrastPairs.push({ fg: palette[key].$value, bg, minRatio: 3.0, label: `chart.${mode}.${key}` });
-    }
-    contrastPairs.push({ fg: palette.axis.$value, bg, minRatio: 4.5, label: `chart.${mode}.axis` });
-  }
-
-  const interactiveDivMatches = [...templateFiles.matchAll(/<div\b[^>]*\b(?:onClick|\(click\))\s*=/gs)].map((m) => m[0]);
-  const evaluation = mod.evaluateSlopGates({
-    commit: 'HEAD',
-    designSpecHash: mod.SLOP_DESIGN_SPEC_HASH,
-    build: {
-      tokensCssPresent: true,
-      tokensDistPresent: true,
-      requiredCssVars: [
-        '--radius-sm: 4px;',
-        '--radius-md: 6px;',
-        '--radius-lg: 8px;',
-        '--craft-font-size-min: 13px;',
-      ],
-      tokensCss: tokensCssOutput,
-    },
-    tokens: { hardcodedViolations: [], contractDrift: false, removedBaselineTokens: [] },
-    typography: {
-      minBodyFontPx: parseInt(dashboardCraft.typography.minBodySize.$value, 10),
-      dimBodyMatches: [],
-      typeScaleSteps: dashboardCraft.typography.modularScalePx.length,
-      gradientHeadingMatches: [],
-    },
-    color: {
-      defaultPaletteBrandMatches: [],
-      unjustifiedAiColors: [],
-      contrastPairs,
-      pureBlackGlowMatches: [],
-      hasThemeToggle: tokensCssOutput.includes('[data-theme="dark"]') && tokensCssOutput.includes('[data-theme="light"]'),
-    },
-    layout: {
-      radiusScalesPerSurface: counters.radii_per_surface,
-      offScaleSpacings: [],
-      nestedCardMatches: [],
-      boilerplateSkeletonMatches: [],
-      hasStructuredLoading: templateFiles.includes('data-loading-state="loading"') && templateFiles.includes('aria-busy="true"'),
-    },
-    motion: {
-      unjustifiedMotionMatches: [],
-      inconsistentMotionMatches: [],
-      reducedMotionCollapsesTo0ms: tokensCssOutput.includes('--craft-duration-fast: 0ms;'),
-      layoutAnimationProperties: [],
-    },
-    a11y: {
-      interactiveDivMatches,
-      headingSkips: [],
-      unlabeledInputs: [],
-      missingAriaStates: [],
-    },
-    ownership: {
-      surfaces: ['packages/tokens', 'apps/chladni-dashboard', 'apps/preflight', 'apps/arkhe-intra'],
-      inventedProps: [],
-      duplicatedPatterns: [],
-    },
-    fragmentation: {
-      competingLibraries: [],
-      tellScoreMaxAllowed: mod.SLOP_SPEC_CONTRACT.tellScoreMaxAllowed,
-    },
+  const forwardedArgs = process.argv.slice(2).filter((arg) => arg !== '--gate');
+  const hasExplicitScope = forwardedArgs.some((arg) => arg === '--all-apps' || arg.startsWith('--target='));
+  const gateArgs = hasExplicitScope ? forwardedArgs : ['--all-apps', ...forwardedArgs];
+  const res = spawnSync(process.execPath, [join(root, 'scripts', 'slop-gate.mjs'), ...gateArgs], {
+    cwd: repoRoot,
+    stdio: 'inherit',
   });
-
-  const ratchet = mod.evaluateSlopRatchet(evaluation, { strict, counters });
-  const yamlReport = mod.serializeSlopAuditReportYaml(evaluation.report);
-  console.log(yamlReport);
-  console.log(JSON.stringify({ mode: ratchet.mode, passed: ratchet.passed, verdict: ratchet.verdict, netNewViolations: ratchet.netNewViolations, reasons: ratchet.reasons }, null, 2));
-  if (!ratchet.passed) {
-    process.exit(1);
-  }
+  process.exit(res.status ?? 1);
 } else {
   console.log(`@arkhe/tokens v${pkg.version}: 4 adaptadores gerados em dist/.`);
 }

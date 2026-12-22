@@ -17,8 +17,8 @@ pub fn healthcheck() -> &'static str {
 }
 
 /// Erros determinísticos de validação do contrato do serviço.
-#[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum ServiceError {
     /// O identificador de carga útil está vazio ou contém apenas espaços.
     #[error("identificador de requisição vazio")]
@@ -29,7 +29,7 @@ pub enum ServiceError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ServiceRequest {
-    /// Identificador único da requisição submetida ao serviço.
+    /// Identificador único da requisição a ser validado em modo *fail-closed*.
     pub request_id: String,
 }
 
@@ -46,9 +46,9 @@ impl ServiceRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ServiceResponse {
-    /// Identificador normalizado da requisição processada.
+    /// Identificador normalizado (sem espaços nas extremidades) da requisição aceita.
     pub request_id: String,
-    /// Indica se a requisição foi aceita pela validação *fail-closed*.
+    /// Indica se a requisição foi aceita após passar pela validação *fail-closed*.
     pub accepted: bool,
 }
 

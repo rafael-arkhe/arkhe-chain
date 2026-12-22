@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -704,13 +704,18 @@ test('ratchet + baseline congelado (slop_baseline): (a) sem net-new passa, (b) n
   assert.equal(strictFail.passed, false, 'Modo --strict deve falhar quando tell_score > 25');
   assert.ok(strictFail.reasons.some((r) => r.includes('tell_score')), 'Motivo do modo --strict deve citar tell_score');
 
-  // CLI slop:gate funciona em modo ratchet e --strict sobre a superfície real
-  const cliOut = execFileSync(process.execPath, [join(pkgRoot, 'scripts/build.mjs'), '--gate', '--strict'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-  });
-  assert.match(cliOut, /^tell_score_formula:$/m);
-  assert.match(cliOut, /"passed": true/);
+  // CLI build.mjs --gate redireciona para o auditor real slop-gate.mjs (strict em superfície limpa)
+  const cliOut = execFileSync(
+    process.execPath,
+    [join(pkgRoot, 'scripts/build.mjs'), '--gate', '--strict', '--target=apps/arkhe-enterprise'],
+    {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      env: { ...process.env, SLOP_GATE_IN_G0: '1' },
+    },
+  );
+  assert.match(cliOut, /target: "apps\/arkhe-enterprise"/);
+  assert.match(cliOut, /verdict: "PASS"/);
 });
 
 test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_formula é exposto e validado no slop_audit_report.yaml (cap em 100)', async () => {
@@ -832,5 +837,142 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
     } finally {
       if (existsSync(tmpReport)) unlinkSync(tmpReport);
     }
+  }
+});
+
+test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json e cobre todas as 6 apps web', () => {
+  const expectedWebApps = [
+    'apps/arkhe-intra',
+    'apps/arkhe-enterprise',
+    'apps/arkhe-govtech',
+    'apps/preflight',
+    'apps/melodic-lab',
+    'apps/chladni-dashboard',
+  ];
+
+  const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+  const rootSlopGateScript = rootPkg.scripts?.['slop:gate'] ?? '';
+  assert.match(
+    rootSlopGateScript,
+    /packages\/tokens\/scripts\/slop-gate\.mjs/,
+    `package.json scripts["slop:gate"] deve delegar ao auditor real slop-gate.mjs, recebido: ${rootSlopGateScript}`,
+  );
+  assert.match(
+    rootSlopGateScript,
+    /--all-apps\b/,
+    `package.json scripts["slop:gate"] deve incluir --all-apps, recebido: ${rootSlopGateScript}`,
+  );
+
+  // Contrato multi-app em slop_baseline.json (baseline só desce; arkhe-intra congelado em 68da70ef3)
+  const baseline = JSON.parse(readFileSync(join(pkgRoot, 'slop_baseline.json'), 'utf8'));
+  assert.ok(baseline.targets && typeof baseline.targets === 'object', 'slop_baseline.json deve declarar targets por app');
+  for (const appRel of expectedWebApps) {
+    assert.ok(
+      baseline.targets[appRel]?.metrics,
+      `slop_baseline.json deve declarar baseline em targets["${appRel}"].metrics`,
+    );
+  }
+  const intraBase = baseline.targets['apps/arkhe-intra'].metrics;
+  assert.ok(intraBase.hardcoded <= 413, 'baseline arkhe-intra.hardcoded não pode subir acima de 413');
+  assert.ok(intraBase.distinct_uncontracted_hex <= 133, 'baseline arkhe-intra.distinct_uncontracted_hex não pode subir acima de 133');
+  assert.ok(intraBase.micro_text <= 194, 'baseline arkhe-intra.micro_text não pode subir acima de 194');
+  assert.ok(intraBase.off_scale_spacing <= 246, 'baseline arkhe-intra.off_scale_spacing não pode subir acima de 246');
+  assert.ok(intraBase.em_dashes <= 11, 'baseline arkhe-intra.em_dashes não pode subir acima de 11');
+
+  // Parseia o comando real configurado em package.json ("node packages/tokens/scripts/slop-gate.mjs --all-apps")
+  const tokens = rootSlopGateScript.trim().split(/\s+/);
+  assert.equal(tokens[0], 'node', 'scripts["slop:gate"] deve invocar node diretamente');
+  const scriptArgs = tokens.slice(1);
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // (1) Execução fail-closed contra fixture com regressão real deve sair com exit != 0
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-regression-'));
+  try {
+    writeFileSync(
+      join(fixtureDir, 'regression.css'),
+      '.regressed { color: #fe01dc; font-size: 10px; padding: 7px; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'regression.tsx'),
+      'export const Copy = () => <p>Regressão real — travessão</p>;\n',
+      'utf8',
+    );
+    const fixtureBaselinePath = join(fixtureDir, 'slop_baseline.json');
+    const fixtureBaseline = {
+      commit: 'fixture',
+      target: fixtureDir,
+      note: 'Fixture baseline for fail-closed ratchet test',
+      targets: {
+        [fixtureDir]: {
+          commit: 'fixture',
+          metrics: {
+            dtcg_banned_palette_inventory: 0,
+            dtcg_banned_semantic_refs: 0,
+            app_banned_palette_hits: 0,
+            hardcoded: 0,
+            distinct_uncontracted_hex: 0,
+            micro_text: 0,
+            dim_text: 0,
+            gradient_text: 0,
+            radius_scales_max: 0,
+            off_scale_spacing: 0,
+            transition_all: 0,
+            layout_animations: 0,
+            interactive_divs: 0,
+            focus_removed: 0,
+            competing_libs: 0,
+            sparkles: 0,
+            em_dashes: 0,
+            arrow_labels: 0,
+          },
+        },
+      },
+    };
+    writeFileSync(fixtureBaselinePath, JSON.stringify(fixtureBaseline, null, 2) + '\n', 'utf8');
+
+    const regRes = spawnSync(
+      process.execPath,
+      [...scriptArgs, `--target=${fixtureDir}`, `--baseline=${fixtureBaselinePath}`, '--update-baseline'],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(
+      regRes.status,
+      0,
+      `slop:gate deve falhar (exit != 0) diante de regressão real acima do baseline; stdout=${regRes.stdout} stderr=${regRes.stderr}`,
+    );
+    assert.match(
+      `${regRes.stdout}\n${regRes.stderr}`,
+      /REJECTED_RATCHET_REGRESSION/,
+      'Saída da regressão deve reportar REJECTED_RATCHET_REGRESSION',
+    );
+
+    // Regra imutável: --update-baseline NUNCA pode elevar o baseline em caso de regressão
+    const baselineAfter = JSON.parse(readFileSync(fixtureBaselinePath, 'utf8'));
+    assert.deepEqual(
+      baselineAfter.targets[fixtureDir].metrics,
+      fixtureBaseline.targets[fixtureDir].metrics,
+      '--update-baseline não pode elevar métricas quando há regressão',
+    );
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  // (2) Execução raiz sobre o repositório real deve cobrir todas as 6 apps web e sair com exit 0
+  const allAppsRes = spawnSync(process.execPath, scriptArgs, {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    env: childEnv,
+  });
+  assert.equal(
+    allAppsRes.status,
+    0,
+    `pnpm run slop:gate (--all-apps) deve passar em modo ratchet; stdout=${allAppsRes.stdout} stderr=${allAppsRes.stderr}`,
+  );
+  for (const appRel of expectedWebApps) {
+    assert.ok(
+      allAppsRes.stdout.includes(`target: "${appRel}"`),
+      `Saída de slop:gate --all-apps deve cobrir ${appRel}`,
+    );
   }
 });

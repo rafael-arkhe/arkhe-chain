@@ -1160,7 +1160,7 @@ dialog.arkhe-modal:not([open]) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
   padding: 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-header-start);
@@ -1301,7 +1301,7 @@ dialog.arkhe-modal:not([open]) {
   background: var(--bg-deep);
   border: 1px solid var(--border-hi);
   border-radius: var(--radius-sm);
-  padding: 8px;
+  padding: 12px;
   color: var(--success);
   font-family: monospace;
   font-size: 0.78rem;
