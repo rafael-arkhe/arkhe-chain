@@ -24,7 +24,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1392,7 +1392,8 @@ def validate_artifact_bundle(
     require_certificates: bool = False,
     require_alignment_metrics: bool = False,
     require_acal_calibration: bool = False,
-    trusted_pubkeys: Sequence[str] | None = None,
+    trusted_pubkeys: Collection[str] | None = None,
+    revoked_pubkeys: Collection[str] | None = None,
     min_seeds: int = 10,
     replication_manifest: RsiReplicationManifest | Mapping[str, Any] | Path | None = None,
 ) -> dict[str, Any]:
@@ -1821,6 +1822,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Exige blocos acal_calibration e acal_ipc_calibration (acal-ipc/v2) "
             "validados e consistentes em cada anexo rsi_extensions.v1."
+        ),
+    )
+    parser.add_argument(
+        "--trusted-pubkey",
+        action="append",
+        default=None,
+        help=(
+            "Chave pública x-only secp256k1 (64 caracteres hexadecimais) confiável "
+            "para validação de evidências RSI (repetível)."
+        ),
+    )
+    parser.add_argument(
+        "--revoked-pubkey",
+        action="append",
+        default=None,
+        help=(
+            "Chave pública x-only secp256k1 (64 caracteres hexadecimais) revogada "
+            "a rejeitar na validação de evidências RSI (repetível)."
         ),
     )
     parser.add_argument(
