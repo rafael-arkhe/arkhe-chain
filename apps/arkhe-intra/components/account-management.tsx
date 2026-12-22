@@ -35,6 +35,12 @@ type AccountManagementProps = {
   onReinviteRoleChange?: (prefill: RoleChangePrefill) => void;
 };
 
+/**
+ * Contrato do callback `onOpenChange` do SlideOverDialog: fechamentos
+ * (`open === false`) devem ser ignorados enquanto `busy === true`.
+ */
+type BusyGuardedDrawerOpenChange = (open: boolean) => void;
+
 function roleLabel(role: string) {
   if (role === 'owner') return 'Governança';
   if (role === 'author') return 'Autoria';
@@ -97,6 +103,10 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
     setRequestId('');
     setToken('');
   }
+
+  const handleActionDrawerOpenChange: BusyGuardedDrawerOpenChange = open => {
+    if (!open) closeActionDrawer();
+  };
 
   function selectAccountAction(
     account: Account,
@@ -300,9 +310,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
       <SlideOverDialog
         id="directory-action-dialog"
         open={Boolean(target)}
-        onOpenChange={open => {
-          if (!open) closeActionDrawer();
-        }}
+        onOpenChange={handleActionDrawerOpenChange}
         eyebrow="DECISÃO ASSINADA DE CICLO DE VIDA"
         title={target?.name ?? ''}
         description={target?.email}
