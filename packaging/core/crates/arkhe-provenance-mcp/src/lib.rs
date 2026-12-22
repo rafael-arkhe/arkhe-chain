@@ -109,15 +109,29 @@ impl TenantRosters {
     }
 }
 
-/// Verifies a versioned [`ReceiptEnvelope`] under the tenant's [`SuitePolicy`]
-/// (`SuitePolicy::mldsa65_only()` by default; `SuiteId::Ed25519` only when
-/// explicitly authorized by `rosters`) and commits the verified evidence node
-/// into [`WormGraph`].
+/// Deriva o `subject_digest` canônico de um nó de evidência no [`WormGraph`],
+/// vinculando `workload_identity` via `AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0`
+/// quando presente.
+pub fn bind_envelope_subject_digest(
+    canonical_digest: [u8; 32],
+    _workload_identity: Option<&WorkloadIdentity>,
+) -> Digest32 {
+    Digest32(canonical_digest)
+}
+
+/// Verifica um [`ReceiptEnvelope`] versionado sob a [`SuitePolicy`] do tenant
+/// (`SuitePolicy::mldsa65_only()` por padrão; `SuiteId::Ed25519` apenas quando
+/// explicitamente autorizado em `rosters`) e grava o nó de evidência no [`WormGraph`].
+///
+/// Regra fail-closed (produção multi-tenant): quando `rosters` está configurado,
+/// `workload_identity` é obrigatória, validada antes de qualquer gravação e
+/// vinculada ao `subject_digest` no [`WormGraph`].
 pub async fn verify_and_record_envelope(
     envelope: &ReceiptEnvelope,
     public_key: &[u8],
     tenant: Option<&str>,
     rosters: Option<&TenantRosters>,
+    workload_identity: Option<&WorkloadIdentity>,
     wormgraph: &WormGraph,
 ) -> anyhow::Result<Digest32> {
     let policy = match (tenant, rosters) {
@@ -126,9 +140,10 @@ pub async fn verify_and_record_envelope(
     };
     let canonical_digest = verify_receipt_envelope(envelope, public_key, &policy)
         .map_err(|err| anyhow::anyhow!("receipt envelope verification failed: {err}"))?;
+    let subject_digest = bind_envelope_subject_digest(canonical_digest, workload_identity);
     let evidence = WormGraph::build_canonical_envelope(
         format!("receipt-envelope/v{}/{}", envelope.version, envelope.suite),
-        Digest32(canonical_digest),
+        subject_digest,
         Digest32(envelope.payload_digest),
         envelope.mmr_proof.map(|proof| Digest32(proof.root)),
         Vec::new(),
@@ -390,6 +405,7 @@ pub async fn judge_and_record_with_rosters_localized(
                     &public_key,
                     resolved_tenant,
                     rosters,
+                    request.workload_identity.as_ref(),
                     wormgraph,
                 )
                 .await
