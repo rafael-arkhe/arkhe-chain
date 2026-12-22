@@ -1,9 +1,53 @@
-.PHONY: doctor bootstrap verify-static check-contracts verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit validate compile package verify install deploy pipeline-local
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit
 BASE_REF ?= origin/main
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
 PR_QUEUE_ARGS ?=
+CARGO_COMPILE_CMD ?= cargo build --workspace --locked
+CARGO_PACKAGE_ARGS ?= --workspace --list --allow-dirty
 DEPLOY_CONFIRM ?= 0
+
+# Pipeline canônico sequencial fail-closed de 7 estágios:
+# 1. validate -> 2. compile -> 3. test -> 4. package -> 5. verify -> 6. install -> 7. deploy
+validate: verify-static check-contracts fmt
+	python3 tools/scripts/check_repo_hygiene.py
+	python3 scripts/check_pt_br_locale.py
+	python3 scripts/verify_spec_lock.py
+
+compile: validate
+	$(CARGO_COMPILE_CMD)
+	pnpm build:adapters
+
+test: compile
+	cargo test --workspace --locked
+	python3 -m unittest discover -s scripts/tests -v
+
+package: test node-build
+	cargo package $(CARGO_PACKAGE_ARGS)
+	cargo build --workspace --release --locked
+
+verify: package check-contracts cognition-conformance
+	python3 scripts/check_release_gates.py --check
+
+install: verify bootstrap
+
+deploy: verify
+	@if [ "$(DEPLOY_CONFIRM)" != "1" ]; then \
+		echo "FAIL_CLOSED (fail-closed): deploy remoto bloqueado por padrão — defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
+		exit 1; \
+	fi
+	@if [ "$${RELEASE_LEDGER_VERIFIED:-0}" != "1" ]; then \
+		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — defina RELEASE_LEDGER_VERIFIED=1 após auditoria do release ledger." >&2; \
+		exit 1; \
+	fi
+	@if [ -z "$${RELEASE_TAG:-}" ] || ! git tag -v "$${RELEASE_TAG}" >/dev/null 2>&1; then \
+		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — informe RELEASE_TAG apontando para uma tag Git assinada e verificável." >&2; \
+		exit 1; \
+	fi
+	@echo "PASS: portão fail-closed de deploy aprovado para a tag $${RELEASE_TAG}; utilize o workflow de release fixado por SHA-40 para publicação remota."
+
+# Agregador local obrigatório (estágios 1–6) enquanto o billing do GitHub Actions estiver bloqueado.
+pipeline-local: validate compile test package verify install
 
 doctor:
 	python3 scripts/dev_doctor.py
@@ -43,9 +87,6 @@ check-contracts:
 fmt:
 	cargo fmt --all --check
 
-test:
-	cargo test --workspace --locked
-
 cognition-conformance:
 	python3 scripts/cognition_conformance.py
 
@@ -78,29 +119,3 @@ wasm-check:
 	pnpm verify:wasm
 	pnpm build:adapters
 	pnpm test:adapters
-
-# Pipeline canônico local de 7 estágios (camada fina de delegação fail-closed)
-validate: verify-static fmt
-	python3 tools/scripts/check_repo_hygiene.py
-	python3 scripts/check_pt_br_locale.py
-	python3 scripts/verify_spec_lock.py
-
-compile:
-	cargo build --workspace --locked
-
-package: node-build
-	cargo build --workspace --release --locked
-
-verify: check-contracts cognition-conformance
-	python3 scripts/check_release_gates.py --check
-
-install: bootstrap
-
-deploy: verify
-	@if [ "$(DEPLOY_CONFIRM)" != "1" ]; then \
-		echo "ERRO (fail-closed): deploy remoto bloqueado por padrão. Defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
-		exit 1; \
-	fi
-	@echo "Portões de verify aprovados e DEPLOY_CONFIRM=1 confirmado; utilize o workflow de release fixado por SHA-40 para publicação remota."
-
-pipeline-local: validate compile test package verify install
