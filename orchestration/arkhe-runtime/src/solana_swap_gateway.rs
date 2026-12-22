@@ -28,18 +28,16 @@ use arkhe_kernel::solana_swap_sqlite::{
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::hash::blake3_256;
-use arkhe_verify_core::rbb::mmr;
 use arkhe_verify_core::rfc9421::{
-    base64_decode_strict, sha256_hex, verify_0x_http_response, HttpRequestEvidence,
-    HttpResponseEvidence, DEFAULT_0X_TAG, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+    base64_decode_strict, sha256_hex, verify_0x_http_response, DEFAULT_0X_TAG,
+    DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_FUTURE_SKEW_SECONDS,
 };
 use arkhe_verify_core::solana_swap::{
     base58_decode_32, compile_solana_message_v0, evaluate_message_v0, normalize_raw_0x_payload,
     reconcile_solana_confirmation, AddressLookupTableSnapshot, CompiledMessageV0Artifact,
     EvaluationContext, OnChainConfirmationEvidence, Raw0xSwapPayload, SolanaSwapPolicy,
-    RECON_CONFIRMED_WITHIN_POLICY, RECON_INSUFFICIENT_CONFIRMATION, TOKEN_2022_PROGRAM_ID,
-    TOKEN_PROGRAM_ID, TX_PACKET_SIZE_EXCEEDED, VERDICT_BLOCKED, VERDICT_ELIGIBLE,
-    VERDICT_INCONCLUSIVE,
+    RECON_CONFIRMED_WITHIN_POLICY, RECON_INSUFFICIENT_CONFIRMATION, TX_PACKET_SIZE_EXCEEDED,
+    VERDICT_BLOCKED, VERDICT_ELIGIBLE, VERDICT_INCONCLUSIVE,
 };
 use arkhe_verify_core::swap_guard_program::{
     build_guard_bracket_instructions, is_trusted_spl_token_program, parse_spl_token_account_full,
@@ -51,7 +49,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 
 use crate::http_error::{resolve_locale, HttpApiError};
@@ -60,7 +58,9 @@ use crate::solana_swap_store::{
     DEFAULT_READER_POOL_SIZE, DEFAULT_WRITER_QUEUE_CAPACITY,
 };
 pub use crate::solana_swap_types::{
-    ClockFn, CompileMessageRequest, DryRunSigningSink, EvaluateSwapRequest, EvaluateSwapResponse,
+    validate_solana_swap_policy, verify_signed_authorization,
+    verify_solana_swap_confirmation_receipt, verify_solana_swap_receipt_bundle, ClockFn,
+    CompileMessageRequest, DryRunSigningSink, EvaluateSwapRequest, EvaluateSwapResponse,
     IsolatedSigningSink, ListBoundaryEventsQuery, ListReceiptsQuery, PublicKeysDocument,
     ReconcileRpcRequest, ReconciliationTickSummary, ShadowQuoteAndEvaluateRequest,
     SignedConfirmationReceipt, SignedSwapMmrCheckpoint, SignedSwapTestAuthorization,
@@ -79,243 +79,6 @@ use crate::solana_swap_upstream::{
 };
 
 const MAX_CONCURRENT_SOLANA_RPC_REQUESTS: usize = 8;
-
-impl IsolatedSigningSink for DryRunSigningSink {
-    fn name(&self) -> &'static str {
-        "dry-run-sink"
-    }
-
-    fn accept_authorized_message(
-        &self,
-        invocation: &SigningSinkInvocation<'_>,
-    ) -> Result<SigningSinkOutcome, String> {
-        if invocation.compiled_message_sha256
-            != invocation.authorization.payload.compiled_message_sha256
-            || invocation.compiled_message_blake3
-                != invocation.authorization.payload.compiled_message_blake3
-        {
-            return Err("sink invariant failed: message digest mismatch".to_string());
-        }
-        Ok(SigningSinkOutcome {
-            mode_label: "ACCEPTED_DRY_RUN".to_string(),
-            real_signature_produced: false,
-        })
-    }
-}
-
-impl std::fmt::Display for WriterDispatchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Overloaded => write!(f, "writer queue overloaded"),
-            Self::Closed => write!(f, "writer actor shut down"),
-            Self::Store(msg) => write!(f, "store error: {msg}"),
-        }
-    }
-}
-
-impl SolanaSwapWriterHandle {
-    fn spawn(
-        store: SqliteSolanaSwapStore,
-        mmr_snapshot: Arc<RwLock<SolanaSwapMmrSnapshot>>,
-        mmr_leaf_count_tx: tokio::sync::watch::Sender<u64>,
-        queue_capacity: usize,
-    ) -> Self {
-        let actor = crate::sqlite_actor::SqliteWriterActor::spawn(
-            "arkhe-solana-swap-writer",
-            queue_capacity,
-            store,
-            move |store, cmd| match cmd {
-                SolanaSwapWriterCmd::Consume0xResponseOnce {
-                    response_sig_digest,
-                    key_id,
-                    created_at,
-                    consumed_at,
-                    reply,
-                } => {
-                    let res = store.consume_0x_response_once(
-                        &response_sig_digest,
-                        &key_id,
-                        created_at,
-                        consumed_at,
-                    );
-                    let _ = reply.send(res);
-                }
-                SolanaSwapWriterCmd::RecordIssuedAuthorization {
-                    auth_id,
-                    message_sha256,
-                    message_blake3,
-                    expires_at,
-                    reply,
-                } => {
-                    let res = store.record_issued_authorization(
-                        &auth_id,
-                        &message_sha256,
-                        &message_blake3,
-                        expires_at,
-                    );
-                    let _ = reply.send(res);
-                }
-                SolanaSwapWriterCmd::AppendReceipt {
-                    receipt_id,
-                    leaf_json,
-                    signature_hex,
-                    verdict,
-                    final_outcome,
-                    reply,
-                } => {
-                    let res = store.append_receipt(
-                        &receipt_id,
-                        &leaf_json,
-                        &signature_hex,
-                        &verdict,
-                        &final_outcome,
-                    );
-                    if let Ok(ref appended) = res {
-                        // Strictly AFTER SQLite commit: publish leaf to MMR read snapshot
-                        // and advance the watch watermark so readers never observe skew.
-                        if let Ok(mut guard) = mmr_snapshot.write() {
-                            let _ = guard.append_leaf(appended.leaf_digest);
-                        }
-                        mmr_leaf_count_tx.send_replace(appended.leaf_count);
-                    }
-                    let _ = reply.send(res);
-                }
-                SolanaSwapWriterCmd::ConsumeAuthorizationOnce {
-                    auth_id,
-                    received_sha256,
-                    received_blake3,
-                    now,
-                    reply,
-                } => {
-                    let res = store.consume_authorization_once(
-                        &auth_id,
-                        &received_sha256,
-                        &received_blake3,
-                        now,
-                    );
-                    let _ = reply.send(res);
-                }
-                SolanaSwapWriterCmd::RecordSigningBoundaryEvent {
-                    auth_id,
-                    accepted,
-                    reject_code,
-                    received_sha256,
-                    received_blake3,
-                    recorded_at,
-                    reply,
-                } => {
-                    let res = store.record_signing_boundary_event(
-                        &auth_id,
-                        accepted,
-                        reject_code.as_deref(),
-                        &received_sha256,
-                        &received_blake3,
-                        recorded_at,
-                    );
-                    let _ = reply.send(res);
-                }
-                SolanaSwapWriterCmd::RecordOnchainConfirmation {
-                    receipt_id,
-                    tx_signature,
-                    slot,
-                    confirmation_status,
-                    reconciliation_status,
-                    report_json,
-                    signature_hex,
-                    recorded_at,
-                    reply,
-                } => {
-                    let res = store.record_onchain_confirmation(
-                        &receipt_id,
-                        &tx_signature,
-                        slot,
-                        &confirmation_status,
-                        &reconciliation_status,
-                        &report_json,
-                        &signature_hex,
-                        recorded_at,
-                    );
-                    let _ = reply.send(res);
-                }
-                SolanaSwapWriterCmd::UpsertIdempotentSettlement {
-                    idempotency_key,
-                    receipt_id,
-                    tx_signature,
-                    phase,
-                    now_unix_seconds,
-                    last_error,
-                    reply,
-                } => {
-                    let res = store.upsert_idempotent_settlement(
-                        &idempotency_key,
-                        &receipt_id,
-                        &tx_signature,
-                        phase,
-                        now_unix_seconds,
-                        last_error.as_deref(),
-                    );
-                    let _ = reply.send(res);
-                }
-                SolanaSwapWriterCmd::RecordReconciliationAttempt {
-                    receipt_id,
-                    phase,
-                    last_error,
-                    now_unix_seconds,
-                    reply,
-                } => {
-                    let res = store.record_reconciliation_attempt(
-                        &receipt_id,
-                        phase,
-                        last_error.as_deref(),
-                        now_unix_seconds,
-                    );
-                    let _ = reply.send(res);
-                }
-            },
-            |store| {
-                let _ = store.checkpoint_wal_truncate();
-            },
-        );
-
-        Self { actor }
-    }
-
-    async fn call<T>(
-        &self,
-        build: impl FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> SolanaSwapWriterCmd,
-    ) -> Result<T, WriterDispatchError> {
-        self.actor.call(build).await.map_err(|err| match err {
-            crate::sqlite_actor::WriterActorError::Overloaded => WriterDispatchError::Overloaded,
-            crate::sqlite_actor::WriterActorError::Closed => WriterDispatchError::Closed,
-            crate::sqlite_actor::WriterActorError::Inner(msg) => WriterDispatchError::Store(msg),
-        })
-    }
-
-    async fn shutdown(&self) {
-        self.actor.shutdown().await;
-    }
-}
-
-impl SolanaSwapReaderPool {
-    fn new(db_path: PathBuf, pool_size: usize) -> Self {
-        let pool = crate::sqlite_actor::SqliteReaderPool::new(pool_size, true, move || {
-            SqliteSolanaSwapStore::open_read_only(&db_path)
-        });
-        Self { pool }
-    }
-
-    async fn read<T, F>(&self, f: F) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce(&SqliteSolanaSwapStore) -> Result<T, String> + Send + 'static,
-    {
-        self.pool.read(f).await
-    }
-
-    async fn close(&self) {
-        self.pool.close().await;
-    }
-}
 
 pub struct SolanaSwapGatewayState {
     // Drop readers before writer so WAL read marks are released prior to truncation.
@@ -666,180 +429,6 @@ impl SolanaSwapGatewayState {
         let sig = self.receipt_signer.sign(&preimage);
         Ok((raw_json, hex::encode(sig.to_bytes())))
     }
-}
-
-fn verify_ed25519_hex(domain: &[u8], payload: &[u8], sig_hex: &str, vk: &VerifyingKey) -> bool {
-    let Ok(sig_bytes) = hex::decode(sig_hex) else {
-        return false;
-    };
-    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
-        return false;
-    };
-    let sig = Signature::from_bytes(&sig_arr);
-    let mut preimage = Vec::with_capacity(domain.len() + payload.len());
-    preimage.extend_from_slice(domain);
-    preimage.extend_from_slice(payload);
-    vk.verify_strict(&preimage, &sig).is_ok()
-}
-
-pub fn verify_signed_authorization(
-    auth: &SignedSwapTestAuthorization,
-    auth_vk: &VerifyingKey,
-    now_unix_seconds: i64,
-) -> Result<(), (&'static str, String)> {
-    if auth.payload.schema != SWAP_AUTH_SCHEMA
-        || auth.payload.verdict != VERDICT_ELIGIBLE
-        || auth.payload.authority != RUST_SWAP_AUTHORITY
-    {
-        return Err((
-            "NON_ELIGIBLE_AUTHORIZATION",
-            "Authorization schema, verdict, or authority is invalid.".to_string(),
-        ));
-    }
-    let payload_bytes = serde_json::to_vec(&auth.payload).map_err(|e| {
-        (
-            "MALFORMED_AUTHORIZATION",
-            format!("serialization failed: {e}"),
-        )
-    })?;
-    if !verify_ed25519_hex(AUTH_DOMAIN, &payload_bytes, &auth.signature_hex, auth_vk) {
-        return Err((
-            "INVALID_AUTHORIZATION_SIGNATURE",
-            "Authorization Ed25519 signature verification failed.".to_string(),
-        ));
-    }
-    if now_unix_seconds < auth.payload.issued_at || now_unix_seconds > auth.payload.expires_at {
-        return Err((
-            "AUTHORIZATION_EXPIRED_OR_NOT_YET_VALID",
-            "Authorization timestamp is outside its validity window.".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// Offline verification of an exported [`SolanaSwapOfflineBundle`] against pinned verifying keys.
-/// Zero database or network access required.
-pub fn verify_solana_swap_receipt_bundle(
-    bundle: &SolanaSwapOfflineBundle,
-    auth_vk: &VerifyingKey,
-    receipt_vk: &VerifyingKey,
-    checkpoint_vk: &VerifyingKey,
-) -> Result<(), String> {
-    if bundle.schema != "arkhe-solana-swap-offline-bundle/v1" {
-        return Err("unsupported offline bundle schema".to_string());
-    }
-
-    // 1. Verify checkpoint Ed25519 signature
-    let cp_bytes = serde_json::to_vec(&bundle.checkpoint.payload).map_err(|e| e.to_string())?;
-    if !verify_ed25519_hex(
-        CHECKPOINT_DOMAIN,
-        &cp_bytes,
-        &bundle.checkpoint.signature_hex,
-        checkpoint_vk,
-    ) {
-        return Err("checkpoint Ed25519 signature invalid".to_string());
-    }
-
-    // 2. Decode raw leaf JSON and verify receipt Ed25519 signature
-    let leaf_json = base64_decode_strict(&bundle.leaf_json_base64)?;
-    if !verify_ed25519_hex(
-        RECEIPT_DOMAIN,
-        &leaf_json,
-        &bundle.receipt_signature_hex,
-        receipt_vk,
-    ) {
-        return Err("receipt Ed25519 signature invalid".to_string());
-    }
-
-    // 3. Verify parsed receipt matches signed leaf_json exactly
-    let decoded_receipt: SolanaSwapDecisionReceipt =
-        serde_json::from_slice(&leaf_json).map_err(|e| format!("leaf_json parse failed: {e}"))?;
-    let provided_receipt_val = serde_json::to_value(&bundle.receipt).map_err(|e| e.to_string())?;
-    let decoded_receipt_val = serde_json::to_value(&decoded_receipt).map_err(|e| e.to_string())?;
-    if provided_receipt_val != decoded_receipt_val {
-        return Err("bundle.receipt diverges from signed leaf_json_base64".to_string());
-    }
-
-    // 4. Verify rbb::mmr v3 inclusion proof against signed checkpoint root
-    let leaf_digest = blake3_256(&leaf_json);
-    let root_bytes = hex::decode(&bundle.checkpoint.payload.root_hex)
-        .map_err(|_| "invalid checkpoint root_hex".to_string())?;
-    let expected_root: [u8; 32] = root_bytes
-        .try_into()
-        .map_err(|_| "checkpoint root must be 32 bytes".to_string())?;
-    mmr::verify(
-        &leaf_digest,
-        &bundle.mmr_proof,
-        bundle.checkpoint.payload.leaf_count,
-        &expected_root,
-    )
-    .map_err(|e| format!("rbb::mmr inclusion verification failed: {e:?}"))?;
-
-    // 5. Verify zero real signatures / zero broadcasts and authorization eligibility invariants
-    if decoded_receipt.real_signatures_produced != 0 || decoded_receipt.broadcast_calls != 0 {
-        return Err(
-            "pilot invariant violated: real_signatures_produced or broadcast_calls non-zero"
-                .to_string(),
-        );
-    }
-    if decoded_receipt.policy_verdict == VERDICT_ELIGIBLE {
-        let Some(auth) = &decoded_receipt.authorization else {
-            return Err("ELEGÍVEL receipt missing authorization".to_string());
-        };
-        verify_signed_authorization(auth, auth_vk, decoded_receipt.clock_unix_seconds)
-            .map_err(|(c, d)| format!("authorization check failed: {c}: {d}"))?;
-        let Some(eval) = &decoded_receipt.evaluation else {
-            return Err("ELEGÍVEL receipt missing evaluation".to_string());
-        };
-        if auth.payload.compiled_message_sha256 != eval.compiled_message.sha256
-            || auth.payload.compiled_message_blake3 != eval.compiled_message.blake3
-        {
-            return Err("authorization message digest does not match evaluation".to_string());
-        }
-    } else if decoded_receipt.authorization.is_some() {
-        return Err(format!(
-            "non-eligible receipt ({}) illegally contains authorization",
-            decoded_receipt.policy_verdict
-        ));
-    }
-
-    Ok(())
-}
-
-/// Offline verification of Evidence #3 (post-execution on-chain confirmation receipt).
-pub fn verify_solana_swap_confirmation_receipt(
-    signed: &SignedConfirmationReceipt,
-    receipt_vk: &VerifyingKey,
-) -> Result<(), String> {
-    let raw_bytes = base64_decode_strict(&signed.receipt_json_base64)
-        .map_err(|e| format!("invalid confirmation receiptJsonBase64: {e}"))?;
-    let sig_bytes = hex::decode(&signed.signature_hex)
-        .map_err(|e| format!("invalid confirmation signature hex: {e}"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| "confirmation signature must be 64 bytes".to_string())?;
-    let sig = Signature::from_bytes(&sig_arr);
-    let mut msg = Vec::with_capacity(CONFIRMATION_DOMAIN.len() + raw_bytes.len());
-    msg.extend_from_slice(CONFIRMATION_DOMAIN);
-    msg.extend_from_slice(&raw_bytes);
-    receipt_vk
-        .verify_strict(&msg, &sig)
-        .map_err(|_| "confirmation receipt Ed25519 signature invalid".to_string())?;
-
-    let decoded: SolanaSwapConfirmationReceipt = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| format!("invalid confirmation receipt JSON: {e}"))?;
-    if decoded.schema != SWAP_CONFIRMATION_SCHEMA {
-        return Err(format!(
-            "unexpected confirmation schema: {}",
-            decoded.schema
-        ));
-    }
-    let decoded_val = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
-    let provided_val = serde_json::to_value(&signed.receipt).map_err(|e| e.to_string())?;
-    if decoded_val != provided_val {
-        return Err("confirmation receipt object does not match signed bytes".to_string());
-    }
-    Ok(())
 }
 
 fn swap_err(status: StatusCode, locale: Locale, code: &'static str, key: &str) -> HttpApiError {
@@ -2626,147 +2215,6 @@ async fn reconcile_rpc_http(
     Ok((status, Json(body)))
 }
 
-/// Strict structural validation of a server-pinned `SolanaSwapPolicy`, returning its BLAKE3 `policyDigest`.
-pub fn validate_solana_swap_policy(policy: &SolanaSwapPolicy) -> Result<String, String> {
-    if policy.policy_id.trim().is_empty() {
-        return Err("policyId must be non-empty".to_string());
-    }
-    if policy.network.trim().is_empty() {
-        return Err("network must be non-empty".to_string());
-    }
-    if let Some(g) = &policy.genesis_hash {
-        base58_decode_32(g).map_err(|e| format!("invalid genesisHash: {e}"))?;
-    }
-    for (field, val) in [
-        ("taker", &policy.taker),
-        ("takerInputTokenAccount", &policy.taker_input_token_account),
-        ("authorizedRecipient", &policy.authorized_recipient),
-        (
-            "authorizedDestinationTokenAccount",
-            &policy.authorized_destination_token_account,
-        ),
-        ("inputMint", &policy.input_mint),
-        ("outputMint", &policy.output_mint),
-    ] {
-        base58_decode_32(val).map_err(|e| format!("invalid {field}: {e}"))?;
-    }
-
-    let parse_cap = |s: &str, name: &str| -> Result<u64, String> {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("{name} must be a non-negative integer string"));
-        }
-        s.parse::<u64>()
-            .map_err(|_| format!("{name} overflows u64"))
-    };
-    let max_in = parse_cap(&policy.max_input_asset_debit, "maxInputAssetDebit")?;
-    let _max_anc = parse_cap(&policy.max_sol_ancillary_debit, "maxSolAncillaryDebit")?;
-    let _min_out = parse_cap(&policy.min_output_net_credit, "minOutputNetCredit")?;
-    let max_total = match &policy.max_total_sol_debit {
-        Some(v) => Some(parse_cap(v, "maxTotalSolDebit")?),
-        None => None,
-    };
-
-    const NATIVE_WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
-    if policy.input_mint == NATIVE_WSOL_MINT {
-        let Some(total) = max_total else {
-            return Err(
-                "maxTotalSolDebit is mandatory when inputMint is native SOL/wSOL".to_string(),
-            );
-        };
-        if total < max_in {
-            return Err(format!(
-                "maxTotalSolDebit ({total}) must be >= maxInputAssetDebit ({max_in})"
-            ));
-        }
-    }
-
-    for (kid, hex_pk) in &policy.trusted_alt_attester_keys {
-        if kid.trim().is_empty() {
-            return Err("trustedAltAttesterKeys contains an empty key id".to_string());
-        }
-        let raw = hex::decode(hex_pk.trim())
-            .map_err(|e| format!("trustedAltAttesterKeys[{kid}] invalid hex: {e}"))?;
-        let arr: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| format!("trustedAltAttesterKeys[{kid}] must be 32 bytes"))?;
-        VerifyingKey::from_bytes(&arr)
-            .map_err(|_| format!("trustedAltAttesterKeys[{kid}] invalid Ed25519 public key"))?;
-    }
-
-    for (prog_id, profile) in &policy.covered_swap_programs {
-        base58_decode_32(prog_id)
-            .map_err(|e| format!("coveredSwapPrograms key '{prog_id}' invalid base58: {e}"))?;
-        if profile.name.trim().is_empty() {
-            return Err(format!(
-                "coveredSwapPrograms[{prog_id}].name must be non-empty"
-            ));
-        }
-        let disc = hex::decode(profile.discriminator_hex.trim()).map_err(|e| {
-            format!("coveredSwapPrograms[{prog_id}].discriminatorHex invalid hex: {e}")
-        })?;
-        if disc.len() != 8 {
-            return Err(format!(
-                "coveredSwapPrograms[{prog_id}].discriminatorHex must be 8 bytes (16 hex chars)"
-            ));
-        }
-    }
-
-    if let Some(guard) = &policy.trusted_swap_guard_program {
-        base58_decode_32(&guard.program_id)
-            .map_err(|e| format!("trustedSwapGuardProgram.programId invalid base58: {e}"))?;
-        let pre = hex::decode(guard.pre_check_discriminator_hex.trim()).map_err(|e| {
-            format!("trustedSwapGuardProgram.preCheckDiscriminatorHex invalid hex: {e}")
-        })?;
-        let post = hex::decode(guard.post_check_discriminator_hex.trim()).map_err(|e| {
-            format!("trustedSwapGuardProgram.postCheckDiscriminatorHex invalid hex: {e}")
-        })?;
-        if pre.len() != 8 || post.len() != 8 {
-            return Err(
-                "trustedSwapGuardProgram preCheck/postCheck discriminators must each be 8 bytes (16 hex chars)"
-                    .to_string(),
-            );
-        }
-        if pre == post {
-            return Err(
-                "trustedSwapGuardProgram preCheck and postCheck discriminators must be distinct"
-                    .to_string(),
-            );
-        }
-        if guard.allowed_token_programs.is_empty() {
-            return Err(
-                "trustedSwapGuardProgram.allowedTokenPrograms must be non-empty".to_string(),
-            );
-        }
-        for token_prog in &guard.allowed_token_programs {
-            base58_decode_32(token_prog).map_err(|e| {
-                format!(
-                    "trustedSwapGuardProgram.allowedTokenPrograms '{token_prog}' invalid base58: {e}"
-                )
-            })?;
-            if token_prog != TOKEN_PROGRAM_ID && token_prog != TOKEN_2022_PROGRAM_ID {
-                return Err(format!(
-                    "trustedSwapGuardProgram.allowedTokenPrograms contains untrusted program '{token_prog}'"
-                ));
-            }
-        }
-        if !guard.require_taker_authority
-            || !guard.forbid_token_delegate
-            || !guard.forbid_close_authority
-        {
-            return Err(
-                "trustedSwapGuardProgram must enforce requireTakerAuthority, forbidTokenDelegate, and forbidCloseAuthority"
-                    .to_string(),
-            );
-        }
-    }
-
-    let raw = serde_json::to_vec(policy).map_err(|e| e.to_string())?;
-    let mut buf = Vec::with_capacity(21 + raw.len());
-    buf.extend_from_slice(b"ARKHE:SWAP-POLICY:v1\0");
-    buf.extend_from_slice(&raw);
-    Ok(hex::encode(blake3_256(&buf)))
-}
-
 /// Complete OpenAPI 3.1.0 specification for the Arkhe x 0x Solana Swap HTTP gateway.
 const SOLANA_SWAP_OPENAPI_SPEC: &str = include_str!("../config/solana-swap-openapi.json");
 
@@ -3947,7 +3395,9 @@ pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_verify_core::rfc9421::{base64_encode, sign_0x_http_response};
+    use arkhe_verify_core::rfc9421::{
+        base64_encode, sign_0x_http_response, HttpRequestEvidence, HttpResponseEvidence,
+    };
     use arkhe_verify_core::solana_swap::{
         base58_encode, CoveredSwapProgramProfile, Raw0xAccountMeta, Raw0xInstruction,
         TOKEN_PROGRAM_ID,
