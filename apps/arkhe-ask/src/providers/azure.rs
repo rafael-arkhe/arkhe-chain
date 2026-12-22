@@ -94,9 +94,7 @@ impl AzureOpenAiProvider {
         crate::validate_outbound_url(endpoint, true)
             .map_err(|e| format!("AZURE_OPENAI_ENDPOINT rejected: {e}"))?;
         Ok(Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
+            client: crate::build_egress_client(Duration::from_secs(30))
                 .map_err(|e| format!("http client: {e}"))?,
             endpoint: endpoint.trim_end_matches('/').to_string(),
             deployment: deployment.into(),
