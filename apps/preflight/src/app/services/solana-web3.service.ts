@@ -48,6 +48,46 @@ interface SolanaRawTxResponse {
   };
 }
 
+export type SolanaProxyErrorKind = 'http_error' | 'non_json' | 'invalid_json';
+
+export interface SolanaRpcErrorPayload {
+  code?: number;
+  message?: string;
+}
+
+export interface SolanaRpcJsonEnvelope<T = unknown> {
+  jsonrpc?: string;
+  id?: string | number | null;
+  result?: T;
+  error?: string | SolanaRpcErrorPayload;
+}
+
+export interface SolanaProxyErrorDetails {
+  status: number;
+  statusText: string;
+  contentType: string;
+  kind: SolanaProxyErrorKind;
+  summary: string;
+}
+
+export class SolanaProxyError extends Error {
+  readonly status: number;
+  readonly statusText: string;
+  readonly contentType: string;
+  readonly kind: SolanaProxyErrorKind;
+  readonly summary: string;
+
+  constructor(message: string, details: SolanaProxyErrorDetails) {
+    super(message);
+    this.name = 'SolanaProxyError';
+    this.status = details.status;
+    this.statusText = details.statusText;
+    this.contentType = details.contentType;
+    this.kind = details.kind;
+    this.summary = details.summary;
+  }
+}
+
 @Injectable({
   providedIn: 'root'
 })
