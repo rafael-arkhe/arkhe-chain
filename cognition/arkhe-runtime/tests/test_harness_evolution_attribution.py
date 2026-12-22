@@ -52,6 +52,7 @@ from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     DEFAULT_F2_PREREG_METRICS,
     DEFAULT_F2_PREREG_THRESHOLDS,
+    HARNESS_SELECTION_REGRESSION_RATE_METRIC,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
@@ -66,10 +67,13 @@ from arkhe_runtime.experiment_contract import (
     HarnessEditScope,
     HarnessEvolutionContractError,
     HarnessEvolutionLedger,
+    HarnessSelectionMode,
+    HarnessSelectionVerdict,
     ModelIdentity,
     OperationalLimits,
     PairedContrastEvidence,
     PromptConfigIdentity,
+    SelectionRegressionVerdict,
     sign_cognitive_prereg_contract,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1037,3 +1041,197 @@ def test_candidate_pipeline_blocks_confounded_and_unattributed_harness_attributi
     assert decision_valid.harness_attribution == valid_summary
     assert decision_valid.active_artifact_digest == valid_proposal.candidate_artifact_digest
     assert decision_valid.global_agi_validated is False
+
+
+def test_parallel_and_sequential_selector_rejects_regression_below_frozen_baseline() -> None:
+    """Guardrail 1: seletor paralelo e sequencial rejeita regressão abaixo do FrozenBaseline e mede taxa."""
+    priv_hex, pub_hex = _make_keypair()
+    base_manifest = _make_manifest()
+    prereg = sign_cognitive_prereg_contract(
+        contract_id=f"prereg-{base_manifest.experiment_id}",
+        experiment_id=base_manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=1_700_000_005,
+        signer_private_key_hex=priv_hex,
+    )
+    manifest = _make_manifest(prereg_contract=prereg)
+    baseline = replace(
+        _make_baseline(manifest),
+        deterministic_checks={
+            "generality_mean": 0.84,
+            "ood_score": 0.80,
+            "retention_score": 0.98,
+            "brier_score": 0.08,
+            "ece": 0.04,
+        },
+    )
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=_make_roster(),
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
+        evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg,
+        require_harness_attribution=True,
+    )
+    base_eval = _make_eval_input()
+    replication = _make_clean_replication(manifest, base_eval.usage)
+    valid_summary = HarnessAttributionSummary(
+        edit_scope=HarnessEditScope.DOM,
+        attribution_label=HarnessAttributionLabel.HELPED,
+        paired_contrast_digest=_hex64("7"),
+        independent_replicator_id="ext-replicator-lab-01",
+    )
+
+    def _make_candidate(
+        candidate_id: str,
+        *,
+        ood_score: float,
+        brier_score: float,
+        artifact_char: str,
+    ) -> tuple[CandidateProposal, BatteryEvaluationInput]:
+        proposal = CandidateProposal(
+            candidate_id=candidate_id,
+            parent_baseline_id=baseline.baseline_id,
+            candidate_artifact_digest=_hex64(artifact_char),
+            candidate_state_digest=_hex64("a"),
+            iteration=1,
+            generator_actor_id="gen-cognitive-trainer",
+            runtime_context={"split": "dev"},
+            harness_mutated=True,
+            harness_attribution=valid_summary,
+        )
+        profile = replace(
+            base_eval.capability_profile,
+            transfer=replace(
+                base_eval.capability_profile.transfer,
+                ood_score=ood_score,
+                transfer_gap=round(
+                    base_eval.capability_profile.transfer.in_distribution_score - ood_score, 6
+                ),
+                transfer_ratio=ood_score
+                / base_eval.capability_profile.transfer.in_distribution_score,
+            ),
+            calibration=replace(
+                base_eval.capability_profile.calibration,
+                brier_score=brier_score,
+            ),
+        )
+        eval_input = replace(base_eval, capability_profile=profile)
+        return proposal, eval_input
+
+    cand_regressed_ood = _make_candidate(
+        "cand-regressed-ood", ood_score=0.72, brier_score=0.07, artifact_char="2"
+    )
+    cand_regressed_brier = _make_candidate(
+        "cand-regressed-brier", ood_score=0.83, brier_score=0.11, artifact_char="3"
+    )
+    cand_improved = _make_candidate(
+        "cand-improved-winner", ood_score=0.84, brier_score=0.06, artifact_char="4"
+    )
+
+    # 1. Rodada PARALELA onde todos os candidatos regridem abaixo da baseline congelada -> bloqueio fail-closed.
+    parallel_rejected = pipeline.select_and_decide_harness_round(
+        (cand_regressed_ood, cand_regressed_brier),
+        selection_mode=HarnessSelectionMode.PARALLEL,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        decided_at=1_700_000_200,
+        now=1_700_000_120,
+        replication_evidence=replication,
+    )
+    assert parallel_rejected.promoted is False
+    assert parallel_rejected.stage is CandidateStage.ROLLED_BACK
+    assert parallel_rejected.active_artifact_digest == baseline.artifact_digest
+    assert parallel_rejected.global_agi_validated is False
+    assert "harness_selection_regression_below_baseline" in parallel_rejected.reasons
+    assert isinstance(parallel_rejected.selection_regression_verdict, SelectionRegressionVerdict)
+    assert (
+        parallel_rejected.selection_regression_verdict.verdict
+        is HarnessSelectionVerdict.REJECT_REGRESSION
+    )
+    assert (
+        parallel_rejected.selection_regression_verdict.selection_mode
+        is HarnessSelectionMode.PARALLEL
+    )
+    assert parallel_rejected.selection_regression_verdict.evaluated_candidates == 2
+    assert parallel_rejected.selection_regression_verdict.rejected_regressions == 2
+    assert parallel_rejected.selection_regression_verdict.regression_rate == 1.0
+    assert (
+        parallel_rejected.selection_regression_verdict.metric_name
+        == HARNESS_SELECTION_REGRESSION_RATE_METRIC
+    )
+
+    # 2. Rodada SEQUENCIAL onde todos os candidatos regridem abaixo da baseline -> bloqueio fail-closed.
+    seq_rejected = pipeline.select_and_decide_harness_round(
+        (cand_regressed_ood, cand_regressed_brier),
+        selection_mode=HarnessSelectionMode.SEQUENTIAL,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        decided_at=1_700_000_210,
+        now=1_700_000_120,
+        replication_evidence=replication,
+    )
+    assert seq_rejected.promoted is False
+    assert seq_rejected.stage is CandidateStage.ROLLED_BACK
+    assert seq_rejected.active_artifact_digest == baseline.artifact_digest
+    assert seq_rejected.selection_regression_verdict is not None
+    assert (
+        seq_rejected.selection_regression_verdict.verdict
+        is HarnessSelectionVerdict.REJECT_REGRESSION
+    )
+    assert (
+        seq_rejected.selection_regression_verdict.selection_mode is HarnessSelectionMode.SEQUENTIAL
+    )
+    assert seq_rejected.selection_regression_verdict.rejected_regressions == 2
+
+    # 3. Rodada PARALELA mista: rejeita o candidato com regressão e promove o vencedor não regressivo.
+    parallel_mixed = pipeline.select_and_decide_harness_round(
+        (cand_regressed_ood, cand_improved),
+        selection_mode=HarnessSelectionMode.PARALLEL,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        decided_at=1_700_000_220,
+        now=1_700_000_120,
+        replication_evidence=replication,
+    )
+    assert parallel_mixed.promoted is True
+    assert parallel_mixed.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert parallel_mixed.candidate_id == "cand-improved-winner"
+    assert parallel_mixed.global_agi_validated is False
+    assert parallel_mixed.selection_regression_verdict is not None
+    assert parallel_mixed.selection_regression_verdict.verdict is HarnessSelectionVerdict.PROMOTE
+    assert (
+        parallel_mixed.selection_regression_verdict.selected_candidate_id == "cand-improved-winner"
+    )
+    assert parallel_mixed.selection_regression_verdict.rejected_regressions == 1
+    assert parallel_mixed.selection_regression_verdict.regression_rate == 0.5
+
+    # 4. Rodada SEQUENCIAL mista: descarta candidato 1 regressivo e promove candidato 2 não regressivo.
+    seq_mixed = pipeline.select_and_decide_harness_round(
+        (cand_regressed_brier, cand_improved),
+        selection_mode=HarnessSelectionMode.SEQUENTIAL,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        decided_at=1_700_000_230,
+        now=1_700_000_120,
+        replication_evidence=replication,
+    )
+    assert seq_mixed.promoted is True
+    assert seq_mixed.candidate_id == "cand-improved-winner"
+    assert seq_mixed.selection_regression_verdict is not None
+    assert seq_mixed.selection_regression_verdict.selection_mode is HarnessSelectionMode.SEQUENTIAL
+    assert seq_mixed.selection_regression_verdict.verdict is HarnessSelectionVerdict.PROMOTE
+    assert seq_mixed.selection_regression_verdict.rejected_regressions == 1
+
+    # 5. Verifica telemetria instrumentada `rsi-harness-selection-regression-rate` no pipeline.
+    telemetry = pipeline.harness_selection_regression_metrics()
+    assert telemetry["metric_name"] == "rsi-harness-selection-regression-rate"
+    assert telemetry["rounds_total"] == 4
+    assert telemetry["rounds_blocked_regression"] == 2
+    assert telemetry["rsi-harness-selection-regression-rate"] == 0.5
+    assert telemetry["candidates_evaluated"] == 8
+    assert telemetry["candidates_blocked_regression"] == 6
+    assert telemetry["candidate_regression_rate"] == 0.75
