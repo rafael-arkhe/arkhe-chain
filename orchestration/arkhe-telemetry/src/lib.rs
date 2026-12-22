@@ -696,6 +696,22 @@ pub fn current_w3c_headers() -> Vec<(&'static str, String)> {
     headers
 }
 
+/// Aplica os cabeçalhos W3C (`traceparent` e opcionalmente `tracestate`) retornados por
+/// [`current_w3c_headers`] a um construtor ou portador de requisição HTTP, preservando
+/// cabeçalhos já definidos explicitamente quando `has_header` retornar `true`.
+pub fn apply_w3c_trace_headers<T, H, F>(mut target: T, mut has_header: H, mut set_header: F) -> T
+where
+    H: FnMut(&T, &'static str) -> bool,
+    F: FnMut(T, &'static str, String) -> T,
+{
+    for (name, value) in current_w3c_headers() {
+        if !has_header(&target, name) {
+            target = set_header(target, name, value);
+        }
+    }
+    target
+}
+
 /// Nome canônico do contador OpenTelemetry de alertas de anomalia comportamental de agentes.
 pub const ROGUE_AGENT_ALERTS_METRIC: &str = "arkhe.agent.anomaly.alerts";
 
@@ -1406,6 +1422,93 @@ mod tests {
                 .map(|(_, v)| v.as_str())
                 .expect("tracestate header must be present");
             assert_eq!(tracestate, "arkhe=telemetry-unit");
+        });
+
+        provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn apply_w3c_trace_headers_injects_active_headers_without_overwriting_explicit_ones() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer().with_tracer(provider.tracer("apply-w3c-headers-test")),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Sem span ativo: no-op.
+            let empty = apply_w3c_trace_headers(
+                HashMap::<String, String>::new(),
+                |map, key| map.keys().any(|k| k.eq_ignore_ascii_case(key)),
+                |mut map, key, value| {
+                    map.insert(key.to_string(), value);
+                    map
+                },
+            );
+            assert!(empty.is_empty());
+
+            let parent_trace_id = "0af7651916cd43dd8448eb211c80319c";
+            let mut incoming = HashMap::new();
+            incoming.insert(
+                "traceparent".to_string(),
+                format!("00-{parent_trace_id}-b7ad6b7169203331-01"),
+            );
+            incoming.insert("tracestate".to_string(), "arkhe=apply-test".to_string());
+
+            let span = tracing::info_span!("outbound.http");
+            restore_parent(&span, &incoming);
+            let _entered = span.enter();
+
+            // Sem cabeçalhos explícitos: ambos são injetados.
+            let injected = apply_w3c_trace_headers(
+                HashMap::<String, String>::new(),
+                |map, key| map.keys().any(|k| k.eq_ignore_ascii_case(key)),
+                |mut map, key, value| {
+                    map.insert(key.to_string(), value);
+                    map
+                },
+            );
+            let traceparent = injected
+                .get("traceparent")
+                .expect("traceparent deve ser injetado");
+            assert!(
+                traceparent.starts_with(&format!("00-{parent_trace_id}-")),
+                "traceparent inesperado: {traceparent}"
+            );
+            assert_eq!(
+                injected.get("tracestate").map(String::as_str),
+                Some("arkhe=apply-test")
+            );
+
+            // Com traceparent explícito: não sobrescreve traceparent, mas injeta tracestate ausente.
+            let explicit_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+            let mut prefilled = HashMap::new();
+            prefilled.insert("Traceparent".to_string(), explicit_tp.to_string());
+            let preserved = apply_w3c_trace_headers(
+                prefilled,
+                |map, key| map.keys().any(|k| k.eq_ignore_ascii_case(key)),
+                |mut map, key, value| {
+                    map.insert(key.to_string(), value);
+                    map
+                },
+            );
+            assert_eq!(
+                preserved.get("Traceparent").map(String::as_str),
+                Some(explicit_tp)
+            );
+            assert!(!preserved.contains_key("traceparent"));
+            assert_eq!(
+                preserved.get("tracestate").map(String::as_str),
+                Some("arkhe=apply-test")
+            );
         });
 
         provider.shutdown().unwrap();

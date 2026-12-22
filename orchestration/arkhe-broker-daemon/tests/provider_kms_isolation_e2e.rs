@@ -18,15 +18,16 @@ use arkhe_state::Kind as StateKind;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::Instrument;
 
 struct NoopDriver;
 impl PreemptionDriver for NoopDriver {
@@ -55,11 +56,18 @@ async fn spawn_mock_http_server(
     kms_key: SigningKey,
     expected_provider_secret: String,
     idempotency_status: String,
-) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<(String, Option<String>)>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let exec_calls_clone = exec_calls.clone();
+    let traceparents = Arc::new(Mutex::new(Vec::new()));
+    let traceparents_clone = traceparents.clone();
 
     let handle = tokio::spawn(async move {
         loop {
@@ -70,6 +78,7 @@ async fn spawn_mock_http_server(
             let expected_secret = expected_provider_secret.clone();
             let idem_status = idempotency_status.clone();
             let exec_calls = exec_calls_clone.clone();
+            let traceparents = traceparents_clone.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 32768];
                 let Ok(n) = stream.read(&mut buf).await else {
@@ -78,6 +87,16 @@ async fn spawn_mock_http_server(
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let traceparent = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("traceparent")
+                        .then(|| v.trim().to_owned())
+                });
+                traceparents
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), traceparent));
                 let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
                 let body: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
 
@@ -135,7 +154,7 @@ async fn spawn_mock_http_server(
         }
     });
 
-    (format!("http://{addr}"), exec_calls, handle)
+    (format!("http://{addr}"), exec_calls, traceparents, handle)
 }
 
 fn build_config(
@@ -222,6 +241,14 @@ fn build_config(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_closed_on_unmapped() {
+    let _ = arkhe_telemetry::init("arkhe-broker-daemon-test", "info").await;
+    let parent_trace_id = "6e0c63257de34c92bf9efcd03927272e";
+    let mut incoming_w3c = HashMap::new();
+    incoming_w3c.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+
     let dir = temp_dir("provider-kms");
     let uid = current_effective_uid().unwrap();
     let now = 1_700_000_000i64;
@@ -229,7 +256,7 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
     let kms_key = SigningKey::from_bytes(&[0x71u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
 
-    let (base_url, exec_calls, server_task) = spawn_mock_http_server(
+    let (base_url, exec_calls, traceparents, server_task) = spawn_mock_http_server(
         kms_key,
         "provider-secret-0123456789".into(),
         "completed".into(),
@@ -310,7 +337,9 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         kms_signer.clone(),
     );
 
-    let outcome = daemon.process_one(now).await.unwrap();
+    let exec_span = tracing::info_span!("test.broker_provider_and_kms");
+    arkhe_telemetry::restore_parent(&exec_span, &incoming_w3c);
+    let outcome = daemon.process_one(now).instrument(exec_span).await.unwrap();
     let ProcessOutcome::Succeeded { receipt, .. } = outcome else {
         panic!("expected Succeeded, got {outcome:?}");
     };
@@ -386,9 +415,32 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         config.state_path.clone(),
         config.max_reconcile_attempts,
     );
-    let report = reconciler.reconcile_once().await.unwrap();
+    let reconcile_span = tracing::info_span!("test.broker_reconcile_idempotency");
+    arkhe_telemetry::restore_parent(&reconcile_span, &incoming_w3c);
+    let report = reconciler
+        .reconcile_once()
+        .instrument(reconcile_span)
+        .await
+        .unwrap();
     assert_eq!(report.resolved_completed, 1);
     assert_eq!(report.escalated_manual, 0);
+
+    {
+        let recorded = traceparents.lock().unwrap();
+        for expected_path in ["/provider/execute", "/kms/sign", "/provider/idempotency"] {
+            let received_tp = recorded
+                .iter()
+                .find(|(path, _)| path == expected_path)
+                .and_then(|(_, tp)| tp.as_deref())
+                .unwrap_or_else(|| {
+                    panic!("mock HTTP em {expected_path} deve receber cabeçalho W3C traceparent")
+                });
+            assert!(
+                received_tp.starts_with(&format!("00-{parent_trace_id}-")),
+                "traceparent em {expected_path} deve preservar trace_id pai, recebido: {received_tp}"
+            );
+        }
+    }
 
     // 4. Tampered sealed qualification digest holds effect execution fail-closed.
     let mut bad_cfg = config.clone();
