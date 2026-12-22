@@ -35,10 +35,12 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), ChainError> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
+        let allow_loopback = arkhe_ask::allow_loopback_upstreams_from_env();
+        arkhe_ask::validate_outbound_url(&self.endpoint, allow_loopback)
             .map_err(|_| ChainError::RpcUnavailable)?;
+        let client =
+            arkhe_ask::build_blocking_egress_client(Duration::from_secs(10), allow_loopback, None)
+                .map_err(|_| ChainError::RpcUnavailable)?;
         let resp = client
             .post(&self.endpoint)
             .bearer_auth(&self.bearer_token)
@@ -439,8 +441,11 @@ async fn main() {
             let ots_client: Option<Arc<dyn OtsCalendarClient>> =
                 if !sealer_cfg.ots_calendars.is_empty() {
                     Some(Arc::new(
-                        HttpOtsCalendarClient::new(sealer_cfg.ots_calendars.clone())
-                            .expect("valid OpenTimestamps calendar URLs"),
+                        HttpOtsCalendarClient::new_with_policy(
+                            sealer_cfg.ots_calendars.clone(),
+                            arkhe_ask::allow_loopback_upstreams_from_env(),
+                        )
+                        .expect("valid OpenTimestamps calendar URLs"),
                     ))
                 } else {
                     None
@@ -616,7 +621,7 @@ mod tests {
             .expect("dev-header mode allows omitting external arkhe-custody");
         assert!(dev_ok.is_none());
 
-        std::env::set_var("ARKHE_CUSTODY_URL", "http://127.0.0.1:8090");
+        std::env::set_var("ARKHE_CUSTODY_URL", "https://custody.arkhe.example");
         std::env::set_var("ARKHE_CUSTODY_TOKEN", "prod-bearer-token");
         let prod_ok = load_custody_client("keycloak")
             .expect("production mode succeeds when ARKHE_CUSTODY_URL and TOKEN are set");
