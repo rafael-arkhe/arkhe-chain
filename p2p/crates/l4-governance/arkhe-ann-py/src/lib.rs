@@ -168,6 +168,12 @@ fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
         RsiVerifierError::EvalVerdictHashMismatch { .. } => {
             AnnVerificationError::new_err("[EvalVerdictHashMismatch] eval_verdict_hash_mismatch")
         }
+        RsiVerifierError::SelectionRegressionRejected {
+            candidate_id,
+            reason,
+        } => AnnVerificationError::new_err(format!(
+            "[SelectionRegressionRejected] harness_selection_regression_rejected: candidate_id={candidate_id}: {reason}"
+        )),
         RsiVerifierError::SelectionRegressionBelowBaseline { .. } => AnnVerificationError::new_err(
             "[SelectionRegressionBelowBaseline] selection_regression_below_baseline",
         ),
@@ -1229,4 +1235,60 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_acal_telemetry_ipc, m)?)?;
     m.add_function(wrap_pyfunction!(verify_acal_rsi_calibration, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_rsi_verifier::{
+        evaluate_selection_verdict, SelectionBaselineFloor, SelectionCandidateScore,
+    };
+
+    #[test]
+    fn rsi_verifier_error_to_py_maps_selection_regression_rejected_fail_closed() {
+        pyo3::prepare_freethreaded_python();
+
+        let baseline = SelectionBaselineFloor {
+            baseline_digest: Digest32::from_bytes(&[0x11; 32]).expect("digest baseline válido"),
+            min_convergence_score_bps: 8_500,
+            max_brier_score_ppm: 120_000,
+        };
+        let regressed_candidate = SelectionCandidateScore {
+            candidate_id: "cand-regressed-01".to_string(),
+            candidate_digest: Digest32::from_bytes(&[0x22; 32]).expect("digest candidato válido"),
+            convergence_score_bps: 7_200,
+            brier_score_ppm: 180_000,
+        };
+        let verifier_err = evaluate_selection_verdict(&baseline, &[regressed_candidate])
+            .expect_err("candidato regredido deve falhar fechado com SelectionRegressionRejected");
+        assert_eq!(
+            verifier_err.reason_code(),
+            "harness_selection_regression_rejected"
+        );
+        assert!(matches!(
+            verifier_err,
+            RsiVerifierError::SelectionRegressionRejected { .. }
+        ));
+
+        Python::with_gil(|py| {
+            let py_err = rsi_verifier_error_to_py(verifier_err);
+            assert!(
+                py_err.is_instance_of::<AnnVerificationError>(py),
+                "SelectionRegressionRejected deve mapear para AnnVerificationError"
+            );
+            let message = py_err.to_string();
+            assert!(
+                message.contains("[SelectionRegressionRejected]"),
+                "mensagem deve preservar tag da variante: {message}"
+            );
+            assert!(
+                message.contains("harness_selection_regression_rejected"),
+                "mensagem deve preservar reason_code estável: {message}"
+            );
+            assert!(
+                message.contains("cand-regressed-01"),
+                "mensagem deve preservar candidate_id: {message}"
+            );
+        });
+    }
 }
