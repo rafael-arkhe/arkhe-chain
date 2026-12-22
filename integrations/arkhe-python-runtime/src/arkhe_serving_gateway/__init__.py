@@ -1,6 +1,7 @@
 """Gateway FastAPI de serving (WebSocket/SSE, vLLM/Ollama, Redis/Celery e gate de citações)."""
 
 from .contracts import (
+    ALLOWED_VISION_MIME_TYPES,
     AsyncInferenceJobRequest,
     AsyncJobEnqueueResponse,
     AsyncJobQueueProtocol,
@@ -13,6 +14,8 @@ from .contracts import (
     CitationVerificationResult,
     CitationVerifierProtocol,
     EvidenceChunk,
+    GroundedDocumentResult,
+    GroundedRegion,
     JobStatus,
     QueueUnavailableError,
     ServingBackend,
@@ -21,6 +24,9 @@ from .contracts import (
     StreamEvent,
     StreamEventType,
     UpstreamServingError,
+    VisionExtractRequest,
+    VisionExtractResponse,
+    VisionPayloadError,
 )
 from .gateway import (
     ArkheAskCitationVerifier,
@@ -33,6 +39,7 @@ from .gateway import (
 )
 
 __all__ = [
+    "ALLOWED_VISION_MIME_TYPES",
     "ArkheAskCitationVerifier",
     "ArkheNativeCitationVerifier",
     "AsyncInferenceJobRequest",
@@ -48,6 +55,8 @@ __all__ = [
     "CitationVerifierProtocol",
     "EvidenceChunk",
     "GatewayConfig",
+    "GroundedDocumentResult",
+    "GroundedRegion",
     "InMemoryJobQueue",
     "JobStatus",
     "QueueUnavailableError",
@@ -59,5 +68,8 @@ __all__ = [
     "StreamEventType",
     "UpstreamInferenceProxy",
     "UpstreamServingError",
+    "VisionExtractRequest",
+    "VisionExtractResponse",
+    "VisionPayloadError",
     "create_serving_gateway_app",
 ]
