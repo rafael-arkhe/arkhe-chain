@@ -119,7 +119,10 @@
       "properties": {
         "serviceType": {
           "type": "string",
-          "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
+          "enum": ["ClusterIP"]
+        },
+        "allowUnsafeExternalExposure": {
+          "type": "boolean"
         },
         "rayStartParams": {
           "type": "object",
@@ -134,7 +137,113 @@
           "type": "array",
           "items": { "$ref": "#/definitions/toleration" }
         }
+      },
+      "if": {
+        "properties": {
+          "serviceType": {
+            "enum": ["NodePort", "LoadBalancer"]
+          }
+        },
+        "required": ["serviceType"]
+      },
+      "then": {
+        "required": ["allowUnsafeExternalExposure"],
+        "properties": {
+          "allowUnsafeExternalExposure": {
+            "const": true
+          }
+        }
       }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "defaultDeny"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "allowUnsafeDisable": {
+          "type": "boolean"
+        },
+        "defaultDeny": {
+          "type": "boolean"
+        },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowIntraRelease": {
+              "type": "boolean"
+            },
+            "authorizedNamespaceSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "authorizedPodSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "extraRules": {
+              "type": "array",
+              "items": { "type": "object" }
+            }
+          }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowIntraRelease": {
+              "type": "boolean"
+            },
+            "allowDns": {
+              "type": "boolean"
+            },
+            "dnsNamespaceSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "dnsPodSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "extraRules": {
+              "type": "array",
+              "items": { "type": "object" }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": false }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": ["allowUnsafeDisable"],
+            "properties": {
+              "allowUnsafeDisable": { "const": true }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "defaultDeny": { "const": true }
+            }
+          }
+        }
+      ]
     },
     "workerGroupSpecs": {
       "type": "array",
