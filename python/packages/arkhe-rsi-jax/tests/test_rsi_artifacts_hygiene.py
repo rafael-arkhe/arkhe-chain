@@ -476,7 +476,7 @@ def test_validate_artifact_bundle_require_lean_kernel_fail_closed_and_propagates
     monkeypatch.setattr(
         validator.rsi_evidence,
         "load_and_validate_evidence_file",
-        lambda _p: synthetic_bundle,
+        lambda _p, **_kw: synthetic_bundle,
     )
     monkeypatch.setattr(validator.agi_validators, "is_agi_library_available", lambda: True)
     calls: list[int] = []
@@ -775,7 +775,7 @@ def test_validate_rsi_artifacts_require_alignment_metrics_fails_when_missing(tmp
     monkeypatch.setattr(
         validator.rsi_evidence,
         "load_and_validate_evidence_file",
-        lambda _p: bundle_without_alignment,
+        lambda _p, **_kw: bundle_without_alignment,
     )
 
     with pytest.raises(validator.ArtifactValidationError, match="alignment_metrics obrigatório"):
