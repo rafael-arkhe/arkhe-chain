@@ -18,6 +18,11 @@ ENVOY_CONFIG = ROOT / "ops/otel/envoy.yaml"
 ENVOY_MTLS_CONFIG = ROOT / "ops/otel/envoy-mtls.yaml"
 GLOBAL_LB_TF = ROOT / "ops/multicloud/infra/modules/global-lb/main.tf"
 ROUTING_ENV_TF = ROOT / "ops/multicloud/infra/environments/routing/main.tf"
+INFRACOST_CONFIG = ROOT / "ops/multicloud/infra/infracost.yml"
+INFRA_ENVIRONMENTS_DIR = ROOT / "ops/multicloud/infra/environments"
+AWS_EKS_TF = ROOT / "ops/multicloud/infra/modules/aws-eks/main.tf"
+AZURE_AKS_TF = ROOT / "ops/multicloud/infra/modules/azure-aks/main.tf"
+EVIDENCE_STORAGE_TF = ROOT / "ops/multicloud/infra/modules/evidence-storage/main.tf"
 MULTICLOUD_ARCH_DOC = ROOT / "ops/multicloud/docs/ARCHITECTURE.md"
 CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
 CONSISTENT_HASH_SCRIPT = ROOT / "ops/multicloud/scripts/consistent_hash.py"
@@ -60,6 +65,98 @@ RUNNER_ABSENT_BINARIES = (
     "/usr/local/bin/arkhe-chain",
     "/usr/local/bin/arkhe-health-agent",
 )
+
+INFRACOST_BUDGET_SCHEMA = {
+    "type": "object",
+    "required": ["version", "projects", "finops_limits"],
+    "additionalProperties": False,
+    "properties": {
+        "version": {"type": "string", "const": "0.1"},
+        "projects": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+                "type": "object",
+                "required": ["name", "path", "finops"],
+                "additionalProperties": False,
+                "properties": {
+                    "name": {"type": "string", "minLength": 1},
+                    "path": {"type": "string", "pattern": r"^environments/[a-z0-9-]+$"},
+                    "terraform_workspace": {"type": "string", "minLength": 1},
+                    "finops": {
+                        "type": "object",
+                        "required": [
+                            "environment",
+                            "currency",
+                            "monthly_budget_usd",
+                            "alert_thresholds_percent",
+                            "notes",
+                        ],
+                        "additionalProperties": False,
+                        "properties": {
+                            "environment": {"type": "string", "minLength": 1},
+                            "currency": {"type": "string", "const": "USD"},
+                            "monthly_budget_usd": {
+                                "type": "number",
+                                "exclusiveMinimum": 0,
+                            },
+                            "alert_thresholds_percent": {
+                                "type": "array",
+                                "minItems": 1,
+                                "uniqueItems": True,
+                                "items": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 100,
+                                },
+                            },
+                            "notes": {"type": "string", "minLength": 10},
+                        },
+                    },
+                },
+            },
+        },
+        "finops_limits": {
+            "type": "object",
+            "required": ["eks_node_pool", "aks_node_pool", "storage_retention_days"],
+            "additionalProperties": False,
+            "properties": {
+                "eks_node_pool": {
+                    "type": "object",
+                    "required": ["min_size_floor", "max_size_ceiling"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "min_size_floor": {"type": "integer", "minimum": 1},
+                        "max_size_ceiling": {"type": "integer", "minimum": 1},
+                    },
+                },
+                "aks_node_pool": {
+                    "type": "object",
+                    "required": ["min_count_floor", "max_count_ceiling"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "min_count_floor": {"type": "integer", "minimum": 1},
+                        "max_count_ceiling": {"type": "integer", "minimum": 1},
+                    },
+                },
+                "storage_retention_days": {
+                    "type": "object",
+                    "required": [
+                        "evidence_default_max_days",
+                        "evidence_validation_max_days",
+                        "flow_logs_max_days",
+                    ],
+                    "additionalProperties": False,
+                    "properties": {
+                        "evidence_default_max_days": {"type": "integer", "minimum": 1},
+                        "evidence_validation_max_days": {"type": "integer", "minimum": 1},
+                        "flow_logs_max_days": {"type": "integer", "minimum": 1},
+                    },
+                },
+            },
+        },
+    },
+}
 
 
 class InfraManifestTests(unittest.TestCase):
@@ -924,6 +1021,214 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual({k: router_back.route(k) for k in keys}, before)
         with self.assertRaises(ValueError):
             mod.ConsistentHashRouter(["only-node"]).remove_node("only-node")
+
+    def test_infracost_config_covers_dev_and_routing(self):
+        # 1. Arquivo infracost.yml presente, sem CRLF e aderente ao contrato JSON Schema
+        self.assertTrue(
+            INFRACOST_CONFIG.is_file(),
+            f"Configuração Infracost ausente: {INFRACOST_CONFIG.relative_to(ROOT)}",
+        )
+        raw_infracost = INFRACOST_CONFIG.read_bytes()
+        self.assertNotIn(
+            b"\r\n",
+            raw_infracost,
+            "ops/multicloud/infra/infracost.yml não pode conter terminadores CRLF",
+        )
+        cfg = yaml.safe_load(raw_infracost.decode("utf-8"))
+        jsonschema.validate(instance=cfg, schema=INFRACOST_BUDGET_SCHEMA)
+
+        # Validação negativa fail-closed no schema de orçamento
+        with self.assertRaises(jsonschema.ValidationError):
+            invalid_budget = json.loads(json.dumps(cfg))
+            invalid_budget["projects"][0]["finops"]["monthly_budget_usd"] = 0
+            jsonschema.validate(instance=invalid_budget, schema=INFRACOST_BUDGET_SCHEMA)
+        with self.assertRaises(jsonschema.ValidationError):
+            missing_limits = json.loads(json.dumps(cfg))
+            del missing_limits["finops_limits"]
+            jsonschema.validate(instance=missing_limits, schema=INFRACOST_BUDGET_SCHEMA)
+
+        # 2. Cobertura exata de todos os roots Terraform em ops/multicloud/infra/environments/
+        discovered_roots = sorted(
+            p.name
+            for p in INFRA_ENVIRONMENTS_DIR.iterdir()
+            if p.is_dir() and (p / "main.tf").is_file()
+        )
+        self.assertTrue(
+            {"dev", "routing"}.issubset(set(discovered_roots)),
+            f"Roots Terraform esperados (dev, routing) ausentes: {discovered_roots}",
+        )
+
+        projects = cfg["projects"]
+        declared_paths = [p["path"] for p in projects]
+        declared_names = [p["name"] for p in projects]
+        self.assertEqual(
+            len(declared_paths),
+            len(set(declared_paths)),
+            f"Paths duplicados em infracost.yml: {declared_paths}",
+        )
+        self.assertEqual(
+            len(declared_names),
+            len(set(declared_names)),
+            f"Nomes de projeto duplicados em infracost.yml: {declared_names}",
+        )
+
+        expected_paths = {f"environments/{env}" for env in discovered_roots}
+        self.assertEqual(
+            set(declared_paths),
+            expected_paths,
+            f"infracost.yml deve cobrir todos os roots Terraform ({expected_paths}); obtido: {set(declared_paths)}",
+        )
+
+        for proj in projects:
+            env_dir = INFRACOST_CONFIG.parent / proj["path"]
+            self.assertTrue(
+                (env_dir / "main.tf").is_file(),
+                f"Root Terraform declarado em infracost.yml não existe: {proj['path']}",
+            )
+            finops = proj["finops"]
+            self.assertEqual(
+                f"environments/{finops['environment']}",
+                proj["path"],
+                f"finops.environment ({finops['environment']}) deve corresponder ao path ({proj['path']})",
+            )
+            thresholds = finops["alert_thresholds_percent"]
+            self.assertEqual(
+                thresholds,
+                sorted(thresholds),
+                f"alert_thresholds_percent deve estar em ordem crescente para {proj['name']}",
+            )
+
+        # 3. Guardrails estáticos de FinOps contra módulos Terraform (EKS, AKS e retenções de storage)
+        limits = cfg["finops_limits"]
+
+        # 3a. EKS node pool (min_size <= desired_size <= max_size <= max_size_ceiling)
+        eks_tf = AWS_EKS_TF.read_text(encoding="utf-8")
+        eks_ng_match = re.search(
+            r"eks_managed_node_groups\s*=\s*\{(?P<body>.*?)\n\s*\}",
+            eks_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            eks_ng_match, "Bloco eks_managed_node_groups ausente em aws-eks/main.tf"
+        )
+        eks_ng_body = eks_ng_match.group("body")
+        eks_min = int(re.search(r"min_size\s*=\s*(\d+)", eks_ng_body).group(1))
+        eks_max = int(re.search(r"max_size\s*=\s*(\d+)", eks_ng_body).group(1))
+        eks_desired = int(re.search(r"desired_size\s*=\s*(\d+)", eks_ng_body).group(1))
+        eks_floor = limits["eks_node_pool"]["min_size_floor"]
+        eks_ceiling = limits["eks_node_pool"]["max_size_ceiling"]
+        self.assertGreaterEqual(eks_min, eks_floor)
+        self.assertLessEqual(eks_min, eks_desired)
+        self.assertLessEqual(eks_desired, eks_max)
+        self.assertLessEqual(
+            eks_max,
+            eks_ceiling,
+            f"EKS max_size ({eks_max}) excede limite FinOps declarado ({eks_ceiling})",
+        )
+
+        # 3b. AKS default_node_pool (min_count <= node_count <= max_count <= max_count_ceiling)
+        aks_tf = AZURE_AKS_TF.read_text(encoding="utf-8")
+        aks_np_match = re.search(
+            r"default_node_pool\s*\{(?P<body>.*?)\n\s*\}",
+            aks_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(aks_np_match, "Bloco default_node_pool ausente em azure-aks/main.tf")
+        aks_np_body = aks_np_match.group("body")
+        aks_min = int(re.search(r"min_count\s*=\s*(\d+)", aks_np_body).group(1))
+        aks_max = int(re.search(r"max_count\s*=\s*(\d+)", aks_np_body).group(1))
+        aks_desired = int(re.search(r"node_count\s*=\s*(\d+)", aks_np_body).group(1))
+        aks_floor = limits["aks_node_pool"]["min_count_floor"]
+        aks_ceiling = limits["aks_node_pool"]["max_count_ceiling"]
+        self.assertGreaterEqual(aks_min, aks_floor)
+        self.assertLessEqual(aks_min, aks_desired)
+        self.assertLessEqual(aks_desired, aks_max)
+        self.assertLessEqual(
+            aks_max,
+            aks_ceiling,
+            f"AKS max_count ({aks_max}) excede limite FinOps declarado ({aks_ceiling})",
+        )
+
+        # 3c. Retenções de storage (evidence-storage e Flow Logs AWS/Azure)
+        storage_limits = limits["storage_retention_days"]
+        evidence_tf = EVIDENCE_STORAGE_TF.read_text(encoding="utf-8")
+        retention_var_match = re.search(
+            r'variable\s+"retention_days"\s*\{(?P<body>.*?)\n\}',
+            evidence_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            retention_var_match, 'Variável "retention_days" ausente em evidence-storage/main.tf'
+        )
+        retention_body = retention_var_match.group("body")
+        evidence_default = int(re.search(r"default\s*=\s*(\d+)", retention_body).group(1))
+        evidence_val_max = int(
+            re.search(r"var\.retention_days\s*<=\s*(\d+)", retention_body).group(1)
+        )
+        self.assertGreaterEqual(evidence_default, 1)
+        self.assertLessEqual(
+            evidence_default,
+            storage_limits["evidence_default_max_days"],
+            f"retention_days padrão ({evidence_default}) excede teto FinOps ({storage_limits['evidence_default_max_days']})",
+        )
+        self.assertLessEqual(
+            evidence_val_max,
+            storage_limits["evidence_validation_max_days"],
+            f"Teto de validação de retention_days ({evidence_val_max}) excede limite FinOps ({storage_limits['evidence_validation_max_days']})",
+        )
+
+        aws_flow_match = re.search(
+            r'resource\s+"aws_cloudwatch_log_group"\s+"vpc_flow_logs"\s*\{(?P<body>.*?)\n\}',
+            eks_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            aws_flow_match,
+            "Bloco aws_cloudwatch_log_group.vpc_flow_logs ausente em aws-eks/main.tf",
+        )
+        aws_flow_retention = int(
+            re.search(r"retention_in_days\s*=\s*(\d+)", aws_flow_match.group("body")).group(1)
+        )
+        self.assertGreaterEqual(aws_flow_retention, 1)
+        self.assertLessEqual(
+            aws_flow_retention,
+            storage_limits["flow_logs_max_days"],
+            f"Retenção CloudWatch VPC Flow Logs ({aws_flow_retention}d) excede teto FinOps ({storage_limits['flow_logs_max_days']}d)",
+        )
+
+        azure_flow_retentions = [
+            int(m.group(1))
+            for m in re.finditer(
+                r"retention_policy\s*\{[^}]*days\s*=\s*(\d+)",
+                aks_tf,
+                flags=re.DOTALL,
+            )
+        ]
+        self.assertGreaterEqual(
+            len(azure_flow_retentions),
+            2,
+            "Esperadas políticas de retenção de Flow Logs para workload_plane e data_plane em azure-aks/main.tf",
+        )
+        for days in azure_flow_retentions:
+            self.assertGreaterEqual(days, 1)
+            self.assertLessEqual(
+                days,
+                storage_limits["flow_logs_max_days"],
+                f"Retenção Azure Network Watcher Flow Logs ({days}d) excede teto FinOps ({storage_limits['flow_logs_max_days']}d)",
+            )
+
+        # 4. Passo de checagem FinOps conectado ao workflow multicloud-validate.yml
+        multicloud_wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "ops/multicloud/infra/infracost.yml",
+            multicloud_wf,
+            "multicloud-validate.yml deve verificar ops/multicloud/infra/infracost.yml",
+        )
+        self.assertIn(
+            "test_infracost_config_covers_dev_and_routing",
+            multicloud_wf,
+            "multicloud-validate.yml deve executar test_infracost_config_covers_dev_and_routing",
+        )
 
 
 if __name__ == "__main__":
