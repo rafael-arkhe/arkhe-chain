@@ -58,11 +58,20 @@ spec:
           env:
             - name: RUST_LOG
               value: "info,arkhe_provenance_mcp=info"
-            - name: DATABASE_URL
+            - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
                   name: arkhe-postgres-app
-                  key: uri
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-postgres-app
+                  key: password
+            - name: DATABASE_URL
+              value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@arkhe-postgres-pooler-rw.arkhe-verify-cloud.svc.cluster.local:6432/arkhe?sslmode=require"
+            - name: ARKHE_PG_TRANSACTION_POOLING
+              value: "true"
             - name: ARKHE_OIDC_CONFIG
               value: /etc/arkhe/oidc-config.json
             - name: ARKHE_KMS_KEYRING

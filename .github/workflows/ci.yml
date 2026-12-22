@@ -38,6 +38,7 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
           toolchain: "1.100.1"
+          cache-key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           enable-sccache: "true"
       - name: Enforce -D unused-must-use for arkhe-runtime and arkhe-agent ACAL results
         env:
@@ -75,6 +76,7 @@ jobs:
           toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
+          cache-key: cargo-${{ runner.os }}-rust-1.100.1-wasm32-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           enable-sccache: "true"
       - name: Install pinned Binaryen (wasm-opt) for CosmWasm VM tests
         env:
@@ -89,6 +91,11 @@ jobs:
           "/tmp/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
       - name: Install Python cognition runtime dependencies via unified uv workspace
         run: |
           python -m pip install --no-cache-dir "uv>=0.6,<1.0"
@@ -199,6 +206,7 @@ jobs:
       - run: python scripts/record_gate.py broker-predicates -- cargo test --locked -p arkhe-kernel --features sqlite-broker --test formal_predicates --test broker_durable --test action_broker
       - run: python scripts/record_gate.py activation-durable -- cargo test --locked -p arkhe-kernel --features sqlite-activation --test activation_i5b --test end_to_end_cycle -- --nocapture
       - run: python scripts/record_gate.py governed-gateway-http -- cargo test --locked -p arkhe-runtime --features sqlite-activation --test governed_gateway_http --test c1_contestation --test c2_contestation_blocking --test c3_correction_supersession --test c5_resolution_and_resumption -- --nocapture
+      - run: python scripts/record_gate.py governance-duckdb-backend -- cargo test --locked -p arkhe-governance --features duckdb-backend
       - run: python scripts/record_gate.py rag-eval-gate -- cargo test --locked -p arkhe-ask --test rag_eval_gate
       - run: python scripts/record_gate.py cargo-test -- cargo test --workspace --locked
       - run: python scripts/record_gate.py work-vectors -- python scripts/generate_work_vectors.py --check
@@ -233,11 +241,20 @@ jobs:
           toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
           tools: wasm-pack
+          cache-key: cargo-${{ runner.os }}-rust-1.100.1-wasm32-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           enable-sccache: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: pnpm }
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Cache site npm packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-node-24-${{ hashFiles('site/package-lock.json') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Cache compiled WASM verifier artifacts
@@ -247,7 +264,7 @@ jobs:
           path: |
             verification/crates/arkhe-verify-wasm/pkg
             apps/arkhe-intra/public/verifier
-          key: wasm-verifier-${{ runner.os }}-${{ hashFiles('verification/crates/arkhe-verify-wasm/**', 'verification/crates/arkhe-verify-core/**', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: wasm-verifier-${{ runner.os }}-rust-1.100.1-${{ hashFiles('verification/crates/arkhe-verify-wasm/**', 'verification/crates/arkhe-verify-core/**', 'Cargo.lock', 'rust-toolchain.toml') }}
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
       - run: python scripts/record_gate.py wasm -- pnpm ensure:wasm
       - name: Share built Node WASM package with downstream jobs
@@ -304,7 +321,10 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: pnpm }
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Restore built Node WASM verifier package
@@ -371,6 +391,7 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           workspaces: integration/arkhe-p2p
+          cache-key: cargo-${{ runner.os }}-rust-1.100.1-p2p-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           enable-sccache: "true"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
@@ -409,6 +430,8 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - run: python scripts/record_gate.py pix-format -- cargo fmt -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm -- --check
@@ -437,6 +460,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
@@ -478,15 +503,14 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.gate != 'architecture'
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: Cache uv packages
         if: matrix.gate == 'conformance'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/uv
-          key: ${{ runner.os }}-uv-cognition-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-cognition-
-            ${{ runner.os }}-uv-
+          key: uv-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
       - name: Install Python cognition runtime dependencies via unified uv workspace
         if: matrix.gate == 'conformance'
         run: |
@@ -644,6 +668,7 @@ jobs:
         with:
           workspaces: .adversarial-harness-tools
           shared-key: adversarial-harness-ae5c14f1
+          key: cargo-${{ runner.os }}-rust-1.100.1-adversarial-${{ hashFiles('.adversarial-harness-tools/Cargo.lock') }}
       - name: Run deterministic offline adversarial harness
         run: |
           set -euo pipefail
@@ -717,6 +742,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
       - name: Run deterministic behavioral red-team PR suite
@@ -750,7 +777,10 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: pnpm }
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
       - name: Verify root pnpm-lock.yaml is in sync with workspace manifests
         run: pnpm install --frozen-lockfile --lockfile-only
       - name: Install @arkhe/i18n-kit dependencies
@@ -812,6 +842,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -926,6 +958,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -1012,6 +1046,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -1124,7 +1160,7 @@ jobs:
       - name: Audit GitHub Actions workflow permissions
         run: python3 scripts/check_workflow_permissions.py
       - name: Run workflow permissions audit unit tests
-        run: python3 -m unittest scripts/tests/test_check_workflow_permissions.py scripts/tests/test_ci_aggregator_guard.py -v
+        run: python3 -m unittest scripts/tests/test_check_workflow_permissions.py scripts/tests/test_ci_aggregator_guard.py scripts/tests/test_ci_cache_isolation.py -v
 
   pnpm-lockfile-guard:
     name: pnpm Lockfile Sync Guard
@@ -1143,6 +1179,7 @@ jobs:
         with:
           node-version: "24"
           cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
       - name: Verify pnpm-lock.yaml matches workspace manifests
         run: pnpm install --frozen-lockfile --lockfile-only --ignore-scripts
 

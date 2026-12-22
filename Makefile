@@ -84,6 +84,7 @@ check-contracts:
 	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
+	node --test apps/arkhe-intra/tests/observability.test.mjs
 
 fmt:
 	cargo fmt --all --check

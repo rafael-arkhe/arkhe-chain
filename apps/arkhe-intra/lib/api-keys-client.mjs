@@ -16,7 +16,62 @@
  * @property {string} keyPrefix
  * @property {string[]} scopes
  * @property {ApiKeyStatus} status
+ *
+ * @typedef {ReturnType<typeof setTimeout>} TimerHandle
+ *
+ * @typedef {Object} TimerHandleRef
+ * @property {TimerHandle | null} current
+ *
+ * @typedef {Object} TimerScheduler
+ * @property {(callback: () => void, delayMs: number) => TimerHandle} schedule
+ * @property {(handle: TimerHandle) => void} cancel
  */
+
+/** @type {Readonly<TimerScheduler>} */
+const DEFAULT_TIMER_SCHEDULER = Object.freeze({
+  schedule: (callback, delayMs) => setTimeout(callback, delayMs),
+  cancel: handle => clearTimeout(handle),
+});
+
+/**
+ * Cancela um timer pendente armazenado em uma ref mutável e zera a referência.
+ * @param {TimerHandleRef} timerRef
+ * @param {Pick<TimerScheduler, 'cancel'>} [scheduler]
+ * @returns {boolean} `true` quando havia um timer pendente cancelado.
+ */
+export function clearResettableTimer(timerRef, scheduler = DEFAULT_TIMER_SCHEDULER) {
+  if (timerRef.current == null) return false;
+  const activeHandle = timerRef.current;
+  timerRef.current = null;
+  scheduler.cancel(activeHandle);
+  return true;
+}
+
+/**
+ * Agenda um timer cancelável em `timerRef`, cancelando qualquer execução anterior pendente
+ * via `clearTimeout` antes de reagendar e limpando a referência quando o callback dispara.
+ * @param {TimerHandleRef} timerRef
+ * @param {() => void} onTimeout
+ * @param {number} delayMs
+ * @param {TimerScheduler} [scheduler]
+ * @returns {TimerHandle}
+ */
+export function scheduleResettableTimer(
+  timerRef,
+  onTimeout,
+  delayMs,
+  scheduler = DEFAULT_TIMER_SCHEDULER,
+) {
+  clearResettableTimer(timerRef, scheduler);
+  const handle = scheduler.schedule(() => {
+    if (timerRef.current === handle) {
+      timerRef.current = null;
+    }
+    onTimeout();
+  }, delayMs);
+  timerRef.current = handle;
+  return handle;
+}
 
 /** @type {Readonly<ApiKeyFilterState>} */
 export const DEFAULT_API_KEY_FILTERS = Object.freeze({

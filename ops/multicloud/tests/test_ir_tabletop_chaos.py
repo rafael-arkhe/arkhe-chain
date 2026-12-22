@@ -746,6 +746,113 @@ def test_tabletop_mitre_atlas_tenant_alerts_quarantine_dry_run() -> None:
         )
 
 
+def test_tabletop_indicator_removal_triggers_quarantine() -> None:
+    """Cenário tabletop PB-IR-06: ArkheSocIndicatorRemovalDetected aciona quarentena e forense."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    assert "ArkheSocIndicatorRemovalDetected" in soc_rules, (
+        "Alerta obrigatório `ArkheSocIndicatorRemovalDetected` ausente em soc-security-rules.yml."
+    )
+    rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    assert rule["severity"] == "critical"
+    assert rule["category"] == "defense_evasion"
+
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-witness-7f8a9b6c5-d4e3f",
+        starts_at="2026-12-22T11:00:10Z",
+    )
+
+    # 1. Dry-run Kubernetes: aplica NetworkPolicy deny-all + label de quarentena sem deletar pod
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb06-dryrun-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-indicator-removal.json"
+        bundle_dir = tmp_path / "bundle-pb06-dryrun"
+        alert_file.write_text(json.dumps(webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "dry-run",
+            "--output-dir",
+            str(bundle_dir),
+            "--detected-at",
+            "2026-12-22T11:00:00Z",
+            "--contained-at",
+            "2026-12-22T11:00:35Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-06 dry-run: {proc.stderr}\n{proc.stdout}"
+        )
+
+        for filename in (*ir.REQUIRED_BUNDLE_FILES, ir.SHA256SUMS_FILENAME):
+            assert (bundle_dir / filename).is_file(), f"Arquivo ausente no bundle: {filename}"
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["label_patch"]["metadata"]["labels"][ir.QUARANTINE_LABEL_KEY] == "true"
+        netpol = plan["network_policy"]
+        assert netpol["kind"] == "NetworkPolicy"
+        assert netpol["metadata"]["namespace"] == "arkhe-prod"
+        assert netpol["spec"]["policyTypes"] == ["Ingress", "Egress"]
+        assert netpol["spec"]["ingress"] == []
+        assert netpol["spec"]["egress"] == []
+        for cmd in plan["commands"]:
+            assert "kubectl delete pod" not in " ".join(cmd).lower()
+
+        timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+        assert timeline["mttd_seconds"] == 10.0
+        assert timeline["mttr_containment_seconds"] == 25.0
+        assert timeline["playbook_mttr_ceiling_seconds"] == 300.0
+        assert timeline["within_mttr_sla"] is True
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # 2. Modo runtime: aciona contenção fail-closed TRACE L4 -> L5 (emergency.halt=true)
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb06-runtime-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-indicator-removal-runtime.json"
+        bundle_dir = tmp_path / "bundle-pb06-runtime"
+        state_dir = tmp_path / "runtime-state"
+        alert_file.write_text(json.dumps(webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "runtime",
+            "--output-dir",
+            str(bundle_dir),
+            "--runtime-state-dir",
+            str(state_dir),
+            "--detected-at",
+            "2026-12-22T11:00:00Z",
+            "--contained-at",
+            "2026-12-22T11:00:25Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-06 runtime: {proc.stderr}\n{proc.stdout}"
+        )
+
+        props = (state_dir / "arkhe-chain.properties").read_text(encoding="utf-8")
+        assert "emergency.halt=true" in props
+
+        revocations = json.loads(
+            (state_dir / "session-revocations.json").read_text(encoding="utf-8")
+        )
+        assert revocations["fail_closed"] is True
+        assert revocations["alertname"] == "ArkheSocIndicatorRemovalDetected"
+        assert revocations["action"] == "revoke_all_active_sessions"
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
     """Extrai regras de alerta de ``soc-security-rules.yml`` usando apenas stdlib."""
     text = path.read_text(encoding="utf-8")
@@ -1199,6 +1306,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
     def test_tabletop_mitre_atlas_tenant_alerts_quarantine_dry_run(self) -> None:
         """Cenários tabletop MITRE ATLAS orientados a tenant_id (dry-run, apply e fail-closed)."""
         test_tabletop_mitre_atlas_tenant_alerts_quarantine_dry_run()
+
+    def test_tabletop_indicator_removal_triggers_quarantine(self) -> None:
+        """Cenário tabletop PB-IR-06 (Indicator Removal) aciona quarentena e forense."""
+        test_tabletop_indicator_removal_triggers_quarantine()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""

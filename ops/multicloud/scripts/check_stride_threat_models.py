@@ -33,11 +33,48 @@ ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_VERSION = "1.0"
 STRIDE_SYMBOL_NOT_FOUND = "STRIDE_SYMBOL_NOT_FOUND"
 STRIDE_EXTERNAL_REF_NOT_FOUND = "STRIDE_EXTERNAL_REF_NOT_FOUND"
+STRIDE_REQUIRED_SURFACE_MISSING = "STRIDE_REQUIRED_SURFACE_MISSING"
+STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING = "STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING"
 
 REQUIRED_THREAT_MODELS: tuple[str, ...] = (
     "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
 )
+
+# Contrato canônico de superfícies Ring 0–6 e agênticas obrigatórias em `arkhe-chain`.
+# Cada âncora deve constar em `threats[*].mitigation_ref` do threat model correspondente
+# e existir fisicamente no repositório (caminho + `::simbolo`).
+REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
+    "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::EgressDlpScanner",
+        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::_TenantQuotaGuard",
+        "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
+        "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
+    ),
+    "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
+        "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
+        "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
+        "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
+        "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
+        "ops/multicloud/policies/terraform.rego::has_forbidden_cidr",
+    ),
+}
+
+# Contrato canônico de superfícies cross-repo obrigatórias em `rafael-arkhe/quadratic-agi`.
+# A presença em `external_refs` é sempre exigida em modo fail-closed; quando `--quadratic-agi-root`
+# é informado, cada caminho e `::simbolo` também é validado fisicamente no checkout externo.
+REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
+    "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+        "quadratic-agi/packages/agi-core/src/agi_core/browser_dom.py::BrowserDomTool",
+        "quadratic-agi/packages/agi-core/src/agi_core/code_interpreter.py::LandlockCodeInterpreter",
+        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::CodeInterpreterLimits",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop.rs::DesktopAction",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop_mcp.rs::DesktopSandboxPolicy",
+        "quadratic-agi/packages/agi-core/src/agi_core/runtime_client.py::VisionGatewayClient",
+        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::GovernanceMandate",
+    ),
+    "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (),
+}
 
 REQUIRED_STRIDE_CATEGORIES: tuple[str, ...] = (
     "Spoofing",
@@ -258,6 +295,7 @@ def audit_stride_threat_model(
 
     seen_ids: set[str] = set()
     covered_categories: set[str] = set()
+    declared_mitigation_refs: set[str] = set()
     valid_categories = set(REQUIRED_STRIDE_CATEGORIES)
 
     for idx, threat in enumerate(threats):
@@ -347,6 +385,8 @@ def audit_stride_threat_model(
                 )
                 continue
             for ref in refs:
+                if ref_field == "mitigation_ref":
+                    declared_mitigation_refs.add(ref)
                 ok, reason, error_code = _validate_repo_ref(ref, repo_root)
                 if not ok:
                     findings.append(
@@ -357,7 +397,21 @@ def audit_stride_threat_model(
                         )
                     )
 
-    if quadratic_agi_root is not None and "external_refs" in payload:
+    for required_anchor in REQUIRED_SURFACE_ANCHORS.get(rel_doc, ()):
+        if required_anchor not in declared_mitigation_refs:
+            findings.append(
+                Finding(
+                    code=STRIDE_REQUIRED_SURFACE_MISSING,
+                    path=rel_doc,
+                    message=(
+                        f"Superfície obrigatória ausente em `threats[*].mitigation_ref` de "
+                        f"`{rel_doc}`: `{required_anchor}`."
+                    ),
+                )
+            )
+
+    declared_external_refs: set[str] = set()
+    if "external_refs" in payload:
         raw_ext = payload.get("external_refs")
         if raw_ext != []:
             ext_refs = _normalize_ref_list(raw_ext)
@@ -370,19 +424,34 @@ def audit_stride_threat_model(
                     )
                 )
             else:
-                for ext_ref in ext_refs:
-                    if not ext_ref.startswith("quadratic-agi/"):
-                        continue
-                    inner_ref = ext_ref[len("quadratic-agi/") :]
-                    ok, reason, error_code = _validate_repo_ref(inner_ref, quadratic_agi_root)
-                    if not ok:
-                        findings.append(
-                            Finding(
-                                code=error_code or STRIDE_EXTERNAL_REF_NOT_FOUND,
-                                path=rel_doc,
-                                message=f"external_refs (`{ext_ref}`): {reason}",
+                declared_external_refs.update(ext_refs)
+                if quadratic_agi_root is not None:
+                    for ext_ref in ext_refs:
+                        if not ext_ref.startswith("quadratic-agi/"):
+                            continue
+                        inner_ref = ext_ref[len("quadratic-agi/") :]
+                        ok, reason, error_code = _validate_repo_ref(inner_ref, quadratic_agi_root)
+                        if not ok:
+                            findings.append(
+                                Finding(
+                                    code=error_code or STRIDE_EXTERNAL_REF_NOT_FOUND,
+                                    path=rel_doc,
+                                    message=f"external_refs (`{ext_ref}`): {reason}",
+                                )
                             )
-                        )
+
+    for required_ext_anchor in REQUIRED_EXTERNAL_SURFACE_ANCHORS.get(rel_doc, ()):
+        if required_ext_anchor not in declared_external_refs:
+            findings.append(
+                Finding(
+                    code=STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING,
+                    path=rel_doc,
+                    message=(
+                        f"Superfície cross-repo obrigatória ausente em `external_refs` de "
+                        f"`{rel_doc}`: `{required_ext_anchor}`."
+                    ),
+                )
+            )
 
     for category in REQUIRED_STRIDE_CATEGORIES:
         if category not in covered_categories:

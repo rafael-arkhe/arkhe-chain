@@ -353,6 +353,139 @@ def test_breaking_field_tag_change_rejected() -> None:
     )
 
 
+def test_eval_harness_contract_matches_across_repos() -> None:
+    """Valida paridade fail-closed do contrato de harness único OOD entre arkhe-chain e quadratic-agi/manifesto federado."""
+    rule = contract.HarnessContractParity()
+    canonical_manifest = rule.canonical_manifest_payload()
+    harness_rel = contract.CANONICAL_OOD_HARNESS_CONTRACT_RELPATH
+
+    # 1. Repositório real arkhe-chain deve conter manifesto canônico alinhado ao código-fonte e ao digest.
+    real_errors, real_report = rule.verify(REPO_ROOT)
+    assert real_errors == [], (
+        f"esperava paridade válida no repositório canônico arkhe-chain, obtido erros: {real_errors}"
+    )
+    assert real_report["status"] == "ok"
+    assert real_report["schema_version"] == contract.HARNESS_CONTRACT_SCHEMA_VERSION
+    assert real_report["harness_code_hash"] == canonical_manifest["harness_code_hash"]
+    assert real_report["contract_digest"] == canonical_manifest["contract_digest"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        workspace = Path(tmp)
+        chain_dir = workspace / "arkhe-chain"
+        shas = _init_chain_fixture(chain_dir, with_git_history=True)
+        arkhe_dir, quadratic_dir = _write_consumer_repos(
+            workspace,
+            arkhe_rev=shas["canonical"],
+            integration_tests_rev=shas["canonical"],
+            jules_daemon_rev=shas["canonical"],
+        )
+
+        # Instala o manifesto canônico em arkhe-chain e quadratic-agi + código-fonte real do harness.
+        _write_file(
+            chain_dir,
+            harness_rel,
+            json.dumps(canonical_manifest, indent=2, sort_keys=True) + "\n",
+        )
+        shutil.copy2(
+            REPO_ROOT / contract.CANONICAL_OOD_HARNESS_SOURCE_RELPATH,
+            _write_file(chain_dir, contract.CANONICAL_OOD_HARNESS_SOURCE_RELPATH, ""),
+        )
+        peer_manifest_path = _write_file(
+            quadratic_dir,
+            harness_rel,
+            json.dumps(canonical_manifest, indent=2, sort_keys=True) + "\n",
+        )
+
+        # 2. Execução CLI completa com contratos idênticos entre arkhe-chain e quadratic-agi deve passar.
+        rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+        assert rc == 0, f"esperava sucesso na paridade cross-repo, obtido rc={rc}, stderr={stderr}"
+        payload = json.loads(stdout)
+        assert payload["status"] == "ok"
+        parity_report = payload["harness_contract_parity"]
+        assert parity_report["status"] == "ok"
+        assert parity_report["parity_mode"] == "cross_repo"
+        assert parity_report["contract_digest"] == canonical_manifest["contract_digest"]
+        assert parity_report["harness_code_hash"] == canonical_manifest["harness_code_hash"]
+
+        # 3. Divergência de schema_version em quadratic-agi deve falhar em modo fail-closed.
+        divergent_schema = dict(canonical_manifest)
+        divergent_schema["schema_version"] = "arkhe.f3.unified-ood-harness.v999"
+        divergent_schema["contract_digest"] = rule.compute_contract_digest(divergent_schema)
+        peer_manifest_path.write_text(json.dumps(divergent_schema, indent=2), encoding="utf-8")
+        rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+        assert rc == 1, "divergência de schema_version entre repositórios deve falhar fail-closed"
+        assert "schema_version" in stderr, stderr
+
+        # 4. Omissão de campo obrigatório em required_record_fields deve falhar em modo fail-closed.
+        missing_record_field = dict(canonical_manifest)
+        missing_record_field["required_record_fields"] = [
+            field
+            for field in contract.REQUIRED_OOD_HARNESS_RECORD_FIELDS
+            if field != "execution_digest"
+        ]
+        missing_record_field["contract_digest"] = rule.compute_contract_digest(missing_record_field)
+        peer_manifest_path.write_text(json.dumps(missing_record_field, indent=2), encoding="utf-8")
+        rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+        assert rc == 1, "omissão de campo obrigatório em required_record_fields deve falhar"
+        assert "execution_digest" in stderr or "required_record_fields" in stderr, stderr
+
+        # 5. Digest adulterado em manifesto federado explícito (--harness-manifest) deve falhar.
+        peer_manifest_path.write_text(json.dumps(canonical_manifest, indent=2), encoding="utf-8")
+        tampered_manifest = dict(canonical_manifest)
+        tampered_manifest["contract_digest"] = "0" * 64
+        federated_manifest = workspace / "federated-harness-manifest.json"
+        federated_manifest.write_text(json.dumps(tampered_manifest, indent=2), encoding="utf-8")
+        rc, _stdout, stderr = _run_main(
+            [
+                str(arkhe_dir),
+                str(chain_dir),
+                str(quadratic_dir),
+                "--harness-manifest",
+                str(federated_manifest),
+            ]
+        )
+        assert rc == 1, "contract_digest adulterado em manifesto federado deve falhar fail-closed"
+        assert "contract_digest" in stderr, stderr
+
+        # 6. Habilitar plugins por domínio no peer deve falhar em modo fail-closed.
+        plugins_enabled = dict(canonical_manifest)
+        plugins_enabled["domain_specific_plugins_allowed"] = True
+        plugins_enabled["contract_digest"] = rule.compute_contract_digest(plugins_enabled)
+        peer_manifest_path.write_text(json.dumps(plugins_enabled, indent=2), encoding="utf-8")
+        rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+        assert rc == 1, "domain_specific_plugins_allowed=true deve falhar fail-closed"
+        assert "domain_specific_plugins_allowed" in stderr, stderr
+
+        # 7. Modo standalone --check-harness-parity deve passar quando restaurado e falhar se ausente.
+        peer_manifest_path.write_text(json.dumps(canonical_manifest, indent=2), encoding="utf-8")
+        rc, stdout, stderr = _run_main(
+            [
+                "--check-harness-parity",
+                "--chain-dir",
+                str(chain_dir),
+                "--quadratic-agi-dir",
+                str(quadratic_dir),
+            ]
+        )
+        assert rc == 0, (
+            f"esperava sucesso em --check-harness-parity, obtido rc={rc}, stderr={stderr}"
+        )
+        standalone_payload = json.loads(stdout)
+        assert standalone_payload["status"] == "ok"
+        assert standalone_payload["contract_digest"] == canonical_manifest["contract_digest"]
+
+        (chain_dir / harness_rel).unlink()
+        rc, _stdout, stderr = _run_main(
+            [
+                "--check-harness-parity",
+                "--chain-dir",
+                str(chain_dir),
+            ]
+        )
+        assert rc == 1, "ausência do manifesto canônico em --check-harness-parity deve falhar"
+        assert harness_rel in stderr, stderr
+
+
 class VerifyFederationContractTest(unittest.TestCase):
     def test_ood_hold_state_enum_consistent_across_federation(self) -> None:
         test_ood_hold_state_enum_consistent_across_federation()
@@ -362,6 +495,9 @@ class VerifyFederationContractTest(unittest.TestCase):
 
     def test_breaking_field_tag_change_rejected(self) -> None:
         test_breaking_field_tag_change_rejected()
+
+    def test_eval_harness_contract_matches_across_repos(self) -> None:
+        test_eval_harness_contract_matches_across_repos()
 
     def test_cli_check_breaking_git_ref_and_buf_yaml(self) -> None:
         buf_yaml = REPO_ROOT / contract.CANONICAL_BUF_YAML_RELPATH
