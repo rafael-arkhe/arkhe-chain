@@ -99,7 +99,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
                 [attr.y1]="edge.y1"
                 [attr.x2]="edge.x2"
                 [attr.y2]="edge.y2"
-                stroke="#334155"
+                stroke="var(--border-control)"
                 stroke-width="2" />
             }
             <!-- Render nodes -->
@@ -107,15 +107,15 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
               <g [attr.transform]="'translate(' + node.x + ',' + node.y + ')'">
                 <circle
                   r="14"
-                  [attr.fill]="node.isTargetLeaf ? '#06b6d4' : node.isPeak ? '#6366f1' : '#1e293b'"
-                  [attr.stroke]="node.isTargetLeaf ? '#67e8f9' : node.isPeak ? '#a5b4fc' : '#475569'"
+                  [attr.fill]="node.isTargetLeaf ? 'var(--brand)' : node.isPeak ? 'var(--skill)' : 'var(--control)'"
+                  [attr.stroke]="node.isTargetLeaf ? 'var(--brand-strong)' : node.isPeak ? 'var(--skill)' : 'var(--border-control)'"
                   stroke-width="2" />
                 <text
                   text-anchor="middle"
                   dy="4"
                   font-size="9"
                   font-family="monospace"
-                  [attr.fill]="node.isTargetLeaf ? '#090d16' : '#f8fafc'"
+                  [attr.fill]="node.isTargetLeaf ? 'var(--on-brand)' : 'var(--text-primary)'"
                   font-weight="bold">
                   {{ node.label.slice(0, 5) }}
                 </text>
