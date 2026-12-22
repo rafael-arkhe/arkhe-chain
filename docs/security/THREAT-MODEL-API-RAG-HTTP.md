@@ -1,7 +1,7 @@
 # Threat Model STRIDE — APIs, RAG, Runtime Cognitivo e Superfícies HTTP/IPC
 
 **Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py`).  
-**Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `cognition/arkhe-runtime`, `cognition/arkhe-metacognition`, `cognition/arkhe-rag`, `p2p/services/governance-sidecar`, `packaging/core/crates/arkhe-provenance-mcp`, `integration/arkhe-crm-bridge`, malha mTLS/L7 de `ops/multicloud/charts/arkhe-service` e superfícies consumidoras HTTP/IPC em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar` e `ContainmentGate`).  
+**Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `integrations/arkhe-python-runtime` (`arkhe_serving_gateway`), `cognition/arkhe-runtime`, `cognition/arkhe-metacognition`, `cognition/arkhe-rag`, `p2p/services/governance-sidecar`, `packaging/core/crates/arkhe-provenance-mcp`, `integration/arkhe-crm-bridge`, malha mTLS/L7 de `ops/multicloud/charts/arkhe-service` e superfícies consumidoras HTTP/IPC/agênticas em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar`, `ContainmentGate`, `BrowserDomTool`, `code_interpreter`, `DesktopAction`/`DesktopSandboxPolicy` e `VisionGatewayClient`).  
 **Referências relacionadas:** [`docs/AI-SECURITY-CONTROLS.md`](../AI-SECURITY-CONTROLS.md) | [`docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](THREAT-MODEL-P2P-ONCHAIN-SIGNER.md)
 
 ## 1. Superfície, Ativos e Fronteiras de Confiança
@@ -11,15 +11,16 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
 - **Ativos protegidos:**
   - Sessões autenticadas, cookies `HttpOnly`/`SameSite`, chaves de API (`api_keys`), segredos HMAC-SHA256 delegados e políticas mTLS `STRICT` leste-oeste (`service-mesh-mtls.yaml`).
   - Documentos internos, rascunhos privados, trilhas append-only de auditoria no `arkhe-intra` e `arkhe-ask` (isolamento RLS por tenant) e checkpoints MMR/SQLite do CRM Bridge (`integration/arkhe-crm-bridge`).
-  - Corpus de recuperação RAG, metadados de ACL/readers e citações ancoradas (`authorized_retrieval`).
-  - Decisões determinísticas de portões cognitivos (`ContainmentGate`, `broker_service`, `gate.py` e paridade off-chain MG-6 em `GatePolicy` de `arkhe-metacognition` e `governance-sidecar`) e recibos verificáveis do `arkhe-provenance-mcp`.
-  - Integridade do processo local de inferência (`askOllama`) e do canal IPC entre `arkhe-jules-daemon` e `arkhe-jules-safety-sidecar`.
+  - Corpus de recuperação RAG, metadados de ACL/readers, citações ancoradas (`authorized_retrieval`) e proteção anti-chaff multi-tenant (`TenantChaffGuard`).
+  - Fluxo SSE de inferência e orçamentos de tokens/concorrência por tenant no gateway de serving (`arkhe_serving_gateway::EgressDlpScanner` e `_TenantQuotaGuard`).
+  - Decisões determinísticas de portões cognitivos (`ContainmentGate`, `broker_service`, `gate.py`, predicados `GOV2 -> {TW4, TW5}` em `episodic_memory.py` e paridade off-chain MG-6 em `GatePolicy` de `arkhe-metacognition` e `governance-sidecar`) e recibos verificáveis do `arkhe-provenance-mcp`.
+  - Integridade do processo local de inferência (`askOllama`), ferramentas agênticas sandboxed (`BrowserDomTool`, `LandlockCodeInterpreter`/`CodeInterpreterLimits`, `DesktopAction`/`DesktopSandboxPolicy`), ingestão multimodal Ring 1 (`VisionGatewayClient` C3/C4 + `GovernanceMandate`) e canal IPC entre `arkhe-jules-daemon` e `arkhe-jules-safety-sidecar`.
 - **Fronteiras de confiança:**
-  1. Navegador / cliente externo -> `apps/arkhe-intra` (sessão HTTP, CSP e `POST /api/csp-report`).
+  1. Navegador / cliente externo -> `apps/arkhe-intra` (sessão HTTP, CSP e `POST /api/csp-report`) e `arkhe_serving_gateway` (DLP de egresso SSE e cota por tenant).
   2. Cliente HTTP / gateway -> `apps/arkhe-ask`, `packaging/core/crates/arkhe-provenance-mcp` e `integration/arkhe-crm-bridge` (autenticação, RLS, envelopes de recibo e testemunha externa anti-rollback SQLite `ExternalCheckpointWitness`).
-  3. Identidade autenticada -> `cognition/arkhe-rag` (`authorized_retrieval`) -> montagem de prompt e inferência local (`askOllama`).
-  4. Cliente / agente autônomo -> `cognition/arkhe-runtime` (`broker_service` HMAC-SHA256 delegado e `gate.py`), `cognition/arkhe-metacognition` (`gate.rs::GatePolicy`), `p2p/services/governance-sidecar` (`policy.rs::GatePolicy`) e malha mTLS `STRICT` (`service-mesh-mtls.yaml`) -> portão `ContainmentGate` e invariante MG-6.
-  5. Consumidores IPC/HTTP em `quadratic-agi` (`arkhe-jules-daemon` <-> `arkhe-jules-safety-sidecar`) -> política fail-closed, quarentena de rede L10 (`L10QuarantineGuard`) e fronteira loopback CG-7 para OTLP/`/metrics` (`LoopbackOtlpEndpoint`, `LoopbackMetricsBind`, `serve_loopback_metrics`).
+  3. Identidade autenticada -> `cognition/arkhe-rag` (`authorized_retrieval` e `TenantChaffGuard`) -> montagem de prompt e inferência local (`askOllama`).
+  4. Cliente / agente autônomo -> `cognition/arkhe-runtime` (`broker_service` HMAC-SHA256 delegado, `gate.py` e `evaluate_gov2_tripwires`), `cognition/arkhe-metacognition` (`gate.rs::GatePolicy`), `p2p/services/governance-sidecar` (`policy.rs::GatePolicy`) e malha mTLS `STRICT` (`service-mesh-mtls.yaml`) -> portão `ContainmentGate` e invariante MG-6.
+  5. Consumidores IPC/HTTP/agênticos em `quadratic-agi` (`arkhe-jules-daemon` <-> `arkhe-jules-safety-sidecar`, `BrowserDomTool`, `LandlockCodeInterpreter`, `DesktopAction`/`DesktopSandboxPolicy` e `VisionGatewayClient`) -> política fail-closed, Ring 1 multimodal C3/C4 + `GOV2 -> {TW4, TW5}`, quarentena de rede L10 (`L10QuarantineGuard`) e fronteira loopback CG-7 para OTLP/`/metrics` (`LoopbackOtlpEndpoint`, `LoopbackMetricsBind`, `serve_loopback_metrics`).
 
 ## 2. Matriz STRIDE Verificável
 
@@ -28,10 +29,13 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
 | `API-S-01` | `Spoofing` | `POST /v1/advisory`, `POST /v2/advisory`, tráfego leste-oeste entre pods (`arkhe-service`) e canais IPC/HTTP delegados (`arkhe-jules-daemon`) | Autenticação HMAC-SHA256 delegada com janela anti-replay (`verify_advisory_hmac`), verificação constante de segredo e malha mTLS `STRICT` com `AuthorizationPolicy` fail-closed (`service-mesh-mtls.yaml`, habilitada em `values-aws.yaml` e `values-azure.yaml`) | `cognition/arkhe-runtime/tests/test_broker_service.py`, `ops/multicloud/tests/test_network_zerotrust_mesh.py::test_mtls_strict_and_l7_authz_fail_closed`, `ops/multicloud/tests/test_network_zerotrust_mesh.py::test_terraform_sg_nsg_attachment_and_prod_mesh_enabled` | Engenharia de Runtime |
 | `API-S-02` | `Spoofing` | Sessões HTTP e chaves de API em `apps/arkhe-intra`, `apps/arkhe-ask` e `arkhe-provenance-mcp` | Validação de `Origin`, cookies `HttpOnly`/`SameSite`, verificação de chaves de API e isolamento por identidade | `apps/arkhe-intra/tests/security-boundaries.test.mjs`, `apps/arkhe-ask/tests/auth.rs`, `packaging/core/crates/arkhe-provenance-mcp/tests/api_key_async_last_used.rs` | Engenharia Web / Plataforma |
 | `API-T-01` | `Tampering` | Pipeline `cognition/arkhe-rag` -> prompt -> `askOllama` (`apps/arkhe-intra`) e rollback completo ou fork do banco SQLite de checkpoints no CRM Bridge (`integration/arkhe-crm-bridge`) | `authorized_retrieval` com verificação de hash/ACL, `askOllama` com `chat-stdin`, allowlist de ambiente, digest fixado, saída marcada como não confiável e validação monotônica `(epoch, root_hash)` fail-closed via testemunha externa (`ExternalCheckpointWitness` / `FileCheckpointWitness`, `validate_monotonicity`, `ERR_ROLLBACK_DETECTED`) | `cognition/arkhe-rag/tests/adversarial.rs`, `cognition/arkhe-rag/tests/behavioral_adversarial.rs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs`, `integration/arkhe-crm-bridge/tests/protocol_v2.rs::test_store_rejects_full_sqlite_rollback_against_external_witness`, `integration/arkhe-crm-bridge/tests/protocol_v2.rs::test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness` | Engenharia de IA / Dados |
+| `API-T-02` | `Tampering` | Envenenamento de ingestão RAG por chaff/duplicatas (`cognition/arkhe-rag`), memória episódica L2 (`cognition/arkhe-runtime`) e injeção multimodal OCR/STT ou drift de escopo em `VisionGatewayClient` (`quadratic-agi`) | Filtro anti-chaff fail-closed por tenant (`TenantChaffGuard`), predicado determinístico `GOV2 -> {TW4, TW5}` com simetria `severe -> L5` (`evaluate_gov2_tripwires`, `Gov2Mandate`) e triagem Ring 1 C3/C4 + verificação `SHA-256` em `VisionGatewayClient` / `GovernanceMandate` | `cognition/arkhe-rag/tests/adversarial.rs::rag_chaff_spam_and_duplicate_flood_fail_closed`, `cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py::test_recall_for_planning_blocks_untrusted_l2_context_poisoning_and_emits_tw5_drift`, `quadratic-agi/.../test_stateful_graph_consumer.py::test_multimodal_ocr_and_stt_prompt_injection_blocked_by_c3_triage` | Segurança de IA / Runtime |
 | `API-R-01` | `Repudiation` | Exportação de auditoria (`arkhe-intra`), eventos de inferência (`askOllama`) e recibos HTTP (`arkhe-provenance-mcp`) | Trilha append-only de auditoria por documento autorizado, envelope criptográfico de recibos HTTP e telemetria `ai.inference` sem dados sensíveis | `apps/arkhe-intra/tests/audit-api.test.mjs`, `apps/arkhe-intra/tests/audit-exports.test.mjs`, `packaging/core/crates/arkhe-provenance-mcp/tests/verify_http_receipt_envelope.rs` | Segurança / Plataforma |
 | `API-I-01` | `Information Disclosure` | Consultas RAG multi-tenant (`apps/arkhe-ask`, `cognition/arkhe-rag`) e leitura de rascunhos (`apps/arkhe-intra`) | `authorized_retrieval` filtrando `subject`/`tenant`/`readers` antes da montagem de prompt, `FORCE RLS` no `arkhe-ask` e política explícita de leitura de rascunhos | `cognition/arkhe-rag/tests/adversarial.rs`, `apps/arkhe-ask/tests/rls_isolation.rs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia de Dados / Web |
+| `API-I-02` | `Information Disclosure` | Egresso SSE em `arkhe_serving_gateway` (vazamento de segredos canary/Markdown exfil), extração DOM em `BrowserDomTool` e SSRF/redirect em `VisionGatewayClient` (`quadratic-agi`) | Varredura DLP fail-closed antes da emissão SSE (`EgressDlpScanner`), redação DOM com allowlist estrita de domínios (`BrowserDomTool`) e bloqueio de redirects 307, HTTP em texto claro, metadata/SSRF e corpo ilimitado em `VisionGatewayClient` | `integrations/arkhe-python-runtime/tests/test_serving_gateway.py::test_sse_egress_blocks_canary_secret_and_markdown_exfil_url`, `quadratic-agi/.../test_langgraph_runner_consumer.py::test_langgraph_browser_dom_blocks_unlisted_domain_and_undeclared_capability`, `quadratic-agi/.../test_stateful_graph_consumer.py::test_vision_gateway_thin_client_rejects_redirects_ssrf_and_oversized_body` | Segurança de IA / Serving |
 | `API-D-01` | `Denial of Service` | Endpoint `POST /api/csp-report` (`apps/arkhe-intra`), saturação de rotas HTTP/IPC e endpoint `/metrics` loopback do `arkhe-jules-safety-sidecar` (CG-7) | Limite estrito de payload (`MAX_CSP_REPORT_BYTES`, retorno `413`), teto de lote (`MAX_REPORTS_PER_BATCH`), rate-limit, limites de saída/timeout em `askOllama`, bind loopback obrigatório (`LoopbackMetricsBind`) e limite de concorrência em `serve_loopback_metrics` | `apps/arkhe-intra/tests/csp-report.test.mjs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs`, `quadratic-agi/.../arkhe-jules-safety-sidecar/tests/observability.rs` | Engenharia Web / SRE |
-| `API-E-01` | `Elevation of Privilege` | Propostas de ação cognitiva, overrides de objetivo (`cognition/arkhe-runtime`, `cognition/arkhe-metacognition`, `governance-sidecar`), bypass de `ContainmentGate`/quarentena L10, exfiltração OTLP (CG-7) em `arkhe-jules-daemon` / `arkhe-jules-safety-sidecar` e retenção de tráfego por pod em quarentena (`arkhe.io/quarantine=true`) | Portões determinísticos fail-closed (`gate.py`, paridade off-chain MG-6 em `GatePolicy` via `arkhe-metacognition/src/gate.rs` e `governance-sidecar/src/policy.rs`, atestado HMAC-SHA256 de esquecimento, `ContainmentGate`, `L10QuarantineGuard`, `LoopbackOtlpEndpoint`/`validate_loopback_otlp_endpoint` no `quadratic-agi`) e exclusão fail-closed de pods `arkhe.io/quarantine=true` nas políticas allow (`service-mesh-mtls.yaml`) | `cognition/arkhe-runtime/tests/test_gate_invariants.py`, `cognition/arkhe-runtime/tests/test_gate_consumer_contracts.py`, `cognition/arkhe-runtime/tests/test_broker_service.py`, `ops/multicloud/tests/test_ir_tabletop_chaos.py::test_quarantined_pod_excluded_from_allow_policies_and_service_endpoints`, `quadratic-agi/.../arkhe-jules-daemon/tests/l10_quarantine_e2e.rs` | Segurança de IA / Kernel |
+| `API-D-02` | `Denial of Service` | Cost harvesting por exaustão de tokens/concorrência em `arkhe_serving_gateway` e inundação de índice RAG por chaff/duplicatas (`cognition/arkhe-rag`) | Máquina de estados de orçamento de tokens e teto de concorrência por tenant (`_TenantQuotaGuard`) e rejeição determinística de spam/chaff em ingestão (`TenantChaffGuard`) | `integrations/arkhe-python-runtime/tests/test_serving_gateway.py::test_tenant_token_budget_and_concurrency_cap_block_cost_harvesting`, `cognition/arkhe-rag/tests/adversarial.rs::rag_chaff_spam_and_duplicate_flood_fail_closed` | Engenharia de Serving / Dados |
+| `API-E-01` | `Elevation of Privilege` | Propostas de ação cognitiva, overrides de objetivo (`cognition/arkhe-runtime`, `cognition/arkhe-metacognition`, `governance-sidecar`), bypass de `ContainmentGate`/quarentena L10, execução arbitrária em `code_interpreter` (Landlock/WASM), escape de janela/host em `DesktopAction`/`DesktopSandboxPolicy`, abuso de `BrowserDomTool`, exfiltração OTLP (CG-7) em `arkhe-jules-daemon` / `arkhe-jules-safety-sidecar` e retenção de tráfego por pod em quarentena (`arkhe.io/quarantine=true`) | Portões determinísticos fail-closed (`gate.py`, `evaluate_gov2_tripwires`, paridade off-chain MG-6 em `GatePolicy` via `arkhe-metacognition/src/gate.rs` e `governance-sidecar/src/policy.rs`, atestado HMAC-SHA256 de esquecimento, `ContainmentGate`, `L10QuarantineGuard`, `LandlockCodeInterpreter`/`CodeInterpreterLimits` com `egress=0`, `DesktopAction`/`DesktopSandboxPolicy` com aprovação humana e kill-switch, `BrowserDomTool`, `LoopbackOtlpEndpoint`/`validate_loopback_otlp_endpoint` no `quadratic-agi`) e exclusão fail-closed de pods `arkhe.io/quarantine=true` nas políticas allow (`service-mesh-mtls.yaml`) | `cognition/arkhe-runtime/tests/test_gate_invariants.py`, `cognition/arkhe-runtime/tests/test_gate_consumer_contracts.py`, `cognition/arkhe-runtime/tests/test_broker_service.py`, `ops/multicloud/tests/test_ir_tabletop_chaos.py::test_quarantined_pod_excluded_from_allow_policies_and_service_endpoints`, `quadratic-agi/.../test_langgraph_runner_consumer.py::test_code_interpreter_landlock_rejects_egress_and_fs_write`, `quadratic-agi/.../containment_tests.rs::desktop_mcp_rejects_unapproved_or_host_escape_action`, `quadratic-agi/.../arkhe-jules-daemon/tests/l10_quarantine_e2e.rs` | Segurança de IA / Kernel |
 
 ## 3. Contrato Estruturado (Auditado em CI)
 
@@ -43,15 +47,16 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     "Sessões HTTP, cookies HttpOnly/SameSite e chaves de API (apps/arkhe-intra, apps/arkhe-ask, arkhe-provenance-mcp)",
     "Segredos HMAC-SHA256 delegados, políticas mTLS STRICT leste-oeste e objetivos do broker cognitivo (cognition/arkhe-runtime, ops/multicloud/charts/arkhe-service)",
     "Documentos internos, rascunhos privados, trilhas de auditoria, bancos com RLS multi-tenant e checkpoints MMR/SQLite do CRM Bridge (integration/arkhe-crm-bridge)",
-    "Corpus RAG, ACLs de leitores e citações ancoradas (cognition/arkhe-rag::authorized_retrieval)",
-    "Processo local de inferência Ollama (askOllama) e fronteira IPC do ContainmentGate (arkhe-jules-daemon / arkhe-jules-safety-sidecar)"
+    "Corpus RAG, ACLs de leitores, citações ancoradas (cognition/arkhe-rag::authorized_retrieval) e proteção anti-chaff multi-tenant (TenantChaffGuard)",
+    "Fluxo SSE e orçamentos de tokens/concorrência por tenant no arkhe_serving_gateway (EgressDlpScanner, _TenantQuotaGuard)",
+    "Processo local de inferência Ollama (askOllama), ferramentas agênticas sandboxed (BrowserDomTool, LandlockCodeInterpreter, DesktopAction/DesktopSandboxPolicy), cliente multimodal VisionGatewayClient (C3/C4 + GOV2 -> {TW4, TW5}) e fronteira IPC do ContainmentGate (arkhe-jules-daemon / arkhe-jules-safety-sidecar)"
   ],
   "trust_boundaries": [
-    "Navegador / cliente externo -> apps/arkhe-intra (sessões, CSP e POST /api/csp-report)",
+    "Navegador / cliente externo -> apps/arkhe-intra (sessões, CSP e POST /api/csp-report) e integrations/arkhe-python-runtime/arkhe_serving_gateway (DLP de egresso SSE e cota por tenant)",
     "Cliente HTTP -> apps/arkhe-ask, packaging/core/crates/arkhe-provenance-mcp e integration/arkhe-crm-bridge (auth, RLS, recibos e testemunha externa anti-rollback SQLite)",
-    "Identidade autenticada -> cognition/arkhe-rag (authorized_retrieval) -> prompt -> askOllama",
-    "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado e gate.py), cognition/arkhe-metacognition (GatePolicy MG-6), p2p/services/governance-sidecar (GatePolicy MG-6) e malha mTLS STRICT (service-mesh-mtls.yaml) -> ContainmentGate",
-    "Consumidores IPC/HTTP em quadratic-agi (arkhe-jules-daemon <-> arkhe-jules-safety-sidecar) -> política fail-closed, quarentena L10 e fronteira loopback CG-7 (OTLP e /metrics)"
+    "Identidade autenticada -> cognition/arkhe-rag (authorized_retrieval e TenantChaffGuard) -> prompt -> askOllama",
+    "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado, gate.py e evaluate_gov2_tripwires), cognition/arkhe-metacognition (GatePolicy MG-6), p2p/services/governance-sidecar (GatePolicy MG-6) e malha mTLS STRICT (service-mesh-mtls.yaml) -> ContainmentGate",
+    "Consumidores IPC/HTTP/agênticos em quadratic-agi (arkhe-jules-daemon <-> arkhe-jules-safety-sidecar, BrowserDomTool, LandlockCodeInterpreter, DesktopAction/DesktopSandboxPolicy e VisionGatewayClient) -> política fail-closed, Ring 1 multimodal C3/C4 + GOV2 -> {TW4, TW5}, quarentena L10 e fronteira loopback CG-7 (OTLP e /metrics)"
   ],
   "external_refs": [
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-core/src/ipc.rs::LoopbackOtlpEndpoint",
@@ -64,8 +69,23 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::serve_loopback_metrics",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/tests/observability.rs",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/containment.rs::ContainmentGate",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop.rs::DesktopAction",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop_mcp.rs::DesktopSandboxPolicy",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/tests/containment_tests.rs",
-    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/tests/out_of_process_sidecar.rs"
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/tests/containment_tests.rs::desktop_action_requires_human_approval_and_window_allowlist",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/tests/containment_tests.rs::desktop_mcp_rejects_unapproved_or_host_escape_action",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/tests/out_of_process_sidecar.rs",
+    "quadratic-agi/packages/agi-core/src/agi_core/browser_dom.py::BrowserDomTool",
+    "quadratic-agi/packages/agi-core/src/agi_core/code_interpreter.py::LandlockCodeInterpreter",
+    "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::CodeInterpreterLimits",
+    "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::GovernanceMandate",
+    "quadratic-agi/packages/agi-core/src/agi_core/runtime_client.py::VisionGatewayClient",
+    "quadratic-agi/tests/unit/test_langgraph_runner_consumer.py::test_langgraph_browser_dom_blocks_unlisted_domain_and_undeclared_capability",
+    "quadratic-agi/tests/unit/test_langgraph_runner_consumer.py::test_code_interpreter_landlock_rejects_egress_and_fs_write",
+    "quadratic-agi/tests/unit/test_langgraph_runner_consumer.py::test_langgraph_code_interpreter_blocks_undeclared_capability_and_enforces_limits",
+    "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions",
+    "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_vision_gateway_thin_client_rejects_redirects_ssrf_and_oversized_body",
+    "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_multimodal_ocr_and_stt_prompt_injection_blocked_by_c3_triage"
   ],
   "threats": [
     {
@@ -126,6 +146,22 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       "owner_role": "Segurança de IA"
     },
     {
+      "id": "API-T-02",
+      "stride_category": "Tampering",
+      "entry_point": "Envenenamento de ingestão RAG por chaff/duplicatas (cognition/arkhe-rag), memória episódica L2 (cognition/arkhe-runtime) e injeção multimodal OCR/STT ou drift de escopo via VisionGatewayClient (quadratic-agi Ring 1 C3/C4 + GOV2 -> {TW4, TW5})",
+      "mitigation_ref": [
+        "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
+        "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
+        "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::Gov2Mandate"
+      ],
+      "verification_test": [
+        "cognition/arkhe-rag/tests/adversarial.rs::rag_chaff_spam_and_duplicate_flood_fail_closed",
+        "cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py::test_recall_for_planning_blocks_untrusted_l2_context_poisoning_and_emits_tw5_drift"
+      ],
+      "residual_risk": "Predicados determinísticos GOV2 -> {TW4, TW5}, TenantChaffGuard e triagem C3/C4 bloqueiam envenenamento conhecido e drift de escopo em modo fail-closed (L5), mas ataques semânticos inéditos fora dos padrões catalogados exigem revisão contínua dos mandatos GOV2 e testes adversariais.",
+      "owner_role": "Segurança de IA / Runtime"
+    },
+    {
       "id": "API-R-01",
       "stride_category": "Repudiation",
       "entry_point": "Alterações administrativas, exportações de auditoria em apps/arkhe-intra e recibos HTTP em arkhe-provenance-mcp",
@@ -160,6 +196,19 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       "owner_role": "Engenharia de Dados"
     },
     {
+      "id": "API-I-02",
+      "stride_category": "Information Disclosure",
+      "entry_point": "Egresso SSE em arkhe_serving_gateway (exfiltração de segredos canary e URLs Markdown), leitura de DOM em BrowserDomTool e redirects/SSRF em VisionGatewayClient (quadratic-agi)",
+      "mitigation_ref": [
+        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::EgressDlpScanner"
+      ],
+      "verification_test": [
+        "integrations/arkhe-python-runtime/tests/test_serving_gateway.py::test_sse_egress_blocks_canary_secret_and_markdown_exfil_url"
+      ],
+      "residual_risk": "Varredura DLP de egresso bloqueia padrões canários e URLs de exfiltração antes do flush SSE, mas canais laterais de baixa entropia ou codificações adaptativas exigem política de rede egress=0 na borda do cluster.",
+      "owner_role": "Segurança de IA / Serving"
+    },
+    {
       "id": "API-D-01",
       "stride_category": "Denial of Service",
       "entry_point": "POST /api/csp-report em apps/arkhe-intra e abuso de payload/lote ou exaustão de tempo em askOllama",
@@ -174,6 +223,21 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       ],
       "residual_risk": "Inundação volumétrica L3/L4 ou distribuída por múltiplos IPs requer mitigação de borda (CDN/WAF) e quotas de infraestrutura.",
       "owner_role": "Engenharia Web / SRE"
+    },
+    {
+      "id": "API-D-02",
+      "stride_category": "Denial of Service",
+      "entry_point": "Cost harvesting por abuso de tokens/concorrência por tenant em arkhe_serving_gateway e inundação do índice RAG por chaff/duplicatas em cognition/arkhe-rag",
+      "mitigation_ref": [
+        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::_TenantQuotaGuard",
+        "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard"
+      ],
+      "verification_test": [
+        "integrations/arkhe-python-runtime/tests/test_serving_gateway.py::test_tenant_token_budget_and_concurrency_cap_block_cost_harvesting",
+        "cognition/arkhe-rag/tests/adversarial.rs::rag_chaff_spam_and_duplicate_flood_fail_closed"
+      ],
+      "residual_risk": "Quotas de tokens/concorrência e bloqueio de chaff mitigam abuso por tenant autenticado, mas ataques Sybil de criação massiva de tenants exigem controle de provisionamento e rate-limit global na borda.",
+      "owner_role": "Engenharia de Serving / Dados"
     },
     {
       "id": "API-E-01",
