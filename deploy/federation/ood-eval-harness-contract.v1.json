@@ -1,0 +1,19 @@
+{
+  "contract_digest": "19903472cb6f656b485fb4c8d7ad5573b70e054f252523096e7be1da5cb2bc0d",
+  "domain_specific_plugins_allowed": false,
+  "harness_code_hash": "29115588b060c8f7760a91f6abffa2b514083b57e1c1846dc9f650275f4b7de7",
+  "protocol_version": "arkhe.f3.cognitive-runtime-integration.v1",
+  "required_record_fields": [
+    "contract_version",
+    "runner_id",
+    "harness_code_hash",
+    "domains_evaluated",
+    "domain_harness_hashes",
+    "plugins_enabled",
+    "domain_scaffolding_overrides",
+    "execution_digest"
+  ],
+  "runner_id": "arkhe-unified-ood-harness-v1",
+  "schema_version": "arkhe.f3.unified-ood-harness.v1",
+  "shared_across_domains": true
+}
