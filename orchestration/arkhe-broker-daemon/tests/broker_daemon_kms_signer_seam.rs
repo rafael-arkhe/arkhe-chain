@@ -20,15 +20,16 @@ use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::Instrument;
 
 struct NoopDriver;
 
@@ -74,15 +75,18 @@ async fn spawn_mock_kms_server(
     String,
     Arc<AtomicUsize>,
     Arc<AtomicBool>,
+    Arc<Mutex<Vec<Option<String>>>>,
     tokio::task::JoinHandle<()>,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let sign_calls = Arc::new(AtomicUsize::new(0));
     let corrupt_signature = Arc::new(AtomicBool::new(false));
+    let traceparents = Arc::new(Mutex::new(Vec::new()));
 
     let calls_clone = sign_calls.clone();
     let corrupt_clone = corrupt_signature.clone();
+    let traceparents_clone = traceparents.clone();
 
     let handle = tokio::spawn(async move {
         loop {
@@ -92,6 +96,7 @@ async fn spawn_mock_kms_server(
             let kms_key = kms_key.clone();
             let calls = calls_clone.clone();
             let corrupt = corrupt_clone.clone();
+            let traceparents = traceparents_clone.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 32768];
                 let Ok(n) = stream.read(&mut buf).await else {
@@ -100,12 +105,19 @@ async fn spawn_mock_kms_server(
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let traceparent = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("traceparent")
+                        .then(|| v.trim().to_string())
+                });
                 let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
                 let body: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
 
                 let (status, resp_body) = match path {
                     "/kms/sign" => {
                         calls.fetch_add(1, Ordering::SeqCst);
+                        traceparents.lock().unwrap().push(traceparent);
                         let payload_hex = body["payload_hex"].as_str().unwrap_or("");
                         let payload = hex::decode(payload_hex).unwrap_or_default();
                         let mut sig_bytes = kms_key.sign(&payload).to_bytes();
@@ -133,6 +145,7 @@ async fn spawn_mock_kms_server(
         format!("http://{addr}/kms/sign"),
         sign_calls,
         corrupt_signature,
+        traceparents,
         handle,
     )
 }
@@ -228,6 +241,13 @@ fn verify_receipt_strict(receipt: &SignedBrokerReceipt, expected_pk: &[u8; 32]) 
 
 #[tokio::test(flavor = "current_thread")]
 async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-broker-kms-seam-test", "info").await;
+        })
+        .await;
+
     let dir = temp_dir("kms-seam");
     let uid = current_effective_uid().unwrap();
     let now = 1_700_000_100i64;
@@ -235,7 +255,7 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
     let kms_key = SigningKey::from_bytes(&[0x81u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
 
-    let (endpoint_url, sign_calls, corrupt_signature, server_task) =
+    let (endpoint_url, sign_calls, corrupt_signature, traceparents, server_task) =
         spawn_mock_kms_server(kms_key).await;
 
     let kms_cfg = KmsSignerConfig {
@@ -266,16 +286,36 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
         payload: json!({"direct": true}),
         admission_digest: Digest32([3u8; 32]),
     };
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    let kms_span = tracing::info_span!("test.kms_signer.direct_receipt");
+    arkhe_telemetry::restore_parent(&kms_span, &incoming_trace);
+
     let direct_receipt = SignedBrokerReceipt::sign(
         &direct_job,
         b"direct-provider-receipt",
         now,
         kms_signer.as_ref(),
     )
+    .instrument(kms_span)
     .await
     .expect("KMS receipt signing must succeed");
     verify_receipt_strict(&direct_receipt, &kms_pk);
     assert_eq!(sign_calls.load(Ordering::SeqCst), 1);
+    {
+        let recorded = traceparents.lock().unwrap();
+        let received_tp = recorded[0]
+            .as_deref()
+            .expect("servidor mock de KMS deve receber cabeçalho W3C traceparent");
+        assert!(
+            received_tp.starts_with(&format!("00-{parent_trace_id}-")),
+            "traceparent no KMS deve preservar o trace_id pai, obtido: {received_tp}"
+        );
+    }
 
     // 2. End-to-end BrokerDaemon seam with KMS signer over loopback HTTP.
     let config = build_config(&dir, &qual_signer, uid, now, kms_cfg);
@@ -365,7 +405,7 @@ async fn ephemeral_agent_token_rejects_expired_replayed_or_out_of_scope_tool() {
     let now = 1_700_000_500i64;
     let kms_key = SigningKey::from_bytes(&[0x92u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
-    let (endpoint_url, sign_calls, corrupt_signature, server_task) =
+    let (endpoint_url, sign_calls, corrupt_signature, _traceparents, server_task) =
         spawn_mock_kms_server(kms_key).await;
 
     let kms_cfg = KmsSignerConfig {

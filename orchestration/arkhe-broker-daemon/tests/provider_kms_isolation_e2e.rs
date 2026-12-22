@@ -18,15 +18,16 @@ use arkhe_state::Kind as StateKind;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::Instrument;
 
 struct NoopDriver;
 impl PreemptionDriver for NoopDriver {
@@ -55,11 +56,18 @@ async fn spawn_mock_http_server(
     kms_key: SigningKey,
     expected_provider_secret: String,
     idempotency_status: String,
-) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<(String, Option<String>)>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let exec_calls_clone = exec_calls.clone();
+    let traceparents = Arc::new(Mutex::new(Vec::new()));
+    let traceparents_clone = traceparents.clone();
 
     let handle = tokio::spawn(async move {
         loop {
@@ -70,6 +78,7 @@ async fn spawn_mock_http_server(
             let expected_secret = expected_provider_secret.clone();
             let idem_status = idempotency_status.clone();
             let exec_calls = exec_calls_clone.clone();
+            let traceparents = traceparents_clone.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 32768];
                 let Ok(n) = stream.read(&mut buf).await else {
@@ -78,6 +87,16 @@ async fn spawn_mock_http_server(
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let traceparent = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("traceparent")
+                        .then(|| v.trim().to_string())
+                });
+                traceparents
+                    .lock()
+                    .unwrap()
+                    .push((path.to_string(), traceparent));
                 let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
                 let body: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
 
@@ -135,7 +154,7 @@ async fn spawn_mock_http_server(
         }
     });
 
-    (format!("http://{addr}"), exec_calls, handle)
+    (format!("http://{addr}"), exec_calls, traceparents, handle)
 }
 
 fn build_config(
@@ -222,6 +241,13 @@ fn build_config(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_closed_on_unmapped() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-broker-daemon-test", "info").await;
+        })
+        .await;
+
     let dir = temp_dir("provider-kms");
     let uid = current_effective_uid().unwrap();
     let now = 1_700_000_000i64;
@@ -229,7 +255,7 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
     let kms_key = SigningKey::from_bytes(&[0x71u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
 
-    let (base_url, exec_calls, server_task) = spawn_mock_http_server(
+    let (base_url, exec_calls, traceparents, server_task) = spawn_mock_http_server(
         kms_key,
         "provider-secret-0123456789".into(),
         "completed".into(),
@@ -310,7 +336,20 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         kms_signer.clone(),
     );
 
-    let outcome = daemon.process_one(now).await.unwrap();
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    let broker_span = tracing::info_span!("test.broker_daemon.provider_and_kms");
+    arkhe_telemetry::restore_parent(&broker_span, &incoming_trace);
+
+    let outcome = daemon
+        .process_one(now)
+        .instrument(broker_span.clone())
+        .await
+        .unwrap();
     let ProcessOutcome::Succeeded { receipt, .. } = outcome else {
         panic!("expected Succeeded, got {outcome:?}");
     };
@@ -321,6 +360,33 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
     let sig = Signature::from_slice(&sig_bytes).unwrap();
     vk.verify_strict(&receipt.signing_bytes(), &sig)
         .expect("KMS-signed broker receipt must verify strictly");
+
+    // Direct idempotency probe under the active span must also propagate W3C traceparent.
+    let direct_idem = registry
+        .query_idempotency("agent-prod", op_id, "publish", "prod-api")
+        .instrument(broker_span)
+        .await
+        .unwrap();
+    assert!(matches!(
+        direct_idem,
+        ProviderQueryOutcome::ConfirmedCompleted { .. }
+    ));
+    {
+        let observed = traceparents.lock().unwrap();
+        for expected_path in ["/provider/execute", "/kms/sign", "/provider/idempotency"] {
+            let received_tp = observed
+                .iter()
+                .find(|(path, _)| path == expected_path)
+                .and_then(|(_, tp)| tp.as_deref())
+                .unwrap_or_else(|| {
+                    panic!("endpoint {expected_path} deve receber cabeçalho W3C traceparent")
+                });
+            assert!(
+                received_tp.starts_with(&format!("00-{parent_trace_id}-")),
+                "traceparent em {expected_path} deve preservar o trace_id pai, obtido: {received_tp}"
+            );
+        }
+    }
 
     // 2. Unmapped action/scope fails closed on both execute and query_idempotency.
     let unmapped_job = LeasedBrokerJob {
