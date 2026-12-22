@@ -46,6 +46,11 @@ variable "caa_issuers" {
     error_message = "caa_issuers deve conter ao menos um emissor não vazio."
   }
 }
+variable "enable_dnssec" {
+  type        = bool
+  default     = true
+  description = "Quando true, ativa DNSSEC Anycast na zona Cloudflare."
+}
 variable "enable_cdn_cache_rules" {
   type        = bool
   default     = true
@@ -127,6 +132,7 @@ module "routing" {
   steering_policy             = var.steering_policy
   enable_caa_records          = var.enable_caa_records
   caa_issuers                 = var.caa_issuers
+  enable_dnssec               = var.enable_dnssec
   enable_cdn_cache_rules      = var.enable_cdn_cache_rules
   cdn_bypass_paths            = var.cdn_bypass_paths
   cdn_immutable_prefixes      = var.cdn_immutable_prefixes
@@ -143,6 +149,10 @@ output "cdn_cache_policy" {
 output "cdn_cache_ruleset_id" {
   description = "ID do ruleset Cloudflare http_request_cache_settings quando enable_cdn_cache_rules=true."
   value       = module.routing.cdn_cache_ruleset_id
+}
+output "dnssec_enabled" {
+  description = "Indica se DNSSEC Anycast está habilitado na zona Cloudflare."
+  value       = module.routing.dnssec_enabled
 }
 output "finops_budget" {
   description = "Contrato FinOps de alocação de custos e teto mensal do roteamento global Cloudflare."

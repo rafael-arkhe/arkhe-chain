@@ -1512,7 +1512,9 @@ class InfraManifestTests(unittest.TestCase):
 
                 clusters_by_name = {c["name"]: c for c in static_resources["clusters"]}
                 for cluster_name in expected_clusters:
-                    self.assertIn(cluster_name, clusters_by_name, f"{rel} sem cluster {cluster_name}")
+                    self.assertIn(
+                        cluster_name, clusters_by_name, f"{rel} sem cluster {cluster_name}"
+                    )
                     cluster = clusters_by_name[cluster_name]
                     self.assertEqual(
                         cluster.get("connect_timeout"),
@@ -1598,9 +1600,7 @@ class InfraManifestTests(unittest.TestCase):
                 tf_text,
                 flags=re.DOTALL,
             )
-            self.assertIsNotNone(
-                dnssec_var, f'Variável "enable_dnssec" não declarada em {tf_name}'
-            )
+            self.assertIsNotNone(dnssec_var, f'Variável "enable_dnssec" não declarada em {tf_name}')
             self.assertRegex(
                 dnssec_var.group("body"),
                 r"\btype\s*=\s*bool\b",
