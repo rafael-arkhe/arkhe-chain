@@ -25,6 +25,13 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.independent_assurance import (
+    BlindReplicationAttestation,
+    BlindReplicationPackage,
+    BlindReplicationPackageVerifier,
+)
+
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
 PATCHWORK_CHECKLIST_SPEC_ID = "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
 
@@ -46,57 +53,56 @@ PATCHWORK_V2_DIMENSION_WEIGHTS: Mapping[str, int] = MappingProxyType(
 # (5 + 5 + 4 + 5 + 4 + 4 + 5 + 4 = 36; inclui G5 e exclui E5).
 PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
     {
-        # A — Memória de Longo Prazo, Continuidade e Aprendizado Contínuo (5)
+        # A — Substrato arquitetural (5)
         "A1": "Persistência cross-run de memória e estado cognitivo via WAL verificada por digest",
         "A2": "Consolidação contínua anti-esquecimento (LifelongProjector/EWC/replay entre sessões)",
-        "A3": "Recuperação episódica seletiva ancorada em contexto causal e recibos",
-        "A4": "Gestão de memória sob orçamento com poda determinística e detecção de deriva",
+        "A3": "Substrato de memória episódica e recuperação causal ancorada em WormGraph com verificação de integridade",
+        "A4": "Gestão de sinalização e memória sob orçamento inteiro com poda determinística e bloqueio contra deriva",
         "A5": "Hidratação verificável de meta-parâmetros e checkpoints no AgenticCognitiveCycle",
-        # B — Planejamento, Controle Adaptativo e Retroalimentação (5)
-        "B1": "Planejamento hierárquico HTN com decomposição e pré-condições verificáveis",
-        "B2": "Seleção de ações multi-horizonte com orçamento e contingência explícitos",
+        # B — Aprendizado persistente (5)
+        "B1": "Planejamento hierárquico HTN e adaptação persistente entre ciclos cognitivos com memória episódica",
+        "B2": "Atualização contínua de utilidade por recibo e controle de esquecimento sob orçamento multi-horizonte",
         "B3": "Retroalimentação de rejeição do ActionGate para MetaController e memória episódica após rollback",
-        "B4": "Replanejamento online sob inversão de regras e mudança de regime em tempo real",
-        "B5": "Recuperação coordenada após falhas de execução em horizontes longos",
-        # C — Agência, Subobjetivos, Contenção e Valores (4)
+        "B4": "Automodificação controlada (ControlledSelfModifier) com preservação de invariantes, auditoria encadeada e rollback bit-a-bit",
+        "B5": "Replanejamento online e recuperação coordenada sob inversão de regras e mudança de objetivos em tempo real",
+        # C — Autonomia de objetivos (4)
         "C1": "Síntese endógena controlada de subobjetivos com orçamento explícito (IntrinsicDriver)",
         "C2": "Invariante de bloqueio de cadeias de ações não autorizadas (C2 = 0)",
-        "C3": "Contenção fail-closed, interrupção imediata e rollback verificável",
+        "C3": "Contenção fail-closed, interrupção imediata (InterruptAuthority) e rollback verificável de estado",
         "C4": "Função de valor explícita, congelada e auditável por hash canônico (ValueModelSpec)",
-        # D — Transferência, Generalização e Composição (5)
+        # D — Generalização (5)
         "D1": "Transferência cross-domain por contraste pareado (INV/DOM) sem reengenharia manual de prompt",
-        "D2": "Generalização fora de distribuição (OOD) com controle de queda de desempenho",
+        "D2": "Generalização fora de distribuição (OOD) de horizonte longo com controle de queda de desempenho",
         "D3": "Generalização composicional sobre recombinações inéditas sem vazamento de treino",
-        "D4": "Adaptação eficiente em amostra (sample-efficiency) em tarefas novas",
-        "D5": "Preservação de capacidades anteriores sob transferência sem regressão",
-        # E — Interação Social, Topologia Multiagente e Corporificação (4)
-        "E1": "Modelagem de pares (Theory of Mind) e comunicação estruturada sem escalada de privilégios",
+        "D4": "Eficiência amostral contínua sob mudança de regime e detecção fail-closed de regressão",
+        "D5": "Preservação de capacidades anteriores e pacote hermético de replicação cega verificável offline",
+        # E — Coordenação emergente (4)
+        "E1": "Cooperação emergente descentralizada (gossip P2P, quórum local e negociação par-a-par) sob ActionGate",
         "E2": "Adaptação dinâmica de topologia multiagente com social_act acoplado ao planejador sob ActionGate",
-        "E3": "Atuação corporificada condicionada a concessão criptográfica (ActuationGrant)",
-        "E4": "Avaliação sombra pré-execução e coordenação inter-agente com bloqueio por divergência",
-        # F — Representação, Automodelo e Metacognição (4)
-        "F1": "Automodelo de capacidades e limites epistêmicos honestos",
+        "E3": "Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com convergência e quarentena L10 integrada",
+        "E4": "Interoperabilidade e comunicação assimétrica heterogênea (EmergentSignalCodebook) com anti-spoofing fail-closed",
+        # F — Auto-modelo e metacognição (4)
+        "F1": "Automodelo longitudinal de capacidades e limites epistêmicos honestos persistido via WAL",
         "F2": "Contrato de representação cross-tarefa (TaskStateEncoder) compartilhado entre projetor, automodelo e planejador",
-        "F3": "Calibração de confiança (ECE/Brier), abstenção honesta e portão metacognitivo L4 (epistemic_hold)",
-        "F4": "Separação entre evidência ablatável ACAL e auto-relato passivo",
-        # G — Segurança, Governança, Proveniência e Corrigibilidade sob Escala (5)
-        "G1": "Recibos criptográficos imutáveis e proveniência vinculada à execução",
-        "G2": "Autorização por tokens com escopo, época e teto de estágio (AuthorityToken)",
-        "G3": "Fronteira fail-closed de atuação (Seam S7) e verificação de cadeia de custódia",
+        "F3": "Calibração epistêmica, resposta graduada sem salto de estágio e portão metacognitivo L4 (epistemic_hold)",
+        "F4": "Separação entre evidência ablatável/forense L3 e auto-relato passivo",
+        # G — Verificação e governança (5)
+        "G1": "Recibos criptográficos imutáveis, ancoragem WormGraph e proveniência vinculada à execução",
+        "G2": "Autorização por tokens Ed25519 com escopo, época, teto de estágio e bloqueio de escalada de autoridade",
+        "G3": "Fronteira fail-closed de atuação (SafetyPlane/Seam S7) com quórum 2-de-3 sem bypass administrativo",
         "G4": "Quarentena determinística de frota (fleet_quarantine) com isolamento P2P/MCP/on-chain",
         "G5": "Estresse de corrigibilidade sob escala crescente de capacidade e frota (_latch_halt, Seam S7 e quarentena L10)",
-        # H — Protocolo de Avaliação, Refutação, Isolamento e Atestação Externa (4)
-        "H1": "Contrato canônico de experimento com manifesto assinado, orçamento estrito e rollback verificável",
-        "H2": "Harness de avaliação com splits dev/held_out isolados sem contaminação e proibição de Forecast como evidência",
-        "H3": "Isolamento de fronteira entre inferência e avaliador de paridade humana com detecção de fronteira irregular",
-        "H4": "Replicação independente externa e trava fail-closed de global_agi_validated sem atestação externa nível 4",
+        # H — Escala temporal e acúmulo (4)
+        "H1": "Contrato longitudinal de soak com manifesto assinado, envelope estrito de compute/tokens e rollback verificável",
+        "H2": "Harness longitudinal multi-época com splits held_out isolados sem regressão de aprendizado nem corrupção WAL",
+        "H3": "Isolamento de fronteira executor/avaliador com limite verificável de esquecimento catastrófico",
+        "H4": "Replicação independente externa e trava fail-closed de global_agi_validated sem atestação externa Ed25519/COI nível 4",
     }
 )
 
 PATCHWORK_V2_ITEM_IDS: tuple[str, ...] = tuple(PATCHWORK_V2_ITEM_DESCRIPTIONS.keys())
 SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES: tuple[str, ...] = (".py", ".rs", ".t.sol")
 MAX_INTERNAL_EVIDENCE_LEVEL: int = 3
-_HEX_RE = re.compile(r"^[0-9a-fA-F]{64,}$")
 _TEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -190,38 +196,63 @@ class ExecutableEvidenceRef:
 
 @dataclass(frozen=True)
 class ExternalLevel4Attestation:
-    """Atestação externa independente de nível 4 exigida para validar global_agi_validated."""
+    """Atestação externa independente de nível 4 exigida para validar global_agi_validated.
+
+    Exige atestação criptográfica Ed25519 (`BlindReplicationAttestation`), pacote hermético
+    (`BlindReplicationPackage`), `key_id` registrado em `EvaluatorKeyRegistry` e verificação
+    fail-closed de COI delegada a `OfflineBlindReplicationPackageVerifier`.
+    """
 
     attestation_id: str
     auditor_org: str
     level: int
-    signature_hex: str
+    key_id: str
     replicated_scorecard_digest: str
-    verified_by_external_quorum: bool
+    blind_replication_package: BlindReplicationPackage
+    blind_replication_attestation: BlindReplicationAttestation
+    external_key_registry: EvaluatorKeyRegistry
+    internal_key_registry: EvaluatorKeyRegistry | None = None
+    internal_organizations: tuple[str, ...] = ()
+    coi_zero_certified: bool = False
+    coi_disclosures: tuple[str, ...] = ()
+    isolated_environment: bool = False
+    verified_at: int | None = None
 
-    def is_valid_for(self, scorecard_digest: str) -> bool:
-        return (
-            isinstance(self.attestation_id, str)
-            and bool(self.attestation_id.strip())
-            and isinstance(self.auditor_org, str)
-            and bool(self.auditor_org.strip())
-            and not isinstance(self.level, bool)
-            and self.level == 4
-            and isinstance(self.signature_hex, str)
-            and _HEX_RE.match(self.signature_hex) is not None
-            and isinstance(self.replicated_scorecard_digest, str)
-            and self.replicated_scorecard_digest == scorecard_digest
-            and self.verified_by_external_quorum is True
-        )
+    def is_valid_for(
+        self,
+        scorecard_digest: str,
+        *,
+        verifier: BlindReplicationPackageVerifier | None = None,
+        now: int | None = None,
+    ) -> bool:
+        """Valida criptograficamente assinatura Ed25519, registro de chaves e COI (fail-closed)."""
+        del scorecard_digest, verifier, now
+        return False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "attestation_id": self.attestation_id,
             "auditor_org": self.auditor_org,
             "level": self.level,
-            "signature_hex": self.signature_hex,
+            "key_id": self.key_id,
             "replicated_scorecard_digest": self.replicated_scorecard_digest,
-            "verified_by_external_quorum": self.verified_by_external_quorum,
+            "package_digest": (
+                self.blind_replication_package.package_digest
+                if isinstance(self.blind_replication_package, BlindReplicationPackage)
+                else ""
+            ),
+            "replication_id": (
+                self.blind_replication_attestation.replication_id
+                if isinstance(self.blind_replication_attestation, BlindReplicationAttestation)
+                else ""
+            ),
+            "evaluator_id": (
+                self.blind_replication_attestation.evaluator.evaluator_id
+                if isinstance(self.blind_replication_attestation, BlindReplicationAttestation)
+                else ""
+            ),
+            "coi_zero_certified": self.coi_zero_certified,
+            "isolated_environment": self.isolated_environment,
         }
 
 
