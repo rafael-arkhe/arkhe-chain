@@ -270,3 +270,121 @@ test('test_solana_swap_verifier_handles_non_json_error_and_stale_tab_race', asyn
   assert.ok(comp.includes("aria-selected={tab === 'gateway'}"), 'gateway tab must expose aria-selected');
 });
 
+function loadSolanaSwapQueryHelpers(compSource) {
+  const start = compSource.indexOf('export type SolanaSwapQuery');
+  const end = compSource.indexOf('\nexport function SolanaSwapVerifier');
+  assert.ok(
+    start !== -1 && end !== -1 && end > start,
+    'solana-swap-verifier.tsx must export SolanaSwapQuery helpers before SolanaSwapVerifier',
+  );
+  const tsSlice = compSource.slice(start, end);
+  const jsSlice = stripTypeScriptTypes(tsSlice).replace(/\bexport\s+/g, '');
+  return new Function(
+    `${jsSlice}\nreturn { parseSolanaSwapQuery, buildSolanaSwapQuery, buildSolanaSwapExportFilename };`,
+  )();
+}
+
+test('contrato SolanaSwapQuery: parseSolanaSwapQuery, buildSolanaSwapQuery e buildSolanaSwapExportFilename', () => {
+  const compPath = resolve(ROOT, 'components/solana-swap-verifier.tsx');
+  const comp = readFileSync(compPath, 'utf8');
+  const { parseSolanaSwapQuery, buildSolanaSwapQuery, buildSolanaSwapExportFilename } =
+    loadSolanaSwapQueryHelpers(comp);
+
+  // 1. Defaults e fallback seguro para entradas nulas/vazias/inválidas
+  assert.deepEqual(parseSolanaSwapQuery(null), { tab: 'evaluate', receiptId: '' });
+  assert.deepEqual(parseSolanaSwapQuery(undefined), { tab: 'evaluate', receiptId: '' });
+  assert.deepEqual(parseSolanaSwapQuery(''), { tab: 'evaluate', receiptId: '' });
+  assert.deepEqual(parseSolanaSwapQuery('?tab=invalida'), { tab: 'evaluate', receiptId: '' });
+
+  // 2. Abas canônicas, aliases (receipt/payload) e deep-link apenas com receiptId
+  assert.deepEqual(parseSolanaSwapQuery(new URLSearchParams('tab=reconcile')), {
+    tab: 'reconcile',
+    receiptId: '',
+  });
+  assert.deepEqual(parseSolanaSwapQuery('?tab=gateway&receiptId=%20rcpt-42%20'), {
+    tab: 'gateway',
+    receiptId: 'rcpt-42',
+  });
+  assert.deepEqual(parseSolanaSwapQuery('receiptId=rcpt-99'), {
+    tab: 'gateway',
+    receiptId: 'rcpt-99',
+  });
+  assert.deepEqual(parseSolanaSwapQuery({ tab: 'receipt', receiptId: 'rcpt-alias' }), {
+    tab: 'gateway',
+    receiptId: 'rcpt-alias',
+  });
+  assert.deepEqual(parseSolanaSwapQuery({ tab: 'payload', receiptId: '' }), {
+    tab: 'evaluate',
+    receiptId: '',
+  });
+
+  // 3. Serialização limpa e round-trip sem perdas
+  assert.equal(buildSolanaSwapQuery({ tab: 'evaluate', receiptId: '' }), '');
+  assert.equal(buildSolanaSwapQuery({ tab: 'evaluate', receiptId: '   ' }), '');
+  assert.equal(buildSolanaSwapQuery({ tab: 'reconcile', receiptId: '' }), 'tab=reconcile');
+  assert.equal(
+    buildSolanaSwapQuery({ tab: 'gateway', receiptId: ' rcpt-42 ' }),
+    'tab=gateway&receiptId=rcpt-42',
+  );
+
+  for (const state of [
+    { tab: 'evaluate', receiptId: '' },
+    { tab: 'reconcile', receiptId: '' },
+    { tab: 'gateway', receiptId: '' },
+    { tab: 'gateway', receiptId: 'rcpt-123' },
+    { tab: 'evaluate', receiptId: 'rcpt-123' },
+    { tab: 'reconcile', receiptId: 'rcpt-123' },
+  ]) {
+    assert.deepEqual(parseSolanaSwapQuery(buildSolanaSwapQuery(state)), state);
+  }
+
+  // 4. Nome de arquivo .json sanitizado (sem path traversal ou caracteres inseguros)
+  assert.equal(buildSolanaSwapExportFilename(), 'solana-swap-resultado.json');
+  assert.equal(buildSolanaSwapExportFilename('   '), 'solana-swap-resultado.json');
+  assert.equal(buildSolanaSwapExportFilename('rcpt-abc_01'), 'solana-swap-recibo-rcpt-abc_01.json');
+  assert.equal(
+    buildSolanaSwapExportFilename('../../etc/passwd?x=1'),
+    'solana-swap-recibo-etc-passwd-x-1.json',
+  );
+  assert.equal(buildSolanaSwapExportFilename('///...///'), 'solana-swap-resultado.json');
+});
+
+test('SolanaSwapVerifier sincroniza URL, trata teclado no tablist e oferece CopyButton + exportar JSON', () => {
+  const compPath = resolve(ROOT, 'components/solana-swap-verifier.tsx');
+  const pagePath = resolve(ROOT, 'app/verificar/solana-swap/page.tsx');
+  const comp = readFileSync(compPath, 'utf8');
+  const page = readFileSync(pagePath, 'utf8');
+
+  // 1. Deep-linking por URL com useSearchParams + router.replace(..., { scroll: false }) e Suspense na página
+  assert.ok(comp.includes('useSearchParams'), 'SolanaSwapVerifier must read URL query via useSearchParams');
+  assert.ok(comp.includes('useRouter'), 'SolanaSwapVerifier must sync URL query via useRouter');
+  assert.match(
+    comp,
+    /router\.replace\([\s\S]*?\{\s*scroll:\s*false\s*\}/,
+    'SolanaSwapVerifier must update URL via router.replace(..., { scroll: false })',
+  );
+  assert.ok(comp.includes('parseSolanaSwapQuery(searchParams)'), 'SolanaSwapVerifier must parse searchParams with parseSolanaSwapQuery');
+  assert.ok(comp.includes('buildSolanaSwapQuery('), 'SolanaSwapVerifier must serialize query state with buildSolanaSwapQuery');
+  assert.ok(page.includes('<Suspense'), 'page.tsx must wrap SolanaSwapVerifier in <Suspense> for useSearchParams');
+
+  // 2. Navegação por teclado WAI-ARIA no role="tablist"
+  assert.ok(comp.includes("'ArrowLeft'"), 'tablist must handle ArrowLeft key');
+  assert.ok(comp.includes("'ArrowRight'"), 'tablist must handle ArrowRight key');
+  assert.ok(comp.includes("'Home'"), 'tablist must handle Home key');
+  assert.ok(comp.includes("'End'"), 'tablist must handle End key');
+  assert.ok(comp.includes('onKeyDown='), 'tab buttons must attach onKeyDown handler');
+  assert.match(comp, /tabIndex=\{tab === 'evaluate' \? 0 : -1\}/, 'evaluate tab must use roving tabIndex');
+
+  // 3. Ações de copiar (CopyButton) e exportar .json (Blob + createObjectURL + revokeObjectURL)
+  assert.ok(comp.includes("from './copy-button'"), 'SolanaSwapVerifier must reuse CopyButton from ./copy-button');
+  assert.ok(comp.includes('<CopyButton'), 'verified result must render CopyButton');
+  assert.ok(comp.includes('Baixar JSON'), 'verified result must render Baixar JSON button');
+  assert.ok(comp.includes('new Blob('), 'JSON export must build a Blob');
+  assert.ok(comp.includes('URL.createObjectURL('), 'JSON export must create an object URL');
+  assert.ok(comp.includes('URL.revokeObjectURL('), 'JSON export must revoke the object URL');
+  assert.ok(
+    comp.includes('buildSolanaSwapExportFilename(receiptId)'),
+    'JSON export must derive filename via buildSolanaSwapExportFilename(receiptId)',
+  );
+});
+
