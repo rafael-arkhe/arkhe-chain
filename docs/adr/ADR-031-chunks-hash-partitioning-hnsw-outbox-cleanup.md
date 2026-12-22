@@ -50,7 +50,7 @@ Adotar estratégia *expand-and-contract* para migrar `chunks` para tabela partic
 ## Consequências
 
 - **Positivas:** partition pruning determinístico em consultas por `tenant_id`, índices HNSW menores por partição com `WITH (m = 16, ef_construction = 128)`, `hnsw.ef_search` configurável em modo *fail-closed* sem vazamento entre conexões do pool e eliminação de índices/colunas redundantes na outbox.
-- **Negativas / Riscos:** `arkhe-sql-migrate rls-audit` passa a auditar 16 partições filhas adicionais (`chunks_p00`..`chunks_p15`), todas obrigadas a manter `FORCE ROW LEVEL SECURITY`.
+- **Negativas / Riscos:** `arkhe-sql-migrate rls-audit` também audita 16 partições filhas adicionais (`chunks_p00`..`chunks_p15`), todas obrigadas a manter `FORCE ROW LEVEL SECURITY`.
 - **Impacto cross-repo:** restrito ao serviço `apps/arkhe-ask` em `rafael-arkhe/arkhe-chain`; sem alteração de contrato protobuf ou ABI cross-repo.
 
 ## Validação e Testes Consumidores

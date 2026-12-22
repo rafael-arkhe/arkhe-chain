@@ -1,12 +1,12 @@
 # Apresentação: decisão explícita por contêiner
 
-Escolha: **contêiner**, não referência externa por digest entre ficheiros de
+Escolha: **contêiner**, não referência externa por digest entre arquivos de
 transporte. `schemas/presentation.schema.json` define `format`, `label`,
 `receipt`, `status`. A apresentação agrupa o recibo assinado e o seu sidecar
 de estado. Não duplica modelo/mandato/declarações noutros campos concorrentes.
 
 O contêiner não tem assinatura exterior. O verificador recalcula as assinaturas
-dos componentes e o binding do status ao digest do recibo. O ficheiro inteiro
+dos componentes e o binding do status ao digest do recibo. O arquivo inteiro
 não é alegado como credencial W3C ou atestado de identidade legal.
 
 Contexto e policy **não são referenciados por URLs ou digests fornecidos pelo

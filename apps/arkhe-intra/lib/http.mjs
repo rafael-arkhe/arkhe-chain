@@ -40,6 +40,141 @@ export const SECURITY_HEADERS = Object.freeze({
   'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
   'Cache-Control': 'no-store',
 });
+
+function parseMappedIpv4FromIpv6(ip) {
+  if (!ip.startsWith('::ffff:')) return null;
+  const mapped = ip.slice('::ffff:'.length);
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(mapped)) return mapped;
+  const hexParts = mapped.split(':');
+  if (hexParts.length === 2) {
+    const hi = parseInt(hexParts[0], 16);
+    const lo = parseInt(hexParts[1], 16);
+    if (Number.isFinite(hi) && Number.isFinite(lo)) {
+      return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+    }
+  }
+  return null;
+}
+
+function classifyOutboundHost(rawHost) {
+  const host = String(rawHost || '').trim().replace(/\.+$/, '').toLowerCase();
+  if (!host) return 'blocked';
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'instance-data'
+  ) {
+    return 'blocked';
+  }
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    return 'loopback';
+  }
+  const ip = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (ip.startsWith('::ffff:')) {
+    const mappedIpv4 = parseMappedIpv4FromIpv6(ip);
+    return mappedIpv4 ? classifyOutboundHost(mappedIpv4) : 'blocked';
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const [a, b, c, d] = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (a > 255 || b > 255 || c > 255 || d > 255) return 'blocked';
+    if (a === 0) return 'blocked';
+    if (a === 169 && b === 254) return 'blocked';
+    if (a === 127) return 'loopback';
+    return 'remote';
+  }
+  if (ip.includes(':')) {
+    if (ip === '::' || ip === '0:0:0:0:0:0:0:0') return 'blocked';
+    if (ip === '::1' || ip === '0:0:0:0:0:0:0:1') return 'loopback';
+    if (ip === 'fd00:ec2::254') return 'blocked';
+    const firstHextet = parseInt(ip.split(':')[0] || '0', 16);
+    if (Number.isFinite(firstHextet) && (firstHextet & 0xffc0) === 0xfe80) {
+      return 'blocked';
+    }
+  }
+  return 'remote';
+}
+
+/**
+ * Valida uma URL base de gateway de egress contra SSRF, credenciais embutidas,
+ * metadata/link-local e HTTP em texto claro fora de loopback.
+ *
+ * @param {string} rawUrl
+ * @param {{ allowLoopback?: boolean }} [options]
+ * @returns {string | null}
+ */
+export function validateOutboundGatewayUrl(rawUrl, options = {}) {
+  const { allowLoopback = false } = options || {};
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.hostname) return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.search || parsed.hash) return null;
+
+  const hostClass = classifyOutboundHost(parsed.hostname);
+  if (hostClass === 'blocked') return null;
+  if (hostClass === 'loopback') {
+    if (!allowLoopback) return null;
+  } else if (parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+/**
+ * Lê o corpo textual de uma resposta HTTP upstream com limite rígido de bytes.
+ * Cancela o stream e lança erro com status 502 caso o teto seja excedido.
+ *
+ * @param {Response} response
+ * @param {number} maxBytes
+ * @returns {Promise<string>}
+ */
+export async function readBoundedResponseText(response, maxBytes) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw Object.assign(new Error('Limite de bytes inválido para leitura upstream.'), {
+      code: 'INVALID_UPSTREAM_LIMIT',
+      status: 502,
+    });
+  }
+  const declaredLength = response.headers?.get?.('content-length');
+  if (declaredLength !== null && declaredLength !== undefined && declaredLength.trim() !== '') {
+    const parsedLength = Number(declaredLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      throw Object.assign(
+        new Error(`Resposta upstream excede o limite de ${maxBytes} bytes.`),
+        { code: 'UPSTREAM_BODY_TOO_LARGE', status: 502 },
+      );
+    }
+  }
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.byteLength;
+    if (totalBytes > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw Object.assign(
+        new Error(`Resposta upstream excede o limite de ${maxBytes} bytes.`),
+        { code: 'UPSTREAM_BODY_TOO_LARGE', status: 502 },
+      );
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
 async function body(request, maxBytes = 262144) {
   demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
