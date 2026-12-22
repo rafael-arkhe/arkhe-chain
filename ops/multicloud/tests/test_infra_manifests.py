@@ -320,6 +320,24 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn("var.enable_caa_records", caa_body)
         self.assertRegex(caa_body, r'type\s*=\s*"CAA"')
 
+        for tf_name, tf_text in (
+            ("modules/global-lb/main.tf", global_lb),
+            ("environments/routing/main.tf", routing_env),
+        ):
+            caa_var = re.search(
+                r'variable\s+"enable_caa_records"\s*\{(?P<body>.*?)\n\}',
+                tf_text,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                caa_var, f'Variável "enable_caa_records" não declarada em {tf_name}'
+            )
+            self.assertRegex(
+                caa_var.group("body"),
+                r"\bdefault\s*=\s*true\b",
+                f"enable_caa_records deve ter default = true em {tf_name}",
+            )
+
     def test_envoy_mtls_upstream_transport_socket_configured(self):
         self.assertTrue(
             ENVOY_MTLS_CONFIG.is_file(), "Perfil de produção ops/otel/envoy-mtls.yaml ausente"
