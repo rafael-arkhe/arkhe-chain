@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Deterministic invariant id matching `integration/arkhe-exec-adapter`.
@@ -151,35 +151,136 @@ fn take_cpf(chars: &[char]) -> Option<usize> {
 }
 
 fn take_email(chars: &[char]) -> Option<usize> {
+    let first = *chars.first()?;
+    if !(first.is_ascii_alphanumeric() || matches!(first, '_' | '+' | '-')) {
+        return None;
+    }
     let text: String = chars.iter().take(254).collect();
     let end = text
-        .find(|char: char| char.is_whitespace())
+        .find(|char: char| {
+            char.is_whitespace() || matches!(char, ',' | ';' | ')' | ']' | '"' | '\'' | '<' | '>')
+        })
         .unwrap_or(text.len());
-    let token = &text[..end];
+    let token = text[..end].trim_end_matches(['.', ':', '!', '?']);
     let at = token.find('@')?;
     if at == 0 || !token[at + 1..].contains('.') || token.ends_with('.') {
         return None;
     }
-    Some(end)
+    Some(token.chars().count())
+}
+
+fn trim_phone_tail(chars: &[char]) -> usize {
+    let mut len = chars.len();
+    while len > 0 && !chars[len - 1].is_ascii_digit() {
+        len -= 1;
+    }
+    len
 }
 
 fn take_phone(chars: &[char]) -> Option<usize> {
     let text: String = chars.iter().take(24).collect();
     let compact: String = text.chars().filter(|char| char.is_ascii_digit()).collect();
     if text.starts_with("+55") && compact.len() >= 12 && compact.starts_with("55") {
-        return Some(
-            text.chars()
-                .take_while(|char| char.is_ascii_digit() || "+ ()-".contains(*char))
-                .count(),
-        );
+        let len = text
+            .chars()
+            .take_while(|char| char.is_ascii_digit() || "+ ()-".contains(*char))
+            .count();
+        let trimmed = trim_phone_tail(&chars[..len]);
+        if trimmed >= 12 {
+            return Some(trimmed);
+        }
     }
     if text.starts_with('(') && text.contains(')') && compact.len() >= 10 {
-        return Some(
-            text.chars()
-                .take_while(|char| char.is_ascii_digit() || "()- ".contains(*char))
-                .count(),
-        );
+        let len = text
+            .chars()
+            .take_while(|char| char.is_ascii_digit() || "()- ".contains(*char))
+            .count();
+        let trimmed = trim_phone_tail(&chars[..len]);
+        if trimmed >= 10 {
+            return Some(trimmed);
+        }
     }
+    None
+}
+
+const KEY_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_",
+    "pk_",
+    "rk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "xoxb-",
+    "xoxp-",
+    "AIza",
+    "arkhe_",
+];
+
+fn take_key(chars: &[char]) -> Option<usize> {
+    let text: String = chars.iter().take(128).collect();
+    for prefix in KEY_PREFIXES {
+        if text.starts_with(prefix) {
+            let len = text
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .count();
+            let suffix_len = len.saturating_sub(prefix.len());
+            if suffix_len >= 8 {
+                return Some(len);
+            }
+        }
+    }
+
+    // EVM / hex keys prefixed with 0x (40 or 64 hex chars).
+    if chars.len() >= 42 && chars[0] == '0' && matches!(chars[1], 'x' | 'X') {
+        let hex_len = chars[2..]
+            .iter()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .count();
+        if matches!(hex_len, 40 | 64)
+            && chars
+                .get(2 + hex_len)
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            return Some(2 + hex_len);
+        }
+    }
+
+    // UUID / chave aleatória PIX (8-4-4-4-12).
+    if chars.len() >= 36
+        && chars[8] == '-'
+        && chars[13] == '-'
+        && chars[18] == '-'
+        && chars[23] == '-'
+    {
+        let is_uuid = chars[..36].iter().enumerate().all(|(idx, c)| {
+            if matches!(idx, 8 | 13 | 18 | 23) {
+                *c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+        let boundary = chars
+            .get(36)
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '-');
+        if is_uuid && boundary {
+            return Some(36);
+        }
+    }
+
+    // Chave hexadecimal bruta de 256 bits (64 caracteres hex).
+    if chars.len() >= 64 && chars[..64].iter().all(|c| c.is_ascii_hexdigit()) {
+        let boundary = chars.get(64).is_none_or(|c| !c.is_ascii_alphanumeric());
+        if boundary {
+            return Some(64);
+        }
+    }
+
     None
 }
 
@@ -340,7 +441,6 @@ pub enum VaultError {
     CapacityExceeded,
     UnknownToken(String),
     ResidualPiiDetected,
-    Unimplemented,
 }
 
 impl fmt::Display for VaultError {
@@ -356,7 +456,6 @@ impl fmt::Display for VaultError {
             Self::ResidualPiiDetected => {
                 write!(f, "FAIL_CLOSED: direct identifier remained after masking")
             }
-            Self::Unimplemented => write!(f, "FAIL_CLOSED: PiiMaskVault not yet implemented"),
         }
     }
 }
@@ -395,49 +494,427 @@ pub trait PiiMaskVault {
     fn audit_log(&self) -> &[UnmaskAuditEvent];
 }
 
-/// Implementação em memória do `PiiMaskVault` (stub inicial de interface).
+#[derive(Debug)]
+struct SessionState {
+    auth_token_sha256: [u8; 32],
+    created_at_unix_secs: u64,
+    expires_at_unix_secs: u64,
+    next_index_by_kind: BTreeMap<String, usize>,
+    forward_map: BTreeMap<(String, String), String>,
+    reverse_map: BTreeMap<String, String>,
+}
+
+impl SessionState {
+    fn wipe(&mut self) {
+        self.auth_token_sha256.fill(0);
+        self.next_index_by_kind.clear();
+        self.forward_map.clear();
+        for value in self.reverse_map.values_mut() {
+            value.clear();
+        }
+        self.reverse_map.clear();
+    }
+
+    fn is_expired(&self, now_unix_secs: u64) -> bool {
+        now_unix_secs >= self.expires_at_unix_secs || now_unix_secs < self.created_at_unix_secs
+    }
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// Implementação em memória do `PiiMaskVault` com TTL fail-closed, revogação e auditoria.
 #[derive(Debug, Default)]
 pub struct InMemoryPiiMaskVault {
-    _config: SessionVaultConfig,
+    config: SessionVaultConfig,
+    sessions: BTreeMap<String, SessionState>,
+    revoked_sessions: BTreeSet<String>,
     audit_events: Vec<UnmaskAuditEvent>,
 }
 
 impl InMemoryPiiMaskVault {
     pub fn new(config: SessionVaultConfig) -> Self {
         Self {
-            _config: config,
+            config,
+            sessions: BTreeMap::new(),
+            revoked_sessions: BTreeSet::new(),
             audit_events: Vec::new(),
         }
     }
+
+    fn validate_config(&self) -> Result<(), VaultError> {
+        if self.config.ttl_secs == 0
+            || self.config.max_tokens_per_session == 0
+            || self.config.max_sessions == 0
+        {
+            return Err(VaultError::InvalidConfig);
+        }
+        Ok(())
+    }
+
+    fn record_audit(
+        &mut self,
+        session_id: &str,
+        timestamp_unix_secs: u64,
+        allowed: bool,
+        reason: &str,
+        tokens_restored: usize,
+        payload_bytes: &[u8],
+    ) {
+        self.audit_events.push(UnmaskAuditEvent {
+            session_id: session_id.to_string(),
+            timestamp_unix_secs,
+            allowed,
+            reason: reason.to_string(),
+            tokens_restored,
+            payload_sha256: hex::encode(Sha256::digest(payload_bytes)),
+        });
+    }
+}
+
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_word_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn still_direct_or_key(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let prev = if index > 0 {
+            Some(chars[index - 1])
+        } else {
+            None
+        };
+        if is_word_boundary(prev)
+            && (take_cpf(&chars[index..]).is_some()
+                || take_email(&chars[index..]).is_some()
+                || take_key(&chars[index..]).is_some())
+        {
+            return true;
+        }
+        if take_phone(&chars[index..]).is_some() {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn is_valid_pii_token(token: &str) -> bool {
+    let Some(inner) = token
+        .strip_prefix("[PII:")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some((kind, idx)) = inner.split_once(':') else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind.chars().all(|c| c.is_ascii_uppercase())
+        && !idx.is_empty()
+        && idx.chars().all(|c| c.is_ascii_digit())
 }
 
 impl PiiMaskVault for InMemoryPiiMaskVault {
     fn mask(
         &mut self,
-        _session_id: &str,
-        _auth_token: &str,
-        _input: &str,
-        _now_unix_secs: u64,
+        session_id: &str,
+        auth_token: &str,
+        input: &str,
+        now_unix_secs: u64,
     ) -> Result<MaskedPayload, VaultError> {
-        Err(VaultError::Unimplemented)
+        self.validate_config()?;
+        if session_id.trim().is_empty() || auth_token.trim().is_empty() {
+            return Err(VaultError::Unauthorized);
+        }
+        if self.revoked_sessions.contains(session_id) {
+            return Err(VaultError::SessionRevoked);
+        }
+
+        let token_digest = sha256_bytes(auth_token.as_bytes());
+        let existing = if let Some(state) = self.sessions.get(session_id) {
+            if state.is_expired(now_unix_secs) {
+                self.sessions.remove(session_id);
+                return Err(VaultError::SessionExpired);
+            }
+            if !constant_time_eq(&state.auth_token_sha256, &token_digest) {
+                return Err(VaultError::Unauthorized);
+            }
+            true
+        } else {
+            self.purge_expired(now_unix_secs);
+            if self.sessions.len() >= self.config.max_sessions {
+                return Err(VaultError::CapacityExceeded);
+            }
+            false
+        };
+
+        let (expires_at_unix_secs, mut next_index_by_kind, mut forward_map, mut reverse_map) =
+            if existing {
+                let state = self.sessions.get(session_id).expect("session checked");
+                (
+                    state.expires_at_unix_secs,
+                    state.next_index_by_kind.clone(),
+                    state.forward_map.clone(),
+                    state.reverse_map.clone(),
+                )
+            } else {
+                (
+                    now_unix_secs.saturating_add(self.config.ttl_secs),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                )
+            };
+
+        let chars: Vec<char> = input.chars().collect();
+        let mut masked_text = String::with_capacity(input.len());
+        let mut index = 0;
+
+        while index < chars.len() {
+            let prev = if index > 0 {
+                Some(chars[index - 1])
+            } else {
+                None
+            };
+            let matched = if is_word_boundary(prev) {
+                take_cpf(&chars[index..])
+                    .map(|len| ("CPF", len))
+                    .or_else(|| take_email(&chars[index..]).map(|len| ("EMAIL", len)))
+                    .or_else(|| take_phone(&chars[index..]).map(|len| ("PHONE", len)))
+                    .or_else(|| take_key(&chars[index..]).map(|len| ("KEY", len)))
+            } else {
+                take_phone(&chars[index..]).map(|len| ("PHONE", len))
+            };
+
+            if let Some((kind, len)) = matched {
+                let raw: String = chars[index..index + len].iter().collect();
+                let map_key = (kind.to_string(), raw.clone());
+                let token = if let Some(existing_tok) = forward_map.get(&map_key) {
+                    existing_tok.clone()
+                } else {
+                    if reverse_map.len() >= self.config.max_tokens_per_session {
+                        return Err(VaultError::CapacityExceeded);
+                    }
+                    let next_idx = next_index_by_kind.entry(kind.to_string()).or_insert(0);
+                    *next_idx += 1;
+                    let new_tok = format!("[PII:{kind}:{}]", *next_idx);
+                    forward_map.insert(map_key, new_tok.clone());
+                    reverse_map.insert(new_tok.clone(), raw);
+                    new_tok
+                };
+                masked_text.push_str(&token);
+                index += len;
+                continue;
+            }
+
+            masked_text.push(chars[index]);
+            index += 1;
+        }
+
+        if still_direct_or_key(&masked_text) {
+            return Err(VaultError::ResidualPiiDetected);
+        }
+
+        let token_count = reverse_map.len();
+        let counts_by_kind = next_index_by_kind.clone();
+
+        if existing {
+            let state = self.sessions.get_mut(session_id).expect("session checked");
+            state.next_index_by_kind = next_index_by_kind;
+            state.forward_map = forward_map;
+            state.reverse_map = reverse_map;
+        } else {
+            self.sessions.insert(
+                session_id.to_string(),
+                SessionState {
+                    auth_token_sha256: token_digest,
+                    created_at_unix_secs: now_unix_secs,
+                    expires_at_unix_secs,
+                    next_index_by_kind,
+                    forward_map,
+                    reverse_map,
+                },
+            );
+        }
+
+        Ok(MaskedPayload {
+            session_id: session_id.to_string(),
+            input_sha256: hex::encode(Sha256::digest(input.as_bytes())),
+            masked_sha256: hex::encode(Sha256::digest(masked_text.as_bytes())),
+            masked_text,
+            token_count,
+            counts_by_kind,
+            expires_at_unix_secs,
+        })
     }
 
     fn unmask(
         &mut self,
-        _session_id: &str,
-        _auth_token: &str,
-        _masked_text: &str,
-        _now_unix_secs: u64,
+        session_id: &str,
+        auth_token: &str,
+        masked_text: &str,
+        now_unix_secs: u64,
     ) -> Result<String, VaultError> {
-        Err(VaultError::Unimplemented)
+        let payload_bytes = masked_text.as_bytes();
+        if session_id.trim().is_empty() || auth_token.trim().is_empty() {
+            self.record_audit(
+                session_id,
+                now_unix_secs,
+                false,
+                "FAIL_CLOSED:unauthorized",
+                0,
+                payload_bytes,
+            );
+            return Err(VaultError::Unauthorized);
+        }
+
+        if self.revoked_sessions.contains(session_id) {
+            self.record_audit(
+                session_id,
+                now_unix_secs,
+                false,
+                "FAIL_CLOSED:session_revoked",
+                0,
+                payload_bytes,
+            );
+            return Err(VaultError::SessionRevoked);
+        }
+
+        let Some(state) = self.sessions.get(session_id) else {
+            self.record_audit(
+                session_id,
+                now_unix_secs,
+                false,
+                "FAIL_CLOSED:session_not_found",
+                0,
+                payload_bytes,
+            );
+            return Err(VaultError::SessionNotFound);
+        };
+
+        if state.is_expired(now_unix_secs) {
+            self.sessions.remove(session_id);
+            self.record_audit(
+                session_id,
+                now_unix_secs,
+                false,
+                "FAIL_CLOSED:session_expired",
+                0,
+                payload_bytes,
+            );
+            return Err(VaultError::SessionExpired);
+        }
+
+        let token_digest = sha256_bytes(auth_token.as_bytes());
+        if !constant_time_eq(&state.auth_token_sha256, &token_digest) {
+            self.record_audit(
+                session_id,
+                now_unix_secs,
+                false,
+                "FAIL_CLOSED:unauthorized",
+                0,
+                payload_bytes,
+            );
+            return Err(VaultError::Unauthorized);
+        }
+
+        let mut restored = String::with_capacity(masked_text.len());
+        let mut cursor = 0;
+        let mut tokens_restored = 0usize;
+
+        while let Some(rel_start) = masked_text[cursor..].find("[PII:") {
+            let start = cursor + rel_start;
+            restored.push_str(&masked_text[cursor..start]);
+
+            if let Some(rel_end) = masked_text[start..].find(']') {
+                let end = start + rel_end;
+                let candidate = &masked_text[start..=end];
+                if is_valid_pii_token(candidate) {
+                    if let Some(original) = state.reverse_map.get(candidate) {
+                        restored.push_str(original);
+                        tokens_restored += 1;
+                        cursor = end + 1;
+                        continue;
+                    }
+                    let unknown = candidate.to_string();
+                    self.record_audit(
+                        session_id,
+                        now_unix_secs,
+                        false,
+                        "FAIL_CLOSED:unknown_token",
+                        0,
+                        payload_bytes,
+                    );
+                    return Err(VaultError::UnknownToken(unknown));
+                }
+            }
+
+            restored.push_str("[PII:");
+            cursor = start + 5;
+        }
+        restored.push_str(&masked_text[cursor..]);
+
+        self.record_audit(
+            session_id,
+            now_unix_secs,
+            true,
+            "ALLOWED",
+            tokens_restored,
+            payload_bytes,
+        );
+        Ok(restored)
     }
 
-    fn revoke_session(&mut self, _session_id: &str, _now_unix_secs: u64) -> Result<(), VaultError> {
-        Err(VaultError::Unimplemented)
+    fn revoke_session(&mut self, session_id: &str, now_unix_secs: u64) -> Result<(), VaultError> {
+        if session_id.trim().is_empty() {
+            return Err(VaultError::Unauthorized);
+        }
+        if self.revoked_sessions.contains(session_id) {
+            return Err(VaultError::SessionRevoked);
+        }
+        let Some(mut removed) = self.sessions.remove(session_id) else {
+            return Err(VaultError::SessionNotFound);
+        };
+        removed.wipe();
+        self.revoked_sessions.insert(session_id.to_string());
+        self.record_audit(session_id, now_unix_secs, false, "REVOKED", 0, b"");
+        Ok(())
     }
 
-    fn purge_expired(&mut self, _now_unix_secs: u64) -> usize {
-        0
+    fn purge_expired(&mut self, now_unix_secs: u64) -> usize {
+        let expired_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, state)| state.is_expired(now_unix_secs))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let count = expired_ids.len();
+        for id in expired_ids {
+            if let Some(mut state) = self.sessions.remove(&id) {
+                state.wipe();
+            }
+        }
+        count
     }
 
     fn audit_log(&self) -> &[UnmaskAuditEvent] {
@@ -484,5 +961,69 @@ mod tests {
         assert_eq!(leaked.status, Status::Released);
         let forced = still_direct("x pessoa@example.test");
         assert!(forced);
+    }
+
+    #[test]
+    fn key_detector_covers_pix_uuid_evm_hex_and_avoids_midword_false_positives() {
+        let mut vault = InMemoryPiiMaskVault::new(SessionVaultConfig::default());
+        let t0 = 1_763_000_000;
+        let pix_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let evm_addr = "0x3165ad1234567890abcdef1234567890abcdef12";
+        let input =
+            format!("task-1234567890 nao e chave, mas PIX {pix_uuid} e carteira {evm_addr} sao.");
+
+        let masked = vault.mask("sess-keys", "tok-keys", &input, t0).unwrap();
+        assert!(masked.masked_text.contains("task-1234567890"));
+        assert!(!masked.masked_text.contains(pix_uuid));
+        assert!(!masked.masked_text.contains(evm_addr));
+        assert_eq!(masked.counts_by_kind.get("KEY"), Some(&2));
+
+        let restored = vault
+            .unmask("sess-keys", "tok-keys", &masked.masked_text, t0 + 1)
+            .unwrap();
+        assert_eq!(restored, input);
+    }
+
+    #[test]
+    fn enforces_capacity_limits_and_blocks_mask_after_revocation_or_expiry() {
+        let mut vault = InMemoryPiiMaskVault::new(SessionVaultConfig {
+            ttl_secs: 10,
+            max_tokens_per_session: 1,
+            max_sessions: 1,
+        });
+        let t0 = 1_763_000_000;
+
+        // Exceder max_tokens_per_session falha fechado sem criar sessão parcial.
+        let too_many_tokens = vault.mask(
+            "sess-1",
+            "tok-1",
+            "CPF 529.982.247-25 e email ana@exemplo.gov.br",
+            t0,
+        );
+        assert_eq!(too_many_tokens, Err(VaultError::CapacityExceeded));
+        assert!(vault.sessions.is_empty());
+
+        // Criar 1 sessão válida com 1 token.
+        vault
+            .mask("sess-1", "tok-1", "CPF 529.982.247-25", t0)
+            .unwrap();
+
+        // Exceder max_sessions falha fechado.
+        let too_many_sessions = vault.mask("sess-2", "tok-2", "CPF 529.982.247-25", t0 + 1);
+        assert_eq!(too_many_sessions, Err(VaultError::CapacityExceeded));
+
+        // Após expirar TTL, mask na mesma sessão falha fechado.
+        let expired_mask = vault.mask("sess-1", "tok-1", "CPF 529.982.247-25", t0 + 10);
+        assert_eq!(expired_mask, Err(VaultError::SessionExpired));
+
+        // Nova sessão após purga funciona, mas revogação bloqueia mask e unmask.
+        vault
+            .mask("sess-2", "tok-2", "CPF 529.982.247-25", t0 + 11)
+            .unwrap();
+        vault.revoke_session("sess-2", t0 + 12).unwrap();
+        assert_eq!(
+            vault.mask("sess-2", "tok-2", "CPF 529.982.247-25", t0 + 13),
+            Err(VaultError::SessionRevoked)
+        );
     }
 }
