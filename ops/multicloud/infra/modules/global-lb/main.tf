@@ -67,6 +67,52 @@ variable "cdn_immutable_prefixes" {
     error_message = "cdn_immutable_prefixes deve conter ao menos um prefixo iniciado por '/', sem espaços e nunca sobreposto a '/api'."
   }
 }
+
+variable "environment" {
+  type        = string
+  default     = "dev"
+  description = "Ambiente operacional para alocação de custos FinOps (dev, staging ou prod)."
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "environment deve ser 'dev', 'staging' ou 'prod'."
+  }
+}
+
+variable "cost_center" {
+  type        = string
+  default     = "arkhe-platform"
+  description = "Centro de custo FinOps associado ao balanceamento global Cloudflare."
+  validation {
+    condition     = length(trimspace(var.cost_center)) > 0
+    error_message = "cost_center não pode ser vazio."
+  }
+}
+
+variable "monthly_budget_usd" {
+  type        = number
+  default     = 200
+  description = "Teto de orçamento mensal (USD) do roteamento global Cloudflare com validação fail-closed."
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
+variable "budget_alert_thresholds_pct" {
+  type        = list(number)
+  default     = [50, 80, 100]
+  description = "Percentuais de consumo do orçamento mensal que disparam alertas FinOps."
+  validation {
+    condition     = length(var.budget_alert_thresholds_pct) > 0 && alltrue([for t in var.budget_alert_thresholds_pct : t > 0 && t <= 100])
+    error_message = "budget_alert_thresholds_pct deve conter ao menos um percentual entre 1 e 100."
+  }
+}
+
+variable "cost_tags" {
+  type        = map(string)
+  default     = {}
+  description = "Tags adicionais de alocação de custo mescladas ao contrato padrão FinOps."
+}
 resource "cloudflare_load_balancer_monitor" "http" {
   account_id       = var.account_id
   type             = "https"

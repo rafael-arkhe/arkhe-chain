@@ -16,6 +16,62 @@ variable "retention_days" {
     error_message = "retention_days must be between 1 and 36500."
   }
 }
+
+variable "environment" {
+  type        = string
+  default     = "dev"
+  description = "Ambiente operacional para alocação de custos FinOps (dev, staging ou prod)."
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "environment deve ser 'dev', 'staging' ou 'prod'."
+  }
+}
+
+variable "cost_center" {
+  type        = string
+  default     = "arkhe-platform"
+  description = "Centro de custo FinOps associado ao armazenamento imutável de evidências."
+  validation {
+    condition     = length(trimspace(var.cost_center)) > 0
+    error_message = "cost_center não pode ser vazio."
+  }
+}
+
+variable "monthly_budget_usd" {
+  type        = number
+  default     = 300
+  description = "Teto de orçamento mensal (USD) monitorado via AWS Budgets para armazenamento de evidências."
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
+variable "budget_alert_thresholds_pct" {
+  type        = list(number)
+  default     = [50, 80, 100]
+  description = "Percentuais de consumo do orçamento mensal que disparam alertas FinOps."
+  validation {
+    condition     = length(var.budget_alert_thresholds_pct) > 0 && alltrue([for t in var.budget_alert_thresholds_pct : t > 0 && t <= 100])
+    error_message = "budget_alert_thresholds_pct deve conter ao menos um percentual entre 1 e 100."
+  }
+}
+
+variable "cost_tags" {
+  type        = map(string)
+  default     = {}
+  description = "Tags adicionais de alocação de custo mescladas ao contrato padrão FinOps."
+}
+
+variable "budget_notification_emails" {
+  type        = list(string)
+  default     = ["finops@arkhe.local"]
+  description = "Endereços de e-mail destinatários dos alertas do AWS Budgets."
+  validation {
+    condition     = length(var.budget_notification_emails) > 0 && alltrue([for e in var.budget_notification_emails : can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", e))])
+    error_message = "budget_notification_emails deve conter ao menos um e-mail válido."
+  }
+}
 resource "aws_s3_bucket" "evidence" {
   bucket              = var.bucket_name
   object_lock_enabled = true

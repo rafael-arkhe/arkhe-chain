@@ -206,6 +206,82 @@ variable "azure_resource_group_name" { type = string }
 variable "bucket_name" { type = string }
 variable "storage_account_name" { type = string }
 
+variable "environment" {
+  type        = string
+  default     = "dev"
+  description = "Ambiente operacional para alocação de custos FinOps (dev, staging ou prod)."
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "environment deve ser 'dev', 'staging' ou 'prod'."
+  }
+}
+
+variable "cost_center" {
+  type        = string
+  default     = "arkhe-platform"
+  description = "Centro de custo FinOps propagado aos módulos EKS, AKS e evidence-storage."
+  validation {
+    condition     = length(trimspace(var.cost_center)) > 0
+    error_message = "cost_center não pode ser vazio."
+  }
+}
+
+variable "cost_tags" {
+  type        = map(string)
+  default     = {}
+  description = "Tags adicionais de alocação de custo propagadas aos módulos do ambiente dev."
+}
+
+variable "budget_alert_thresholds_pct" {
+  type        = list(number)
+  default     = [50, 80, 100]
+  description = "Percentuais de alerta de orçamento propagados aos módulos do ambiente dev."
+  validation {
+    condition     = length(var.budget_alert_thresholds_pct) > 0 && alltrue([for t in var.budget_alert_thresholds_pct : t > 0 && t <= 100])
+    error_message = "budget_alert_thresholds_pct deve conter ao menos um percentual entre 1 e 100."
+  }
+}
+
+variable "budget_notification_emails" {
+  type        = list(string)
+  default     = ["finops@arkhe.local"]
+  description = "Endereços de e-mail FinOps para alertas de orçamento nos provedores AWS e Azure."
+  validation {
+    condition     = length(var.budget_notification_emails) > 0 && alltrue([for e in var.budget_notification_emails : can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", e))])
+    error_message = "budget_notification_emails deve conter ao menos um e-mail válido."
+  }
+}
+
+variable "eks_monthly_budget_usd" {
+  type        = number
+  default     = 1500
+  description = "Teto de orçamento mensal (USD) do módulo aws-eks."
+  validation {
+    condition     = var.eks_monthly_budget_usd > 0
+    error_message = "eks_monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
+variable "aks_monthly_budget_usd" {
+  type        = number
+  default     = 1500
+  description = "Teto de orçamento mensal (USD) do módulo azure-aks."
+  validation {
+    condition     = var.aks_monthly_budget_usd > 0
+    error_message = "aks_monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
+variable "evidence_monthly_budget_usd" {
+  type        = number
+  default     = 300
+  description = "Teto de orçamento mensal (USD) do módulo evidence-storage."
+  validation {
+    condition     = var.evidence_monthly_budget_usd > 0
+    error_message = "evidence_monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
 module "eks" {
   source                 = "../../modules/aws-eks"
   name                   = var.name
