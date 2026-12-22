@@ -19,6 +19,10 @@
       </svg>
       <span id="shortcutToggleLabel">Atalhos: Desligados</span>
     </button>
+    <button id="shortcutHelpBtn" type="button" aria-haspopup="dialog" aria-controls="shortcutsHelpModal" aria-label="Abrir ajuda de atalhos de teclado (atalho ?)" title="Ajuda de atalhos de teclado (?)">
+      <span aria-hidden="true">?</span>
+      <span id="shortcutHelpBtnLabel" class="sr-only">Atalhos (?)</span>
+    </button>
   </div>
   <h1><span aria-hidden="true">⚡</span> ARKHE Chladni Nuvem + Catedral v27.0</h1>
   <p>Painel Telegraph ξM-field | Parâmetros visuais: Ghost 0.577 / Convergência 0.800 | Identidade: não verificada | Observação de telemetria · UI sem autoridade</p>
@@ -367,6 +371,98 @@
     </div>
   </div>
 </main>
+
+<!-- ═══ MODAIS ACESSÍVEIS (WCAG 2.2 AA) ═══ -->
+<dialog id="confirmControlModal" class="arkhe-modal" role="dialog" aria-modal="true" aria-labelledby="confirmControlTitle" aria-describedby="confirmControlImpact">
+  <div class="modal-surface">
+    <div class="modal-header">
+      <h2 id="confirmControlTitle" class="modal-title">Confirmar ação crítica</h2>
+      <button type="button" id="confirmControlClose" class="modal-close-btn" aria-label="Fechar janela modal">✕</button>
+    </div>
+    <div class="modal-body">
+      <p id="confirmControlImpact" class="modal-impact"></p>
+      <div class="modal-command-pill">
+        <span class="modal-command-label">Comando:</span>
+        <code id="confirmControlCommand">—</code>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="confirmControlCancel" class="btn">Cancelar</button>
+      <button type="button" id="confirmControlConfirm" class="btn danger">Confirmar</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="shortcutsHelpModal" class="arkhe-modal" role="dialog" aria-modal="true" aria-labelledby="shortcutsHelpTitle" aria-describedby="shortcutsHelpNote">
+  <div class="modal-surface">
+    <div class="modal-header">
+      <h2 id="shortcutsHelpTitle" class="modal-title">Atalhos de Teclado</h2>
+      <button type="button" id="shortcutsHelpClose" class="modal-close-btn" aria-label="Fechar janela modal">✕</button>
+    </div>
+    <div class="modal-body">
+      <p id="shortcutsHelpNote" class="modal-note">Com atalhos de tecla única desligados (padrão WCAG 2.2 SC 2.1.4), utilize Alt+Shift junto com a tecla correspondente. Pressione Esc para fechar.</p>
+      <div class="shortcuts-table-wrap">
+        <table class="shortcuts-table">
+          <thead>
+            <tr>
+              <th scope="col" id="shortcutsColKeys">Atalho</th>
+              <th scope="col" id="shortcutsColAction">Ação</th>
+            </tr>
+          </thead>
+          <tbody id="shortcutsHelpBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="shortcutsHelpDone" class="btn">Fechar</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="eventInspectModal" class="arkhe-modal" role="dialog" aria-modal="true" aria-labelledby="eventInspectTitle">
+  <div class="modal-surface">
+    <div class="modal-header">
+      <h2 id="eventInspectTitle" class="modal-title">Inspeção detalhada do evento</h2>
+      <button type="button" id="eventInspectClose" class="modal-close-btn" aria-label="Fechar janela modal">✕</button>
+    </div>
+    <div class="modal-body">
+      <dl class="event-inspect-meta">
+        <div class="event-meta-item">
+          <dt id="eventFieldTimestampLabel">Horário</dt>
+          <dd id="eventInspectTimestamp">—</dd>
+        </div>
+        <div class="event-meta-item">
+          <dt id="eventFieldTypeLabel">Tipo</dt>
+          <dd id="eventInspectType">—</dd>
+        </div>
+        <div class="event-meta-item">
+          <dt id="eventFieldTopicLabel">Tópico</dt>
+          <dd id="eventInspectTopic">—</dd>
+        </div>
+        <div class="event-meta-item">
+          <dt id="eventFieldSourceLabel">Origem</dt>
+          <dd id="eventInspectSource">—</dd>
+        </div>
+        <div class="event-meta-item">
+          <dt id="eventFieldMetricLabel">Métrica</dt>
+          <dd id="eventInspectMetric">—</dd>
+        </div>
+      </dl>
+      <div class="event-inspect-message-block">
+        <div id="eventFieldMessageLabel" class="event-inspect-section-label">Mensagem</div>
+        <p id="eventInspectMessage" class="event-inspect-message">—</p>
+      </div>
+      <div class="event-inspect-payload-block">
+        <div id="eventFieldPayloadLabel" class="event-inspect-section-label">Payload JSON</div>
+        <pre id="eventInspectPayload" class="event-inspect-payload" tabindex="0">{}</pre>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="eventInspectCopy" class="btn evidence">📋 Copiar JSON</button>
+      <button type="button" id="eventInspectDone" class="btn">Fechar</button>
+    </div>
+  </div>
+</dialog>
 
 <script src="three.min.js"></script>
 <script type="module" src="dashboard.js"></script>

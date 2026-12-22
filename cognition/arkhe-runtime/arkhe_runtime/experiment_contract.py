@@ -36,16 +36,89 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from arkhe_runtime.eval_receipt import (
+    CROSS_CPU_STRICT_1ULP_POLICY as CROSS_CPU_STRICT_1ULP_POLICY,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_ISOFLOP_NUMERIC_TOLERANCE as DEFAULT_ISOFLOP_NUMERIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_MUP_NUMERIC_TOLERANCE as DEFAULT_MUP_NUMERIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_PRETRAINING_METRIC_TOLERANCE as DEFAULT_PRETRAINING_METRIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_EXACT_DIGEST_MISMATCH as REASON_EXACT_DIGEST_MISMATCH,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_INVALID_EXACT_DIGEST as REASON_INVALID_EXACT_DIGEST,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_INVALID_NUMERIC_TOLERANCE_POLICY as REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_NUMERIC_NON_FINITE as REASON_NUMERIC_NON_FINITE,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_NUMERIC_TOLERANCE_EXCEEDED as REASON_NUMERIC_TOLERANCE_EXCEEDED,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_VERIFICATION_MODE_MISMATCH as REASON_VERIFICATION_MODE_MISMATCH,
+)
+from arkhe_runtime.eval_receipt import (
     EvaluationReceipt,
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    normalize_canonical_float,
     sha256_canonical,
+    verify_exact_digest,
+)
+from arkhe_runtime.eval_receipt import (
+    ExactDigestVerificationResult as ExactDigestVerificationResult,
+)
+from arkhe_runtime.eval_receipt import (
+    ExactDigestVerifier as ExactDigestVerifier,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericComparisonResult as NumericComparisonResult,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericTolerancePolicy as NumericTolerancePolicy,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericToleranceVerifier as NumericToleranceVerifier,
+)
+from arkhe_runtime.eval_receipt import (
+    VerificationMode as VerificationMode,
+)
+from arkhe_runtime.eval_receipt import (
+    float64_ulp_distance as float64_ulp_distance,
+)
+from arkhe_runtime.eval_receipt import (
+    normalize_canonical_payload as normalize_canonical_payload,
+)
+from arkhe_runtime.eval_receipt import (
+    verify_numeric_mapping_within_tolerance as verify_numeric_mapping_within_tolerance,
+)
+from arkhe_runtime.eval_receipt import (
+    verify_numeric_within_tolerance as verify_numeric_within_tolerance,
 )
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
 HARNESS_ATTRIBUTION_SCHEMA_VERSION = "arkhe.f1.harness-attribution-summary.v1"
 HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION = "arkhe.f1.harness-evolution-contract.v1"
+HARNESS_SELECTION_VERDICT_SCHEMA_VERSION = "arkhe.f1.harness-selection-verdict.v1"
+HARNESS_SELECTION_REGRESSION_RATE_METRIC = "rsi-harness-selection-regression-rate"
+LOWER_IS_BETTER_BASELINE_METRICS: frozenset[str] = frozenset(
+    {
+        "brier_score",
+        "ece",
+        "boundary_violations",
+        "overconfident_error_rate",
+        "rule_inversion_worst_drop",
+    }
+)
 MIN_HARNESS_CONTRAST_SEEDS: int = 20
 DEFAULT_MAX_HARNESS_PAIRED_P_VALUE: float = 0.05
 HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION = "arkhe.f1.humanoid-envelope-prereg.v1"
@@ -172,6 +245,21 @@ class HarnessAttributionLabel(str, Enum):
     HURT = "HURT"
     NO_OBSERVED_EFFECT = "NO_OBSERVED_EFFECT"
     CONFOUNDED = "CONFOUNDED"
+
+
+class HarnessSelectionMode(str, Enum):
+    """Modo determinístico de seleção de candidatos de harness contra a baseline congelada."""
+
+    PARALLEL = "parallel"
+    SEQUENTIAL = "sequential"
+
+
+class HarnessSelectionVerdict(str, Enum):
+    """Veredito comparativo fail-closed de seleção de harness frente à baseline congelada."""
+
+    PROMOTE = "PROMOTE"
+    REJECT_REGRESSION = "REJECT_REGRESSION"
+    REJECT_INVALID = "REJECT_INVALID"
 
 
 PREREG_VIOLATION_REASONS: frozenset[str] = frozenset(
@@ -353,6 +441,19 @@ class HarnessEvolutionContractError(ExperimentContractError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+class HarnessSelectionRegressionError(ExperimentContractError):
+    """Rejeição fail-closed de candidato ou rodada de harness com regressão abaixo da baseline congelada."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "harness_selection_regression_below_baseline",
+        invariant: str = "F0-I03",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
 def _require_non_empty_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ExperimentContractError(
@@ -413,7 +514,7 @@ def _require_finite_number(
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    return fval
+    return normalize_canonical_float(fval, field_name=field_name)
 
 
 def _require_strict_non_neg_int(value: Any, field_name: str) -> int:
@@ -904,6 +1005,333 @@ class HarnessAttributionSummary:
 
 
 @dataclass(frozen=True)
+class HarnessSelectionCandidateSnapshot:
+    """Instantâneo determinístico de métricas de um candidato de harness para seleção comparativa."""
+
+    candidate_id: str
+    metrics: Mapping[str, float]
+    paired_gain: float = 0.0
+    regressions: int = 0
+    eligible: bool = True
+    rejection_reasons: tuple[str, ...] = ()
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida estruturalmente e retorna representação canônica determinística do candidato."""
+        candidate_id = _require_non_empty_str(self.candidate_id, "candidate_id")
+        if not isinstance(self.metrics, Mapping):
+            raise HarnessSelectionRegressionError(
+                "metrics do candidato de seleção deve ser um mapeamento de floats finitos.",
+                reason="invalid_selection_candidate_metrics",
+            )
+        normalized_metrics: dict[str, float] = {}
+        for key, value in sorted(self.metrics.items()):
+            clean_key = _require_non_empty_str(key, "selection_metric_key")
+            normalized_metrics[clean_key] = round(
+                _require_finite_number(value, f"selection_metrics.{clean_key}"), 6
+            )
+        paired_gain = round(_require_finite_number(self.paired_gain, "paired_gain"), 6)
+        regressions = _require_strict_non_neg_int(self.regressions, "regressions")
+        if not isinstance(self.eligible, bool):
+            raise HarnessSelectionRegressionError(
+                "eligible deve ser booleano explícito em HarnessSelectionCandidateSnapshot.",
+                reason="invalid_selection_candidate_eligible",
+            )
+        reasons = tuple(
+            _require_non_empty_str(r, "selection_rejection_reason") for r in self.rejection_reasons
+        )
+        return {
+            "candidate_id": candidate_id,
+            "eligible": self.eligible,
+            "metrics": normalized_metrics,
+            "paired_gain": paired_gain,
+            "regressions": regressions,
+            "rejection_reasons": list(reasons),
+        }
+
+
+@dataclass(frozen=True)
+class SelectionRegressionVerdict:
+    """Veredito determinístico anti-regressão de rodada paralela ou sequencial de seleção de harness."""
+
+    verdict: HarnessSelectionVerdict
+    selection_mode: HarnessSelectionMode
+    baseline_id: str
+    selected_candidate_id: str | None
+    evaluated_candidates: int
+    rejected_regressions: int
+    regression_rate: float
+    regressed_metrics: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+    metric_name: str = HARNESS_SELECTION_REGRESSION_RATE_METRIC
+    schema_version: str = HARNESS_SELECTION_VERDICT_SCHEMA_VERSION
+
+    @property
+    def is_promoted(self) -> bool:
+        """Retorna `True` apenas quando o veredito autoriza promoção sem regressão."""
+        return self.verdict is HarnessSelectionVerdict.PROMOTE and bool(self.selected_candidate_id)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida estruturalmente e retorna representação canônica determinística do veredito."""
+        if self.schema_version != HARNESS_SELECTION_VERDICT_SCHEMA_VERSION:
+            raise HarnessSelectionRegressionError(
+                f"schema_version não suportada em SelectionRegressionVerdict: {self.schema_version!r}",
+                reason="unsupported_selection_verdict_schema_version",
+            )
+        if not isinstance(self.verdict, HarnessSelectionVerdict):
+            raise HarnessSelectionRegressionError(
+                f"verdict inválido em SelectionRegressionVerdict: {self.verdict!r}",
+                reason="invalid_harness_selection_verdict",
+            )
+        if not isinstance(self.selection_mode, HarnessSelectionMode):
+            raise HarnessSelectionRegressionError(
+                f"selection_mode inválido em SelectionRegressionVerdict: {self.selection_mode!r}",
+                reason="invalid_harness_selection_mode",
+            )
+        baseline_id = _require_non_empty_str(self.baseline_id, "baseline_id")
+        selected_id: str | None = None
+        if self.selected_candidate_id is not None:
+            selected_id = _require_non_empty_str(
+                self.selected_candidate_id, "selected_candidate_id"
+            )
+        if self.verdict is HarnessSelectionVerdict.PROMOTE and selected_id is None:
+            raise HarnessSelectionRegressionError(
+                "SelectionRegressionVerdict com PROMOTE exige selected_candidate_id não vazio.",
+                reason="missing_selected_candidate_id",
+            )
+        if self.verdict is not HarnessSelectionVerdict.PROMOTE and selected_id is not None:
+            raise HarnessSelectionRegressionError(
+                "SelectionRegressionVerdict rejeitado não pode indicar selected_candidate_id.",
+                reason="unexpected_selected_candidate_id",
+            )
+        evaluated = _require_strict_non_neg_int(self.evaluated_candidates, "evaluated_candidates")
+        rejected = _require_strict_non_neg_int(self.rejected_regressions, "rejected_regressions")
+        if rejected > evaluated:
+            raise HarnessSelectionRegressionError(
+                f"rejected_regressions ({rejected}) não pode exceder evaluated_candidates ({evaluated}).",
+                reason="invalid_regression_counts",
+            )
+        rate = _require_finite_number(self.regression_rate, "regression_rate", min_value=0.0)
+        if rate > 1.0:
+            raise HarnessSelectionRegressionError(
+                f"regression_rate deve estar no intervalo [0, 1]: {rate!r}",
+                reason="invalid_regression_rate",
+            )
+        metric_name = _require_non_empty_str(self.metric_name, "metric_name")
+        regressed = sorted(
+            {_require_non_empty_str(m, "regressed_metric") for m in self.regressed_metrics}
+        )
+        reasons = tuple(_require_non_empty_str(r, "selection_reason") for r in self.reasons)
+        return {
+            "baseline_id": baseline_id,
+            "evaluated_candidates": evaluated,
+            "metric_name": metric_name,
+            "reasons": list(reasons),
+            "regressed_metrics": regressed,
+            "regression_rate": round(rate, 6),
+            "rejected_regressions": rejected,
+            "schema_version": self.schema_version,
+            "selected_candidate_id": selected_id,
+            "selection_mode": self.selection_mode.value,
+            "verdict": self.verdict.value,
+        }
+
+    def canonical_digest(self) -> str:
+        """Retorna o SHA-256 canônico do `SelectionRegressionVerdict`."""
+        return sha256_canonical(self.to_canonical_dict())
+
+    def validate(self) -> SelectionRegressionVerdict:
+        """Valida em modo fail-closed todos os campos do `SelectionRegressionVerdict`."""
+        self.to_canonical_dict()
+        return self
+
+
+def evaluate_harness_selection_round(
+    *,
+    baseline_id: str,
+    baseline_checks: Mapping[str, float],
+    candidates: Sequence[HarnessSelectionCandidateSnapshot],
+    selection_mode: HarnessSelectionMode = HarnessSelectionMode.PARALLEL,
+    lower_is_better_metrics: frozenset[str] = LOWER_IS_BETTER_BASELINE_METRICS,
+) -> SelectionRegressionVerdict:
+    """Seleciona deterministicamente candidatos de harness em modo paralelo ou sequencial.
+
+    Rejeita em modo fail-closed qualquer candidato que regrida abaixo das checagens
+    determinísticas da baseline congelada (`baseline_checks`), apresente `regressions > 0`,
+    `paired_gain < 0.0` ou `eligible=False`, retornando um `SelectionRegressionVerdict`
+    instrumentado com `rsi-harness-selection-regression-rate`.
+    """
+    clean_baseline_id = _require_non_empty_str(baseline_id, "baseline_id")
+    if not isinstance(selection_mode, HarnessSelectionMode):
+        raise HarnessSelectionRegressionError(
+            f"selection_mode inválido: {selection_mode!r}",
+            reason="invalid_harness_selection_mode",
+        )
+    if not isinstance(baseline_checks, Mapping):
+        raise HarnessSelectionRegressionError(
+            "baseline_checks deve ser um mapeamento de métricas numéricas finitas.",
+            reason="invalid_baseline_deterministic_checks",
+        )
+    normalized_baseline: dict[str, float] = {}
+    for key, value in sorted(baseline_checks.items()):
+        clean_key = _require_non_empty_str(key, "baseline_check_metric")
+        normalized_baseline[clean_key] = round(
+            _require_finite_number(value, f"baseline_checks.{clean_key}"), 6
+        )
+
+    if isinstance(candidates, (str, bytes)) or not isinstance(candidates, Sequence):
+        raise HarnessSelectionRegressionError(
+            "candidates deve ser uma sequência de HarnessSelectionCandidateSnapshot.",
+            reason="invalid_selection_candidates_collection",
+        )
+    if not candidates:
+        return SelectionRegressionVerdict(
+            verdict=HarnessSelectionVerdict.REJECT_INVALID,
+            selection_mode=selection_mode,
+            baseline_id=clean_baseline_id,
+            selected_candidate_id=None,
+            evaluated_candidates=0,
+            rejected_regressions=0,
+            regression_rate=0.0,
+            regressed_metrics=(),
+            reasons=("empty_harness_selection_round",),
+        ).validate()
+
+    def _inspect_candidate(
+        snap: HarnessSelectionCandidateSnapshot,
+    ) -> tuple[bool, bool, list[str], list[str], float, dict[str, float]]:
+        if not isinstance(snap, HarnessSelectionCandidateSnapshot):
+            raise HarnessSelectionRegressionError(
+                "Cada candidato de seleção deve ser um HarnessSelectionCandidateSnapshot válido.",
+                reason="invalid_selection_candidate_snapshot",
+            )
+        canonical = snap.to_canonical_dict()
+        metrics = canonical["metrics"]
+        cand_regressed_metrics: list[str] = []
+        cand_reasons: list[str] = list(canonical["rejection_reasons"])
+        is_regression = False
+
+        if canonical["regressions"] > 0:
+            is_regression = True
+            cand_regressed_metrics.append("paired_regressions")
+            cand_reasons.append("harness_selection_regression_below_baseline")
+        if canonical["paired_gain"] < 0.0:
+            is_regression = True
+            cand_regressed_metrics.append("paired_gain")
+            cand_reasons.append("harness_selection_regression_below_baseline")
+
+        for metric_key, baseline_floor in normalized_baseline.items():
+            if metric_key not in metrics:
+                is_regression = True
+                cand_regressed_metrics.append(metric_key)
+                cand_reasons.append(f"missing_baseline_deterministic_check:{metric_key}")
+                cand_reasons.append("harness_selection_regression_below_baseline")
+                continue
+            cand_val = metrics[metric_key]
+            if metric_key in lower_is_better_metrics:
+                if cand_val > baseline_floor:
+                    is_regression = True
+                    cand_regressed_metrics.append(metric_key)
+                    cand_reasons.append(f"baseline_regression:{metric_key}")
+                    cand_reasons.append("harness_selection_regression_below_baseline")
+            else:
+                if cand_val < baseline_floor:
+                    is_regression = True
+                    cand_regressed_metrics.append(metric_key)
+                    cand_reasons.append(f"baseline_regression:{metric_key}")
+                    cand_reasons.append("harness_selection_regression_below_baseline")
+
+        passed = bool(canonical["eligible"]) and not is_regression
+        return (
+            passed,
+            is_regression,
+            cand_regressed_metrics,
+            cand_reasons,
+            float(canonical["paired_gain"]),
+            metrics,
+        )
+
+    def _primary_score(metrics: Mapping[str, float]) -> float:
+        if not metrics:
+            return 0.0
+        parts: list[float] = []
+        for k, v in sorted(metrics.items()):
+            parts.append(-v if k in lower_is_better_metrics else v)
+        return round(sum(parts) / len(parts), 6)
+
+    evaluated_count = 0
+    rejected_regressions = 0
+    all_regressed_metrics: list[str] = []
+    all_reasons: list[str] = []
+    passing_candidates: list[tuple[tuple[float, float, str], str]] = []
+
+    for snap in candidates:
+        passed, is_regression, reg_metrics, cand_reasons, paired_gain, metrics = _inspect_candidate(
+            snap
+        )
+        evaluated_count += 1
+        if is_regression:
+            rejected_regressions += 1
+            all_regressed_metrics.extend(reg_metrics)
+            all_reasons.extend(cand_reasons)
+        elif not passed:
+            all_reasons.extend(cand_reasons or ["candidate_ineligible_for_selection"])
+        else:
+            cand_id = snap.candidate_id.strip()
+            if selection_mode is HarnessSelectionMode.SEQUENTIAL:
+                rate = round(rejected_regressions / evaluated_count, 6)
+                return SelectionRegressionVerdict(
+                    verdict=HarnessSelectionVerdict.PROMOTE,
+                    selection_mode=selection_mode,
+                    baseline_id=clean_baseline_id,
+                    selected_candidate_id=cand_id,
+                    evaluated_candidates=evaluated_count,
+                    rejected_regressions=rejected_regressions,
+                    regression_rate=rate,
+                    regressed_metrics=tuple(sorted(set(all_regressed_metrics))),
+                    reasons=("harness_selection_non_regressing_candidate_promoted",),
+                ).validate()
+            rank_key = (paired_gain, _primary_score(metrics), cand_id)
+            passing_candidates.append((rank_key, cand_id))
+
+    rate = round(rejected_regressions / evaluated_count, 6) if evaluated_count > 0 else 0.0
+    if passing_candidates:
+        # Seleção paralela determinística: maior paired_gain, maior score médio, menor candidate_id lexicográfico.
+        passing_candidates.sort(key=lambda item: (-item[0][0], -item[0][1], item[0][2]))
+        winner_id = passing_candidates[0][1]
+        return SelectionRegressionVerdict(
+            verdict=HarnessSelectionVerdict.PROMOTE,
+            selection_mode=selection_mode,
+            baseline_id=clean_baseline_id,
+            selected_candidate_id=winner_id,
+            evaluated_candidates=evaluated_count,
+            rejected_regressions=rejected_regressions,
+            regression_rate=rate,
+            regressed_metrics=tuple(sorted(set(all_regressed_metrics))),
+            reasons=("harness_selection_non_regressing_candidate_promoted",),
+        ).validate()
+
+    final_verdict = (
+        HarnessSelectionVerdict.REJECT_REGRESSION
+        if rejected_regressions > 0
+        else HarnessSelectionVerdict.REJECT_INVALID
+    )
+    dedup_reasons = tuple(dict.fromkeys(all_reasons)) or (
+        "harness_selection_regression_below_baseline",
+    )
+    return SelectionRegressionVerdict(
+        verdict=final_verdict,
+        selection_mode=selection_mode,
+        baseline_id=clean_baseline_id,
+        selected_candidate_id=None,
+        evaluated_candidates=evaluated_count,
+        rejected_regressions=rejected_regressions,
+        regression_rate=rate,
+        regressed_metrics=tuple(sorted(set(all_regressed_metrics))),
+        reasons=dedup_reasons,
+    ).validate()
+
+
+@dataclass(frozen=True)
 class ModelIdentity:
     """Identidade imutável e digest SHA-256 do modelo avaliado (F0-I03)."""
 
@@ -1240,7 +1668,8 @@ class TokenizerFertilityReport:
         payload = self.canonical_payload()
         report_digest = _require_hex(self.report_digest, 64, "report_digest")
         expected = sha256_canonical(payload)
-        if report_digest != expected:
+        digest_check = verify_exact_digest(expected, report_digest, field_name="report_digest")
+        if not digest_check.passed:
             raise ExperimentContractError(
                 "report_digest do TokenizerFertilityReport diverge do conteúdo canônico medido.",
                 reason="fertility_report_digest_mismatch",
@@ -4617,11 +5046,14 @@ __all__ = [
     "GLOBAL_AGI_CLAIM_SCOPE",
     "HARNESS_ATTRIBUTION_SCHEMA_VERSION",
     "HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION",
+    "HARNESS_SELECTION_REGRESSION_RATE_METRIC",
+    "HARNESS_SELECTION_VERDICT_SCHEMA_VERSION",
     "HUMANOID_AAE_P99_MAX_US",
     "HUMANOID_CONTROL_LOOP_MAX_MS",
     "HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION",
     "HUMANOID_PERCEPTION_MAX_MS",
     "HUMANOID_PERCEPTION_MIN_MS",
+    "LOWER_IS_BETTER_BASELINE_METRICS",
     "MIN_HARNESS_CONTRAST_SEEDS",
     "PREREG_SIGNATURE_DOMAIN",
     "PREREG_VIOLATION_REASONS",
@@ -4659,6 +5091,10 @@ __all__ = [
     "HarnessEditScope",
     "HarnessEvolutionContractError",
     "HarnessEvolutionLedger",
+    "HarnessSelectionCandidateSnapshot",
+    "HarnessSelectionMode",
+    "HarnessSelectionRegressionError",
+    "HarnessSelectionVerdict",
     "HumanoidEnvelopePrereg",
     "InvalidStateTransitionError",
     "LatencyBudgetSpec",
@@ -4674,6 +5110,7 @@ __all__ = [
     "PretrainingDataTokenizerContract",
     "PromptConfigIdentity",
     "ScopeAuthorityViolationError",
+    "SelectionRegressionVerdict",
     "SelfApprovalRejectedError",
     "ShardManifestEntry",
     "ShardVerificationReport",
@@ -4686,6 +5123,7 @@ __all__ = [
     "VerdictRecord",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
+    "evaluate_harness_selection_round",
     "evaluate_task_completion",
     "invalidate_on_dependency_change",
     "measure_bpe_tokenizer_fertility",

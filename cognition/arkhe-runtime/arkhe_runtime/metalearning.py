@@ -146,11 +146,21 @@ class MetaController:
         """Retorna cópia das penalidades acumuladas por rejeição do ActionGate."""
         return dict(self._gate_rejection_penalties)
 
+    @property
+    def gate_rejection_history(self) -> tuple[GateRejectionFeedback, ...]:
+        """Retorna cópia imutável do histórico de rejeições registradas no MetaController."""
+        return tuple(self._gate_rejection_history)
+
     def action_rejection_penalty(self, action: str) -> float:
         """Retorna a penalidade acumulada para uma ação vetada pelo ActionGate."""
         return float(self._gate_rejection_penalties.get(action, 0.0))
 
-    def record_gate_rejection(self, feedback: GateRejectionFeedback) -> dict[str, Any]:
+    def record_gate_rejection(
+        self,
+        feedback: GateRejectionFeedback,
+        *,
+        trigger_reflect: bool = True,
+    ) -> dict[str, Any]:
         """Registra rejeição do ActionGate após rollback e executa `reflect()` com sinal negativo."""
         penalty_delta = max(0.0, float(feedback.penalty_delta))
         if not np.isfinite(penalty_delta):
@@ -159,6 +169,19 @@ class MetaController:
             current = self._gate_rejection_penalties.get(feedback.action, 0.0)
             self._gate_rejection_penalties[feedback.action] = current + penalty_delta
         self._gate_rejection_history.append(feedback)
+
+        if not trigger_reflect:
+            return {
+                "alpha": self.alpha,
+                "lr": self.lr,
+                "horizon": self.horizon,
+                "replay_capacity": self.replay_capacity,
+                "gate_rejection_recorded": True,
+                "gate_rejection_reason": feedback.reason_code,
+                "gate_rejection_action": feedback.action,
+                "action_penalties": dict(self._gate_rejection_penalties),
+                "rejection_count": len(self._gate_rejection_history),
+            }
 
         raw_error = float(feedback.prediction_error)
         safe_error = raw_error if np.isfinite(raw_error) else 0.0

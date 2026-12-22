@@ -18,4 +18,6 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 serde_json.workspace = true
+# Fuzzing opcional (`enable_fuzz` em `cargo-generate.toml`): registre o alvo `cargo-fuzz` / `libFuzzer` em `fuzz/Cargo.toml`.

@@ -40,7 +40,7 @@ risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
 
 [dev-dependencies]
-proptest = "=1.9.0"
+proptest.workspace = true
 arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-44", "ml-dsa-65", "legacy-fips204-context-audit"] }
 rand.workspace = true
 

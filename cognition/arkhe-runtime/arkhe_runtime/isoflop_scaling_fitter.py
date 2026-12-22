@@ -24,7 +24,15 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
 
-from arkhe_runtime.eval_receipt import sha256_canonical
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_ISOFLOP_NUMERIC_TOLERANCE,
+    NumericTolerancePolicy,
+    VerificationMode,
+    normalize_canonical_float,
+    sha256_canonical,
+    verify_exact_digest,
+    verify_numeric_within_tolerance,
+)
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     ExperimentContractError,
@@ -139,7 +147,7 @@ def _require_finite_float(
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    return fval
+    return normalize_canonical_float(fval, field_name=field_name)
 
 
 def _z_multiplier(confidence_level: float) -> float:
@@ -375,13 +383,23 @@ def verify_isoflop_empirical_report(
     *,
     forecast: IsoFlopScalingForecast | None = None,
     max_prediction_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
+    numeric_tolerance: NumericTolerancePolicy = DEFAULT_ISOFLOP_NUMERIC_TOLERANCE,
 ) -> None:
-    """Verifica integridade, acoplamento ao forecast e limiar de erro empírico IsoFLOP."""
+    """Verifica integridade exata do digest, acoplamento ao forecast e tolerância numérica explícita."""
     if not isinstance(report, IsoFlopEmpiricalRunReport):
         raise IsoFlopScalingError(
             "Relatório empírico IsoFLOP deve ser instância válida de IsoFlopEmpiricalRunReport.",
             reason="invalid_isoflop_empirical_report",
             invariant="F0-I08",
+        )
+    if (
+        not isinstance(numeric_tolerance, NumericTolerancePolicy)
+        or numeric_tolerance.mode is not VerificationMode.NUMERIC_TOLERANCE
+    ):
+        raise IsoFlopScalingError(
+            "verify_isoflop_empirical_report exige NumericTolerancePolicy explícita válida.",
+            reason="invalid_numeric_tolerance_policy",
+            invariant="F0-I03",
         )
     threshold = _require_finite_float(
         max_prediction_error_pct, "max_prediction_error_pct", strictly_positive=True
@@ -406,7 +424,8 @@ def verify_isoflop_empirical_report(
         ) from exc
 
     expected_digest = sha256_canonical(canonical)
-    if digest != expected_digest:
+    digest_check = verify_exact_digest(expected_digest, digest, field_name="evidence_digest")
+    if not digest_check.passed:
         raise IsoFlopScalingError(
             "evidence_digest do relatório empírico IsoFLOP diverge do conteúdo canônico.",
             reason="isoflop_empirical_report_digest_mismatch",
@@ -414,10 +433,15 @@ def verify_isoflop_empirical_report(
         )
 
     expected_err = compute_isoflop_prediction_error_pct(report.predicted_loss, report.actual_loss)
-    if abs(float(report.prediction_error_pct) - expected_err) > 1e-3:
+    err_check = verify_numeric_within_tolerance(
+        expected_err,
+        float(report.prediction_error_pct),
+        policy=numeric_tolerance,
+    )
+    if not err_check.passed:
         raise IsoFlopScalingError(
             f"prediction_error_pct ({report.prediction_error_pct:.6f}%) diverge do cálculo "
-            f"determinístico ({expected_err:.6f}%).",
+            f"determinístico ({expected_err:.6f}%) sob política {numeric_tolerance.policy_id}.",
             reason="isoflop_prediction_error_mismatch",
             invariant="F0-I10",
         )
@@ -436,14 +460,15 @@ def verify_isoflop_empirical_report(
                 reason="isoflop_empirical_forecast_id_mismatch",
                 invariant="F0-I08",
             )
-        if not math.isclose(
-            float(report.predicted_loss),
+        loss_check = verify_numeric_within_tolerance(
             float(forecast.target_allocation.predicted_validation_loss),
-            rel_tol=1e-4,
-            abs_tol=1e-4,
-        ):
+            float(report.predicted_loss),
+            policy=numeric_tolerance,
+        )
+        if not loss_check.passed:
             raise IsoFlopScalingError(
-                "predicted_loss do relatório empírico diverge de target_allocation.predicted_validation_loss.",
+                "predicted_loss do relatório empírico diverge de "
+                f"target_allocation.predicted_validation_loss sob política {numeric_tolerance.policy_id}.",
                 reason="isoflop_empirical_predicted_loss_mismatch",
                 invariant="F0-I08",
             )
@@ -1339,7 +1364,10 @@ def verify_isoflop_scaling_forecast(
         )
 
     expected_digest = sha256_canonical(forecast.to_canonical_dict())
-    if forecast.frozen_digest != expected_digest:
+    digest_check = verify_exact_digest(
+        expected_digest, forecast.frozen_digest, field_name="frozen_digest"
+    )
+    if not digest_check.passed:
         raise IsoFlopScalingError(
             "Digest SHA-256 congelado do forecast IsoFLOP F4 foi adulterado ou diverge do conteúdo.",
             reason="isoflop_forecast_digest_mismatch",
@@ -1367,6 +1395,7 @@ def evaluate_isoflop_f4_gate(
     compute_consistency_tolerance: float = DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
     empirical_report: IsoFlopEmpiricalRunReport | None = None,
     max_prediction_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
+    numeric_tolerance: NumericTolerancePolicy = DEFAULT_ISOFLOP_NUMERIC_TOLERANCE,
 ) -> IsoFlopGateDecision:
     """Executa o Gate F4 fail-closed exigindo escada `50M -> 200M -> 500M` e forecast congelado."""
     if not isinstance(manifest, ExperimentManifest):
@@ -1467,6 +1496,7 @@ def evaluate_isoflop_f4_gate(
             empirical_report,
             forecast=frozen_forecast,
             max_prediction_error_pct=max_prediction_error_pct,
+            numeric_tolerance=numeric_tolerance,
         )
         reasons.append("isoflop_empirical_prediction_error_verified")
     reasons.append("conditional_forecast_not_demonstrated_evidence")

@@ -23,6 +23,7 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
     reserved = [
         ("kernel/arkhe-core", "arkhe-core"),
         ("kernel/arkhe-kernel", "arkhe-kernel"),
+        ("kernel/arkhe-l10n", "arkhe-l10n"),
         ("governance/arkhe-governance", "arkhe-governance"),
         ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
         ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
@@ -175,18 +176,18 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
-            # arkhe-l10n is in deprecated_duplicates, NOT allowlisted for arkhe-solana
-            dup = root / "crates/arkhe-l10n"
+            # arkhe-crypto is in deprecated_duplicates, NOT allowlisted for arkhe-solana
+            dup = root / "crates/arkhe-crypto"
             dup.mkdir(parents=True)
             (dup / "Cargo.toml").write_text(
-                '[package]\nname = "arkhe-l10n"\nversion = "0.1.0"\n',
+                '[package]\nname = "arkhe-crypto"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
             errors = guard.validate_repository(
                 root, "rafael-arkhe/arkhe-solana", self.registry_path
             )
             self.assertTrue(
-                any("arkhe-l10n" in e and "deprecated_duplicates" in e for e in errors),
+                any("arkhe-crypto" in e and "deprecated_duplicates" in e for e in errors),
                 errors,
             )
 

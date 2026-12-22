@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import tarfile
 from collections.abc import Sequence
 from decimal import Decimal
@@ -43,7 +44,83 @@ from ..policy import (
 RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 METRIC_SCALE = 1_000_000.0
 FIXED_POINT_SCALE = 1_000_000
-FORMAL_BUNDLE_LOCK_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
+FORMAL_BUNDLE_LOCK_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v2"
+TRUSTED_BASE_MANIFEST_SCHEMA_VERSION = "arkhe-trusted-base-manifest-v1"
+_REQUIRED_TRUSTED_BASE_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "source_hash",
+    "binary_hash",
+    "proof_hash",
+    "compiler_version",
+    "axioms_manifest_hash",
+    "declared_scope",
+    "residual_risks",
+)
+_DISALLOWED_COMPILER_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"unknown", "unpinned", "latest", "dev", "tbd", "none", "n/a"}
+)
+_FORBIDDEN_LEAN_KEYWORDS: tuple[str, ...] = ("admit", "axiom", "sorry")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _sha256_canonical_json(payload: Any) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _validate_trusted_base_manifest(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "FAIL_CLOSED: bloco obrigatório 'trusted_base_manifest' ausente ou inválido no lockfile"
+        )
+    missing = [f for f in _REQUIRED_TRUSTED_BASE_FIELDS if f not in raw]
+    if missing:
+        raise ValueError(
+            f"FAIL_CLOSED: campos obrigatórios ausentes em trusted_base_manifest: {missing}"
+        )
+    unknown = sorted(set(raw.keys()) - set(_REQUIRED_TRUSTED_BASE_FIELDS))
+    if unknown:
+        raise ValueError(f"FAIL_CLOSED: campos não declarados em trusted_base_manifest: {unknown}")
+    if raw["schema_version"] != TRUSTED_BASE_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"FAIL_CLOSED: schema_version inválido em trusted_base_manifest: "
+            f"{raw['schema_version']!r}"
+        )
+    compiler_version = raw["compiler_version"]
+    if (
+        not isinstance(compiler_version, str)
+        or not compiler_version.strip()
+        or compiler_version.strip().lower() in _DISALLOWED_COMPILER_PLACEHOLDERS
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: compiler_version inválido em trusted_base_manifest: {compiler_version!r}"
+        )
+    declared_scope = raw["declared_scope"]
+    if not isinstance(declared_scope, str) or not declared_scope.strip():
+        raise ValueError("FAIL_CLOSED: declared_scope inválido em trusted_base_manifest")
+    residual_risks = raw["residual_risks"]
+    if (
+        not isinstance(residual_risks, list)
+        or not residual_risks
+        or any(not isinstance(item, str) or not item.strip() for item in residual_risks)
+    ):
+        raise ValueError("FAIL_CLOSED: residual_risks inválido em trusted_base_manifest")
+    normalized: dict[str, Any] = {
+        "compiler_version": compiler_version.strip(),
+        "declared_scope": declared_scope.strip(),
+        "residual_risks": [item.strip() for item in residual_risks],
+        "schema_version": TRUSTED_BASE_MANIFEST_SCHEMA_VERSION,
+    }
+    for field in ("source_hash", "binary_hash", "proof_hash", "axioms_manifest_hash"):
+        val = raw[field]
+        if (
+            not isinstance(val, str)
+            or not _SHA256_HEX_RE.fullmatch(val.strip().lower())
+            or all(ch == "0" for ch in val.strip())
+        ):
+            raise ValueError(f"FAIL_CLOSED: trusted_base_manifest.{field} inválido: {val!r}")
+        normalized[field] = val.strip().lower()
+    return normalized
 
 
 def _discover_formal_bundle_lock() -> Path:
@@ -78,6 +155,8 @@ def load_locked_agi_params(lock_path: Path | None = None) -> dict[str, Decimal]:
             f"FAIL_CLOSED: schema_version inválido em {resolved_lock}: {lock.get('schema_version')!r}"
         )
 
+    trusted_base = _validate_trusted_base_manifest(lock.get("trusted_base_manifest"))
+
     expected_bundle_sha = lock.get("bundle_sha256")
     if not isinstance(expected_bundle_sha, str) or len(expected_bundle_sha) != 64:
         raise ValueError(f"FAIL_CLOSED: bundle_sha256 inválido em {resolved_lock}")
@@ -108,22 +187,21 @@ def load_locked_agi_params(lock_path: Path | None = None) -> dict[str, Decimal]:
     if not isinstance(expected_params_sha, str) or len(expected_params_sha) != 64:
         raise ValueError(f"FAIL_CLOSED: sha256 de agi_params.json inválido em {resolved_lock}")
 
-    params_bytes: bytes | None = None
+    extracted: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
         for member in tf.getmembers():
-            if member.name == "agi_params.json":
-                if not member.isfile():
-                    raise ValueError(
-                        "FAIL_CLOSED: agi_params.json no bundle não é arquivo regular."
-                    )
-                fobj = tf.extractfile(member)
-                if fobj is None:
-                    raise ValueError("FAIL_CLOSED: falha ao extrair agi_params.json do bundle.")
-                params_bytes = fobj.read()
-                break
+            if not member.isfile():
+                raise ValueError(
+                    f"FAIL_CLOSED: membro não-arquivo no bundle formal: {member.name!r}"
+                )
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                raise ValueError(f"FAIL_CLOSED: falha ao extrair {member.name!r} do bundle.")
+            extracted[member.name] = fobj.read()
 
-    if params_bytes is None:
+    if "agi_params.json" not in extracted:
         raise ValueError("FAIL_CLOSED: agi_params.json não encontrado no bundle formal.")
+    params_bytes = extracted["agi_params.json"]
 
     actual_params_sha = hashlib.sha256(params_bytes).hexdigest()
     if actual_params_sha != expected_params_sha.lower():
@@ -131,6 +209,60 @@ def load_locked_agi_params(lock_path: Path | None = None) -> dict[str, Decimal]:
             f"FAIL_CLOSED: SHA-256 de agi_params.json diverge do lockfile: "
             f"esperado {expected_params_sha}, obtido {actual_params_sha}"
         )
+
+    for required_member in ("manifest.json", "agi_kernel_abi.json", "agi_kernel_vectors.json"):
+        if required_member not in extracted:
+            raise ValueError(
+                f"FAIL_CLOSED: artefato obrigatório {required_member!r} ausente no bundle formal."
+            )
+    bundle_manifest = json.loads(extracted["manifest.json"].decode("utf-8"))
+    source_files = {
+        name: hashlib.sha256(extracted[name]).hexdigest()
+        for name in sorted(extracted)
+        if name != "manifest.json"
+    }
+    derived_digests = {
+        "source_hash": _sha256_canonical_json(
+            {
+                "files": source_files,
+                "source_repo": str(
+                    bundle_manifest.get("source_repo") or lock.get("source_repo") or ""
+                ),
+                "source_rev": str(
+                    bundle_manifest.get("source_rev") or lock.get("source_rev") or ""
+                ),
+            }
+        ),
+        "binary_hash": actual_bundle_sha,
+        "proof_hash": _sha256_canonical_json(
+            {
+                "agi_kernel_vectors_sha256": hashlib.sha256(
+                    extracted["agi_kernel_vectors.json"]
+                ).hexdigest(),
+                "agi_params_sha256": actual_params_sha,
+                **(
+                    {"acal_tau_sha256": hashlib.sha256(extracted["AcalTau.lean"]).hexdigest()}
+                    if "AcalTau.lean" in extracted
+                    else {}
+                ),
+            }
+        ),
+        "axioms_manifest_hash": _sha256_canonical_json(
+            {
+                "agi_kernel_abi_sha256": hashlib.sha256(
+                    extracted["agi_kernel_abi.json"]
+                ).hexdigest(),
+                "forbidden_lean_keywords": list(_FORBIDDEN_LEAN_KEYWORDS),
+                "manifest_sha256": hashlib.sha256(extracted["manifest.json"]).hexdigest(),
+            }
+        ),
+    }
+    for field, expected_digest in derived_digests.items():
+        if trusted_base[field] != expected_digest:
+            raise ValueError(
+                f"FAIL_CLOSED: divergência em trusted_base_manifest.{field}: "
+                f"declarado {trusted_base[field]}, calculado {expected_digest}"
+            )
 
     raw = json.loads(params_bytes.decode("utf-8"), parse_float=Decimal)
     if not isinstance(raw, dict):

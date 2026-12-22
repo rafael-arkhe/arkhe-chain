@@ -1223,6 +1223,7 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         f6_decision_digest=f6_decision.decision_digest,
         shard_report_digest=_hex64("5"),
         mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -1448,6 +1449,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         f1_hash: str,
         shard_report_digest: str | None,
         mup_evidence_digest: str | None,
+        tokenizer_digest: str = _hex64("1"),
     ) -> PretrainingPromotionBundle:
         return PretrainingPromotionBundle(
             f1_experiment_hash=f1_hash,
@@ -1460,14 +1462,16 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             f6_decision_digest=f6_decision.decision_digest,
             shard_report_digest=shard_report_digest,
             mup_evidence_digest=mup_evidence_digest,
+            tokenizer_digest=tokenizer_digest,
             global_agi_validated=False,
         )
 
-    # 1. Ausência de shard_report_digest e mup_evidence_digest no bundle -> bloqueado fail-closed
+    # 1. Ausência de shard_report_digest, mup_evidence_digest e tokenizer_digest no bundle -> bloqueado fail-closed
     missing_digests_bundle = _make_bundle(
         f1_hash=manifest_measured_mup.artifact_digest(),
         shard_report_digest=None,
         mup_evidence_digest=None,
+        tokenizer_digest="",
     )
     dec_missing = gate.evaluate(
         missing_digests_bundle,
@@ -1483,6 +1487,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
     assert dec_missing.global_agi_validated is False
     assert "missing_shard_report_digest" in dec_missing.reasons
     assert "missing_mup_evidence_digest" in dec_missing.reasons
+    assert "missing_tokenizer_digest" in dec_missing.reasons
     with pytest.raises(PretrainingPromotionError) as exc_missing:
         gate.enforce(
             missing_digests_bundle,
@@ -1495,6 +1500,33 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             now=NOW,
         )
     assert "missing_shard_report_digest" in exc_missing.value.reasons
+    assert "missing_tokenizer_digest" in exc_missing.value.reasons
+
+    # 1b. tokenizer_digest nulo ("0"*64), espaços ou malformado -> bloqueado fail-closed
+    for bad_tok, expected_reason in (
+        ("   ", "missing_tokenizer_digest"),
+        ("0" * 64, "invalid_tokenizer_digest"),
+        ("not-a-sha256", "invalid_tokenizer_digest"),
+    ):
+        bad_tok_bundle = _make_bundle(
+            f1_hash=manifest_measured_mup.artifact_digest(),
+            shard_report_digest=clean_shard_report.report_digest,
+            mup_evidence_digest=measured_mup_spec.evidence_digest,
+            tokenizer_digest=bad_tok,
+        )
+        dec_bad_tok = gate.evaluate(
+            bad_tok_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_measured_mup,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=clean_shard_report,
+            now=NOW,
+        )
+        assert dec_bad_tok.eligible is False
+        assert dec_bad_tok.global_agi_validated is False
+        assert expected_reason in dec_bad_tok.reasons
 
     # 2. MuPCoordinateCheckSpec sintético (sem evidence_digest medido) -> rejeitado fail-closed
     synthetic_mup_bundle = _make_bundle(
@@ -1822,6 +1854,7 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         f6_decision_digest=f6_decision.decision_digest,
         shard_report_digest=shard_report_self_declared.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
+        tokenizer_digest=_hex64("1"),
         global_agi_validated=False,
     )
     dec_self_declared = gate.evaluate(
@@ -1922,6 +1955,7 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         f6_decision_digest=f6_decision.decision_digest,
         shard_report_digest=shard_report_measured.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
+        tokenizer_digest=measured_tokenizer.frozen_sha256,
         global_agi_validated=False,
     )
     dec_measured = gate.enforce(
@@ -2542,3 +2576,528 @@ def test_assurance_rejects_postdated_prereg_manifest():
     assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert dec_ok.protocol_assurance_passed is True
     assert dec_ok.global_agi_validated is False
+
+
+def test_blind_replication_package_export_and_offline_third_party_verification(
+    tmp_path,
+) -> None:
+    """Exporta BlindReplicationPackage determinístico e verifica offline fail-closed (incl. CLI)."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def _flip_hex64(value: str) -> str:
+        return ("0" if value[0] != "0" else "1") + value[1:]
+
+    from arkhe_runtime.cognitive_candidate_pipeline import (
+        compute_replication_cost_hash,
+        compute_replication_seeds_hash,
+    )
+    from arkhe_runtime.independent_assurance import (
+        BLIND_REPLICATION_PACKAGE_VERSION,
+        BlindReplicationPackage,
+        BlindReplicationPackageVerifier,
+        OfflineBlindReplicationPackageVerifier,
+        build_blind_replication_package,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+        serialize_blind_replication_package,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    manifest = fx["manifest"]
+    verdict = fx["f2_verdict"]
+    roster = fx["roster"]
+    internal_registry = fx["internal_registry"]
+    external_registry = fx["external_registry"]
+
+    pkg_a = build_blind_replication_package(
+        manifest=manifest,
+        battery_verdict=verdict,
+        roster=roster,
+        internal_key_registry=internal_registry,
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    pkg_b = build_blind_replication_package(
+        manifest=manifest,
+        battery_verdict=verdict,
+        roster=roster,
+        internal_key_registry=internal_registry,
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+
+    # 1. Exportação determinística (byte-a-byte idêntica) com global_agi_validated=False
+    bytes_a = serialize_blind_replication_package(pkg_a)
+    bytes_b = serialize_blind_replication_package(pkg_b)
+    assert bytes_a == bytes_b
+    assert pkg_a.package_version == BLIND_REPLICATION_PACKAGE_VERSION
+    assert pkg_a.manifest_digest == manifest.artifact_digest()
+    assert pkg_a.harness_hash == manifest.code.code_digest.strip().lower()
+    assert pkg_a.seeds_hash == compute_replication_seeds_hash(manifest)
+    assert pkg_a.cost_hash == compute_replication_cost_hash(verdict.budget_result.usage)
+    assert pkg_a.package_digest == pkg_a.compute_digest()
+    assert pkg_a.global_agi_validated is False
+    assert deserialize_blind_replication_package(bytes_a) == pkg_a
+
+    verifier = OfflineBlindReplicationPackageVerifier()
+    assert isinstance(verifier, BlindReplicationPackageVerifier)
+
+    # 2. Sem atestação externa -> falha fail-closed e global_agi_validated permanece False
+    no_att = verifier.verify_package(
+        pkg_a,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert no_att.passed is False
+    assert no_att.global_agi_validated is False
+    assert "missing_blind_replication_attestation" in no_att.reasons
+
+    # Atestação Ed25519 externa válida (terceiro sem COI)
+    _, reps = _sign_convergent_external_set(fx)
+    valid_att = reps[0]
+
+    # 3. Qualquer divergência de hash (manifest, harness, seeds, cost ou adulteração de 1 byte) falha
+    for mutated_pkg, expected_reason in (
+        (
+            replace(pkg_a, manifest_digest=_flip_hex64(pkg_a.manifest_digest)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, harness_hash=_flip_hex64(pkg_a.harness_hash)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, seeds_hash=_flip_hex64(pkg_a.seeds_hash)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, cost_hash=_flip_hex64(pkg_a.cost_hash)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, global_agi_validated=True),
+            "global_agi_validated_must_be_false",
+        ),
+    ):
+        res_tampered = verifier.verify_package(
+            mutated_pkg,
+            attestation=valid_att,
+            external_key_registry=external_registry,
+            internal_key_registry=internal_registry,
+            coi_zero_certified=True,
+            isolated_environment=True,
+            now=NOW,
+        )
+        assert res_tampered.passed is False
+        assert res_tampered.global_agi_validated is False
+        assert expected_reason in res_tampered.reasons
+
+    res_expected_mismatch = verifier.verify_package(
+        pkg_a,
+        attestation=valid_att,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        expected_manifest_digest=_hex64("1"),
+        expected_harness_hash=_hex64("2"),
+        expected_seeds_hash=_hex64("3"),
+        expected_cost_hash=_hex64("4"),
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_expected_mismatch.passed is False
+    assert "manifest_digest_mismatch" in res_expected_mismatch.reasons
+    assert "harness_hash_mismatch" in res_expected_mismatch.reasons
+    assert "seeds_hash_mismatch" in res_expected_mismatch.reasons
+    assert "cost_hash_mismatch" in res_expected_mismatch.reasons
+
+    # 4. Guarda de COI / organização interna / chave interna -> falha fail-closed
+    coi_priv, coi_pub = generate_evaluator_keypair()
+    internal_org_eval = ExternalEvaluatorIdentity(
+        evaluator_id="coi-internal-auditor",
+        organization="Arkhe Internal Research",
+        credential_id="ext-cred-coi-01",
+        process_id="ext-proc-coi-01",
+        pubkey_hex=coi_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    coi_org_att = sign_blind_replication_attestation(
+        replication_id="rep-coi-org-001",
+        evaluator=internal_org_eval,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics=valid_att.replicated_metrics,
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=coi_priv,
+    )
+    res_coi_org = verifier.verify_package(
+        pkg_a,
+        attestation=coi_org_att,
+        external_key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({coi_pub})),
+        internal_key_registry=internal_registry,
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_coi_org.passed is False
+    assert "third_party_coi_organization_collision" in res_coi_org.reasons
+
+    internal_key_eval = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-tcb-overlap",
+        organization="Independent Verification Lab",
+        credential_id="ext-cred-overlap-01",
+        process_id="ext-proc-overlap-01",
+        pubkey_hex=fx["internal_eval_pub"],
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    internal_key_att = sign_blind_replication_attestation(
+        replication_id="rep-internal-key-001",
+        evaluator=internal_key_eval,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics=valid_att.replicated_metrics,
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=fx["internal_eval_priv"],
+    )
+    res_tcb = verifier.verify_package(
+        pkg_a,
+        attestation=internal_key_att,
+        external_key_registry=EvaluatorKeyRegistry(
+            trusted_pubkeys=frozenset({fx["internal_eval_pub"]})
+        ),
+        internal_key_registry=internal_registry,
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_tcb.passed is False
+    assert "third_party_tcb_key_overlap" in res_tcb.reasons
+
+    # 5. Controle positivo: pacote íntegro + assinatura Ed25519 externa válida sem COI -> passa
+    res_ok = verifier.verify_package(
+        pkg_a,
+        attestation=valid_att,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        expected_manifest_digest=manifest.artifact_digest(),
+        expected_harness_hash=manifest.code.code_digest,
+        expected_seeds_hash=compute_replication_seeds_hash(manifest),
+        expected_cost_hash=compute_replication_cost_hash(verdict.budget_result.usage),
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_ok.passed is True
+    assert res_ok.reasons == ()
+    assert res_ok.global_agi_validated is False
+    assert res_ok.replication_id == valid_att.replication_id
+
+    # 6. CLI hermético: export + verify offline (sem chave, adulteração de 1 byte e aprovação)
+    cli_path = Path(__file__).resolve().parents[1] / "scripts" / "blind_replication_cli.py"
+    pkg_file = Path(tmp_path) / "blind_package.json"
+    att_file = Path(tmp_path) / "blind_attestation.json"
+    spec_file = Path(tmp_path) / "export_spec.json"
+    spec_file.write_text(json.dumps(pkg_a.canonical_payload(), sort_keys=True), encoding="utf-8")
+    att_file.write_text(
+        json.dumps(serialize_blind_replication_attestation(valid_att), sort_keys=True, indent=2),
+        encoding="utf-8",
+    )
+
+    exp_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export",
+            "--input-spec",
+            str(spec_file),
+            "--output",
+            str(pkg_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_proc.returncode == 0, exp_proc.stderr
+    exp_out = json.loads(exp_proc.stdout)
+    assert exp_out["exported"] is True
+    assert exp_out["global_agi_validated"] is False
+    assert exp_out["package_digest"] == pkg_a.package_digest
+
+    # Verify sem atestação externa -> rejeitado fail-closed (exit 1) e global_agi_validated=False
+    no_key_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify",
+            "--package",
+            str(pkg_file),
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert no_key_proc.returncode == 1
+    no_key_out = json.loads(no_key_proc.stdout)
+    assert no_key_out["passed"] is False
+    assert no_key_out["global_agi_validated"] is False
+    assert "missing_blind_replication_attestation" in no_key_out["reasons"]
+
+    # Verify com atestação Ed25519 externa válida -> aprovado (exit 0) e global_agi_validated=False
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify",
+            "--package",
+            str(pkg_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            valid_att.evaluator.pubkey_hex,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    ok_out = json.loads(ok_proc.stdout)
+    assert ok_out["passed"] is True
+    assert ok_out["global_agi_validated"] is False
+    assert ok_out["package_digest"] == pkg_a.package_digest
+
+    # Adulteração de 1 byte no arquivo JSON do pacote -> rejeição fail-closed (exit 1)
+    tampered_file = Path(tmp_path) / "blind_package_tampered.json"
+    raw_pkg_text = pkg_file.read_text(encoding="utf-8")
+    tampered_text = raw_pkg_text.replace(
+        pkg_a.dataset_id,
+        pkg_a.dataset_id[:-1] + ("x" if pkg_a.dataset_id[-1] != "x" else "y"),
+        1,
+    )
+    assert len(tampered_text.encode("utf-8")) == len(raw_pkg_text.encode("utf-8"))
+    assert tampered_text != raw_pkg_text
+    tampered_file.write_text(tampered_text, encoding="utf-8")
+
+    tamper_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify",
+            "--package",
+            str(tampered_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            valid_att.evaluator.pubkey_hex,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert tamper_proc.returncode == 1
+    tamper_out = json.loads(tamper_proc.stdout)
+    assert tamper_out["passed"] is False
+    assert tamper_out["global_agi_validated"] is False
+    assert "package_digest_mismatch" in tamper_out["reasons"]
+    assert isinstance(
+        BlindReplicationPackage.from_dict(pkg_a.to_canonical_dict()), BlindReplicationPackage
+    )
+
+
+def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_exact_digest():
+    """Teste consumidor no PretrainingPromotionGate: (a) 1-ULP/-0.0 aceito, (b) drift > tol rejeitado, (c) digest adulterado rejeitado."""
+    import math
+
+    from arkhe_runtime.eval_receipt import (
+        CROSS_CPU_STRICT_1ULP_POLICY,
+        REASON_NUMERIC_NON_FINITE,
+        REASON_NUMERIC_TOLERANCE_EXCEEDED,
+    )
+    from arkhe_runtime.isoflop_scaling_fitter import IsoFlopEmpiricalRunReport
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-cross-cpu-tolerance",
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        external_key_registry=fx["external_registry"],
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    weights_sha256 = _hex64("7")
+    shard_digest = _hex64("8")
+    mup_digest = _hex64("9")
+    tokenizer_digest = _hex64("a")
+    f4_isoflop_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-cross-cpu-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="isoflop_validation_loss",
+        predicted_value=2.400000,
+        confidence_interval=(2.30, 2.50),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    forecast_id = f4_isoflop_forecast.forecast_id
+
+    iso_report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=2.400000,
+        actual_loss=2.424000,
+        forecast_id=forecast_id,
+    )
+    iso_report_1ulp_base = replace(
+        iso_report,
+        prediction_error_pct=math.nextafter(iso_report.prediction_error_pct, math.inf),
+    )
+    iso_report_1ulp = replace(
+        iso_report_1ulp_base,
+        evidence_digest=iso_report_1ulp_base.canonical_digest(),
+    )
+
+    ref_metrics = {"ood_score": 0.86, "retention_score": 0.98, "ece": 0.0}
+    bundle_1ulp = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={
+            "ood_score": math.nextafter(0.86, math.inf),
+            "retention_score": 0.98,
+            "ece": -0.0,
+        },
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        tokenizer_digest=tokenizer_digest,
+        global_agi_validated=False,
+    )
+    bundle_pos_zero = replace(
+        bundle_1ulp,
+        evidence_metrics={
+            "ood_score": math.nextafter(0.86, math.inf),
+            "retention_score": 0.98,
+            "ece": 0.0,
+        },
+    )
+    assert bundle_1ulp.compute_digest() == bundle_pos_zero.compute_digest()
+
+    gate = PretrainingPromotionGate(
+        min_external_replications=1,
+        numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY,
+    )
+
+    # (a) Variação controlada cross-CPU (1-ULP e -0.0) aceita sem falso negativo
+    dec_ok = gate.evaluate(
+        bundle_1ulp,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=iso_report_1ulp,
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.global_agi_validated is False
+
+    # (b) Divergência numérica acima da tolerância ou valor não finito (NaN) falha fechado
+    bundle_over_tol = replace(
+        bundle_1ulp,
+        evidence_metrics={"ood_score": 0.86 + 1e-3, "retention_score": 0.98, "ece": 0.0},
+    )
+    dec_over_tol = gate.evaluate(
+        bundle_over_tol,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=iso_report_1ulp,
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_over_tol.eligible is False
+    assert REASON_NUMERIC_TOLERANCE_EXCEEDED in dec_over_tol.reasons
+
+    dec_nan = gate.evaluate(
+        bundle_1ulp,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        reference_metrics={"ood_score": float("nan"), "retention_score": 0.98, "ece": 0.0},
+        now=NOW,
+    )
+    assert dec_nan.eligible is False
+    assert REASON_NUMERIC_NON_FINITE in dec_nan.reasons
+
+    # (c) Adulteração de digest estrutural (weights_sha256 ou evidence_digest IsoFLOP) falha fechado mesmo com métricas idênticas
+    tampered_weights = ("0" if weights_sha256[0] != "0" else "1") + weights_sha256[1:]
+    dec_tampered_weights = gate.evaluate(
+        replace(bundle_1ulp, weights_sha256=tampered_weights),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=iso_report_1ulp,
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_tampered_weights.eligible is False
+    assert "weights_sha256_mismatch" in dec_tampered_weights.reasons
+
+    tampered_iso_digest = (
+        "0" if iso_report.evidence_digest[0] != "0" else "1"
+    ) + iso_report.evidence_digest[1:]
+    dec_tampered_iso = gate.evaluate(
+        bundle_1ulp,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=replace(iso_report, evidence_digest=tampered_iso_digest),
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_tampered_iso.eligible is False
+    assert "isoflop_empirical_report_digest_mismatch" in dec_tampered_iso.reasons

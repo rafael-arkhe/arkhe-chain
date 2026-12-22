@@ -1861,4 +1861,86 @@ describe('App (Arkhe Preflight Studio)', () => {
       }
     }
   });
+
+  it('enforces WCAG 2.2 SC 1.4.11 control borders and SC 2.5.8 >= 24x24px target size across Matrix, Editor, Solana, and C2PA alert buttons', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+
+    // 1. MatrixTabComponent: print button & I10vA modal CLI download button (SC 1.4.11)
+    app.setTab('matrix');
+    app.selectedCheck.set({
+      id: 'I10vA',
+      name: 'Manifesto C2PA (Alvo A)',
+      result: 'WARN',
+      detail: 'Validação estrutural JUMBF executada no navegador.',
+      severity: 'external',
+      category: 'c2pa',
+    });
+    fixture.detectChanges();
+
+    const printBtn = el.querySelector<HTMLButtonElement>('[data-testid="matrix-print-report"]');
+    expect(printBtn, 'Botão Imprimir em MatrixTabComponent deve existir').toBeTruthy();
+    expect(printBtn!.classList.contains('border-slate-700')).toBe(false);
+    expect(printBtn!.classList.contains('preflight-control-border')).toBe(true);
+
+    const modalDownloadBtn = el.querySelector<HTMLButtonElement>('[data-testid="modal-download-cli-btn"]');
+    expect(modalDownloadBtn, 'Botão de download CLI no modal de MatrixTabComponent deve existir').toBeTruthy();
+    expect(modalDownloadBtn!.classList.contains('border-amber-500/40')).toBe(false);
+    expect(modalDownloadBtn!.classList.contains('preflight-control-border')).toBe(true);
+    app.selectedCheck.set(null);
+
+    // 2. EditorTabComponent: Recalcular Hashes Canônicos button (SC 1.4.11)
+    app.setTab('editor');
+    fixture.detectChanges();
+
+    const recalcBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('app-editor-tab button')).find(btn =>
+      btn.textContent?.includes('Recalcular Hashes Canônicos'),
+    );
+    expect(recalcBtn, 'Botão Recalcular Hashes Canônicos em EditorTabComponent deve existir').toBeTruthy();
+    expect(recalcBtn!.classList.contains('border-cyan-500/30')).toBe(false);
+    expect(recalcBtn!.classList.contains('preflight-control-border')).toBe(true);
+
+    // 3. SolanaTabComponent: +1 SOL Airdrop button when wallet connected (SC 1.4.11)
+    app.solanaWallet.set({
+      ...app.solanaWallet(),
+      connected: true,
+      publicKey: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+      walletName: 'Carteira Efêmera',
+      providerType: 'ephemeral',
+    });
+    app.setTab('solana');
+    fixture.detectChanges();
+
+    const airdropBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('app-solana-tab button')).find(btn =>
+      btn.textContent?.includes('+1 SOL Airdrop'),
+    );
+    expect(airdropBtn, 'Botão +1 SOL Airdrop em SolanaTabComponent deve existir').toBeTruthy();
+    expect(airdropBtn!.classList.contains('border-purple-500/30')).toBe(false);
+    expect(airdropBtn!.classList.contains('preflight-control-border')).toBe(true);
+
+    // 4. C2paAlertBannerComponent: dismiss icon buttons must enforce >= 24x24px target size (SC 2.5.8)
+    app.c2paStore.dropzoneError.set('Arquivo excede o limite de 25 MB.');
+    app.c2paStore.c2paBackendMessage.set('Verificador C2PA indisponível localmente.');
+    app.c2paStore.c2paBackendRemediation.set('Execute o verificador CLI localmente.');
+    app.setTab('cockpit');
+    fixture.detectChanges();
+
+    for (const testId of ['dismiss-dropzone-error-btn', 'dismiss-remediation-btn'] as const) {
+      const dismissBtn = el.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+      expect(dismissBtn, `Botão ${testId} deve existir no banner C2PA`).toBeTruthy();
+      expect(dismissBtn!.classList.contains('inline-flex')).toBe(true);
+      expect(dismissBtn!.classList.contains('items-center')).toBe(true);
+      expect(dismissBtn!.classList.contains('justify-center')).toBe(true);
+      expect(dismissBtn!.classList.contains('min-w-6')).toBe(true);
+      expect(dismissBtn!.classList.contains('min-h-6')).toBe(true);
+      expect(dismissBtn!.classList.contains('preflight-target-min')).toBe(true);
+    }
+  });
 });

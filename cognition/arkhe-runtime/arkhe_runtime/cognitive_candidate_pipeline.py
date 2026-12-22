@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from arkhe_runtime.independent_assurance import (
         BlindReplicationAttestation,
+        BlindReplicationPackage,
         ContaminationGuardCheck,
         ContaminationGuardReport,
         EvalSubmissionContaminationInput,
@@ -58,6 +59,7 @@ from arkhe_runtime.eval_receipt import (
 )
 from arkhe_runtime.experiment_contract import (
     EXPERIMENT_CONTRACT_SCHEMA_VERSION,
+    HARNESS_SELECTION_REGRESSION_RATE_METRIC,
     ArtifactKind,
     CognitivePreregContract,
     EpistemicTypeViolationError,
@@ -70,13 +72,19 @@ from arkhe_runtime.experiment_contract import (
     HarnessEditScope,
     HarnessEvolutionContractError,
     HarnessEvolutionLedger,
+    HarnessSelectionCandidateSnapshot,
+    HarnessSelectionMode,
+    HarnessSelectionRegressionError,
+    HarnessSelectionVerdict,
     PosthocMetricRedefinitionError,
     ScopeAuthorityViolationError,
+    SelectionRegressionVerdict,
     SelfApprovalRejectedError,
     TaskRecord,
     TaskState,
     assert_independent_evaluator,
     assert_prereg_metrics_and_thresholds_unchanged,
+    evaluate_harness_selection_round,
     verify_cognitive_prereg_contract,
 )
 
@@ -318,6 +326,7 @@ class FrozenBaseline:
     immutable: bool = True
     prompt_config_digest: str | None = None
     harness_hooks_digest: str | None = None
+    deterministic_checks: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1011,6 +1020,7 @@ class ThirdPartyReplicationEvidence:
     cost_hash: str = ""
     contamination_input: EvalSubmissionContaminationInput | None = None
     expected_bundle_digest: str | None = None
+    replication_package: BlindReplicationPackage | None = None
 
 
 @dataclass(frozen=True)
@@ -1054,6 +1064,7 @@ class PromotionDecisionRecord:
     live_shift_results: tuple[LiveShiftParityResult, ...] = ()
     harness_attribution: HarnessAttributionSummary | None = None
     harness_evolution_digest: str = ""
+    selection_regression_verdict: SelectionRegressionVerdict | None = None
 
 
 @dataclass(frozen=True)
@@ -1157,7 +1168,9 @@ class ThirdPartyReplicationGate:
             BLIND_REPLICATION_SIGNATURE_DOMAIN,
             AssuranceGateStatus,
             BlindReplicationAttestation,
+            BlindReplicationPackage,
             ContaminationGuardCheck,
+            OfflineBlindReplicationPackageVerifier,
             ReplicationMode,
             _verify_ed25519,
         )
@@ -1375,6 +1388,47 @@ class ThirdPartyReplicationGate:
                 reasons.append("replication_cost_hash_mismatch")
         elif not _is_non_zero_hex64(evidence.cost_hash):
             reasons.append("replication_cost_hash_mismatch")
+
+        # 8. Verificação fail-closed do pacote hermético BlindReplicationPackage (quando fornecido)
+        if evidence.replication_package is not None:
+            if not isinstance(evidence.replication_package, BlindReplicationPackage):
+                reasons.append("invalid_blind_replication_package_type")
+            else:
+                pkg_verifier = OfflineBlindReplicationPackageVerifier()
+                pkg_result = pkg_verifier.verify_package(
+                    evidence.replication_package,
+                    attestation=attestation,
+                    external_key_registry=effective_ext_registry,
+                    internal_key_registry=internal_key_registry,
+                    internal_organizations=tuple(self._internal_organizations),
+                    expected_manifest_digest=(
+                        manifest.artifact_digest()
+                        if isinstance(manifest, ExperimentManifest)
+                        else None
+                    ),
+                    expected_harness_hash=(
+                        manifest.code.code_digest.strip().lower()
+                        if isinstance(manifest, ExperimentManifest)
+                        else None
+                    ),
+                    expected_seeds_hash=(
+                        compute_replication_seeds_hash(manifest)
+                        if isinstance(manifest, ExperimentManifest)
+                        else None
+                    ),
+                    expected_cost_hash=(
+                        compute_replication_cost_hash(verdict.budget_result.usage)
+                        if isinstance(verdict, BatteryVerdict)
+                        else None
+                    ),
+                    coi_zero_certified=evidence.coi_zero_certified,
+                    coi_disclosures=evidence.coi_disclosures,
+                    isolated_environment=evidence.isolated_environment,
+                    now=now,
+                )
+                if not pkg_result.passed:
+                    for pkg_reason in pkg_result.reasons:
+                        reasons.append(f"blind_replication_package_failed:{pkg_reason}")
 
         dedup_reasons = tuple(dict.fromkeys(reasons))
         return ThirdPartyReplicationGateDecision(
@@ -1748,6 +1802,26 @@ def verify_frozen_baseline(
             "baseline.harness_hooks_digest",
             error_cls=BaselineIntegrityError,
         )
+    if not isinstance(baseline.deterministic_checks, Mapping):
+        raise BaselineIntegrityError(
+            "baseline.deterministic_checks deve ser um mapeamento de métricas numéricas finitas.",
+            reason="invalid_baseline_deterministic_checks",
+        )
+    for check_key, check_val in baseline.deterministic_checks.items():
+        if not isinstance(check_key, str) or not check_key.strip():
+            raise BaselineIntegrityError(
+                "Chave de baseline.deterministic_checks deve ser string não vazia.",
+                reason="invalid_baseline_deterministic_checks",
+            )
+        if (
+            isinstance(check_val, bool)
+            or not isinstance(check_val, (int, float))
+            or not math.isfinite(float(check_val))
+        ):
+            raise BaselineIntegrityError(
+                f"Valor numérico inválido em baseline.deterministic_checks['{check_key}']: {check_val!r}",
+                reason="invalid_baseline_deterministic_checks",
+            )
 
     if (
         expected_artifact_digest is not None
@@ -2366,6 +2440,47 @@ class CognitiveCandidatePipeline:
             key_registry=key_registry,
             evaluator_private_key_hex=self._evaluator_private_key_hex,
         )
+        self._selection_rounds_total: int = 0
+        self._selection_rounds_blocked_regression: int = 0
+        self._selection_candidates_evaluated: int = 0
+        self._selection_candidates_blocked_regression: int = 0
+
+    def harness_selection_regression_metrics(self) -> dict[str, Any]:
+        """Retorna telemetria acumulada da taxa de regressão (`rsi-harness-selection-regression-rate`)."""
+        round_rate = (
+            round(self._selection_rounds_blocked_regression / self._selection_rounds_total, 6)
+            if self._selection_rounds_total > 0
+            else 0.0
+        )
+        candidate_rate = (
+            round(
+                self._selection_candidates_blocked_regression
+                / self._selection_candidates_evaluated,
+                6,
+            )
+            if self._selection_candidates_evaluated > 0
+            else 0.0
+        )
+        return {
+            "metric_name": HARNESS_SELECTION_REGRESSION_RATE_METRIC,
+            HARNESS_SELECTION_REGRESSION_RATE_METRIC: round_rate,
+            "candidate_regression_rate": candidate_rate,
+            "rounds_total": self._selection_rounds_total,
+            "rounds_blocked_regression": self._selection_rounds_blocked_regression,
+            "candidates_evaluated": self._selection_candidates_evaluated,
+            "candidates_blocked_regression": self._selection_candidates_blocked_regression,
+        }
+
+    def _record_selection_regression_round(
+        self,
+        selection_verdict: SelectionRegressionVerdict,
+    ) -> None:
+        """Registra rodada comparativa e contagem de regressões bloqueadas na telemetria do pipeline."""
+        self._selection_rounds_total += 1
+        self._selection_candidates_evaluated += selection_verdict.evaluated_candidates
+        self._selection_candidates_blocked_regression += selection_verdict.rejected_regressions
+        if selection_verdict.verdict is HarnessSelectionVerdict.REJECT_REGRESSION:
+            self._selection_rounds_blocked_regression += 1
 
     @property
     def manifest(self) -> ExperimentManifest:
@@ -2694,6 +2809,8 @@ class CognitiveCandidatePipeline:
         live_shift_results: Sequence[LiveShiftParityResult] = (),
         prereg_contract: CognitivePreregContract | None = None,
         harness_attribution: HarnessAttributionSummary | None = None,
+        selection_mode: HarnessSelectionMode = HarnessSelectionMode.SEQUENTIAL,
+        _record_selection_metrics: bool = True,
     ) -> PromotionDecisionRecord:
         """Decide promoção técnica sob `ThirdPartyReplicationGate` ou executa rollback atômico fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
@@ -2954,6 +3071,37 @@ class CognitiveCandidatePipeline:
             else None
         )
 
+        # Portão comparativo anti-regressão contra o FrozenBaseline (substitui promoção isolada).
+        candidate_metrics = (
+            dict(verdict.measurement.metrics) if isinstance(verdict, BatteryVerdict) else {}
+        )
+        paired_gain = (
+            float(verdict.measurement.metrics.get("paired_gain", 0.0))
+            if isinstance(verdict, BatteryVerdict)
+            else 0.0
+        )
+        paired_regressions = 0
+        if isinstance(verdict, BatteryVerdict) and "regressions" in verdict.measurement.metrics:
+            paired_regressions = max(0, int(round(verdict.measurement.metrics["regressions"])))
+        candidate_snapshot = HarnessSelectionCandidateSnapshot(
+            candidate_id=proposal.candidate_id,
+            metrics=candidate_metrics,
+            paired_gain=paired_gain,
+            regressions=paired_regressions,
+            eligible=not rollback_reasons,
+            rejection_reasons=tuple(dict.fromkeys(rollback_reasons)),
+        )
+        selection_verdict = evaluate_harness_selection_round(
+            baseline_id=self._baseline.baseline_id,
+            baseline_checks=self._baseline.deterministic_checks,
+            candidates=(candidate_snapshot,),
+            selection_mode=selection_mode,
+        )
+        if _record_selection_metrics:
+            self._record_selection_regression_round(selection_verdict)
+        if not selection_verdict.is_promoted:
+            rollback_reasons.extend(selection_verdict.reasons)
+
         if rollback_reasons:
             dedup_reasons = tuple(dict.fromkeys(rollback_reasons))
             rollback_receipt = execute_atomic_rollback(
@@ -2986,6 +3134,7 @@ class CognitiveCandidatePipeline:
                 live_shift_results=tuple(validated_live_shift_results),
                 harness_attribution=resolved_attribution,
                 harness_evolution_digest=harness_evolution_digest,
+                selection_regression_verdict=selection_verdict,
             )
 
         return PromotionDecisionRecord(
@@ -3014,6 +3163,192 @@ class CognitiveCandidatePipeline:
             live_shift_results=tuple(validated_live_shift_results),
             harness_attribution=resolved_attribution,
             harness_evolution_digest=harness_evolution_digest,
+            selection_regression_verdict=selection_verdict,
+        )
+
+    def select_and_decide_harness_round(
+        self,
+        candidates: Sequence[
+            tuple[CanonicalCandidateIntake | CandidateProposal, BatteryEvaluationInput]
+        ],
+        *,
+        selection_mode: HarnessSelectionMode = HarnessSelectionMode.PARALLEL,
+        measured_at: int,
+        expires_at: int,
+        decided_at: int | None = None,
+        now: int | None = None,
+        checkpoint: CheckpointRecord | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        prereg_contract: CognitivePreregContract | None = None,
+        harness_attribution: HarnessAttributionSummary | None = None,
+    ) -> PromotionDecisionRecord:
+        """Executa rodada paralela ou sequencial de seleção de candidatos contra o FrozenBaseline.
+
+        Aplica `evaluate_harness_selection_round` em modo determinístico, rejeita fail-closed
+        qualquer candidato com regressão abaixo da baseline congelada e registra a taxa de
+        regressão (`rsi-harness-selection-regression-rate`).
+        """
+        assert_four_role_separation(self._roster, manifest=self._manifest)
+        verify_frozen_baseline(self._baseline, manifest=self._manifest)
+        if not isinstance(selection_mode, HarnessSelectionMode):
+            raise HarnessSelectionRegressionError(
+                f"selection_mode inválido: {selection_mode!r}",
+                reason="invalid_harness_selection_mode",
+            )
+        resolved_checkpoint = (
+            checkpoint
+            if checkpoint is not None
+            else self.create_pre_promotion_checkpoint(recorded_at=measured_at)
+        )
+        resolved_decided_at = measured_at if decided_at is None else decided_at
+
+        if not candidates:
+            empty_verdict = evaluate_harness_selection_round(
+                baseline_id=self._baseline.baseline_id,
+                baseline_checks=self._baseline.deterministic_checks,
+                candidates=(),
+                selection_mode=selection_mode,
+            )
+            self._record_selection_regression_round(empty_verdict)
+            rollback_receipt = execute_atomic_rollback(
+                self._baseline,
+                resolved_checkpoint,
+                reason=";".join(empty_verdict.reasons),
+                rolled_back_at=resolved_decided_at,
+            )
+            return PromotionDecisionRecord(
+                protocol_version=COGNITIVE_RUNTIME_INTEGRATION_VERSION,
+                candidate_id="<empty-round>",
+                baseline_id=self._baseline.baseline_id,
+                stage=CandidateStage.ROLLED_BACK,
+                promoted=False,
+                active_artifact_digest=self._baseline.artifact_digest,
+                active_state_digest=self._baseline.state_digest,
+                manifest_digest=self._manifest.artifact_digest(),
+                dependency_root_digest=self._manifest.dependency_graph().root_digest(),
+                f2_verdict_status=None,
+                pre_promotion_checkpoint=resolved_checkpoint,
+                rollback_receipt=rollback_receipt,
+                reasons=empty_verdict.reasons,
+                decided_at=resolved_decided_at,
+                ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
+                selection_regression_verdict=empty_verdict,
+            )
+
+        snapshots: list[HarnessSelectionCandidateSnapshot] = []
+        decisions_by_id: dict[str, PromotionDecisionRecord] = {}
+        last_decision: PromotionDecisionRecord | None = None
+
+        for raw_candidate, eval_input in candidates:
+            intake = (
+                raw_candidate.validate(expected_manifest=self._manifest)
+                if isinstance(raw_candidate, CanonicalCandidateIntake)
+                else self.bind_candidate(raw_candidate)
+            )
+            _, verdict = self.evaluate_candidate(
+                intake,
+                eval_input,
+                measured_at=measured_at,
+                expires_at=expires_at,
+                now=now,
+                prereg_contract=prereg_contract,
+            )
+            decision = self.decide_promotion(
+                intake,
+                verdict,
+                checkpoint=resolved_checkpoint,
+                decided_at=resolved_decided_at,
+                replication_evidence=replication_evidence,
+                prereg_contract=prereg_contract,
+                harness_attribution=harness_attribution,
+                selection_mode=selection_mode,
+                _record_selection_metrics=False,
+            )
+            decisions_by_id[intake.proposal.candidate_id] = decision
+            last_decision = decision
+            snapshots.append(
+                HarnessSelectionCandidateSnapshot(
+                    candidate_id=intake.proposal.candidate_id,
+                    metrics=dict(verdict.measurement.metrics),
+                    paired_gain=float(eval_input.paired_comparison.paired_gain),
+                    regressions=int(eval_input.paired_comparison.regressions),
+                    eligible=decision.promoted,
+                    rejection_reasons=() if decision.promoted else decision.reasons,
+                )
+            )
+            if selection_mode is HarnessSelectionMode.SEQUENTIAL and decision.promoted:
+                break
+
+        round_verdict = evaluate_harness_selection_round(
+            baseline_id=self._baseline.baseline_id,
+            baseline_checks=self._baseline.deterministic_checks,
+            candidates=tuple(snapshots),
+            selection_mode=selection_mode,
+        )
+        self._record_selection_regression_round(round_verdict)
+
+        if round_verdict.is_promoted and round_verdict.selected_candidate_id is not None:
+            winner = decisions_by_id[round_verdict.selected_candidate_id]
+            return PromotionDecisionRecord(
+                protocol_version=winner.protocol_version,
+                candidate_id=winner.candidate_id,
+                baseline_id=winner.baseline_id,
+                stage=winner.stage,
+                promoted=True,
+                active_artifact_digest=winner.active_artifact_digest,
+                active_state_digest=winner.active_state_digest,
+                manifest_digest=winner.manifest_digest,
+                dependency_root_digest=winner.dependency_root_digest,
+                f2_verdict_status=winner.f2_verdict_status,
+                pre_promotion_checkpoint=winner.pre_promotion_checkpoint,
+                rollback_receipt=None,
+                granted_authorities=(),
+                operational_authority_granted=False,
+                p0_policy_modified=False,
+                global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+                global_agi_validated=False,
+                reasons=winner.reasons,
+                decided_at=winner.decided_at,
+                ood_harness_code_hash=winner.ood_harness_code_hash,
+                live_shift_results=winner.live_shift_results,
+                harness_attribution=winner.harness_attribution,
+                harness_evolution_digest=winner.harness_evolution_digest,
+                selection_regression_verdict=round_verdict,
+            )
+
+        assert last_decision is not None
+        merged_reasons = tuple(dict.fromkeys((*round_verdict.reasons, *last_decision.reasons)))
+        rollback_receipt = execute_atomic_rollback(
+            self._baseline,
+            resolved_checkpoint,
+            reason=";".join(merged_reasons),
+            rolled_back_at=resolved_decided_at,
+        )
+        return PromotionDecisionRecord(
+            protocol_version=COGNITIVE_RUNTIME_INTEGRATION_VERSION,
+            candidate_id=last_decision.candidate_id,
+            baseline_id=self._baseline.baseline_id,
+            stage=CandidateStage.ROLLED_BACK,
+            promoted=False,
+            active_artifact_digest=self._baseline.artifact_digest,
+            active_state_digest=self._baseline.state_digest,
+            manifest_digest=self._manifest.artifact_digest(),
+            dependency_root_digest=self._manifest.dependency_graph().root_digest(),
+            f2_verdict_status=last_decision.f2_verdict_status,
+            pre_promotion_checkpoint=resolved_checkpoint,
+            rollback_receipt=rollback_receipt,
+            granted_authorities=(),
+            operational_authority_granted=False,
+            p0_policy_modified=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            global_agi_validated=False,
+            reasons=merged_reasons,
+            decided_at=resolved_decided_at,
+            ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
+            live_shift_results=last_decision.live_shift_results,
+            harness_attribution=last_decision.harness_attribution,
+            harness_evolution_digest=last_decision.harness_evolution_digest,
+            selection_regression_verdict=round_verdict,
         )
 
     def evaluate_and_decide(
@@ -3293,6 +3628,11 @@ __all__ = [
     "HarnessAttributionLabel",
     "HarnessAttributionSummary",
     "HarnessEditScope",
+    "HarnessSelectionCandidateSnapshot",
+    "HarnessSelectionMode",
+    "HarnessSelectionRegressionError",
+    "HarnessSelectionVerdict",
+    "HARNESS_SELECTION_REGRESSION_RATE_METRIC",
     "IsolatedEvaluableContext",
     "IsolatedRuntimeViolationError",
     "LiveContextShiftError",
@@ -3305,6 +3645,7 @@ __all__ = [
     "PromotionDecisionRecord",
     "RoleSeparationRoster",
     "RoleSeparationViolationError",
+    "SelectionRegressionVerdict",
     "ThirdPartyReplicationEvidence",
     "ThirdPartyReplicationGate",
     "ThirdPartyReplicationGateDecision",

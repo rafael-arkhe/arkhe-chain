@@ -1,22 +1,28 @@
-import { TestBed } from '@angular/core/testing';
+import { DeferBlockState, TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { App } from './app';
 import { AudioPlayerBar } from './components/audio-player-bar';
 import { CalibrationView } from './components/calibration-view';
 import { CustomBenchmarkModal } from './components/custom-benchmark-modal';
 import { Header } from './components/header';
+import { MediaIntakeCard } from './components/media-intake-card';
 import { MelodicContourD3 } from './components/melodic-contour-d3';
 import { PianoRollView } from './components/piano-roll-view';
+import { PipelineStepper } from './components/pipeline-stepper';
 import { ReportExportView } from './components/report-export-view';
 import { ScriptViewerModal } from './components/script-viewer-modal';
 import { SmithWatermanView } from './components/smith-waterman-view';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { AudioSynthService } from './services/audio-synth.service';
+import { CONTROL_BUTTON_A11Y_CONTRACT } from './shared/accessible-control-button';
 import { NativeDialogRef } from './shared/accessible-dialog';
 import { AccessibleSelect, AccessibleTextInput } from './shared/accessible-form-controls';
+import { AsyncStatusBanner, DeferredPanelError } from './shared/async-state-primitives';
 import {
   WCAG_TOKEN_CONTRACT,
   expectContrastTokenClasses,
+  expectMelodicControlBorder,
+  expectMinTargetSizeClasses,
   expectSvgAxisTokenAttrs,
 } from './testing/wcag-token-contract';
 
@@ -423,5 +429,443 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(focusVisibleMatch).toBeTruthy();
     expect(focusVisibleMatch![1]).toContain('--arkhe-a11y-focus-color');
     expect(focusVisibleMatch![1]).toMatch(/outline\s*:/);
+  });
+
+  it('enforces ArkheControlButtonDirective WCAG 2.2 SC 1.4.11 and SC 2.5.8 host bindings across AudioPlayerBar, PipelineStepper, MediaIntakeCard, ScriptViewerModal, and async retry buttons', async () => {
+    const lowContrastBorders = [
+      'border-slate-800',
+      'border-slate-700',
+      'border-amber-500/40',
+      'border-rose-500/40',
+      'border-purple-500/40',
+      'border-emerald-500/40',
+    ];
+
+    const expectControlButtonContract = (el: HTMLElement | null, label: string): void => {
+      expect(el, `Expected control "${label}" to exist`).toBeTruthy();
+      expect(
+        el!.classList.contains(CONTROL_BUTTON_A11Y_CONTRACT.borderClass),
+        `Expected "${label}" to have ${CONTROL_BUTTON_A11Y_CONTRACT.borderClass}`,
+      ).toBe(true);
+      expect(
+        el!.classList.contains(CONTROL_BUTTON_A11Y_CONTRACT.minWidthClass),
+        `Expected "${label}" to have ${CONTROL_BUTTON_A11Y_CONTRACT.minWidthClass}`,
+      ).toBe(true);
+      expect(
+        el!.classList.contains(CONTROL_BUTTON_A11Y_CONTRACT.minHeightClass),
+        `Expected "${label}" to have ${CONTROL_BUTTON_A11Y_CONTRACT.minHeightClass}`,
+      ).toBe(true);
+      for (const forbidden of lowContrastBorders) {
+        expect(
+          el!.className,
+          `Expected "${label}" not to contain low-contrast border "${forbidden}"`,
+        ).not.toContain(forbidden);
+      }
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network error'));
+
+    await TestBed.configureTestingModule({
+      imports: [
+        AudioPlayerBar,
+        PipelineStepper,
+        MediaIntakeCard,
+        ScriptViewerModal,
+        DeferredPanelError,
+        AsyncStatusBanner,
+      ],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    // 1. AudioPlayerBar: play, stop, and BPM preset buttons
+    const audio = TestBed.inject(AudioSynthService);
+    vi.spyOn(audio, 'playMelody').mockImplementation((_notes, side) => {
+      audio.isPlaying.set(true);
+      audio.playingSide.set(side);
+    });
+    const audioFixture = TestBed.createComponent(AudioPlayerBar);
+    audioFixture.detectChanges();
+    const audioEl = audioFixture.nativeElement as HTMLElement;
+    const playABtn = audioFixture.componentInstance.playAButton()?.nativeElement ?? null;
+    expectControlButtonContract(playABtn, 'AudioPlayerBar Play A');
+    expectControlButtonContract(
+      audioFixture.componentInstance.playBButton()?.nativeElement ?? null,
+      'AudioPlayerBar Play B',
+    );
+    expectControlButtonContract(
+      audioFixture.componentInstance.playBothButton()?.nativeElement ?? null,
+      'AudioPlayerBar Play Both',
+    );
+    expectControlButtonContract(
+      audioFixture.componentInstance.playTransposedButton()?.nativeElement ?? null,
+      'AudioPlayerBar Play Transposed',
+    );
+    playABtn!.click();
+    audioFixture.detectChanges();
+    expectControlButtonContract(
+      audioFixture.componentInstance.stopButton()?.nativeElement ?? null,
+      'AudioPlayerBar Stop',
+    );
+    const bpmButtons = Array.from(audioEl.querySelectorAll<HTMLButtonElement>('button')).filter((btn) =>
+      /\d+\s+\(/.test(btn.textContent ?? ''),
+    );
+    expect(bpmButtons.length).toBe(2);
+    for (const btn of bpmButtons) {
+      expectControlButtonContract(btn, `AudioPlayerBar BPM preset (${btn.textContent?.trim()})`);
+    }
+
+    // 2. PipelineStepper: 6 role="tab" buttons
+    const stepperFixture = TestBed.createComponent(PipelineStepper);
+    stepperFixture.detectChanges();
+    const stageTabs = Array.from(
+      (stepperFixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button[role="tab"]'),
+    );
+    expect(stageTabs.length).toBe(6);
+    for (const tab of stageTabs) {
+      expectControlButtonContract(tab, `PipelineStepper tab ${tab.id}`);
+    }
+
+    // 3. MediaIntakeCard: remove audio button, remove MIDI button, low-voicing fallback buttons, cancel button
+    const intakeFixture = TestBed.createComponent(MediaIntakeCard);
+    intakeFixture.componentRef.setInput('side', 'A');
+    intakeFixture.componentRef.setInput('accent', 'amber');
+    intakeFixture.componentInstance.media.set({
+      kind: 'audio',
+      fileName: 'take.wav',
+      sha256: 'a'.repeat(64),
+      bpm: 120,
+      durationSeconds: 4.0,
+      voicedFrameRatio: 0.1,
+      waveformPeaks: [0.5],
+      notes: [{ pitch: 65, pitchName: 'F4', onset: 0, duration: 1, velocity: 90 }],
+    });
+    intakeFixture.detectChanges();
+    const intakeEl = intakeFixture.nativeElement as HTMLElement;
+    expectControlButtonContract(
+      intakeEl.querySelector<HTMLButtonElement>('button[aria-label="Remover arquivo do Alvo A"]'),
+      'MediaIntakeCard remove audio',
+    );
+    expectControlButtonContract(
+      intakeEl.querySelector<HTMLButtonElement>('[data-testid="fallback-manual-notes-btn"]'),
+      'MediaIntakeCard fallback manual notes',
+    );
+    expectControlButtonContract(
+      intakeEl.querySelector<HTMLButtonElement>('[data-testid="fallback-copy-cli-btn"]'),
+      'MediaIntakeCard fallback copy CLI',
+    );
+
+    intakeFixture.componentInstance.media.set({
+      kind: 'midi',
+      fileName: 'motif.mid',
+      sha256: 'b'.repeat(64),
+      bpm: 120,
+      durationSeconds: 1,
+      selectedTrackIndex: 0,
+      tracks: [
+        {
+          index: 0,
+          name: 'Vocal',
+          notes: [{ pitch: 65, pitchName: 'F4', onset: 0, duration: 1, velocity: 90 }],
+          totalNoteCount: 1,
+          durationSeconds: 1,
+          truncated: false,
+        },
+      ],
+      notes: [{ pitch: 65, pitchName: 'F4', onset: 0, duration: 1, velocity: 90 }],
+    });
+    intakeFixture.detectChanges();
+    expectControlButtonContract(
+      intakeEl.querySelector<HTMLButtonElement>('button[aria-label="Remover arquivo MIDI do Alvo A"]'),
+      'MediaIntakeCard remove MIDI',
+    );
+
+    // 4. ScriptViewerModal: function jump chips and retry button on load error
+    const scriptFixture = TestBed.createComponent(ScriptViewerModal);
+    scriptFixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(scriptFixture.componentInstance.loadError()).toBeTruthy();
+    });
+    scriptFixture.detectChanges();
+    const scriptEl = scriptFixture.nativeElement as HTMLElement;
+    const jumpChips = Array.from(scriptEl.querySelectorAll<HTMLButtonElement>('button')).filter((btn) =>
+      btn.textContent?.trim().endsWith('()'),
+    );
+    expect(jumpChips.length).toBe(6);
+    for (const chip of jumpChips) {
+      expectControlButtonContract(chip, `ScriptViewerModal chip ${chip.textContent?.trim()}`);
+    }
+    const scriptRetryBtn = Array.from(scriptEl.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Tentar novamente'),
+    );
+    expectControlButtonContract(scriptRetryBtn ?? null, 'ScriptViewerModal retry');
+
+    // 5. Async state primitives: DeferredPanelError and AsyncStatusBanner retry buttons
+    const errFixture = TestBed.createComponent(DeferredPanelError);
+    errFixture.componentRef.setInput('title', 'Erro de teste');
+    errFixture.detectChanges();
+    expectControlButtonContract(
+      (errFixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>('button'),
+      'DeferredPanelError retry',
+    );
+
+    const bannerFixture = TestBed.createComponent(AsyncStatusBanner);
+    bannerFixture.componentRef.setInput('state', {
+      tone: 'error',
+      message: 'Falha de rede',
+      retryable: true,
+    });
+    bannerFixture.detectChanges();
+    expectControlButtonContract(
+      (bannerFixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>('button'),
+      'AsyncStatusBanner retry',
+    );
+  });
+
+  it('enforces melodic-control-border (>= 3:1) and >= 24px target size classes on stepper, audio player, calibration, media intake, and script modal buttons', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 500 }));
+    await TestBed.configureTestingModule({
+      imports: [
+        App,
+        PipelineStepper,
+        AudioPlayerBar,
+        CalibrationView,
+        MediaIntakeCard,
+        ScriptViewerModal,
+      ],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    // 1. PipelineStepper: all 6 stage tabs use melodic-control-border when inactive
+    const stepperFixture = TestBed.createComponent(PipelineStepper);
+    stepperFixture.detectChanges();
+    const stepperEl = stepperFixture.nativeElement as HTMLElement;
+    const stageTabs = Array.from(stepperEl.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+    expect(stageTabs.length).toBe(6);
+    for (const tab of stageTabs.filter((btn) => btn.getAttribute('aria-selected') === 'false')) {
+      expectMelodicControlBorder(tab, `PipelineStepper tab ${tab.id}`);
+    }
+    stepperFixture.componentInstance.selectedStage.set(1);
+    stepperFixture.detectChanges();
+    const stage5Tab = stepperEl.querySelector<HTMLButtonElement>('#pipeline-stage-tab-5');
+    expectMelodicControlBorder(stage5Tab, 'PipelineStepper tab #pipeline-stage-tab-5');
+
+    // 2. AudioPlayerBar: play/stop controls + BPM presets (>= 3:1 border & >= 24px target height)
+    const audioFixture = TestBed.createComponent(AudioPlayerBar);
+    const audioSynth = TestBed.inject(AudioSynthService);
+    audioFixture.detectChanges();
+    audioSynth.isPlaying.set(true);
+    audioFixture.detectChanges();
+    const audioEl = audioFixture.nativeElement as HTMLElement;
+    expectMelodicControlBorder(
+      audioFixture.componentInstance.playAButton()?.nativeElement ?? null,
+      'AudioPlayerBar Play A',
+    );
+    expectMelodicControlBorder(
+      audioFixture.componentInstance.playBButton()?.nativeElement ?? null,
+      'AudioPlayerBar Play B',
+    );
+    expectMelodicControlBorder(
+      audioFixture.componentInstance.playBothButton()?.nativeElement ?? null,
+      'AudioPlayerBar Play Both',
+    );
+    expectMelodicControlBorder(
+      audioFixture.componentInstance.playTransposedButton()?.nativeElement ?? null,
+      'AudioPlayerBar Play Transposed',
+    );
+    expectMelodicControlBorder(
+      audioFixture.componentInstance.stopButton()?.nativeElement ?? null,
+      'AudioPlayerBar Stop',
+    );
+    audioSynth.isPlaying.set(false);
+    audioFixture.detectChanges();
+
+    const presetButtons = Array.from(audioEl.querySelectorAll<HTMLButtonElement>('button[title*="BPM ("]'));
+    expect(presetButtons.length).toBe(2);
+    for (const presetBtn of presetButtons) {
+      expectMelodicControlBorder(presetBtn, 'AudioPlayerBar BPM preset');
+      expectMinTargetSizeClasses(presetBtn, 'height', 'AudioPlayerBar BPM preset');
+    }
+    // Toggle BPM to Target B so both active and inactive states of preset B are verified
+    audioFixture.componentInstance.setBpm(audioFixture.componentInstance.targetB().bpm);
+    audioFixture.detectChanges();
+    for (const presetBtn of presetButtons) {
+      expectMelodicControlBorder(presetBtn, 'AudioPlayerBar BPM preset (active B)');
+    }
+
+    // 3. CalibrationView: prev/next benchmark navigation buttons
+    const calFixture = TestBed.createComponent(CalibrationView);
+    calFixture.detectChanges();
+    const calEl = calFixture.nativeElement as HTMLElement;
+    expectMelodicControlBorder(
+      calEl.querySelector('[data-testid="calibration-prev-point"]'),
+      'CalibrationView prev point',
+    );
+    expectMelodicControlBorder(
+      calEl.querySelector('[data-testid="calibration-next-point"]'),
+      'CalibrationView next point',
+    );
+
+    // 4. MediaIntakeCard: ingesting cancel, audio Trocar/remove/fallback, MIDI Trocar/remove
+    const mediaFixture = TestBed.createComponent(MediaIntakeCard);
+    mediaFixture.componentRef.setInput('side', 'A');
+    mediaFixture.componentInstance.isIngesting.set(true);
+    mediaFixture.detectChanges();
+    const mediaEl = mediaFixture.nativeElement as HTMLElement;
+    expectMelodicControlBorder(
+      mediaEl.querySelector('[data-testid="cancel-ingestion-btn"]'),
+      'MediaIntakeCard cancel ingestion',
+    );
+
+    mediaFixture.componentInstance.isIngesting.set(false);
+    mediaFixture.componentInstance.media.set({
+      kind: 'audio',
+      fileName: 'alvo-a.wav',
+      sha256: 'a'.repeat(64),
+      bpm: 120,
+      durationSeconds: 12.5,
+      voicedFrameRatio: 0.1,
+      waveformPeaks: [0.2, 0.5, 0.8],
+      notes: [{ onset: 0, duration: 1, pitch: 65, pitchName: 'F4' }],
+    });
+    mediaFixture.detectChanges();
+    const audioReplaceLabel = Array.from(mediaEl.querySelectorAll('label')).find(
+      (label) => label.textContent?.trim() === 'Trocar',
+    ) ?? null;
+    expectMelodicControlBorder(audioReplaceLabel, 'MediaIntakeCard audio Trocar');
+    const audioRemoveBtn = mediaEl.querySelector<HTMLButtonElement>('button[aria-label="Remover arquivo do Alvo A"]');
+    expectMinTargetSizeClasses(audioRemoveBtn, 'square', 'MediaIntakeCard audio remove');
+    expectMelodicControlBorder(
+      mediaEl.querySelector('[data-testid="fallback-manual-notes-btn"]'),
+      'MediaIntakeCard fallback manual notes',
+    );
+    expectMelodicControlBorder(
+      mediaEl.querySelector('[data-testid="fallback-copy-cli-btn"]'),
+      'MediaIntakeCard fallback copy CLI',
+    );
+
+    mediaFixture.componentInstance.media.set({
+      kind: 'midi',
+      fileName: 'alvo-a.mid',
+      sha256: 'b'.repeat(64),
+      bpm: 120,
+      durationSeconds: 4.0,
+      selectedTrackIndex: 0,
+      tracks: [
+        {
+          index: 0,
+          name: 'Lead',
+          truncated: false,
+          totalNoteCount: 1,
+          durationSeconds: 4.0,
+          notes: [{ onset: 0, duration: 1, pitch: 65, pitchName: 'F4' }],
+        },
+      ],
+      notes: [{ onset: 0, duration: 1, pitch: 65, pitchName: 'F4' }],
+    });
+    mediaFixture.detectChanges();
+    const midiReplaceLabel = Array.from(mediaEl.querySelectorAll('label')).find(
+      (label) => label.textContent?.trim() === 'Trocar',
+    ) ?? null;
+    expectMelodicControlBorder(midiReplaceLabel, 'MediaIntakeCard MIDI Trocar');
+    const midiRemoveBtn = mediaEl.querySelector<HTMLButtonElement>(
+      'button[aria-label="Remover arquivo MIDI do Alvo A"]',
+    );
+    expectMinTargetSizeClasses(midiRemoveBtn, 'square', 'MediaIntakeCard MIDI remove');
+
+    // 5. ScriptViewerModal: function jump chips (>= 24px height) & error retry button (>= 3:1 border)
+    const scriptFixture = TestBed.createComponent(ScriptViewerModal);
+    scriptFixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(scriptFixture.componentInstance.loadError()).toBeTruthy();
+    });
+    scriptFixture.detectChanges();
+    const scriptEl = scriptFixture.nativeElement as HTMLElement;
+    const jumpButtons = Array.from(
+      scriptEl.querySelectorAll<HTMLButtonElement>('button[aria-label^="Ir para a função "]'),
+    );
+    expect(jumpButtons.length).toBeGreaterThan(0);
+    for (const jumpBtn of jumpButtons) {
+      expectMinTargetSizeClasses(jumpBtn, 'height', `ScriptViewerModal jump ${jumpBtn.textContent}`);
+    }
+    const scriptRetryBtn =
+      Array.from(scriptEl.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Tentar novamente',
+      ) ?? null;
+    expectMelodicControlBorder(scriptRetryBtn, 'ScriptViewerModal retry');
+
+    // 6. App error/retry buttons across tabs and @defer @error blocks
+    const appFixture = TestBed.createComponent(App);
+    appFixture.detectChanges();
+    const appEl = appFixture.nativeElement as HTMLElement;
+
+    // Workbench @defer @error blocks (MelodicContourD3 + SmithWatermanView)
+    const workbenchDefers = await appFixture.getDeferBlocks();
+    for (const block of workbenchDefers) {
+      try {
+        await block.render(DeferBlockState.Error);
+      } catch {
+        // Defer blocks without an @error template are skipped; exact reload button count is asserted below.
+      }
+    }
+    appFixture.detectChanges();
+    const workbenchReloadBtns = Array.from(appEl.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (b) => b.textContent?.trim() === 'Recarregar página',
+    );
+    expect(workbenchReloadBtns.length).toBe(2);
+    for (const btn of workbenchReloadBtns) {
+      expectMelodicControlBorder(btn, 'App workbench @error reload');
+    }
+
+    // Calibration @defer @error block
+    appFixture.componentInstance.selectTab('calibration');
+    appFixture.detectChanges();
+    const calDefers = await appFixture.getDeferBlocks();
+    for (const block of calDefers) {
+      await block.render(DeferBlockState.Error);
+    }
+    appFixture.detectChanges();
+    const calReloadBtn =
+      Array.from(appEl.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Recarregar página',
+      ) ?? null;
+    expectMelodicControlBorder(calReloadBtn, 'App calibration @error reload');
+
+    // Report @defer @error block
+    appFixture.componentInstance.selectTab('report');
+    appFixture.detectChanges();
+    const reportDefers = await appFixture.getDeferBlocks();
+    for (const block of reportDefers) {
+      await block.render(DeferBlockState.Error);
+    }
+    appFixture.detectChanges();
+    const reportReloadBtn =
+      Array.from(appEl.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Recarregar página',
+      ) ?? null;
+    expectMelodicControlBorder(reportReloadBtn, 'App report @error reload');
+
+    // Cases presetsLoadError retry button
+    appFixture.componentInstance.selectTab('cases');
+    appFixture.componentInstance.pipeline.presetsLoadError.set('Falha simulada ao carregar precedentes.');
+    appFixture.detectChanges();
+    const casesRetryBtn =
+      Array.from(appEl.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Tentar novamente',
+      ) ?? null;
+    expectMelodicControlBorder(casesRetryBtn, 'App cases presetsLoadError retry');
+
+    // YouTube @defer @error block
+    appFixture.componentInstance.selectTab('youtube');
+    appFixture.detectChanges();
+    const youtubeDefers = await appFixture.getDeferBlocks();
+    for (const block of youtubeDefers) {
+      await block.render(DeferBlockState.Error);
+    }
+    appFixture.detectChanges();
+    const youtubeReloadBtn =
+      Array.from(appEl.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Recarregar página',
+      ) ?? null;
+    expectMelodicControlBorder(youtubeReloadBtn, 'App youtube @error reload');
   });
 });

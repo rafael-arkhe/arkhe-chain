@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { MelodicLabIconName } from '../icons/melodic-lab-icons';
+import { ArkheControlButtonDirective } from './accessible-control-button';
 
 export type DeferredSkeletonVariant = 'chart' | 'matrix' | 'cards' | 'report' | 'code';
 
@@ -184,7 +185,7 @@ export class DeferredPanelSkeleton {
 @Component({
   selector: 'app-deferred-panel-error',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, ArkheControlButtonDirective],
   template: `
     <div
       role="alert"
@@ -201,8 +202,9 @@ export class DeferredPanelSkeleton {
       </div>
       <button
         type="button"
+        appControlButton
         (click)="retry.emit()"
-        class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-rose-500/40 bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 text-xs font-mono font-bold transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+        class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 text-xs font-mono font-bold transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
       >
         <mat-icon class="text-sm" aria-hidden="true" svgIcon="replay"></mat-icon>
         <span>{{ retryLabel() }}</span>
@@ -221,7 +223,7 @@ export class DeferredPanelError {
 @Component({
   selector: 'app-async-status-banner',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, ArkheControlButtonDirective],
   template: `
     @if (state(); as current) {
       <div
@@ -249,6 +251,7 @@ export class DeferredPanelError {
         @if (current.retryable) {
           <button
             type="button"
+            appControlButton
             (click)="retry.emit()"
             [disabled]="retryDisabled()"
             class="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-mono font-semibold transition shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
@@ -316,9 +319,9 @@ export class AsyncStatusBanner {
   protected readonly retryButtonClasses = computed(() => {
     switch (this.state()?.tone) {
       case 'error':
-        return 'bg-rose-500/20 border-rose-500/40 text-rose-100 hover:bg-rose-500/30';
+        return 'bg-rose-500/20 text-rose-100 hover:bg-rose-500/30';
       default:
-        return 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700';
+        return 'bg-slate-800 text-slate-200 hover:bg-slate-700';
     }
   });
 }

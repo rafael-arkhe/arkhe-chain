@@ -32,7 +32,7 @@ variable "steering_policy" {
 }
 variable "enable_caa_records" {
   type        = bool
-  default     = false
+  default     = true
   description = "Quando true, cria registros DNS CAA restringindo autoridades certificadoras autorizadas."
 }
 variable "caa_issuers" {
@@ -67,6 +67,65 @@ variable "cdn_immutable_prefixes" {
     error_message = "cdn_immutable_prefixes deve conter ao menos um prefixo iniciado por '/', sem espaços e nunca sobreposto a '/api'."
   }
 }
+
+variable "environment" {
+  type        = string
+  default     = "dev"
+  description = "Ambiente operacional para alocação de custos FinOps (dev, staging ou prod)."
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "environment deve ser 'dev', 'staging' ou 'prod'."
+  }
+}
+
+variable "cost_center" {
+  type        = string
+  default     = "arkhe-platform"
+  description = "Centro de custo FinOps associado ao balanceamento global Cloudflare."
+  validation {
+    condition     = length(trimspace(var.cost_center)) > 0
+    error_message = "cost_center não pode ser vazio."
+  }
+}
+
+variable "monthly_budget_usd" {
+  type        = number
+  default     = 200
+  description = "Teto de orçamento mensal (USD) do roteamento global Cloudflare com validação fail-closed."
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
+variable "budget_alert_thresholds_pct" {
+  type        = list(number)
+  default     = [50, 80, 100]
+  description = "Percentuais de consumo do orçamento mensal que disparam alertas FinOps."
+  validation {
+    condition     = length(var.budget_alert_thresholds_pct) > 0 && alltrue([for t in var.budget_alert_thresholds_pct : t > 0 && t <= 100])
+    error_message = "budget_alert_thresholds_pct deve conter ao menos um percentual entre 1 e 100."
+  }
+}
+
+variable "cost_tags" {
+  type        = map(string)
+  default     = {}
+  description = "Tags adicionais de alocação de custo mescladas ao contrato padrão FinOps."
+}
+
+locals {
+  finops_tags = merge(
+    {
+      environment = var.environment
+      cost_center = var.cost_center
+      managed_by  = "terraform"
+      module      = "global-lb"
+    },
+    var.cost_tags,
+  )
+}
+
 resource "cloudflare_load_balancer_monitor" "http" {
   account_id       = var.account_id
   type             = "https"
@@ -197,5 +256,19 @@ output "cdn_cache_policy" {
 output "cdn_cache_ruleset_id" {
   description = "ID do ruleset Cloudflare http_request_cache_settings quando enable_cdn_cache_rules=true."
   value       = var.enable_cdn_cache_rules ? cloudflare_ruleset.cdn_cache[0].id : null
+}
+output "finops_budget" {
+  description = "Contrato FinOps de alocação de custos e teto mensal do roteamento global Cloudflare."
+  value = {
+    provider             = "cloudflare"
+    module               = "global-lb"
+    environment          = var.environment
+    cost_center          = var.cost_center
+    monthly_budget_usd   = var.monthly_budget_usd
+    alert_thresholds_pct = var.budget_alert_thresholds_pct
+    budget_resource_id   = null
+    budget_resource_name = "${var.hostname}-monthly-budget"
+    tags                 = local.finops_tags
+  }
 }
 # This is HTTP availability only; it must never be used as a writer election.

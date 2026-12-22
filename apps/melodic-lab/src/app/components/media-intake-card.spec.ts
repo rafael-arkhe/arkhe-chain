@@ -7,7 +7,7 @@ import {
   MediaIngestionProgress,
   MediaIngestionService,
 } from '../services/media-ingestion.service';
-import { MediaIntakeCard } from './media-intake-card';
+import { CLI_COPY_RESET_MS, MediaIntakeCard, escapeCliArg } from './media-intake-card';
 
 function makeAudioResult(overrides: Partial<IngestedAudioResult> = {}): IngestedAudioResult {
   return {
@@ -29,6 +29,7 @@ function makeAudioResult(overrides: Partial<IngestedAudioResult> = {}): Ingested
 
 describe('MediaIntakeCard', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -417,5 +418,200 @@ describe('MediaIntakeCard', () => {
     fixture.detectChanges();
     const amberBar = el.querySelector('[data-testid="waveform-bar"]');
     expect(amberBar?.getAttribute('fill')).toBe('rgba(251, 191, 36, 0.65)');
+  });
+
+  it('fails honestly without setting cliCopied when navigator.clipboard is unavailable', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
+
+    const mockIngestion = {
+      ingestFile: vi.fn().mockResolvedValue(
+        makeAudioResult({
+          fileName: 'dense_mix.mp3',
+          voicedFrameRatio: 0.12,
+        }),
+      ),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'A');
+    fixture.componentRef.setInput('accent', 'amber');
+    fixture.detectChanges();
+
+    fixture.componentInstance.media.set(
+      makeAudioResult({ fileName: 'dense_mix.mp3', voicedFrameRatio: 0.12 }),
+    );
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const statusNode = el.querySelector(
+      'arkhe-status-region[data-testid="media-intake-status-live"] [role="status"]',
+    );
+    const copyBtn = el.querySelector<HTMLButtonElement>('[data-testid="fallback-copy-cli-btn"]');
+    expect(copyBtn).toBeTruthy();
+
+    copyBtn?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.cliCopied()).toBe(false);
+    expect(fixture.componentInstance.cliCopyState()).toBe('error');
+    expect(fixture.componentInstance.cliCopyError()).toMatch(/indisponível/i);
+    expect(copyBtn?.textContent).not.toContain('Comando copiado!');
+    expect(el.querySelector('[data-testid="fallback-copy-cli-error"]')?.textContent).toMatch(
+      /indisponível/i,
+    );
+    expect(statusNode?.textContent).toMatch(/indisponível/i);
+  });
+
+  it('announces clipboard error and keeps cliCopied false when writeText rejects', async () => {
+    const writeTextSpy = vi.fn().mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    const mockIngestion = {
+      ingestFile: vi.fn(),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'B');
+    fixture.componentRef.setInput('accent', 'rose');
+    fixture.detectChanges();
+
+    fixture.componentInstance.media.set(
+      makeAudioResult({ fileName: 'rejected_mix.wav', voicedFrameRatio: 0.1 }),
+    );
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const statusNode = el.querySelector(
+      'arkhe-status-region[data-testid="media-intake-status-live"] [role="status"]',
+    );
+    const copyBtn = el.querySelector<HTMLButtonElement>('[data-testid="fallback-copy-cli-btn"]');
+
+    copyBtn?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(writeTextSpy).toHaveBeenCalledTimes(1);
+    expect(fixture.componentInstance.cliCopied()).toBe(false);
+    expect(fixture.componentInstance.cliCopyState()).toBe('error');
+    expect(fixture.componentInstance.cliCopyError()).toMatch(/não foi possível copiar/i);
+    expect(copyBtn?.textContent).not.toContain('Comando copiado!');
+    expect(el.querySelector('[data-testid="fallback-copy-cli-error"]')?.textContent).toMatch(
+      /não foi possível copiar/i,
+    );
+    expect(statusNode?.textContent).toMatch(/não foi possível copiar/i);
+  });
+
+  it('escapes quotes and shell metacharacters in buildCliCommand()', async () => {
+    const mockIngestion = {
+      ingestFile: vi.fn(),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'A');
+    fixture.componentRef.setInput('accent', 'amber');
+    fixture.detectChanges();
+
+    const maliciousName = `track "remix" 'live' $(whoami) \`id\` ; rm -rf / \nnext.wav`;
+    fixture.componentInstance.media.set(
+      makeAudioResult({ fileName: maliciousName, voicedFrameRatio: 0.1 }),
+    );
+    fixture.detectChanges();
+
+    const cmd = fixture.componentInstance.buildCliCommand();
+    const expectedEscaped = escapeCliArg(maliciousName);
+
+    expect(cmd).toContain(`--audio-a ${expectedEscaped}`);
+    expect(cmd).not.toContain('\n');
+    expect(cmd).not.toContain('\r');
+    expect(expectedEscaped.startsWith("'")).toBe(true);
+    expect(expectedEscaped.endsWith("'")).toBe(true);
+    expect(expectedEscaped).toContain(`'\\''live'\\''`);
+  });
+
+  it('resets cliCopied state after 2500ms and clears pending timer on destroy', async () => {
+    vi.useFakeTimers();
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    const mockIngestion = {
+      ingestFile: vi.fn(),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'A');
+    fixture.componentRef.setInput('accent', 'amber');
+    fixture.detectChanges();
+
+    fixture.componentInstance.media.set(
+      makeAudioResult({ fileName: 'timer_test.wav', voicedFrameRatio: 0.1 }),
+    );
+    fixture.detectChanges();
+
+    await fixture.componentInstance.copyCliCommand();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.cliCopied()).toBe(true);
+    expect(fixture.componentInstance.cliCopyState()).toBe('copied');
+
+    vi.advanceTimersByTime(CLI_COPY_RESET_MS - 1);
+    expect(fixture.componentInstance.cliCopied()).toBe(true);
+
+    vi.advanceTimersByTime(1);
+    fixture.detectChanges();
+    expect(fixture.componentInstance.cliCopied()).toBe(false);
+    expect(fixture.componentInstance.cliCopyState()).toBe('idle');
+
+    // Trigger copy again and destroy before timeout to confirm DestroyRef clears the timer
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    await fixture.componentInstance.copyCliCommand();
+    expect(fixture.componentInstance.cliCopied()).toBe(true);
+
+    fixture.destroy();
+    expect(clearTimeoutSpy).toHaveBeenCalled();
   });
 });

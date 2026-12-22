@@ -92,7 +92,8 @@
     "/v1/ask/stream": {
       "post": {
         "operationId": "askQuestionStream",
-        "summary": "Server-Sent Events (SSE) stream emitting delta, verified, refused, or error frames after CitationVerifier approval",
+        "summary": "Server-Sent Events (SSE) stream emitting delta, verified, refused, or error frames after CitationVerifier approval (verified-only)",
+        "description": "Streaming pós-verificação (verified-only): nenhum token é emitido antes da aprovação do CitationVerifier. Clientes interativos que exigem TTFT baixo devem utilizar o gateway FastAPI em integrations/arkhe-python-runtime (arkhe_serving_gateway: POST /v1/serving/stream ou WS /v1/serving/ws).",
         "requestBody": {
           "required": true,
           "content": {

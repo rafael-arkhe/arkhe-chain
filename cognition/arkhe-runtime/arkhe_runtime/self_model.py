@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import math
+from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
 ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v2"
@@ -42,6 +44,75 @@ ACAL_LESION_MODES = (
 PROVISIONAL_SCHEMA_TRACKING_ALPHA = 0.75
 # Limiar de ruído derivado em simulação (τ: DERIVADO), alinhado a `gwt_hot.rs`.
 DERIVED_NOISE_THRESHOLD = 0.177479194022
+# Limite padrão da trilha longitudinal imutável de snapshots/deriva no SelfModel.
+DEFAULT_SELF_MODEL_HISTORY_LIMIT = 128
+SELF_MODEL_HISTORY_DOMAIN = b"ARKHE:SELF_MODEL:HISTORY_ENTRY:v1\x00"
+SELF_MODEL_HISTORY_GENESIS_DIGEST = "0" * 64
+
+
+@dataclass(frozen=True)
+class SelfModelHistoryEntry:
+    """Entrada imutável da trilha longitudinal de snapshots/deriva do SelfModel."""
+
+    run_index: int
+    step_index: int
+    modeling_scope: str
+    calibration_confidence_bps: int | None
+    observed_domain_count: int
+    state_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "calibration_confidence_bps": self.calibration_confidence_bps,
+            "modeling_scope": self.modeling_scope,
+            "observed_domain_count": self.observed_domain_count,
+            "run_index": self.run_index,
+            "state_digest": self.state_digest,
+            "step_index": self.step_index,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SelfModelHistoryEntry:
+        if not isinstance(data, dict):
+            raise ValueError("SelfModelHistoryEntry requer dicionário JSON válido")
+        raw_run = data.get("run_index")
+        raw_step = data.get("step_index")
+        raw_scope = data.get("modeling_scope")
+        raw_conf = data.get("calibration_confidence_bps")
+        raw_domains = data.get("observed_domain_count")
+        raw_digest = data.get("state_digest")
+
+        if isinstance(raw_run, bool) or not isinstance(raw_run, int) or raw_run < 0:
+            raise ValueError("SelfModelHistoryEntry.run_index deve ser inteiro >= 0")
+        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
+            raise ValueError("SelfModelHistoryEntry.step_index deve ser inteiro >= 0")
+        if not isinstance(raw_scope, str) or raw_scope not in ACAL_MODELING_SCOPES:
+            raise ValueError(f"SelfModelHistoryEntry.modeling_scope inválido: {raw_scope!r}")
+        if raw_conf is not None and (
+            isinstance(raw_conf, bool)
+            or not isinstance(raw_conf, int)
+            or not (0 <= raw_conf <= 10_000)
+        ):
+            raise ValueError(
+                "SelfModelHistoryEntry.calibration_confidence_bps deve ser None ou inteiro em [0, 10000]"
+            )
+        if isinstance(raw_domains, bool) or not isinstance(raw_domains, int) or raw_domains < 0:
+            raise ValueError("SelfModelHistoryEntry.observed_domain_count deve ser inteiro >= 0")
+        if (
+            not isinstance(raw_digest, str)
+            or len(raw_digest) != 64
+            or not all(c in "0123456789abcdef" for c in raw_digest)
+        ):
+            raise ValueError("SelfModelHistoryEntry.state_digest deve ter 64 hex minúsculos")
+
+        return cls(
+            run_index=raw_run,
+            step_index=raw_step,
+            modeling_scope=raw_scope,
+            calibration_confidence_bps=raw_conf,
+            observed_domain_count=raw_domains,
+            state_digest=raw_digest,
+        )
 
 
 class AcalCompetingSignalPayload(TypedDict):
@@ -164,7 +235,18 @@ def _clean_noise_level(raw_noise: Any) -> float:
 class SelfModel:
     """Modelo de processos atencionais (AST) e acoplamento GWT+HOT ablatável (ACAL)."""
 
-    def __init__(self, identity: str = "arkhe-node"):
+    def __init__(
+        self,
+        identity: str = "arkhe-node",
+        *,
+        max_history_entries: int = DEFAULT_SELF_MODEL_HISTORY_LIMIT,
+    ):
+        if (
+            isinstance(max_history_entries, bool)
+            or not isinstance(max_history_entries, int)
+            or max_history_entries < 1
+        ):
+            raise ValueError("max_history_entries deve ser inteiro >= 1")
         self.identity = identity
         self.workspace: list[dict] = []
         self.capabilities = (
@@ -208,6 +290,58 @@ class SelfModel:
         self.last_task_schema_digest: str | None = None
         self.observed_task_schemas: dict[str, str] = {}
 
+        # Trilha longitudinal limitada e imutável de snapshots/deriva (preservada entre runs via WAL)
+        self.run_index: int = 0
+        self.max_history_entries: int = max_history_entries
+        self._history: list[SelfModelHistoryEntry] = []
+        self._self_modification_history: list[dict[str, Any]] = []
+        self._pending_run_increment: bool = False
+
+    @property
+    def longitudinal_history(self) -> tuple[SelfModelHistoryEntry, ...]:
+        """Retorna trilha longitudinal imutável e limitada de snapshots/deriva do SelfModel."""
+        return tuple(self._history)
+
+    @property
+    def self_modification_history(self) -> tuple[dict[str, Any], ...]:
+        """Retorna trilha auditável de eventos de self-modification controlada (B4)."""
+        return tuple(copy.deepcopy(entry) for entry in self._self_modification_history)
+
+    def record_self_modification_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Registra um evento auditável de self-modification controlada no histórico do SelfModel."""
+        if not isinstance(event, dict):
+            raise ValueError("evento de self-modification deve ser um dicionário válido")
+        stored = copy.deepcopy(event)
+        self._self_modification_history.append(stored)
+        if len(self._self_modification_history) > self.max_history_entries:
+            self._self_modification_history = self._self_modification_history[
+                -self.max_history_entries :
+            ]
+        return copy.deepcopy(stored)
+
+    def _compute_history_state_digest(self, *, run_index: int, step_index: int) -> str:
+        prev_digest = (
+            self._history[-1].state_digest if self._history else SELF_MODEL_HISTORY_GENESIS_DIGEST
+        )
+        payload = {
+            "calibration_confidence_bps": self.last_process_confidence_bps,
+            "estimated_transition": self.estimated_transition,
+            "focus_dwell_steps": int(self.focus_dwell_steps),
+            "focus_transitions_tracked": int(self.focus_transitions_tracked),
+            "identity": self.identity,
+            "modeling_scope": self.modeling_scope,
+            "observed_domain_count": len(self.observed_task_schemas),
+            "observed_task_schemas": dict(sorted(self.observed_task_schemas.items())),
+            "prev_state_digest": prev_digest,
+            "run_index": int(run_index),
+            "step_index": int(step_index),
+            "tracked_focus_id": self.tracked_focus_id,
+        }
+        canonical = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        return hashlib.sha256(SELF_MODEL_HISTORY_DOMAIN + canonical).hexdigest()
+
     @property
     def modeling_scope(self) -> str:
         if self.attention_schema_active and self.process_self_model_active:
@@ -247,6 +381,9 @@ class SelfModel:
         }
 
     def broadcast(self, items: list[dict], *, task_embedding: Any | None = None) -> dict:
+        if self._pending_run_increment:
+            self.run_index += 1
+            self._pending_run_increment = False
         task_representation: dict[str, Any] | None = None
         if task_embedding is not None:
             task_representation = self.observe_task_embedding(task_embedding)
@@ -409,6 +546,21 @@ class SelfModel:
             "broadcast_active": self.broadcast_active,
             "metacognition_active": self.metacognition_active,
         }
+
+        history_entry = SelfModelHistoryEntry(
+            run_index=self.run_index,
+            step_index=current_step,
+            modeling_scope=self.modeling_scope,
+            calibration_confidence_bps=self.last_process_confidence_bps,
+            observed_domain_count=len(self.observed_task_schemas),
+            state_digest=self._compute_history_state_digest(
+                run_index=self.run_index,
+                step_index=current_step,
+            ),
+        )
+        self._history.append(history_entry)
+        if len(self._history) > self.max_history_entries:
+            self._history = self._history[-self.max_history_entries :]
 
         self_report = self.metacognitive_self_report()
         return {
@@ -603,6 +755,10 @@ class SelfModel:
             "last_task_domain_id": self.last_task_domain_id,
             "last_task_schema_digest": self.last_task_schema_digest,
             "observed_task_schemas": dict(self.observed_task_schemas),
+            "run_index": int(self.run_index),
+            "max_history_entries": int(self.max_history_entries),
+            "longitudinal_history": [entry.to_dict() for entry in self._history],
+            "self_modification_history": copy.deepcopy(self._self_modification_history),
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -638,3 +794,32 @@ class SelfModel:
             if isinstance(raw_schemas, dict)
             else {}
         )
+        raw_run_index = state.get("run_index", 0)
+        if (
+            isinstance(raw_run_index, bool)
+            or not isinstance(raw_run_index, int)
+            or raw_run_index < 0
+        ):
+            raise ValueError("run_index restaurado deve ser inteiro >= 0")
+        self.run_index = raw_run_index
+
+        raw_limit = state.get("max_history_entries", self.max_history_entries)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise ValueError("max_history_entries restaurado deve ser inteiro >= 1")
+        self.max_history_entries = raw_limit
+
+        raw_history = state.get("longitudinal_history", [])
+        if not isinstance(raw_history, list):
+            raise ValueError("longitudinal_history restaurado deve ser uma lista")
+        restored_history = [SelfModelHistoryEntry.from_dict(item) for item in raw_history]
+        if len(restored_history) > self.max_history_entries:
+            restored_history = restored_history[-self.max_history_entries :]
+        self._history = restored_history
+
+        raw_self_mod_history = state.get("self_modification_history", [])
+        if not isinstance(raw_self_mod_history, list):
+            raise ValueError("self_modification_history restaurado deve ser uma lista")
+        self._self_modification_history = [
+            copy.deepcopy(item) for item in raw_self_mod_history[-self.max_history_entries :]
+        ]
+        self._pending_run_increment = True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,9 @@ LEGACY_PYTHON_STATIC_PATHS = (
 )
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 PR_TEMPLATE_PATH = REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
+SEVEN_STAGE_LOCAL_TARGETS = ("validate", "compile", "test", "package", "verify", "install")
+SEVEN_STAGE_MAKEFILE_TARGETS = (*SEVEN_STAGE_LOCAL_TARGETS, "deploy", "pipeline-local")
 
 SHA40_USES_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s@#]+)?@[0-9a-f]{40}$")
 
@@ -77,6 +81,71 @@ def _load_workflow(path: Path) -> dict:
     if True in data and "on" not in data:
         data["on"] = data.pop(True)
     return data
+
+
+def _parse_makefile(makefile_text: str) -> tuple[set[str], dict[str, tuple[list[str], str]]]:
+    """Extrai alvos `.PHONY`, pré-requisitos e receitas do Makefile raiz."""
+    phony: set[str] = set()
+    targets: dict[str, tuple[list[str], str]] = {}
+    current_target: str | None = None
+    current_prereqs: list[str] = []
+    current_recipe: list[str] = []
+
+    def _flush() -> None:
+        if current_target is not None:
+            targets[current_target] = (current_prereqs, "\n".join(current_recipe))
+
+    for raw_line in makefile_text.splitlines():
+        if raw_line.startswith("\t"):
+            if current_target is not None:
+                current_recipe.append(raw_line[1:])
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(".PHONY:"):
+            phony.update(stripped.split(":", 1)[1].split())
+            continue
+        if "=" in stripped and (":" not in stripped or stripped.index("=") < stripped.index(":")):
+            continue
+        if ":" in raw_line and not raw_line.startswith(" "):
+            _flush()
+            lhs, rhs = raw_line.split(":", 1)
+            current_target = lhs.strip()
+            current_prereqs = rhs.strip().split()
+            current_recipe = []
+
+    _flush()
+    return phony, targets
+
+
+def _normalize_needs(needs_value: object) -> list[str]:
+    """Normaliza o campo `needs:` de um job GitHub Actions para lista de strings."""
+    if needs_value is None:
+        return []
+    if isinstance(needs_value, str):
+        return [needs_value]
+    if isinstance(needs_value, list):
+        return [str(item) for item in needs_value]
+    raise AssertionError(f"Formato inesperado de needs: {needs_value!r}")
+
+
+def _collect_workflow_jobs_steps(wf: dict) -> tuple[list[str], str]:
+    """Valida permissões mínimas em todos os jobs e agrega `uses:` e `run:`."""
+    uses_refs: list[str] = []
+    run_chunks: list[str] = []
+    for job_name, job in wf["jobs"].items():
+        if job.get("permissions") != {"contents": "read"}:
+            raise AssertionError(
+                f"Job '{job_name}' deve declarar permissions: {{contents: read}}, "
+                f"encontrado: {job.get('permissions')!r}"
+            )
+        for step in job.get("steps", []):
+            if "uses" in step:
+                uses_refs.append(step["uses"])
+            if "run" in step:
+                run_chunks.append(step["run"])
+    return uses_refs, "\n".join(run_chunks)
 
 
 class ServiceTemplatesTests(unittest.TestCase):
@@ -141,17 +210,58 @@ class ServiceTemplatesTests(unittest.TestCase):
             self.assertIn("features", cargo_data)
             self.assertEqual(cargo_data["dependencies"].get("serde"), {"workspace": True})
             self.assertEqual(cargo_data["dependencies"].get("thiserror"), {"workspace": True})
+            self.assertEqual(cargo_data["dev-dependencies"].get("proptest"), {"workspace": True})
             self.assertEqual(cargo_data["dev-dependencies"].get("serde_json"), {"workspace": True})
+            self.assertNotIn(
+                "proptest",
+                cargo_data.get("dependencies", {}),
+                "Template Rust não deve incluir proptest por padrão em [dependencies]",
+            )
+            self.assertNotIn(
+                "libfuzzer-sys",
+                cargo_data.get("dependencies", {}),
+                "Template Rust não deve incluir libfuzzer-sys por padrão",
+            )
+            self.assertNotIn(
+                "libfuzzer-sys",
+                cargo_data.get("dev-dependencies", {}),
+                "Template Rust não deve incluir libfuzzer-sys por padrão",
+            )
+
+            cargo_gen_toml = rust_dst / "cargo-generate.toml"
+            self.assertTrue(cargo_gen_toml.is_file())
+            cargo_gen_data = tomllib.loads(cargo_gen_toml.read_text(encoding="utf-8"))
+            placeholders = cargo_gen_data.get("placeholders", {})
+            for opt_placeholder in ("enable_proptest", "enable_fuzz"):
+                self.assertIn(opt_placeholder, placeholders)
+                self.assertEqual(placeholders[opt_placeholder].get("type"), "bool")
+                self.assertIs(placeholders[opt_placeholder].get("default"), False)
 
             lib_rs = rust_dst / "src" / "lib.rs"
             self.assertTrue(lib_rs.is_file())
-            self.assertNotIn("{{", lib_rs.read_text(encoding="utf-8"))
+            lib_text = lib_rs.read_text(encoding="utf-8")
+            self.assertNotIn("{{", lib_text)
+            self.assertIn("#![deny(missing_docs, missing_debug_implementations)]", lib_text)
+            self.assertRegex(
+                lib_text,
+                r"#\[non_exhaustive\]\s+(?:#\[[^\]]+\]\s+)*pub enum ServiceError\b",
+                "ServiceError deve declarar #[non_exhaustive] conforme as Rust API Guidelines",
+            )
 
             contract_rs = rust_dst / "tests" / "contract.rs"
             self.assertTrue(contract_rs.is_file())
             contract_text = contract_rs.read_text(encoding="utf-8")
             self.assertIn("use arkhe_demo_service::", contract_text)
+            self.assertIn("proptest!", contract_text)
             self.assertNotIn("{{", contract_text)
+
+            readme_md = rust_dst / "README.md"
+            self.assertTrue(readme_md.is_file())
+            readme_text = readme_md.read_text(encoding="utf-8")
+            self.assertNotIn("{{", readme_text)
+            self.assertIn('RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked', readme_text)
+            self.assertIn("cargo-fuzz", readme_text)
+            self.assertIn("fuzz/Cargo.toml", readme_text)
 
             # 2. Instanciar e validar template canônico Python (`templates/python-package/template`)
             py_dst = tmp_root / "arkhe-demo-pkg"
@@ -220,28 +330,27 @@ class ServiceTemplatesTests(unittest.TestCase):
 
         wf_call = wf["on"]["workflow_call"]
         inputs = wf_call["inputs"]
-        for required_input in ("package", "features", "working_directory"):
+        for required_input in ("package", "features", "working_directory", "fuzz_target"):
             self.assertIn(required_input, inputs)
         self.assertTrue(inputs["package"].get("required"))
+        self.assertFalse(inputs["fuzz_target"].get("required", False))
+        self.assertEqual(inputs["fuzz_target"].get("default"), "")
         self.assertIn("outputs", wf_call)
         self.assertIn("package", wf_call["outputs"])
         self.assertIn("working_directory", wf_call["outputs"])
 
         self.assertEqual(wf.get("permissions"), {"contents": "read"})
-        job = wf["jobs"]["rust-service-ci"]
-        self.assertEqual(job.get("permissions"), {"contents": "read"})
-
-        steps = job["steps"]
-        uses_refs = [step["uses"] for step in steps if "uses" in step]
+        uses_refs, run_script = _collect_workflow_jobs_steps(wf)
         self.assertGreaterEqual(len(uses_refs), 2)
         for ref in uses_refs:
             self.assertRegex(ref, SHA40_USES_RE, f"Action deve estar fixada por SHA-40: {ref}")
 
-        run_script = "\n".join(step.get("run", "") for step in steps)
         self.assertIn("cargo fmt", run_script)
         self.assertIn("--check", run_script)
         self.assertIn("cargo clippy --locked", run_script)
+        self.assertIn('RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked', run_script)
         self.assertIn("cargo test --locked -p", run_script)
+        self.assertIn("arkhe-chain-fuzz", run_script)
 
     def test_reusable_python_package_workflow_interface_and_security(self) -> None:
         """Valida inputs, outputs, permissões mínimas, SHA-pinning e comandos do workflow Python."""
@@ -259,19 +368,119 @@ class ServiceTemplatesTests(unittest.TestCase):
         self.assertIn("tests_path", wf_call["outputs"])
 
         self.assertEqual(wf.get("permissions"), {"contents": "read"})
-        job = wf["jobs"]["python-package-ci"]
-        self.assertEqual(job.get("permissions"), {"contents": "read"})
-
-        steps = job["steps"]
-        uses_refs = [step["uses"] for step in steps if "uses" in step]
+        uses_refs, run_script = _collect_workflow_jobs_steps(wf)
         self.assertGreaterEqual(len(uses_refs), 3)
         for ref in uses_refs:
             self.assertRegex(ref, SHA40_USES_RE, f"Action deve estar fixada por SHA-40: {ref}")
 
-        run_script = "\n".join(step.get("run", "") for step in steps)
         self.assertIn("uv sync --frozen", run_script)
         self.assertIn("ruff check", run_script)
         self.assertIn("pytest", run_script)
+
+    def test_makefile_and_reusable_workflows_enforce_7_stage_pipeline(self) -> None:
+        """Falha imediatamente se algum dos 7 estágios ou sua ordem fail-closed for removida."""
+        makefile_path = REPO_ROOT / "Makefile"
+        self.assertTrue(makefile_path.is_file(), "Makefile deve existir na raiz de arkhe-chain")
+        phony, targets = _parse_makefile(makefile_path.read_text(encoding="utf-8"))
+
+        expected_stages = (
+            "validate",
+            "compile",
+            "test",
+            "package",
+            "verify",
+            "install",
+            "deploy",
+        )
+        for stage in (*expected_stages, "pipeline-local"):
+            self.assertIn(stage, phony, f"Makefile deve declarar `{stage}` em `.PHONY`")
+            self.assertIn(stage, targets, f"Makefile deve definir o alvo `{stage}:`")
+
+        validate_prereqs, _ = targets["validate"]
+        for req in ("verify-static", "check-contracts", "fmt"):
+            self.assertIn(req, validate_prereqs, f"`validate` deve incluir `{req}`")
+
+        expected_chain = (
+            ("compile", "validate"),
+            ("test", "compile"),
+            ("package", "test"),
+            ("verify", "package"),
+            ("install", "verify"),
+            ("deploy", "verify"),
+        )
+        for stage, required_prev in expected_chain:
+            prereqs, _ = targets[stage]
+            self.assertIn(
+                required_prev,
+                prereqs,
+                f"Estágio `{stage}` deve depender fail-closed de `{required_prev}` "
+                f"(atual: {prereqs})",
+            )
+
+        _, deploy_recipe = targets["deploy"]
+        self.assertIn(
+            "RELEASE_LEDGER_VERIFIED",
+            deploy_recipe,
+            "`deploy` deve exigir portão fail-closed `RELEASE_LEDGER_VERIFIED=1`",
+        )
+        self.assertIn(
+            "FAIL_CLOSED",
+            deploy_recipe,
+            "`deploy` deve abortar com diagnóstico `FAIL_CLOSED` quando bloqueado",
+        )
+
+        local_prereqs, _ = targets["pipeline-local"]
+        self.assertEqual(
+            local_prereqs,
+            ["validate", "compile", "test", "package", "verify", "install"],
+            "`pipeline-local` deve encadear sequencialmente os estágios 1–6",
+        )
+
+        dry_run = subprocess.run(
+            ["make", "-n", "pipeline-local"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            dry_run.returncode,
+            0,
+            f"`make -n pipeline-local` falhou: {dry_run.stderr}",
+        )
+
+        expected_wf_needs = (
+            ("validate", []),
+            ("compile", ["validate"]),
+            ("test", ["compile"]),
+            ("package", ["test"]),
+            ("verify", ["package"]),
+        )
+        for wf_name in (
+            "reusable-rust-service-ci.yml",
+            "reusable-python-package-ci.yml",
+        ):
+            wf = _load_workflow(WORKFLOWS_DIR / wf_name)
+            self.assertEqual(wf.get("permissions"), {"contents": "read"})
+            self.assertIn("concurrency", wf, f"{wf_name} deve declarar `concurrency:`")
+            jobs = wf["jobs"]
+            for job_name, required_needs in expected_wf_needs:
+                self.assertIn(
+                    job_name,
+                    jobs,
+                    f"{wf_name} deve declarar o job de estágio `{job_name}`",
+                )
+                actual_needs = _normalize_needs(jobs[job_name].get("needs"))
+                for dep in required_needs:
+                    self.assertIn(
+                        dep,
+                        actual_needs,
+                        f"{wf_name}: job `{job_name}` deve encadear `needs: {dep}` "
+                        f"(atual: {actual_needs})",
+                    )
+            uses_refs, _ = _collect_workflow_jobs_steps(wf)
+            for ref in uses_refs:
+                self.assertRegex(ref, SHA40_USES_RE, f"{wf_name}: Action sem SHA-40: {ref}")
 
     def test_pr_template_contains_three_delivery_guardrails(self) -> None:
         """Verifica que o PR template inclui o checklist objetivo dos 3 guardrails."""
@@ -279,6 +488,96 @@ class ServiceTemplatesTests(unittest.TestCase):
         self.assertIn("Teste consumidor que falha", content)
         self.assertIn("Orçamento de arquivos", content)
         self.assertIn("Impacto em contratos ABI/Protobuf e ADRs", content)
+
+    def test_makefile_7_stage_targets(self) -> None:
+        """Valida o contrato dos 7 estágios e `pipeline-local` no Makefile de arkhe-chain."""
+        self.assertTrue(MAKEFILE_PATH.is_file(), "Makefile ausente na raiz do repositório")
+        content = MAKEFILE_PATH.read_text(encoding="utf-8")
+
+        phony_targets: set[str] = set()
+        for match in re.finditer(r"^\.PHONY\s*:\s*(.+)$", content, re.MULTILINE):
+            phony_targets.update(match.group(1).split())
+
+        defined_targets: dict[str, list[str]] = {}
+        for match in re.finditer(r"^([A-Za-z0-9_.-]+)\s*:(?!=)(.*)$", content, re.MULTILINE):
+            name = match.group(1)
+            if name.startswith("."):
+                continue
+            defined_targets[name] = match.group(2).split()
+
+        for target in SEVEN_STAGE_MAKEFILE_TARGETS:
+            self.assertIn(
+                target,
+                phony_targets,
+                f"Alvo `{target}` deve constar em .PHONY no Makefile",
+            )
+            self.assertIn(
+                target,
+                defined_targets,
+                f"Alvo `{target}` deve ser definido explicitamente no Makefile",
+            )
+
+        self.assertEqual(
+            tuple(defined_targets["pipeline-local"]),
+            SEVEN_STAGE_LOCAL_TARGETS,
+            "`pipeline-local` deve encadear exatamente os estágios locais 1–6 em ordem canônica",
+        )
+        self.assertIn(
+            "verify",
+            defined_targets["deploy"],
+            "`deploy` deve depender explicitamente do portão `verify`",
+        )
+
+        make_bin = shutil.which("make")
+        if make_bin is not None:
+            dry_local = subprocess.run(
+                [make_bin, "-n", "-f", str(MAKEFILE_PATH), "pipeline-local"],
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                dry_local.returncode,
+                0,
+                f"`make -n pipeline-local` falhou: {dry_local.stderr}",
+            )
+            for expected_cmd in (
+                "check_repo_hygiene.py",
+                "check_pt_br_locale.py",
+                "cargo build --workspace --locked",
+                "cargo test --workspace --locked",
+                "check_release_gates.py --check",
+            ):
+                self.assertIn(expected_cmd, dry_local.stdout)
+
+            dry_deploy = subprocess.run(
+                [make_bin, "-n", "-f", str(MAKEFILE_PATH), "deploy"],
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                dry_deploy.returncode,
+                0,
+                f"`make -n deploy` falhou: {dry_deploy.stderr}",
+            )
+            self.assertIn("check_release_gates.py --check", dry_deploy.stdout)
+
+            fail_closed_deploy = subprocess.run(
+                [make_bin, "-f", str(MAKEFILE_PATH), "-o", "verify", "deploy"],
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(
+                fail_closed_deploy.returncode,
+                0,
+                "`make deploy` sem DEPLOY_CONFIRM=1 deve falhar em modo fail-closed",
+            )
+            self.assertIn("fail-closed", fail_closed_deploy.stderr.lower())
 
 
 if __name__ == "__main__":
