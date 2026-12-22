@@ -409,6 +409,25 @@ jobs:
           if command -v infracost >/dev/null 2>&1 && [ -n "${INFRACOST_API_KEY:-}" ]; then
             infracost breakdown --config-file ops/multicloud/infra/infracost.yml
           fi
+      - name: Policy-as-Code (OPA/Rego Conftest) sobre Terraform e manifestos Helm renderizados
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONFTEST_VERSION="0.58.0"
+          CONFTEST_SHA256="0863738f798c1850269a121ef56c2df1ab88074204c480f282f3baf2726898fd"
+          ARCHIVE="${RUNNER_TEMP}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSL -o "${ARCHIVE}" "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          printf '%s  %s\n' "${CONFTEST_SHA256}" "${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/conftest"
+          tar -xzf "${ARCHIVE}" -C "${RUNNER_TEMP}/conftest" conftest
+          export PATH="${RUNNER_TEMP}/conftest:${PATH}"
+          conftest --version
+          conftest test -p ops/multicloud/policies --namespace terraform \
+            ops/multicloud/infra/modules/*/main.tf \
+            ops/multicloud/infra/environments/*/main.tf
+          conftest test -p ops/multicloud/policies --namespace kubernetes \
+            /tmp/arkhe-aws-*.yaml \
+            /tmp/arkhe-azure-*.yaml
 
   kind-admission:
     name: kind-sigstore-admission
