@@ -58,6 +58,138 @@ pub const NEURAL_CERT_CAPABILITY_CEILING_E6: u64 = 1_000_000;
 /// Esquema criptográfico aceito para atestação de envelope RSI.
 pub const RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519: &str = "ed25519";
 
+/// Limite superior canônico da pontuação de convergência em basis points (`10_000` = 100%).
+pub const MAX_SELECTION_SCORE_BPS: u16 = 10_000;
+
+/// Limite superior canônico do Brier score em partes por milhão (`1_000_000` = 1.0).
+pub const MAX_SELECTION_BRIER_PPM: u32 = 1_000_000;
+
+/// Modo de recursão de seleção de candidatos de harness avaliado pelo verificador RSI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSelectionMode {
+    /// Seleção paralela (melhor entre N candidatos independentes contra a baseline ativa).
+    Parallel,
+    /// Seleção sequencial (propagação iterativa de restrições sobre candidatos encadeados).
+    Sequential,
+}
+
+impl std::fmt::Display for HarnessSelectionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parallel => write!(f, "parallel"),
+            Self::Sequential => write!(f, "sequential"),
+        }
+    }
+}
+
+/// Métricas determinísticas verificadas de um candidato de harness para comparação contra a baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionDeterministicMetrics {
+    /// Pontuação de convergência em basis points (`0..=10_000`; maior é melhor).
+    pub convergence_score_bps: u16,
+    /// Brier score em partes por milhão (`0..=1_000_000`; menor é melhor).
+    pub brier_score_ppm: u32,
+}
+
+/// Candidato de harness acompanhado de suas métricas determinísticas e envelope RSI assinado.
+#[derive(Clone, Debug)]
+pub struct HarnessSelectionCandidate<'a> {
+    /// Identificador único do candidato ou da baseline ativa.
+    pub candidate_id: &'a str,
+    /// Métricas determinísticas medidas sob o mesmo conjunto de avaliação.
+    pub metrics: SelectionDeterministicMetrics,
+    /// Envelope RSI assinado com Ed25519 sujeito às invariantes de política e certificado.
+    pub envelope: &'a SignedRsiEvidenceEnvelope,
+}
+
+/// Detalhe estruturado de regressão determinística de seleção abaixo da baseline ativa.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRegressionError {
+    /// Modo de recursão de seleção (`parallel` ou `sequential`).
+    pub mode: HarnessSelectionMode,
+    /// Identificador da baseline ativa.
+    pub baseline_id: String,
+    /// Identificador do candidato rejeitado.
+    pub candidate_id: String,
+    /// Métricas determinísticas da baseline ativa.
+    pub baseline_metrics: SelectionDeterministicMetrics,
+    /// Métricas determinísticas do candidato rejeitado.
+    pub candidate_metrics: SelectionDeterministicMetrics,
+    /// Motivo determinístico da regressão detectada.
+    pub reason: String,
+}
+
+impl SelectionRegressionError {
+    /// Código estruturado estável para telemetria e auditoria de regressão de seleção.
+    pub const fn reason_code(&self) -> &'static str {
+        "selection_regression_below_baseline"
+    }
+}
+
+impl std::fmt::Display for SelectionRegressionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "regressão de seleção ({}) abaixo da baseline '{}': candidato '{}' ({}; convergence {} bps vs baseline {} bps; brier {} ppm vs baseline {} ppm)",
+            self.mode,
+            self.baseline_id,
+            self.candidate_id,
+            self.reason,
+            self.candidate_metrics.convergence_score_bps,
+            self.baseline_metrics.convergence_score_bps,
+            self.candidate_metrics.brier_score_ppm,
+            self.baseline_metrics.brier_score_ppm
+        )
+    }
+}
+
+impl std::error::Error for SelectionRegressionError {}
+
+/// Veredito tipado emitido após validação criptográfica e anti-regressão de seleção de harness.
+#[must_use = "o veredito de seleção de harness deve ser verificado pelo consumidor"]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessSelectionVerdict {
+    /// Modo de recursão utilizado (`parallel` ou `sequential`).
+    pub mode: HarnessSelectionMode,
+    /// Quantidade de candidatos avaliados na rodada de seleção.
+    pub evaluated_candidates: usize,
+    /// Identificador da baseline ativa contra a qual os candidatos foram comparados.
+    pub baseline_id: String,
+    /// Hash do acumulador RSI verificado da baseline ativa.
+    pub baseline_accumulator_hash: Digest32,
+    /// Identificador do candidato selecionado sem regressão.
+    pub selected_candidate_id: String,
+    /// Hash do acumulador RSI verificado do candidato selecionado.
+    pub selected_accumulator_hash: Digest32,
+    /// Métricas determinísticas da baseline ativa.
+    pub baseline_metrics: SelectionDeterministicMetrics,
+    /// Métricas determinísticas do candidato selecionado.
+    pub selected_metrics: SelectionDeterministicMetrics,
+    /// Margem de `convergence_score_bps` sobre a baseline (`>= 0`).
+    pub convergence_delta_bps: i32,
+    /// Redução de `brier_score_ppm` em relação à baseline (`>= 0`; positivo indica melhora).
+    pub brier_improvement_ppm: i64,
+}
+
+/// Portão fail-closed de seleção comparativa de candidatos de harness sobre `RsiEvidenceVerifier`.
+pub struct SelectionRegressionGuard<'a> {
+    verifier: &'a dyn RsiEvidenceVerifier,
+}
+
+impl<'a> SelectionRegressionGuard<'a> {
+    /// Cria um novo portão anti-regressão vinculado ao verificador RSI informado.
+    pub fn new(verifier: &'a dyn RsiEvidenceVerifier) -> Self {
+        Self { verifier }
+    }
+
+    /// Retorna o verificador de envelopes RSI associado a este portão.
+    pub fn verifier(&self) -> &'a dyn RsiEvidenceVerifier {
+        self.verifier
+    }
+}
+
 /// Erro unificado de verificação de envelope e evidência RSI.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum RsiVerifierError {
@@ -102,6 +234,11 @@ pub enum RsiVerifierError {
         expected: Digest32,
         actual: Digest32,
     },
+    #[error("regressão de seleção de candidato abaixo da baseline ativa ({mode}): {reason}")]
+    SelectionRegressionBelowBaseline {
+        mode: HarnessSelectionMode,
+        reason: String,
+    },
     #[error("erro de serialização canônica do envelope: {0}")]
     Serialization(String),
     #[error("falha na verificação canônica de evidência RSI (arkhe-ann-spec): {0}")]
@@ -127,6 +264,7 @@ impl RsiVerifierError {
             Self::InvalidNeuralCertificate { .. } => "invalid_neural_abstraction_certificate",
             Self::NeuralCertificateDigestMismatch { .. } => "certificate_digest_mismatch",
             Self::EvalVerdictHashMismatch { .. } => "eval_verdict_hash_mismatch",
+            Self::SelectionRegressionBelowBaseline { .. } => "selection_regression_below_baseline",
             Self::Serialization(_) => "envelope_serialization_error",
             Self::CanonicalEvidence(_) => "canonical_evidence_rejected",
         }

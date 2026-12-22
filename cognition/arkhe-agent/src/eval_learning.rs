@@ -55,6 +55,98 @@ pub fn predict(task: &Value) -> Option<i64> {
     Some(slope * query + intercept)
 }
 
+/// Modo de recursão de seleção de candidatos de harness avaliado pelo portão anti-regressão.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSelectionMode {
+    /// Seleção paralela (melhor entre N candidatos independentes contra a baseline ativa).
+    Parallel,
+    /// Seleção sequencial (propagação iterativa de restrições sobre candidatos encadeados).
+    Sequential,
+}
+
+impl fmt::Display for HarnessSelectionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parallel => write!(f, "parallel"),
+            Self::Sequential => write!(f, "sequential"),
+        }
+    }
+}
+
+/// Erro determinístico de regressão de candidato de harness abaixo da baseline ativa.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRegressionError {
+    /// Modo de recursão de seleção (`parallel` ou `sequential`).
+    pub selection_mode: HarnessSelectionMode,
+    /// Identificador do checkpoint baseline ativo.
+    pub baseline_checkpoint_id: String,
+    /// Identificador do checkpoint candidato rejeitado.
+    pub candidate_checkpoint_id: String,
+    /// Pontuação de convergência da baseline ativa (`0..=10_000`).
+    pub baseline_convergence_score_bps: u16,
+    /// Pontuação de convergência do candidato (`0..=10_000`).
+    pub candidate_convergence_score_bps: u16,
+    /// Brier score da baseline ativa em ppm (`0..=1_000_000`; menor é melhor).
+    pub baseline_brier_score_ppm: u32,
+    /// Brier score do candidato em ppm (`0..=1_000_000`; menor é melhor).
+    pub candidate_brier_score_ppm: u32,
+    /// Motivo determinístico da regressão detectada.
+    pub reason: String,
+}
+
+impl SelectionRegressionError {
+    /// Código estruturado estável para telemetria e auditoria de regressão de seleção.
+    pub const fn reason_code(&self) -> &'static str {
+        "selection_regression_below_baseline"
+    }
+}
+
+impl fmt::Display for SelectionRegressionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "regressão de seleção ({}) abaixo da baseline '{}': candidato '{}' ({}; convergence {} bps vs baseline {} bps; brier {} ppm vs baseline {} ppm)",
+            self.selection_mode,
+            self.baseline_checkpoint_id,
+            self.candidate_checkpoint_id,
+            self.reason,
+            self.candidate_convergence_score_bps,
+            self.baseline_convergence_score_bps,
+            self.candidate_brier_score_ppm,
+            self.baseline_brier_score_ppm
+        )
+    }
+}
+
+impl std::error::Error for SelectionRegressionError {}
+
+/// Veredito tipado de seleção comparativa de candidatos de harness contra a baseline ativa.
+#[must_use = "o veredito de seleção de harness deve ser verificado antes da promoção"]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessSelectionVerdict {
+    /// Modo de recursão utilizado (`parallel` ou `sequential`).
+    pub mode: HarnessSelectionMode,
+    /// Quantidade de candidatos avaliados na rodada de seleção.
+    pub evaluated_candidates: usize,
+    /// Identificador da baseline ativa contra a qual os candidatos foram comparados.
+    pub baseline_checkpoint_id: String,
+    /// Digest BLAKE3 da baseline ativa.
+    pub baseline_digest: Digest32,
+    /// Identificador do candidato selecionado sem regressão.
+    pub selected_checkpoint_id: String,
+    /// Digest BLAKE3 do candidato selecionado.
+    pub selected_digest: Digest32,
+    /// Margem de `convergence_score_bps` em relação à baseline (`>= 0`).
+    pub convergence_delta_bps: i32,
+    /// Redução de `brier_score_ppm` em relação à baseline (`>= 0`; positivo indica melhora).
+    pub brier_improvement_ppm: i64,
+}
+
+/// Portão tipado anti-regressão para seleção paralela e sequencial de candidatos de harness.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SelectionRegressionGuard;
+
 /// Escopo tipado da mutação de harness avaliada no ciclo RSI (`INV` ou `DOM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -456,6 +548,8 @@ pub enum CheckpointCommitError {
     InvalidCheckpoint(String),
     /// Manifesto de atribuição de evolução de harness ausente, `CONFOUNDED` ou sem contraste pareado.
     InvalidHarnessAttribution(String),
+    /// Candidato selecionado sob recursão paralela ou sequencial regrediu abaixo da baseline ativa.
+    SelectionRegressionBelowBaseline(SelectionRegressionError),
     /// Checkpoint ativo existente em disco está corrompido ou com digest inválido.
     CorruptedActiveCheckpoint(String),
     /// Tentativa de gravar época não-monotônica (`candidate_epoch <= active_epoch`).
@@ -494,6 +588,7 @@ impl fmt::Display for CheckpointCommitError {
             Self::InvalidHarnessAttribution(msg) => {
                 write!(f, "atribuição de harness inválida para promoção RSI: {msg}")
             }
+            Self::SelectionRegressionBelowBaseline(err) => write!(f, "{err}"),
             Self::CorruptedActiveCheckpoint(msg) => {
                 write!(f, "checkpoint ativo corrompido em disco: {msg}")
             }
@@ -538,6 +633,23 @@ impl fmt::Display for CheckpointCommitError {
                 "falha na verificação de rollback para '{}': {reason}",
                 target_path.display()
             ),
+        }
+    }
+}
+
+impl CheckpointCommitError {
+    /// Código estruturado estável para telemetria e auditoria do protocolo de commit RSI.
+    pub fn reason_code(&self) -> &'static str {
+        match self {
+            Self::InvalidCheckpoint(_) => "invalid_checkpoint",
+            Self::InvalidHarnessAttribution(_) => "invalid_harness_attribution",
+            Self::SelectionRegressionBelowBaseline(err) => err.reason_code(),
+            Self::CorruptedActiveCheckpoint(_) => "corrupted_active_checkpoint",
+            Self::StaleEpoch { .. } => "stale_epoch",
+            Self::ParentDigestMismatch { .. } => "parent_digest_mismatch",
+            Self::StagingFailed { .. } => "staging_failed",
+            Self::PromotionFailed { .. } => "promotion_failed",
+            Self::RollbackVerificationFailed { .. } => "rollback_verification_failed",
         }
     }
 }
