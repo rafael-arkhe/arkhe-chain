@@ -8,7 +8,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET = ROOT / "cognition/benchmarks/v2/suite.jsonl"
@@ -29,6 +32,68 @@ ACAL_RUNTIME_ALLOWED_CASE_KINDS = (
     "anti_mimicry_negative_control",
 )
 PROHIBITED_CLAIM_TOKENS = ("IIT Φ", "phenomenal consciousness", "moral status")
+
+OOD_LONG_HORIZON_PARTITION = "ood_long_horizon"
+OOD_BENCHMARK_GATE_SCHEMA_VERSION = "ood-benchmark-gate/v1"
+OOD_FORBIDDEN_WARNING_KEYS = (
+    "warn_only",
+    "allow_missing_ood",
+    "skip_ood",
+    "fallback_to_warning",
+    "ood_warning_only",
+)
+
+
+@dataclass(frozen=True)
+class FrontierParityDiffGate:
+    """Contrato fail-closed para paridade humana por categoria contra colapso de jagged frontier."""
+
+    category_floors_bps: dict[str, int]
+    category_min_cases: dict[str, int] = dataclass_field(default_factory=dict)
+    human_parity_floor_bps: int = 8000
+    max_category_drop_bps: int = 0
+    min_overall_score_bps: int = 0
+    require_all_baseline_categories: bool = True
+
+    @classmethod
+    def from_baseline(cls, baseline: dict[str, Any]) -> "FrontierParityDiffGate":
+        """Constrói o portão FrontierParityDiffGate a partir do dicionário de baseline."""
+        raise NotImplementedError("FrontierParityDiffGate.from_baseline ainda não implementado")
+
+    def evaluate(
+        self,
+        summary: dict[str, Any],
+        cases: list[dict[str, Any]] | None = None,
+    ) -> list[str]:
+        """Valida piso de paridade por categoria sem mascaramento por média agregada."""
+        raise NotImplementedError("FrontierParityDiffGate.evaluate ainda não implementado")
+
+
+@dataclass(frozen=True)
+class OodBenchmarkGateSchema:
+    """Contrato fail-closed exigindo partição OOD transversal de longo horizonte."""
+
+    partition_name: str = OOD_LONG_HORIZON_PARTITION
+    min_ood_episodes: int = 2
+    min_cross_domain_categories: int = 2
+    min_horizon_steps: int = 5
+    min_ood_score_bps: int = 8000
+    required_domains: tuple[str, ...] = ()
+    schema_version: str = OOD_BENCHMARK_GATE_SCHEMA_VERSION
+
+    @classmethod
+    def from_baseline(cls, baseline: dict[str, Any]) -> "OodBenchmarkGateSchema":
+        """Constrói OodBenchmarkGateSchema a partir do baseline (sem fallback de warning)."""
+        raise NotImplementedError("OodBenchmarkGateSchema.from_baseline ainda não implementado")
+
+    def validate(
+        self,
+        cases: list[dict[str, Any]],
+        summary: dict[str, Any],
+        raw_config: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Valida em modo fail-closed a cobertura da partição OOD transversal de longo horizonte."""
+        raise NotImplementedError("OodBenchmarkGateSchema.validate ainda não implementado")
 
 
 def verify_acal_runtime_anti_mimicry_cases(
@@ -74,9 +139,7 @@ def verify_acal_runtime_anti_mimicry_cases(
                 f"acal_runtime_anti_mimicry {cid}: prohibited CONFIRMADO claim without hardware attestation"
             )
         if "Φ" in case_blob or "integrated information" in case_blob.lower():
-            errors.append(
-                f"acal_runtime_anti_mimicry {cid}: prohibited IIT Φ reference detected"
-            )
+            errors.append(f"acal_runtime_anti_mimicry {cid}: prohibited IIT Φ reference detected")
 
         if details.get("schema_version") != ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION:
             errors.append(
@@ -292,7 +355,15 @@ def parse_jsonl(text: str) -> tuple[list[dict], dict]:
     return cases, summaries[0]
 
 
-def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]:
+def verify_against_baseline(
+    run_a: str,
+    run_b: str,
+    baseline: dict,
+    *,
+    frontier_gate: FrontierParityDiffGate | None = None,
+    ood_gate: OodBenchmarkGateSchema | None = None,
+    require_ood_partition: bool = False,
+) -> list[str]:
     errors = []
     if run_a != run_b:
         errors.append("benchmark output is non-deterministic across repeated runs")
