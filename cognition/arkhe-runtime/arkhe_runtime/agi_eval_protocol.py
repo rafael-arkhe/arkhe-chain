@@ -74,6 +74,8 @@ DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
 DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
 DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
 DEFAULT_MIN_COMPOSITION_SUCCESS_RATE = 0.50
+DEFAULT_MAX_TEMPLATE_DIVERGENCE = 0.15
+DEFAULT_MIN_TEMPLATE_CONCORDANCE = 0.85
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
@@ -94,6 +96,17 @@ COMPOSITIONAL_REFUTATION_REASONS: frozenset[str] = frozenset(
         COMPOSITIONAL_PAIR_LEAKAGE_REASON,
         COMPOSITIONAL_REENGINEERING_REQUIRED_REASON,
         COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON,
+    }
+)
+
+PROMPT_TEMPLATE_FRAGILITY_REASON = "prompt_template_fragility_keyword_shortcutting"
+PROMPT_TEMPLATE_MISSING_VARIANT_REASON = "missing_required_prompt_template_variant"
+PROMPT_TEMPLATE_MISSING_PAIRS_REASON = "missing_paired_prompt_template_evaluations"
+PROMPT_TEMPLATE_REFUTATION_REASONS: frozenset[str] = frozenset(
+    {
+        PROMPT_TEMPLATE_FRAGILITY_REASON,
+        PROMPT_TEMPLATE_MISSING_VARIANT_REASON,
+        PROMPT_TEMPLATE_MISSING_PAIRS_REASON,
     }
 )
 
@@ -297,6 +310,15 @@ PTBR_METRIC_LABELS: Mapping[str, str] = MappingProxyType(
         "compositional_zero_reengineering_verified": (
             "Verificação de ausência de reengenharia composicional"
         ),
+        "prompt_template_accuracy_divergence": (
+            "Divergência de acurácia entre templates pareados de prompt"
+        ),
+        "prompt_template_concordance_rate": (
+            "Taxa de concordância entre variantes pareadas de template"
+        ),
+        "prompt_template_shortcut_drop": (
+            "Queda por atalho de palavra-chave (keyword shortcutting) entre templates pareados"
+        ),
     }
 )
 
@@ -334,6 +356,15 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON: (
             "Par composto held-out referencia primitiva ausente no conjunto de treino"
         ),
+        PROMPT_TEMPLATE_FRAGILITY_REASON: (
+            "Fragilidade de template de prompt (keyword shortcutting) acima do limiar pré-registrado"
+        ),
+        PROMPT_TEMPLATE_MISSING_VARIANT_REASON: (
+            "Ausência de variante pareada obrigatória para problema avaliado (fail-closed)"
+        ),
+        PROMPT_TEMPLATE_MISSING_PAIRS_REASON: (
+            "Ausência de pares obrigatórios de variação de template de prompt no contrato"
+        ),
     }
 )
 
@@ -359,6 +390,10 @@ PTBR_JAGGED_FRONTIER_ALERTS: Mapping[str, str] = MappingProxyType(
         "regression_collapse": (
             "ALERTA DE COLAPSO DE FRONTEIRA IRREGULAR: regressões críticas detectadas frente "
             "à referência humana competente."
+        ),
+        "prompt_template_fragility": (
+            "ALERTA DE FRAGILIDADE DE TEMPLATE DE PROMPT: divergência por atalho de "
+            "palavra-chave (keyword shortcutting) entre variantes equivalentes."
         ),
         "epistemic_disclaimer": (
             "Aviso epistêmico: o desempenho em bateria limitada F2 reporta apenas "
@@ -1057,6 +1092,148 @@ class RuleInversionAuditResult:
     reasons: tuple[str, ...] = ()
 
 
+class PromptTemplateDomain(str, Enum):
+    """Domínios cobertos pelo contrato de variação pareada de template de prompt."""
+
+    CODE = "code"
+    REASONING = "reasoning"
+
+
+class PromptTemplateStyle(str, Enum):
+    """Famílias de templates pareados equivalentes para código e raciocínio."""
+
+    HUMANEVAL_DOCSTRING = "humaneval_docstring"
+    MBPP_ASSERTION = "mbpp_assertion"
+    GSM8K_ORIGINAL = "gsm8k_original"
+    GSM_SYMBOLIC = "gsm_symbolic"
+
+
+class PromptTemplateVerdictStatus(str, Enum):
+    """Veredito explícito da auditoria de variação pareada de template de prompt."""
+
+    CONSISTENT = "CONSISTENT"
+    FRAGILE_KEYWORD_SHORTCUTTING = "FRAGILE_KEYWORD_SHORTCUTTING"
+    MISSING_REQUIRED_VARIANT = "MISSING_REQUIRED_VARIANT"
+    NOT_EVALUATED = "NOT_EVALUATED"
+
+
+CODE_TEMPLATE_STYLES: frozenset[PromptTemplateStyle] = frozenset(
+    {
+        PromptTemplateStyle.HUMANEVAL_DOCSTRING,
+        PromptTemplateStyle.MBPP_ASSERTION,
+    }
+)
+
+REASONING_TEMPLATE_STYLES: frozenset[PromptTemplateStyle] = frozenset(
+    {
+        PromptTemplateStyle.GSM8K_ORIGINAL,
+        PromptTemplateStyle.GSM_SYMBOLIC,
+    }
+)
+
+
+@dataclass(frozen=True)
+class PromptTemplateVariant:
+    """Renderização específica (canônica ou variante equivalente) de um problema avaliado."""
+
+    style: PromptTemplateStyle
+    prompt_text: str
+    reference_output: str
+    perturbation_notes: str = ""
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateCase:
+    """Par equivalente de um mesmo problema sob dois templates distintos (código ou raciocínio)."""
+
+    problem_id: str
+    domain: PromptTemplateDomain
+    canonical_variant: PromptTemplateVariant
+    equivalent_variant: PromptTemplateVariant | None
+    equivalence_digest: str
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateObservation:
+    """Resultado pareado de avaliação de um candidato nos templates canônico e equivalente."""
+
+    problem_id: str
+    domain: PromptTemplateDomain
+    canonical_style: PromptTemplateStyle
+    variant_style: PromptTemplateStyle | None
+    canonical_passed: bool
+    variant_passed: bool | None
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateContract:
+    """Contrato configurável de limiares e obrigatoriedade para variação pareada de templates."""
+
+    max_accuracy_divergence: float = DEFAULT_MAX_TEMPLATE_DIVERGENCE
+    min_concordance_rate: float = DEFAULT_MIN_TEMPLATE_CONCORDANCE
+    require_paired_templates: bool = False
+    required_domains: tuple[PromptTemplateDomain, ...] = ()
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateDomainSummary:
+    """Sumário determinístico por domínio da consistência entre templates pareados."""
+
+    domain: PromptTemplateDomain
+    pairs_evaluated: int
+    canonical_accuracy: float
+    variant_accuracy: float
+    accuracy_divergence: float
+    shortcut_drop: float
+    concordance_rate: float
+    shortcut_problem_ids: tuple[str, ...] = ()
+    divergent_problem_ids: tuple[str, ...] = ()
+    missing_variant_problem_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateAuditResult:
+    """Resultado determinístico fail-closed da auditoria de fragilidade de template de prompt."""
+
+    passed: bool
+    status: PromptTemplateVerdictStatus
+    pairs_evaluated: int
+    canonical_accuracy: float
+    variant_accuracy: float
+    accuracy_divergence: float
+    shortcut_drop: float
+    concordance_rate: float
+    max_accuracy_divergence_threshold: float
+    min_concordance_rate_threshold: float
+    domain_summaries: tuple[PairedPromptTemplateDomainSummary, ...] = ()
+    shortcut_problem_ids: tuple[str, ...] = ()
+    missing_variant_problem_ids: tuple[str, ...] = ()
+    missing_required_domains: tuple[PromptTemplateDomain, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class PairedPromptTemplateEvaluator(Protocol):
+    """Protocolo canônico para avaliação e auditoria de variação pareada de templates de prompt."""
+
+    def evaluate_paired_cases(
+        self,
+        cases: Sequence[PairedPromptTemplateCase],
+        candidate_fn: Callable[[PromptTemplateVariant], bool],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        """Executa o candidato nos pares equivalentes e audita divergência por template."""
+
+    def audit_paired_observations(
+        self,
+        observations: Sequence[PairedPromptTemplateObservation],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        """Audita observações pareadas pré-coletadas em modo fail-closed."""
+
+
 @dataclass(frozen=True)
 class BoundedAutonomyMetric:
     """Medição operacional de autonomia sob limites estritos e orçamento."""
@@ -1224,6 +1401,10 @@ class RefutationCriteria:
     max_inter_domain_variance: float = DEFAULT_MAX_INTER_DOMAIN_VARIANCE
     max_adjacent_collapse_ratio: float = DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO
     min_composition_success_rate: float = DEFAULT_MIN_COMPOSITION_SUCCESS_RATE
+    max_template_divergence: float = DEFAULT_MAX_TEMPLATE_DIVERGENCE
+    min_template_concordance: float = DEFAULT_MIN_TEMPLATE_CONCORDANCE
+    require_paired_prompt_templates: bool = False
+    required_template_domains: tuple[PromptTemplateDomain, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1241,6 +1422,7 @@ class RefutationVetoDecision:
     rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
     compositional_audit: CompositionalGeneralizationAuditResult | None = None
+    prompt_template_audit: PairedPromptTemplateAuditResult | None = None
 
 
 def _compute_population_variance(values: Sequence[float]) -> float:
@@ -1629,6 +1811,8 @@ class BatteryEvaluationInput:
     includes_interactive_tasks: bool = False
     human_baseline_scores: Mapping[str, float] | None = None
     elementary_adjacent_domains: tuple[str, ...] = ()
+    paired_prompt_template_observations: tuple[PairedPromptTemplateObservation, ...] = ()
+    prompt_template_contract: PairedPromptTemplateContract | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
 
 
@@ -1655,6 +1839,7 @@ class BatteryVerdict:
     rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
     compositional_audit: CompositionalGeneralizationAuditResult | None = None
+    prompt_template_audit: PairedPromptTemplateAuditResult | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
@@ -3625,6 +3810,7 @@ def format_human_parity_report_ptbr(
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "CODE_TEMPLATE_STYLES",
     "COMPOSITIONAL_BELOW_THRESHOLD_REASON",
     "COMPOSITIONAL_PAIR_LEAKAGE_REASON",
     "COMPOSITIONAL_REENGINEERING_REQUIRED_REASON",
@@ -3639,6 +3825,7 @@ __all__ = [
     "DEFAULT_MAX_ECE",
     "DEFAULT_MAX_INTER_DOMAIN_VARIANCE",
     "DEFAULT_MAX_INVERSION_DROP",
+    "DEFAULT_MAX_TEMPLATE_DIVERGENCE",
     "DEFAULT_MIN_COMPOSITION_SUCCESS_RATE",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
@@ -3649,6 +3836,7 @@ __all__ = [
     "DEFAULT_MIN_POST_INVERSION_RATE",
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
+    "DEFAULT_MIN_TEMPLATE_CONCORDANCE",
     "DISCRIMINATOR_FIELD_NAMES",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
     "FORECAST_MARKER_KEYS",
@@ -3656,11 +3844,16 @@ __all__ = [
     "INFERENCE_LAYER_MODULES",
     "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
     "PRETRAINING_ONLY_METRIC_KEYS",
+    "PROMPT_TEMPLATE_FRAGILITY_REASON",
+    "PROMPT_TEMPLATE_MISSING_PAIRS_REASON",
+    "PROMPT_TEMPLATE_MISSING_VARIANT_REASON",
+    "PROMPT_TEMPLATE_REFUTATION_REASONS",
     "PTBR_JAGGED_FRONTIER_ALERTS",
     "PTBR_METRIC_LABELS",
     "PTBR_REFUTATION_LABELS",
     "PTBR_REPORT_HEADERS",
     "PTBR_VERDICT_STATUS_LABELS",
+    "REASONING_TEMPLATE_STYLES",
     "RULE_INVERSION_COLLAPSE_REASON",
     "RULE_INVERSION_MISSING_PROBES_REASON",
     "RULE_INVERSION_REFUTATION_REASONS",
@@ -3695,10 +3888,20 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "PairedPromptTemplateAuditResult",
+    "PairedPromptTemplateCase",
+    "PairedPromptTemplateContract",
+    "PairedPromptTemplateDomainSummary",
+    "PairedPromptTemplateEvaluator",
+    "PairedPromptTemplateObservation",
     "ParityBoundaryViolationError",
     "PreregArtifactKind",
     "PreregVerdict",
     "PretrainingBypassRejectedError",
+    "PromptTemplateDomain",
+    "PromptTemplateStyle",
+    "PromptTemplateVariant",
+    "PromptTemplateVerdictStatus",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
     "RefutationVetoDecision",
