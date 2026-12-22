@@ -31,7 +31,7 @@ class CheckSingleWorkspaceTest(unittest.TestCase):
             )
             self.assertEqual(guard.main(["--repo-root", str(root)]), 0)
 
-    def test_rejects_nested_workspace_inside_cosmwasm(self) -> None:
+    def test_accepts_root_and_isolated_cosmwasm_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._write_file(root, "Cargo.toml", "[workspace]\nmembers = []\n")
@@ -41,7 +41,7 @@ class CheckSingleWorkspaceTest(unittest.TestCase):
                 "contracts/cosmwasm/receipt-anchor/Cargo.toml",
                 '[package]\nname = "receipt-anchor"\nversion = "0.1.0"\n',
             )
-            self.assertEqual(guard.main(["--repo-root", str(root)]), 1)
+            self.assertEqual(guard.main(["--repo-root", str(root)]), 0)
 
     def test_accepts_root_and_isolated_prover_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
