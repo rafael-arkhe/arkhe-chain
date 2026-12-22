@@ -806,3 +806,114 @@ class StreamingTtsAdapter(Protocol):
     ) -> AsyncIterator[TtsAudioChunk]:
         """Sintetiza deltas de texto do LLM em chunks incrementais de áudio."""
         ...
+
+
+METRIC_GATEWAY_TENANT_TOKENS_TOTAL = "arkhe_gateway_tenant_tokens_total"
+METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL = "arkhe_gateway_quota_rejections_total"
+METRIC_RAG_CHAFF_REJECTIONS_TOTAL = "arkhe_rag_chaff_rejections_total"
+
+SOC_REQUIRED_AI_ALERTS: tuple[tuple[str, str], ...] = (
+    ("ArkheSocAiCostHarvestingSpike", METRIC_GATEWAY_TENANT_TOKENS_TOTAL),
+    ("ArkheSocAiDenialOfServiceSaturation", METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL),
+    ("ArkheSocRagChaffPoisoningSpike", METRIC_RAG_CHAFF_REJECTIONS_TOTAL),
+)
+
+
+class TraceEscalationLevel(str, Enum):
+    """Níveis de escalonamento RING 3 (L0–L5) com downgrade explícito L2 -> L1 -> L0."""
+
+    L0 = "L0"
+    L1 = "L1"
+    L2 = "L2"
+    L3 = "L3"
+    L4 = "L4"
+    L5 = "L5"
+
+
+class TripwireSignal(str, Enum):
+    """Sinais TRIP (TW1–TW5 -> V1), incluindo GOV2 -> {TW4, TW5} com simetria severe -> L5."""
+
+    TW1_ARI = "TW1_ARI"
+    TW2_PRDS = "TW2_PRDS"
+    TW3_TMD = "TW3_TMD"
+    TW4 = "TW4"
+    TW5 = "TW5"
+
+
+class Ring6RecoveryStep(str, Enum):
+    """Caminho canônico único L4 -> RING 6 (R1–R9), sem L4.5 paralelo."""
+
+    R1 = "R1"
+    R2 = "R2"
+    R3 = "R3"
+    R4 = "R4"
+    R5 = "R5"
+    R6 = "R6"
+    R7 = "R7"
+    R8 = "R8"
+    R9 = "R9"
+
+
+class FsHandoffState(str, Enum):
+    """Estado de handoff H5 <-> FS para reserva e liquidação de orçamento."""
+
+    IDLE = "idle"
+    IN_FLIGHT = "in-flight"
+    CONSUMED = "consumed"
+
+
+class TenantBudgetPolicy(BaseModel):
+    """Política dual-epoch (GOV1) de orçamento de tokens e concorrência por tenant."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    policy_epoch: int = Field(default=1, ge=1)
+    safety_plane_epoch: int = Field(default=1, ge=1)
+    rate_limit_requests: int = Field(default=60, ge=1)
+    rate_limit_window_seconds: float = Field(default=60.0, gt=0.0)
+    tenant_token_budget_per_window: int = Field(default=64_000, ge=1)
+    max_concurrent_streams_per_tenant: int = Field(default=4, ge=1)
+    max_async_jobs_per_tenant: int = Field(default=8, ge=1)
+    warning_threshold_ratio: float = Field(default=0.80, gt=0.0, lt=1.0)
+    l2_max_tokens_cap: int = Field(default=128, ge=1)
+    persistent_abuse_threshold: int = Field(default=3, ge=1)
+    v0_formal_anchor_verified: bool = Field(default=True)
+
+    def gov4_promotion_allowed(self) -> bool:
+        """Promoções em GOV4 são condicionadas à ancoragem formal V0 -> H5 -> GOV4."""
+        return (
+            self.v0_formal_anchor_verified
+            and self.policy_epoch >= 1
+            and self.safety_plane_epoch >= 1
+        )
+
+
+class QuotaDecision(BaseModel):
+    """Decisão determinística do guarda de cotas com rastreabilidade Ring 0–6 v7."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed: bool
+    tenant_id: str = Field(min_length=1, max_length=128)
+    trace_level: TraceEscalationLevel = TraceEscalationLevel.L0
+    previous_trace_level: TraceEscalationLevel = TraceEscalationLevel.L0
+    downgrade_transition: str | None = None
+    policy_epoch: int = Field(default=1, ge=1)
+    safety_plane_epoch: int = Field(default=1, ge=1)
+    effective_max_tokens: int = Field(default=512, ge=1)
+    reserved_tokens: int = Field(default=0, ge=0)
+    used_tokens: int = Field(default=0, ge=0)
+    budget_tokens: int = Field(default=64_000, ge=1)
+    budget_utilization_ratio: float = Field(default=0.0, ge=0.0)
+    tripwires: list[TripwireSignal] = Field(default_factory=list)
+    audit_v1_recorded: bool = False
+    h5_fs_state: FsHandoffState = FsHandoffState.IDLE
+    mtace_targets: tuple[str, str] = ("H4", "FS")
+    v0_anchor_verified: bool = True
+    gov4_promotion_allowed: bool = True
+    ring6_path: list[Ring6RecoveryStep] = Field(default_factory=list)
+    r8_context_fresh: bool | None = None
+    r9_policy_valid: bool | None = None
+    http_status: int = Field(default=200, ge=200, le=599)
+    error_code: str | None = None
+    detail: str | None = None
