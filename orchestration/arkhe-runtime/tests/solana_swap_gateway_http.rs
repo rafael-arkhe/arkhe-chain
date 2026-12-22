@@ -4711,9 +4711,8 @@ async fn wrap_with_guard_and_evaluate_reject_transactions_exceeding_1232_bytes()
 #[tokio::test]
 async fn immutable_object_and_policy_return_etag_and_304_on_if_none_match() {
     let tmp = TestTempDir::new("etag-policy");
-    let sc = build_covered_scenario();
+    let sc = TestScenario::new();
     let policy = sc.policy.clone();
-    let expected_policy_digest = policy.policy_digest_hex();
     let mut keys = BTreeMap::new();
     keys.insert(
         TEST_0X_KEY_ID.to_string(),
@@ -4721,6 +4720,7 @@ async fn immutable_object_and_policy_return_etag_and_304_on_if_none_match() {
     );
     let clock = Arc::new(AtomicI64::new(FIXED_NOW));
     let state = open_gateway(&tmp.db_path(), policy, keys, clock);
+    let expected_policy_digest = state.policy_digest_hex();
     let app = router(Arc::clone(&state));
 
     // 1. GET /v1/solana/swap/policy -> ETag baseado em policyDigest + Cache-Control público revalidável.

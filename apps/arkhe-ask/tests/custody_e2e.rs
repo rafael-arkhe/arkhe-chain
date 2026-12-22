@@ -340,6 +340,11 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
                     .uri(format!("/v1/proofs/{}", receipt.receipt_id))
                     .header("x-tenant-id", "tenant-alpha")
                     .header(header::IF_NONE_MATCH, &proof_etag)
+                    .header(
+                        "traceparent",
+                        format!("00-{expected_trace_id}-1111222233334444-01"),
+                    )
+                    .header("tracestate", expected_tracestate)
                     .body(Body::empty())
                     .unwrap(),
             )

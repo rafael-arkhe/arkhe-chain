@@ -20,7 +20,7 @@ pub mod telemetry;
 use auth::{KeycloakAuth, Tenant};
 use axum::extract::{Path, Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -839,6 +839,7 @@ async fn ask_stream(
 async fn get_receipt(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
     if let Err(code) = validate_receipt_id(&receipt_id) {
@@ -856,7 +857,26 @@ async fn get_receipt(
         .instrument(tracing::info_span!("arkhe.ask.custody.get_receipt"))
         .await
     {
-        Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
+        Ok(Some(receipt)) => {
+            let cache_control = if receipt.status == custody::ReceiptStatus::Pending {
+                arkhe_runtime::http_routes::CACHE_CONTROL_PRIVATE_REVALIDATE
+            } else {
+                arkhe_runtime::http_routes::CACHE_CONTROL_IMMUTABLE
+            };
+            match arkhe_runtime::http_routes::conditional_json_response(
+                &headers,
+                None,
+                cache_control,
+                &receipt,
+            ) {
+                Ok(resp) => resp,
+                Err(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "receipt_serialization_failed"})),
+                )
+                    .into_response(),
+            }
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "receipt_not_found"})),
@@ -876,6 +896,7 @@ async fn get_receipt(
 async fn get_proof(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
     if let Err(code) = validate_receipt_id(&receipt_id) {
@@ -897,7 +918,19 @@ async fn get_proof(
                 )
                     .into_response();
             }
-            (StatusCode::OK, Json(bundle)).into_response()
+            match arkhe_runtime::http_routes::conditional_json_response(
+                &headers,
+                None,
+                arkhe_runtime::http_routes::CACHE_CONTROL_IMMUTABLE,
+                &bundle,
+            ) {
+                Ok(resp) => resp,
+                Err(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "proof_serialization_failed"})),
+                )
+                    .into_response(),
+            }
         }
         Ok(None) => (
             StatusCode::NOT_FOUND,
