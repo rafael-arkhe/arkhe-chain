@@ -90,6 +90,16 @@ REQUIRED_L10_SIDECAR_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocSafetySidecarVetoSpike", "arkhe_safety_sidecar_decisions_total"),
 )
 
+REQUIRED_PB_IR_05_LOOPBACK_JOBS: tuple[str, ...] = (
+    "arkhe-jules-daemon",
+    "arkhe-jules-safety-sidecar",
+)
+
+REQUIRED_PB_IR_05_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
+    ("ArkheSocJulesDaemonDown", 'up{job="arkhe-jules-daemon"} == 0'),
+    ("ArkheSocSafetySidecarDown", 'up{job="arkhe-jules-safety-sidecar"} == 0'),
+)
+
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"

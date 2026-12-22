@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,15 @@ SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+class AlertTargetScope(str, Enum):
+    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes vs instância de runtime)."""
+
+    KUBERNETES_POD = "kubernetes_pod"
+    RUNTIME_INSTANCE = "runtime_instance"
+
 
 REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
     "incident-metadata.json",
@@ -170,6 +181,8 @@ class AlertContext:
     starts_at: str
     summary: str = ""
     description: str = ""
+    target_scope: AlertTargetScope = AlertTargetScope.KUBERNETES_POD
+    instance: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -177,6 +190,8 @@ class AlertContext:
             "severity": self.severity,
             "severity_level": self.severity_level,
             "category": self.category,
+            "target_scope": self.target_scope.value,
+            "instance": self.instance,
             "k8s_ns_name": self.k8s_ns_name,
             "k8s_pod_name": self.k8s_pod_name,
             "startsAt": self.starts_at,
@@ -785,6 +800,46 @@ def _validate_k8s_name(value: str, field_name: str) -> str:
         raise ValueError(
             f"Campo '{field_name}' inválido para identificador Kubernetes DNS-1123: {value!r}."
         )
+    return cleaned
+
+
+def _validate_instance_target(value: str) -> str:
+    """Valida fail-closed um alvo Prometheus ``instance`` no formato ``host:port``."""
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or "://" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or "/" in cleaned
+        or "\\" in cleaned
+    ):
+        raise ValueError(f"Campo 'instance' inválido para alvo de runtime/scrape: {value!r}.")
+
+    if cleaned.startswith("["):
+        close_idx = cleaned.find("]")
+        if close_idx == -1 or close_idx + 2 > len(cleaned) or cleaned[close_idx + 1] != ":":
+            raise ValueError(f"Campo 'instance' IPv6 inválido (esperado [host]:port): {value!r}.")
+        host = cleaned[1:close_idx]
+        port_raw = cleaned[close_idx + 2 :]
+        try:
+            ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(f"Endereço IPv6 inválido em 'instance': {value!r}.") from exc
+    else:
+        if cleaned.count(":") != 1:
+            raise ValueError(f"Campo 'instance' deve estar no formato host:port: {value!r}.")
+        host, port_raw = cleaned.split(":", 1)
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if not _INSTANCE_HOSTNAME_RE.match(host):
+                raise ValueError(f"Host inválido em 'instance': {value!r}.") from None
+
+    if not port_raw.isdigit():
+        raise ValueError(f"Porta inválida em 'instance': {value!r}.")
+    port = int(port_raw)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Porta fora da faixa 1..65535 em 'instance': {value!r}.")
     return cleaned
 
 
