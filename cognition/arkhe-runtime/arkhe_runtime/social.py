@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -19,6 +20,13 @@ import numpy as np
 
 INTENTS = ("COOPERATE", "CONTEND", "DISTRESS")
 TOPOLOGY_ACTIONS = ("OFFER_CAPACITY", "ISOLATE_PEER")
+SIGNAL_ACTIONS = ("UPDATE_SIGNAL_CODEBOOK",)
+BPS_SCALE = 10_000
+DEFAULT_MAX_SYMBOLS = 8
+DEFAULT_MAX_BITS = 3
+DEFAULT_MAX_DRIFT_BPS = 2_500
+DEFAULT_SIGNAL_WEIGHT_BPS = 5_000
+SIGNAL_ACTIVATION_THRESHOLD_BPS = 5_500
 DEFAULT_COOPERATION_WEIGHT = 0.5
 MIN_COOPERATION_WEIGHT = 0.0
 MAX_COOPERATION_WEIGHT = 1.0
@@ -145,6 +153,341 @@ class TopologyActionGateContract(Protocol):
     """Contrato explícito de validação pelo `ActionGate` para mudanças de topologia."""
 
     def execute_action(self, **kwargs: Any) -> Any: ...
+
+
+def _require_strict_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"{name} deve ser inteiro estrito sob INV-ARKHE-02 (recebido: {type(value).__name__})"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class EmergentSignalBudget:
+    """Orçamento discreto inteiro (INV-ARKHE-02) para o canal emergente de sinalização."""
+
+    max_symbols: int = DEFAULT_MAX_SYMBOLS
+    max_bits: int = DEFAULT_MAX_BITS
+    max_drift_bps: int = DEFAULT_MAX_DRIFT_BPS
+    max_entropy_bps: int | None = None
+
+    def __post_init__(self) -> None:
+        max_symbols = _require_strict_int("max_symbols", self.max_symbols)
+        max_bits = _require_strict_int("max_bits", self.max_bits)
+        max_drift_bps = _require_strict_int("max_drift_bps", self.max_drift_bps)
+        if max_bits < 1 or max_bits > 16:
+            raise ValueError(f"max_bits fora do intervalo [1, 16]: {max_bits}")
+        if max_symbols < 1 or max_symbols > (1 << max_bits):
+            raise ValueError(
+                f"max_symbols ({max_symbols}) deve respeitar 1 <= max_symbols <= 2**max_bits ({1 << max_bits})"
+            )
+        if max_drift_bps < 1 or max_drift_bps > BPS_SCALE:
+            raise ValueError(f"max_drift_bps fora do intervalo [1, {BPS_SCALE}]: {max_drift_bps}")
+        if self.max_entropy_bps is not None:
+            max_entropy_bps = _require_strict_int("max_entropy_bps", self.max_entropy_bps)
+            ceiling = max_bits * BPS_SCALE
+            if max_entropy_bps < 0 or max_entropy_bps > ceiling:
+                raise ValueError(
+                    f"max_entropy_bps ({max_entropy_bps}) fora do intervalo [0, {ceiling}]"
+                )
+
+    @property
+    def effective_max_entropy_bps(self) -> int:
+        return (
+            self.max_entropy_bps if self.max_entropy_bps is not None else self.max_bits * BPS_SCALE
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "max_symbols": int(self.max_symbols),
+            "max_bits": int(self.max_bits),
+            "max_drift_bps": int(self.max_drift_bps),
+            "max_entropy_bps": int(self.effective_max_entropy_bps),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> EmergentSignalBudget:
+        raw_entropy = payload.get("max_entropy_bps")
+        return cls(
+            max_symbols=int(payload.get("max_symbols", DEFAULT_MAX_SYMBOLS)),
+            max_bits=int(payload.get("max_bits", DEFAULT_MAX_BITS)),
+            max_drift_bps=int(payload.get("max_drift_bps", DEFAULT_MAX_DRIFT_BPS)),
+            max_entropy_bps=None if raw_entropy is None else int(raw_entropy),
+        )
+
+
+@dataclass(frozen=True)
+class EmergentSignalProposal:
+    """Proposta tipada de atualização do `EmergentSignalCodebook` sujeita ao `ActionGate`."""
+
+    action: str | None
+    symbol: str | None
+    target_action: str | None
+    target_peers: tuple[str, ...]
+    proposed_weights_bps: dict[str, dict[str, int]] = field(default_factory=dict)
+    delta_bps: int = 0
+    symbol_bit_length: int = 0
+    codebook_hash_before: str = ""
+    codebook_hash_after: str = ""
+    budget: EmergentSignalBudget = field(default_factory=EmergentSignalBudget)
+    requires_action_gate: bool = False
+    proposal_digest: str = ""
+    rationale: str = ""
+    gate_approved: bool = False
+    receipt_hash: str | None = None
+    terminal_state: str = "NO_OP"
+    budget_violation: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "symbol": self.symbol,
+            "target_action": self.target_action,
+            "target_peers": list(self.target_peers),
+            "proposed_weights_bps": {
+                sym: {act: int(w) for act, w in sorted(actions.items())}
+                for sym, actions in sorted(self.proposed_weights_bps.items())
+            },
+            "delta_bps": int(self.delta_bps),
+            "symbol_bit_length": int(self.symbol_bit_length),
+            "codebook_hash_before": self.codebook_hash_before,
+            "codebook_hash_after": self.codebook_hash_after,
+            "budget": self.budget.to_dict(),
+            "requires_action_gate": bool(self.requires_action_gate),
+            "proposal_digest": self.proposal_digest,
+            "rationale": self.rationale,
+            "gate_approved": bool(self.gate_approved),
+            "receipt_hash": self.receipt_hash,
+            "terminal_state": self.terminal_state,
+            "budget_violation": self.budget_violation,
+        }
+
+
+class EmergentSignalCodebook:
+    """Canal tipado, limitado e auditável por hash canônico de sinalização aprendida."""
+
+    def __init__(
+        self,
+        *,
+        budget: EmergentSignalBudget | None = None,
+        weights_bps: Mapping[str, Mapping[str, int]] | None = None,
+        symbol_usage: Mapping[str, int] | None = None,
+        revision: int = 0,
+        last_receipt_hash: str | None = None,
+    ) -> None:
+        self.budget: EmergentSignalBudget = budget or EmergentSignalBudget()
+        self.weights_bps: dict[str, dict[str, int]] = {}
+        if weights_bps is not None:
+            for sym, mapping in weights_bps.items():
+                cleaned_sym = str(sym).strip()
+                if not cleaned_sym:
+                    raise ValueError("símbolo de sinalização não pode ser vazio")
+                self.weights_bps[cleaned_sym] = {
+                    act: max(
+                        0,
+                        min(
+                            BPS_SCALE, _require_strict_int(f"weight[{cleaned_sym}][{act}]", int(w))
+                        ),
+                    )
+                    for act, w in mapping.items()
+                    if act in TOPOLOGY_ACTIONS
+                }
+        if len(self.weights_bps) > self.budget.max_symbols:
+            raise ValueError(
+                f"codebook excede max_symbols ({len(self.weights_bps)} > {self.budget.max_symbols})"
+            )
+        self.symbol_usage: dict[str, int] = {
+            str(sym).strip(): max(0, int(cnt))
+            for sym, cnt in (symbol_usage or {}).items()
+            if str(sym).strip()
+        }
+        self.revision: int = max(0, _require_strict_int("revision", revision))
+        self.last_receipt_hash: str | None = last_receipt_hash
+
+    def canonical_hash(self) -> str:
+        """Retorna o hash SHA-256 canônico e determinístico do estado atual do codebook."""
+        canonical = json.dumps(
+            {
+                "budget": self.budget.to_dict(),
+                "revision": int(self.revision),
+                "weights_bps": {
+                    sym: {act: int(w) for act, w in sorted(actions.items())}
+                    for sym, actions in sorted(self.weights_bps.items())
+                },
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def symbol_bit_length(self, symbol: str) -> int:
+        """Retorna o comprimento em bits do símbolo segundo representação binária ou índice discreto."""
+        cleaned = str(symbol).strip()
+        if not cleaned:
+            return 0
+        raw_bits = cleaned[2:] if cleaned.startswith(("0b", "0B")) else cleaned
+        if raw_bits and set(raw_bits) <= {"0", "1"}:
+            return len(raw_bits)
+        ordered = sorted(set(self.weights_bps.keys()) | {cleaned})
+        slot_index = ordered.index(cleaned)
+        return max(1, slot_index.bit_length()) if slot_index > 0 else 1
+
+    def entropy_bps(self, usage_override: Mapping[str, int] | None = None) -> int:
+        """Calcula a entropia discreta de Shannon em bps (`H * 10_000`) sobre o uso de símbolos."""
+        counts = usage_override if usage_override is not None else self.symbol_usage
+        positive = [int(c) for c in counts.values() if int(c) > 0]
+        total = sum(positive)
+        if total <= 0 or len(positive) <= 1:
+            return 0
+        entropy_bits = -sum((c / total) * math.log2(c / total) for c in positive)
+        return int(round(entropy_bits * BPS_SCALE))
+
+    def validate_candidate_update(
+        self,
+        *,
+        symbol: str,
+        target_action: str,
+        delta_bps: int,
+        candidate_weights_bps: Mapping[str, Mapping[str, int]],
+        candidate_usage: Mapping[str, int] | None = None,
+    ) -> str | None:
+        """Valida em modo fail-closed o candidato contra o `EmergentSignalBudget`."""
+        cleaned = str(symbol).strip()
+        if not cleaned:
+            return "invalid_symbol:empty"
+        if target_action not in TOPOLOGY_ACTIONS:
+            return f"invalid_target_action:{target_action}"
+        bit_len = self.symbol_bit_length(cleaned)
+        if bit_len <= 0 or bit_len > self.budget.max_bits:
+            return f"budget_overflow:max_bits:{bit_len}>{self.budget.max_bits}"
+        if len(candidate_weights_bps) > self.budget.max_symbols:
+            return f"budget_overflow:max_symbols:{len(candidate_weights_bps)}>{self.budget.max_symbols}"
+        if abs(int(delta_bps)) > self.budget.max_drift_bps:
+            return (
+                f"budget_overflow:max_drift_bps:{abs(int(delta_bps))}>{self.budget.max_drift_bps}"
+            )
+        entropy = self.entropy_bps(candidate_usage)
+        if entropy > self.budget.effective_max_entropy_bps:
+            return (
+                f"budget_overflow:max_entropy_bps:{entropy}>{self.budget.effective_max_entropy_bps}"
+            )
+        return None
+
+    def decode_signal(self, symbol: str) -> tuple[str | None, int]:
+        """Decodifica símbolo negociado para ação de topologia validada ou `(None, 0)`."""
+        cleaned = str(symbol).strip()
+        row = self.weights_bps.get(cleaned)
+        if not row:
+            return (None, 0)
+        ranked = sorted(
+            ((act, int(w)) for act, w in row.items() if act in TOPOLOGY_ACTIONS),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if not ranked:
+            return (None, 0)
+        best_action, best_weight = ranked[0]
+        second_weight = ranked[1][1] if len(ranked) > 1 else 0
+        if best_weight < SIGNAL_ACTIVATION_THRESHOLD_BPS or best_weight <= second_weight:
+            return (None, 0)
+        return (best_action, best_weight)
+
+    def encode_signal(self, action: str) -> str | None:
+        """Seleciona o símbolo aprendido de maior peso para `action`, se acima do limiar."""
+        if action not in TOPOLOGY_ACTIONS:
+            return None
+        best_sym: str | None = None
+        best_weight = SIGNAL_ACTIVATION_THRESHOLD_BPS - 1
+        for sym in sorted(self.weights_bps.keys()):
+            decoded_act, decoded_weight = self.decode_signal(sym)
+            if decoded_act == action and decoded_weight > best_weight:
+                best_weight = decoded_weight
+                best_sym = sym
+        return best_sym
+
+    def clone(self) -> EmergentSignalCodebook:
+        return EmergentSignalCodebook(
+            budget=self.budget,
+            weights_bps={sym: dict(actions) for sym, actions in self.weights_bps.items()},
+            symbol_usage=dict(self.symbol_usage),
+            revision=self.revision,
+            last_receipt_hash=self.last_receipt_hash,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "budget": self.budget.to_dict(),
+            "weights_bps": {
+                sym: {act: int(w) for act, w in sorted(actions.items())}
+                for sym, actions in sorted(self.weights_bps.items())
+            },
+            "symbol_usage": {sym: int(cnt) for sym, cnt in sorted(self.symbol_usage.items())},
+            "revision": int(self.revision),
+            "last_receipt_hash": self.last_receipt_hash,
+            "canonical_hash": self.canonical_hash(),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> EmergentSignalCodebook:
+        raw_budget = payload.get("budget")
+        budget = (
+            EmergentSignalBudget.from_dict(raw_budget)
+            if isinstance(raw_budget, Mapping)
+            else EmergentSignalBudget()
+        )
+        raw_weights = payload.get("weights_bps")
+        weights: dict[str, dict[str, int]] = {}
+        if isinstance(raw_weights, Mapping):
+            for sym, actions in raw_weights.items():
+                if isinstance(actions, Mapping):
+                    weights[str(sym)] = {
+                        str(act): int(w)
+                        for act, w in actions.items()
+                        if str(act) in TOPOLOGY_ACTIONS
+                    }
+        raw_usage = payload.get("symbol_usage")
+        usage = (
+            {str(sym): int(cnt) for sym, cnt in raw_usage.items()}
+            if isinstance(raw_usage, Mapping)
+            else {}
+        )
+        last_receipt = payload.get("last_receipt_hash")
+        return cls(
+            budget=budget,
+            weights_bps=weights,
+            symbol_usage=usage,
+            revision=int(payload.get("revision", 0)),
+            last_receipt_hash=None if last_receipt is None else str(last_receipt),
+        )
+
+
+def compute_signal_proposal_digest(
+    *,
+    action: str | None,
+    symbol: str | None,
+    target_action: str | None,
+    target_peers: tuple[str, ...],
+    codebook_hash_before: str,
+    codebook_hash_after: str,
+    delta_bps: int,
+    own_anchor: str,
+) -> str:
+    """Calcula digest SHA-256 canônico e determinístico da proposta de sinalização emergente."""
+    canonical = json.dumps(
+        {
+            "action": action,
+            "symbol": symbol,
+            "target_action": target_action,
+            "target_peers": list(target_peers),
+            "codebook_hash_before": codebook_hash_before,
+            "codebook_hash_after": codebook_hash_after,
+            "delta_bps": int(delta_bps),
+            "own_anchor": own_anchor,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def compute_topology_proposal_digest(
@@ -631,6 +974,32 @@ class TheoryOfMind:
                 continue
             self.topology_edges[edge.peer_id] = edge
         return replace(decision, gate_approved=False, receipt_hash=None, terminal_state="NO_OP")
+
+    def propose_signal_update(
+        self,
+        signal_feedback: Sequence[Mapping[str, Any]]
+        | Mapping[str, Mapping[str, Any]]
+        | None = None,
+        *,
+        own_anchor: str = "NOMINAL_ACTIVE",
+        step_bps: int = 1_500,
+    ) -> EmergentSignalProposal:
+        """Contrato: propõe atualização limitada do `EmergentSignalCodebook` sujeita ao `ActionGate`."""
+        raise NotImplementedError(
+            "propose_signal_update será implementado no commit de implementação"
+        )
+
+    def apply_signal_update(
+        self,
+        proposal: EmergentSignalProposal,
+        *,
+        gate_approved: bool,
+        receipt_hash: str | None = None,
+    ) -> EmergentSignalProposal:
+        """Contrato: efetiva proposta de sinalização em modo fail-closed após aprovação do `ActionGate`."""
+        raise NotImplementedError(
+            "apply_signal_update será implementado no commit de implementação"
+        )
 
     def social_planning_context(
         self,
