@@ -12,7 +12,8 @@ pub mod retrieval;
 pub mod vq_tokenv;
 
 pub use retrieval::{
-    ChaffGuardError, ChaffGuardReport, ChaffRejectionReason, TenantIngestionPolicy,
+    rag_chaff_rejections_total, shannon_entropy_bits, ChaffGuardError, ChaffGuardReport,
+    ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy,
     METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
 };
 
@@ -297,6 +298,16 @@ pub fn authorized_retrieval<'a>(
     subject: &str,
     chunks: &'a [RetrievalChunk],
 ) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
+    authorized_retrieval_with_policy(tenant, subject, chunks, &TenantIngestionPolicy::default())
+}
+
+/// Recuperação autorizada com guarda determinística anti-chaff, anti-duplicação e cota por tenant.
+pub fn authorized_retrieval_with_policy<'a>(
+    tenant: &str,
+    subject: &str,
+    chunks: &'a [RetrievalChunk],
+    policy: &TenantIngestionPolicy,
+) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
     if tenant.trim().is_empty() || subject.trim().is_empty() {
         return Err("identity required");
     }
@@ -312,8 +323,30 @@ pub fn authorized_retrieval<'a>(
         }
         result.push(chunk);
     }
-    if result.len() > 32 {
+    if result.len() > policy.max_chunks_per_window {
+        let mut guard = TenantChaffGuard::new(policy.clone()).map_err(|_| "invalid chaff policy")?;
+        let texts: Vec<std::borrow::Cow<'_, str>> = result
+            .iter()
+            .map(|c| String::from_utf8_lossy(&c.content))
+            .collect();
+        let _ = guard.admit_texts(tenant, texts.iter().map(|s| s.as_ref()));
         return Err("retrieval budget exceeded");
     }
+    let mut guard = TenantChaffGuard::new(policy.clone()).map_err(|_| "invalid chaff policy")?;
+    let texts: Vec<std::borrow::Cow<'_, str>> = result
+        .iter()
+        .map(|c| String::from_utf8_lossy(&c.content))
+        .collect();
+    guard
+        .admit_texts(tenant, texts.iter().map(|s| s.as_ref()))
+        .map_err(|err| match err.reason {
+            ChaffRejectionReason::DuplicateFlood => "duplicate chunk flood rejected",
+            ChaffRejectionReason::NearDuplicateFlood => "near-duplicate chunk flood rejected",
+            ChaffRejectionReason::LowEntropyChaff => "low-entropy chaff chunk rejected",
+            ChaffRejectionReason::LowLexicalDensity => "low-density chaff chunk rejected",
+            ChaffRejectionReason::WindowQuotaExceeded => "retrieval budget exceeded",
+            ChaffRejectionReason::EmptyTenant => "identity required",
+            ChaffRejectionReason::InvalidPolicy => "invalid chaff policy",
+        })?;
     Ok(result)
 }

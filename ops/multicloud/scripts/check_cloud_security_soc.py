@@ -1247,6 +1247,21 @@ def audit_falco_and_prometheus_soc(
                             ),
                         )
                     )
+            for req_alert, req_metric in REQUIRED_AI_COST_DOS_RAG_ALERTS:
+                if (
+                    req_alert not in found_alerts_by_name
+                    or req_metric not in found_alerts_by_name[req_alert]
+                ):
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_AI_SECURITY_ALERT_MISSING",
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Alerta obrigatório MITRE ATLAS SOC `{req_alert}` "
+                                f"(métrica `{req_metric}`) ausente em soc-security-rules.yml."
+                            ),
+                        )
+                    )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():

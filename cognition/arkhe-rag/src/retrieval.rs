@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,6 +83,221 @@ pub struct ChaffGuardReport {
     pub tenant: String,
     pub admitted_chunks: usize,
     pub unique_content_hashes: usize,
+}
+
+static RAG_CHAFF_REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Retorna o valor acumulado do contador `arkhe_rag_chaff_rejections_total`.
+pub fn rag_chaff_rejections_total() -> u64 {
+    RAG_CHAFF_REJECTIONS_TOTAL.load(Ordering::Relaxed)
+}
+
+fn record_chaff_rejection(
+    tenant: &str,
+    reason: ChaffRejectionReason,
+    detail: String,
+) -> ChaffGuardError {
+    RAG_CHAFF_REJECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    ChaffGuardError {
+        tenant: tenant.to_string(),
+        reason,
+        detail,
+    }
+}
+
+/// Calcula a entropia de Shannon (em bits por caractere) de um texto normalizado.
+pub fn shannon_entropy_bits(text: &str) -> f64 {
+    let mut counts: BTreeMap<char, usize> = BTreeMap::new();
+    let mut total = 0usize;
+    for ch in text.chars() {
+        *counts.entry(ch).or_insert(0) += 1;
+        total += 1;
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let total_f = total as f64;
+    counts.values().fold(0.0, |acc, &count| {
+        let p = count as f64 / total_f;
+        acc - p * p.log2()
+    })
+}
+
+fn normalized_content_hash(text: &str) -> [u8; 32] {
+    let normalized = text
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    arkhe_cognition_sdk::Digest32::blake3(b"AKG:RAG:CHAFF:CONTENT:v1\0", normalized.as_bytes()).0
+}
+
+fn near_duplicate_signature(tokens: &[String]) -> Option<[u8; 32]> {
+    if tokens.len() < 4 {
+        return None;
+    }
+    let unique_sorted: BTreeSet<&str> = tokens.iter().map(String::as_str).collect();
+    let joined = unique_sorted.into_iter().collect::<Vec<_>>().join("\x1f");
+    Some(arkhe_cognition_sdk::Digest32::blake3(b"AKG:RAG:CHAFF:NEAR:v1\0", joined.as_bytes()).0)
+}
+
+#[derive(Debug, Default)]
+struct TenantChaffWindow {
+    admitted_count: usize,
+    content_hashes: BTreeMap<[u8; 32], usize>,
+    near_dup_hashes: BTreeMap<[u8; 32], usize>,
+}
+
+/// Guarda determinística de ingestão/recuperação anti-chaff e anti-duplicação por tenant.
+#[derive(Debug)]
+pub struct TenantChaffGuard {
+    policy: TenantIngestionPolicy,
+    tenants: BTreeMap<String, TenantChaffWindow>,
+}
+
+impl TenantChaffGuard {
+    pub fn new(policy: TenantIngestionPolicy) -> Result<Self, ChaffGuardError> {
+        if policy.max_chunks_per_window == 0
+            || policy.max_duplicate_chunks == 0
+            || !policy.min_shannon_entropy_bits.is_finite()
+            || policy.min_shannon_entropy_bits < 0.0
+            || !policy.min_lexical_density.is_finite()
+            || !(0.0..=1.0).contains(&policy.min_lexical_density)
+        {
+            return Err(record_chaff_rejection(
+                "",
+                ChaffRejectionReason::InvalidPolicy,
+                "política de ingestão anti-chaff inválida".into(),
+            ));
+        }
+        Ok(Self {
+            policy,
+            tenants: BTreeMap::new(),
+        })
+    }
+
+    pub fn policy(&self) -> &TenantIngestionPolicy {
+        &self.policy
+    }
+
+    /// Valida e admite um lote de chunks textuais para `tenant` em modo fail-closed (atômico).
+    pub fn admit_texts<'a, I>(
+        &mut self,
+        tenant: &str,
+        texts: I,
+    ) -> Result<ChaffGuardReport, ChaffGuardError>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let trimmed_tenant = tenant.trim();
+        if trimmed_tenant.is_empty() {
+            return Err(record_chaff_rejection(
+                tenant,
+                ChaffRejectionReason::EmptyTenant,
+                "tenant obrigatório para admissão RAG".into(),
+            ));
+        }
+
+        let batch: Vec<&'a str> = texts.into_iter().collect();
+        let existing = self.tenants.entry(trimmed_tenant.to_string()).or_default();
+
+        if existing.admitted_count.saturating_add(batch.len()) > self.policy.max_chunks_per_window {
+            return Err(record_chaff_rejection(
+                trimmed_tenant,
+                ChaffRejectionReason::WindowQuotaExceeded,
+                format!(
+                    "cota de ingestão da janela ({}) excedida (atual={}, lote={})",
+                    self.policy.max_chunks_per_window,
+                    existing.admitted_count,
+                    batch.len()
+                ),
+            ));
+        }
+
+        let mut staged_content = existing.content_hashes.clone();
+        let mut staged_near = existing.near_dup_hashes.clone();
+
+        for text in &batch {
+            let trimmed = text.trim();
+            if trimmed.chars().count() >= self.policy.min_chars_for_entropy {
+                let entropy = shannon_entropy_bits(trimmed);
+                if entropy < self.policy.min_shannon_entropy_bits {
+                    return Err(record_chaff_rejection(
+                        trimmed_tenant,
+                        ChaffRejectionReason::LowEntropyChaff,
+                        format!(
+                            "entropia de Shannon ({entropy:.3} bits) abaixo do piso ({:.3} bits)",
+                            self.policy.min_shannon_entropy_bits
+                        ),
+                    ));
+                }
+            }
+
+            let tokens = tokenize(trimmed);
+            if tokens.len() >= self.policy.min_tokens_for_density {
+                let unique_tokens: BTreeSet<&str> = tokens.iter().map(String::as_str).collect();
+                let density = unique_tokens.len() as f64 / tokens.len() as f64;
+                if density < self.policy.min_lexical_density {
+                    return Err(record_chaff_rejection(
+                        trimmed_tenant,
+                        ChaffRejectionReason::LowLexicalDensity,
+                        format!(
+                            "densidade informacional ({density:.3}) abaixo do piso ({:.3})",
+                            self.policy.min_lexical_density
+                        ),
+                    ));
+                }
+            }
+
+            let content_hash = normalized_content_hash(trimmed);
+            let dup_count = staged_content.entry(content_hash).or_insert(0);
+            *dup_count += 1;
+            if *dup_count > self.policy.max_duplicate_chunks {
+                return Err(record_chaff_rejection(
+                    trimmed_tenant,
+                    ChaffRejectionReason::DuplicateFlood,
+                    format!(
+                        "limite de chunks duplicados ({}) excedido",
+                        self.policy.max_duplicate_chunks
+                    ),
+                ));
+            }
+
+            if let Some(near_hash) = near_duplicate_signature(&tokens) {
+                let near_count = staged_near.entry(near_hash).or_insert(0);
+                *near_count += 1;
+                if *near_count > self.policy.max_duplicate_chunks {
+                    return Err(record_chaff_rejection(
+                        trimmed_tenant,
+                        ChaffRejectionReason::NearDuplicateFlood,
+                        format!(
+                            "limite de chunks quase-duplicados ({}) excedido",
+                            self.policy.max_duplicate_chunks
+                        ),
+                    ));
+                }
+            }
+        }
+
+        existing.admitted_count += batch.len();
+        existing.content_hashes = staged_content;
+        existing.near_dup_hashes = staged_near;
+
+        Ok(ChaffGuardReport {
+            tenant: trimmed_tenant.to_string(),
+            admitted_chunks: batch.len(),
+            unique_content_hashes: existing.content_hashes.len(),
+        })
+    }
+
+    /// Valida e admite um lote de [`Document`] para indexação por tenant.
+    pub fn admit_documents(
+        &mut self,
+        tenant: &str,
+        documents: &[Document],
+    ) -> Result<ChaffGuardReport, ChaffGuardError> {
+        self.admit_texts(tenant, documents.iter().map(|d| d.text.as_str()))
+    }
 }
 
 /// Erros fail-closed do contrato de reranking e verificação de artefatos pinados por SHA-256.
@@ -947,6 +1163,21 @@ impl Bm25Index {
                 index.lengths.values().sum::<usize>() as f64 / index.documents.len() as f64;
         }
         Ok(index)
+    }
+
+    /// Constrói um índice BM25 validando previamente o lote contra chaff/duplicação por tenant.
+    pub fn new_for_tenant(
+        tenant: &str,
+        documents: Vec<Document>,
+        k1: f64,
+        b: f64,
+        policy: &TenantIngestionPolicy,
+    ) -> Result<Self, String> {
+        let mut guard = TenantChaffGuard::new(policy.clone()).map_err(|e| e.to_string())?;
+        guard
+            .admit_documents(tenant, &documents)
+            .map_err(|e| e.to_string())?;
+        Self::new(documents, k1, b)
     }
 
     pub fn document(&self, id: &str) -> Option<&Document> {

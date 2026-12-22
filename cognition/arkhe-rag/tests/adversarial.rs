@@ -34,3 +34,138 @@ fn revoked_access_poisoning_and_resource_abuse_fail_closed() {
     let chunks: Vec<_> = (0..33).map(|_| chunk("local", "alice", "budget")).collect();
     assert!(authorized_retrieval("local", "alice", &chunks).is_err());
 }
+
+#[test]
+fn rag_chaff_spam_and_duplicate_flood_fail_closed() {
+    use arkhe_rag::retrieval::{Bm25Index, Document};
+    use arkhe_rag::{
+        authorized_retrieval_with_policy, rag_chaff_rejections_total, shannon_entropy_bits,
+        ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy,
+        METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+    };
+
+    assert_eq!(
+        METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+        "arkhe_rag_chaff_rejections_total"
+    );
+    let before = rag_chaff_rejections_total();
+    let policy = TenantIngestionPolicy::default();
+
+    // 1) Flood de duplicatas exatas deve falhar fechado (DuplicateFlood)
+    let dup_docs = vec![
+        Document {
+            id: "d1".to_string(),
+            text: "O protocolo Arkhe exige assinatura ML-DSA-65 e digest BLAKE3.".to_string(),
+        },
+        Document {
+            id: "d2".to_string(),
+            text: "O protocolo Arkhe exige assinatura ML-DSA-65 e digest BLAKE3.".to_string(),
+        },
+    ];
+    let mut dup_guard = TenantChaffGuard::new(policy.clone()).unwrap();
+    let dup_err = dup_guard
+        .admit_documents("tenant-spam", &dup_docs)
+        .unwrap_err();
+    assert_eq!(dup_err.reason, ChaffRejectionReason::DuplicateFlood);
+    let dup_idx_err = Bm25Index::new_for_tenant("tenant-spam", dup_docs, 1.5, 0.75, &policy)
+        .err()
+        .expect("Bm25Index::new_for_tenant deve rejeitar duplicatas");
+    assert!(dup_idx_err.contains("DuplicateFlood"));
+
+    // 2) Flood de quase-duplicatas (variação de pontuação/caixa/espaços) deve falhar fechado
+    let near_dup_docs = vec![
+        Document {
+            id: "n1".to_string(),
+            text: "Auditoria deterministica de governanca para modelos de linguagem.".to_string(),
+        },
+        Document {
+            id: "n2".to_string(),
+            text: "AUDITORIA   deterministica, de governanca para modelos de linguagem!!!"
+                .to_string(),
+        },
+    ];
+    let mut near_guard = TenantChaffGuard::new(policy.clone()).unwrap();
+    let near_err = near_guard
+        .admit_documents("tenant-near", &near_dup_docs)
+        .unwrap_err();
+    assert_eq!(near_err.reason, ChaffRejectionReason::NearDuplicateFlood);
+    let near_idx_err = Bm25Index::new_for_tenant("tenant-near", near_dup_docs, 1.5, 0.75, &policy)
+        .err()
+        .expect("Bm25Index::new_for_tenant deve rejeitar quase-duplicatas");
+    assert!(near_idx_err.contains("NearDuplicateFlood"));
+
+    // 3) Chaff de baixíssima entropia de Shannon deve falhar fechado
+    let low_entropy = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert!(shannon_entropy_bits(low_entropy) < policy.min_shannon_entropy_bits);
+    let chaff_chunks = vec![chunk("tenant-chaff", "alice", low_entropy)];
+    let chaff_err =
+        authorized_retrieval_with_policy("tenant-chaff", "alice", &chaff_chunks, &policy)
+            .err()
+            .expect("chaff de baixa entropia deve falhar fechado");
+    assert_eq!(chaff_err, "low-entropy chaff chunk rejected");
+
+    // 4) Spam repetitivo de baixa densidade lexical deve falhar fechado
+    let spam_text = "compre compre compre compre compre compre compre compre";
+    let mut guard = TenantChaffGuard::new(policy.clone()).unwrap();
+    let density_err = guard
+        .admit_texts("tenant-density", [spam_text])
+        .unwrap_err();
+    assert_eq!(density_err.reason, ChaffRejectionReason::LowLexicalDensity);
+
+    // 5) Estouro de cota por janela do tenant deve falhar fechado
+    let tight_policy = TenantIngestionPolicy {
+        max_chunks_per_window: 2,
+        ..TenantIngestionPolicy::default()
+    };
+    let quota_chunks = vec![
+        chunk(
+            "tenant-quota",
+            "alice",
+            "Primeiro documento unico com alta entropia sobre criptografia ML-DSA.",
+        ),
+        chunk(
+            "tenant-quota",
+            "alice",
+            "Segundo registro tecnico sobre isolacao multi-tenant e Ring 6.",
+        ),
+        chunk(
+            "tenant-quota",
+            "alice",
+            "Terceiro bloco que ultrapassa a janela de ingestao configurada.",
+        ),
+    ];
+    assert!(authorized_retrieval_with_policy(
+        "tenant-quota",
+        "alice",
+        &quota_chunks,
+        &tight_policy
+    )
+    .is_err());
+
+    // 6) Lote legítimo com chunks únicos e informativos é admitido sem erro
+    let legit_docs = vec![
+        Document {
+            id: "ok1".to_string(),
+            text: "O gateway de serving aplica cotas de tokens e semaforos por tenant.".to_string(),
+        },
+        Document {
+            id: "ok2".to_string(),
+            text: "Regras Prometheus SOC monitoram cost harvesting, DoS e chaff RAG.".to_string(),
+        },
+    ];
+    let mut legit_guard = TenantChaffGuard::new(policy.clone()).unwrap();
+    let report = legit_guard
+        .admit_documents("tenant-legit", &legit_docs)
+        .expect("lote legitimo no guarda");
+    assert_eq!(report.admitted_chunks, 2);
+    assert_eq!(report.unique_content_hashes, 2);
+    let index = Bm25Index::new_for_tenant("tenant-legit", legit_docs, 1.5, 0.75, &policy)
+        .expect("lote legitimo no indice");
+    assert!(!index.search("cost harvesting", 2).is_empty());
+
+    // 7) Contador Prometheus arkhe_rag_chaff_rejections_total foi incrementado
+    assert!(
+        rag_chaff_rejections_total() >= before + 5,
+        "esperado incremento do contador arkhe_rag_chaff_rejections_total"
+    );
+}
