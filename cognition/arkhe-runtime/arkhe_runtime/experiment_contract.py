@@ -5038,11 +5038,14 @@ ALLOWED_FINETUNING_BACKENDS: frozenset[str] = frozenset(
 
 
 class FineTuningMethod(str, Enum):
-    """Métodos produtivos suportados pelo pipeline canônico de fine-tuning."""
+    """Fonte única canônica dos métodos de fine-tuning (`SFT`, `QLORA`, `DPO`)."""
 
     SFT = "SFT"
     QLORA = "QLORA"
     DPO = "DPO"
+
+
+ALLOWED_FINETUNING_METHODS: frozenset[str] = frozenset(m.value for m in FineTuningMethod)
 
 
 def _require_non_zero_sha256_f1(value: Any, field_name: str) -> str:
@@ -5060,7 +5063,8 @@ def _require_non_zero_sha256_f1(value: Any, field_name: str) -> str:
     return hex_val
 
 
-def _coerce_finetuning_method(value: Any) -> FineTuningMethod:
+def coerce_finetuning_method(value: Any) -> FineTuningMethod:
+    """Converte e valida um método de fine-tuning para o enum canônico `FineTuningMethod`."""
     if isinstance(value, FineTuningMethod):
         return value
     if isinstance(value, str):
@@ -5073,6 +5077,9 @@ def _coerce_finetuning_method(value: Any) -> FineTuningMethod:
         reason="invalid_finetuning_method",
         invariant="F0-I03",
     )
+
+
+_coerce_finetuning_method = coerce_finetuning_method
 
 
 @dataclass(frozen=True)
@@ -5437,9 +5444,11 @@ __all__ = [
     "ExperimentContract",
     "ExperimentContractError",
     "ExperimentManifest",
+    "ALLOWED_FINETUNING_METHODS",
     "FineTuningAdapterArtifact",
     "FineTuningDatasetManifestF1",
     "FineTuningMethod",
+    "coerce_finetuning_method",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
     "HarnessAttributionError",

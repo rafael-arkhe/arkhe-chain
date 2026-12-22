@@ -1348,6 +1348,8 @@ class PretrainingModelRegistry:
         promotion_bundle: AdapterFineTuningPromotionBundle,
         actor_id: str,
         adapter_bytes: bytes | None = None,
+        aibom_document: AibomDocument | None = None,
+        require_aibom: bool = True,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
@@ -1607,6 +1609,7 @@ class FineTunedAdapterPromotionRecord:
     promoted_at: int
     promoted_by: str
     global_agi_validated: bool = False
+    aibom_digest: str | None = None
 
 
 __all__ = [

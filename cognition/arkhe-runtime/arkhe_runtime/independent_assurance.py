@@ -6387,7 +6387,7 @@ class PretrainingPromotionGate:
 
 @dataclass(frozen=True)
 class FineTuningPromotionBundle:
-    """Contrato imutável da ponte fail-closed F1/F2/F6 para promoção de adaptadores SFT/QLoRA/DPO."""
+    """Contrato único e imutável da ponte fail-closed F1/F2/F6 para promoção de fine-tuning (`SFT/QLoRA/DPO`)."""
 
     method: FineTuningMethod
     base_model_id: str
@@ -6403,6 +6403,24 @@ class FineTuningPromotionBundle:
     f6_decision_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = FINETUNING_PROMOTION_GATE_VERSION
+    # Campos opcionais de rastreabilidade Ray / MLflow / DVC (cobertos pelo digest e assinatura quando presentes)
+    job_id: str | None = None
+    target_model_id: str | None = None
+    target_model_version: str | None = None
+    f1_experiment_hash: str | None = None
+    dvc_manifest_sha256: str | None = None
+    mlflow_run_id: str | None = None
+    mlflow_record_digest: str | None = None
+    ray_backend: str | None = None
+    train_loss: float | None = None
+    eval_loss: float | None = None
+    # Bloco de assinatura Ed25519 (não incluído no payload não assinado)
+    signer_id: str | None = None
+    signer_public_key_hex: str | None = None
+    signature_hex: str | None = None
+    signed_at: int | None = None
+    bundle_digest: str | None = None
+    signature_algorithm: str = "ed25519"
 
     def canonical_payload(self) -> dict[str, Any]:
         verdict_val = (
@@ -6413,7 +6431,7 @@ class FineTuningPromotionBundle:
         method_val = (
             self.method.value if isinstance(self.method, FineTuningMethod) else str(self.method)
         )
-        return {
+        payload: dict[str, Any] = {
             "adapter_sha256": str(self.adapter_sha256).strip().lower(),
             "base_model_digest": str(self.base_model_digest).strip().lower(),
             "base_model_id": str(self.base_model_id).strip(),
@@ -6442,14 +6460,85 @@ class FineTuningPromotionBundle:
             "promotion_gate_version": self.promotion_gate_version,
             "tokenizer_digest": str(self.tokenizer_digest).strip().lower(),
         }
+        if self.dvc_manifest_sha256 is not None:
+            payload["dvc_manifest_sha256"] = str(self.dvc_manifest_sha256).strip().lower()
+        if self.eval_loss is not None:
+            payload["eval_loss"] = (
+                normalize_canonical_float(round(float(self.eval_loss), 6), field_name="eval_loss")
+                if not isinstance(self.eval_loss, bool)
+                and isinstance(self.eval_loss, (int, float))
+                and math.isfinite(float(self.eval_loss))
+                else -1.0
+            )
+        if self.f1_experiment_hash is not None:
+            payload["f1_experiment_hash"] = str(self.f1_experiment_hash).strip().lower()
+        if self.job_id is not None:
+            payload["job_id"] = str(self.job_id).strip()
+        if self.mlflow_record_digest is not None:
+            payload["mlflow_record_digest"] = str(self.mlflow_record_digest).strip().lower()
+        if self.mlflow_run_id is not None:
+            payload["mlflow_run_id"] = str(self.mlflow_run_id).strip()
+        if self.ray_backend is not None:
+            payload["ray_backend"] = str(self.ray_backend).strip().lower()
+        if self.target_model_id is not None:
+            payload["target_model_id"] = str(self.target_model_id).strip()
+        if self.target_model_version is not None:
+            payload["target_model_version"] = str(self.target_model_version).strip()
+        if self.train_loss is not None:
+            payload["train_loss"] = (
+                normalize_canonical_float(round(float(self.train_loss), 6), field_name="train_loss")
+                if not isinstance(self.train_loss, bool)
+                and isinstance(self.train_loss, (int, float))
+                and math.isfinite(float(self.train_loss))
+                else -1.0
+            )
+        return payload
 
     def compute_digest(self) -> str:
         return _sha256_domain(FINETUNING_PROMOTION_BUNDLE_DOMAIN, self.canonical_payload())
 
     def to_registry_payload(self) -> dict[str, Any]:
         payload = self.canonical_payload()
-        payload["bundle_digest"] = self.compute_digest()
+        payload["bundle_digest"] = self.bundle_digest or self.compute_digest()
+        if self.signature_hex is not None:
+            payload["signature_hex"] = str(self.signature_hex).strip().lower()
+        if self.signer_public_key_hex is not None:
+            payload["signer_public_key_hex"] = str(self.signer_public_key_hex).strip().lower()
+        if self.signer_id is not None:
+            payload["signer_id"] = str(self.signer_id).strip()
+        if self.signed_at is not None:
+            payload["signed_at"] = self.signed_at
         return payload
+
+    def to_pretraining_promotion_bundle(
+        self,
+        *,
+        shard_report_digest: str,
+        mup_evidence_digest: str,
+        isoflop_forecast_id: str | None = None,
+    ) -> PretrainingPromotionBundle:
+        """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` usando o `tokenizer_digest` explícito do bundle."""
+        canonical = self.canonical_payload()
+        f1_exp = canonical.get("f1_experiment_hash") or canonical["f1_dataset_digest"]
+        forecast_label = isoflop_forecast_id or (
+            f"finetune-{canonical['job_id']}"
+            if "job_id" in canonical and canonical["job_id"]
+            else f"finetune-{canonical['method'].lower()}"
+        )
+        return PretrainingPromotionBundle(
+            f1_experiment_hash=f1_exp,
+            isoflop_forecast_id=forecast_label,
+            f2_independent_eval_digest=canonical["f2_independent_eval_digest"],
+            f6_assurance_verdict=self.f6_assurance_verdict,
+            weights_sha256=canonical["adapter_sha256"],
+            external_replication_count=canonical["external_replication_count"],
+            evidence_metrics=dict(canonical["ood_metrics"]),
+            f6_decision_digest=canonical["f6_decision_digest"],
+            shard_report_digest=shard_report_digest,
+            mup_evidence_digest=mup_evidence_digest,
+            tokenizer_digest=canonical["tokenizer_digest"],
+            global_agi_validated=False,
+        )
 
 
 def verify_finetuning_promotion_eligibility(
