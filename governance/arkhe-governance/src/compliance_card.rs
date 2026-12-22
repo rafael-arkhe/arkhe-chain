@@ -2,10 +2,14 @@
 //! (EU AI Act, NIST AI RMF, LGPD e Decreto 13.135/2026) com validação fail-closed.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Versão canônica do esquema de `ComplianceModelCard`.
 pub const COMPLIANCE_CARD_SCHEMA_VERSION: &str = "arkhe.compliance_model_card.v1";
+
+const CANONICAL_FRAMEWORKS: [&str; 4] = ["Decreto 13.135/2026", "EU AI Act", "LGPD", "NIST AI RMF"];
 
 /// Erro fail-closed emitido quando evidências obrigatórias estão ausentes ou inválidas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,12 +111,304 @@ impl ComplianceModelCard {
     ///
     /// Falha de modo fechado com `ComplianceCardError::MissingMandatoryEvidence` se
     /// faltar qualquer evidência obrigatória.
-    pub fn generate(_input: &ComplianceCardInput) -> Result<Self, ComplianceCardError> {
-        todo!("implementação determinística de ComplianceModelCard::generate pendente")
+    pub fn generate(input: &ComplianceCardInput) -> Result<Self, ComplianceCardError> {
+        let workload_id = require_non_empty(input.workload_id.as_deref(), "workload_id")?;
+        let model_version = require_non_empty(input.model_version.as_deref(), "model_version")?;
+        let red_team_evaluation =
+            require_non_empty(input.red_team_evaluation.as_deref(), "red_team_evaluation")?;
+        let lgpd_scope = require_non_empty(input.lgpd_scope.as_deref(), "lgpd_scope")?;
+        let generated_at_utc =
+            require_non_empty(Some(input.generated_at_utc.as_str()), "generated_at_utc")?;
+
+        let eu_ai_act_risk_tier = optional_non_empty(input.eu_ai_act_risk_tier.as_deref());
+        let nist_ai_rmf_profile = optional_non_empty(input.nist_ai_rmf_profile.as_deref());
+        let decree_13135_human_oversight =
+            optional_non_empty(input.decree_13135_human_oversight.as_deref());
+
+        let mut controls = vec![
+            RegulatoryControlStatus {
+                framework: "EU AI Act".to_string(),
+                control_id: "EU-AI-ACT-ART-11".to_string(),
+                status: if eu_ai_act_risk_tier.is_some() {
+                    "attested".to_string()
+                } else {
+                    "pending_review".to_string()
+                },
+                evidence_ref: eu_ai_act_risk_tier
+                    .clone()
+                    .unwrap_or_else(|| "pending:eu_ai_act_risk_tier".to_string()),
+                notes: if eu_ai_act_risk_tier.is_some() {
+                    "Classificação de risco e documentação técnica vinculadas ao workload."
+                        .to_string()
+                } else {
+                    "Classificação de risco EU AI Act ausente; revisão jurídica obrigatória antes de liberação."
+                        .to_string()
+                },
+            },
+            RegulatoryControlStatus {
+                framework: "EU AI Act".to_string(),
+                control_id: "EU-AI-ACT-ART-15".to_string(),
+                status: "attested".to_string(),
+                evidence_ref: red_team_evaluation.clone(),
+                notes: "Robustez e avaliação adversarial red-team registradas.".to_string(),
+            },
+            RegulatoryControlStatus {
+                framework: "NIST AI RMF".to_string(),
+                control_id: "NIST-AI-RMF-GOVERN-1.1".to_string(),
+                status: if nist_ai_rmf_profile.is_some() {
+                    "attested".to_string()
+                } else {
+                    "pending_review".to_string()
+                },
+                evidence_ref: nist_ai_rmf_profile
+                    .clone()
+                    .unwrap_or_else(|| "pending:nist_ai_rmf_profile".to_string()),
+                notes: if nist_ai_rmf_profile.is_some() {
+                    "Perfil NIST AI RMF mapeado ao ciclo de governança.".to_string()
+                } else {
+                    "Perfil NIST AI RMF não informado; requer mapeamento explícito de governança."
+                        .to_string()
+                },
+            },
+            RegulatoryControlStatus {
+                framework: "NIST AI RMF".to_string(),
+                control_id: "NIST-AI-RMF-MEASURE-2.6".to_string(),
+                status: "attested".to_string(),
+                evidence_ref: red_team_evaluation.clone(),
+                notes: "Medição empírica de riscos adversariais via avaliação red-team."
+                    .to_string(),
+            },
+            RegulatoryControlStatus {
+                framework: "LGPD".to_string(),
+                control_id: "LGPD-ART-7-CONSENT".to_string(),
+                status: "attested".to_string(),
+                evidence_ref: lgpd_scope.clone(),
+                notes: "Escopo de tratamento, base legal e consentimento LGPD declarados."
+                    .to_string(),
+            },
+            RegulatoryControlStatus {
+                framework: "Decreto 13.135/2026".to_string(),
+                control_id: "DEC-13135-2026-OVERSIGHT".to_string(),
+                status: if decree_13135_human_oversight.is_some() {
+                    "attested".to_string()
+                } else {
+                    "pending_review".to_string()
+                },
+                evidence_ref: decree_13135_human_oversight
+                    .clone()
+                    .unwrap_or_else(|| "pending:decree_13135_human_oversight".to_string()),
+                notes: if decree_13135_human_oversight.is_some() {
+                    "Supervisão humana e trilha regulatória atestadas para o Decreto 13.135/2026."
+                        .to_string()
+                } else {
+                    "Evidência de supervisão humana (Decreto 13.135/2026) ausente; pendente de revisão."
+                        .to_string()
+                },
+            },
+        ];
+
+        for extra in &input.additional_controls {
+            let framework = extra.framework.trim();
+            let control_id = extra.control_id.trim();
+            let status = extra.status.trim();
+            if framework.is_empty() {
+                return Err(ComplianceCardError::InvalidEvidence {
+                    field: "additional_controls.framework".to_string(),
+                    reason: "marco regulatório não pode ser vazio".to_string(),
+                });
+            }
+            if control_id.is_empty() {
+                return Err(ComplianceCardError::InvalidEvidence {
+                    field: "additional_controls.control_id".to_string(),
+                    reason: "identificador de controle não pode ser vazio".to_string(),
+                });
+            }
+            if status.is_empty() {
+                return Err(ComplianceCardError::InvalidEvidence {
+                    field: "additional_controls.status".to_string(),
+                    reason: "estado do controle não pode ser vazio".to_string(),
+                });
+            }
+            controls.push(RegulatoryControlStatus {
+                framework: framework.to_string(),
+                control_id: control_id.to_string(),
+                status: status.to_string(),
+                evidence_ref: extra.evidence_ref.trim().to_string(),
+                notes: extra.notes.trim().to_string(),
+            });
+        }
+
+        controls.sort();
+        controls.dedup();
+
+        let mut framework_set: BTreeSet<String> = CANONICAL_FRAMEWORKS
+            .iter()
+            .map(|f| (*f).to_string())
+            .collect();
+        for control in &controls {
+            framework_set.insert(control.framework.clone());
+        }
+        let frameworks: Vec<String> = framework_set.into_iter().collect();
+
+        let schema_version = COMPLIANCE_CARD_SCHEMA_VERSION.to_string();
+
+        let canonical_payload = serde_json::json!({
+            "controls": controls,
+            "frameworks": frameworks,
+            "generated_at_utc": generated_at_utc,
+            "lgpd_scope": lgpd_scope,
+            "model_version": model_version,
+            "red_team_evaluation": red_team_evaluation,
+            "schema_version": schema_version,
+            "workload_id": workload_id,
+        });
+        let canonical_json = to_canonical_json(&canonical_payload)?;
+        let sha256_digest = hex::encode(arkhe_verify_core::hash::sha256(canonical_json.as_bytes()));
+
+        let markdown = render_markdown(
+            &schema_version,
+            &workload_id,
+            &model_version,
+            &red_team_evaluation,
+            &lgpd_scope,
+            &generated_at_utc,
+            &sha256_digest,
+            &frameworks,
+            &controls,
+        );
+
+        Ok(Self {
+            schema_version,
+            workload_id,
+            model_version,
+            red_team_evaluation,
+            lgpd_scope,
+            generated_at_utc,
+            frameworks,
+            controls,
+            canonical_json,
+            markdown,
+            sha256_digest,
+        })
     }
 
     /// Verifica se `sha256_digest` corresponde exatamente ao hash SHA-256 de `canonical_json`.
     pub fn verify_digest(&self) -> bool {
-        todo!("implementação de ComplianceModelCard::verify_digest pendente")
+        let computed = hex::encode(arkhe_verify_core::hash::sha256(
+            self.canonical_json.as_bytes(),
+        ));
+        computed == self.sha256_digest
     }
+}
+
+fn require_non_empty(value: Option<&str>, field: &str) -> Result<String, ComplianceCardError> {
+    match value.map(str::trim) {
+        Some(trimmed) if !trimmed.is_empty() => Ok(trimmed.to_string()),
+        _ => Err(ComplianceCardError::MissingMandatoryEvidence {
+            field: field.to_string(),
+        }),
+    }
+}
+
+fn optional_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|trimmed| !trimmed.is_empty())
+        .map(str::to_string)
+}
+
+fn to_canonical_json(value: &Value) -> Result<String, ComplianceCardError> {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out)?;
+    Ok(out)
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) -> Result<(), ComplianceCardError> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            let encoded = serde_json::to_string(value)
+                .map_err(|err| ComplianceCardError::SerializationError(err.to_string()))?;
+            out.push_str(&encoded);
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            out.push('{');
+            for (idx, (key, val)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let encoded_key = serde_json::to_string(key)
+                    .map_err(|err| ComplianceCardError::SerializationError(err.to_string()))?;
+                out.push_str(&encoded_key);
+                out.push(':');
+                write_canonical_json(val, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_markdown(
+    schema_version: &str,
+    workload_id: &str,
+    model_version: &str,
+    red_team_evaluation: &str,
+    lgpd_scope: &str,
+    generated_at_utc: &str,
+    sha256_digest: &str,
+    frameworks: &[String],
+    controls: &[RegulatoryControlStatus],
+) -> String {
+    let mut md = String::new();
+    md.push_str("# Cartão de Modelo de Conformidade (ComplianceModelCard)\n\n");
+    md.push_str(&format!("- **Esquema:** `{schema_version}`\n"));
+    md.push_str(&format!("- **Workload ID:** `{workload_id}`\n"));
+    md.push_str(&format!("- **Versão do modelo:** `{model_version}`\n"));
+    md.push_str(&format!(
+        "- **Avaliação red-team:** `{red_team_evaluation}`\n"
+    ));
+    md.push_str(&format!("- **Escopo LGPD:** `{lgpd_scope}`\n"));
+    md.push_str(&format!("- **Gerado em (UTC):** `{generated_at_utc}`\n"));
+    md.push_str(&format!("- **Digest SHA-256:** `{sha256_digest}`\n\n"));
+
+    md.push_str("## Marcos Regulatórios Cobertos\n\n");
+    for framework in frameworks {
+        md.push_str(&format!("- {framework}\n"));
+    }
+
+    md.push_str("\n## Controles Regulatórios\n\n");
+    md.push_str("| Marco | Controle | Estado | Evidência | Notas |\n");
+    md.push_str("| --- | --- | --- | --- | --- |\n");
+    for control in controls {
+        md.push_str(&format!(
+            "| {} | `{}` | `{}` | `{}` | {} |\n",
+            escape_md_cell(&control.framework),
+            escape_md_cell(&control.control_id),
+            escape_md_cell(&control.status),
+            escape_md_cell(&control.evidence_ref),
+            escape_md_cell(&control.notes),
+        ));
+    }
+
+    md.push_str(
+        "\n> Nota: este artefato consolida evidências verificáveis de governança e não constitui certificação legal automática.\n",
+    );
+    md
+}
+
+fn escape_md_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
