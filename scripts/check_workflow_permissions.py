@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -459,6 +460,49 @@ class HermeticReplicationPolicy:
 
 
 DEFAULT_HERMETIC_REPLICATION_POLICY = HermeticReplicationPolicy()
+
+P2P_ZK_CONTRACTS_WORKFLOW = "p2p-zk-contracts.yml"
+LOCKED_INSTALL_WORKFLOWS: tuple[str, ...] = (P2P_ZK_CONTRACTS_WORKFLOW,)
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHA256_CHECK_RE = re.compile(r"\bsha256sum\b[^\n]*(?:-c\b|--check\b)")
+_LOCAL_SHELL_SCRIPT_RE = re.compile(
+    r"""(?:^|[;&|(\s])(?:bash|sh)\s+["']?([A-Za-z0-9_./-]+\.sh)["']?"""
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class LockedInstallWorkflowRule:
+    """Contrato fail-closed de dependências travadas para workflows de CI."""
+
+    workflow_filename: str = P2P_ZK_CONTRACTS_WORKFLOW
+    cargo_locked_subcommands: tuple[str, ...] = (
+        "build",
+        "check",
+        "clippy",
+        "test",
+        "run",
+        "bench",
+        "doc",
+        "metadata",
+        "tree",
+        "fetch",
+        "install",
+        "nextest",
+    )
+    cargo_exempt_subcommands: tuple[str, ...] = ("fmt",)
+    cargo_required_flags: tuple[str, ...] = ("--locked", "--frozen")
+    uv_sync_required_flags: tuple[str, ...] = ("--frozen", "--locked")
+    uv_run_required_flags: tuple[str, ...] = ("--frozen", "--locked", "--no-sync")
+    pnpm_install_required_flags: tuple[str, ...] = ("--frozen-lockfile",)
+    yarn_install_required_flags: tuple[str, ...] = ("--frozen-lockfile", "--immutable")
+    forbid_unlocked_pip_install: bool = True
+    forbid_npm_install: bool = True
+    require_sha256_for_downloads: bool = True
+    require_static_guard_step: bool = True
+    inspect_referenced_shell_scripts: bool = True
+
+
+DEFAULT_LOCKED_INSTALL_WORKFLOW_RULE = LockedInstallWorkflowRule()
 
 _NEEDS_RESULT_EXPR_RE = re.compile(r"^\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}$")
 _PERMISSIVE_SKIP_OR_NEUTRAL_RE = re.compile(
@@ -1372,6 +1416,331 @@ def audit_hermetic_replication_policy(
     return violations
 
 
+def _join_shell_continuations(script: str) -> list[str]:
+    joined: list[str] = []
+    buf = ""
+    for raw_line in script.splitlines():
+        stripped = raw_line.strip()
+        if not buf and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        buf += stripped
+        if buf.strip():
+            joined.append(buf.strip())
+        buf = ""
+    if buf.strip():
+        joined.append(buf.strip())
+    return joined
+
+
+def _split_shell_commands(script: str) -> list[list[str]]:
+    commands: list[list[str]] = []
+    for line in _join_shell_continuations(script):
+        segments = re.split(r"\s*(?:&&|\|\||;)\s*", line)
+        for seg in segments:
+            seg = seg.strip().lstrip("(").rstrip(")").strip()
+            if not seg or seg.startswith("#"):
+                continue
+            try:
+                tokens = shlex.split(seg, comments=True)
+            except ValueError:
+                tokens = seg.split()
+            if tokens:
+                commands.append(tokens)
+    return commands
+
+
+def _strip_command_wrappers(tokens: list[str]) -> list[str]:
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if _SHELL_ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        if tok in ("env", "sudo"):
+            idx += 1
+            continue
+        if tok == "timeout" and idx + 1 < n:
+            idx += 2
+            continue
+        break
+    return tokens[idx:]
+
+
+def _args_before_double_dash(tokens: list[str]) -> list[str]:
+    try:
+        sep = tokens.index("--")
+    except ValueError:
+        return tokens
+    return tokens[:sep]
+
+
+def _extract_js_subcommand(
+    tokens: list[str], value_flags: tuple[str, ...]
+) -> tuple[str | None, list[str]]:
+    args = tokens[1:]
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok in value_flags:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok, args[idx + 1 :]
+    return None, []
+
+
+def _audit_shell_command_tokens(
+    tokens: list[str],
+    rule: LockedInstallWorkflowRule,
+    context_label: str,
+) -> list[str]:
+    cmd = _strip_command_wrappers(tokens)
+    if not cmd:
+        return []
+
+    exe = Path(cmd[0]).name
+    rest = cmd[1:]
+    errors: list[str] = []
+
+    if exe == "cargo":
+        if rest and rest[0].startswith("+"):
+            rest = rest[1:]
+        if not rest:
+            return []
+        subcmd = rest[0]
+        sub_args = _args_before_double_dash(rest[1:])
+        if "--unlocked" in sub_args:
+            errors.append(
+                f"FAIL_CLOSED: {context_label} invokes 'cargo {subcmd}' with forbidden '--unlocked'"
+            )
+            return errors
+        if subcmd in rule.cargo_exempt_subcommands:
+            return []
+        if subcmd == "prove":
+            if sub_args and sub_args[0] == "build":
+                if not any(flag in sub_args for flag in rule.cargo_required_flags):
+                    errors.append(
+                        f"FAIL_CLOSED: {context_label} invokes 'cargo prove build' without "
+                        f"{' or '.join(rule.cargo_required_flags)}"
+                    )
+            return errors
+        if subcmd in rule.cargo_locked_subcommands:
+            if not any(flag in sub_args for flag in rule.cargo_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'cargo {subcmd}' without "
+                    f"{' or '.join(rule.cargo_required_flags)}"
+                )
+        return errors
+
+    if exe == "uv":
+        if not rest:
+            return []
+        subcmd = rest[0]
+        sub_args = _args_before_double_dash(rest[1:])
+        if subcmd == "sync":
+            if not any(flag in sub_args for flag in rule.uv_sync_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'uv sync' without "
+                    f"{' or '.join(rule.uv_sync_required_flags)}"
+                )
+        elif subcmd == "run":
+            if not any(flag in sub_args for flag in rule.uv_run_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'uv run' without "
+                    f"{' or '.join(rule.uv_run_required_flags)}"
+                )
+        elif subcmd == "pip" and len(rest) >= 2 and rest[1] == "install":
+            if rule.forbid_unlocked_pip_install and "--require-hashes" not in sub_args:
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'uv pip install' without '--require-hashes'"
+                )
+        return errors
+
+    if exe in ("pip", "pip3"):
+        if rest and rest[0] == "install":
+            if rule.forbid_unlocked_pip_install and "--require-hashes" not in rest[1:]:
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes '{exe} install' without '--require-hashes'"
+                )
+        return errors
+
+    if (
+        exe in ("python", "python3")
+        and len(rest) >= 3
+        and rest[0] == "-m"
+        and rest[1] == "pip"
+        and rest[2] == "install"
+    ):
+        if rule.forbid_unlocked_pip_install and "--require-hashes" not in rest[3:]:
+            errors.append(
+                f"FAIL_CLOSED: {context_label} invokes '{exe} -m pip install' without '--require-hashes'"
+            )
+        return errors
+
+    if exe == "pnpm":
+        subcmd, sub_args = _extract_js_subcommand(
+            cmd, value_flags=("--dir", "-C", "--filter", "-F", "--config")
+        )
+        if subcmd in ("install", "i"):
+            if not any(flag in sub_args for flag in rule.pnpm_install_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'pnpm {subcmd}' without "
+                    f"{' or '.join(rule.pnpm_install_required_flags)}"
+                )
+        return errors
+
+    if exe == "npm":
+        subcmd, _ = _extract_js_subcommand(cmd, value_flags=("--prefix", "-C"))
+        if rule.forbid_npm_install and subcmd in ("install", "i"):
+            errors.append(
+                f"FAIL_CLOSED: {context_label} invokes 'npm {subcmd}' instead of locked 'npm ci'"
+            )
+        return errors
+
+    if exe == "yarn":
+        subcmd, sub_args = _extract_js_subcommand(cmd, value_flags=("--cwd",))
+        if subcmd in ("install", None):
+            if not any(flag in sub_args for flag in rule.yarn_install_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'yarn' without "
+                    f"{' or '.join(rule.yarn_install_required_flags)}"
+                )
+        return errors
+
+    return errors
+
+
+def _infer_repo_root(workflow_path: Path) -> Path | None:
+    resolved = workflow_path.resolve()
+    if resolved.parent.name == "workflows" and resolved.parent.parent.name == ".github":
+        return resolved.parents[2]
+    return None
+
+
+def audit_locked_install_workflow(
+    path: Path,
+    display_path: str | None = None,
+    rule: LockedInstallWorkflowRule = DEFAULT_LOCKED_INSTALL_WORKFLOW_RULE,
+    repo_root: Path | None = None,
+) -> list[Violation]:
+    """Audita de forma fail-closed o contrato ``LockedInstallWorkflowRule`` em um workflow."""
+    label = display_path or str(path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [Violation(label, "", f"FAIL_CLOSED: failed to read workflow file: {exc}")]
+
+    yaml_exc_types: tuple[type[BaseException], ...] = (
+        (_StdlibYamlError, yaml.YAMLError) if yaml is not None else (_StdlibYamlError,)
+    )
+    try:
+        data = _load_yaml_document(raw_text)
+    except yaml_exc_types as exc:
+        return [Violation(label, "", f"FAIL_CLOSED: YAML parse error: {exc}")]
+
+    if not isinstance(data, dict):
+        return [Violation(label, "", "FAIL_CLOSED: workflow root document must be a YAML mapping")]
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        return [Violation(label, "", "FAIL_CLOSED: workflow must declare at least one job")]
+
+    effective_root = repo_root if repo_root is not None else _infer_repo_root(path)
+    violations: list[Violation] = []
+    static_guard_found = False
+
+    for job_name, job_def in jobs.items():
+        job_id = str(job_name)
+        if not isinstance(job_def, dict):
+            violations.append(
+                Violation(label, job_id, "FAIL_CLOSED: job definition must be a YAML mapping")
+            )
+            continue
+
+        steps = job_def.get("steps")
+        if not isinstance(steps, list):
+            continue
+
+        for idx, step in enumerate(steps, start=1):
+            if not isinstance(step, dict):
+                continue
+            step_name = str(step.get("name") or f"step #{idx}")
+            run_script = str(step.get("run") or "")
+            if not run_script:
+                continue
+
+            if (
+                "scripts/check_workflow_permissions.py" in run_script
+                and not _is_continue_on_error_enabled(step)
+                and not _is_continue_on_error_enabled(job_def)
+            ):
+                static_guard_found = True
+
+            if (
+                rule.require_sha256_for_downloads
+                and _HERMETIC_FORBIDDEN_NETWORK_CMD_RE.search(run_script)
+                and not _SHA256_CHECK_RE.search(run_script)
+            ):
+                violations.append(
+                    Violation(
+                        label,
+                        job_id,
+                        f"FAIL_CLOSED: step '{step_name}' downloads remote artifact without "
+                        "SHA-256 verification ('sha256sum -c')",
+                    )
+                )
+
+            for cmd_tokens in _split_shell_commands(run_script):
+                for err in _audit_shell_command_tokens(
+                    cmd_tokens,
+                    rule=rule,
+                    context_label=f"step '{step_name}'",
+                ):
+                    violations.append(Violation(label, job_id, err))
+
+            if rule.inspect_referenced_shell_scripts and effective_root is not None:
+                for match in _LOCAL_SHELL_SCRIPT_RE.finditer(run_script):
+                    rel_script = match.group(1)
+                    script_path = effective_root / rel_script
+                    if not script_path.is_file():
+                        violations.append(
+                            Violation(
+                                label,
+                                job_id,
+                                f"FAIL_CLOSED: step '{step_name}' references missing shell script "
+                                f"'{rel_script}'",
+                            )
+                        )
+                        continue
+                    script_text = script_path.read_text(encoding="utf-8")
+                    for cmd_tokens in _split_shell_commands(script_text):
+                        for err in _audit_shell_command_tokens(
+                            cmd_tokens,
+                            rule=rule,
+                            context_label=f"referenced script '{rel_script}' (from step '{step_name}')",
+                        ):
+                            violations.append(Violation(label, job_id, err))
+
+    if rule.require_static_guard_step and not static_guard_found:
+        violations.append(
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED: workflow must execute static locked-dependency guard "
+                "'python3 scripts/check_workflow_permissions.py' without continue-on-error",
+            )
+        )
+
+    return violations
+
+
 def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> list[Violation]:
     if not workflows_dir.is_dir():
         return [
@@ -1407,6 +1776,14 @@ def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> l
             violations.extend(audit_ci_aggregator_fail_closed(wf_path, display_path=display))
         if wf_path.name in HERMETIC_REPLICATION_WORKFLOWS:
             violations.extend(audit_hermetic_replication_policy(wf_path, display_path=display))
+        if wf_path.name in LOCKED_INSTALL_WORKFLOWS:
+            violations.extend(
+                audit_locked_install_workflow(
+                    wf_path,
+                    display_path=display,
+                    repo_root=repo_root,
+                )
+            )
     return violations
 
 
@@ -1441,6 +1818,8 @@ def main(argv: list[str] | None = None) -> int:
                 violations.extend(audit_ci_aggregator_fail_closed(file_path))
             if file_path.name in HERMETIC_REPLICATION_WORKFLOWS:
                 violations.extend(audit_hermetic_replication_policy(file_path))
+            if file_path.name in LOCKED_INSTALL_WORKFLOWS:
+                violations.extend(audit_locked_install_workflow(file_path, repo_root=repo_root))
         checked_desc = f"{len(args.files)} workflow file(s)"
     else:
         violations = audit_workflows_dir(args.workflows_dir, repo_root=repo_root)
