@@ -45,7 +45,7 @@ INFRA_DIR = ROOT / "ops/multicloud/infra"
 DEV_MAIN_TF = INFRA_DIR / "environments/dev/main.tf"
 AWS_EKS_MAIN_TF = INFRA_DIR / "modules/aws-eks/main.tf"
 AZURE_AKS_MAIN_TF = INFRA_DIR / "modules/azure-aks/main.tf"
-APP_PROJECT_PATH = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
+ARGOCD_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
 WORKFLOW_PATH = ROOT / ".github/workflows/multicloud-validate.yml"
 
 SPIFFE_PRINCIPAL_RE = re.compile(
@@ -219,10 +219,36 @@ def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
         "aws_security_group.data_plane deve restringir ingress TCP 6432 a aws_security_group.workload_plane.id."
     )
 
-    # 2. Azure AKS: variable data_subnet_id + azurerm_subnet_network_security_group_association para workload_plane e data_plane
+    # 2. Azure AKS: variable data_subnet_id + NSG data_plane (TCP 6432 PgBouncer) + associações workload_plane e data_plane
     azure_tf = AZURE_AKS_MAIN_TF.read_text(encoding="utf-8")
     assert re.search(r'variable\s+"data_subnet_id"\s*\{', azure_tf), (
         "azure-aks/main.tf deve declarar variable 'data_subnet_id'."
+    )
+
+    azure_data_nsg = re.search(
+        r'resource\s+"azurerm_network_security_group"\s+"data_plane"\s*\{(?P<body>.*?)\n\}',
+        azure_tf,
+        flags=re.DOTALL,
+    )
+    assert azure_data_nsg is not None, (
+        "azure-aks/main.tf deve declarar azurerm_network_security_group.data_plane."
+    )
+    assert re.search(
+        r"security_rule\s*\{[^}]*"
+        r'name\s*=\s*"AllowWorkloadToDataPgBouncer"[^}]*'
+        r"priority\s*=\s*110[^}]*"
+        r'direction\s*=\s*"Inbound"[^}]*'
+        r'access\s*=\s*"Allow"[^}]*'
+        r'protocol\s*=\s*"Tcp"[^}]*'
+        r'destination_port_range\s*=\s*"6432"[^}]*'
+        r"source_address_prefixes\s*=\s*var\.private_subnet_cidrs[^}]*"
+        r"destination_address_prefixes\s*=\s*var\.data_subnet_cidrs",
+        azure_data_nsg.group("body"),
+        flags=re.DOTALL,
+    ), (
+        "azurerm_network_security_group.data_plane deve permitir ingress TCP 6432 "
+        "(AllowWorkloadToDataPgBouncer, prioridade 110) de var.private_subnet_cidrs "
+        "para var.data_subnet_cidrs."
     )
 
     workload_assoc = re.search(
@@ -261,31 +287,6 @@ def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
     ), (
         "azurerm_subnet_network_security_group_association.data_plane deve referenciar "
         "azurerm_network_security_group.data_plane.id."
-    )
-
-    data_nsg_match = re.search(
-        r'resource\s+"azurerm_network_security_group"\s+"data_plane"\s*\{(?P<body>.*?)\n\}',
-        azure_tf,
-        flags=re.DOTALL,
-    )
-    assert data_nsg_match is not None, (
-        "azure-aks/main.tf deve declarar azurerm_network_security_group.data_plane."
-    )
-    assert re.search(
-        r"security_rule\s*\{[^}]*"
-        r'name\s*=\s*"AllowWorkloadToDataPgBouncer"[^}]*'
-        r'direction\s*=\s*"Inbound"[^}]*'
-        r'access\s*=\s*"Allow"[^}]*'
-        r'protocol\s*=\s*"Tcp"[^}]*'
-        r'destination_port_range\s*=\s*"6432"[^}]*'
-        r"source_address_prefixes\s*=\s*var\.private_subnet_cidrs[^}]*"
-        r"destination_address_prefixes\s*=\s*var\.data_subnet_cidrs",
-        data_nsg_match.group("body"),
-        flags=re.DOTALL,
-    ), (
-        "azurerm_network_security_group.data_plane em azure-aks/main.tf deve declarar "
-        "security_rule AllowWorkloadToDataPgBouncer (TCP 6432, origem var.private_subnet_cidrs, "
-        "destino var.data_subnet_cidrs)."
     )
 
     dev_tf = DEV_MAIN_TF.read_text(encoding="utf-8")
@@ -354,15 +355,15 @@ def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
                 f"values-{cloud}.yaml deve renderizar CiliumNetworkPolicy L7 por padrão."
             )
 
-    # 4. AppProject ArgoCD deve autorizar cilium.io/CiliumNetworkPolicy na namespaceResourceWhitelist
-    app_project = yaml.safe_load(APP_PROJECT_PATH.read_text(encoding="utf-8"))
+    # 4. ArgoCD AppProject: permite sync de cilium.io/CiliumNetworkPolicy no namespace alvo
+    app_project = yaml.safe_load(ARGOCD_APP_PROJECT.read_text(encoding="utf-8"))
     ns_whitelist = {
         (item.get("group"), item.get("kind"))
         for item in app_project.get("spec", {}).get("namespaceResourceWhitelist", [])
     }
     assert ("cilium.io", "CiliumNetworkPolicy") in ns_whitelist, (
-        "ops/multicloud/gitops/projects/arkhe.yaml.example deve liberar "
-        "{ group: cilium.io, kind: CiliumNetworkPolicy } em namespaceResourceWhitelist."
+        "ops/multicloud/gitops/projects/arkhe.yaml.example deve autorizar "
+        "{ group: cilium.io, kind: CiliumNetworkPolicy } em spec.namespaceResourceWhitelist."
     )
 
 

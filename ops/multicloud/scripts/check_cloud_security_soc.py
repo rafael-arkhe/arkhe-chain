@@ -194,31 +194,46 @@ def _audit_rendered_network_policies(chart_dir: Path, base: Path) -> list[Findin
         return []
 
     findings: list[Finding] = []
+    render_targets: list[tuple[str, list[str]]] = []
     for cloud in ("aws", "azure"):
         values_cloud = chart_dir / f"values-{cloud}.yaml"
         if not values_cloud.is_file():
             continue
-        cmd = [
-            helm,
-            "template",
-            "arkhe-soc-audit",
-            str(chart_dir),
-            "-f",
-            str(values_cloud),
-            "--set",
-            "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
-            "--set",
-            f"image.digest={DUMMY_DIGEST}",
-            "--set",
-            "configSecret=arkhe-runtime",
-        ]
+        render_targets.append(
+            (
+                cloud,
+                [
+                    helm,
+                    "template",
+                    "arkhe-soc-audit",
+                    str(chart_dir),
+                    "-f",
+                    str(values_cloud),
+                    "--set",
+                    "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+                    "--set",
+                    f"image.digest={DUMMY_DIGEST}",
+                    "--set",
+                    "configSecret=arkhe-runtime",
+                ],
+            )
+        )
+    if not render_targets:
+        render_targets.append(
+            (
+                "default",
+                [helm, "template", "arkhe-soc-audit", str(chart_dir)],
+            )
+        )
+
+    for profile, cmd in render_targets:
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             findings.append(
                 Finding(
                     code="NETPOL_HELM_RENDER_FAILED",
                     path=_rel(chart_dir, base),
-                    message=f"helm template falhou para {cloud}: {res.stderr.strip()}",
+                    message=f"helm template falhou para {profile}: {res.stderr.strip()}",
                 )
             )
             continue
@@ -230,7 +245,7 @@ def _audit_rendered_network_policies(chart_dir: Path, base: Path) -> list[Findin
                 Finding(
                     code="NETPOL_RENDER_MISSING",
                     path=_rel(chart_dir, base),
-                    message=f"helm template ({cloud}) não renderizou nenhum NetworkPolicy.",
+                    message=f"helm template ({profile}) não renderizou nenhum NetworkPolicy.",
                 )
             )
             continue
@@ -251,7 +266,7 @@ def _audit_rendered_network_policies(chart_dir: Path, base: Path) -> list[Findin
                         spec.get(direction),
                         direction,
                         peer_key,
-                        f"{_rel(chart_dir, base)} ({cloud})",
+                        f"{_rel(chart_dir, base)} ({profile})",
                     )
                 )
         if not has_default_deny:
@@ -260,7 +275,7 @@ def _audit_rendered_network_policies(chart_dir: Path, base: Path) -> list[Findin
                     code="NETPOL_RENDER_NO_DEFAULT_DENY",
                     path=_rel(chart_dir, base),
                     message=(
-                        f"helm template ({cloud}) não renderizou NetworkPolicy default-deny "
+                        f"helm template ({profile}) não renderizou NetworkPolicy default-deny "
                         "(policyTypes=[Ingress, Egress], ingress=[], egress=[])."
                     ),
                 )
@@ -271,7 +286,7 @@ def _audit_rendered_network_policies(chart_dir: Path, base: Path) -> list[Findin
 def audit_network_policy(
     chart_dir: Path, *, base: Path = ROOT, run_helm: bool = True
 ) -> list[Finding]:
-    """Audita NetworkPolicy default-deny no Helm chart arkhe-service."""
+    """Audita NetworkPolicy default-deny em Helm charts Arkhe."""
     if yaml is None:
         raise RuntimeError("PyYAML é obrigatório para auditar NetworkPolicy do Helm chart.")
     findings: list[Finding] = []
@@ -1486,6 +1501,13 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
     findings.extend(
         audit_network_policy(
             root / "ops/multicloud/charts/arkhe-service",
+            base=root,
+            run_helm=run_helm,
+        )
+    )
+    findings.extend(
+        audit_network_policy(
+            root / "ops/multicloud/charts/arkhe-ray-cluster",
             base=root,
             run_helm=run_helm,
         )

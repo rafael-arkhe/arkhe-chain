@@ -16,9 +16,79 @@ variable "retention_days" {
     error_message = "retention_days must be between 1 and 36500."
   }
 }
+
+variable "environment" {
+  type        = string
+  default     = "dev"
+  description = "Ambiente operacional para alocação de custos FinOps (dev, staging ou prod)."
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "environment deve ser 'dev', 'staging' ou 'prod'."
+  }
+}
+
+variable "cost_center" {
+  type        = string
+  default     = "arkhe-platform"
+  description = "Centro de custo FinOps associado ao armazenamento imutável de evidências."
+  validation {
+    condition     = length(trimspace(var.cost_center)) > 0
+    error_message = "cost_center não pode ser vazio."
+  }
+}
+
+variable "monthly_budget_usd" {
+  type        = number
+  default     = 300
+  description = "Teto de orçamento mensal (USD) monitorado via AWS Budgets para armazenamento de evidências."
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
+variable "budget_alert_thresholds_pct" {
+  type        = list(number)
+  default     = [50, 80, 100]
+  description = "Percentuais de consumo do orçamento mensal que disparam alertas FinOps."
+  validation {
+    condition     = length(var.budget_alert_thresholds_pct) > 0 && alltrue([for t in var.budget_alert_thresholds_pct : t > 0 && t <= 100])
+    error_message = "budget_alert_thresholds_pct deve conter ao menos um percentual entre 1 e 100."
+  }
+}
+
+variable "cost_tags" {
+  type        = map(string)
+  default     = {}
+  description = "Tags adicionais de alocação de custo mescladas ao contrato padrão FinOps."
+}
+
+variable "budget_notification_emails" {
+  type        = list(string)
+  default     = ["finops@arkhe.local"]
+  description = "Endereços de e-mail destinatários dos alertas do AWS Budgets."
+  validation {
+    condition     = length(var.budget_notification_emails) > 0 && alltrue([for e in var.budget_notification_emails : can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", e))])
+    error_message = "budget_notification_emails deve conter ao menos um e-mail válido."
+  }
+}
+
+locals {
+  finops_tags = merge(
+    {
+      environment = var.environment
+      cost_center = var.cost_center
+      managed_by  = "terraform"
+      module      = "evidence-storage"
+    },
+    var.cost_tags,
+  )
+}
+
 resource "aws_s3_bucket" "evidence" {
   bucket              = var.bucket_name
   object_lock_enabled = true
+  tags                = local.finops_tags
   lifecycle { prevent_destroy = true }
 }
 resource "aws_s3_bucket_versioning" "evidence" {
@@ -69,6 +139,7 @@ resource "azurerm_storage_account" "replica" {
   shared_access_key_enabled       = false
   default_to_oauth_authentication = true
   allow_nested_items_to_be_public = false
+  tags                            = local.finops_tags
   blob_properties { versioning_enabled = true }
   lifecycle { prevent_destroy = true }
 }
@@ -84,5 +155,49 @@ resource "azurerm_storage_container_immutability_policy" "replica" {
   # An unlocked policy can still be removed by an administrator: not production WORM.
   protected_append_writes_enabled = false
 }
+
+resource "aws_budgets_budget" "monthly" {
+  name         = "${var.bucket_name}-monthly-budget"
+  budget_type  = "COST"
+  limit_amount = tostring(var.monthly_budget_usd)
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  cost_filter {
+    name = "TagKeyValue"
+    values = [
+      format("user:cost_center$%s", var.cost_center),
+      format("user:environment$%s", var.environment),
+    ]
+  }
+
+  dynamic "notification" {
+    for_each = toset([for t in var.budget_alert_thresholds_pct : tostring(t)])
+    content {
+      comparison_operator        = "GREATER_THAN"
+      threshold                  = tonumber(notification.value)
+      threshold_type             = "PERCENTAGE"
+      notification_type          = "ACTUAL"
+      subscriber_email_addresses = var.budget_notification_emails
+    }
+  }
+
+  tags = local.finops_tags
+}
+
 output "bucket" { value = aws_s3_bucket.evidence.id }
 output "blob_url" { value = azurerm_storage_account.replica.primary_blob_endpoint }
+output "finops_budget" {
+  description = "Contrato FinOps de alocação de custos e orçamento mensal do armazenamento imutável de evidências."
+  value = {
+    provider             = "multicloud"
+    module               = "evidence-storage"
+    environment          = var.environment
+    cost_center          = var.cost_center
+    monthly_budget_usd   = var.monthly_budget_usd
+    alert_thresholds_pct = var.budget_alert_thresholds_pct
+    budget_resource_id   = aws_budgets_budget.monthly.id
+    budget_resource_name = aws_budgets_budget.monthly.name
+    tags                 = local.finops_tags
+  }
+}

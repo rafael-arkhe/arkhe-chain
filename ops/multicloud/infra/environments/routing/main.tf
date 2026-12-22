@@ -69,21 +69,72 @@ variable "cdn_immutable_prefixes" {
     error_message = "cdn_immutable_prefixes deve conter ao menos um prefixo iniciado por '/', sem espaços e nunca sobreposto a '/api'."
   }
 }
+
+variable "environment" {
+  type        = string
+  default     = "dev"
+  description = "Ambiente operacional para alocação de custos FinOps (dev, staging ou prod)."
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "environment deve ser 'dev', 'staging' ou 'prod'."
+  }
+}
+
+variable "cost_center" {
+  type        = string
+  default     = "arkhe-platform"
+  description = "Centro de custo FinOps propagado ao módulo global-lb."
+  validation {
+    condition     = length(trimspace(var.cost_center)) > 0
+    error_message = "cost_center não pode ser vazio."
+  }
+}
+
+variable "monthly_budget_usd" {
+  type        = number
+  default     = 200
+  description = "Teto de orçamento mensal (USD) do módulo global-lb com validação fail-closed."
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd deve ser estritamente maior que zero."
+  }
+}
+
+variable "budget_alert_thresholds_pct" {
+  type        = list(number)
+  default     = [50, 80, 100]
+  description = "Percentuais de alerta de orçamento propagados ao módulo global-lb."
+  validation {
+    condition     = length(var.budget_alert_thresholds_pct) > 0 && alltrue([for t in var.budget_alert_thresholds_pct : t > 0 && t <= 100])
+    error_message = "budget_alert_thresholds_pct deve conter ao menos um percentual entre 1 e 100."
+  }
+}
+
+variable "cost_tags" {
+  type        = map(string)
+  default     = {}
+  description = "Tags adicionais de alocação de custo propagadas ao módulo global-lb."
+}
 module "routing" {
-  source                 = "../../modules/global-lb"
-  account_id             = var.account_id
-  zone_id                = var.zone_id
-  hostname               = var.hostname
-  aws_origin             = var.aws_origin
-  azure_origin           = var.azure_origin
-  active_active_reads    = var.active_active_reads
-  health_path            = var.health_path
-  steering_policy        = var.steering_policy
-  enable_caa_records     = var.enable_caa_records
-  caa_issuers            = var.caa_issuers
-  enable_cdn_cache_rules = var.enable_cdn_cache_rules
-  cdn_bypass_paths       = var.cdn_bypass_paths
-  cdn_immutable_prefixes = var.cdn_immutable_prefixes
+  source                      = "../../modules/global-lb"
+  account_id                  = var.account_id
+  zone_id                     = var.zone_id
+  hostname                    = var.hostname
+  aws_origin                  = var.aws_origin
+  azure_origin                = var.azure_origin
+  active_active_reads         = var.active_active_reads
+  health_path                 = var.health_path
+  steering_policy             = var.steering_policy
+  enable_caa_records          = var.enable_caa_records
+  caa_issuers                 = var.caa_issuers
+  enable_cdn_cache_rules      = var.enable_cdn_cache_rules
+  cdn_bypass_paths            = var.cdn_bypass_paths
+  cdn_immutable_prefixes      = var.cdn_immutable_prefixes
+  environment                 = var.environment
+  cost_center                 = var.cost_center
+  monthly_budget_usd          = var.monthly_budget_usd
+  budget_alert_thresholds_pct = var.budget_alert_thresholds_pct
+  cost_tags                   = var.cost_tags
 }
 output "cdn_cache_policy" {
   description = "Contrato declarativo de cache CDN e procedimento determinístico de purge por tag/prefixo."
@@ -92,4 +143,8 @@ output "cdn_cache_policy" {
 output "cdn_cache_ruleset_id" {
   description = "ID do ruleset Cloudflare http_request_cache_settings quando enable_cdn_cache_rules=true."
   value       = module.routing.cdn_cache_ruleset_id
+}
+output "finops_budget" {
+  description = "Contrato FinOps de alocação de custos e teto mensal do roteamento global Cloudflare."
+  value       = module.routing.finops_budget
 }
