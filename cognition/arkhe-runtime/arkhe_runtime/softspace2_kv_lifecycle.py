@@ -460,9 +460,208 @@ class Softspace2KvLifecycleController:
             epoch=1,
             security_context=initial_context,
         )
+        self._blocks: dict[str, KvBlockRecord] = {}
+        self._tombstones: set[str] = set()
+        self._eviction_log: list[str] = []
+        self._step: int = 0
+        self._hot_bytes_used: int = 0
+        self._warm_bytes_used: int = 0
+        self._cold_bytes_used: int = 0
+        self._zeroized_blocks_total: int = 0
+        self._security_rejections_total: int = 0
+
+    def _next_step(self) -> int:
+        self._step += 1
+        return self._step
+
+    def _total_bytes_used(self) -> int:
+        return self._hot_bytes_used + self._warm_bytes_used + self._cold_bytes_used
+
+    def _seeded_tie_break(self, block_id: KvBlockId) -> str:
+        raw = f"{self._seed}|{block_id.canonical_key()}".encode()
+        return hashlib.sha256(raw).hexdigest()
+
+    def _victim_sort_key(self, record: KvBlockRecord) -> tuple[int, int, str]:
+        return (
+            record.last_access_step,
+            record.access_count,
+            self._seeded_tie_break(record.block_id),
+        )
+
+    def _decrement_tier_bytes(self, tier: KvTier, size_bytes: int) -> None:
+        if tier == KvTier.HOT:
+            self._hot_bytes_used -= size_bytes
+        elif tier == KvTier.WARM:
+            self._warm_bytes_used -= size_bytes
+        elif tier == KvTier.COLD:
+            self._cold_bytes_used -= size_bytes
+
+    def _increment_tier_bytes(self, tier: KvTier, size_bytes: int) -> None:
+        if tier == KvTier.HOT:
+            self._hot_bytes_used += size_bytes
+        elif tier == KvTier.WARM:
+            self._warm_bytes_used += size_bytes
+        elif tier == KvTier.COLD:
+            self._cold_bytes_used += size_bytes
+
+    def _zeroize_record(self, record: KvBlockRecord, reason: str) -> None:
+        if record.tier in (KvTier.HOT, KvTier.WARM, KvTier.COLD):
+            self._decrement_tier_bytes(record.tier, record.size_bytes)
+        for idx in range(len(record.payload)):
+            record.payload[idx] = 0
+        record.tier = KvTier.ZEROIZED
+        record.zeroized = True
+        key = record.block_id.canonical_key()
+        self._tombstones.add(key)
+        self._zeroized_blocks_total += 1
+        self._eviction_log.append(f"ZEROIZE:{reason}:{key}")
+
+    def _verify_active_context(self, security_context: RetrievalSecurityContext) -> None:
+        security_context.validate()
+        if security_context.tenant_id != self._active_epoch.tenant_id:
+            self._security_rejections_total += 1
+            raise TenantIsolationError(
+                "FAIL_CLOSED: contexto de tenant divergente da época ativa (TM-01)"
+            )
+
+    def _verify_block_access(
+        self,
+        block_id: KvBlockId,
+        security_context: RetrievalSecurityContext,
+    ) -> KvBlockRecord:
+        self._verify_active_context(security_context)
+        if (
+            block_id.tenant_id != self._active_epoch.tenant_id
+            or block_id.epoch != self._active_epoch.epoch
+        ):
+            self._security_rejections_total += 1
+            raise TenantIsolationError(
+                "FAIL_CLOSED: bloco pertence a tenant distinto ou época expirada (TM-01/TM-06)"
+            )
+        key = block_id.canonical_key()
+        if key in self._tombstones or key not in self._blocks:
+            self._security_rejections_total += 1
+            raise TenantIsolationError(
+                "FAIL_CLOSED: bloco KV inexistente, desalojado ou zerado (TM-06)"
+            )
+        record = self._blocks[key]
+        if record.zeroized or record.tier not in (KvTier.HOT, KvTier.WARM, KvTier.COLD):
+            self._security_rejections_total += 1
+            raise IntegrityViolationError("FAIL_CLOSED: bloco KV fora de estado ativo (SS-I3)")
+        if record.clearance_level > security_context.clearance_level:
+            self._security_rejections_total += 1
+            raise TenantIsolationError(
+                "FAIL_CLOSED: clearance insuficiente para acessar bloco KV (TM-07)"
+            )
+        if record.allowed_roles and record.allowed_roles.isdisjoint(
+            security_context.principal_roles
+        ):
+            self._security_rejections_total += 1
+            raise TenantIsolationError(
+                "FAIL_CLOSED: principal_roles insuficiente para acessar bloco KV (TM-07)"
+            )
+        actual_sha256 = hashlib.sha256(bytes(record.payload)).hexdigest()
+        if actual_sha256 != record.payload_sha256:
+            raise IntegrityViolationError(
+                "FAIL_CLOSED: divergência SHA-256 detectada no payload KV (SS-I7/TM-05)"
+            )
+        return record
+
+    def _ensure_cold_capacity(self, needed_bytes: int) -> None:
+        while self._cold_bytes_used + needed_bytes > self._budget.cold_tier_bytes:
+            victims = sorted(
+                (r for r in self._blocks.values() if r.tier == KvTier.COLD and not r.pinned),
+                key=self._victim_sort_key,
+            )
+            if not victims:
+                raise BudgetViolationError(
+                    "FAIL_CLOSED: capacidade COLD esgotada por blocos pinados (SS-I8/TM-08)"
+                )
+            self._zeroize_record(victims[0], "EVICT_COLD")
+
+    def _ensure_warm_capacity(self, needed_bytes: int) -> None:
+        while self._warm_bytes_used + needed_bytes > self._budget.warm_tier_bytes:
+            victims = sorted(
+                (r for r in self._blocks.values() if r.tier == KvTier.WARM and not r.pinned),
+                key=self._victim_sort_key,
+            )
+            if not victims:
+                raise BudgetViolationError(
+                    "FAIL_CLOSED: capacidade WARM esgotada por blocos pinados (SS-I8/TM-08)"
+                )
+            victim = victims[0]
+            if self._budget.cold_tier_bytes >= victim.size_bytes:
+                self._ensure_cold_capacity(victim.size_bytes)
+                self._decrement_tier_bytes(KvTier.WARM, victim.size_bytes)
+                self._increment_tier_bytes(KvTier.COLD, victim.size_bytes)
+                victim.tier = KvTier.COLD
+                self._eviction_log.append(f"PAGE:WARM->COLD:{victim.block_id.canonical_key()}")
+            else:
+                self._zeroize_record(victim, "EVICT_WARM")
 
     def state(self) -> KvLifecycleState:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        invariants = self.verify_invariants()
+        verified_invariants = tuple(k for k, ok in invariants.items() if ok)
+        return KvLifecycleState(
+            active_epoch=self._active_epoch,
+            budget=self._budget,
+            hot_bytes_used=self._hot_bytes_used,
+            warm_bytes_used=self._warm_bytes_used,
+            cold_bytes_used=self._cold_bytes_used,
+            step=self._step,
+            seed=self._seed,
+            block_tiers={key: rec.tier for key, rec in sorted(self._blocks.items())},
+            eviction_log=tuple(self._eviction_log),
+            zeroized_blocks_total=self._zeroized_blocks_total,
+            security_rejections_total=self._security_rejections_total,
+            invariants_verified=verified_invariants,
+            mitigations_verified=SOFTSPACE2_MITIGATIONS,
+        )
+
+    def authorize_retrieval_chunks(
+        self,
+        chunks: Sequence[RetrievalChunkRef],
+        security_context: RetrievalSecurityContext,
+    ) -> tuple[RetrievalChunkRef, ...]:
+        self._verify_active_context(security_context)
+        authorized: list[RetrievalChunkRef] = []
+        for candidate in chunks:
+            if (
+                not isinstance(candidate.chunk_id, str)
+                or not candidate.chunk_id.strip()
+                or candidate.chunk_id != candidate.chunk_id.strip()
+            ):
+                self._security_rejections_total += 1
+                continue
+            if candidate.tenant_id is None or not candidate.tenant_id.strip():
+                self._security_rejections_total += 1
+                continue
+            if (
+                candidate.tenant_id != candidate.tenant_id.strip()
+                or candidate.tenant_id != security_context.tenant_id
+            ):
+                self._security_rejections_total += 1
+                continue
+            if candidate.clearance_level is None or not isinstance(
+                candidate.clearance_level, ClearanceLevel
+            ):
+                self._security_rejections_total += 1
+                continue
+            if candidate.clearance_level > security_context.clearance_level:
+                self._security_rejections_total += 1
+                continue
+            if candidate.allowed_roles:
+                invalid_role = any(
+                    not isinstance(role, str) or not role.strip() or role != role.strip()
+                    for role in candidate.allowed_roles
+                )
+                if invalid_role or candidate.allowed_roles.isdisjoint(
+                    security_context.principal_roles
+                ):
+                    self._security_rejections_total += 1
+                    continue
+            authorized.append(candidate)
+        return tuple(authorized)
 
     def allocate_block(
         self,
@@ -475,37 +674,249 @@ class Softspace2KvLifecycleController:
         pinned: bool = False,
         size_bytes_override: int | None = None,
     ) -> KvBlockRecord:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        self._verify_active_context(security_context)
+        if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+            raise KvLifecycleError("FAIL_CLOSED: payload KV não pode ser vazio")
+
+        size_bytes = (
+            self._budget.block_size_bytes if size_bytes_override is None else size_bytes_override
+        )
+        if isinstance(size_bytes, bool) or size_bytes <= 0:
+            raise BudgetViolationError("FAIL_CLOSED: size_bytes deve ser inteiro positivo")
+        if size_bytes > self._budget.hot_tier_bytes or size_bytes > self._budget.total_bytes:
+            raise BudgetViolationError(
+                "FAIL_CLOSED: bloco excede capacidade do tier HOT ou orçamento decimal total"
+            )
+
+        block_id = KvBlockId(
+            tenant_id=self._active_epoch.tenant_id,
+            epoch=self._active_epoch.epoch,
+            sequence_id=sequence_id,
+            block_index=block_index,
+        )
+        key = block_id.canonical_key()
+        if key in self._tombstones or key in self._blocks:
+            raise IntegrityViolationError(
+                "FAIL_CLOSED: bloco KV duplicado ou já zerado/desalojado na época (TM-06)"
+            )
+
+        authorized_chunks = self.authorize_retrieval_chunks(retrieval_chunks, security_context)
+
+        if self._total_bytes_used() + size_bytes > self._budget.total_bytes:
+            self.evict_deterministic(size_bytes)
+        if self._hot_bytes_used + size_bytes > self._budget.hot_tier_bytes:
+            self.page_out_deterministic(size_bytes)
+
+        step = self._next_step()
+        raw_payload = bytearray(payload)
+        digest = hashlib.sha256(bytes(raw_payload)).hexdigest()
+        record = KvBlockRecord(
+            block_id=block_id,
+            tier=KvTier.HOT,
+            size_bytes=size_bytes,
+            payload=raw_payload,
+            payload_sha256=digest,
+            clearance_level=security_context.clearance_level,
+            allowed_roles=security_context.principal_roles,
+            created_step=step,
+            last_access_step=step,
+            access_count=1,
+            pinned=pinned,
+            zeroized=False,
+            audit_chunk_ids=tuple(c.chunk_id for c in authorized_chunks),
+        )
+        self._blocks[key] = record
+        self._increment_tier_bytes(KvTier.HOT, size_bytes)
+        return record
 
     def read_block(
         self,
         block_id: KvBlockId,
         security_context: RetrievalSecurityContext,
     ) -> bytes:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        record = self._verify_block_access(block_id, security_context)
+        record.last_access_step = self._next_step()
+        record.access_count += 1
+        return bytes(record.payload)
 
     def promote_block(
         self,
         block_id: KvBlockId,
         security_context: RetrievalSecurityContext,
     ) -> KvBlockRecord:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        record = self._verify_block_access(block_id, security_context)
+        if record.tier == KvTier.HOT:
+            record.last_access_step = self._next_step()
+            record.access_count += 1
+            return record
+
+        old_tier = record.tier
+        # Remove temporariamente do tier de origem para evitar auto-desalojamento durante paging.
+        self._decrement_tier_bytes(old_tier, record.size_bytes)
+        record.tier = KvTier.HOT
+        try:
+            if self._hot_bytes_used + record.size_bytes > self._budget.hot_tier_bytes:
+                # Mantém `record` fora da seleção de vítimas pois ainda não foi somado em HOT.
+                self._page_out_hot_excluding(
+                    record.size_bytes, exclude_key=block_id.canonical_key()
+                )
+        except Exception:
+            record.tier = old_tier
+            self._increment_tier_bytes(old_tier, record.size_bytes)
+            raise
+
+        self._increment_tier_bytes(KvTier.HOT, record.size_bytes)
+        record.last_access_step = self._next_step()
+        record.access_count += 1
+        self._eviction_log.append(
+            f"PROMOTE:{old_tier.value.upper()}->HOT:{block_id.canonical_key()}"
+        )
+        return record
+
+    def _page_out_hot_excluding(
+        self,
+        required_hot_bytes: int,
+        *,
+        exclude_key: str | None = None,
+    ) -> tuple[KvBlockId, ...]:
+        if isinstance(required_hot_bytes, bool) or required_hot_bytes < 0:
+            raise BudgetViolationError("FAIL_CLOSED: required_hot_bytes deve ser >= 0")
+        if required_hot_bytes > self._budget.hot_tier_bytes:
+            raise BudgetViolationError(
+                "FAIL_CLOSED: required_hot_bytes excede capacidade do tier HOT"
+            )
+        paged: list[KvBlockId] = []
+        while self._hot_bytes_used + required_hot_bytes > self._budget.hot_tier_bytes:
+            victims = sorted(
+                (
+                    r
+                    for k, r in self._blocks.items()
+                    if r.tier == KvTier.HOT and not r.pinned and k != exclude_key
+                ),
+                key=self._victim_sort_key,
+            )
+            if not victims:
+                raise BudgetViolationError(
+                    "FAIL_CLOSED: capacidade HOT esgotada por blocos pinados (SS-I8/TM-08)"
+                )
+            victim = victims[0]
+            if self._budget.warm_tier_bytes >= victim.size_bytes:
+                self._ensure_warm_capacity(victim.size_bytes)
+                self._decrement_tier_bytes(KvTier.HOT, victim.size_bytes)
+                self._increment_tier_bytes(KvTier.WARM, victim.size_bytes)
+                victim.tier = KvTier.WARM
+                self._eviction_log.append(f"PAGE:HOT->WARM:{victim.block_id.canonical_key()}")
+            elif self._budget.cold_tier_bytes >= victim.size_bytes:
+                self._ensure_cold_capacity(victim.size_bytes)
+                self._decrement_tier_bytes(KvTier.HOT, victim.size_bytes)
+                self._increment_tier_bytes(KvTier.COLD, victim.size_bytes)
+                victim.tier = KvTier.COLD
+                self._eviction_log.append(f"PAGE:HOT->COLD:{victim.block_id.canonical_key()}")
+            else:
+                self._zeroize_record(victim, "EVICT_HOT")
+            paged.append(victim.block_id)
+        return tuple(paged)
 
     def page_out_deterministic(self, required_hot_bytes: int) -> tuple[KvBlockId, ...]:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        return self._page_out_hot_excluding(required_hot_bytes)
 
     def evict_deterministic(self, required_total_bytes: int) -> tuple[KvBlockId, ...]:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        if isinstance(required_total_bytes, bool) or required_total_bytes < 0:
+            raise BudgetViolationError("FAIL_CLOSED: required_total_bytes deve ser >= 0")
+        if required_total_bytes > self._budget.total_bytes:
+            raise BudgetViolationError(
+                "FAIL_CLOSED: required_total_bytes excede orçamento decimal total"
+            )
+        tier_priority = {KvTier.COLD: 0, KvTier.WARM: 1, KvTier.HOT: 2}
+        evicted: list[KvBlockId] = []
+        while self._total_bytes_used() + required_total_bytes > self._budget.total_bytes:
+            victims = sorted(
+                (r for r in self._blocks.values() if r.tier in tier_priority and not r.pinned),
+                key=lambda rec: (tier_priority[rec.tier], *self._victim_sort_key(rec)),
+            )
+            if not victims:
+                raise BudgetViolationError(
+                    "FAIL_CLOSED: orçamento decimal esgotado por blocos pinados (SS-I8/TM-08)"
+                )
+            victim = victims[0]
+            self._zeroize_record(victim, "EVICT_BUDGET")
+            evicted.append(victim.block_id)
+        return tuple(evicted)
 
     def switch_tenant(self, new_context: RetrievalSecurityContext) -> TenantIsolationEpoch:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
-
-    def authorize_retrieval_chunks(
-        self,
-        chunks: Sequence[RetrievalChunkRef],
-        security_context: RetrievalSecurityContext,
-    ) -> tuple[RetrievalChunkRef, ...]:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        new_context.validate()
+        for key in sorted(self._blocks.keys()):
+            record = self._blocks[key]
+            if record.tier in (KvTier.HOT, KvTier.WARM, KvTier.COLD):
+                self._zeroize_record(record, "TENANT_SWITCH")
+        self._active_epoch = TenantIsolationEpoch(
+            tenant_id=new_context.tenant_id,
+            epoch=self._active_epoch.epoch + 1,
+            security_context=new_context,
+        )
+        return self._active_epoch
 
     def verify_invariants(self) -> dict[str, bool]:
-        raise NotImplementedError("Commit 1 declara apenas a interface KvLifecycleController")
+        live_tiers = (KvTier.HOT, KvTier.WARM, KvTier.COLD)
+        live_records = [r for r in self._blocks.values() if r.tier in live_tiers]
+
+        ss_i1 = True
+        try:
+            self._phase0_gate.validate()
+            self._serving_binding.validate()
+        except KvLifecycleError:
+            ss_i1 = False
+
+        ss_i2 = (
+            self._hot_bytes_used <= self._budget.hot_tier_bytes
+            and self._warm_bytes_used <= self._budget.warm_tier_bytes
+            and self._cold_bytes_used <= self._budget.cold_tier_bytes
+            and self._total_bytes_used() <= self._budget.total_bytes
+            and (
+                self._budget.profile != PROFILE_27B_4BIT
+                or self._budget.total_decimal_gb >= MIN_DECIMAL_GB_27B_4BIT
+            )
+        )
+
+        ss_i3 = all(
+            r.block_id.canonical_key() not in self._tombstones and not r.zeroized
+            for r in live_records
+        )
+
+        ss_i4 = not isinstance(self._seed, bool) and isinstance(self._seed, int) and self._step >= 0
+
+        ss_i5 = all(
+            r.block_id.tenant_id == self._active_epoch.tenant_id
+            and r.block_id.epoch == self._active_epoch.epoch
+            for r in live_records
+        ) and all(
+            r.zeroized and all(byte == 0 for byte in r.payload)
+            for r in self._blocks.values()
+            if r.tier == KvTier.ZEROIZED
+        )
+
+        ss_i6 = self._active_epoch.security_context.tenant_id == self._active_epoch.tenant_id
+
+        ss_i7 = all(
+            hashlib.sha256(bytes(r.payload)).hexdigest() == r.payload_sha256 for r in live_records
+        )
+
+        hot_sum = sum(r.size_bytes for r in live_records if r.tier == KvTier.HOT)
+        warm_sum = sum(r.size_bytes for r in live_records if r.tier == KvTier.WARM)
+        cold_sum = sum(r.size_bytes for r in live_records if r.tier == KvTier.COLD)
+        ss_i8 = (
+            hot_sum == self._hot_bytes_used
+            and warm_sum == self._warm_bytes_used
+            and cold_sum == self._cold_bytes_used
+        )
+
+        return {
+            "SS-I1": ss_i1,
+            "SS-I2": ss_i2,
+            "SS-I3": ss_i3,
+            "SS-I4": ss_i4,
+            "SS-I5": ss_i5,
+            "SS-I6": ss_i6,
+            "SS-I7": ss_i7,
+            "SS-I8": ss_i8,
+        }
