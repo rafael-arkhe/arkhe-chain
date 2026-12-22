@@ -5045,6 +5045,9 @@ class FineTuningMethod(str, Enum):
     DPO = "DPO"
 
 
+ALLOWED_FINETUNING_METHODS: frozenset[str] = frozenset(m.value for m in FineTuningMethod)
+
+
 def _require_non_zero_sha256_f1(value: Any, field_name: str) -> str:
     hex_val = _require_hex(
         value.strip().lower() if isinstance(value, str) else value,
@@ -5380,6 +5383,7 @@ class FineTuningAdapterArtifact:
 
 __all__ = [
     "ALLOWED_FINETUNING_BACKENDS",
+    "ALLOWED_FINETUNING_METHODS",
     "ALLOWED_FINETUNING_QUANTIZATION_BITS",
     "ALLOWED_QLORA_QUANTIZATION_BITS",
     "ALLOWED_TASK_TRANSITIONS",
