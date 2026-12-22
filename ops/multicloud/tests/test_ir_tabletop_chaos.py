@@ -528,6 +528,224 @@ def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
         )
 
 
+def _build_tenant_alertmanager_webhook(
+    rule: dict[str, str],
+    *,
+    tenant_id: str,
+    starts_at: str,
+    siem: str,
+    mitre_atlas: str,
+    reason: str = "",
+) -> dict[str, object]:
+    """Constrói webhook Alertmanager orientado a ``tenant_id`` (sem k8s_ns_name/k8s_pod_name/instance)."""
+    labels: dict[str, str] = {
+        "alertname": rule["alertname"],
+        "severity": rule["severity"],
+        "category": rule["category"],
+        "tenant_id": tenant_id,
+        "soc": "true",
+        "siem": siem,
+        "pager": "oncall-soc",
+        "mitre_atlas": mitre_atlas,
+    }
+    if reason:
+        labels["reason"] = reason
+    return {
+        "receiver": "soc-webhook-critical"
+        if rule["severity"] == "critical"
+        else "soc-webhook-warning",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": labels,
+                "annotations": {
+                    "summary": rule.get("summary", ""),
+                    "description": rule.get("description", ""),
+                },
+                "startsAt": starts_at,
+            }
+        ],
+    }
+
+
+def test_tabletop_mitre_atlas_tenant_alerts_quarantine_dry_run() -> None:
+    """Cenários tabletop reais com payloads Alertmanager para os 3 alertas MITRE ATLAS orientados a tenant."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    atlas_scenarios = (
+        (
+            "ArkheSocAiCostHarvestingSpike",
+            "tenant-abuse-cost",
+            "arkhe-serving-gateway",
+            "AML.T0029",
+            "L2",
+            "",
+        ),
+        (
+            "ArkheSocAiDenialOfServiceSaturation",
+            "tenant-abuse-dos",
+            "arkhe-serving-gateway",
+            "AML.T0029",
+            "L3",
+            "tenant_concurrency_limit_exceeded",
+        ),
+        (
+            "ArkheSocRagChaffPoisoningSpike",
+            "tenant-abuse-rag",
+            "arkhe-rag",
+            "AML.T0043",
+            "L2",
+            "",
+        ),
+    )
+
+    for alertname, tenant_id, siem, mitre_atlas, expected_trace_level, reason in atlas_scenarios:
+        assert alertname in soc_rules, (
+            f"Alerta MITRE ATLAS ausente em soc-security-rules.yml: {alertname}"
+        )
+        webhook = _build_tenant_alertmanager_webhook(
+            soc_rules[alertname],
+            tenant_id=tenant_id,
+            starts_at="2026-12-22T12:00:15Z",
+            siem=siem,
+            mitre_atlas=mitre_atlas,
+            reason=reason,
+        )
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-atlas-{alertname}-") as tmp:
+            tmp_path = Path(tmp)
+            alert_file = tmp_path / "alert.json"
+            bundle_dir = tmp_path / "bundle-dry-run"
+            alert_file.write_text(json.dumps(webhook, indent=2), encoding="utf-8")
+
+            proc = _run_ir_cli(
+                "--alert-file",
+                str(alert_file),
+                "--mode",
+                "dry-run",
+                "--output-dir",
+                str(bundle_dir),
+                "--detected-at",
+                "2026-12-22T12:00:00Z",
+                "--contained-at",
+                "2026-12-22T12:00:35Z",
+                "--json",
+            )
+            assert proc.returncode == 0, (
+                f"CLI falhou para {alertname}: {proc.stderr}\n{proc.stdout}"
+            )
+
+            metadata = json.loads(
+                (bundle_dir / "incident-metadata.json").read_text(encoding="utf-8")
+            )
+            assert metadata["alert"]["target_scope"] == ir.AlertTargetScope.TENANT.value
+            assert metadata["alert"]["tenant_id"] == tenant_id
+
+            plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+            assert plan["target_scope"] == ir.AlertTargetScope.TENANT.value
+            assert plan["target"]["tenant_id"] == tenant_id
+            assert plan["applied"] is False
+            assert plan["commands"] == []
+            assert plan["tenant_containment"]["fail_closed"] is True
+            assert plan["tenant_containment"]["planned_only"] is True
+            assert plan["tenant_containment"]["tenant_id"] == tenant_id
+            assert plan["tenant_containment"]["trace_level"] == expected_trace_level
+            action_names = {item["action"] for item in plan["containment_actions"]}
+            assert "enforce_tenant_trace_throttle_l2" in action_names
+            assert "revoke_tenant_credentials_l3" in action_names
+            assert "preserve_tenant_audit_trail_v1" in action_names
+
+            verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+            assert verify_proc.returncode == 0, verify_proc.stderr
+            assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # Modo apply (runtime): ArkheSocAiDenialOfServiceSaturation grava tenant-containment.json e revogação
+    dos_webhook = _build_tenant_alertmanager_webhook(
+        soc_rules["ArkheSocAiDenialOfServiceSaturation"],
+        tenant_id="tenant-abuse-dos",
+        starts_at="2026-12-22T12:10:10Z",
+        siem="arkhe-serving-gateway",
+        mitre_atlas="AML.T0029",
+        reason="tenant_concurrency_limit_exceeded",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-atlas-apply-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-dos.json"
+        bundle_dir = tmp_path / "bundle-apply"
+        state_dir = tmp_path / "tenant-state"
+        alert_file.write_text(json.dumps(dos_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "runtime",
+            "--output-dir",
+            str(bundle_dir),
+            "--runtime-state-dir",
+            str(state_dir),
+            "--detected-at",
+            "2026-12-22T12:10:00Z",
+            "--contained-at",
+            "2026-12-22T12:10:25Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI runtime falhou para DoS tenant: {proc.stderr}\n{proc.stdout}"
+        )
+
+        containment_state = json.loads(
+            (state_dir / "tenant-containment.json").read_text(encoding="utf-8")
+        )
+        assert containment_state["fail_closed"] is True
+        assert containment_state["tenant_id"] == "tenant-abuse-dos"
+        assert containment_state["trace_level"] == "L3"
+
+        revocations = json.loads(
+            (state_dir / "session-revocations.json").read_text(encoding="utf-8")
+        )
+        assert revocations["tenant_id"] == "tenant-abuse-dos"
+        assert revocations["target_scope"] == ir.AlertTargetScope.TENANT.value
+        assert revocations["action"] == "revoke_tenant_active_sessions"
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # Negativo fail-closed: injeção de caracteres em tenant_id deve ser rejeitada
+    for bad_tenant in (
+        "tenant;rm -rf /",
+        "../etc/passwd",
+        "tenant with space",
+        "tenant$HOME",
+        "-bad",
+    ):
+        bad_payload = _build_tenant_alertmanager_webhook(
+            soc_rules["ArkheSocAiCostHarvestingSpike"],
+            tenant_id=bad_tenant,
+            starts_at="2026-12-22T12:20:00Z",
+            siem="arkhe-serving-gateway",
+            mitre_atlas="AML.T0029",
+        )
+        try:
+            ir.parse_alert_payload(bad_payload, mode="dry-run")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"parse_alert_payload deveria rejeitar tenant_id inválido {bad_tenant!r}."
+            )
+
+    # Negativo fail-closed: modo kubernetes continua rejeitando payload tenant-only sem k8s_ns/pod
+    try:
+        ir.parse_alert_payload(dos_webhook, mode="kubernetes")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(
+            "Modo kubernetes deve continuar exigindo k8s_ns_name e k8s_pod_name fail-closed."
+        )
+
+
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
     """Extrai regras de alerta de ``soc-security-rules.yml`` usando apenas stdlib."""
     text = path.read_text(encoding="utf-8")
@@ -977,6 +1195,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
     def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle(self) -> None:
         """Cenários tabletop PB-IR-05 (L10 quarantine + Safety Sidecar) com alvo instance-only."""
         test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle()
+
+    def test_tabletop_mitre_atlas_tenant_alerts_quarantine_dry_run(self) -> None:
+        """Cenários tabletop MITRE ATLAS orientados a tenant_id (dry-run, apply e fail-closed)."""
+        test_tabletop_mitre_atlas_tenant_alerts_quarantine_dry_run()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""
