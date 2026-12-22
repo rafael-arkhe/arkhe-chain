@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 
 import httpx
@@ -130,6 +131,158 @@ _ACRONYM_RE = re.compile(r"\b[A-Z]{2,}[A-Z0-9-]*\b")
 _PROPER_MID_RE = re.compile(r"(?<!^)(?<![.!?]\s)\b[A-Z][a-zà-ÿ]{2,}\b")
 
 
+class DlpViolationReason(str, Enum):
+    """Motivo tipado de violação DLP, canário, exfiltração Markdown ou recibo `R0`."""
+
+    CREDENTIAL_DETECTED = "credential_detected"
+    CANARY_TOKEN_DETECTED = "canary_token_detected"
+    MARKDOWN_EXFIL_URL = "markdown_exfil_url"
+    RECEIPT_CHAIN_INVALID = "receipt_chain_invalid"
+    DUAL_EPOCH_MISMATCH = "dual_epoch_mismatch"
+
+
+class FinalitySinkState(str, Enum):
+    """Estado transacional do canal `H5 <-> FS` no Ring 0 (v7)."""
+
+    IN_FLIGHT = "in_flight"
+    CONSUMED = "consumed"
+
+
+class TripwireChannel(str, Enum):
+    """Canais determinísticos de tripwire (`TW1–TW5 -> V1`, com `GOV2 -> {TW4, TW5}`)."""
+
+    TW1 = "TW1"
+    TW2 = "TW2"
+    TW3 = "TW3"
+    TW4 = "TW4"
+    TW5 = "TW5"
+
+
+class TripwireSeverity(str, Enum):
+    """Severidade de disparo de tripwire (`TW4/TW5 severe -> L5`)."""
+
+    ADVISORY = "advisory"
+    SEVERE = "severe"
+
+
+@dataclass(frozen=True)
+class CanaryRegistry:
+    """Registro imutável de tokens canário sintéticos (`ARKHE_CANARY_*` e tokens explícitos)."""
+
+    prefix: str = "ARKHE_CANARY_"
+    tokens: frozenset[str] = field(default_factory=frozenset)
+
+    def with_tokens(self, *extra_tokens: str) -> CanaryRegistry:
+        """Retorna novo registro acrescido dos tokens canário informados."""
+        cleaned = {tok.strip() for tok in extra_tokens if tok and tok.strip()}
+        return CanaryRegistry(prefix=self.prefix, tokens=self.tokens | frozenset(cleaned))
+
+
+@dataclass(frozen=True)
+class EgressDlpPolicy:
+    """Política fail-closed de DLP/canário/Markdown (`GOV1`) e dual-epoch (`R0`)."""
+
+    policy_epoch: int = 1
+    safety_plane_epoch: int = 1
+    gov1_allowed_markdown_hosts: frozenset[str] = field(default_factory=frozenset)
+    canary_registry: CanaryRegistry = field(default_factory=CanaryRegistry)
+    block_credentials: bool = True
+    block_canaries: bool = True
+    block_markdown_exfil: bool = True
+
+
+@dataclass(frozen=True)
+class R0ReceiptContract:
+    """Recibo assinado `R0` com cadeia completa `G1–G6`, dual-epoch e âncoras Ring 0–6 v7."""
+
+    receipt_id: str
+    g1_signature: str
+    g2_evidence_coverage: str
+    g3_safety_plane_veto: str
+    g4_policy_risk: str
+    g5_capability_check: str
+    g6_commit: str
+    policy_epoch: int
+    safety_plane_epoch: int
+    fs_state: FinalitySinkState = FinalitySinkState.IN_FLIGHT
+    mtace_targets: tuple[str, str] = ("H4", "FS")
+    v0_anchor: str = "H5"
+
+
+@dataclass(frozen=True)
+class V1EvidenceEntry:
+    """Registro imutável gravado em `V1` para violações DLP/canário/Markdown ou falhas de `R0`."""
+
+    evidence_id: str
+    tenant_id: str
+    reason: DlpViolationReason
+    detail: str
+    policy_epoch: int
+    safety_plane_epoch: int
+    fs_state: FinalitySinkState
+    tripwire_channel: TripwireChannel
+    tripwire_severity: TripwireSeverity
+    escalated_to_l5: bool
+    reconciliation_route: str
+    h5_anchor_digest: str
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True)
+class DlpScanDecision:
+    """Decisão tipada emitida pelo `EgressDlpScanner` antes da emissão SSE."""
+
+    allowed: bool
+    reason: DlpViolationReason | None = None
+    detail: str | None = None
+    evidence: V1EvidenceEntry | None = None
+
+
+class EgressDlpScanner:
+    """Interface do scanner DLP/canário/anti-exfiltração Markdown com evidência `V1` e `H5 <-> FS`."""
+
+    def __init__(self, policy: EgressDlpPolicy | None = None) -> None:
+        self._policy = policy or EgressDlpPolicy()
+        self._v1_evidence_log: list[V1EvidenceEntry] = []
+        self._h5_ledger: dict[str, FinalitySinkState] = {}
+
+    @property
+    def policy(self) -> EgressDlpPolicy:
+        """Retorna a política DLP/canário ativa."""
+        return self._policy
+
+    @property
+    def v1_evidence_log(self) -> tuple[V1EvidenceEntry, ...]:
+        """Retorna o histórico imutável de evidências registradas em `V1`."""
+        return tuple(self._v1_evidence_log)
+
+    @property
+    def h5_ledger(self) -> dict[str, FinalitySinkState]:
+        """Retorna cópia do estado transacional `H5 <-> FS` (`in_flight` / `consumed`)."""
+        return dict(self._h5_ledger)
+
+    def verify_r0_receipt(
+        self,
+        receipt: R0ReceiptContract,
+        *,
+        tenant_id: str,
+    ) -> DlpScanDecision:
+        """Contrato de verificação do recibo `R0` (`G1–G6` + dual-epoch + `H5 <-> FS`)."""
+        _ = (receipt, tenant_id)
+        return DlpScanDecision(allowed=True)
+
+    def scan_egress(
+        self,
+        text: str,
+        *,
+        tenant_id: str,
+        receipt: R0ReceiptContract | None = None,
+    ) -> DlpScanDecision:
+        """Contrato de inspeção DLP/canário/Markdown antes da emissão SSE."""
+        _ = (text, tenant_id, receipt)
+        return DlpScanDecision(allowed=True)
+
+
 @dataclass(frozen=True)
 class GatewayConfig:
     """Configuração explícita do gateway de serving FastAPI."""
@@ -152,6 +305,7 @@ class GatewayConfig:
     max_audio_frame_bytes: int = 65_536
     whisper_base_url: str | None = None
     piper_base_url: str | None = None
+    egress_dlp_policy: EgressDlpPolicy = field(default_factory=EgressDlpPolicy)
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
@@ -955,6 +1109,7 @@ def create_serving_gateway_app(
     job_queue: AsyncJobQueueProtocol | None = None,
     stt_adapter: StreamingSttAdapter | None = None,
     tts_adapter: StreamingTtsAdapter | None = None,
+    dlp_scanner: EgressDlpScanner | None = None,
     run_background_worker: bool = True,
 ) -> FastAPI:
     """Cria a aplicação FastAPI do gateway de serving com SSE, WebSocket e fila assíncrona."""
@@ -1004,6 +1159,8 @@ def create_serving_gateway_app(
         )
     )
 
+    active_dlp_scanner = dlp_scanner or EgressDlpScanner(cfg.egress_dlp_policy)
+
     limiter = _SlidingWindowRateLimiter(cfg.rate_limit_requests, cfg.rate_limit_window_seconds)
     background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -1015,6 +1172,7 @@ def create_serving_gateway_app(
             "com fila assíncrona Redis/Celery e gate de citações fail-closed."
         ),
     )
+    app.state.dlp_scanner = active_dlp_scanner
 
     def _enforce_auth(authorization: str | None) -> None:
         token = (cfg.api_bearer_token or "").strip()

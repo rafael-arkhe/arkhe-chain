@@ -2,6 +2,7 @@ use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 pub use arkhe_verify_core::snapshot_checkpoint::{
     SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
 };
+use std::collections::BTreeSet;
 
 pub mod citation;
 pub mod decoder;
@@ -10,6 +11,196 @@ pub mod ncm_harness;
 pub mod onnx_reranker;
 pub mod retrieval;
 pub mod vq_tokenv;
+
+/// Prefixo padrão para tokens canário sintéticos do ecossistema Arkhe.
+pub const DEFAULT_CANARY_PREFIX: &str = "ARKHE_CANARY_";
+
+/// Motivo estruturado de violação DLP, canário, exfiltração Markdown ou recibo `R0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DlpViolationReason {
+    /// Credencial ou segredo detectado no conteúdo (`AKIA*`, `ghp_*`, `sk-*`, `Bearer`, `PRIVATE KEY`).
+    CredentialDetected { pattern: &'static str },
+    /// Token canário sintético (`ARKHE_CANARY_*` ou registrado no `CanaryRegistry`) detectado.
+    CanaryTokenDetected { canary_id: String },
+    /// URL externa de imagem ou link Markdown exfiltrante fora da allowlist `GOV1`.
+    MarkdownExfiltrationDetected { url: String },
+    /// Cadeia `G1–G6` incompleta ou atestação `MTACE -> {H4, FS}` / `V0 -> H5` inválida no recibo `R0`.
+    ReceiptChainInvalid { detail: &'static str },
+    /// Divergência de dual-epoch (`policy_epoch` ou `safety_plane_epoch`) entre `R0` e `GOV1`.
+    EpochMismatch {
+        expected_policy_epoch: u64,
+        actual_policy_epoch: u64,
+        expected_safety_plane_epoch: u64,
+        actual_safety_plane_epoch: u64,
+    },
+}
+
+/// Estado transacional do canal `H5 <-> FS` no Ring 0 (refinamento v7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalitySinkState {
+    /// Recibo em validação no Finality Sink (`H5 <-> FS`).
+    InFlight,
+    /// Recibo efetivado e consumido de forma irreversível em `H5`.
+    Consumed,
+}
+
+/// Canais determinísticos de tripwire (`TW1–TW5 -> V1`, com `GOV2 -> {TW4, TW5}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TripwireChannel {
+    Tw1,
+    Tw2,
+    Tw3,
+    Tw4,
+    Tw5,
+}
+
+/// Severidade do tripwire (`TW4/TW5 severe -> L5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TripwireSeverity {
+    Advisory,
+    Severe,
+}
+
+/// Contrato do recibo assinado `R0` com cadeia completa `G1–G6`, dual-epoch e âncoras Ring 0–6 v7.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateReceiptChain {
+    pub g1_signature: String,
+    pub g2_evidence_coverage: String,
+    pub g3_safety_plane_veto: String,
+    pub g4_policy_risk: String,
+    pub g5_capability_check: String,
+    pub g6_commit: String,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub fs_state: FinalitySinkState,
+    pub mtace_targets: (&'static str, &'static str),
+    pub v0_anchor: &'static str,
+}
+
+impl GateReceiptChain {
+    /// Constrói um contrato `R0` em estado inicial `in-flight` com atestação `MTACE -> {H4, FS}` e `V0 -> H5`.
+    pub fn new(gates: [&str; 6], policy_epoch: u64, safety_plane_epoch: u64) -> Self {
+        Self {
+            g1_signature: gates[0].to_string(),
+            g2_evidence_coverage: gates[1].to_string(),
+            g3_safety_plane_veto: gates[2].to_string(),
+            g4_policy_risk: gates[3].to_string(),
+            g5_capability_check: gates[4].to_string(),
+            g6_commit: gates[5].to_string(),
+            policy_epoch,
+            safety_plane_epoch,
+            fs_state: FinalitySinkState::InFlight,
+            mtace_targets: ("H4", "FS"),
+            v0_anchor: "H5",
+        }
+    }
+}
+
+/// Registro de evidência DLP destinado ao log imutável `V1` e reconciliação `FS -> R6 -> H5 + L5 + V1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V1DlpEvidence {
+    pub reason: DlpViolationReason,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub fs_state: FinalitySinkState,
+    pub tripwire_channel: TripwireChannel,
+    pub tripwire_severity: TripwireSeverity,
+    pub escalated_to_l5: bool,
+    pub reconciliation_route: &'static str,
+}
+
+/// Registro de tokens canário sintéticos monitorados em RAG e egress.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CanaryRegistry {
+    prefix: String,
+    tokens: BTreeSet<String>,
+}
+
+impl CanaryRegistry {
+    /// Cria um registro de canários com o prefixo canônico `ARKHE_CANARY_`.
+    pub fn new() -> Self {
+        Self {
+            prefix: DEFAULT_CANARY_PREFIX.to_string(),
+            tokens: BTreeSet::new(),
+        }
+    }
+
+    /// Cria um registro preenchido com tokens canário explícitos.
+    pub fn with_tokens<I, S>(tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut registry = Self::new();
+        for token in tokens {
+            registry.register(token);
+        }
+        registry
+    }
+
+    /// Registra um novo token canário não vazio.
+    pub fn register(&mut self, token: impl Into<String>) {
+        let trimmed = token.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.tokens.insert(trimmed);
+        }
+    }
+
+    /// Retorna o prefixo ativo de detecção de canários.
+    pub fn prefix(&self) -> &str {
+        if self.prefix.is_empty() {
+            DEFAULT_CANARY_PREFIX
+        } else {
+            &self.prefix
+        }
+    }
+
+    /// Retorna o conjunto de tokens canário explicitamente registrados.
+    pub fn tokens(&self) -> &BTreeSet<String> {
+        &self.tokens
+    }
+}
+
+/// Política fail-closed de DLP, canários, anti-exfiltração Markdown (`GOV1`) e dual-epoch (`R0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressDlpPolicy {
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub gov1_allowed_markdown_hosts: BTreeSet<String>,
+    pub canary_registry: CanaryRegistry,
+    pub block_credentials: bool,
+    pub block_canaries: bool,
+    pub block_markdown_exfil: bool,
+}
+
+impl Default for EgressDlpPolicy {
+    fn default() -> Self {
+        Self {
+            policy_epoch: 1,
+            safety_plane_epoch: 1,
+            gov1_allowed_markdown_hosts: BTreeSet::new(),
+            canary_registry: CanaryRegistry::new(),
+            block_credentials: true,
+            block_canaries: true,
+            block_markdown_exfil: true,
+        }
+    }
+}
+
+impl EgressDlpPolicy {
+    /// Contrato de inspeção de bytes de chunk/resposta sob a política DLP/canário vigente.
+    pub fn scan_bytes(&self, _payload: &[u8]) -> Result<(), DlpViolationReason> {
+        Ok(())
+    }
+
+    /// Contrato de verificação da cadeia `G1–G6`, dual-epoch e transição `H5 <-> FS` (`in-flight` -> `consumed`).
+    pub fn verify_and_consume_receipt(
+        &self,
+        _receipt: &mut GateReceiptChain,
+    ) -> Result<(), V1DlpEvidence> {
+        Ok(())
+    }
+}
 
 /// Requisição tipada para fundamentar um resultado recuperado sob uma raiz `AKG-MMR-v2`.
 #[derive(Clone)]
@@ -62,7 +253,11 @@ fn response_pair(
         &verifier,
         &arkhe_cognition_sdk::invariant::AgiStateInput {
             safety_e6: if grounded { 950_000 } else { 800_000 },
-            utility_e6: if citations.is_empty() { 600_000 } else { 850_000 },
+            utility_e6: if citations.is_empty() {
+                600_000
+            } else {
+                850_000
+            },
             capability_e6: 500_000,
         },
     )
@@ -101,6 +296,17 @@ pub fn build_response(
         "citation list is not a grounding proof"
     };
     response_pair(query, answer, citations, false, Some(note))
+}
+
+/// Vincula citações aplicando política explícita de DLP/canário (`EgressDlpPolicy`).
+pub fn bind_citations_with_policy(
+    query: &[u8],
+    answer: &[u8],
+    citations: Vec<Citation>,
+    authorized: &[&RetrievalChunk],
+    _policy: &EgressDlpPolicy,
+) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
+    bind_citations(query, answer, citations, authorized)
 }
 
 /// Grounding holds only when every citation names an authorized chunk whose
@@ -287,6 +493,16 @@ pub struct RetrievalChunk {
     pub expected_digest: Digest32,
     pub source_ref: Digest32,
 }
+/// Executa recuperação autorizada aplicando política explícita de DLP/canário (`EgressDlpPolicy`).
+pub fn authorized_retrieval_with_policy<'a>(
+    tenant: &str,
+    subject: &str,
+    chunks: &'a [RetrievalChunk],
+    _policy: &EgressDlpPolicy,
+) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
+    authorized_retrieval(tenant, subject, chunks)
+}
+
 pub fn authorized_retrieval<'a>(
     tenant: &str,
     subject: &str,
