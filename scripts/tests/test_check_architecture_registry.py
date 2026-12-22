@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import subprocess
 import sys
@@ -1445,6 +1446,33 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("min_guard_workflow_rev", str(ctx.exception))
+
+    def test_architecture_validators_have_no_duplicate_top_level_defs(self) -> None:
+        """Falha fechado se validadores arquiteturais definirem símbolos de nível superior duplicados."""
+        target_scripts = (
+            ROOT / "scripts/check_architecture_registry.py",
+            ROOT / "scripts/check_architecture.py",
+        )
+        duplicates: list[str] = []
+        for script_path in target_scripts:
+            self.assertTrue(script_path.is_file(), msg=f"Script ausente: {script_path}")
+            tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+            occurrences: dict[str, list[int]] = {}
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    occurrences.setdefault(node.name, []).append(node.lineno)
+            rel_path = script_path.relative_to(ROOT)
+            for name, lines in occurrences.items():
+                if len(lines) > 1:
+                    joined_lines = "/".join(str(line) for line in lines)
+                    duplicates.append(f"{rel_path}: {name} (linhas {joined_lines})")
+
+        self.assertEqual(
+            duplicates,
+            [],
+            msg="Definições de nível superior duplicadas/sombreadas detectadas:\n"
+            + "\n".join(f"- {item}" for item in duplicates),
+        )
 
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
