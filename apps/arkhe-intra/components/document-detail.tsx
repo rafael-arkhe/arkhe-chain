@@ -56,6 +56,25 @@ export type ReceiptJsonValidator = (
   maxBytes?: number,
 ) => Promise<ReceiptJsonValidationResult>;
 
+export const validateReceiptJsonFile: ReceiptJsonValidator = async (
+  file,
+  maxBytes = MAX_RECEIPT_JSON_BYTES,
+) => {
+  if (!file) {
+    return { ok: false, error: RECEIPT_JSON_ERRORS.missing };
+  }
+  if (file.size > maxBytes) {
+    return { ok: false, error: RECEIPT_JSON_ERRORS.oversized };
+  }
+  const rawText = await file.text();
+  try {
+    const payload: unknown = JSON.parse(rawText);
+    return { ok: true, payload };
+  } catch {
+    return { ok: false, error: RECEIPT_JSON_ERRORS.invalidJson };
+  }
+};
+
 export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: boolean }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
@@ -784,12 +803,23 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
           {d.state === 'anchoring' && u?.role === 'owner' ? (
             <form
               className="panel"
+              aria-busy={busy}
               onSubmit={event => {
                 event.preventDefault();
-                const file = new FormData(event.currentTarget).get('receipt') as File;
+                const form = event.currentTarget;
+                const fileInput = form.elements.namedItem('receipt') as HTMLInputElement | null;
+                const file = fileInput?.files?.[0] ?? (new FormData(form).get('receipt') as File | null);
                 void operation(async () => {
-                  await api(`documents/${id}/reconcile`, JSON.parse(await file.text()));
-                  setSuccess('Recibo reconciliado. Documento publicado.');
+                  try {
+                    const validation = await validateReceiptJsonFile(file);
+                    if (!validation.ok) {
+                      throw new Error(validation.error);
+                    }
+                    await api(`documents/${id}/reconcile`, validation.payload);
+                    setSuccess('Recibo reconciliado. Documento publicado.');
+                  } finally {
+                    if (fileInput) fileInput.value = '';
+                  }
                 });
               }}
             >
@@ -800,10 +830,10 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
               </p>
               <label>
                 Recibo Rekor JSON
-                <input type="file" accept=".json" name="receipt" required />
+                <input type="file" accept=".json" name="receipt" required disabled={busy} />
               </label>
               <button className="button full" disabled={busy}>
-                Validar recibo
+                {busy ? 'Validando recibo...' : 'Validar recibo'}
               </button>
             </form>
           ) : null}

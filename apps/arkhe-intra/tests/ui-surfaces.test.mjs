@@ -1503,3 +1503,156 @@ test('api() throws actionable pt-BR ApiError on non-JSON 502/504 HTML and handle
   }
 });
 
+test('DocumentDetail reconciliation form disables file input while busy, rejects malformed/oversized JSON with pt-BR error, and resets input for re-upload', async () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  // 1. Contrato MAX_RECEIPT_JSON_BYTES e validateReceiptJsonFile
+  const maxBytesMatch = docDetailSrc.match(/export const MAX_RECEIPT_JSON_BYTES\s*=\s*([^;]+);/);
+  assert.ok(maxBytesMatch, 'document-detail.tsx deve exportar MAX_RECEIPT_JSON_BYTES');
+  const maxBytesValue = new Function(`return (${maxBytesMatch[1]});`)();
+  assert.equal(maxBytesValue, 256 * 1024, 'MAX_RECEIPT_JSON_BYTES deve ser 256 KiB (262144 bytes)');
+
+  assert.ok(
+    docDetailSrc.includes("'O arquivo selecionado não contém um JSON válido de recibo.'"),
+    'document-detail.tsx deve definir mensagem pt-BR amigável para JSON inválido de recibo',
+  );
+
+  const fnMatch = docDetailSrc.match(
+    /export const validateReceiptJsonFile:\s*ReceiptJsonValidator\s*=\s*async\s*\(\s*file,\s*maxBytes\s*=\s*MAX_RECEIPT_JSON_BYTES,?\s*\)\s*=>\s*\{([\s\S]*?)\r?\n\};/,
+  );
+  assert.ok(
+    fnMatch,
+    'document-detail.tsx deve exportar validateReceiptJsonFile conforme o contrato ReceiptJsonValidator',
+  );
+
+  // Ordem estrutural: tamanho máximo validado antes de await file.text() e JSON.parse em try/catch dedicado
+  const validatorBody = fnMatch[1];
+  const sizeCheckIdx = validatorBody.indexOf('file.size > maxBytes');
+  const fileTextIdx = validatorBody.indexOf('await file.text()');
+  const jsonParseIdx = validatorBody.indexOf('JSON.parse(');
+  assert.ok(sizeCheckIdx !== -1, 'validateReceiptJsonFile deve validar file.size > maxBytes');
+  assert.ok(fileTextIdx !== -1, 'validateReceiptJsonFile deve ler o conteúdo via await file.text()');
+  assert.ok(
+    sizeCheckIdx < fileTextIdx,
+    'validateReceiptJsonFile deve validar o tamanho do arquivo ANTES de chamar await file.text()',
+  );
+  assert.ok(jsonParseIdx !== -1 && jsonParseIdx > fileTextIdx, 'validateReceiptJsonFile deve chamar JSON.parse após file.text()');
+  assert.match(
+    validatorBody,
+    /try\s*\{[\s\S]*?JSON\.parse\([\s\S]*?\}\s*catch\b/,
+    'validateReceiptJsonFile deve envolver JSON.parse em try/catch dedicado',
+  );
+
+  // 2. Comportamento executável de validateReceiptJsonFile
+  const strippedValidatorBody = validatorBody.replace(/const payload:\s*unknown\s*=/, 'const payload =');
+  const RECEIPT_JSON_ERRORS = {
+    missing: 'Selecione um arquivo JSON de recibo para reconciliar a ancoragem.',
+    oversized: `O arquivo de recibo excede o tamanho máximo permitido de ${maxBytesValue / 1024} KiB.`,
+    invalidJson: 'O arquivo selecionado não contém um JSON válido de recibo.',
+  };
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const validateReceiptJsonFile = new AsyncFunction(
+    'file',
+    'maxBytes',
+    'MAX_RECEIPT_JSON_BYTES',
+    'RECEIPT_JSON_ERRORS',
+    `if (maxBytes === undefined) maxBytes = MAX_RECEIPT_JSON_BYTES;\n${strippedValidatorBody}`,
+  );
+
+  // 2a. Arquivo acima do limite (256 KiB + 1) é rejeitado ANTES de chamar file.text()
+  let textCalledOnOversized = false;
+  const oversizedRes = await validateReceiptJsonFile(
+    {
+      size: maxBytesValue + 1,
+      text: async () => {
+        textCalledOnOversized = true;
+        return '{}';
+      },
+    },
+    undefined,
+    maxBytesValue,
+    RECEIPT_JSON_ERRORS,
+  );
+  assert.equal(oversizedRes.ok, false, 'arquivo acima de 256 KiB deve ser rejeitado');
+  assert.equal(textCalledOnOversized, false, 'file.text() não deve ser chamado para arquivo acima do limite');
+  assert.match(oversizedRes.error, /tamanho máximo/i);
+
+  // 2b. JSON malformado retorna mensagem pt-BR amigável sem expor SyntaxError bruto
+  const malformedRes = await validateReceiptJsonFile(
+    {
+      size: 16,
+      text: async () => '{"broken":',
+    },
+    undefined,
+    maxBytesValue,
+    RECEIPT_JSON_ERRORS,
+  );
+  assert.deepEqual(malformedRes, {
+    ok: false,
+    error: 'O arquivo selecionado não contém um JSON válido de recibo.',
+  });
+  assert.equal(/SyntaxError/i.test(malformedRes.error), false, 'erro de JSON inválido não deve expor SyntaxError');
+
+  // 2c. Arquivo ausente retorna erro pt-BR
+  const missingRes = await validateReceiptJsonFile(null, undefined, maxBytesValue, RECEIPT_JSON_ERRORS);
+  assert.equal(missingRes.ok, false);
+
+  // 2d. JSON válido no limite exato (256 KiB) é aceito
+  const validRes = await validateReceiptJsonFile(
+    {
+      size: maxBytesValue,
+      text: async () => '{"logIndex":42,"integratedTime":1700000000}',
+    },
+    undefined,
+    maxBytesValue,
+    RECEIPT_JSON_ERRORS,
+  );
+  assert.deepEqual(validRes, {
+    ok: true,
+    payload: { logIndex: 42, integratedTime: 1700000000 },
+  });
+
+  // 3. Integração no formulário "Reconciliar ancoragem" em DocumentDetail
+  const formMatch = docDetailSrc.match(
+    /\{d\.state === 'anchoring' && u\?\.role === 'owner' \? \(([\s\S]*?)<\/form>/,
+  );
+  assert.ok(formMatch, 'document-detail.tsx deve renderizar o formulário Reconciliar ancoragem');
+  const formSrc = formMatch[1];
+
+  // Sem JSON.parse(await file.text()) bruto no handler inline
+  assert.equal(
+    formSrc.includes('JSON.parse(await file.text())'),
+    false,
+    'formulário Reconciliar ancoragem não deve chamar JSON.parse(await file.text()) diretamente',
+  );
+
+  // Guarda 1: input file desabilitado durante busy + rótulo de loading no botão
+  assert.match(
+    formSrc,
+    /<input\b[^>]*type="file"[^>]*accept="\.json"[^>]*name="receipt"[^>]*required[^>]*disabled=\{busy\}/,
+    'input de recibo JSON deve declarar disabled={busy}',
+  );
+  assert.match(
+    formSrc,
+    /<button\b[^>]*disabled=\{busy\}[^>]*>\s*\{busy \? 'Validando recibo\.\.\.' : 'Validar recibo'\}\s*<\/button>/,
+    "botão de envio deve exibir 'Validando recibo...' enquanto busy for verdadeiro",
+  );
+
+  // Guarda 2 & 3: formulário usa validateReceiptJsonFile(file) e envia validation.payload apenas quando válido
+  assert.ok(
+    formSrc.includes('await validateReceiptJsonFile(file)'),
+    'formulário Reconciliar ancoragem deve validar o arquivo via validateReceiptJsonFile(file)',
+  );
+  assert.ok(
+    formSrc.includes('if (!validation.ok)') && formSrc.includes('validation.payload'),
+    'formulário deve abortar em caso de erro de validação e enviar validation.payload ao endpoint reconcile',
+  );
+
+  // Guarda 4: limpeza de fileInput.value = '' em finally para permitir reenvio com o mesmo nome
+  assert.match(
+    formSrc,
+    /finally\s*\{[\s\S]*?fileInput\.value\s*=\s*''[\s\S]*?\}/,
+    "formulário Reconciliar ancoragem deve limpar fileInput.value = '' em finally",
+  );
+});
+
