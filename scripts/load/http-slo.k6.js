@@ -13,7 +13,7 @@ import { check, sleep } from 'k6';
  * - TARGET_SERVICE: arkhe-ask | arkhe-runtime | solana-swap-gateway | arkhe-intra | arkhe-custody | arkhe_serving_gateway (padrão: arkhe-ask)
  * - PROFILE: smoke | load | stress (padrão: smoke)
  * - BASE_URL: sobrescreve `default_base_url` do serviço selecionado
- * - AUTH_TOKEN: token Bearer para rotas marcadas com `requires_auth: true` (obrigatório em `load`/`stress` ou com `REQUIRE_AUTH_ROUTES=1`)
+ * - AUTH_TOKEN: token Bearer obrigatório em perfis com `fail_on_missing_auth: true` (`load`/`stress`) ou com `REQUIRE_AUTH_ROUTES=1` para rotas `requires_auth: true` (opcional em `smoke`)
  * - REQUIRE_AUTH_ROUTES: defina `1` para exigir rotas autenticadas também em `smoke`
  */
 
@@ -62,7 +62,8 @@ if (missingAuthRoutes.length > 0 && REQUIRE_AUTH_ROUTES) {
   const missingNames = missingAuthRoutes.map((route) => route.name || route.path).join(', ');
   throw new Error(
     `FAIL_CLOSED: AUTH_TOKEN ausente para rotas autenticadas obrigatórias de "${TARGET_SERVICE}" ` +
-      `no perfil "${PROFILE}" (${missingNames}). Defina AUTH_TOKEN ou use PROFILE=smoke sem REQUIRE_AUTH_ROUTES=1.`,
+      `no perfil "${PROFILE}" (${missingNames}); filtro silencioso bloqueado por fail_on_missing_auth. ` +
+      'Defina AUTH_TOKEN ou use PROFILE=smoke sem REQUIRE_AUTH_ROUTES=1.',
   );
 }
 

@@ -5,6 +5,7 @@
     "os/docs/i18n/ptbr-glossary.json"
   ],
   "htmlLangIgnoreGlobs": [
+    "apps/*/src/app/**/*.html",
     "i18n/templates/**/*.tpl.html",
     "os/i18n/templates/**/*.tpl.html"
   ],

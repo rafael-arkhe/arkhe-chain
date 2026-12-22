@@ -11,7 +11,12 @@ import {
   buildRecoveryLink,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
+  MAX_GOVERNANCE_PEM_BYTES,
   parseApiResponsePayload,
+  PEM_KEY_EMPTY_ERROR,
+  PEM_KEY_MAX_BYTES_ERROR,
+  readValidatedPemFile,
+  resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
   shouldSubmitAssistantShortcut,
@@ -1774,6 +1779,138 @@ test('recovery link 1-click CopyButton in AccountManagement and #token= prefill 
   assert.ok(
     recuperarSrc.includes("setToken('');"),
     'app/recuperar/page.tsx deve limpar o estado token após submissão bem-sucedida',
+  );
+});
+
+test('DocumentDetail validates PEM via readValidatedPemFile before challenge and resets privateKey input on error', async () => {
+  // 1. Contrato puro readValidatedPemFile: rejeita size === 0 e size > 2048 sem chamar file.text()
+  const samplePem = '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n';
+
+  let textCalledOnEmpty = false;
+  await assert.rejects(
+    () =>
+      readValidatedPemFile({
+        size: 0,
+        text: async () => {
+          textCalledOnEmpty = true;
+          return '';
+        },
+      }),
+    (err) => {
+      assert.equal(err.message, PEM_KEY_EMPTY_ERROR);
+      return true;
+    },
+    'readValidatedPemFile deve rejeitar arquivo PEM vazio (size === 0) com PEM_KEY_EMPTY_ERROR',
+  );
+  assert.equal(
+    textCalledOnEmpty,
+    false,
+    'readValidatedPemFile não deve invocar file.text() quando file.size === 0',
+  );
+
+  let textCalledOnOversized = false;
+  await assert.rejects(
+    () =>
+      readValidatedPemFile({
+        size: MAX_GOVERNANCE_PEM_BYTES + 1,
+        text: async () => {
+          textCalledOnOversized = true;
+          return samplePem;
+        },
+      }),
+    (err) => {
+      assert.equal(err.message, PEM_KEY_MAX_BYTES_ERROR);
+      return true;
+    },
+    'readValidatedPemFile deve rejeitar arquivo acima de 2048 bytes com PEM_KEY_MAX_BYTES_ERROR',
+  );
+  assert.equal(
+    textCalledOnOversized,
+    false,
+    'readValidatedPemFile não deve invocar file.text() quando file.size > MAX_GOVERNANCE_PEM_BYTES',
+  );
+
+  assert.equal(
+    await readValidatedPemFile({ size: samplePem.length, text: async () => samplePem }),
+    samplePem,
+    'readValidatedPemFile deve ler e retornar arquivo PEM válido dentro do limite de 2 KiB',
+  );
+
+  // 2. Contrato puro resetFormFileInput: limpa input[type="file"][name="privateKey"] e tolera ausência
+  const mockInput = { value: 'C:\\fakepath\\chave.pem' };
+  let queriedSelector = '';
+  const resetOk = resetFormFileInput(
+    {
+      querySelector(selector) {
+        queriedSelector = selector;
+        return selector === 'input[type="file"][name="privateKey"]' ? mockInput : null;
+      },
+    },
+    'privateKey',
+  );
+  assert.equal(resetOk, true, 'resetFormFileInput deve retornar true ao limpar o input encontrado');
+  assert.equal(queriedSelector, 'input[type="file"][name="privateKey"]');
+  assert.equal(mockInput.value, '', 'resetFormFileInput deve limpar input.value para permitir re-seleção');
+  assert.equal(resetFormFileInput(null, 'privateKey'), false, 'resetFormFileInput deve retornar false para form nulo');
+  assert.equal(
+    resetFormFileInput({ querySelector: () => null }, 'privateKey'),
+    false,
+    'resetFormFileInput deve retornar false quando o input não existe',
+  );
+
+  // 3. Consumidor DocumentDetail: valida PEM antes de documents/${id}/challenge, remove await key.text() e limpa privateKey em falha
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  assert.match(
+    docDetailSrc,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/document-detail.tsx deve importar readValidatedPemFile de @/lib/client',
+  );
+  assert.match(
+    docDetailSrc,
+    /import\s*\{[^}]*\bresetFormFileInput\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/document-detail.tsx deve importar resetFormFileInput de @/lib/client',
+  );
+  assert.equal(
+    /\bawait\s+key\.text\s*\(\s*\)/.test(docDetailSrc),
+    false,
+    'components/document-detail.tsx não deve conter leitura inline bruta await key.text()',
+  );
+
+  const readPemIdx = docDetailSrc.indexOf('await readValidatedPemFile(key)');
+  const challengeIdx = docDetailSrc.indexOf('documents/${id}/challenge');
+  assert.ok(readPemIdx !== -1, 'components/document-detail.tsx deve invocar await readValidatedPemFile(key)');
+  assert.ok(challengeIdx !== -1, 'components/document-detail.tsx deve solicitar documents/${id}/challenge');
+  assert.ok(
+    readPemIdx < challengeIdx,
+    'components/document-detail.tsx deve executar await readValidatedPemFile(key) antes de documents/${id}/challenge',
+  );
+
+  const challengeMatches = docDetailSrc.match(/documents\/\$\{id\}\/challenge/g) ?? [];
+  assert.equal(
+    challengeMatches.length,
+    1,
+    'components/document-detail.tsx deve unificar os três formulários de assinatura em um fluxo único de challenge/assinatura',
+  );
+  assert.match(
+    docDetailSrc,
+    /catch\s*\([^)]*\)\s*\{[\s\S]*?resetFormFileInput\(form,\s*['"]privateKey['"]\)[\s\S]*?throw\b/,
+    'components/document-detail.tsx deve limpar o input privateKey via resetFormFileInput(form, "privateKey") no caminho de erro e relançar a exceção',
+  );
+  assert.match(
+    docDetailSrc,
+    /id="panel-approve"[\s\S]*?submitSignedTransition\(/,
+    'formulário panel-approve deve delegar assinatura para submitSignedTransition',
+  );
+  assert.match(
+    docDetailSrc,
+    /id="panel-request-changes"[\s\S]*?submitSignedTransition\(/,
+    'formulário panel-request-changes deve delegar assinatura para submitSignedTransition',
+  );
+  assert.match(
+    docDetailSrc,
+    /className="panel signing"[\s\S]*?submitSignedTransition\([\s\S]*?Firmar assinatura/,
+    'formulário Firmar assinatura deve delegar assinatura para submitSignedTransition',
   );
 });
 

@@ -19,10 +19,12 @@ const {
   revokeApiKey,
 } = await import('../lib/api-keys.mjs');
 const {
+  clearResettableTimer,
   DEFAULT_API_KEY_FILTERS,
   inferApiKeyEnvironment,
   hasActiveApiKeyFilters,
   filterApiKeys,
+  scheduleResettableTimer,
 } = await import('../lib/api-keys-client.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
@@ -414,4 +416,126 @@ test('filterApiKeys filters by text query, environment, status, and hideRevoked'
     [],
   );
   assert.deepEqual(filterApiKeys(null, DEFAULT_API_KEY_FILTERS), []);
+});
+
+test('scheduleResettableTimer cancels prior pending timers on re-click and clears on unmount', () => {
+  let nextHandle = 0;
+  const scheduled = new Map();
+  const cancelledHandles = [];
+  const firedLabels = [];
+
+  const scheduler = {
+    schedule(callback, delayMs) {
+      const handle = nextHandle++;
+      scheduled.set(handle, { callback, delayMs });
+      return handle;
+    },
+    cancel(handle) {
+      cancelledHandles.push(handle);
+      scheduled.delete(handle);
+    },
+  };
+
+  const timerRef = { current: null };
+
+  // Empty ref cleanup is a no-op
+  assert.equal(clearResettableTimer(timerRef, scheduler), false);
+  assert.deepEqual(cancelledHandles, []);
+
+  // First click schedules handle 0 (verifies falsy numeric handle 0 is tracked and cancelled)
+  const firstHandle = scheduleResettableTimer(
+    timerRef,
+    () => firedLabels.push('first'),
+    2000,
+    scheduler,
+  );
+  assert.equal(firstHandle, 0);
+  assert.equal(timerRef.current, 0);
+  assert.equal(scheduled.get(0)?.delayMs, 2000);
+
+  // Re-click cancels handle 0 before scheduling handle 1
+  const secondHandle = scheduleResettableTimer(
+    timerRef,
+    () => firedLabels.push('second'),
+    2000,
+    scheduler,
+  );
+  assert.equal(secondHandle, 1);
+  assert.equal(timerRef.current, 1);
+  assert.deepEqual(cancelledHandles, [0]);
+  assert.equal(scheduled.has(0), false);
+
+  // Firing handle 1 clears ref and runs callback
+  scheduled.get(1).callback();
+  assert.equal(timerRef.current, null);
+  assert.deepEqual(firedLabels, ['second']);
+
+  // Unmount cleanup cancels pending handle 2 and prevents callback execution
+  const thirdHandle = scheduleResettableTimer(
+    timerRef,
+    () => firedLabels.push('third'),
+    2000,
+    scheduler,
+  );
+  assert.equal(thirdHandle, 2);
+  assert.equal(clearResettableTimer(timerRef, scheduler), true);
+  assert.equal(timerRef.current, null);
+  assert.deepEqual(cancelledHandles, [0, 2]);
+  assert.equal(scheduled.has(2), false);
+  assert.deepEqual(firedLabels, ['second']);
+});
+
+test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', () => {
+  const tabSource = readFileSync(join(cwd, 'components/api-keys-tab.tsx'), 'utf8');
+  const clientSource = readFileSync(join(cwd, 'lib/api-keys-client.mjs'), 'utf8');
+
+  // Helper uses real clearTimeout under the hood
+  assert.match(clientSource, /clearTimeout\(/);
+
+  // No unmanaged setTimeout(...) calls remain in api-keys-tab.tsx
+  assert.equal(/\bsetTimeout\s*\(/.test(tabSource), false);
+
+  // Dedicated refs for both copy timers
+  assert.match(
+    tabSource,
+    /const\s+secretCopyTimerRef\s*=\s*useRef<ReturnType<typeof setTimeout>\s*\|\s*null>\(null\)/,
+  );
+  assert.match(
+    tabSource,
+    /const\s+curlCopyTimerRef\s*=\s*useRef<ReturnType<typeof setTimeout>\s*\|\s*null>\(null\)/,
+  );
+
+  // Unmount cleanup cancels both timers
+  assert.match(
+    tabSource,
+    /useEffect\(\(\)\s*=>\s*\{\s*return\s*\(\)\s*=>\s*\{[\s\S]*?clearResettableTimer\(secretCopyTimerRef\)[\s\S]*?clearResettableTimer\(curlCopyTimerRef\)[\s\S]*?\};\s*\},\s*\[\]\);/,
+  );
+
+  // handleCopySecret clears stale error on success and schedules resettable 2000ms timer
+  const secretHandlerMatch = tabSource.match(
+    /async function handleCopySecret\(\)\s*\{[\s\S]*?\n  \}/,
+  );
+  assert.ok(secretHandlerMatch, 'handleCopySecret deve existir em api-keys-tab.tsx');
+  assert.match(
+    secretHandlerMatch[0],
+    /await navigator\.clipboard\.writeText\(reveal\.secret\);[\s\S]*?setError\(''\);[\s\S]*?setCopied\(true\);[\s\S]*?scheduleResettableTimer\(secretCopyTimerRef,\s*\(\)\s*=>\s*setCopied\(false\),\s*2000\);/,
+  );
+  assert.match(
+    secretHandlerMatch[0],
+    /catch\s*\{[\s\S]*?clearResettableTimer\(secretCopyTimerRef\);[\s\S]*?setCopied\(false\);/,
+  );
+
+  // handleCopyCurl clears stale error on success and schedules resettable 2000ms timer
+  const curlHandlerMatch = tabSource.match(
+    /async function handleCopyCurl\(\)\s*\{[\s\S]*?\n  \}/,
+  );
+  assert.ok(curlHandlerMatch, 'handleCopyCurl deve existir em api-keys-tab.tsx');
+  assert.match(
+    curlHandlerMatch[0],
+    /await navigator\.clipboard\.writeText\(buildVerifyCurlSnippet\(reveal\.secret,\s*reveal\.seat\)\);[\s\S]*?setError\(''\);[\s\S]*?setCopiedCurl\(true\);[\s\S]*?scheduleResettableTimer\(curlCopyTimerRef,\s*\(\)\s*=>\s*setCopiedCurl\(false\),\s*2000\);/,
+  );
+  assert.match(
+    curlHandlerMatch[0],
+    /catch\s*\{[\s\S]*?clearResettableTimer\(curlCopyTimerRef\);[\s\S]*?setCopiedCurl\(false\);/,
+  );
 });

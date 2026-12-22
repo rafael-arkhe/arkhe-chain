@@ -356,3 +356,46 @@ export function formatInvoicesCsv(invoices: readonly BillingInvoiceRecord[]): st
 
   return rows.join('\r\n');
 }
+
+export type PortalOpenResult = 'opened' | 'blocked' | 'invalid';
+
+export type ExternalPortalOpener = (
+  url: string,
+  target: string,
+  features: string,
+) => unknown;
+
+export function openExternalPortalUrl(
+  url: string,
+  openFn?: ExternalPortalOpener,
+): PortalOpenResult {
+  const trimmed = typeof url === 'string' ? url.trim() : '';
+  if (!trimmed) return 'invalid';
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return 'invalid';
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return 'invalid';
+  }
+
+  const opener: ExternalPortalOpener | undefined =
+    openFn ??
+    (typeof window !== 'undefined' && typeof window.open === 'function'
+      ? (targetUrl, target, features) => window.open(targetUrl, target, features)
+      : undefined);
+
+  if (!opener) return 'blocked';
+
+  try {
+    const handle = opener(parsed.toString(), '_blank', 'noopener,noreferrer');
+    return handle ? 'opened' : 'blocked';
+  } catch {
+    return 'blocked';
+  }
+}
+

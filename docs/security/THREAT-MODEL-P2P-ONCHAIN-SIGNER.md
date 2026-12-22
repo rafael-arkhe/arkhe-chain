@@ -1,7 +1,7 @@
 # Threat Model STRIDE — P2P, Consenso On-Chain, Bridges e Signatários
 
 **Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py`).  
-**Escopo:** `p2p/crates/*` (`arkhe-afir`, `arkhe-openclaw`, `arkhe-omninode-client`, `arkhe-governance-journal`), `p2p/services/*` (`hyperspace-node`, `l4-governance-gateway`), `kernel/arkhe-chain`, `contracts/ArkheValidityBridge.sol`, `contracts/agievm` (`ActionGate.sol`, `IGuardianHierarchy.sol`, `SafetyPlane.sol`, `AegisPolicyRegistry.sol`, `ECDSAVerifier.sol`), `contracts/cosmwasm/xclock-heartbeat-supervisor`, `orchestration/arkhe-safety-gateway`, `integration/arkhe-crm-bridge` e superfícies cliente/relayer em `rafael-arkhe/quadratic-agi` (`packages/agievm-client` e `packages/arkhe-juno-relayer`).  
+**Escopo:** `p2p/crates/*` (`arkhe-afir`, `arkhe-openclaw`, `arkhe-omninode-client`, `arkhe-governance-journal`), `p2p/services/*` (`hyperspace-node`, `omninode`, `l4-governance-gateway`), `cognition/arkhe-runtime` (`ExternalLevel4Attestation`), `kernel/arkhe-chain`, `contracts/ArkheValidityBridge.sol`, `contracts/agievm` (`ActionGate.sol`, `IGuardianHierarchy.sol`, `SafetyPlane.sol`, `AegisPolicyRegistry.sol`, `ECDSAVerifier.sol`), `contracts/cosmwasm/xclock-heartbeat-supervisor`, `orchestration/arkhe-safety-gateway`, `integration/arkhe-crm-bridge`, políticas declarativas OPA/Rego Conftest (`ops/multicloud/policies/{kubernetes,terraform}.rego`) e superfícies cliente/relayer em `rafael-arkhe/quadratic-agi` (`packages/agievm-client` e `packages/arkhe-juno-relayer`).  
 **Referências relacionadas:** [`docs/P2P-ARCHITECTURE-REVIEW.md`](../P2P-ARCHITECTURE-REVIEW.md) | [`docs/seguranca_chaves.md`](../seguranca_chaves.md) | [`docs/security/THREAT-MODEL-API-RAG-HTTP.md`](THREAT-MODEL-API-RAG-HTTP.md)
 
 ## 1. Superfície, Ativos e Fronteiras de Confiança
@@ -9,10 +9,10 @@
 Este threat model consolida a superfície distribuída P2P, consenso e liquidação do kernel `arkhe-chain`, contratos inteligentes EVM/CosmWasm e a custódia/operação de signatários, clientes e relayers cross-chain.
 
 - **Ativos protegidos:**
-  - Chaves de assinatura Ed25519 (proponente/validador e remetente), chaves pós-quânticas ML-DSA-65 (`arkhe-afir`), e chaves de governança/multisig EVM (`ArkheValidityBridge.sol` e `contracts/agievm`).
-  - Integridade do estado canônico da cadeia (`kernel/arkhe-chain`), tip de consenso BFT, snapshots (`AKGCHNS7`) e provas de inclusão MMR.
+  - Chaves de assinatura Ed25519 (proponente/validador, transporte persistido em modo `0600` fora do SQLite no `hyperspace-node` e remetente), chaves pós-quânticas ML-DSA-65 (`arkhe-afir`), atestações externas Ed25519/COI de nível 4 (`ExternalLevel4Attestation`) e chaves de governança/multisig EVM (`ArkheValidityBridge.sol` e `contracts/agievm`).
+  - Integridade do estado canônico da cadeia (`kernel/arkhe-chain`), tip de consenso BFT, snapshots (`AKGCHNS7`), snapshots anti-Sybil de admissão de peers no `omninode` (`ReputationStakeAdmissionPolicy` / `AdmissionSnapshotFile`) e provas de inclusão MMR.
   - Recibos criptográficos `AFIR` (`arkhe-afir`) e integridade de chunks de tensores/artefatos (`arkhe-omninode-client`, CIDv1/BLAKE3).
-  - Decisões fail-closed e hierarquia L7 dos contratos on-chain (`ActionGate.sol`, `IGuardianHierarchy.sol`, `SafetyPlane.sol` com domínios `GuardianRole` `ALPHA`/`BETA`/`GAMMA` e quórum administrativo 2-de-3 do `Warden Triumvirate` pós-bootstrap, `ECDSAVerifier.sol`, `AegisPolicyRegistry.sol`, `ArkheValidityBridge.sol` e `xclock-heartbeat-supervisor`).
+  - Decisões fail-closed e hierarquia L7 dos contratos on-chain (`ActionGate.sol`, `IGuardianHierarchy.sol`, `SafetyPlane.sol` com domínios `GuardianRole` `ALPHA`/`BETA`/`GAMMA` e quórum administrativo 2-de-3 do `Warden Triumvirate` pós-bootstrap, `ECDSAVerifier.sol`, `AegisPolicyRegistry.sol`, `ArkheValidityBridge.sol` e `xclock-heartbeat-supervisor`) e políticas de admissão OPA/Rego Conftest para workloads Kubernetes e IaC Terraform (`ops/multicloud/policies/{kubernetes,terraform}.rego`).
   - Monotonicidade de checkpoints e proteção anti-rollback fail-closed do CRM Bridge (`integration/arkhe-crm-bridge/src/witness.rs::FileCheckpointWitness`).
   - Consistência de ancoragem, recuperação de envelope (`SafetyPlaneClient`, `EnvelopeRecoveryProof`), reconciliação de falhas e resiliência RPC fail-closed nos clientes/relayers (`orchestration/arkhe-safety-gateway/src/relayer.rs`, `quadratic-agi/packages/agievm-client` e `quadratic-agi/packages/arkhe-juno-relayer`).
 - **Fronteiras de confiança:**
@@ -27,11 +27,13 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
 | ID | Categoria STRIDE | Ponto de entrada | Mitigação / controle principal | Teste executável | Responsável |
 |---|---|---|---|---|---|
 | `P2P-S-01` | `Spoofing` | Mensagens de assinatura ECDSA/EIP-1271 (`contracts/agievm`), recibos `AFIR` ML-DSA-65 (`arkhe-afir`), handshake binário P2P v2 (`hyperspace-node`), contingência SLH-DSA L4 (`l4-governance-gateway`) e transações/blocos (`kernel/arkhe-chain`) | Verificação estrita de assinatura com low-s/v (`ECDSAVerifier.sol`), separação de domínio em `arkhe-afir`, cache anti-replay limitado (`HandshakeNonceCache`), política fail-closed de signatários SLH-DSA (`SlhDsaContingencyTrustPolicy`) e rejeição de proponente/remetente não autorizado em `kernel/arkhe-chain` | `contracts/agievm/test/EIP1271Verifier.t.sol`, `p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs`, `p2p/services/hyperspace-node/src/handshake.rs::test_handshake_nonce_cache_rejects_replay_and_prunes_after_expiry`, `p2p/services/l4-governance-gateway/tests/gateway_integration.rs`, `kernel/arkhe-chain/tests/c2_canonical_vote.rs` | Engenharia de Protocolo / Criptografia |
+| `P2P-S-02` | `Spoofing` | Atestação externa de nível 4 (`ExternalLevel4Attestation` em `cognition/arkhe-runtime`) e admissão de peers Sybil ou com snapshot adulterado/futuro em `p2p/services/omninode` | Verificação criptográfica Ed25519 + registro de chaves externo + ausência de conflito de interesses COI fail-closed (`ExternalLevel4Attestation`) e admissão anti-Sybil baseada em snapshot CBOR com root pinning, rejeição de timestamp futuro e degradação fail-closed para `InvalidStateRoot` (`ReputationStakeAdmissionPolicy`, `AdmissionSnapshotFile`) | `cognition/arkhe-runtime/tests/test_agi_eval_protocol.py::test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_all_36_items`, `p2p/services/omninode/tests/lifecycle_guard.rs::omninode_admission_prevalidates_snapshot_and_rejects_future_timestamp`, `p2p/services/omninode/tests/wal_recovery.rs::omninode_binary_admits_snapshot_peer_and_rejects_untrusted_peer` | Engenharia P2P / Governança |
 | `P2P-T-01` | `Tampering` | Chunks de rede (`arkhe-omninode-client`), propostas BFT (`arkhe-openclaw`), envelopes de contingência SLH-DSA L4 (`arkhe-governance-journal`), blocos/forks (`kernel/arkhe-chain`), liquidação ZK (`ArkheValidityBridge.sol`) e rollback/adulteração de checkpoints SQLite no CRM Bridge (`integration/arkhe-crm-bridge`) | Verificação content-addressed BLAKE3/CIDv1, quórum BFT estrito sem substituição silenciosa de fork, amarração de payload canônico SLH-DSA (`SlhDsaContingencyCanonicalPayload`), verificação de prova Groth16 antes de registrar `settledBlocks` e testemunha anti-rollback fail-closed (`FileCheckpointWitness` / `ERR_ROLLBACK_DETECTED`) | `p2p/crates/l1-distribution/arkhe-omninode-client/tests/libp2p_fetch.rs`, `p2p/crates/l4-governance/arkhe-openclaw/tests/golden_vectors.rs`, `p2p/services/l4-governance-gateway/tests/gateway_integration.rs`, `kernel/arkhe-chain/tests/c1_reorg.rs`, `kernel/arkhe-chain/tests/validity_bridge.rs`, `integration/arkhe-crm-bridge/tests/protocol_v2.rs` | Engenharia P2P / Smart Contracts |
 | `P2P-R-01` | `Repudiation` | Submissão de recibos `AFIR`, pacotes de auditoria de cadeia, envelopes de contingência SLH-DSA L4 (`arkhe-governance-journal` / `l4-governance-gateway`) e eventos de reconciliação/replay (`kernel/arkhe-chain` e `arkhe-juno-relayer`) | Recibos assinados em domínio canônico (`arkhe-afir`), registro atômico e anti-replay persistido de contingência SLH-DSA (`verify_and_record_slh_dsa_contingency_atomic`, `with_slh_dsa_trust_policy`), `audit_bundle` verificável e `replay_log` determinístico com detecção de divergência | `p2p/crates/l2-provenance/arkhe-afir/tests/invariant_receipt_proofs.rs`, `p2p/crates/l4-governance/arkhe-governance-journal/src/lib.rs::test_slh_dsa_contingency_journal_blocks_replay_across_restarts`, `kernel/arkhe-chain/tests/audit_bundle.rs`, `kernel/arkhe-chain/tests/replay_log.rs` | Engenharia de Protocolo / Auditoria |
-| `P2P-I-01` | `Information Disclosure` | Parâmetros de query string e metadados de requisição/resposta em `arkhe-afir::afir_retrieval` e exposição de chaves de signatário | Rejeição fail-closed de parâmetros de credencial (`token`, `apikey`, `api_key`, `access_token`), blindagem por salt BLAKE3 de 32 bytes e separação estrita de contexto | `p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs` | Engenharia de Criptografia / Segurança |
+| `P2P-I-01` | `Information Disclosure` | Parâmetros de query string e metadados de requisição/resposta em `arkhe-afir::afir_retrieval` e exposição em disco/SQLite de chaves Ed25519/ML-DSA-65 em `p2p/services/hyperspace-node` | Rejeição fail-closed de parâmetros de credencial (`token`, `apikey`, `api_key`, `access_token`), blindagem por salt BLAKE3 de 32 bytes e persistência isolada de chaves de transporte/validador em arquivo dedicado com permissão estrita `0600` (`FileTransportKeyProvider`, `FileValidatorKeyProvider`) rejeitando permissões permissivas (`0644`) | `p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs`, `p2p/services/hyperspace-node/src/keystore.rs::test_file_transport_key_provider_creates_0600_and_reloads_identical_identity`, `p2p/services/hyperspace-node/src/keystore.rs::test_file_validator_key_provider_creates_0600_and_reloads_identical_identity` | Engenharia de Criptografia / Segurança |
 | `P2P-D-01` | `Denial of Service` | Saturação de mempool/limites de bloco (`kernel/arkhe-chain`), indisponibilidade ou lentidão de endpoints RPC/verificador ZK (`agievm-client` / `arkhe-juno-relayer`), e exaustão de gás ou ausência de heartbeat em `xclock-heartbeat-supervisor` | Limites determinísticos de mempool/bloco (`limits`), parada de emergência fail-closed (`emergency.halt`), contingência `hold_for_absent_verifier`, failover multi-endpoint com SLA de timeout (`RpcResiliencePolicy` 5s AGIEVM / `fallback_nodes` 10s Juno, zero retries em `REJECTED_*`/`SAFETY_VETO`/`WARDEN_HOLD`/`G_FAIL` via `_is_transient_rpc_error`) e `ClockEndBlock` O(1) com jail por TTL expirado | `kernel/arkhe-chain/tests/limits.rs`, `kernel/arkhe-chain/tests/halt.rs`, `kernel/arkhe-chain/tests/contingency.rs`, `contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs`, `contracts/cosmwasm/xclock-heartbeat-supervisor/tests/ttl_jail_envelope.rs`, `quadratic-agi/.../agievm-client/tests/test_rpc_resilience.py`, `quadratic-agi/.../arkhe-juno-relayer/tests/test_relayer_transports.py` | Engenharia de Protocolo / SRE |
 | `P2P-E-01` | `Elevation of Privilege` | Chamadas privilegiadas em `ArkheValidityBridge.sol` (`setVerifier`), bypass de `ActionGate.sol` / `AegisPolicyRegistry.sol`, contenção cross-domain ou mutação/desescalada sem quórum 2-de-3 pós-bootstrap em `SafetyPlane.sol` / `arkhe-safety-gateway` / `agievm-client` e tentativa de `unjail` indevido no supervisor `x/clock` | `governance` imutável em `ArkheValidityBridge.sol`, portão fail-closed `ActionGate.sol` (`REJECTED_INDETERMINATE`), política `AegisPolicyRegistry.sol`, matriz de domínios Guardian L7 (`ContainmentDomain`, `onlyDomainGuardianOrWarden`, `canPerformContainment`), quórum 2-de-3 do `Warden Triumvirate` pós-bootstrap (`configureWardenTriumvirate`, `approveRecoveryAction`) com `EnvelopeRecoveryProof` assinado (`verifyRecoveryProof`, `SafetyPlaneClient`, `arkhe-safety-gateway/src/relayer.rs`) e recuperação restrita a `Sudo(unjail)` pré-verificado | `kernel/arkhe-chain/tests/validity_bridge.rs`, `contracts/agievm/test/ActionGate.t.sol`, `contracts/agievm/test/AegisSafetyPlane.t.sol` (`test_guardian_domain_matrix_rejects_cross_domain_containment`, `test_admin_mutations_require_triumvirate_quorum_after_bootstrap`, `testDeescalationRevertsWithoutSignedEnvelopeRecoveryProof`), `contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs` | Segurança de Smart Contracts / Governança |
+| `P2P-E-02` | `Elevation of Privilege` | Admissão de workloads Kubernetes privilegiados (root, filesystem gravável, capabilities ou imagens mutáveis) e provisionamento Terraform multicloud sem WORM/criptografia ou com ingress `0.0.0.0/0` (`ops/multicloud/policies/*.rego`) | Políticas declarativas OPA/Rego Conftest em modo fail-closed exigindo `runAsNonRoot`, `readOnlyRootFilesystem`, `allowPrivilegeEscalation=false`, `capabilities.drop=[ALL]`, digest `@sha256:`, Object Lock WORM `COMPLIANCE` e bloqueio de `0.0.0.0/0`/`::/0` (`kubernetes.rego`, `terraform.rego`) | `ops/multicloud/tests/test_infra_manifests.py::test_policy_as_code_rego_rules_and_ci_wiring` | Plataforma / SRE / SecOps |
 
 ## 3. Contrato Estruturado (Auditado em CI)
 
@@ -90,6 +92,23 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       "owner_role": "Engenharia de Protocolo"
     },
     {
+      "id": "P2P-S-02",
+      "stride_category": "Spoofing",
+      "entry_point": "Forjamento de atestação externa de nível 4 (ExternalLevel4Attestation em cognition/arkhe-runtime) e admissão de peers Sybil ou com snapshot adulterado/futuro em p2p/services/omninode",
+      "mitigation_ref": [
+        "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
+        "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
+        "p2p/services/omninode/src/admission.rs::AdmissionSnapshotFile"
+      ],
+      "verification_test": [
+        "cognition/arkhe-runtime/tests/test_agi_eval_protocol.py::test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_all_36_items",
+        "p2p/services/omninode/tests/lifecycle_guard.rs::omninode_admission_prevalidates_snapshot_and_rejects_future_timestamp",
+        "p2p/services/omninode/tests/wal_recovery.rs::omninode_binary_admits_snapshot_peer_and_rejects_untrusted_peer"
+      ],
+      "residual_risk": "A integridade do registro de chaves externas do avaliador (EvaluatorKeyRegistry) e da publicação periódica do snapshot CBOR anti-Sybil depende da governança de distribuição fora de banda em produção.",
+      "owner_role": "Engenharia P2P / Governança"
+    },
+    {
       "id": "P2P-T-01",
       "stride_category": "Tampering",
       "entry_point": "Entrega de chunks adulterados via rede P2P (arkhe-omninode-client), equivocação BFT (arkhe-openclaw / kernel/arkhe-chain), adulteração de payload em contingência SLH-DSA L4, prova inválida em ArkheValidityBridge.sol e rollback ou fork de checkpoints SQLite no CRM Bridge (integration/arkhe-crm-bridge)",
@@ -135,14 +154,18 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
     {
       "id": "P2P-I-01",
       "stride_category": "Information Disclosure",
-      "entry_point": "Vazamento de credenciais em URLs/query strings e payloads sensíveis nos recibos AFIR (arkhe-afir::afir_retrieval)",
+      "entry_point": "Vazamento de credenciais em URLs/query strings nos recibos AFIR (arkhe-afir::afir_retrieval) e exposição em disco/SQLite de chaves Ed25519/ML-DSA-65 em p2p/services/hyperspace-node",
       "mitigation_ref": [
-        "p2p/crates/l2-provenance/arkhe-afir/src/afir_retrieval.rs"
+        "p2p/crates/l2-provenance/arkhe-afir/src/afir_retrieval.rs",
+        "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
+        "p2p/services/hyperspace-node/src/keystore.rs::FileValidatorKeyProvider"
       ],
       "verification_test": [
-        "p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs"
+        "p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs",
+        "p2p/services/hyperspace-node/src/keystore.rs::test_file_transport_key_provider_creates_0600_and_reloads_identical_identity",
+        "p2p/services/hyperspace-node/src/keystore.rs::test_file_validator_key_provider_creates_0600_and_reloads_identical_identity"
       ],
-      "residual_risk": "Blindagem por salt protege os hashes do recibo contra correlação trivial, mas metadados de transporte (IP/timing) e credenciais fora da lista de chaves conhecidas exigem higiene no cliente.",
+      "residual_risk": "Blindagem por salt protege os hashes do recibo contra correlação trivial e a permissão estrita 0600 isola as chaves do hyperspace-node do SQLite, mas custódia não exportável em HSM/KMS e higiene de cliente permanecem requisitos de produção.",
       "owner_role": "Segurança de Criptografia"
     },
     {
@@ -191,6 +214,21 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       ],
       "residual_risk": "O endereço imutável governance da bridge deve ser um multisig com timelock em produção e o Warden Triumvirate 2-de-3 deve ser configurado imediatamente no bootstrap do SafetyPlane; chaves únicas sem custódia HSM comprometeriam atualizações críticas.",
       "owner_role": "Segurança de Smart Contracts"
+    },
+    {
+      "id": "P2P-E-02",
+      "stride_category": "Elevation of Privilege",
+      "entry_point": "Admissão de manifestos Kubernetes privilegiados ou sem digest imutável @sha256: e infraestrutura Terraform multicloud sem WORM/criptografia ou com ingress 0.0.0.0/0 (ops/multicloud/policies/*.rego)",
+      "mitigation_ref": [
+        "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
+        "ops/multicloud/policies/kubernetes.rego::container_drops_all_capabilities",
+        "ops/multicloud/policies/terraform.rego::has_forbidden_cidr"
+      ],
+      "verification_test": [
+        "ops/multicloud/tests/test_infra_manifests.py::test_policy_as_code_rego_rules_and_ci_wiring"
+      ],
+      "residual_risk": "As políticas OPA/Rego Conftest bloqueiam configurações inseguras em CI e no plano declarativo, mas exigem enforcement equivalente no admission controller (Gatekeeper/Kyverno) em runtime no cluster.",
+      "owner_role": "Plataforma / SRE / SecOps"
     }
   ]
 }

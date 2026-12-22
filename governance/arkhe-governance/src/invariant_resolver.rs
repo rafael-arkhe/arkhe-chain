@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::constitution_graph::{InvariantId, Modality};
-use crate::er_backend::{ComparisonVector, ErBackend, Invariant};
+use crate::er_backend::{ComparisonVector, ErBackend, ErBackendError, Invariant};
 use crate::fellegi_sunter::FellegiSunter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +78,7 @@ impl ComputedVerdict {
 pub enum ResolverError {
     InvalidInput(String),
     BindingMismatch(BindingMismatch),
+    BackendFailure(ErBackendError),
     LogFailure {
         verdict: ComputedVerdict,
         reason: String,
@@ -256,7 +257,7 @@ impl InvariantResolver {
         }
 
         let training_corpus: Vec<Invariant> = same_action.iter().map(|e| (*e).clone()).collect();
-        let training_pairs = self.cached_pairs(&training_corpus);
+        let training_pairs = self.cached_pairs(&training_corpus)?;
         let training_vectors: Vec<ComparisonVector> = training_pairs
             .iter()
             .map(|(i, j)| {
@@ -348,7 +349,7 @@ impl InvariantResolver {
         Ok(verdict)
     }
 
-    fn cached_pairs(&self, corpus: &[Invariant]) -> Vec<(usize, usize)> {
+    fn cached_pairs(&self, corpus: &[Invariant]) -> Result<Vec<(usize, usize)>, ResolverError> {
         // Membership and action enter the key: changing an action under a stable
         // identity must invalidate blocking just as adding/removing an ID does.
         let mut h = blake3::Hasher::new();
@@ -367,12 +368,15 @@ impl InvariantResolver {
             .collect();
         let mut cache = self.blocking_cache.lock().unwrap();
         if let Some(pairs) = cache.get(&key) {
-            return pairs
+            return Ok(pairs
                 .iter()
                 .map(|(a, b)| (indices[a], indices[b]))
-                .collect();
+                .collect());
         }
-        let mut pairs = self.backend.candidate_pairs(corpus);
+        let mut pairs = self
+            .backend
+            .candidate_pairs(corpus)
+            .map_err(ResolverError::BackendFailure)?;
         pairs.sort_unstable();
         pairs.dedup();
         // A bounded cache avoids retaining every historical corpus forever.
@@ -384,7 +388,7 @@ impl InvariantResolver {
                 .map(|&(i, j)| (corpus[i].id, corpus[j].id))
                 .collect(),
         );
-        pairs
+        Ok(pairs)
     }
 
     fn get_or_fit_model(

@@ -31,6 +31,7 @@ import {
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  openExternalPortalUrl,
   resolvePanelState,
   toAlertRowDrafts,
   validateAlertRowDrafts,
@@ -426,6 +427,7 @@ export default function FaturamentoPage() {
   const [reconcileError, setReconcileError] = useState('');
   const [portalLoading, setPortalLoading] = useState(false);
   const [portalError, setPortalError] = useState('');
+  const [portalFallbackUrl, setPortalFallbackUrl] = useState<string | null>(null);
   const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
   const [checkoutError, setCheckoutError] = useState('');
   const [checkoutNotice, setCheckoutNotice] = useState<string>('');
@@ -606,11 +608,20 @@ export default function FaturamentoPage() {
 
   async function handleOpenPortal() {
     setPortalError('');
+    setPortalFallbackUrl(null);
     setPortalLoading(true);
     try {
       const result = await api<BillingPortalResponse>('billing/portal', {});
       if (result.url) {
-        window.open(result.url, '_blank', 'noopener,noreferrer');
+        const outcome = openExternalPortalUrl(result.url);
+        if (outcome === 'blocked') {
+          setPortalFallbackUrl(result.url);
+          setPortalError(
+            'O navegador bloqueou a abertura automática do portal Stripe. Utilize o link direto abaixo para acessar em uma nova aba.',
+          );
+        } else if (outcome === 'invalid') {
+          setPortalError('O gateway retornou uma URL inválida para o portal Stripe.');
+        }
       } else {
         setPortalError('O portal Stripe ainda não está configurado para este tenant.');
       }
@@ -964,7 +975,19 @@ export default function FaturamentoPage() {
         </Notice>
       ) : null}
       {checkoutNotice ? <Notice>{checkoutNotice}</Notice> : null}
-      {portalError ? <Notice error>{portalError}</Notice> : null}
+      {portalError ? (
+        <Notice error>
+          <span>{portalError}</span>
+          {portalFallbackUrl ? (
+            <>
+              {' '}
+              <a href={portalFallbackUrl} target="_blank" rel="noopener noreferrer">
+                Abrir portal Stripe em nova aba
+              </a>
+            </>
+          ) : null}
+        </Notice>
+      ) : null}
       {billingStateQuery.isError ? (
         <Notice error>
           {billingStateQuery.error instanceof Error
