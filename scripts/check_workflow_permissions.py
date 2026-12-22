@@ -460,6 +460,53 @@ class HermeticReplicationPolicy:
 
 DEFAULT_HERMETIC_REPLICATION_POLICY = HermeticReplicationPolicy()
 
+REQUIRED_GATE_TRIGGERS: tuple[str, ...] = (
+    "pull_request",
+    "pull_request_target",
+    "workflow_call",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class RequiredGateNoContinueOnErrorRule:
+    """Contrato fail-closed que proíbe `continue-on-error: true` em jobs/steps obrigatórios."""
+
+    rule_id: str = "REQUIRED_GATE_NO_CONTINUE_ON_ERROR"
+    required_triggers: tuple[str, ...] = REQUIRED_GATE_TRIGGERS
+    forbid_dynamic_expressions: bool = True
+
+    def is_required_gate_workflow(self, workflow_doc: dict[str, Any]) -> bool:
+        """Retorna True se o workflow dispara em ao menos um gatilho obrigatório."""
+        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+
+    def is_required_gate_job(self, workflow_doc: dict[str, Any], job_def: dict[str, Any]) -> bool:
+        """Retorna True se o job executa em ao menos um gatilho obrigatório do workflow."""
+        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+
+    def is_forbidden_continue_on_error(self, value: Any) -> bool:
+        """Retorna True se `continue-on-error` puder mascarar falhas (true ou expressão dinâmica)."""
+        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+
+    def evaluate_workflow_doc(
+        self,
+        workflow_doc: dict[str, Any],
+        *,
+        display_path: str,
+    ) -> list[Violation]:
+        """Audita um documento YAML já carregado e retorna violações fail-closed."""
+        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+
+    def evaluate_file(
+        self,
+        path: Path,
+        display_path: str | None = None,
+    ) -> list[Violation]:
+        """Lê e audita um arquivo de workflow YAML contra a regra fail-closed."""
+        raise NotImplementedError("RequiredGateNoContinueOnErrorRule ainda não implementado")
+
+
+DEFAULT_REQUIRED_GATE_NO_CONTINUE_ON_ERROR_RULE = RequiredGateNoContinueOnErrorRule()
+
 _NEEDS_RESULT_EXPR_RE = re.compile(r"^\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}$")
 _PERMISSIVE_SKIP_OR_NEUTRAL_RE = re.compile(
     r"""(?:\bskipped\b|\bneutral\b)\s*["']?\s*(?:\)|\]|&&|\|\|)"""
