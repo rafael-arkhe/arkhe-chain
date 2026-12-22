@@ -347,7 +347,7 @@ export function writeLocalDraft(
   const target = resolveStorage(storage);
   if (!target) return null;
 
-  // Never persist credentials, Ed25519 private keys, passwords, or signatures —
+  // Never persist credentials, Ed25519 private keys, passwords, or signatures:
   // only the non-secret document draft fields and revision metadata.
   const payload: LocalDocumentDraft = {
     title: String(fields.title ?? ''),

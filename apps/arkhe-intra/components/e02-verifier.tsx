@@ -226,28 +226,28 @@ export function E02Verifier() {
             <dl>
               <div>
                 <dt>{t('result.root')}</dt>
-                <dd>{result.observed.root ? <Digest value={result.observed.root} /> : '—'}</dd>
+                <dd>{result.observed.root ? <Digest value={result.observed.root} /> : '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.leaves')}</dt>
-                <dd>{result.observed.n ?? '—'}</dd>
+                <dd>{result.observed.n ?? '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.anchor')}</dt>
-                <dd>{result.observed.anchor_ref ? <Digest value={result.observed.anchor_ref} /> : '—'}</dd>
+                <dd>{result.observed.anchor_ref ? <Digest value={result.observed.anchor_ref} /> : '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.slotPayer')}</dt>
                 <dd>
-                  {result.observed.anchor_slot ?? '—'} ·{' '}
+                  {result.observed.anchor_slot ?? '–'} ·{' '}
                   <span className="mono">
-                    {result.observed.anchor_payer ? `${result.observed.anchor_payer.slice(0, 8)}…` : '—'}
+                    {result.observed.anchor_payer ? `${result.observed.anchor_payer.slice(0, 8)}…` : '–'}
                   </span>
                 </dd>
               </div>
               <div>
                 <dt>{t('result.datasetDigest')}</dt>
-                <dd>{result.observed.dataset_digest ? <Digest value={result.observed.dataset_digest} /> : '—'}</dd>
+                <dd>{result.observed.dataset_digest ? <Digest value={result.observed.dataset_digest} /> : '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.provenance')}</dt>

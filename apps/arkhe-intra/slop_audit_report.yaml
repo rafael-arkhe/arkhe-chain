@@ -1,22 +1,22 @@
 slop_audit:
   target: "apps/arkhe-intra"
-  mode: "ratchet"
-  commit: "68da70ef3"
+  mode: "strict"
+  commit: "3ba5ec03b"
   token_source: "packages/tokens/src/dtcg/*.tokens.json"
   design_spec_hash: "0x111b852d23bd4f59"
-  baseline_commit: "68da70ef3"
+  baseline_commit: "3ba5ec03b"
   g0_tokens_tests_ok: true
-  tell_score_raw: 87 # uncapped; 0 is spotless (strict threshold: 25)
-  tell_score_breakdown: {"dtcg_semantic_refs":0,"dtcg_inventory":0,"app_palette":0,"gradient_text":0,"transition_all":0,"layout_animations":0,"interactive_divs":0,"focus_removed":0,"sparkles":0,"dim_text":0,"em_dashes":22,"arrow_labels":6,"competing_libs":0,"radius_fragmentation":16,"micro_text":19,"off_scale_spacing":24}
+  tell_score_raw: 8 # uncapped; 0 is spotless (strict threshold: 25)
+  tell_score_breakdown: {"dtcg_semantic_refs":0,"dtcg_inventory":0,"app_palette":0,"gradient_text":0,"transition_all":0,"layout_animations":0,"interactive_divs":0,"focus_removed":0,"sparkles":0,"dim_text":0,"em_dashes":2,"arrow_labels":0,"competing_libs":0,"radius_fragmentation":0,"micro_text":3,"off_scale_spacing":3}
   dimensions:
-    tokens: { contracted_hex_count: 61, dtcg_banned_palette_inventory: 0, dtcg_banned_semantic_refs: 0, app_banned_palette_hits: 0, hardcoded: 413, distinct_uncontracted_hex: 133 }
-    typography: { micro_text: 194, dim_text: 0, gradient_text: 0, type_scale_ok: false }
+    tokens: { contracted_hex_count: 61, dtcg_banned_palette_inventory: 0, dtcg_banned_semantic_refs: 0, app_banned_palette_hits: 0, hardcoded: 310, distinct_uncontracted_hex: 71 }
+    typography: { micro_text: 36, dim_text: 0, gradient_text: 0, type_scale_ok: false }
     color: { dtcg_default_palette: false, app_default_palette: false, contrast_failures: 0 }
-    layout: { radius_scales_max: 11, shape_lock_limit: 3, off_scale_spacing: 246, nested_cards: 0 }
+    layout: { radius_scales_max: 2, shape_lock_limit: 3, off_scale_spacing: 36, nested_cards: 0 }
     motion: { transition_all: 0, layout_animations: 0, reduced_motion_ok: true }
     a11y: { p0_violations: 0, interactive_divs: 0, focus_removed: 0 }
     ownership: { dtcg_registry_present: true, dtcg_inventory_hex: [], dtcg_semantic_refs: [] }
-    fragmentation: { competing_libs: 0, sparkles: 0, em_dashes: 11, arrow_labels: 3 }
+    fragmentation: { competing_libs: 0, sparkles: 0, em_dashes: 1, arrow_labels: 0 }
   regressions: 0
-  improvements: 5
-  verdict: "PASS_RATCHET"
+  improvements: 0
+  verdict: "PASS"

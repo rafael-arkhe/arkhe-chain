@@ -518,7 +518,7 @@ export default function FaturamentoPage() {
       void queryClient.invalidateQueries({ queryKey: ['billing'] });
     } else if (statusParam === 'canceled') {
       setCheckoutNotice(
-        'Checkout cancelado. Nenhuma cobrança foi realizada — escolha um plano quando desejar ativar a assinatura.',
+        'Checkout cancelado. Nenhuma cobrança foi realizada – escolha um plano quando desejar ativar a assinatura.',
       );
     }
   }, [queryClient]);

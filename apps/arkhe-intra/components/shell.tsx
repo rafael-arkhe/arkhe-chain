@@ -15,6 +15,7 @@ import {
   Cpu,
   Wrench,
   LogOut,
+  ArrowRight,
   ChevronRight,
   Menu,
   X,
@@ -349,11 +350,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   <p>Cada estado informa o que foi efetivamente verificado.</p>
                   {canAccessRoute('/auditoria', user.data.role) ? (
                     <Link href="/auditoria" onClick={() => setMenuOpen(false)}>
-                      Explorar evidências →
+                      Explorar evidências <ArrowRight size={14} aria-hidden="true" />
                     </Link>
                   ) : (
                     <Link href="/verificar" onClick={() => setMenuOpen(false)}>
-                      Verificar evidências →
+                      Verificar evidências <ArrowRight size={14} aria-hidden="true" />
                     </Link>
                   )}
                 </div>
@@ -399,9 +400,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <strong>Confiança verificável</strong>
               <p>Cada estado informa o que foi efetivamente verificado.</p>
               {canAccessRoute('/auditoria', user.data.role) ? (
-                <Link href="/auditoria">Explorar evidências →</Link>
+                <Link href="/auditoria">Explorar evidências <ArrowRight size={14} aria-hidden="true" /></Link>
               ) : (
-                <Link href="/verificar">Verificar evidências →</Link>
+                <Link href="/verificar">Verificar evidências <ArrowRight size={14} aria-hidden="true" /></Link>
               )}
             </div>
           </aside>

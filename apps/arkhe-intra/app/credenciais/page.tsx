@@ -71,7 +71,7 @@ function formatInviteValidity(row: InvitationRow) {
     return `Utilizado em ${new Date(row.consumedAt).toLocaleDateString('pt-BR')}`;
   }
   if (row.status === 'revoked') {
-    return row.revokedAt ? `Revogado em ${new Date(row.revokedAt).toLocaleDateString('pt-BR')}` : '—';
+    return row.revokedAt ? `Revogado em ${new Date(row.revokedAt).toLocaleDateString('pt-BR')}` : '–';
   }
   if (row.status === 'pending' && row.expiresAt > 0) {
     return `Válido até ${new Date(row.expiresAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
@@ -407,7 +407,7 @@ function CredentialsContent() {
                                     </button>
                                   </div>
                                 ) : (
-                                  <span className="directory-muted">—</span>
+                                  <span className="directory-muted">–</span>
                                 )}
                               </td>
                             </tr>
@@ -766,7 +766,7 @@ function CredentialsContent() {
                                 <td>
                                   {row.reviewedAt
                                     ? new Date(row.reviewedAt).toLocaleString('pt-BR')
-                                    : '—'}
+                                    : '–'}
                                 </td>
                               </tr>
                             ))}

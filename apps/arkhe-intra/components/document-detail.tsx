@@ -280,7 +280,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
               <p>
                 <strong>Ciclo anterior (v{latestArchivedCycle.revision}):</strong> Ajustes solicitados em{' '}
                 {new Date(latestArchivedCycle.rejection.at).toLocaleDateString('pt-BR')} por{' '}
-                {latestArchivedCycle.rejection.actorId} — {latestArchivedCycle.rejection.reason}
+                {latestArchivedCycle.rejection.actorId} · {latestArchivedCycle.rejection.reason}
               </p>
             </div>
           ) : null}

@@ -184,7 +184,7 @@ function inviteStatusLabel(status: InvitationRow['status']): string {
 }
 
 function shortFingerprint(fp: string): string {
-  if (!fp) return '—';
+  if (!fp) return '–';
   if (fp.length <= 20) return `b3:${fp}`;
   return `b3:${fp.slice(0, 12)}…${fp.slice(-4)}`;
 }
@@ -971,7 +971,7 @@ function EquipeContent() {
           onClick={() => setActiveTab('members')}
           onKeyDown={event => handleTabKeyDown(event, 0)}
         >
-          Membros ({counts?.total ?? '—'})
+          Membros ({counts?.total ?? '–'})
         </button>
         <button
           ref={el => {
@@ -1629,7 +1629,7 @@ function EquipeContent() {
                                 Expira em {new Date(inv.expiresAtIso).toLocaleString('pt-BR')}
                               </span>
                             ) : (
-                              '—'
+                              '–'
                             )}
                           </td>
                           <td>
@@ -1678,7 +1678,7 @@ function EquipeContent() {
                                   Reemitir
                                 </button>
                               ) : (
-                                <span className="equipe-member-email">—</span>
+                                <span className="equipe-member-email">–</span>
                               )}
                             </div>
                           </td>
@@ -1904,7 +1904,7 @@ function EquipeContent() {
                             <td>
                               {row.reviewedAt
                                 ? new Date(row.reviewedAt).toLocaleString('pt-BR')
-                                : '—'}
+                                : '–'}
                             </td>
                           </tr>
                         ))}
