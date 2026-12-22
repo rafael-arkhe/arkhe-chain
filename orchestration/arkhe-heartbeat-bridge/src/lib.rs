@@ -27,6 +27,12 @@ use thiserror::Error;
 
 /// Separador de domínio BLAKE3 para derivação determinística do `proofHash` enviado a `SafetyPlane.sol`.
 pub const XCLOCK_PROOF_HASH_DOMAIN: &[u8] = b"ARKHE:XCLOCK:HEARTBEAT_PROOF:v1\0";
+/// Timeout padrão de conexão TCP/TLS para os clientes HTTP/JSON-RPC da ponte de heartbeat.
+pub const DEFAULT_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout padrão total de requisição HTTP/JSON-RPC da ponte de heartbeat.
+pub const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tamanho máximo aceito para respostas HTTP/JSON-RPC da ponte de heartbeat (1 MiB).
+pub const MAX_BRIDGE_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Erros fail-closed da ponte de heartbeat.
 #[derive(Debug, Error)]
@@ -43,6 +49,12 @@ pub enum BridgeError {
     DaemonRejected(String),
     #[error("erro de protocolo: {0}")]
     Protocol(#[from] arkhe_safety_protocol::ProtocolError),
+    #[error("URL de endpoint HTTP inválida: {0}")]
+    InvalidEndpointUrl(String),
+    #[error("redirecionamento HTTP rejeitado (status {0})")]
+    RedirectRejected(u16),
+    #[error("resposta HTTP excede o limite de {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
 }
 
 /// Espelho do `HeartbeatStateResponse` emitido por `xclock-heartbeat-supervisor`.
@@ -131,13 +143,128 @@ pub struct CosmWasmRpcXClockSource {
     contract_address: String,
 }
 
-impl CosmWasmRpcXClockSource {
-    pub fn new(lcd_url: impl Into<String>, contract_address: impl Into<String>) -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            lcd_url: lcd_url.into().trim_end_matches('/').to_string(),
-            contract_address: contract_address.into(),
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
         }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn validate_bridge_url(raw: &str) -> Result<String, BridgeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BridgeError::InvalidEndpointUrl(
+            "URL de endpoint vazia".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| BridgeError::InvalidEndpointUrl(format!("URL inválida: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BridgeError::InvalidEndpointUrl(
+            "URL não pode conter credenciais (userinfo)".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(BridgeError::InvalidEndpointUrl(
+            "URL deve usar https:// ou http:// em loopback".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| BridgeError::InvalidEndpointUrl("URL sem host".into()))?;
+    if is_forbidden_link_local_or_metadata_ip(host) {
+        return Err(BridgeError::InvalidEndpointUrl(
+            "URL aponta para endereço link-local ou metadata bloqueado".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(BridgeError::InvalidEndpointUrl(
+            "URL externa deve usar https://".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_bridge_http_client() -> Result<reqwest::Client, BridgeError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEFAULT_BRIDGE_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_BRIDGE_TIMEOUT)
+        .build()
+        .map_err(|e| BridgeError::XClockQuery(format!("falha ao construir cliente HTTP: {e}")))
+}
+
+async fn read_bridge_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    map_transport: fn(String) -> BridgeError,
+) -> Result<Vec<u8>, BridgeError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(BridgeError::ResponseTooLarge { max_bytes });
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| map_transport(e.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BridgeError::ResponseTooLarge { max_bytes });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+impl CosmWasmRpcXClockSource {
+    pub fn new(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+    ) -> Result<Self, BridgeError> {
+        let lcd_url = validate_bridge_url(&lcd_url.into())?
+            .trim_end_matches('/')
+            .to_string();
+        let client = build_bridge_http_client()?;
+        Ok(Self {
+            client,
+            lcd_url,
+            contract_address: contract_address.into(),
+        })
     }
 }
 
@@ -158,20 +285,24 @@ impl XClockSource for CosmWasmRpcXClockSource {
         let resp = self
             .client
             .get(&url)
-            .timeout(Duration::from_secs(5))
+            .timeout(DEFAULT_BRIDGE_TIMEOUT)
             .send()
             .await
             .map_err(|e| BridgeError::XClockQuery(e.to_string()))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(BridgeError::RedirectRejected(status.as_u16()));
+        }
+        if !status.is_success() {
             return Err(BridgeError::XClockQuery(format!(
-                "HTTP {} ao consultar {url}",
-                resp.status()
+                "HTTP {status} ao consultar {url}"
             )));
         }
-        let parsed: CosmWasmSmartQueryEnvelope = resp
-            .json()
-            .await
-            .map_err(|e| BridgeError::XClockQuery(e.to_string()))?;
+        let body =
+            read_bridge_body_bounded(resp, MAX_BRIDGE_RESPONSE_BYTES, BridgeError::XClockQuery)
+                .await?;
+        let parsed: CosmWasmSmartQueryEnvelope =
+            serde_json::from_slice(&body).map_err(|e| BridgeError::XClockQuery(e.to_string()))?;
         Ok(parsed.data)
     }
 }
@@ -244,13 +375,16 @@ impl EvmRpcSafetyPlaneSink {
         rpc_url: impl Into<String>,
         contract_address: impl Into<String>,
         relayer_address: impl Into<String>,
-    ) -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            rpc_url: rpc_url.into(),
+    ) -> Result<Self, BridgeError> {
+        let rpc_url = validate_bridge_url(&rpc_url.into())?;
+        let client =
+            build_bridge_http_client().map_err(|e| BridgeError::ContractCall(e.to_string()))?;
+        Ok(Self {
+            client,
+            rpc_url,
             contract_address: contract_address.into(),
             relayer_address: relayer_address.into(),
-        }
+        })
     }
 }
 
@@ -277,14 +411,25 @@ impl SafetyPlaneContractSink for EvmRpcSafetyPlaneSink {
         let resp = self
             .client
             .post(&self.rpc_url)
-            .timeout(Duration::from_secs(5))
+            .timeout(DEFAULT_BRIDGE_TIMEOUT)
             .json(&body)
             .send()
             .await
             .map_err(|e| BridgeError::ContractCall(e.to_string()))?;
-        let val: serde_json::Value = resp
-            .json()
-            .await
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(BridgeError::RedirectRejected(status.as_u16()));
+        }
+        if !status.is_success() {
+            return Err(BridgeError::ContractCall(format!(
+                "HTTP {status} ao invocar endpoint RPC {}",
+                self.rpc_url
+            )));
+        }
+        let body_bytes =
+            read_bridge_body_bounded(resp, MAX_BRIDGE_RESPONSE_BYTES, BridgeError::ContractCall)
+                .await?;
+        let val: serde_json::Value = serde_json::from_slice(&body_bytes)
             .map_err(|e| BridgeError::ContractCall(e.to_string()))?;
         if let Some(err) = val.get("error") {
             return Err(BridgeError::ContractCall(err.to_string()));
@@ -655,6 +800,155 @@ mod tests {
             1_700_000_000
         );
         assert_eq!(&data[68..100], &proof);
+    }
+
+    #[tokio::test]
+    async fn rpc_clients_reject_invalid_url_redirects_and_oversized_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Rejeita URLs inseguras (plain HTTP externo, userinfo, link-local/metadata).
+        for bad_url in [
+            "http://lcd.juno.example",
+            "https://user:pass@lcd.juno.example",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:1317",
+            "http://[::ffff:169.254.169.254]:8545",
+        ] {
+            assert!(
+                matches!(
+                    CosmWasmRpcXClockSource::new(bad_url, "juno1contract"),
+                    Err(BridgeError::InvalidEndpointUrl(_))
+                ),
+                "CosmWasmRpcXClockSource deve rejeitar URL insegura: {bad_url}"
+            );
+            assert!(
+                matches!(
+                    EvmRpcSafetyPlaneSink::new(bad_url, "0x1111", "0x2222"),
+                    Err(BridgeError::InvalidEndpointUrl(_))
+                ),
+                "EvmRpcSafetyPlaneSink deve rejeitar URL insegura: {bad_url}"
+            );
+        }
+
+        // 2. Rejeita redirect HTTP 302 em ambos clientes sem seguir.
+        let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let evil_hit = Arc::new(AtomicBool::new(false));
+        let evil_hit_flag = Arc::clone(&evil_hit);
+        let evil_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = evil_listener.accept().await {
+                evil_hit_flag.store(true, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = redirect_listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let xclock =
+            CosmWasmRpcXClockSource::new(format!("http://{redirect_addr}"), "juno1contract")
+                .unwrap();
+        let xclock_err = xclock
+            .fetch_heartbeat_state()
+            .await
+            .expect_err("CosmWasmRpcXClockSource deve rejeitar 302");
+        assert!(
+            matches!(xclock_err, BridgeError::RedirectRejected(302)),
+            "esperado RedirectRejected(302) em xclock, obtido: {xclock_err:?}"
+        );
+
+        let sink =
+            EvmRpcSafetyPlaneSink::new(format!("http://{redirect_addr}"), "0x1111", "0x2222")
+                .unwrap();
+        let sink_err = sink
+            .record_heartbeat(10, 1_700_000_000, [0xAAu8; 32])
+            .await
+            .expect_err("EvmRpcSafetyPlaneSink deve rejeitar 302");
+        assert!(
+            matches!(sink_err, BridgeError::RedirectRejected(302)),
+            "esperado RedirectRejected(302) em sink, obtido: {sink_err:?}"
+        );
+        redirect_task.await.unwrap();
+        evil_task.abort();
+        assert!(
+            !evil_hit.load(Ordering::SeqCst),
+            "Policy::none() não pode seguir redirect"
+        );
+
+        // 3. Rejeita resposta acima de MAX_BRIDGE_RESPONSE_BYTES em ambos clientes.
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = big_listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let oversized_len = MAX_BRIDGE_RESPONSE_BYTES + 64;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let chunk = vec![b' '; 64 * 1024];
+                let mut remaining = oversized_len;
+                while remaining > 0 {
+                    let to_write = remaining.min(chunk.len());
+                    if sock.write_all(&chunk[..to_write]).await.is_err() {
+                        break;
+                    }
+                    remaining -= to_write;
+                }
+            }
+        });
+
+        let xclock_big =
+            CosmWasmRpcXClockSource::new(format!("http://{big_addr}"), "juno1contract").unwrap();
+        let xclock_big_err = xclock_big
+            .fetch_heartbeat_state()
+            .await
+            .expect_err("CosmWasmRpcXClockSource deve rejeitar corpo oversized");
+        assert!(
+            matches!(
+                xclock_big_err,
+                BridgeError::ResponseTooLarge {
+                    max_bytes: MAX_BRIDGE_RESPONSE_BYTES
+                }
+            ),
+            "esperado ResponseTooLarge em xclock, obtido: {xclock_big_err:?}"
+        );
+
+        let sink_big =
+            EvmRpcSafetyPlaneSink::new(format!("http://{big_addr}"), "0x1111", "0x2222").unwrap();
+        let sink_big_err = sink_big
+            .record_heartbeat(11, 1_700_000_001, [0xBBu8; 32])
+            .await
+            .expect_err("EvmRpcSafetyPlaneSink deve rejeitar corpo oversized");
+        assert!(
+            matches!(
+                sink_big_err,
+                BridgeError::ResponseTooLarge {
+                    max_bytes: MAX_BRIDGE_RESPONSE_BYTES
+                }
+            ),
+            "esperado ResponseTooLarge em sink, obtido: {sink_big_err:?}"
+        );
+        let _ = big_task.await;
     }
 
     struct ToggleableXClockSource {

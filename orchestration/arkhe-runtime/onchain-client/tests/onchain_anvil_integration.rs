@@ -5,8 +5,8 @@
 
 use arkhe_onchain_client::{
     encode_address, encode_u64, AgievmContractAddresses, AgievmOnchainClient, EvmAddress,
-    MmrAnchorError, ProofSchemeStatus, SolanaMmrAnchorClient, ARKHE_VERIFY_PROGRAM_ID,
-    MMR_ROOT_SEED,
+    MmrAnchorError, OnchainClientError, ProofSchemeStatus, SolanaMmrAnchorClient,
+    ARKHE_VERIFY_PROGRAM_ID, MAX_RPC_RESPONSE_BYTES, MMR_ROOT_SEED,
 };
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -117,7 +117,8 @@ async fn agievm_onchain_contracts_and_solana_mmr_anchor_e2e_against_anvil() {
             wavs_sgx_tee_verifier: zero_addr,
             proof_scheme_router: zero_addr,
         },
-    );
+    )
+    .expect("bootstrap client");
 
     // Aguarda Anvil aceitar conexões JSON-RPC.
     let mut ready = false;
@@ -204,7 +205,8 @@ async fn agievm_onchain_contracts_and_solana_mmr_anchor_e2e_against_anvil() {
             wavs_sgx_tee_verifier: tee_addr,
             proof_scheme_router: router_addr,
         },
-    );
+    )
+    .expect("client");
 
     let mut receipt_hashes: Vec<[u8; 32]> = Vec::new();
 
@@ -426,4 +428,166 @@ async fn agievm_onchain_contracts_and_solana_mmr_anchor_e2e_against_anvil() {
             proposed: leaf_count - 1
         })
     );
+}
+
+#[tokio::test]
+async fn onchain_clients_reject_metadata_url_redirects_and_oversized_body() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
+
+    let zero_addr = EvmAddress([0u8; 20]);
+    let addrs = AgievmContractAddresses {
+        action_gate: zero_addr,
+        safety_plane: zero_addr,
+        aegis_policy_registry: zero_addr,
+        wavs_sgx_tee_verifier: zero_addr,
+        proof_scheme_router: zero_addr,
+    };
+
+    // 1. Rejeita URLs inseguras (plain HTTP externo, userinfo, link-local/metadata) em ambos clientes.
+    for bad_url in [
+        "http://rpc.example.com",
+        "https://user:pass@rpc.example.com",
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254",
+        "http://[fe80::1]:8545",
+        "http://[::ffff:169.254.169.254]:8545",
+    ] {
+        assert!(
+            matches!(
+                AgievmOnchainClient::new(bad_url, addrs),
+                Err(OnchainClientError::InvalidEndpointUrl(_))
+            ),
+            "AgievmOnchainClient deve rejeitar URL insegura: {bad_url}"
+        );
+        assert!(
+            matches!(
+                SolanaMmrAnchorClient::new(ARKHE_VERIFY_PROGRAM_ID, Some(bad_url.into())),
+                Err(OnchainClientError::InvalidEndpointUrl(_))
+            ),
+            "SolanaMmrAnchorClient deve rejeitar URL insegura: {bad_url}"
+        );
+    }
+
+    // 2. Rejeita redirect HTTP 302 em AgievmOnchainClient e SolanaMmrAnchorClient sem seguir.
+    let evil_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let evil_addr = evil_listener.local_addr().unwrap();
+    let evil_hit = Arc::new(AtomicBool::new(false));
+    let evil_hit_flag = Arc::clone(&evil_hit);
+    let evil_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = evil_listener.accept().await {
+            evil_hit_flag.store(true, Ordering::SeqCst);
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"result\":\"0x1\"}",
+                )
+                .await;
+        }
+    });
+
+    let redirect_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = redirect_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let evm_client = AgievmOnchainClient::new(format!("http://{redirect_addr}"), addrs).unwrap();
+    let evm_redirect_err = evm_client
+        .eth_chain_id()
+        .await
+        .expect_err("AgievmOnchainClient deve rejeitar 302");
+    assert!(
+        matches!(evm_redirect_err, OnchainClientError::RedirectRejected(302)),
+        "esperado RedirectRejected(302) em EVM, obtido: {evm_redirect_err:?}"
+    );
+
+    let sol_client = SolanaMmrAnchorClient::new(
+        ARKHE_VERIFY_PROGRAM_ID,
+        Some(format!("http://{redirect_addr}")),
+    )
+    .unwrap();
+    let sol_redirect_err = sol_client
+        .send_signed_transaction("AAAA")
+        .await
+        .expect_err("SolanaMmrAnchorClient deve rejeitar 302");
+    assert!(
+        matches!(sol_redirect_err, OnchainClientError::RedirectRejected(302)),
+        "esperado RedirectRejected(302) em Solana, obtido: {sol_redirect_err:?}"
+    );
+    redirect_task.await.unwrap();
+    evil_task.abort();
+    assert!(
+        !evil_hit.load(Ordering::SeqCst),
+        "Policy::none() não pode seguir redirect"
+    );
+
+    // 3. Rejeita resposta acima de MAX_RPC_RESPONSE_BYTES em ambos clientes.
+    let big_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let big_addr = big_listener.local_addr().unwrap();
+    let big_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = big_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let oversized_len = MAX_RPC_RESPONSE_BYTES + 64;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = vec![b' '; 64 * 1024];
+            let mut remaining = oversized_len;
+            while remaining > 0 {
+                let to_write = remaining.min(chunk.len());
+                if sock.write_all(&chunk[..to_write]).await.is_err() {
+                    break;
+                }
+                remaining -= to_write;
+            }
+        }
+    });
+
+    let evm_big = AgievmOnchainClient::new(format!("http://{big_addr}"), addrs).unwrap();
+    let evm_big_err = evm_big
+        .eth_chain_id()
+        .await
+        .expect_err("AgievmOnchainClient deve rejeitar resposta oversized");
+    assert!(
+        matches!(
+            evm_big_err,
+            OnchainClientError::ResponseTooLarge {
+                max_bytes: MAX_RPC_RESPONSE_BYTES
+            }
+        ),
+        "esperado ResponseTooLarge em EVM, obtido: {evm_big_err:?}"
+    );
+
+    let sol_big =
+        SolanaMmrAnchorClient::new(ARKHE_VERIFY_PROGRAM_ID, Some(format!("http://{big_addr}")))
+            .unwrap();
+    let sol_big_err = sol_big
+        .send_signed_transaction("AAAA")
+        .await
+        .expect_err("SolanaMmrAnchorClient deve rejeitar resposta oversized");
+    assert!(
+        matches!(
+            sol_big_err,
+            OnchainClientError::ResponseTooLarge {
+                max_bytes: MAX_RPC_RESPONSE_BYTES
+            }
+        ),
+        "esperado ResponseTooLarge em Solana, obtido: {sol_big_err:?}"
+    );
+    let _ = big_task.await;
 }

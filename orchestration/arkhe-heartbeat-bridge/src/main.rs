@@ -152,15 +152,18 @@ async fn run(args: Args) -> Result<(), String> {
     } else {
         None
     };
-    let xclock = Arc::new(CosmWasmRpcXClockSource::new(
-        args.juno_lcd_url,
-        args.xclock_contract,
-    ));
-    let contract = Arc::new(EvmRpcSafetyPlaneSink::new(
-        args.evm_rpc_url,
-        args.safety_plane_contract,
-        args.relayer_address,
-    ));
+    let xclock = Arc::new(
+        CosmWasmRpcXClockSource::new(args.juno_lcd_url, args.xclock_contract)
+            .map_err(|e| format!("falha ao inicializar cliente LCD x/clock: {e}"))?,
+    );
+    let contract = Arc::new(
+        EvmRpcSafetyPlaneSink::new(
+            args.evm_rpc_url,
+            args.safety_plane_contract,
+            args.relayer_address,
+        )
+        .map_err(|e| format!("falha ao inicializar cliente RPC SafetyPlane: {e}"))?,
+    );
     let bridge = HeartbeatBridge::new(
         args.relayer_id,
         signing_key,

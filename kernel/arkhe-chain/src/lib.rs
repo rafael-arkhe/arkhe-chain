@@ -111,7 +111,9 @@ pub use rekor_witness::{
     verify_recorded_witness_rekor_log, verify_recorded_witness_with_root,
     witness_from_rekor_entry_json, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner,
     RekorInclusionWitness, RekorSubmitter, RekorWitnessStore, DEFAULT_REKOR_BASE_URL,
-    DEFAULT_REKOR_ORIGIN,
+    DEFAULT_REKOR_CONNECT_TIMEOUT, DEFAULT_REKOR_ORIGIN, DEFAULT_REKOR_TIMEOUT,
+    MAX_REKOR_RESPONSE_BYTES, REKOR_ERR_CROSS_ORIGIN_LOCATION, REKOR_ERR_INVALID_ENDPOINT_URL,
+    REKOR_ERR_REDIRECT_REJECTED, REKOR_ERR_RESPONSE_TOO_LARGE,
 };
 pub use replay_log::{format_replay, parse_replay, ReplayRecord};
 pub use state::{apply_transfer, ChainState, GENESIS_ACCOUNT, GENESIS_SUPPLY};

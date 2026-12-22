@@ -5,6 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+/// Timeout padrão de conexão TCP/TLS para chamadas JSON-RPC EVM/Solana.
+pub const DEFAULT_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout padrão total para chamadas JSON-RPC EVM/Solana.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tamanho máximo aceito para o corpo JSON-RPC (1 MiB).
+pub const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// ID canônico do programa Anchor `arkhe-verify` na Solana (`arkhe-solana/programs/arkhe-verify/src/lib.rs`).
 pub const ARKHE_VERIFY_PROGRAM_ID: &str = "85bCURXZaXqGuFG6iwAUVnjexm5FwNZwUj9odzUAJwaY";
@@ -112,6 +120,12 @@ pub enum OnchainClientError {
     TransactionReverted(String),
     #[error("validação de ancoragem MMR Solana rejeitada: {0}")]
     MmrAnchor(#[from] MmrAnchorError),
+    #[error("URL de endpoint RPC inválida: {0}")]
+    InvalidEndpointUrl(String),
+    #[error("redirecionamento HTTP rejeitado (status {0})")]
+    RedirectRejected(u16),
+    #[error("resposta HTTP excede o limite de {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
 }
 
 /// Erros fail-closed de validação para atualização de raiz MMR no `arkhe-verify` (Solana),
@@ -168,14 +182,135 @@ struct JsonRpcResponse {
     error: Option<JsonRpcErrorObj>,
 }
 
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn validate_rpc_url(raw: &str) -> Result<String, OnchainClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OnchainClientError::InvalidEndpointUrl(
+            "URL RPC vazia".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| OnchainClientError::InvalidEndpointUrl(format!("URL RPC inválida: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OnchainClientError::InvalidEndpointUrl(
+            "URL RPC não pode conter credenciais (userinfo)".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(OnchainClientError::InvalidEndpointUrl(
+            "URL RPC deve usar https:// ou http:// em loopback".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| OnchainClientError::InvalidEndpointUrl("URL RPC sem host".into()))?;
+    if is_forbidden_link_local_or_metadata_ip(host) {
+        return Err(OnchainClientError::InvalidEndpointUrl(
+            "URL RPC aponta para endereço link-local ou metadata bloqueado".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(OnchainClientError::InvalidEndpointUrl(
+            "URL RPC externa deve usar https://".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_rpc_http_client() -> Result<reqwest::Client, OnchainClientError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEFAULT_RPC_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_RPC_TIMEOUT)
+        .build()
+        .map_err(|e| OnchainClientError::Transport(e.to_string()))
+}
+
+async fn read_rpc_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, OnchainClientError> {
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(OnchainClientError::RedirectRejected(status.as_u16()));
+    }
+    if !status.is_success() {
+        return Err(OnchainClientError::Transport(format!(
+            "HTTP {status} ao consultar endpoint JSON-RPC"
+        )));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(OnchainClientError::ResponseTooLarge { max_bytes });
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| OnchainClientError::InvalidResponse(e.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(OnchainClientError::ResponseTooLarge { max_bytes });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl AgievmOnchainClient {
     /// Cria um cliente apontando para um endpoint JSON-RPC EVM (ex.: Anvil ou Arbitrum).
-    pub fn new(rpc_url: impl Into<String>, addresses: AgievmContractAddresses) -> Self {
-        Self {
-            rpc_url: rpc_url.into(),
-            http: reqwest::Client::new(),
+    pub fn new(
+        rpc_url: impl Into<String>,
+        addresses: AgievmContractAddresses,
+    ) -> Result<Self, OnchainClientError> {
+        let rpc_url = validate_rpc_url(&rpc_url.into())?;
+        let http = build_rpc_http_client()?;
+        Ok(Self {
+            rpc_url,
+            http,
             addresses,
-        }
+        })
     }
 
     /// Retorna os endereços dos contratos AGIEVM configurados.
@@ -202,9 +337,8 @@ impl AgievmOnchainClient {
             .send()
             .await
             .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
-        let parsed: JsonRpcResponse = resp
-            .json()
-            .await
+        let body = read_rpc_body_bounded(resp, MAX_RPC_RESPONSE_BYTES).await?;
+        let parsed: JsonRpcResponse = serde_json::from_slice(&body)
             .map_err(|e| OnchainClientError::InvalidResponse(e.to_string()))?;
         if let Some(err) = parsed.error {
             return Err(OnchainClientError::RpcError {
@@ -671,17 +805,26 @@ pub struct SolanaMmrAnchorClient {
 impl Default for SolanaMmrAnchorClient {
     fn default() -> Self {
         Self::new(ARKHE_VERIFY_PROGRAM_ID, None)
+            .expect("SolanaMmrAnchorClient padrão sem rpc_url deve inicializar")
     }
 }
 
 impl SolanaMmrAnchorClient {
     /// Cria um cliente de ancoragem MMR para `arkhe-verify`.
-    pub fn new(program_id: impl Into<String>, rpc_url: Option<String>) -> Self {
-        Self {
+    pub fn new(
+        program_id: impl Into<String>,
+        rpc_url: Option<String>,
+    ) -> Result<Self, OnchainClientError> {
+        let validated_url = match rpc_url {
+            Some(url) => Some(validate_rpc_url(&url)?),
+            None => None,
+        };
+        let http = build_rpc_http_client()?;
+        Ok(Self {
             program_id: program_id.into(),
-            rpc_url,
-            http: reqwest::Client::new(),
-        }
+            rpc_url: validated_url,
+            http,
+        })
     }
 
     /// Calcula o discriminador Anchor de 8 bytes `sha256("global:update_mmr_root")[..8]`.
@@ -803,9 +946,8 @@ impl SolanaMmrAnchorClient {
             .send()
             .await
             .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
-        let parsed: JsonRpcResponse = resp
-            .json()
-            .await
+        let body = read_rpc_body_bounded(resp, MAX_RPC_RESPONSE_BYTES).await?;
+        let parsed: JsonRpcResponse = serde_json::from_slice(&body)
             .map_err(|e| OnchainClientError::InvalidResponse(e.to_string()))?;
         if let Some(err) = parsed.error {
             return Err(OnchainClientError::RpcError {

@@ -28,7 +28,15 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
+use std::time::Duration;
 use uuid::Uuid;
+
+/// Timeout padrão de conexão TCP/TLS ao `arkhe-anchor-gateway`.
+pub const DEFAULT_GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout padrão total de requisição ao `arkhe-anchor-gateway`.
+pub const DEFAULT_GATEWAY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tamanho máximo aceito para o corpo JSON retornado pelo `arkhe-anchor-gateway` (1 MiB).
+pub const MAX_GATEWAY_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Resultado de uma inserção incremental O(log N) de folha no MMR de um tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,27 +512,120 @@ pub struct HttpRitualAnchorGateway {
     client: reqwest::Client,
 }
 
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn validate_gateway_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidEndpointUrl("gateway url empty".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| Error::InvalidEndpointUrl(format!("invalid gateway url: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url must not contain userinfo".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url must use https or loopback http".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Error::InvalidEndpointUrl("gateway url missing host".into()))?;
+    if is_forbidden_link_local_or_metadata_ip(host) {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url targets forbidden link-local or metadata address".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url must use https or loopback".into(),
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+async fn read_gateway_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(Error::ResponseTooLarge { max_bytes });
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| Error::Rejected("invalid anchor gateway response"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::ResponseTooLarge { max_bytes });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl HttpRitualAnchorGateway {
     pub fn new(base_url: impl Into<String>, bearer_token: impl Into<String>) -> Result<Self> {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let base_url = validate_gateway_url(&base_url.into())?;
         let bearer_token = bearer_token.into();
-        require(!base_url.is_empty(), "gateway url empty")?;
         require(
             !bearer_token.trim().is_empty(),
             "gateway bearer token empty",
         )?;
-        let is_https = base_url.starts_with("https://");
-        let is_loopback_http = base_url.starts_with("http://127.0.0.1:")
-            || base_url.starts_with("http://localhost:")
-            || base_url.starts_with("http://[::1]:");
-        require(
-            is_https || is_loopback_http,
-            "gateway url must use https or loopback",
-        )?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_GATEWAY_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_GATEWAY_TIMEOUT)
+            .build()
+            .map_err(|_| Error::Rejected("failed to build anchor gateway http client"))?;
         Ok(Self {
             base_url,
             bearer_token,
-            client: reqwest::Client::new(),
+            client,
         })
     }
 }
@@ -551,12 +652,15 @@ impl RitualAnchorGateway for HttpRitualAnchorGateway {
             .send()
             .await
             .map_err(|_| Error::Rejected("anchor gateway request failed"))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(Error::RedirectRejected(status.as_u16()));
+        }
+        if !status.is_success() {
             return Err(Error::Rejected("anchor gateway rejected request"));
         }
-        let body: GatewayCosignResponsePayload = resp
-            .json()
-            .await
+        let body_bytes = read_gateway_body_bounded(resp, MAX_GATEWAY_RESPONSE_BYTES).await?;
+        let body: GatewayCosignResponsePayload = serde_json::from_slice(&body_bytes)
             .map_err(|_| Error::Rejected("invalid anchor gateway response"))?;
         let (timestamp_proof, gen_time) = match body.timestamp_proof {
             AnchorTimestampProof::Rfc3161Cms {
@@ -1056,6 +1160,122 @@ mod tests {
         assert!(HttpRitualAnchorGateway::new("http://gw.example:8080", "tok").is_err());
         assert!(HttpRitualAnchorGateway::new("https://gw.example", "tok").is_ok());
         assert!(HttpRitualAnchorGateway::new("http://127.0.0.1:8080", "tok").is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_ritual_anchor_gateway_rejects_redirect_and_oversized_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        // 1. Rejeita URLs com userinfo ou endereços link-local/metadata.
+        for bad_url in [
+            "https://user:pass@gw.example",
+            "https://169.254.169.254",
+            "http://169.254.169.254:8080",
+            "http://[fe80::1]:8080",
+            "http://[::ffff:169.254.169.254]:8080",
+        ] {
+            assert!(
+                matches!(
+                    HttpRitualAnchorGateway::new(bad_url, "tok"),
+                    Err(Error::InvalidEndpointUrl(_))
+                ),
+                "deve rejeitar URL de gateway insegura: {bad_url}"
+            );
+        }
+
+        // 2. Rejeita redirect HTTP 302 sem seguir para servidor externo.
+        let evil_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        evil_listener.set_nonblocking(true).unwrap();
+        let evil_hit = Arc::new(AtomicBool::new(false));
+        let evil_hit_flag = Arc::clone(&evil_hit);
+        let evil_done = Arc::new(AtomicBool::new(false));
+        let evil_done_flag = Arc::clone(&evil_done);
+        let evil_thread = std::thread::spawn(move || {
+            while !evil_done_flag.load(Ordering::SeqCst) {
+                if let Ok((mut sock, _)) = evil_listener.accept() {
+                    evil_hit_flag.store(true, Ordering::SeqCst);
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut sock, _) = redirect_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let gw = HttpRitualAnchorGateway::new(format!("http://{redirect_addr}"), "tok").unwrap();
+        let redirect_err = gw
+            .timestamp_and_cosign([0x11u8; 32], [0x22u8; 32], WITNESS_SIG_DOMAIN)
+            .await
+            .expect_err("redirect 302 deve falhar fechado");
+        redirect_thread.join().unwrap();
+        evil_done.store(true, Ordering::SeqCst);
+        evil_thread.join().unwrap();
+        assert!(
+            matches!(redirect_err, Error::RedirectRejected(302)),
+            "esperado RedirectRejected(302), obtido: {redirect_err:?}"
+        );
+        assert!(
+            !evil_hit.load(Ordering::SeqCst),
+            "Policy::none() não pode seguir redirect"
+        );
+
+        // 3. Rejeita corpo acima de MAX_GATEWAY_RESPONSE_BYTES.
+        let big_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_thread = std::thread::spawn(move || {
+            let (mut sock, _) = big_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let oversized_len = MAX_GATEWAY_RESPONSE_BYTES + 64;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let chunk = vec![b' '; 64 * 1024];
+            let mut remaining = oversized_len;
+            while remaining > 0 {
+                let to_write = remaining.min(chunk.len());
+                if sock.write_all(&chunk[..to_write]).is_err() {
+                    break;
+                }
+                remaining -= to_write;
+            }
+        });
+
+        let big_gw = HttpRitualAnchorGateway::new(format!("http://{big_addr}"), "tok").unwrap();
+        let big_err = big_gw
+            .timestamp_and_cosign([0x33u8; 32], [0x44u8; 32], WITNESS_SIG_DOMAIN)
+            .await
+            .expect_err("resposta acima de MAX_GATEWAY_RESPONSE_BYTES deve falhar fechado");
+        let _ = big_thread.join();
+        assert!(
+            matches!(
+                big_err,
+                Error::ResponseTooLarge {
+                    max_bytes: MAX_GATEWAY_RESPONSE_BYTES
+                }
+            ),
+            "esperado ResponseTooLarge, obtido: {big_err:?}"
+        );
     }
 
     #[test]
