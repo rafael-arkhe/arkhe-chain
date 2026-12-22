@@ -186,12 +186,14 @@ async fn run(args: Args) -> Result<()> {
         None
     };
 
-    let xclock = Arc::new(CosmWasmXClockObserver::new(juno_lcd_url, xclock_contract));
-    let evm = Arc::new(EvmJsonRpcSafetyPlaneClient::new(
-        evm_rpc_url,
-        safety_plane_contract,
-        relayer_address,
-    ));
+    let xclock = Arc::new(
+        CosmWasmXClockObserver::new(juno_lcd_url, xclock_contract)
+            .context("falha ao inicializar cliente HTTP do xclock-heartbeat-supervisor")?,
+    );
+    let evm = Arc::new(
+        EvmJsonRpcSafetyPlaneClient::new(evm_rpc_url, safety_plane_contract, relayer_address)
+            .context("falha ao inicializar cliente HTTP do SafetyPlane.sol")?,
+    );
     let bus = SharedMemoryLeaseBus::new(lease_path);
     let config = LeaseDistributorConfig {
         lease_ttl_secs: args.ttl_secs,

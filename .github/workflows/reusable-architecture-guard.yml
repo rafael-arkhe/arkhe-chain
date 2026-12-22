@@ -11,6 +11,10 @@ on:
         description: "Commit SHA de 40 caracteres de rafael-arkhe/arkhe-chain para o registro e o validador"
         type: string
         default: ""
+      prereg_base_ref:
+        description: "Referência base Git opcional (SHA/branch) para validar integridade de protocolos pré-registrados contra HEAD"
+        type: string
+        default: ""
 
 concurrency:
   group: reusable-architecture-guard-${{ github.workflow }}-${{ github.ref }}
@@ -111,10 +115,11 @@ jobs:
           rm -f "${RUNNER_TEMP}/hermetic-bin/solc.download"
           echo "${RUNNER_TEMP}/hermetic-bin" >> "$GITHUB_PATH"
 
-      - name: Verificar registro arquitetural, Foundry e AST Solidity (fail-closed, offline)
+      - name: Verificar registro arquitetural, Foundry, AST Solidity e integridade de pré-registro (fail-closed, offline)
         env:
           USE_LOCAL: ${{ steps.gov.outputs.use_local }}
           TARGET_REPO: ${{ inputs.repo || github.repository }}
+          PREREG_BASE_REF: ${{ inputs.prereg_base_ref || github.event.pull_request.base.sha }}
           ARKHE_HERMETIC_NO_NETWORK: "1"
           CARGO_NET_OFFLINE: "true"
           PIP_NO_INDEX: "1"
@@ -133,13 +138,19 @@ jobs:
             TOOL_ROOT=".architecture-registry-guard"
           fi
 
+          prereg_args=(--check-prereg-integrity)
+          if [[ -n "$PREREG_BASE_REF" ]]; then
+            prereg_args+=( "$PREREG_BASE_REF" )
+          fi
+
           python3 "${TOOL_ROOT}/scripts/check_architecture_registry.py" \
             --repo-root "." \
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
             --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
             --solc-bin "${RUNNER_TEMP}/hermetic-bin/solc" \
-            --require-solc
+            --require-solc \
+            "${prereg_args[@]}"
 
       - name: Verificar paridade do manifesto constitucional (18 invariantes, offline)
         if: steps.gov.outputs.use_local == 'true'

@@ -124,4 +124,58 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect(proxyErr.message).not.toContain('<h1>');
     expect(proxyErr.message).not.toContain('SyntaxError');
   });
+
+  it('preserves structured JSON error detail on non-OK proxy mutation', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'RPC indisponível (HTTP 503).' }), {
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new SolanaWeb3Service();
+
+    let caught: unknown = null;
+    try {
+      await service.callRpc('requestAirdrop', ['pubkey', 1000]);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(caught).toBeInstanceOf(SolanaProxyError);
+    expect((caught as SolanaProxyError).code).toBe('HTTP_ERROR');
+    expect((caught as SolanaProxyError).status).toBe(502);
+    expect((caught as Error).message).toContain('RPC indisponível (HTTP 503).');
+  });
+
+  it('rejects non-JSON HTML proxy read response without SyntaxError', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html><body>Gateway Fallback</body></html>', {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'Content-Type': 'text/html' }
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new SolanaWeb3Service();
+
+    let caught: unknown = null;
+    try {
+      await service.callRpc('getSlot', []);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(caught).toBeInstanceOf(SolanaProxyError);
+    expect(caught).not.toBeInstanceOf(SyntaxError);
+    expect((caught as SolanaProxyError).code).toBe('NON_JSON_RESPONSE');
+    expect((caught as SolanaProxyError).status).toBe(200);
+    expect((caught as Error).message).toContain('resposta não-JSON');
+  });
 });

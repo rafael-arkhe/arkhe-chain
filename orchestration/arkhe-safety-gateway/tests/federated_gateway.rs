@@ -1903,11 +1903,14 @@ async fn test_gateway_dispatches_l7_hold_and_recovery_via_safety_plane_client() 
     });
 
     // 2. Instancia EvmJsonRpcSafetyPlaneClient + HeartbeatRelayer e executa as 4 operações L7.
-    let evm_client = Arc::new(EvmJsonRpcSafetyPlaneClient::new(
-        format!("http://{rpc_addr}"),
-        "0x1111111111111111111111111111111111111111",
-        "0x2222222222222222222222222222222222222222",
-    ));
+    let evm_client = Arc::new(
+        EvmJsonRpcSafetyPlaneClient::new(
+            format!("http://{rpc_addr}"),
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        )
+        .expect("construir cliente SafetyPlane"),
+    );
     let dir = unique_dir("l7-dispatch");
     let daemon_client =
         SafetyDaemonClient::new(dir.join("unused.sock"), Duration::from_millis(200));

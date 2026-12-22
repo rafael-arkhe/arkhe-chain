@@ -4647,11 +4647,14 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
         hardware_profile_hash: hw_profile,
         token_ttl_secs: 600,
     };
-    let publisher = Arc::new(EvmJsonRpcSeamS7AuthorityPublisher::new(
-        rpc_url.clone(),
-        "0x0000000000000000000000000000000000000057",
-        "0x00000000000000000000000000000000000000aa",
-    ));
+    let publisher = Arc::new(
+        EvmJsonRpcSeamS7AuthorityPublisher::new(
+            rpc_url.clone(),
+            "0x0000000000000000000000000000000000000057",
+            "0x00000000000000000000000000000000000000aa",
+        )
+        .expect("construir publicador SeamS7"),
+    );
     let audit_sink_ok = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_ok.clone()).unwrap());
     let coordinator = FederationCoordinator::try_new(cfg.clone())
         .unwrap()
