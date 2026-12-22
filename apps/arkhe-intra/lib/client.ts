@@ -158,6 +158,13 @@ export function buildInviteRegistrationLink(origin: string, token: string): stri
   return `${normalizedOrigin}/registro#token=${encodeURIComponent(normalizedToken)}`;
 }
 
+export function buildRecoveryLink(origin: string, token: string): string {
+  const normalizedToken = token.trim();
+  if (!normalizedToken) return '';
+  const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+  return `${normalizedOrigin}/recuperar#token=${encodeURIComponent(normalizedToken)}`;
+}
+
 export function extractInviteTokenFromHash(hash: string | null | undefined): string | null {
   if (!hash) return null;
   const trimmed = hash.startsWith('#') ? hash.slice(1) : hash;
