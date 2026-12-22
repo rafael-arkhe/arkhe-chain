@@ -580,6 +580,23 @@ impl SafetyPlane33Dof {
         for i in 0..DOF_COUNT {
             let cmd = commands[i];
             let lim = self.joint_limits[i];
+            if stage == WatchdogStage::Nominal
+                && cmd.torque_nm == 0.0
+                && cmd.velocity_radps == 0.0
+                && cmd.position_rad == 0.0
+                && lim.min_position_rad <= 0.0
+                && lim.max_position_rad >= 0.0
+            {
+                out[i] = ClampedJointCommand {
+                    joint_index: i as u8,
+                    torque_nm: 0.0,
+                    velocity_radps: 0.0,
+                    position_rad: 0.0,
+                    was_clamped: false,
+                    stage,
+                };
+                continue;
+            }
             let (t, v, p) = clamp_values(
                 lim,
                 stage,

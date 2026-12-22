@@ -19,8 +19,9 @@ pub const RT_FRAME_SHM_MAGIC: &[u8; 8] = b"ARKHRT01";
 /// Versão canônica do layout binário do ring-buffer `RtFrameShm`.
 pub const RT_FRAME_SHM_VERSION: u32 = 1;
 
-/// Número fixo de slots no ring-buffer lock-free (potência de 2 para indexação O(1) por máscara).
-pub const RT_FRAME_SHM_SLOT_COUNT: usize = 128;
+/// Número fixo de slots no ring-buffer lock-free (potência de 2 para indexação O(1) por máscara,
+/// alinhado ao limite padrão de `16_384` entradas pendentes de checkpoint).
+pub const RT_FRAME_SHM_SLOT_COUNT: usize = 16_384;
 
 /// Número de palavras `u64` por slot de payload (`20 * 8 = 160` bytes, alinhado a `DurableNonceEntry`).
 pub const RT_FRAME_PAYLOAD_WORDS: usize = 20;
@@ -223,21 +224,26 @@ fn read_header_at(
 pub struct RtFrameShm {
     pub(crate) path: Option<PathBuf>,
     pub(crate) backing_file: Option<File>,
-    pub(crate) slots: Box<[RtFrameSlot; RT_FRAME_SHM_SLOT_COUNT]>,
+    pub(crate) slots: Box<[RtFrameSlot]>,
     pub(crate) producer_ticket: AtomicU64,
     pub(crate) consumer_ticket: AtomicU64,
     pub(crate) completed_ticket: AtomicU64,
 }
 
 impl RtFrameShm {
+    fn alloc_slots() -> Box<[RtFrameSlot]> {
+        (0..RT_FRAME_SHM_SLOT_COUNT)
+            .map(|idx| RtFrameSlot::new_empty(idx as u64))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+
     /// Cria uma instância em memória de `RtFrameShm` (sem arquivo de respaldo em disco).
     pub fn new_in_memory() -> Self {
         Self {
             path: None,
             backing_file: None,
-            slots: Box::new(std::array::from_fn(|idx| {
-                RtFrameSlot::new_empty(idx as u64)
-            })),
+            slots: Self::alloc_slots(),
             producer_ticket: AtomicU64::new(0),
             consumer_ticket: AtomicU64::new(0),
             completed_ticket: AtomicU64::new(0),
@@ -297,13 +303,17 @@ impl RtFrameShm {
         Ok(Self {
             path: Some(path),
             backing_file: Some(file),
-            slots: Box::new(std::array::from_fn(|idx| {
-                RtFrameSlot::new_empty(idx as u64)
-            })),
+            slots: Self::alloc_slots(),
             producer_ticket: AtomicU64::new(0),
             consumer_ticket: AtomicU64::new(0),
             completed_ticket: AtomicU64::new(0),
         })
+    }
+
+    /// Retorna `true` se houver quadros produzidos ainda não drenados pelo consumidor.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.producer_ticket.load(Ordering::Acquire) > self.consumer_ticket.load(Ordering::Acquire)
     }
 
     /// Retorna o caminho do arquivo SHM de respaldo, quando configurado.
