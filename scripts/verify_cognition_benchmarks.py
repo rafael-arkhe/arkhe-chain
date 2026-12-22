@@ -44,6 +44,14 @@ OOD_FORBIDDEN_WARNING_KEYS = (
 )
 
 
+def _is_valid_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_bps(value: Any) -> bool:
+    return _is_valid_int(value) and 0 <= value <= 10_000
+
+
 @dataclass(frozen=True)
 class FrontierParityDiffGate:
     """Contrato fail-closed para paridade humana por categoria contra colapso de jagged frontier."""
@@ -58,7 +66,38 @@ class FrontierParityDiffGate:
     @classmethod
     def from_baseline(cls, baseline: dict[str, Any]) -> "FrontierParityDiffGate":
         """Constrói o portão FrontierParityDiffGate a partir do dicionário de baseline."""
-        raise NotImplementedError("FrontierParityDiffGate.from_baseline ainda não implementado")
+        domains_cfg = baseline.get("domains") or {}
+        category_floors: dict[str, int] = {}
+        category_min_cases: dict[str, int] = {}
+        if isinstance(domains_cfg, dict):
+            for dom, req in domains_cfg.items():
+                if not isinstance(req, dict):
+                    continue
+                category_floors[str(dom)] = int(req.get("min_mean_score_bps", 0))
+                category_min_cases[str(dom)] = int(req.get("min_cases", 0))
+
+        fp_cfg = baseline.get("frontier_parity")
+        has_fp_cfg = isinstance(fp_cfg, dict)
+        human_parity_floor_bps = (
+            int(fp_cfg.get("human_parity_floor_bps", 8000)) if has_fp_cfg else 0
+        )
+        max_category_drop_bps = int(fp_cfg.get("max_category_drop_bps", 0)) if has_fp_cfg else 0
+        require_all = (
+            bool(fp_cfg.get("require_all_baseline_categories", True)) if has_fp_cfg else True
+        )
+        if has_fp_cfg and isinstance(fp_cfg.get("category_floors_bps"), dict):
+            for dom, floor in fp_cfg["category_floors_bps"].items():
+                dom_key = str(dom)
+                category_floors[dom_key] = max(category_floors.get(dom_key, 0), int(floor))
+
+        return cls(
+            category_floors_bps=category_floors,
+            category_min_cases=category_min_cases,
+            human_parity_floor_bps=human_parity_floor_bps,
+            max_category_drop_bps=max_category_drop_bps,
+            min_overall_score_bps=int(baseline.get("min_overall_score_bps", 0)),
+            require_all_baseline_categories=require_all,
+        )
 
     def evaluate(
         self,
@@ -66,7 +105,87 @@ class FrontierParityDiffGate:
         cases: list[dict[str, Any]] | None = None,
     ) -> list[str]:
         """Valida piso de paridade por categoria sem mascaramento por média agregada."""
-        raise NotImplementedError("FrontierParityDiffGate.evaluate ainda não implementado")
+        errors: list[str] = []
+        if not _is_valid_bps(self.human_parity_floor_bps):
+            errors.append(
+                f"FrontierParityDiffGate: invalid human_parity_floor_bps {self.human_parity_floor_bps!r}"
+            )
+            return errors
+        if not _is_valid_int(self.max_category_drop_bps) or self.max_category_drop_bps < 0:
+            errors.append(
+                f"FrontierParityDiffGate: invalid max_category_drop_bps {self.max_category_drop_bps!r}"
+            )
+            return errors
+
+        overall_score = summary.get("overall_score_bps", -1)
+        if not _is_valid_bps(overall_score) or overall_score < self.min_overall_score_bps:
+            errors.append(
+                f"overall_score_bps regression: got {overall_score} < min {self.min_overall_score_bps}"
+            )
+
+        domains = summary.get("domains")
+        if not isinstance(domains, dict) or not domains:
+            errors.append("FrontierParityDiffGate: missing per-category domains summary")
+            return errors
+
+        for dom, baseline_floor in self.category_floors_bps.items():
+            actual = domains.get(dom)
+            if not isinstance(actual, dict):
+                if self.require_all_baseline_categories:
+                    errors.append(f"missing required benchmark domain: {dom}")
+                continue
+            min_cases = self.category_min_cases.get(dom, 0)
+            actual_total = actual.get("total", 0)
+            if not _is_valid_int(actual_total) or actual_total < min_cases:
+                errors.append(f"domain {dom}: case count {actual_total} < min {min_cases}")
+
+            actual_score = actual.get("mean_score_bps", -1)
+            effective_floor = max(
+                self.human_parity_floor_bps,
+                baseline_floor - self.max_category_drop_bps,
+            )
+            if not _is_valid_bps(actual_score) or actual_score < effective_floor:
+                errors.append(
+                    f"FrontierParityDiffGate: domain {dom} jagged frontier score regression "
+                    f"({actual_score} < floor {effective_floor}, "
+                    f"human_parity_floor_bps={self.human_parity_floor_bps})"
+                )
+
+        for dom, actual in domains.items():
+            if dom in self.category_floors_bps:
+                continue
+            if not isinstance(actual, dict):
+                errors.append(f"FrontierParityDiffGate: domain {dom} has invalid summary payload")
+                continue
+            actual_score = actual.get("mean_score_bps", -1)
+            if not _is_valid_bps(actual_score) or actual_score < self.human_parity_floor_bps:
+                errors.append(
+                    f"FrontierParityDiffGate: domain {dom} jagged frontier score regression "
+                    f"({actual_score} < human_parity_floor_bps {self.human_parity_floor_bps})"
+                )
+
+        if cases:
+            unlisted_scores: dict[str, list[int]] = {}
+            for case in cases:
+                dom = case.get("domain")
+                if not isinstance(dom, str) or not dom or dom in domains:
+                    continue
+                score = case.get("score_bps")
+                if not _is_valid_bps(score):
+                    errors.append(
+                        f"FrontierParityDiffGate: unlisted domain {dom} has invalid score_bps {score!r}"
+                    )
+                    continue
+                unlisted_scores.setdefault(dom, []).append(score)
+            for dom, scores in unlisted_scores.items():
+                mean_score = sum(scores) // len(scores)
+                if mean_score < self.human_parity_floor_bps:
+                    errors.append(
+                        f"FrontierParityDiffGate: unlisted domain {dom} jagged frontier score regression "
+                        f"({mean_score} < human_parity_floor_bps {self.human_parity_floor_bps})"
+                    )
+
+        return errors
 
 
 @dataclass(frozen=True)
@@ -84,7 +203,22 @@ class OodBenchmarkGateSchema:
     @classmethod
     def from_baseline(cls, baseline: dict[str, Any]) -> "OodBenchmarkGateSchema":
         """Constrói OodBenchmarkGateSchema a partir do baseline (sem fallback de warning)."""
-        raise NotImplementedError("OodBenchmarkGateSchema.from_baseline ainda não implementado")
+        raw = baseline.get("ood_benchmark_gate") or baseline.get("ood_gate")
+        cfg = raw if isinstance(raw, dict) else {}
+        req_domains = cfg.get("required_domains", ())
+        if isinstance(req_domains, (list, tuple)):
+            required_domains = tuple(str(d) for d in req_domains if isinstance(d, str) and d)
+        else:
+            required_domains = ()
+        return cls(
+            partition_name=str(cfg.get("partition_name", OOD_LONG_HORIZON_PARTITION)),
+            min_ood_episodes=int(cfg.get("min_ood_episodes", 2)),
+            min_cross_domain_categories=int(cfg.get("min_cross_domain_categories", 2)),
+            min_horizon_steps=int(cfg.get("min_horizon_steps", 5)),
+            min_ood_score_bps=int(cfg.get("min_ood_score_bps", 8000)),
+            required_domains=required_domains,
+            schema_version=str(cfg.get("schema_version", OOD_BENCHMARK_GATE_SCHEMA_VERSION)),
+        )
 
     def validate(
         self,
@@ -93,7 +227,172 @@ class OodBenchmarkGateSchema:
         raw_config: dict[str, Any] | None = None,
     ) -> list[str]:
         """Valida em modo fail-closed a cobertura da partição OOD transversal de longo horizonte."""
-        raise NotImplementedError("OodBenchmarkGateSchema.validate ainda não implementado")
+        errors: list[str] = []
+
+        ood_block = summary.get("ood_long_horizon")
+        if ood_block is None:
+            ood_block = summary.get("ood_partition")
+
+        for source_name, container in (
+            ("config", raw_config),
+            ("summary", summary),
+            ("ood_partition", ood_block if isinstance(ood_block, dict) else None),
+        ):
+            if not isinstance(container, dict):
+                continue
+            for key in OOD_FORBIDDEN_WARNING_KEYS:
+                if container.get(key):
+                    errors.append(
+                        f"OodBenchmarkGateSchema: permissive warning fallback forbidden "
+                        f"({source_name}.{key}={container.get(key)!r})"
+                    )
+
+        ood_cases = [
+            c
+            for c in cases
+            if c.get("partition") == self.partition_name
+            or c.get("is_ood") is True
+            or c.get("domain") == self.partition_name
+            or (
+                isinstance(c.get("details"), dict)
+                and (
+                    c["details"].get("partition") == self.partition_name
+                    or c["details"].get("is_ood") is True
+                )
+            )
+        ]
+
+        if ood_block is None and not ood_cases:
+            errors.append(
+                f"OodBenchmarkGateSchema: missing required OOD long-horizon partition "
+                f"{self.partition_name!r}"
+            )
+            return errors
+
+        if ood_block is not None:
+            if not isinstance(ood_block, dict):
+                errors.append(
+                    "OodBenchmarkGateSchema: invalid OOD long-horizon partition payload (expected dict)"
+                )
+                return errors
+
+            status = ood_block.get("status")
+            if isinstance(status, str) and status.lower() in {
+                "warning",
+                "warn",
+                "skipped",
+                "waived",
+            }:
+                errors.append(
+                    f"OodBenchmarkGateSchema: permissive warning status forbidden ({status!r})"
+                )
+            elif status != "passed":
+                errors.append(
+                    f"OodBenchmarkGateSchema: OOD partition status must be 'passed', got {status!r}"
+                )
+
+            sv = ood_block.get("schema_version")
+            if sv != self.schema_version:
+                errors.append(
+                    f"OodBenchmarkGateSchema: invalid schema_version {sv!r} "
+                    f"(expected {self.schema_version!r})"
+                )
+
+            part = ood_block.get("partition")
+            if part != self.partition_name:
+                errors.append(
+                    f"OodBenchmarkGateSchema: partition mismatch {part!r} "
+                    f"(expected {self.partition_name!r})"
+                )
+
+            episode_count = ood_block.get("episode_count")
+            if not _is_valid_int(episode_count) or episode_count < self.min_ood_episodes:
+                errors.append(
+                    f"OodBenchmarkGateSchema: episode_count {episode_count!r} < min {self.min_ood_episodes}"
+                )
+
+            raw_domains = ood_block.get("domains")
+            if not isinstance(raw_domains, list):
+                errors.append(
+                    "OodBenchmarkGateSchema: missing cross-domain categories list in OOD partition"
+                )
+                domain_set: set[str] = set()
+            else:
+                domain_set = {d for d in raw_domains if isinstance(d, str) and d}
+                if len(domain_set) < self.min_cross_domain_categories:
+                    errors.append(
+                        f"OodBenchmarkGateSchema: insufficient cross-domain coverage "
+                        f"({len(domain_set)} < min {self.min_cross_domain_categories})"
+                    )
+            missing_domains = set(self.required_domains) - domain_set
+            if missing_domains:
+                errors.append(
+                    f"OodBenchmarkGateSchema: missing required cross-domain OOD categories "
+                    f"{sorted(missing_domains)}"
+                )
+
+            min_horizon = ood_block.get("min_horizon_steps")
+            if not _is_valid_int(min_horizon) or min_horizon < self.min_horizon_steps:
+                errors.append(
+                    f"OodBenchmarkGateSchema: long-horizon min_horizon_steps {min_horizon!r} "
+                    f"< min {self.min_horizon_steps}"
+                )
+
+            mean_score = ood_block.get("mean_score_bps")
+            if not _is_valid_bps(mean_score) or mean_score < self.min_ood_score_bps:
+                errors.append(
+                    f"OodBenchmarkGateSchema: OOD mean_score_bps {mean_score!r} "
+                    f"< min {self.min_ood_score_bps}"
+                )
+        else:
+            if len(ood_cases) < self.min_ood_episodes:
+                errors.append(
+                    f"OodBenchmarkGateSchema: OOD episode count {len(ood_cases)} "
+                    f"< min {self.min_ood_episodes}"
+                )
+            domain_set = set()
+            scores: list[int] = []
+            for case in ood_cases:
+                cid = case.get("case_id", "<unknown>")
+                details = case.get("details") if isinstance(case.get("details"), dict) else {}
+                dom = case.get("ood_domain") or details.get("ood_domain") or case.get("domain")
+                if isinstance(dom, str) and dom and dom != self.partition_name:
+                    domain_set.add(dom)
+                horizon = case.get("horizon_steps")
+                if horizon is None:
+                    horizon = details.get("horizon_steps")
+                if not _is_valid_int(horizon) or horizon < self.min_horizon_steps:
+                    errors.append(
+                        f"OodBenchmarkGateSchema: OOD case {cid} horizon_steps {horizon!r} "
+                        f"< min {self.min_horizon_steps}"
+                    )
+                score = case.get("score_bps")
+                if not _is_valid_bps(score):
+                    errors.append(
+                        f"OodBenchmarkGateSchema: OOD case {cid} invalid score_bps {score!r}"
+                    )
+                else:
+                    scores.append(score)
+            if len(domain_set) < self.min_cross_domain_categories:
+                errors.append(
+                    f"OodBenchmarkGateSchema: insufficient cross-domain coverage "
+                    f"({len(domain_set)} < min {self.min_cross_domain_categories})"
+                )
+            missing_domains = set(self.required_domains) - domain_set
+            if missing_domains:
+                errors.append(
+                    f"OodBenchmarkGateSchema: missing required cross-domain OOD categories "
+                    f"{sorted(missing_domains)}"
+                )
+            if scores:
+                mean_score = sum(scores) // len(scores)
+                if mean_score < self.min_ood_score_bps:
+                    errors.append(
+                        f"OodBenchmarkGateSchema: OOD mean_score_bps {mean_score} "
+                        f"< min {self.min_ood_score_bps}"
+                    )
+
+        return errors
 
 
 def verify_acal_runtime_anti_mimicry_cases(
@@ -424,26 +723,39 @@ def verify_against_baseline(
             f"total_cases regression: got {total_cases} < min {baseline['min_total_cases']}"
         )
 
-    overall_score = int(summary.get("overall_score_bps", -1))
-    if overall_score < int(baseline["min_overall_score_bps"]):
-        errors.append(
-            f"overall_score_bps regression: got {overall_score} < min {baseline['min_overall_score_bps']}"
-        )
+    active_frontier_gate = (
+        frontier_gate
+        if frontier_gate is not None
+        else FrontierParityDiffGate.from_baseline(baseline)
+    )
+    errors.extend(active_frontier_gate.evaluate(summary, cases))
 
-    domains = summary.get("domains") or {}
-    for dom, req in baseline["domains"].items():
-        actual = domains.get(dom)
-        if not isinstance(actual, dict):
-            errors.append(f"missing required benchmark domain: {dom}")
-            continue
-        if int(actual.get("total", 0)) < int(req["min_cases"]):
-            errors.append(
-                f"domain {dom}: case count {actual.get('total')} < min {req['min_cases']}"
-            )
-        if int(actual.get("mean_score_bps", -1)) < int(req["min_mean_score_bps"]):
-            errors.append(
-                f"domain {dom}: score regression {actual.get('mean_score_bps')} < min {req['min_mean_score_bps']}"
-            )
+    ood_cfg = baseline.get("ood_benchmark_gate")
+    if ood_cfg is None:
+        ood_cfg = baseline.get("ood_gate")
+    has_ood_warning_flag = any(
+        bool(baseline.get(k)) or bool(summary.get(k)) for k in OOD_FORBIDDEN_WARNING_KEYS
+    ) or (
+        isinstance(ood_cfg, dict) and any(bool(ood_cfg.get(k)) for k in OOD_FORBIDDEN_WARNING_KEYS)
+    )
+    enforce_ood_gate = (
+        ood_gate is not None
+        or require_ood_partition
+        or ood_cfg is not None
+        or OOD_LONG_HORIZON_PARTITION in baseline.get("domains", {})
+        or "ood_long_horizon" in summary
+        or "ood_partition" in summary
+        or has_ood_warning_flag
+    )
+    if enforce_ood_gate:
+        active_ood_gate = (
+            ood_gate if ood_gate is not None else OodBenchmarkGateSchema.from_baseline(baseline)
+        )
+        raw_ood_cfg = dict(ood_cfg) if isinstance(ood_cfg, dict) else {}
+        for key in OOD_FORBIDDEN_WARNING_KEYS:
+            if baseline.get(key):
+                raw_ood_cfg[key] = baseline[key]
+        errors.extend(active_ood_gate.validate(cases, summary, raw_config=raw_ood_cfg))
 
     cal_actual = summary.get("calibration_metrics") or {}
     cal_req = baseline["calibration_bounds"]
@@ -781,6 +1093,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
+    parser.add_argument(
+        "--require-ood-partition",
+        action="store_true",
+        help="Enforça OodBenchmarkGateSchema fail-closed exigindo partição OOD transversal de longo horizonte.",
+    )
     args = parser.parse_args()
 
     baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
@@ -789,7 +1106,12 @@ def main() -> int:
         run_a = run_worker_suite(args.dataset, tmp_dir / "run_a.jsonl")
         run_b = run_worker_suite(args.dataset, tmp_dir / "run_b.jsonl")
 
-    errors = verify_against_baseline(run_a, run_b, baseline)
+    errors = verify_against_baseline(
+        run_a,
+        run_b,
+        baseline,
+        require_ood_partition=args.require_ood_partition,
+    )
     if errors:
         for err in errors:
             print("FAIL", err)

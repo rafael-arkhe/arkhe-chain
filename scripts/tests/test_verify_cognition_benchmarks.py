@@ -675,6 +675,22 @@ def test_fails_when_ood_long_horizon_partition_missing() -> None:
     warn_errors = bench.verify_against_baseline(no_ood_out, no_ood_out, warn_baseline)
     assert any("warning" in e.lower() and "forbidden" in e.lower() for e in warn_errors)
 
+    warn_status_out = _multi_category_jsonl(
+        domain_scores,
+        overall_score_bps=9500,
+        ood_partition={
+            "schema_version": bench.OOD_BENCHMARK_GATE_SCHEMA_VERSION,
+            "partition": "ood_long_horizon",
+            "episode_count": 0,
+            "domains": [],
+            "min_horizon_steps": 0,
+            "mean_score_bps": 0,
+            "status": "warning",
+        },
+    )
+    warn_status_errors = bench.verify_against_baseline(warn_status_out, warn_status_out, baseline)
+    assert any("warning" in e.lower() and "forbidden" in e.lower() for e in warn_status_errors)
+
     # 4. Partição OOD com horizonte curto ou domínio único (não transversal) falha fechado.
     shallow_ood_out = _multi_category_jsonl(
         domain_scores,
