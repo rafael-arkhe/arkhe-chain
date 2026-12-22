@@ -6,11 +6,13 @@ import { fileURLToPath } from 'node:url';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
+  buildBillingViewQuery,
   buildStripePath,
   computeQuotaBarSegments,
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  parseBillingViewQuery,
   pickNextAlertThreshold,
   resolvePanelState,
   toAlertRowDrafts,
@@ -503,5 +505,159 @@ test('billing UI surface contracts: invoice status filter, ID/period search, CSV
   assert.ok(
     page.includes('Limpar filtros') && page.includes('handleClearInvoiceFilters'),
     'contextual empty state must provide Limpar filtros recovery button',
+  );
+});
+
+test('parseBillingViewQuery normalizes cycle, granularity, status, q, billing and falls back to defaults on invalid values', () => {
+  assert.deepEqual(parseBillingViewQuery(''), {
+    cycle: '',
+    granularity: 'daily',
+    status: 'all',
+    q: '',
+    billing: null,
+  });
+
+  assert.deepEqual(
+    parseBillingViewQuery(
+      new URLSearchParams('cycle=2026-03&granularity=MONTHLY&status=PAID&q=%20in_2026_03%20&billing=SUCCESS'),
+    ),
+    {
+      cycle: '2026-03',
+      granularity: 'monthly',
+      status: 'paid',
+      q: 'in_2026_03',
+      billing: 'success',
+    },
+  );
+
+  // Invalid values must fall back safely to defaults
+  assert.deepEqual(
+    parseBillingViewQuery(
+      '?cycle=2026-13&granularity=yearly&status=unknown&q=%20%20%20&billing=pending',
+      { defaultCycle: '2026-12' },
+    ),
+    {
+      cycle: '2026-12',
+      granularity: 'daily',
+      status: 'all',
+      q: '',
+      billing: null,
+    },
+  );
+
+  // Out-of-window cycle falls back to defaultCycle when allowedCycles is supplied
+  assert.deepEqual(
+    parseBillingViewQuery(new URLSearchParams('cycle=2025-01&billing=canceled'), {
+      defaultCycle: '2026-12',
+      allowedCycles: ['2026-12', '2026-11', '2026-10', '2026-09'],
+    }),
+    {
+      cycle: '2026-12',
+      granularity: 'daily',
+      status: 'all',
+      q: '',
+      billing: 'canceled',
+    },
+  );
+
+  // Allowed cycle is preserved when present in allowedCycles
+  assert.deepEqual(
+    parseBillingViewQuery(new URLSearchParams('cycle=2026-10&status=uncollectible'), {
+      defaultCycle: '2026-12',
+      allowedCycles: ['2026-12', '2026-11', '2026-10', '2026-09'],
+    }),
+    {
+      cycle: '2026-10',
+      granularity: 'daily',
+      status: 'uncollectible',
+      q: '',
+      billing: null,
+    },
+  );
+});
+
+test('buildBillingViewQuery omits defaults and preserves billing=success|canceled until explicit dismissal', () => {
+  // All defaults produce empty query string
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-12', granularity: 'daily', status: 'all', q: '   ' },
+      undefined,
+      { defaultCycle: '2026-12' },
+    ),
+    '',
+  );
+
+  // Non-default filters are serialized cleanly and trimmed
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-10', granularity: 'monthly', status: 'open', q: '  in_123  ' },
+      undefined,
+      { defaultCycle: '2026-12' },
+    ),
+    'cycle=2026-10&granularity=monthly&status=open&q=in_123',
+  );
+
+  // Preserves billing=success|canceled from existingParams while updating filters
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-11', granularity: 'daily', status: 'paid', q: '' },
+      new URLSearchParams('billing=success&status=open&q=old'),
+      { defaultCycle: '2026-12' },
+    ),
+    'billing=success&cycle=2026-11&status=paid',
+  );
+
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-12', granularity: 'daily', status: 'all', q: '' },
+      new URLSearchParams('billing=canceled&utm_source=stripe'),
+      { defaultCycle: '2026-12' },
+    ),
+    'billing=canceled&utm_source=stripe',
+  );
+
+  // Explicit billing: null clears ?billing= while preserving active filters
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-11', granularity: 'monthly', status: 'void', q: '2026', billing: null },
+      new URLSearchParams('billing=success'),
+      { defaultCycle: '2026-12' },
+    ),
+    'cycle=2026-11&granularity=monthly&status=void&q=2026',
+  );
+});
+
+test('billing UI surface contracts: URL query sync via parseBillingViewQuery, buildBillingViewQuery, useSearchParams, router.replace, and Suspense', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(
+    page.includes('parseBillingViewQuery('),
+    '/faturamento must hydrate filters and checkout return banner via parseBillingViewQuery',
+  );
+  assert.ok(
+    page.includes('buildBillingViewQuery('),
+    '/faturamento must serialize filter updates via buildBillingViewQuery',
+  );
+  assert.ok(
+    page.includes('useSearchParams'),
+    '/faturamento must read URL search params via useSearchParams',
+  );
+  assert.ok(
+    page.includes('useRouter') && page.includes('router.replace(') && page.includes('{ scroll: false }'),
+    '/faturamento must update URL via router.replace(..., { scroll: false })',
+  );
+  assert.match(
+    page,
+    /<Suspense\b[^>]*>[\s\S]*?<\/Suspense>/,
+    '/faturamento must wrap useSearchParams consumer in <Suspense>',
+  );
+  assert.equal(
+    page.includes('window.location.search'),
+    false,
+    '/faturamento must not use ad-hoc window.location.search reading',
+  );
+  assert.ok(
+    page.includes('billing: null') && page.includes('Dispensar aviso'),
+    '/faturamento must clear ?billing= only after explicit banner dismissal',
   );
 });
