@@ -218,7 +218,7 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "35e5e14fe7de2e8982242c69bc8015bbb6d064e79b10285b8b1fe6f55815875d",
+    "seams_sha256": "426fbd91cbb6f2c4a0ca1387f0afdb1194dcc6345f1b96769d0429db2b68b61b",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
@@ -234,7 +234,7 @@
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "7cfd8b682990519125a7b735384ad4c2a351fa612eb56e7d2936dd1a402eed83"
+        "sha256": "4af2420aeb75a424d3a9d49884079fd04e5d05ec8fe6e116a60fbc0d7a98ee5d"
       }
     }
   },

@@ -382,13 +382,17 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     /// @notice Define o digest esperado do envelope operacional saudável (`bytes32(0)` remove a restrição estrita de digest).
-    function setActiveEnvelopeDigest(bytes32 envelopeDigest) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setActiveEnvelopeDigest(bytes32 envelopeDigest) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_ACTIVE_ENVELOPE_DIGEST, keccak256(abi.encode(envelopeDigest)));
         activeEnvelopeDigest = envelopeDigest;
         emit ActiveEnvelopeDigestUpdated(envelopeDigest);
     }
 
     /// @notice Autoriza ou revoga um atendente humano na lista governada central do `SafetyPlane`.
-    function setAuthorizedAttendant(address attendant, bool allowed) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setAuthorizedAttendant(address attendant, bool allowed) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_AUTHORIZED_ATTENDANT, keccak256(abi.encode(attendant, allowed)));
         if (attendant == address(0)) revert ZeroAddress();
         authorizedAttendants[attendant] = allowed;
         emit AuthorizedAttendantUpdated(attendant, allowed);
@@ -485,12 +489,17 @@ contract SafetyPlane is ISafetyPlaneV3 {
 
     /// @inheritdoc ISafetyPlaneV3
     /// @notice Grava um candidato imutável `AtomicPolicyEpoch` em staging sem alterar `activeEpochId`.
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
     function stagePolicyEpoch(
         bytes32 policyId,
         uint256 policyVersion,
         bool requireRegisteredClaim_,
         bool requireActionScope_
-    ) external override onlyAdmin returns (uint256 epochId) {
+    ) external override returns (uint256 epochId) {
+        _authorizeAdminOrQuorum(
+            RECOVERY_STAGE_POLICY_EPOCH,
+            keccak256(abi.encode(policyId, policyVersion, requireRegisteredClaim_, requireActionScope_))
+        );
         (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
         if (!active) {
             revert PolicyNotActive(reasonCode);
@@ -531,7 +540,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
 
     /// @inheritdoc ISafetyPlaneV3
     /// @notice Promove atomicamente um `epochId` staged para `activeEpochId` em uma única escrita de storage.
-    function activatePolicyEpoch(uint256 epochId) external override onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function activatePolicyEpoch(uint256 epochId) external override {
+        _authorizeAdminOrQuorum(RECOVERY_ACTIVATE_POLICY_EPOCH, keccak256(abi.encode(epochId)));
         if (!_stagedEpochs[epochId]) {
             revert PolicyEpochNotFound(epochId);
         }
@@ -593,11 +604,7 @@ contract SafetyPlane is ISafetyPlaneV3 {
 
     /// @inheritdoc IGuardianHierarchy
     /// @notice Aciona imediatamente o disjuntor global (fail-closed, domínio `EXECUTION_AND_MODEL`) sem exigir quórum prévio.
-    function tripCircuitBreaker()
-        external
-        override
-        onlyDomainGuardianOrWarden(ContainmentDomain.EXECUTION_AND_MODEL)
-    {
+    function tripCircuitBreaker() external override onlyDomainGuardianOrWarden(ContainmentDomain.EXECUTION_AND_MODEL) {
         circuitBreakerTripped = true;
         emit CircuitBreakerUpdated(true, msg.sender);
     }
@@ -847,7 +854,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     /// @notice Inclui ou remove um modelId da lista de permissão (allowlist).
-    function setModelAllowed(bytes32 modelId, bool allowed) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setModelAllowed(bytes32 modelId, bool allowed) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_MODEL_ALLOWED, keccak256(abi.encode(modelId, allowed)));
         allowedModels[modelId] = allowed;
         emit ModelAllowlistUpdated(modelId, allowed);
     }
@@ -899,7 +908,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     /// @notice Define o endereço do relayer autorizado a publicar heartbeats da Juno via `recordHeartbeat`.
-    function setHeartbeatRelayer(address relayer) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setHeartbeatRelayer(address relayer) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_HEARTBEAT_RELAYER, keccak256(abi.encode(relayer)));
         if (relayer == address(0)) revert ZeroAddress();
         address previous = heartbeatRelayer;
         heartbeatRelayer = relayer;

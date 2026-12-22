@@ -688,6 +688,16 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 1);
 
         // 9e. Heartbeat expirado no SafetyPlane continua curto-circuitando com REJECTED_INDETERMINATE antes do trust check.
+        bytes32 relayerHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_HEARTBEAT_RELAYER(),
+            keccak256(abi.encode(address(this))),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(guardian);
+        safetyPlane.approveRecoveryAction(relayerHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(relayerHash);
+        vm.prank(address(0x2002));
         safetyPlane.setHeartbeatRelayer(address(this));
         bytes32 hbHash = safetyPlane.computeRecoveryActionHash(
             safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(),
