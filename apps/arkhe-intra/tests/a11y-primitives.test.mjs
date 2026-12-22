@@ -76,7 +76,11 @@ test('PublicMain landmark wraps /verificar/pix without nesting <main> on arkhe-e
   assert.ok(intraUi.includes("from '@arkhe/ui'"), 'intra ui.tsx must consume @arkhe/ui');
 
   const publicPix = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.match(publicPix, /<main id="conteudo"[^>]*>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/main>/);
+  assert.match(
+    publicPix,
+    /<main id="conteudo" tabIndex=\{-1\}[^>]*>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/main>/,
+    '/verificar/pix <main id="conteudo"> must set tabIndex={-1} for programmatic skip-link focus (WCAG 2.2 SC 2.4.1)',
+  );
   assert.equal((publicPix.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
 
   const enterpriseRecibos = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/recibos/page.tsx'), 'utf8');
@@ -442,4 +446,35 @@ test('ConfirmDialog restores focus via fallbackFocusRef when trigger unmounts an
       `${label} must pass fallbackFocusRef={confirmFallbackRef} to ConfirmDialog`,
     );
   }
+});
+
+test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.tsx expose tabIndex={-1} (WCAG 2.2 SC 2.4.1)', () => {
+  const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(
+    shell.includes('<a className="skip" href="#conteudo">'),
+    'shell.tsx must render skip-link targeting #conteudo',
+  );
+  assert.match(
+    shell,
+    /<main\s+id="conteudo"\s+tabIndex=\{-1\}\s+className="main-content">/,
+    'shell.tsx <main id="conteudo"> must set tabIndex={-1} so skip-link focus lands on main content',
+  );
+
+  const publicPix = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
+  assert.match(
+    publicPix,
+    /<main\s+id="conteudo"\s+tabIndex=\{-1\}\s+className="e02-page">/,
+    'verificar/pix/page.tsx <main id="conteudo"> must set tabIndex={-1}',
+  );
+
+  const registro = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.ok(
+    registro.includes('<a className="skip" href="#registration-content">'),
+    'registro/page.tsx must render skip-link targeting #registration-content',
+  );
+  assert.match(
+    registro,
+    /<section\s+className="registration-content"\s+id="registration-content"\s+tabIndex=\{-1\}>/,
+    'registro/page.tsx #registration-content target must set tabIndex={-1}',
+  );
 });
