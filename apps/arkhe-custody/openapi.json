@@ -24,6 +24,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Optional client-generated idempotency key (1-128 ASCII printable non-whitespace characters) scoped per tenant to prevent duplicate KMS/TSA/Rekor/Bitcoin fan-out on retries.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
           }
         ],
         "requestBody": {
@@ -48,11 +59,11 @@
             }
           },
           "400": {
-            "description": "Invalid digest, mismatched MMR root, or invalid snapshot checkpoint",
+            "description": "Invalid digest, mismatched MMR root, invalid Idempotency-Key, or invalid snapshot checkpoint",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -60,19 +71,39 @@
           "401": {
             "description": "Unauthorized bearer token",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
           },
-          "502": {
-            "description": "External KMS, TSA, or anchoring rail failure",
+          "409": {
+            "description": "Idempotency-Key already used with a different commitment payload",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Offline cryptographic verification failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "External KMS, TSA, revocation, anchoring rail, or storage dependency unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -118,9 +149,9 @@
           "400": {
             "description": "Missing or invalid x-tenant-id header",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -128,9 +159,9 @@
           "401": {
             "description": "Unauthorized bearer token",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -138,9 +169,19 @@
           "404": {
             "description": "Custody proof not found for tenant",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Custody storage dependency unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -197,9 +238,9 @@
           "400": {
             "description": "Missing or invalid x-tenant-id header",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -207,9 +248,9 @@
           "401": {
             "description": "Unauthorized bearer token",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -217,9 +258,19 @@
           "404": {
             "description": "Custody proof not found for tenant",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "External anchoring rail or storage dependency unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -275,9 +326,9 @@
           "400": {
             "description": "Invalid saga_id, stage, reason, or x-tenant-id header",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -285,9 +336,9 @@
           "401": {
             "description": "Unauthorized bearer token",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -295,9 +346,19 @@
           "404": {
             "description": "Custody proof not found for tenant",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "KMS signing or storage dependency unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -319,11 +380,16 @@
         "type": "object",
         "additionalProperties": false
       },
-      "ErrorBody": {
+      "ProblemDetails": {
         "type": "object",
-        "required": ["error"],
+        "required": ["type", "title", "status", "detail", "code"],
         "properties": {
-          "error": { "type": "string" }
+          "type": { "type": "string", "format": "uri" },
+          "title": { "type": "string" },
+          "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+          "detail": { "type": "string" },
+          "code": { "type": "string" },
+          "instance": { "type": "string" }
         },
         "additionalProperties": false
       },
