@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { webcrypto } from 'node:crypto';
-import { SolanaWeb3Service } from './solana-web3.service';
+import { SolanaProxyError, SolanaWeb3Service } from './solana-web3.service';
 import { base58Decode, base58Encode } from './crypto-utils';
 import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
@@ -90,5 +90,38 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect(() => signedMemoTransaction(new Uint8Array([1, 2, 3]), new Uint8Array(32))).toThrow(
       'Assinatura Ed25519 inválida.'
     );
+  });
+
+  it('callRpc surfaces structured HTTP error when mutation proxy returns 502 HTML', async () => {
+    const htmlBody = '<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>';
+    const fetchSpy = vi.fn().mockResolvedValue(
+      new Response(htmlBody, {
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      })
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const service = new SolanaWeb3Service();
+    let caught: unknown = null;
+    try {
+      await service.callRpc('sendTransaction', ['AQID']);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(caught).toBeInstanceOf(SolanaProxyError);
+    expect(caught).not.toBeInstanceOf(SyntaxError);
+
+    const proxyErr = caught as SolanaProxyError;
+    expect(proxyErr.code).toBe('HTTP_ERROR');
+    expect(proxyErr.status).toBe(502);
+    expect(proxyErr.message).toContain('HTTP 502');
+    expect(proxyErr.message).toContain('resposta HTML inesperada do gateway');
+    expect(proxyErr.message).not.toContain('<html>');
+    expect(proxyErr.message).not.toContain('<h1>');
+    expect(proxyErr.message).not.toContain('SyntaxError');
   });
 });
