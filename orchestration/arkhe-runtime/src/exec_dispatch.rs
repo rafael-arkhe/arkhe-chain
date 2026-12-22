@@ -575,6 +575,212 @@ impl PostCrashReconciliationSource for InMemoryDurableDispatchOutbox {
     }
 }
 
+/// Versão canônica do schema append-only NDJSON/WAL do [`FileDurableDispatchOutbox`].
+pub const OUTBOX_WAL_SCHEMA_VERSION: u32 = 1;
+
+/// Capacidade padrão da fila assíncrona do actor dedicado de persistência do outbox.
+pub const OUTBOX_ACTOR_CHANNEL_CAPACITY: usize = 1024;
+
+/// Registro append-only (uma linha JSON por transição validada) persistido no WAL
+/// NDJSON do [`FileDurableDispatchOutbox`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OutboxWalRecord {
+    /// Persiste o estado completo e validado de uma entrada após transição monotônica.
+    UpsertEntry {
+        schema_version: u32,
+        entry: DispatchOutboxEntry,
+    },
+}
+
+/// Formato físico detectado ao carregar o arquivo do outbox durável.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxStorageFormat {
+    /// Arquivo ausente ou vazio.
+    Empty,
+    /// Snapshot JSON legado (`BTreeMap<String, DispatchOutboxEntry>`).
+    LegacyJsonSnapshot,
+    /// Log append-only NDJSON/WAL (`OutboxWalRecord` por linha).
+    AppendOnlyWal,
+}
+
+/// Resultado da carga retrocompatível do arquivo do outbox durável.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedOutbox {
+    pub entries: BTreeMap<String, DispatchOutboxEntry>,
+    pub format: OutboxStorageFormat,
+    pub wal_record_count: usize,
+    pub obsolete_records: usize,
+}
+
+/// Política de compactação periódica do WAL append-only do [`FileDurableDispatchOutbox`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxWalCompactionConfig {
+    /// Número mínimo de registros obsoletos acumulados antes de acionar compactação atômica.
+    pub min_obsolete_records: usize,
+}
+
+impl Default for OutboxWalCompactionConfig {
+    fn default() -> Self {
+        Self {
+            min_obsolete_records: 256,
+        }
+    }
+}
+
+/// Contrato de comandos enviados pelo handle assíncrono do outbox para o actor
+/// dedicado de persistência append-only em thread OS separada.
+#[derive(Debug)]
+pub enum OutboxActorCommand {
+    BeginExecute {
+        idempotency_key: String,
+        request: ExternalProviderRequest,
+        reply: tokio::sync::oneshot::Sender<Result<OutboxReserveOutcome, DispatchOutboxError>>,
+    },
+    MarkCommitted {
+        idempotency_key: String,
+        receipt: ExternalProviderReceipt,
+        reply: tokio::sync::oneshot::Sender<Result<DispatchOutboxEntry, DispatchOutboxError>>,
+    },
+    MarkReconciliationRequired {
+        idempotency_key: String,
+        reason: String,
+        reply: tokio::sync::oneshot::Sender<Result<DispatchOutboxEntry, DispatchOutboxError>>,
+    },
+    MarkCompensated {
+        idempotency_key: String,
+        reason: String,
+        reply: tokio::sync::oneshot::Sender<Result<DispatchOutboxEntry, DispatchOutboxError>>,
+    },
+    GetEntry {
+        idempotency_key: String,
+        reply:
+            tokio::sync::oneshot::Sender<Result<Option<DispatchOutboxEntry>, DispatchOutboxError>>,
+    },
+    PendingReconciliationCount {
+        reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
+    },
+}
+
+/// Carrega entradas do outbox durável a partir de texto bruto, suportando de forma
+/// retrocompatível tanto snapshots JSON legados (`BTreeMap`) quanto o WAL append-only
+/// em formato NDJSON (`OutboxWalRecord`), com validação estrita fail-closed.
+pub fn load_outbox_entries_from_str(raw: &str) -> Result<LoadedOutbox, DispatchOutboxError> {
+    if raw.trim().is_empty() {
+        return Ok(LoadedOutbox {
+            entries: BTreeMap::new(),
+            format: OutboxStorageFormat::Empty,
+            wal_record_count: 0,
+            obsolete_records: 0,
+        });
+    }
+
+    let first_non_empty = raw
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+
+    if serde_json::from_str::<OutboxWalRecord>(first_non_empty).is_ok() {
+        let mut entries: BTreeMap<String, DispatchOutboxEntry> = BTreeMap::new();
+        let mut wal_record_count = 0usize;
+        let mut obsolete_records = 0usize;
+
+        for (line_idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let record: OutboxWalRecord = serde_json::from_str(trimmed).map_err(|e| {
+                DispatchOutboxError::Storage(format!(
+                    "registro WAL NDJSON corrompido na linha {}: {e}",
+                    line_idx + 1
+                ))
+            })?;
+            match record {
+                OutboxWalRecord::UpsertEntry {
+                    schema_version,
+                    entry,
+                } => {
+                    if schema_version != OUTBOX_WAL_SCHEMA_VERSION {
+                        return Err(DispatchOutboxError::Storage(format!(
+                            "versão de schema WAL não suportada na linha {}: esperado {}, recebido {schema_version}",
+                            line_idx + 1,
+                            OUTBOX_WAL_SCHEMA_VERSION
+                        )));
+                    }
+                    validate_outbox_entry(&entry.idempotency_key, &entry)?;
+                    if let Some(existing) = entries.get(&entry.idempotency_key) {
+                        if existing.request.intent_digest != entry.request.intent_digest {
+                            return Err(DispatchOutboxError::Storage(format!(
+                                "divergência de intent_digest no WAL na linha {} para {}",
+                                line_idx + 1,
+                                entry.idempotency_key
+                            )));
+                        }
+                        if entry.fence <= existing.fence {
+                            return Err(DispatchOutboxError::Storage(format!(
+                                "fence não monotônico no WAL na linha {} para {}: {} <= {}",
+                                line_idx + 1,
+                                entry.idempotency_key,
+                                entry.fence,
+                                existing.fence
+                            )));
+                        }
+                        obsolete_records += 1;
+                    }
+                    entries.insert(entry.idempotency_key.clone(), entry);
+                    wal_record_count += 1;
+                }
+            }
+        }
+
+        return Ok(LoadedOutbox {
+            entries,
+            format: OutboxStorageFormat::AppendOnlyWal,
+            wal_record_count,
+            obsolete_records,
+        });
+    }
+
+    let loaded: BTreeMap<String, DispatchOutboxEntry> = serde_json::from_str(raw).map_err(|e| {
+        DispatchOutboxError::Storage(format!("JSON corrompido no outbox durável: {e}"))
+    })?;
+    for (key, entry) in &loaded {
+        validate_outbox_entry(key, entry)?;
+    }
+    let count = loaded.len();
+    Ok(LoadedOutbox {
+        entries: loaded,
+        format: OutboxStorageFormat::LegacyJsonSnapshot,
+        wal_record_count: count,
+        obsolete_records: 0,
+    })
+}
+
+/// Carrega o arquivo de outbox durável em disco usando [`load_outbox_entries_from_str`].
+pub fn load_outbox_file(path: &Path) -> Result<LoadedOutbox, DispatchOutboxError> {
+    if !path.exists() {
+        return Ok(LoadedOutbox {
+            entries: BTreeMap::new(),
+            format: OutboxStorageFormat::Empty,
+            wal_record_count: 0,
+            obsolete_records: 0,
+        });
+    }
+    let raw = fs::read_to_string(path).map_err(|e| {
+        DispatchOutboxError::Storage(format!(
+            "falha ao ler arquivo do outbox durável ({}): {e}",
+            path.display()
+        ))
+    })?;
+    load_outbox_entries_from_str(&raw).map_err(|err| match err {
+        DispatchOutboxError::Storage(msg) => {
+            DispatchOutboxError::Storage(format!("{msg} ({})", path.display()))
+        }
+        other => other,
+    })
+}
+
 /// Implementação durável em arquivo do [`DurableDispatchOutbox`] com escrita atômica
 /// (`arquivo temporário + sync_all + rename`) e recarga fail-closed pós-crash.
 #[derive(Debug)]
@@ -588,35 +794,11 @@ impl FileDurableDispatchOutbox {
     /// fail-closed todas as entradas persistidas anteriormente.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DispatchOutboxError> {
         let path = path.as_ref().to_path_buf();
-        let entries = if path.exists() {
-            let raw = fs::read_to_string(&path).map_err(|e| {
-                DispatchOutboxError::Storage(format!(
-                    "falha ao ler arquivo do outbox durável ({}): {e}",
-                    path.display()
-                ))
-            })?;
-            if raw.trim().is_empty() {
-                BTreeMap::new()
-            } else {
-                let loaded: BTreeMap<String, DispatchOutboxEntry> = serde_json::from_str(&raw)
-                    .map_err(|e| {
-                        DispatchOutboxError::Storage(format!(
-                            "JSON corrompido no outbox durável ({}): {e}",
-                            path.display()
-                        ))
-                    })?;
-                for (key, entry) in &loaded {
-                    validate_outbox_entry(key, entry)?;
-                }
-                loaded
-            }
-        } else {
-            BTreeMap::new()
-        };
+        let loaded = load_outbox_file(&path)?;
 
         Ok(Self {
             path,
-            entries: Mutex::new(entries),
+            entries: Mutex::new(loaded.entries),
         })
     }
 
