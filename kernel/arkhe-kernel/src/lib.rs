@@ -2893,6 +2893,8 @@ pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
 pub mod host_telemetry;
+#[cfg(feature = "sqlite-broker")]
+pub mod journal_sink;
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-broker")]
 pub mod kill_switch_shm;
