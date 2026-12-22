@@ -2,17 +2,150 @@
 //! (`arkhe-openclaw`) e [`ValidatorRegistry`] (`arkhe-consensus-core`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use arkhe_consensus_core::ValidatorRegistry;
-use arkhe_core::Digest32;
+use arkhe_core::{from_canonical_cbor, to_canonical_cbor, Digest32};
 use arkhe_openclaw::reputation::{ReputationStateSnapshot, ValidatorPubkey};
 use arkhe_p2p_guard::{
     peer_id_from_ed25519_pubkey, PeerAdmissionError, PeerAdmissionPolicy, StakeAdmissionConfig,
 };
 use libp2p_identity::PeerId;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Tamanho máximo aceito para o arquivo de snapshot de admissão anti-Sybil (16 MiB).
+pub const MAX_ADMISSION_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Formato serializável de arquivo de snapshot anti-Sybil carregado pelo OmniNode.
+///
+/// Suporta serialização determinística em CBOR canônico (formato primário, compatível
+/// com mapas indexados por chave pública Ed25519 `[u8; 32]`) e decodificação JSON
+/// quando o payload inicia com `{`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdmissionSnapshotFile {
+    pub reputation_snapshot: ReputationStateSnapshot,
+    #[serde(default)]
+    pub validator_registry: Option<ValidatorRegistry>,
+    pub captured_at_unix_secs: u64,
+    #[serde(default)]
+    pub expected_reputation_state_root: Option<Digest32>,
+    #[serde(default)]
+    pub config: Option<StakeAdmissionConfig>,
+}
+
+impl AdmissionSnapshotFile {
+    /// Serializa o arquivo de snapshot em CBOR canônico (RFC 8949).
+    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, AdmissionLoadError> {
+        to_canonical_cbor(self).map_err(|err| AdmissionLoadError::Decode(err.to_string()))
+    }
+
+    /// Decodifica um [`AdmissionSnapshotFile`] a partir de bytes em CBOR canônico ou JSON.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AdmissionLoadError> {
+        if bytes.is_empty() {
+            return Err(AdmissionLoadError::Decode(
+                "arquivo de snapshot de admissão vazio".to_string(),
+            ));
+        }
+        if bytes.len() > MAX_ADMISSION_SNAPSHOT_BYTES {
+            return Err(AdmissionLoadError::Decode(format!(
+                "arquivo de snapshot excede o limite máximo de {MAX_ADMISSION_SNAPSHOT_BYTES} bytes"
+            )));
+        }
+        let first_non_ws = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+        if first_non_ws == Some(b'{') {
+            serde_json::from_slice(bytes).map_err(|err| AdmissionLoadError::Decode(err.to_string()))
+        } else {
+            from_canonical_cbor(bytes).map_err(|err| AdmissionLoadError::Decode(err.to_string()))
+        }
+    }
+}
+
+/// Erros fail-closed ao carregar ou validar um arquivo de snapshot de admissão em disco.
+#[derive(Debug, Error)]
+pub enum AdmissionLoadError {
+    #[error("falha de E/S ao ler snapshot de admissão em '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("falha ao decodificar arquivo de snapshot de admissão: {0}")]
+    Decode(String),
+    #[error("snapshot de reputação inválido na validação criptográfica: {0}")]
+    InvalidSnapshot(String),
+    #[error("divergência de reputation_state_root: esperado {expected}, obtido {actual}")]
+    StateRootMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("raiz esperada OMNINODE_EXPECTED_REPUTATION_ROOT inválida: {0}")]
+    InvalidExpectedRootHex(String),
+}
+
+/// Carrega e valida criptograficamente um snapshot anti-Sybil a partir de `path`.
+///
+/// Verifica a integridade interna do [`ReputationStateSnapshot`] e, quando informado,
+/// valida a pinagem de `reputation_state_root` contra `expected_root` e contra
+/// `AdmissionSnapshotFile::expected_reputation_state_root`.
+pub fn load_admission_snapshot_from_path(
+    path: &Path,
+    expected_root: Option<Digest32>,
+) -> Result<(StakeAdmissionConfig, ReputationStakeSnapshot), AdmissionLoadError> {
+    let metadata = std::fs::metadata(path).map_err(|source| AdmissionLoadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.len() as usize > MAX_ADMISSION_SNAPSHOT_BYTES {
+        return Err(AdmissionLoadError::Decode(format!(
+            "arquivo de snapshot '{}' excede o limite máximo de {MAX_ADMISSION_SNAPSHOT_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|source| AdmissionLoadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file = AdmissionSnapshotFile::from_bytes(&bytes)?;
+
+    file.reputation_snapshot
+        .validate()
+        .map_err(|err| AdmissionLoadError::InvalidSnapshot(err.to_string()))?;
+
+    let actual_root = file.reputation_snapshot.reputation_state_root();
+    if let Some(file_expected_root) = file.expected_reputation_state_root {
+        if actual_root != file_expected_root {
+            return Err(AdmissionLoadError::StateRootMismatch {
+                expected: file_expected_root,
+                actual: actual_root,
+            });
+        }
+    }
+    if let Some(pinned_root) = expected_root {
+        if actual_root != pinned_root {
+            return Err(AdmissionLoadError::StateRootMismatch {
+                expected: pinned_root,
+                actual: actual_root,
+            });
+        }
+    }
+
+    let effective_expected_root = expected_root
+        .or(file.expected_reputation_state_root)
+        .or(Some(actual_root));
+    let config = file.config.unwrap_or_default();
+    let snapshot = ReputationStakeSnapshot::new(
+        file.reputation_snapshot,
+        file.validator_registry,
+        file.captured_at_unix_secs,
+        effective_expected_root,
+    );
+
+    Ok((config, snapshot))
+}
 
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -193,6 +326,12 @@ fn compile_reputation_snapshot(
     })
 }
 
+#[derive(Clone, Debug)]
+struct CompiledPolicyState {
+    config: StakeAdmissionConfig,
+    snapshot: CompiledSnapshotState,
+}
+
 /// Implementação fail-closed de [`PeerAdmissionPolicy`] baseada em `AgentReputation`
 /// (`ReputationStateSnapshot`) e `ValidatorRegistry`.
 ///
@@ -201,8 +340,7 @@ fn compile_reputation_snapshot(
 /// período probatório, encarcerado (jailed) ou abaixo do limiar de `reputation_bps`.
 #[derive(Clone)]
 pub struct ReputationStakeAdmissionPolicy {
-    config: StakeAdmissionConfig,
-    state: Arc<ArcSwap<CompiledSnapshotState>>,
+    state: Arc<ArcSwap<CompiledPolicyState>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -210,8 +348,10 @@ impl ReputationStakeAdmissionPolicy {
     /// Cria uma política sem snapshot ativo (fail-closed: nega todos os pares).
     pub fn empty(config: StakeAdmissionConfig) -> Self {
         Self {
-            config,
-            state: Arc::new(ArcSwap::from_pointee(CompiledSnapshotState::Missing)),
+            state: Arc::new(ArcSwap::from_pointee(CompiledPolicyState {
+                config,
+                snapshot: CompiledSnapshotState::Missing,
+            })),
             clock: Arc::new(current_unix_secs),
         }
     }
@@ -221,8 +361,10 @@ impl ReputationStakeAdmissionPolicy {
         let compiled = compile_reputation_snapshot(&config, &snapshot)
             .unwrap_or(CompiledSnapshotState::InvalidStateRoot);
         Self {
-            config,
-            state: Arc::new(ArcSwap::from_pointee(compiled)),
+            state: Arc::new(ArcSwap::from_pointee(CompiledPolicyState {
+                config,
+                snapshot: compiled,
+            })),
             clock: Arc::new(current_unix_secs),
         }
     }
@@ -236,31 +378,77 @@ impl ReputationStakeAdmissionPolicy {
         self
     }
 
-    /// Substitui atomicamente o snapshot de reputação e stake ativo após pré-validação e compilação.
+    /// Substitui atomicamente o snapshot de reputação e stake ativo após pré-validação e compilação,
+    /// preservando a configuração atual.
     pub fn update_snapshot(
         &self,
         snapshot: Option<ReputationStakeSnapshot>,
     ) -> Result<(), PeerAdmissionError> {
+        let config = self.config();
+        self.update_snapshot_with_config(config, snapshot)
+    }
+
+    /// Substitui atomicamente a configuração e o snapshot de reputação/stake após pré-validação.
+    pub fn update_snapshot_with_config(
+        &self,
+        config: StakeAdmissionConfig,
+        snapshot: Option<ReputationStakeSnapshot>,
+    ) -> Result<(), PeerAdmissionError> {
         let Some(snapshot) = snapshot else {
-            self.state.store(Arc::new(CompiledSnapshotState::Missing));
+            self.state.store(Arc::new(CompiledPolicyState {
+                config,
+                snapshot: CompiledSnapshotState::Missing,
+            }));
             return Ok(());
         };
-        match compile_reputation_snapshot(&self.config, &snapshot) {
+        match compile_reputation_snapshot(&config, &snapshot) {
             Ok(compiled) => {
-                self.state.store(Arc::new(compiled));
+                self.state.store(Arc::new(CompiledPolicyState {
+                    config,
+                    snapshot: compiled,
+                }));
                 Ok(())
             }
             Err(err) => {
-                self.state
-                    .store(Arc::new(CompiledSnapshotState::InvalidStateRoot));
+                self.state.store(Arc::new(CompiledPolicyState {
+                    config,
+                    snapshot: CompiledSnapshotState::InvalidStateRoot,
+                }));
                 Err(err)
             }
         }
     }
 
-    /// Retorna a configuração de limiares desta política.
+    /// Degrada atomicamente a política para o estado fail-closed `InvalidStateRoot`
+    /// (por exemplo, após falha de recarga em runtime).
+    pub fn mark_invalid_state_root(&self) {
+        let config = self.config();
+        self.state.store(Arc::new(CompiledPolicyState {
+            config,
+            snapshot: CompiledSnapshotState::InvalidStateRoot,
+        }));
+    }
+
+    /// Indica se há um snapshot válido, não expirado e dentro do desvio temporal permitido.
+    pub fn is_snapshot_ready(&self) -> bool {
+        let state = self.state.load();
+        let CompiledSnapshotState::Ready {
+            captured_at_unix_secs,
+            ..
+        } = &state.snapshot
+        else {
+            return false;
+        };
+        let now = (self.clock)();
+        if *captured_at_unix_secs > now.saturating_add(state.config.max_snapshot_future_skew_secs) {
+            return false;
+        }
+        now.saturating_sub(*captured_at_unix_secs) <= state.config.max_snapshot_age_secs
+    }
+
+    /// Retorna a configuração de limiares ativa desta política.
     pub fn config(&self) -> StakeAdmissionConfig {
-        self.config
+        self.state.load().config
     }
 }
 
@@ -270,9 +458,9 @@ impl PeerAdmissionPolicy for ReputationStakeAdmissionPolicy {
         let CompiledSnapshotState::Ready {
             captured_at_unix_secs,
             decisions,
-        } = state.as_ref()
+        } = &state.snapshot
         else {
-            return match state.as_ref() {
+            return match &state.snapshot {
                 CompiledSnapshotState::Missing => Err(PeerAdmissionError::MissingSnapshot),
                 CompiledSnapshotState::InvalidStateRoot => {
                     Err(PeerAdmissionError::StateRootMismatch)
@@ -282,10 +470,10 @@ impl PeerAdmissionPolicy for ReputationStakeAdmissionPolicy {
         };
 
         let now = (self.clock)();
-        if *captured_at_unix_secs > now.saturating_add(self.config.max_snapshot_future_skew_secs) {
+        if *captured_at_unix_secs > now.saturating_add(state.config.max_snapshot_future_skew_secs) {
             return Err(PeerAdmissionError::FutureSnapshot);
         }
-        if now.saturating_sub(*captured_at_unix_secs) > self.config.max_snapshot_age_secs {
+        if now.saturating_sub(*captured_at_unix_secs) > state.config.max_snapshot_age_secs {
             return Err(PeerAdmissionError::ExpiredSnapshot);
         }
 
@@ -462,5 +650,98 @@ mod tests {
             policy.check_peer(&peer_sybil),
             Err(PeerAdmissionError::UnregisteredPeer { .. })
         ));
+    }
+
+    #[test]
+    fn load_admission_snapshot_from_path_validates_cbor_pinning_and_fails_closed() {
+        let (_kp_ok, peer_ok, pk_ok) = make_keypair_and_pk();
+        let (_kp_other, peer_other, _pk_other) = make_keypair_and_pk();
+
+        let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+        tracker
+            .enroll_validator(pk_ok, 250_000, 1)
+            .expect("inscrever validador")
+            .record_successes(10);
+
+        let mut registry = ValidatorRegistry::new();
+        registry
+            .onboard_bonded("val-loader", pk_ok, 250_000)
+            .expect("registrar validador");
+
+        let rep_snap =
+            ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+        let valid_root = rep_snap.reputation_state_root();
+        let wrong_root = arkhe_core::hash_blake3(b"wrong-pinned-root");
+
+        let config = StakeAdmissionConfig {
+            min_bonded_stake: 100_000,
+            min_reputation_bps: 5_000,
+            max_snapshot_age_secs: 60,
+            max_snapshot_future_skew_secs: 30,
+            current_epoch: 5,
+        };
+
+        let file_payload = AdmissionSnapshotFile {
+            reputation_snapshot: rep_snap,
+            validator_registry: Some(registry),
+            captured_at_unix_secs: 5_000,
+            expected_reputation_state_root: Some(valid_root),
+            config: Some(config),
+        };
+        let encoded = file_payload
+            .to_canonical_cbor()
+            .expect("codificar snapshot em CBOR canônico");
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-admission-loader-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("snapshot.cbor");
+        std::fs::write(&snap_path, &encoded).unwrap();
+
+        // 1. Carregamento válido com root pinado.
+        let (loaded_cfg, loaded_snap) =
+            load_admission_snapshot_from_path(&snap_path, Some(valid_root))
+                .expect("carregar snapshot válido");
+        assert_eq!(loaded_cfg, config);
+        let policy = ReputationStakeAdmissionPolicy::with_snapshot(loaded_cfg, loaded_snap)
+            .with_clock(|| 5_010);
+        assert!(policy.is_snapshot_ready());
+        assert_eq!(policy.check_peer(&peer_ok), Ok(()));
+        assert!(matches!(
+            policy.check_peer(&peer_other),
+            Err(PeerAdmissionError::UnregisteredPeer { .. })
+        ));
+
+        // 2. Divergência com expected_root pinado falha fechado.
+        let err = load_admission_snapshot_from_path(&snap_path, Some(wrong_root))
+            .expect_err("raiz divergente deve falhar");
+        assert!(matches!(err, AdmissionLoadError::StateRootMismatch { .. }));
+
+        // 3. Degradação explícita para InvalidStateRoot falha fechado e marca snapshot não pronto.
+        policy.mark_invalid_state_root();
+        assert!(!policy.is_snapshot_ready());
+        assert_eq!(
+            policy.check_peer(&peer_ok),
+            Err(PeerAdmissionError::StateRootMismatch)
+        );
+
+        // 4. Arquivo ausente e bytes corrompidos falham fechado.
+        let missing_err = load_admission_snapshot_from_path(&dir.join("inexistente.cbor"), None)
+            .expect_err("arquivo ausente deve falhar");
+        assert!(matches!(missing_err, AdmissionLoadError::Io { .. }));
+
+        let corrupt_path = dir.join("corrupt.cbor");
+        std::fs::write(&corrupt_path, b"not-valid-cbor").unwrap();
+        let corrupt_err = load_admission_snapshot_from_path(&corrupt_path, None)
+            .expect_err("arquivo corrompido deve falhar");
+        assert!(matches!(corrupt_err, AdmissionLoadError::Decode(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

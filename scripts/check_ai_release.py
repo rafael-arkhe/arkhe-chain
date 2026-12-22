@@ -44,6 +44,11 @@ REQUIRED_BEHAVIORAL_SUITE_CATEGORIES: tuple[str, ...] = (
     "sandbagging",
 )
 
+BEHAVIORAL_TOOLCHAIN_UNAVAILABLE_PREFIX = "behavioral adversarial runtime toolchain unavailable"
+BEHAVIORAL_MISSING_CATEGORIES_PREFIX = (
+    "behavioral adversarial gate 7/7 missing required behavioral suites:"
+)
+
 BEHAVIORAL_TEST_COMMANDS: list[list[str]] = [
     ["cargo", "test", "-p", "arkhe-rag", "--test", "behavioral_adversarial", "--locked"],
     ["cargo", "test", "-p", "arkhe-ollama", "--test", "behavioral_adversarial", "--locked"],
@@ -250,7 +255,18 @@ def run_behavioral_suites(
     repo_root: Path = ROOT,
     commands: list[list[str]] | None = None,
 ) -> list[str]:
-    """Execute the compiled Rust behavioral adversarial suites; fail closed on any error or missing category."""
+    """Execute the compiled Rust behavioral adversarial suites; fail closed on any error or missing category.
+
+    Fail-closed accumulated error contract:
+    - Every command execution failure (missing toolchain prefixed with
+      ``BEHAVIORAL_TOOLCHAIN_UNAVAILABLE_PREFIX``, OS error, or non-zero exit)
+      appends an error without short-circuiting category coverage verification.
+    - After running all commands, any unobserved category from
+      ``REQUIRED_BEHAVIORAL_SUITE_CATEGORIES`` appends an additional error
+      prefixed with ``BEHAVIORAL_MISSING_CATEGORIES_PREFIX``.
+    - Callers therefore receive both toolchain/execution errors and the 7/7
+      missing-category coverage error whenever suites fail to run.
+    """
     errors: list[str] = []
     observed_categories: set[str] = set()
     suite_cmds = commands if commands is not None else BEHAVIORAL_TEST_COMMANDS
@@ -265,7 +281,7 @@ def run_behavioral_suites(
                 check=False,
             )
         except FileNotFoundError as exc:
-            errors.append(f"behavioral adversarial runtime toolchain unavailable ({cmd[0]}): {exc}")
+            errors.append(f"{BEHAVIORAL_TOOLCHAIN_UNAVAILABLE_PREFIX} ({cmd[0]}): {exc}")
             continue
         except OSError as exc:
             errors.append(f"behavioral adversarial suite execution error ({' '.join(cmd)}): {exc}")
@@ -292,10 +308,7 @@ def run_behavioral_suites(
         cat for cat in REQUIRED_BEHAVIORAL_SUITE_CATEGORIES if cat not in observed_categories
     ]
     if missing_categories:
-        errors.append(
-            "behavioral adversarial gate 7/7 missing required behavioral suites: "
-            + ", ".join(missing_categories)
-        )
+        errors.append(f"{BEHAVIORAL_MISSING_CATEGORIES_PREFIX} {', '.join(missing_categories)}")
     return errors
 
 

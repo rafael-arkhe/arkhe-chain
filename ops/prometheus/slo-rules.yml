@@ -342,4 +342,67 @@ groups:
           description: "A estimativa de linhas ativas da tabela chunks (arkhe_ask_chunks_table_rows) superou 5.000.000 linhas por >15m. Inicie o particionamento planejado por HASH(tenant_id) e revise hnsw.ef_search."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheaskchunkspartitionthresholdexceeded"
 
+  - name: arkhe_ask_runtime_slo_rules
+    interval: 30s
+    rules:
+      # Fila de compensação Saga pendente no outbox de arkhe-ask (aviso: > 0 por 10m)
+      - alert: ArkheAskSagaCompensationBacklog
+        expr: max(arkhe_ask_saga_compensation_pending) > 0
+        for: 10m
+        labels:
+          severity: warning
+          slo: saga-compensation
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog de compensação Saga pendente no arkhe-ask (> 0 por 10m)"
+          description: "O gauge arkhe_ask_saga_compensation_pending permaneceu acima de 0 por >10m, indicando linhas em saga_state='compensation_required' sem drenagem pelo reconciliador."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheasksagacompensationbacklog"
+
+      # Fila de compensação Saga pendente no outbox de arkhe-ask (crítico: > 10 por 5m)
+      - alert: ArkheAskSagaCompensationBacklog
+        expr: max(arkhe_ask_saga_compensation_pending) > 10
+        for: 5m
+        labels:
+          severity: critical
+          slo: saga-compensation
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog crítico de compensação Saga no arkhe-ask (> 10 por 5m)"
+          description: "O gauge arkhe_ask_saga_compensation_pending superou 10 linhas pendentes por >5m, indicando acúmulo crítico de compensações Saga não concluídas em arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheasksagacompensationbacklog"
+
+      # Falha ao persistir transição da máquina de estados Saga em ask_verified_outbox
+      - alert: ArkheAskSagaPersistenceErrors
+        expr: increase(arkhe_ask_saga_persistence_errors_total[5m]) > 0
+        labels:
+          severity: critical
+          slo: saga-persistence
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Erros de persistência da máquina de estados Saga no arkhe-ask ({{ $labels.stage }} -> {{ $labels.target_state }})"
+          description: "Foram registrados erros em arkhe_ask_saga_persistence_errors_total nos últimos 5m (stage={{ $labels.stage }}, target_state={{ $labels.target_state }}). Inspecione disponibilidade do PostgreSQL e integridade do outbox."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheasksagapersistenceerrors"
+
+      # Latência TTFT p95 do streaming SSE (/v1/ask/stream) acima de 2000ms
+      - alert: ArkheAskStreamTtftSlow
+        expr: histogram_quantile(0.95, sum by (le, provider) (rate(arkhe_ask_stream_ttft_ms_bucket[5m]))) > 2000
+        for: 10m
+        labels:
+          severity: warning
+          slo: stream-ttft
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "TTFT p95 lento no streaming SSE do arkhe-ask (provider={{ $labels.provider }})"
+          description: "A latência p95 até o primeiro frame SSE (arkhe_ask_stream_ttft_ms_bucket) excedeu 2000ms por >10m para provider={{ $labels.provider }}."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskstreamttftslow"
+
+
 

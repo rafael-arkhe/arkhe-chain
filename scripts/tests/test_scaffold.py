@@ -259,10 +259,19 @@ class TestScaffoldCliAndTemplates(unittest.TestCase):
         }
         probe = lambda cmd: versions.get(cmd[0], (127, ""))  # noqa: E731
 
-        default_report = dev_doctor.run_doctor(REPO_ROOT, probe=probe)
+        default_report = dev_doctor.run_doctor(
+            REPO_ROOT,
+            skip_system_checks=True,
+            probe=probe,
+        )
         self.assertTrue(default_report.ok)
 
-        strict_report = dev_doctor.run_doctor(REPO_ROOT, require_scaffolding=True, probe=probe)
+        strict_report = dev_doctor.run_doctor(
+            REPO_ROOT,
+            require_scaffolding=True,
+            skip_system_checks=True,
+            probe=probe,
+        )
         self.assertFalse(strict_report.ok)
         by_tool = {c.tool: c for c in strict_report.checks}
         self.assertTrue(by_tool["copier"].required)

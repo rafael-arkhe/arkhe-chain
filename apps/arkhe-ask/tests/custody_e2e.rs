@@ -1,5 +1,9 @@
 use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
-use arkhe_ask::events::{ProofJournal, SagaState};
+use arkhe_ask::events::{
+    ProofJournal, SagaCompensationCandidate, SagaCompensationCycleOutcome, SagaCompensationStore,
+    SagaState, SAGA_COMPENSATION_RETRIES_METRIC,
+};
+use arkhe_ask::events_saga::SagaCompensationReconciler;
 use arkhe_ask::pipeline::{AskResponse, ChunkStore, CitationProof, StoredChunk};
 use arkhe_ask::providers::{invariant::InvariantRetriever, EchoProvider};
 use arkhe_ask::{router_with_custody, router_with_readiness_and_custody, ReadinessState};
@@ -620,6 +624,120 @@ async fn ask_outbox_saga_reconciles_or_compensates_after_partial_custody_failure
     assert!(
         metrics_text.contains("arkhe_saga_compensation_total"),
         "expected arkhe_saga_compensation_total in /metrics, got:\n{metrics_text}"
+    );
+
+    // Cenário 3 (fencing em local_abort): expiração de lease (mark_saga_compensated == false)
+    // não deve promover nem reportar Reconciled; promoção válida (true) conclui local_abort.
+    struct LocalAbortFencingStore {
+        promote_result: bool,
+        pending: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait]
+    impl SagaCompensationStore for LocalAbortFencingStore {
+        async fn claim_next_compensation_required(
+            &self,
+            claim_token: &str,
+            _lease_duration: Duration,
+        ) -> Result<Option<SagaCompensationCandidate>, String> {
+            Ok(Some(SagaCompensationCandidate {
+                event_id: "evt-local-abort-fencing".into(),
+                tenant_id: "tenant-alpha".into(),
+                saga_id: "cd".repeat(32),
+                custody_receipt_id: None,
+                compensation_reason: "custody_commit_failed_before_receipt".into(),
+                claim_token: claim_token.to_string(),
+            }))
+        }
+
+        async fn mark_saga_compensated(
+            &self,
+            _candidate: &SagaCompensationCandidate,
+        ) -> Result<bool, String> {
+            if self.promote_result {
+                self.pending.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(self.promote_result)
+        }
+
+        async fn defer_saga_compensation(
+            &self,
+            _candidate: &SagaCompensationCandidate,
+            _retry_after: Duration,
+            _reason: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn pending_saga_compensation_count(&self) -> Result<u64, String> {
+            Ok(self.pending.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    struct UnusedCompensator(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl arkhe_ask::events::SagaCompensator for UnusedCompensator {
+        async fn compensate(
+            &self,
+            _tenant_id: &str,
+            _saga_id: &str,
+            _custody_receipt_id: &str,
+            _stage: &str,
+            _reason: &str,
+        ) -> Result<CustodyCompensateResponse, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("local_abort must not invoke remote custody.compensate".into())
+        }
+    }
+
+    let remote_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let expired_reconciler = SagaCompensationReconciler::new(
+        Arc::new(LocalAbortFencingStore {
+            promote_result: false,
+            pending: std::sync::atomic::AtomicU64::new(1),
+        }),
+        Arc::new(UnusedCompensator(Arc::clone(&remote_calls))),
+    );
+    let expired_outcome = expired_reconciler
+        .reconcile_once(Duration::from_secs(5), Duration::from_millis(25))
+        .await
+        .unwrap();
+    assert_eq!(
+        expired_outcome,
+        SagaCompensationCycleOutcome::RetryScheduled,
+        "local_abort com lease expirado (promoted=false) deve retornar RetryScheduled e não Reconciled"
+    );
+    assert_eq!(
+        remote_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "local_abort não deve chamar custody.compensate remoto"
+    );
+
+    let promoted_reconciler = SagaCompensationReconciler::new(
+        Arc::new(LocalAbortFencingStore {
+            promote_result: true,
+            pending: std::sync::atomic::AtomicU64::new(1),
+        }),
+        Arc::new(UnusedCompensator(Arc::clone(&remote_calls))),
+    );
+    let promoted_outcome = promoted_reconciler
+        .reconcile_once(Duration::from_secs(5), Duration::from_millis(25))
+        .await
+        .unwrap();
+    assert_eq!(
+        promoted_outcome,
+        SagaCompensationCycleOutcome::Reconciled,
+        "local_abort com fencing válido (promoted=true) deve retornar Reconciled"
+    );
+    assert_eq!(remote_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let saga_metrics = arkhe_observability::render_metrics();
+    assert!(
+        saga_metrics.contains(SAGA_COMPENSATION_RETRIES_METRIC)
+            && saga_metrics.contains(r#"outcome="lease_expired""#)
+            && saga_metrics.contains(r#"outcome="local_abort""#),
+        "esperadas métricas lease_expired e local_abort em {SAGA_COMPENSATION_RETRIES_METRIC}, obtido:\n{saga_metrics}"
     );
 
     custody_handle.abort();

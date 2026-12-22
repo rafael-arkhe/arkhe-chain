@@ -97,7 +97,7 @@ sua identidade não é, por si, uma raiz de confiança.
 
 Um parser E02 v1 MUST rejeitar, antes de qualquer verificação criptográfica:
 
-1. bytes `> 0x7F` ou bytes de controlo (`< 0x20`), incluindo `\n`;
+1. bytes `> 0x7F` ou bytes de controle (`< 0x20`), incluindo `\n`;
 2. comprimento total superior a 566 bytes;
 3. número de tokens de `split(':')` diferente de 8 (referência: `ARKHE`, `REF`,
    `v1`, `op_id`, `leaf_hash`, `root`, `n`, `anchor_ref`) ou 6 (âncora:

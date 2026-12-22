@@ -199,3 +199,49 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   2. Agende a fase de particionamento declarativo `PARTITION BY HASH (tenant_id)` com backfill online e validação de *recall* HNSW por tenant antes da virada de tráfego.
 - **Escalonamento:** Equipe `oncall-sre` e engenharia de armazenamento/`arkhe-ask` em horário comercial (abrir plano de migração de particionamento).
 
+---
+
+## ArkheAskSagaCompensationBacklog
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`> 0` por `10m`) / `critical` (`> 10` por `5m`) (`pager: oncall-sre`)
+- **Condição:** `max(arkhe_ask_saga_compensation_pending) > 0` sustentado por `10m` (`warning`) ou `> 10` sustentado por `5m` (`critical`), indicando acúmulo de linhas em `saga_state = 'compensation_required'` aguardando reconciliação no outbox do `arkhe-ask`.
+- **Diagnóstico:**
+  1. Consulte `arkhe_ask_saga_compensation_retries_total` quebrado por `outcome` (`succeeded`, `failed`, `local_abort`, `lease_expired`) e verifique logs estruturados do worker `saga_compensation_reconciler`.
+  2. Verifique saúde, latência e conectividade entre `arkhe-ask` e `arkhe-custody` (`custody.compensate`), bem como expiração de leases ou contenção de locks em `ask_verified_outbox`.
+- **Mitigação:**
+  1. Restaure a disponibilidade do `arkhe-custody` ou corrija credenciais/timeouts de rede; o reconciliador re-executa `custody.compensate` de forma idempotente usando o mesmo `saga_id`.
+  2. Confirme a drenagem observando `arkhe_ask_saga_compensation_pending` retornar a `0` e valide que linhas em `compensation_required` não são reivindicadas pelo relay Kafka.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia do `arkhe-ask`/`arkhe-custody`; imediato em severidade `critical`.
+
+---
+
+## ArkheAskSagaPersistenceErrors
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_ask_saga_persistence_errors_total[5m]) > 0`, indicando falha ao persistir transição da máquina de estados Saga (`pending_custody`, `custody_committed`, `compensation_required`, `compensated`) em `ask_verified_outbox`.
+- **Diagnóstico:**
+  1. Inspecione os rótulos `stage` e `target_state` em `arkhe_ask_saga_persistence_errors_total` e correlacione com logs de erro do `PgProofJournal` e saturação de `arkhe_db_pool_connections`.
+  2. Verifique saúde do PostgreSQL, deadlocks, timeouts de transação, espaço em disco e permissões do papel de banco usado pelo `arkhe-ask`.
+- **Mitigação:**
+  1. Restaure a saúde do PostgreSQL ou alivie a contenção do pool de conexões mantendo a política *fail-closed* (nunca liberar publicação no Kafka sem `saga_state = 'custody_committed'`).
+  2. Após estabilização, acompanhe `arkhe_ask_saga_compensation_pending` para confirmar que quaisquer transações parciais foram reconciliadas pelo worker Saga.
+- **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de banco de dados/`arkhe-ask`.
+
+---
+
+## ArkheAskStreamTtftSlow
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `histogram_quantile(0.95, sum by (le, provider) (rate(arkhe_ask_stream_ttft_ms_bucket[5m]))) > 2000` sustentado por `10m`, indicando que o percentil `p95` do tempo até o primeiro frame SSE (*Time to First Token*) em `POST /v1/ask/stream` ultrapassou `2000ms` para o `provider` indicado.
+- **Diagnóstico:**
+  1. Identifique o `provider` afetado e compare `arkhe_ask_stream_ttft_ms_bucket` com traces OTLP de `POST /v1/ask/stream` para separar latência de recuperação vetorial (`pgvector`/HNSW), geração do modelo (vLLM/Ollama) e portão de verificação de citações.
+  2. Verifique saturação de fila/GPU no provedor de inferência, latência de consultas SQL e aumento de tamanho de contexto recuperado.
+- **Mitigação:**
+  1. Escale réplicas do provedor de inferência, ajuste limites de concorrência/batching ou reduza pressão sobre o índice HNSW (`ARKHE_ASK_PGVECTOR_EF_SEARCH`) preservando o modo `verified-only`.
+  2. Valide normalização observando o `p95` de `arkhe_ask_stream_ttft_ms_bucket` retornar abaixo de `2000ms` por pelo menos `10m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de serving/`arkhe-ask` em horário comercial ou próximo turno se persistir.
+
+

@@ -377,6 +377,160 @@ class ServiceTemplatesTests(unittest.TestCase):
         self.assertIn("ruff check", run_script)
         self.assertIn("pytest", run_script)
 
+    def test_reusable_service_workflows_have_real_callers(self) -> None:
+        """Exige ao menos 1 chamador real em .github/workflows/ para cada workflow reutilizável."""
+        targets = (
+            "reusable-rust-service-ci.yml",
+            "reusable-python-package-ci.yml",
+        )
+        workflow_files = sorted(
+            path for path in WORKFLOWS_DIR.iterdir() if path.suffix in {".yml", ".yaml"}
+        )
+
+        for target_name in targets:
+            target_path = WORKFLOWS_DIR / target_name
+            self.assertTrue(target_path.is_file(), f"{target_name} deve existir")
+            target_wf = _load_workflow(target_path)
+            wf_call = target_wf.get("on", {}).get("workflow_call", {})
+            schema_inputs = wf_call.get("inputs", {})
+            self.assertIsInstance(
+                schema_inputs,
+                dict,
+                f"{target_name} deve declarar on.workflow_call.inputs",
+            )
+            allowed_inputs = set(schema_inputs.keys())
+            required_inputs = {
+                name
+                for name, meta in schema_inputs.items()
+                if isinstance(meta, dict) and meta.get("required") is True
+            }
+
+            local_ref = f"./.github/workflows/{target_name}"
+            remote_re = re.compile(
+                rf"^rafael-arkhe/arkhe-chain/\.github/workflows/{re.escape(target_name)}@[0-9a-f]{{40}}$"
+            )
+            callers: list[tuple[str, str]] = []
+
+            for wf_path in workflow_files:
+                if wf_path.name == target_name:
+                    continue
+                caller_wf = _load_workflow(wf_path)
+                jobs = caller_wf.get("jobs")
+                if not isinstance(jobs, dict):
+                    continue
+                for job_id, job_def in jobs.items():
+                    if not isinstance(job_def, dict):
+                        continue
+                    uses_ref = job_def.get("uses")
+                    if not isinstance(uses_ref, str):
+                        continue
+                    if uses_ref != local_ref and not remote_re.match(uses_ref):
+                        continue
+
+                    with_map = job_def.get("with") or {}
+                    self.assertIsInstance(
+                        with_map,
+                        dict,
+                        f"{wf_path.name} [job: {job_id}]: `with:` deve ser um mapeamento",
+                    )
+
+                    # Todos os inputs obrigatórios devem estar presentes e não vazios
+                    for req_key in sorted(required_inputs):
+                        self.assertIn(
+                            req_key,
+                            with_map,
+                            f"{wf_path.name} [job: {job_id}]: input obrigatório `{req_key}` ausente para {target_name}",
+                        )
+                        req_val = with_map[req_key]
+                        self.assertNotIn(
+                            req_val,
+                            (None, ""),
+                            f"{wf_path.name} [job: {job_id}]: input obrigatório `{req_key}` vazio para {target_name}",
+                        )
+
+                    # Nenhum input desconhecido pode ser passado
+                    unknown_keys = set(with_map.keys()) - allowed_inputs
+                    self.assertEqual(
+                        unknown_keys,
+                        set(),
+                        f"{wf_path.name} [job: {job_id}]: inputs incompatíveis com {target_name}: {sorted(unknown_keys)}",
+                    )
+
+                    # Validação de tipos compatíveis com o contrato workflow_call
+                    for key, val in with_map.items():
+                        expected_type = schema_inputs[key].get("type")
+                        if isinstance(val, str) and "${{" in val:
+                            continue
+                        if expected_type == "string":
+                            self.assertIsInstance(
+                                val,
+                                str,
+                                f"{wf_path.name} [job: {job_id}]: input `{key}` deve ser string",
+                            )
+                        elif expected_type == "boolean":
+                            self.assertIsInstance(
+                                val,
+                                bool,
+                                f"{wf_path.name} [job: {job_id}]: input `{key}` deve ser boolean",
+                            )
+                        elif expected_type == "number":
+                            if isinstance(val, str):
+                                try:
+                                    float(val)
+                                except ValueError as exc:
+                                    raise AssertionError(
+                                        f"{wf_path.name} [job: {job_id}]: input `{key}` deve ser number"
+                                    ) from exc
+                            else:
+                                self.assertTrue(
+                                    isinstance(val, (int, float)) and not isinstance(val, bool),
+                                    f"{wf_path.name} [job: {job_id}]: input `{key}` deve ser number",
+                                )
+
+                    # Permissões mínimas no chamador (sem escalonamento de escrita)
+                    effective_perms = (
+                        job_def.get("permissions")
+                        if "permissions" in job_def
+                        else caller_wf.get("permissions")
+                    )
+                    self.assertEqual(
+                        effective_perms,
+                        {"contents": "read"},
+                        f"{wf_path.name} [job: {job_id}]: chamador deve manter permissions: {{contents: read}}",
+                    )
+
+                    # Validação de existência dos caminhos literais no repositório
+                    working_dir = with_map.get("working_directory", ".")
+                    if isinstance(working_dir, str) and "${{" not in working_dir:
+                        work_root = (REPO_ROOT / working_dir).resolve()
+                        self.assertTrue(
+                            work_root.is_dir(),
+                            f"{wf_path.name} [job: {job_id}]: working_directory inexistente: {working_dir}",
+                        )
+                        if target_name == "reusable-python-package-ci.yml":
+                            pkg_dir = with_map.get("package_dir")
+                            if isinstance(pkg_dir, str) and "${{" not in pkg_dir:
+                                pkg_path = work_root / pkg_dir
+                                self.assertTrue(
+                                    (pkg_path / "pyproject.toml").is_file(),
+                                    f"{wf_path.name} [job: {job_id}]: pyproject.toml ausente em {pkg_dir}",
+                                )
+                                tests_rel = with_map.get("tests_path", "tests")
+                                if isinstance(tests_rel, str) and "${{" not in tests_rel:
+                                    self.assertTrue(
+                                        (work_root / tests_rel).exists()
+                                        or (pkg_path / tests_rel).exists(),
+                                        f"{wf_path.name} [job: {job_id}]: tests_path inexistente: {tests_rel}",
+                                    )
+
+                    callers.append((wf_path.name, job_id))
+
+            self.assertGreaterEqual(
+                len(callers),
+                1,
+                f"FAIL_CLOSED: {target_name} não possui nenhum chamador real em .github/workflows/",
+            )
+
     def test_makefile_and_reusable_workflows_enforce_7_stage_pipeline(self) -> None:
         """Falha imediatamente se algum dos 7 estágios ou sua ordem fail-closed for removida."""
         makefile_path = REPO_ROOT / "Makefile"
