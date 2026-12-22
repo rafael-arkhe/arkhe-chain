@@ -571,3 +571,30 @@ test('openExternalPortalUrl validates http(s) protocol and distinguishes opened 
   assert.equal(unsafeCalls, 0, 'openFn must never be called for invalid or non-http(s) URLs');
 });
 
+test('billing UI surface contracts: portal pop-up fallback via openExternalPortalUrl without blind window.open', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(
+    page.includes('openExternalPortalUrl('),
+    'handleOpenPortal must delegate opening the portal URL to openExternalPortalUrl',
+  );
+  assert.equal(
+    page.includes('window.open('),
+    false,
+    'app/faturamento/page.tsx must not call window.open(...) directly without checking its return value',
+  );
+  assert.ok(
+    page.includes("outcome === 'blocked'") && page.includes('setPortalFallbackUrl(result.url)'),
+    'handleOpenPortal must store portalFallbackUrl when the browser blocks the pop-up',
+  );
+  assert.ok(
+    page.includes('setPortalFallbackUrl(null)'),
+    'handleOpenPortal must clear any previous portalFallbackUrl before a new attempt',
+  );
+  assert.ok(
+    page.includes('<a href={portalFallbackUrl} target="_blank" rel="noopener noreferrer">'),
+    'blocked portal pop-up notice must render a direct fallback link with noopener noreferrer',
+  );
+});
+
+
