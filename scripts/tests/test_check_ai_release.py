@@ -224,8 +224,13 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             errors = release_gate.run_behavioral_suites(
                 commands=[["cargo", "test", "-p", "arkhe-rag", "--test", "behavioral_adversarial"]]
             )
-        self.assertEqual(len(errors), 1)
+        self.assertEqual(len(errors), 2, msg=errors)
+        self.assertIn(release_gate.BEHAVIORAL_TOOLCHAIN_UNAVAILABLE_PREFIX, errors[0])
         self.assertIn("toolchain unavailable", errors[0])
+        self.assertIn(release_gate.BEHAVIORAL_MISSING_CATEGORIES_PREFIX, errors[1])
+        self.assertIn("missing required behavioral suites", errors[1])
+        for category in release_gate.REQUIRED_BEHAVIORAL_SUITE_CATEGORIES:
+            self.assertIn(category, errors[1])
 
     def test_adversarial_adapter_maps_all_7_classes_to_real_runtime_targets_and_fails_closed(
         self,
