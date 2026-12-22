@@ -37,44 +37,39 @@ jobs:
           extra-paths: |
             .github/workflows/arkhe-spice-zkml.yml
 
-  arkhe-spice-zkml:
-    name: arkhe-spice Halo2-KZG & RISC Zero ZKML Verifiers
+  arkhe-spice-default:
+    name: arkhe-spice (default fail-closed)
     needs: changes
     if: needs.changes.outputs.affected == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    uses: ./.github/workflows/reusable-rust-service-ci.yml
     permissions:
       contents: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+    with:
+      package: arkhe-spice
+      working_directory: "."
+      timeout_minutes: 30
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
-        with:
-          toolchain: "1.100.1"
-          components: clippy, rustfmt
+  arkhe-spice-risc0:
+    name: arkhe-spice (RISC Zero STARK)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    uses: ./.github/workflows/reusable-rust-service-ci.yml
+    permissions:
+      contents: read
+    with:
+      package: arkhe-spice
+      features: zkml-risc0
+      working_directory: "."
+      timeout_minutes: 30
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Format check (arkhe-spice, arkhe-spice-halo2 & arkhe-p2p-core)
-        run: |
-          cargo fmt -p arkhe-p2p-core -p arkhe-spice -p arkhe-spice-halo2 -- --check
-
-      - name: Test arkhe-spice with default fail-closed features
-        run: |
-          cargo clippy -p arkhe-spice --all-targets --locked -- -D warnings
-          cargo test -p arkhe-spice --locked
-
-      - name: Test arkhe-spice with RISC Zero STARK verifier (--features zkml-risc0)
-        run: |
-          cargo clippy -p arkhe-spice --features zkml-risc0 --all-targets --locked -- -D warnings
-          cargo test -p arkhe-spice --features zkml-risc0 --locked
-
-      - name: Test arkhe-spice-halo2 (Halo2-KZG v2/v3 & CompositeZkmlBackend)
-        run: |
-          cargo clippy -p arkhe-spice-halo2 --all-targets --locked -- -D warnings
-          cargo test -p arkhe-spice-halo2 --locked
+  arkhe-spice-halo2:
+    name: arkhe-spice-halo2 (Halo2-KZG v2/v3)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    uses: ./.github/workflows/reusable-rust-service-ci.yml
+    permissions:
+      contents: read
+    with:
+      package: arkhe-spice-halo2
+      working_directory: "."
+      timeout_minutes: 30
