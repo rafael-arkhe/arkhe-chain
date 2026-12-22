@@ -400,12 +400,12 @@ tests:
 
   - interval: 1m
     input_series:
-      # Backlog de quarentena Kafka moderado (> 0 e <= 50) sustentado por > 15m dispara warning, não critical
+      # Quarentena Kafka moderada (> 0 e <= 50) sustentada por > 15m dispara warning, não critical
       - series: 'arkhe_kafka_quarantine_rows{service="arkhe-ask"}'
-        values: '10x20'
+        values: '12x20'
 
     alert_rule_test:
-      - eval_time: 17m
+      - eval_time: 18m
         alertname: ArkheAskKafkaQuarantineBacklog
         exp_alerts:
           - exp_labels:
@@ -415,13 +415,13 @@ tests:
               service_name: arkhe-ask
               pager: oncall-sre
             exp_annotations:
-              summary: "Backlog de quarentena Kafka no arkhe-ask (> 0 por 15m)"
-              description: "O gauge arkhe_kafka_quarantine_rows permaneceu acima de 0 por >15m, indicando registros isolados em quarentena/poison-pill aguardando triagem no arkhe-ask."
+              summary: "Backlog na quarentena Kafka do arkhe-ask (> 0 por 15m)"
+              description: "O gauge arkhe_kafka_quarantine_rows permaneceu acima de 0 por >15m, indicando mensagens em quarentena aguardando triagem no consumidor Kafka de arkhe-ask."
               runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaquarantinebacklog"
 
   - interval: 1m
     input_series:
-      # Backlog de quarentena Kafka crítico (> 50) sustentado por > 5m dispara critical (antes dos 15m de warning)
+      # Quarentena Kafka crítica (> 50) sustentada por > 5m dispara critical (antes dos 15m de warning)
       - series: 'arkhe_kafka_quarantine_rows{service="arkhe-ask"}'
         values: '75x10'
 
@@ -436,27 +436,27 @@ tests:
               service_name: arkhe-ask
               pager: oncall-sre
             exp_annotations:
-              summary: "Backlog crítico de quarentena Kafka no arkhe-ask (> 50 por 5m)"
-              description: "O gauge arkhe_kafka_quarantine_rows superou 50 registros em quarentena por >5m, indicando acúmulo crítico de mensagens isoladas no consumidor Kafka do arkhe-ask."
+              summary: "Backlog crítico na quarentena Kafka do arkhe-ask (> 50 por 5m)"
+              description: "O gauge arkhe_kafka_quarantine_rows superou 50 linhas por >5m, indicando acúmulo crítico de mensagens em quarentena no consumidor Kafka de arkhe-ask."
               runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaquarantinebacklog"
 
   - interval: 1m
     input_series:
-      # Backlog de quarentena Kafka zerado: não deve disparar
+      # Quarentena Kafka zerada: não deve disparar
       - series: 'arkhe_kafka_quarantine_rows{service="arkhe-ask"}'
         values: '0x20'
 
     alert_rule_test:
-      - eval_time: 17m
+      - eval_time: 18m
         alertname: ArkheAskKafkaQuarantineBacklog
         exp_alerts: []
 
   - interval: 1m
     input_series:
-      # Queima rápida de disponibilidade no arkhe-serving-gateway: 5% de 503/500 sustentado por > 1h (50x > 14.4x)
-      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/chat/completions",status_code="200"}'
+      # Queima rápida de disponibilidade no serving gateway: 5% de 503 sustentado por > 1h (50x > 14.4x)
+      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="200"}'
         values: '0+95x70'
-      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/chat/completions",status_code="503"}'
+      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="503"}'
         values: '0+5x70'
 
     alert_rule_test:
@@ -465,22 +465,22 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: critical
-              slo: availability
+              slo: serving-gateway-availability
               burn_rate: "14.4x"
               service: arkhe-serving-gateway
               service_name: arkhe-serving-gateway
               pager: oncall-sre
             exp_annotations:
-              summary: "Queima rápida do SLO de disponibilidade (14.4x) no arkhe-serving-gateway"
-              description: "O arkhe-serving-gateway está consumindo o orçamento de erro de disponibilidade 99.9% (HTTP 5xx/503) acima de 14.4x nas janelas de 5m e 1h. Inspecione arkhe_serving_requests_total e logs JSON correlacionados por trace_id."
+              summary: "Queima rápida do orçamento de disponibilidade (14.4x) no arkhe-serving-gateway"
+              description: "O arkhe-serving-gateway está consumindo o orçamento de disponibilidade 99.9% (5xx/503) acima de 14.4x simultaneamente nas janelas de 5m e 1h (arkhe_serving_requests_total)."
               runbook_url: "ops/runbooks/slo-alerts.md#arkheservinggatewayavailabilityfastburn"
 
   - interval: 1m
     input_series:
-      # Pico transiente de 3m de 503 (5m alto, mas janela 1h bem abaixo de 1.44%): não deve disparar fast-burn
-      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/chat/completions",status_code="200"}'
+      # Pico transitório de 3m no serving gateway (5m alto, 1h abaixo de 1.44%): não deve disparar fast burn
+      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="200"}'
         values: '0+100x60 6000+95x5'
-      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/chat/completions",status_code="503"}'
+      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="503"}'
         values: '0+0x60 0+5x5'
 
     alert_rule_test:
@@ -490,80 +490,91 @@ tests:
 
   - interval: 1m
     input_series:
-      # Latência p95 > 2.5s sustentada por > 5m em /v1/chat/completions dispara warning
-      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="1"}'
+      # Serving gateway saudável (100% 200 sem séries 5xx): não deve disparar
+      - series: 'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="200"}'
+        values: '0+100x70'
+
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: ArkheServingGatewayAvailabilityFastBurn
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Latência p95 > 2.5s sustentada por > 5m em /v1/serving/stream dispara warning
+      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/serving/stream",le="1"}'
         values: '0+50x15'
-      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="2.5"}'
+      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/serving/stream",le="2.5"}'
         values: '0+80x15'
-      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="5"}'
+      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/serving/stream",le="5"}'
         values: '0+100x15'
-      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="+Inf"}'
+      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/serving/stream",le="+Inf"}'
         values: '0+100x15'
 
     alert_rule_test:
-      - eval_time: 10m
+      - eval_time: 12m
         alertname: ArkheServingGatewayLatencyHigh
         exp_alerts:
           - exp_labels:
-              route: /v1/chat/completions
+              route: "/v1/serving/stream"
               severity: warning
-              slo: latency
+              slo: serving-gateway-latency
               service: arkhe-serving-gateway
               service_name: arkhe-serving-gateway
               pager: oncall-sre
             exp_annotations:
-              summary: "Latência p95 elevada no arkhe-serving-gateway (route=/v1/chat/completions)"
-              description: "A latência p95 de arkhe_serving_request_duration_seconds_bucket excedeu 2.5s por >5m na rota /v1/chat/completions. Verifique saturação de backends upstream (vLLM, Ollama, arkhe-ask) e filas assíncronas."
+              summary: "Latência p95 elevada no arkhe-serving-gateway (route=/v1/serving/stream)"
+              description: "A latência p95 do arkhe-serving-gateway (arkhe_serving_request_duration_seconds_bucket) excedeu 2.5s por >5m na rota /v1/serving/stream."
               runbook_url: "ops/runbooks/slo-alerts.md#arkheservinggatewaylatencyhigh"
 
   - interval: 1m
     input_series:
-      # Latência p95 <= 2.5s (todas as requisições <= 1s): não deve disparar
-      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="1"}'
+      # Latência p95 <= 2.5s (todas as amostras <= 1s): não deve disparar
+      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/serving/stream",le="1"}'
         values: '0+100x15'
-      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="2.5"}'
+      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/serving/stream",le="2.5"}'
         values: '0+100x15'
-      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="+Inf"}'
+      - series: 'arkhe_serving_request_duration_seconds_bucket{method="POST",route="/v1/serving/stream",le="+Inf"}'
         values: '0+100x15'
 
     alert_rule_test:
-      - eval_time: 10m
+      - eval_time: 12m
         alertname: ArkheServingGatewayLatencyHigh
         exp_alerts: []
 
   - interval: 1m
     input_series:
-      # Pico de erros de upstream (>= 5 em 5m) sustentado por > 1m dispara warning
+      # Pico de erros upstream (>= 5 em 5m) sustentado por > 1m dispara warning
       - series: 'arkhe_serving_upstream_errors_total{backend="vllm",error_code="timeout"}'
         values: '0+2x10'
 
     alert_rule_test:
-      - eval_time: 8m
+      - eval_time: 7m
         alertname: ArkheServingGatewayUpstreamErrorsSpike
         exp_alerts:
           - exp_labels:
               backend: vllm
               error_code: timeout
               severity: warning
-              slo: upstream-reliability
+              slo: serving-gateway-upstream
               service: arkhe-serving-gateway
               service_name: arkhe-serving-gateway
               pager: oncall-sre
             exp_annotations:
-              summary: "Pico de erros de upstream no arkhe-serving-gateway (backend=vllm, error_code=timeout)"
-              description: "O arkhe-serving-gateway registrou >=5 falhas em arkhe_serving_upstream_errors_total nos últimos 5m para backend=vllm (error_code=timeout). Inspecione saúde do upstream e circuit breakers."
+              summary: "Pico de falhas de upstream no arkhe-serving-gateway (vllm / timeout)"
+              description: "O arkhe-serving-gateway registrou >=5 falhas em arkhe_serving_upstream_errors_total nos últimos 5m para backend=vllm e error_code=timeout."
               runbook_url: "ops/runbooks/slo-alerts.md#arkheservinggatewayupstreamerrorsspike"
 
   - interval: 1m
     input_series:
-      # Contador de erros de upstream sem pico (< 5 em 5m ou constante histórico): não deve disparar
+      # Erros upstream abaixo do limiar (< 5 em 5m) ou contador histórico sem novos incrementos: não deve disparar
       - series: 'arkhe_serving_upstream_errors_total{backend="vllm",error_code="timeout"}'
-        values: '0 1 2 2x7'
-      - series: 'arkhe_serving_upstream_errors_total{backend="ollama",error_code="503"}'
+        values: '0 1 2x8'
+      - series: 'arkhe_serving_upstream_errors_total{backend="redis",error_code="redis_enqueue_failed"}'
         values: '10x10'
 
     alert_rule_test:
-      - eval_time: 8m
+      - eval_time: 7m
         alertname: ArkheServingGatewayUpstreamErrorsSpike
         exp_alerts: []
 

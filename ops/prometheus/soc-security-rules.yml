@@ -82,6 +82,24 @@ groups:
           mttd_target: "5m"
           mttr_target: "30m"
 
+      - alert: ArkheSocIndicatorRemovalDetected
+        expr: increase(falco_events_total{rule="Arkhe Audit Log or Evidence Tampering"}[5m]) >= 1
+        for: 0m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: falco
+          category: defense_evasion
+          mitre_atlas_tactic: defense_evasion
+          mitre_atlas_technique: indicator_removal
+          pager: oncall-soc
+        annotations:
+          summary: "Remoção ou adulteração de logs de auditoria/evidências detectada em container Arkhe ({{ $labels.k8s_ns_name }}/{{ $labels.k8s_pod_name }})"
+          description: "Falco detectou remoção, truncamento ou adulteração de logs de auditoria, arquivos WAL, bancos SQLite de testemunha ou evidências V1/H5 (Arkhe Audit Log or Evidence Tampering) nos últimos 5 minutos. Acionar contenção imediata TRACE L4 -> L5 (PB-IR-06), preservar snapshot/memória e verificar integridade V1/H5."
+          runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocIndicatorRemovalDetected"
+          mttd_target: "5m"
+          mttr_target: "30m"
+
       - alert: ArkheSocFalcoExporterDown
         expr: up{job="falco-exporter"} == 0
         for: 2m

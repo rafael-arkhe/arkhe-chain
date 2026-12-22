@@ -93,6 +93,95 @@ describe('C2paInspectionStore', () => {
     expect(store.c2paBackendRemediation()).toBeNull();
   });
 
+  it('reports pt-BR error state on probeBackendStatus({forceRefresh: true}) for HTTP 502, non-JSON HTML, and network errors', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    // 1. HTTP 502 Bad Gateway
+    fetchSpy.mockResolvedValueOnce(
+      new Response('Bad Gateway', {
+        status: 502,
+        headers: {'Content-Type': 'text/plain'},
+      }),
+    );
+
+    await store.probeBackendStatus({forceRefresh: true});
+
+    expect(fetchSpy).toHaveBeenLastCalledWith('/api/c2pa/status?refresh=1');
+    expect(store.c2paBackendAvailable()).toBe(false);
+    expect(store.c2paVerifierName()).toBeNull();
+    expect(store.c2paInstalledVersion()).toBeNull();
+    expect(store.c2paBackendMessage()).toContain('HTTP 502');
+    expect(store.c2paBackendRemediation()).toContain('/api/c2pa/status');
+    expect(store.isProbingStatus()).toBe(false);
+
+    // Reset to available before next failure scenario
+    store.c2paBackendAvailable.set(true);
+    store.c2paBackendMessage.set(null);
+    store.c2paBackendRemediation.set(null);
+
+    // 2. Non-JSON HTML response (e.g. SPA fallback or proxy error page)
+    fetchSpy.mockResolvedValueOnce(
+      new Response('<!doctype html><html><body>Indisponível</body></html>', {
+        status: 200,
+        headers: {'Content-Type': 'text/html; charset=utf-8'},
+      }),
+    );
+
+    await store.probeBackendStatus({forceRefresh: true});
+
+    expect(store.c2paBackendAvailable()).toBe(false);
+    expect(store.c2paVerifierName()).toBeNull();
+    expect(store.c2paInstalledVersion()).toBeNull();
+    expect(store.c2paBackendMessage()).toMatch(/não foi possível conectar|resposta recebida é inválida/i);
+    expect(store.c2paBackendRemediation()).toBeTruthy();
+    expect(store.isProbingStatus()).toBe(false);
+
+    // Reset to available before next failure scenario
+    store.c2paBackendAvailable.set(true);
+    store.c2paBackendMessage.set(null);
+    store.c2paBackendRemediation.set(null);
+
+    // 3. Network failure (TypeError: Failed to fetch)
+    fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    await store.probeBackendStatus({forceRefresh: true});
+
+    expect(store.c2paBackendAvailable()).toBe(false);
+    expect(store.c2paVerifierName()).toBeNull();
+    expect(store.c2paInstalledVersion()).toBeNull();
+    expect(store.c2paBackendMessage()).toMatch(/não foi possível conectar/i);
+    expect(store.c2paBackendRemediation()).toBeTruthy();
+    expect(store.isProbingStatus()).toBe(false);
+  });
+
+  it('preserves silent boot on HTTP 502, non-JSON HTML, and network errors when forceRefresh is not enabled', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    fetchSpy.mockResolvedValueOnce(new Response('Bad Gateway', {status: 502}));
+    await store.probeBackendStatus();
+    expect(store.c2paBackendAvailable()).toBe(true);
+    expect(store.c2paBackendMessage()).toBeNull();
+    expect(store.c2paBackendRemediation()).toBeNull();
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response('<html><body>Offline</body></html>', {
+        status: 200,
+        headers: {'Content-Type': 'text/html'},
+      }),
+    );
+    await store.probeBackendStatus();
+    expect(store.c2paBackendAvailable()).toBe(true);
+    expect(store.c2paBackendMessage()).toBeNull();
+    expect(store.c2paBackendRemediation()).toBeNull();
+
+    fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await store.probeBackendStatus();
+    expect(store.c2paBackendAvailable()).toBe(true);
+    expect(store.c2paBackendMessage()).toBeNull();
+    expect(store.c2paBackendRemediation()).toBeNull();
+    expect(store.isProbingStatus()).toBe(false);
+  });
+
   it('aborts in-flight /api/c2pa/inspect request on rapid replacement upload and commits only the latest result', async () => {
     let capturedFirstSignal: AbortSignal | undefined;
     let resolveSecond!: (res: Response) => void;
