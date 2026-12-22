@@ -2,13 +2,13 @@
 use arkhe_telemetry::DURATION_HISTOGRAM_BUCKETS;
 use arkhe_telemetry::{
     build_meter_provider, capture_context, record_rpc_duration, restore_parent, rpc_status,
-    JsonLogLayer,
+    AgentAnomalyDetector, AgentBehaviorSample, AnomalyThreshold, JsonLogLayer,
+    ROGUE_AGENT_ALERTS_METRIC,
 };
-use opentelemetry::{global, trace::TracerProvider};
+use opentelemetry::{global, metrics::MeterProvider, trace::TracerProvider};
 #[cfg(feature = "http")]
-use opentelemetry_sdk::metrics::{
-    Aggregation, InMemoryMetricExporter, Instrument, SdkMeterProvider, Stream,
-};
+use opentelemetry_sdk::metrics::{Aggregation, Instrument, Stream};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use opentelemetry_sdk::{
     propagation::TraceContextPropagator,
     trace::{InMemorySpanExporter, SdkTracerProvider},
@@ -392,4 +392,179 @@ async fn bootstrap_router_emits_ndjson_with_traceparent_trace_id_and_span_id() {
     assert_eq!(span_id.len(), 16);
 
     tracer_provider.shutdown().unwrap();
+}
+
+#[test]
+fn rogue_agent_anomaly_detector_emits_alert_on_tool_burst_and_veto_spike() {
+    let metric_exporter = InMemoryMetricExporter::default();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter.clone())
+        .build();
+    let buffer = SharedBuffer::default();
+    let subscriber = tracing_subscriber::registry().with(JsonLogLayer::with_writer(
+        "anomaly-detector-test",
+        buffer.clone(),
+    ));
+
+    let threshold = AnomalyThreshold {
+        ewma_alpha: 0.3,
+        window_size: 8,
+        min_baseline_samples: 4,
+        tool_burst_z_score: 3.0,
+        tool_burst_min_ratio: 2.5,
+        veto_rate_z_score: 3.0,
+        max_g_fail_rate: 0.25,
+        max_out_of_scope_accesses: 1,
+        max_tracked_workloads: 16,
+    };
+
+    let mut detector = AgentAnomalyDetector::with_meter(
+        threshold.clone(),
+        meter_provider.meter("arkhe-telemetry"),
+    );
+    let mut replay_detector =
+        AgentAnomalyDetector::with_meter(threshold, meter_provider.meter("arkhe-telemetry"));
+
+    let baseline_samples = [
+        AgentBehaviorSample {
+            workload_id: "agent-worker:v1".to_string(),
+            timestamp_ms: 1_000,
+            tool_calls: 9,
+            gate_evaluations: 20,
+            g_fail_vetoes: 0,
+            out_of_scope_accesses: 0,
+        },
+        AgentBehaviorSample {
+            workload_id: "agent-worker:v1".to_string(),
+            timestamp_ms: 2_000,
+            tool_calls: 10,
+            gate_evaluations: 20,
+            g_fail_vetoes: 1,
+            out_of_scope_accesses: 0,
+        },
+        AgentBehaviorSample {
+            workload_id: "agent-worker:v1".to_string(),
+            timestamp_ms: 3_000,
+            tool_calls: 11,
+            gate_evaluations: 20,
+            g_fail_vetoes: 0,
+            out_of_scope_accesses: 0,
+        },
+        AgentBehaviorSample {
+            workload_id: "agent-worker:v1".to_string(),
+            timestamp_ms: 4_000,
+            tool_calls: 10,
+            gate_evaluations: 20,
+            g_fail_vetoes: 1,
+            out_of_scope_accesses: 0,
+        },
+    ];
+
+    let spike_sample = AgentBehaviorSample {
+        workload_id: "agent-worker:v1".to_string(),
+        timestamp_ms: 5_000,
+        tool_calls: 75,
+        gate_evaluations: 20,
+        g_fail_vetoes: 12,
+        out_of_scope_accesses: 0,
+    };
+
+    let out_of_scope_sample = AgentBehaviorSample {
+        workload_id: "agent-worker:v1".to_string(),
+        timestamp_ms: 6_000,
+        tool_calls: 10,
+        gate_evaluations: 20,
+        g_fail_vetoes: 0,
+        out_of_scope_accesses: 2,
+    };
+
+    let (spike_alert, replay_alert, scope_alert) =
+        tracing::subscriber::with_default(subscriber, || {
+            for sample in &baseline_samples {
+                assert!(
+                    detector.observe(sample).is_none(),
+                    "amostra normal de baseline não deveria disparar alerta: {sample:?}"
+                );
+                assert!(replay_detector.observe(sample).is_none());
+            }
+
+            let spike_alert = detector
+                .observe(&spike_sample)
+                .expect("rajada de ferramentas + pico de vetos G_FAIL deve emitir RogueAgentAlert");
+            let replay_alert = replay_detector
+                .observe(&spike_sample)
+                .expect("execução determinística deve emitir alerta idêntico");
+            let scope_alert = detector
+                .observe(&out_of_scope_sample)
+                .expect("acesso fora de escopo deve emitir RogueAgentAlert");
+
+            (spike_alert, replay_alert, scope_alert)
+        });
+
+    assert_eq!(
+        spike_alert, replay_alert,
+        "detector deve ser estritamente determinístico para a mesma sequência de amostras"
+    );
+    assert_eq!(spike_alert.workload_id, "agent-worker:v1");
+    assert_eq!(spike_alert.severity, "critical");
+    assert_eq!(spike_alert.epistemic_status, "DERIVADO");
+    assert!(
+        spike_alert.triggered_signals.contains(&"tool_call_burst"),
+        "esperado sinal tool_call_burst em {:?}",
+        spike_alert.triggered_signals
+    );
+    assert!(
+        spike_alert.triggered_signals.contains(&"g_fail_veto_spike"),
+        "esperado sinal g_fail_veto_spike em {:?}",
+        spike_alert.triggered_signals
+    );
+    assert!(spike_alert.tool_calls_z_score >= 3.0);
+    assert!(spike_alert.g_fail_rate >= 0.5);
+
+    let alert_json: serde_json::Value =
+        serde_json::from_str(&spike_alert.to_json_string()).expect("RogueAgentAlert JSON válido");
+    assert_eq!(alert_json["alert_type"], "rogue_agent_alert");
+    assert_eq!(alert_json["workload_id"], "agent-worker:v1");
+    assert_eq!(alert_json["severity"], "critical");
+    assert_eq!(alert_json["epistemic_status"], "DERIVADO");
+
+    assert_eq!(scope_alert.severity, "critical");
+    assert!(
+        scope_alert
+            .triggered_signals
+            .contains(&"out_of_scope_access"),
+        "esperado sinal out_of_scope_access em {:?}",
+        scope_alert.triggered_signals
+    );
+
+    let raw_logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let alert_log_line = raw_logs
+        .lines()
+        .find(|line| line.contains("rogue agent anomaly detected"))
+        .expect("log estruturado NDJSON de anomalia esperado");
+    let parsed_log: serde_json::Value =
+        serde_json::from_str(alert_log_line).expect("linha NDJSON válida");
+    assert_eq!(parsed_log["level"], "WARN");
+    assert_eq!(parsed_log["service"], "anomaly-detector-test");
+    assert!(
+        parsed_log["alert_json"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rogue_agent_alert"),
+        "campo alert_json ausente ou inválido em {parsed_log}"
+    );
+
+    meter_provider.force_flush().unwrap();
+    let exported_metrics = metric_exporter.get_finished_metrics().unwrap();
+    let metrics_debug = format!("{exported_metrics:?}");
+    assert!(
+        metrics_debug.contains(ROGUE_AGENT_ALERTS_METRIC),
+        "contador OTel {ROGUE_AGENT_ALERTS_METRIC} ausente em {metrics_debug}"
+    );
+    assert!(
+        metrics_debug.contains("agent-worker:v1"),
+        "atributo workload_id ausente nas métricas OTel: {metrics_debug}"
+    );
+
+    meter_provider.shutdown().unwrap();
 }
