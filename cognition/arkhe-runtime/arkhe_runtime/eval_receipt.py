@@ -13,8 +13,9 @@ import math
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -33,6 +34,20 @@ RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 METRIC_SCALE_E6 = 1_000_000
 VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
 
+REASON_EXACT_DIGEST_MISMATCH = "exact_digest_mismatch"
+REASON_INVALID_EXACT_DIGEST = "invalid_exact_digest"
+REASON_NUMERIC_NON_FINITE = "numeric_non_finite_value"
+REASON_NUMERIC_TOLERANCE_EXCEEDED = "numeric_tolerance_exceeded"
+REASON_INVALID_NUMERIC_TOLERANCE_POLICY = "invalid_numeric_tolerance_policy"
+REASON_VERIFICATION_MODE_MISMATCH = "verification_mode_mismatch"
+
+
+class VerificationMode(str, Enum):
+    """Separação explícita entre digest/fingerprint exato e tolerância numérica cross-CPU."""
+
+    EXACT_DIGEST = "exact_digest"
+    NUMERIC_TOLERANCE = "numeric_tolerance"
+
 
 class EvaluationReceiptError(ValueError):
     """Erro fail-closed na validação ou assinatura de um recibo de avaliação."""
@@ -40,6 +55,149 @@ class EvaluationReceiptError(ValueError):
     def __init__(self, message: str, *, reason: str = "invalid_receipt") -> None:
         super().__init__(message)
         self.reason = reason
+
+
+@dataclass(frozen=True)
+class NumericTolerancePolicy:
+    """Política explícita e determinística de tolerância numérica cross-CPU (IEEE-754).
+
+    Nunca se aplica a fingerprints/digests estruturais ou assinaturas criptográficas,
+    que permanecem estritamente exatos sob `VerificationMode.EXACT_DIGEST`.
+    """
+
+    rtol: float
+    atol: float
+    max_ulp: int
+    policy_id: str
+    mode: VerificationMode = VerificationMode.NUMERIC_TOLERANCE
+    normalize_negative_zero: bool = True
+
+    def __post_init__(self) -> None:
+        if self.mode is not VerificationMode.NUMERIC_TOLERANCE:
+            raise EvaluationReceiptError(
+                "NumericTolerancePolicy exige mode=VerificationMode.NUMERIC_TOLERANCE.",
+                reason=REASON_VERIFICATION_MODE_MISMATCH,
+            )
+        if not isinstance(self.policy_id, str) or not self.policy_id.strip():
+            raise EvaluationReceiptError(
+                "NumericTolerancePolicy exige policy_id não vazio.",
+                reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+            )
+        if not isinstance(self.normalize_negative_zero, bool):
+            raise EvaluationReceiptError(
+                "normalize_negative_zero deve ser booleano explícito.",
+                reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+            )
+        for field_name in ("rtol", "atol"):
+            raw = getattr(self, field_name)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise EvaluationReceiptError(
+                    f"NumericTolerancePolicy.{field_name} deve ser numérico: {raw!r}.",
+                    reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+                )
+            fval = float(raw)
+            if not math.isfinite(fval) or fval < 0.0:
+                raise EvaluationReceiptError(
+                    f"NumericTolerancePolicy.{field_name} deve ser finito e >= 0.0: {raw!r}.",
+                    reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+                )
+            object.__setattr__(self, field_name, 0.0 if fval == 0.0 else fval)
+        if isinstance(self.max_ulp, bool) or not isinstance(self.max_ulp, int) or self.max_ulp < 0:
+            raise EvaluationReceiptError(
+                f"NumericTolerancePolicy.max_ulp deve ser inteiro >= 0: {self.max_ulp!r}.",
+                reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+            )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a política de tolerância em dicionário canônico determinístico."""
+        return {
+            "atol": self.atol,
+            "max_ulp": self.max_ulp,
+            "mode": self.mode.value,
+            "normalize_negative_zero": self.normalize_negative_zero,
+            "policy_id": self.policy_id.strip(),
+            "rtol": self.rtol,
+        }
+
+
+@dataclass(frozen=True)
+class NumericComparisonResult:
+    """Resultado auditável de comparação numérica controlada (`VerificationMode.NUMERIC_TOLERANCE`)."""
+
+    passed: bool
+    mode: VerificationMode
+    policy_id: str
+    expected: float
+    observed: float
+    abs_diff: float
+    rel_diff: float
+    ulp_diff: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class ExactDigestVerificationResult:
+    """Resultado auditável de verificação estritamente exata (`VerificationMode.EXACT_DIGEST`)."""
+
+    passed: bool
+    mode: VerificationMode
+    field_name: str
+    expected_digest: str
+    observed_digest: str
+    reason: str
+
+
+@runtime_checkable
+class NumericToleranceVerifier(Protocol):
+    """Protocolo de verificação de ponto flutuante sob política explícita de tolerância."""
+
+    def __call__(
+        self,
+        expected: float,
+        observed: float,
+        *,
+        policy: NumericTolerancePolicy,
+    ) -> NumericComparisonResult: ...
+
+
+@runtime_checkable
+class ExactDigestVerifier(Protocol):
+    """Protocolo de verificação estritamente exata de digests/fingerprints estruturais."""
+
+    def __call__(
+        self,
+        expected: Any,
+        observed: Any,
+        *,
+        field_name: str,
+        length: int = 64,
+    ) -> ExactDigestVerificationResult: ...
+
+
+CROSS_CPU_STRICT_1ULP_POLICY = NumericTolerancePolicy(
+    rtol=0.0,
+    atol=0.0,
+    max_ulp=1,
+    policy_id="arkhe.numeric.cross-cpu-1ulp.v1",
+)
+DEFAULT_MUP_NUMERIC_TOLERANCE = NumericTolerancePolicy(
+    rtol=1e-9,
+    atol=1e-9,
+    max_ulp=4,
+    policy_id="arkhe.numeric.mup-lr-transfer-drift.v1",
+)
+DEFAULT_ISOFLOP_NUMERIC_TOLERANCE = NumericTolerancePolicy(
+    rtol=1e-4,
+    atol=1e-3,
+    max_ulp=4,
+    policy_id="arkhe.numeric.isoflop-prediction-error.v1",
+)
+DEFAULT_PRETRAINING_METRIC_TOLERANCE = NumericTolerancePolicy(
+    rtol=1e-6,
+    atol=1e-6,
+    max_ulp=4,
+    policy_id="arkhe.numeric.pretraining-metrics.v1",
+)
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
