@@ -3,8 +3,8 @@ export type CspTarget = "http" | "meta";
 export interface CspOptions {
   /** Permite 'wasm-unsafe-eval' em script-src para execução WASM local (ex.: blake3-wasm-rs). Padrão: false. */
   readonly allowWasm?: boolean;
-  /** Permite 'unsafe-inline' em script-src (ex.: runtimes SSR específicos como Angular Preflight). Padrão: false. */
-  readonly allowInlineScript?: boolean;
+  /** Nonce criptográfico hexadecimal de 32 caracteres por requisição adicionado como 'nonce-<hex>' em script-src. */
+  readonly scriptNonce?: string;
   /** Permite 'unsafe-inline' em style-src (necessário para estilos inline de frameworks UI). Padrão: true. */
   readonly allowInlineStyle?: boolean;
   /** Permite conexões locais em connect-src (http://127.0.0.1:* e http://localhost:*). Padrão: false. */
@@ -92,7 +92,7 @@ function dedupe(values: readonly string[]): string[] {
 export function buildOfflineCsp(options: CspOptions = {}): string {
   const {
     allowWasm = false,
-    allowInlineScript = false,
+    scriptNonce,
     allowInlineStyle = true,
     allowLocalhostConnect = false,
     solanaRpcOrigins = [],
@@ -104,8 +104,13 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
   } = options;
 
   const scriptTokens = ["'self'"];
-  if (allowInlineScript) {
-    scriptTokens.push("'unsafe-inline'");
+  if (scriptNonce !== undefined) {
+    if (!/^[0-9a-f]{32}$/.test(scriptNonce)) {
+      throw new Error(
+        `Nonce CSP inválido em scriptNonce (esperado hexadecimal de 32 caracteres): "${scriptNonce}".`,
+      );
+    }
+    scriptTokens.push(`'nonce-${scriptNonce}'`);
   }
   if (allowWasm) {
     scriptTokens.push("'wasm-unsafe-eval'");

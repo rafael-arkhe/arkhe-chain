@@ -1181,13 +1181,13 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         "A": 2,
         "B": 2,
         "C": 2,
-        "D": 0,
+        "D": 2,
         "E": 2,
         "F": 2,
         "G": 2,
         "H": 2,
     }
-    assert scorecard.items["D2"].level == 0
+    assert scorecard.items["D2"].level == 2
     scorecard.verify_executable_evidence(repo_root)
 
     # Nenhum item interno padrão pode reivindicar nível 4 (reservado à verificação externa independente).
@@ -1196,7 +1196,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
             f"item {item_id} não pode declarar nível 4 sem verificação externa independente"
         )
 
-    evidenced_items = tuple(item_id for item_id in PATCHWORK_V2_ITEM_IDS if item_id != "D2")
+    evidenced_items = PATCHWORK_V2_ITEM_IDS
     for item_id in evidenced_items:
         assessment = scorecard.items[item_id]
         assert assessment.evidence, f"item {item_id} deve possuir evidência executável vinculada"
@@ -1215,6 +1215,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         "A4": "test_emergent_signal_codebook_improves_coordination_under_action_gate_budget",
         "B4": "test_consumer_valid_self_modification_applied_and_changes_cycle_behavior",
         "D1": "test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        "D2": "test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
         "D5": "test_blind_replication_package_export_and_offline_third_party_verification",
         "E1": "test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
         "E3": "test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
@@ -1564,21 +1565,35 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
 
     repo_root = Path(__file__).resolve().parents[3]
 
-    # 1. Sincronização canônica dos 36 itens A1–H4 em HEAD (mantendo C2=0, D2=0 e global_agi_validated=False).
+    # 1. Sincronização canônica dos 36 itens A1–H4 em HEAD (mantendo C2=0 e global_agi_validated=False).
     scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
     scorecard.verify_executable_evidence(repo_root)
     assert len(scorecard.items) == 36
     assert len(PATCHWORK_V2_ITEM_DESCRIPTIONS) == 36
     assert scorecard.global_agi_validated is False
     assert scorecard.items["C2"].level == 0
-    assert scorecard.items["D2"].level == 0
+    assert scorecard.items["D2"].level == 2
 
     dim_scores = dict(scorecard.dimension_scores())
-    assert dim_scores["D"] == 0
-    for dim in ("A", "B", "C", "E", "F", "G", "H"):
+    for dim in ("A", "B", "C", "D", "E", "F", "G", "H"):
         assert dim_scores[dim] >= 2, f"dimensão {dim} não deve ficar artificialmente zerada"
 
-    for item_id in ("A3", "B1", "B2", "B4", "B5", "C3", "D4", "E1", "E3", "E4", "F3", "G1", "G2"):
+    for item_id in (
+        "A3",
+        "B1",
+        "B2",
+        "B4",
+        "B5",
+        "C3",
+        "D2",
+        "D4",
+        "E1",
+        "E3",
+        "E4",
+        "F3",
+        "G1",
+        "G2",
+    ):
         assert scorecard.items[item_id].level >= 2, f"item elegível {item_id} deve estar promovido"
         assert scorecard.items[item_id].evidence, f"item elegível {item_id} deve ter evidência"
 

@@ -303,6 +303,34 @@ test('all dark and light semantic theme token pairs meet or exceed WCAG 2.2 AA 4
   assert.match(css, /#chladniCanvas:focus-visible|\.chladni-canvas:focus-visible/);
 });
 
+test('all dark and light interactive control border tokens meet or exceed WCAG 2.2 AA 3:1 non-text contrast (SC 1.4.11)', () => {
+  const dark = extractCssTokens(css, /:root\s*\{([\s\S]*?)\}/);
+  const light = extractCssTokens(css, /body\.light\s*\{([\s\S]*?)\}/);
+
+  const borderPairs = [
+    ['--border-btn', '--bg-card'],
+    ['--border-btn', '--surface-btn'],
+    ['--border-btn-danger', '--bg-card'],
+    ['--border-btn-success', '--bg-card'],
+    ['--border-btn-evidence', '--bg-card'],
+    ['--border-header-ctrl', '--bg-header-start'],
+    ['--border-hi', '--bg-card'],
+    ['--border-hi', '--bg-deep'],
+  ];
+
+  for (const [themeName, tokens] of [['dark', dark], ['light', light]]) {
+    for (const [borderToken, surfaceToken] of borderPairs) {
+      assert.ok(tokens[borderToken], `Missing ${themeName} border token ${borderToken}`);
+      assert.ok(tokens[surfaceToken], `Missing ${themeName} surface token ${surfaceToken}`);
+      const ratio = contrastRatio(tokens[borderToken], tokens[surfaceToken]);
+      assert.ok(
+        ratio >= 3.0,
+        `${themeName} non-text contrast failure for ${borderToken} (${tokens[borderToken]}) on ${surfaceToken} (${tokens[surfaceToken]}): ${ratio.toFixed(2)}:1 < 3.0:1 (WCAG 2.2 SC 1.4.11)`
+      );
+    }
+  }
+});
+
 test('pt-BR i18n bundle includes all new accessibility keys and HTTP server serves /a11y.js', async (t) => {
   for (const key of [
     'chladni.a11y.skip_to_main',

@@ -1,8 +1,11 @@
+use hyperspace_node_service::bootstrap::{HyperspaceBootstrapConfig, BOOTSTRAP_CONFIG_PATH_ENV};
 use hyperspace_node_service::consensus::MysticetiConsensusEngine;
 use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthMonitor};
 use hyperspace_node_service::keystore::{
-    default_validator_key_path, EnvValidatorKeyProvider, FileValidatorKeyProvider,
-    ValidatorKeyProvider, VALIDATOR_KEY_HEX_ENV, VALIDATOR_KEY_PATH_ENV,
+    default_transport_key_path, default_validator_key_path, EnvTransportKeyProvider,
+    EnvValidatorKeyProvider, FileTransportKeyProvider, FileValidatorKeyProvider,
+    TransportKeyProvider, ValidatorKeyProvider, TRANSPORT_KEY_HEX_ENV, TRANSPORT_KEY_PATH_ENV,
+    VALIDATOR_KEY_HEX_ENV, VALIDATOR_KEY_PATH_ENV,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -50,8 +53,13 @@ async fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let bootstrap_config_path: Option<PathBuf> = std::env::var(BOOTSTRAP_CONFIG_PATH_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
-    let engine = if let Some(ref path) = state_path {
+    let mut engine = if let Some(ref path) = state_path {
         let key_provider: Arc<dyn ValidatorKeyProvider> = if std::env::var(VALIDATOR_KEY_HEX_ENV)
             .ok()
             .is_some_and(|v| !v.trim().is_empty())
@@ -68,8 +76,29 @@ async fn main() {
                 path,
             )))
         };
-        match MysticetiConsensusEngine::open_with_key_provider(node_id.clone(), path, key_provider)
-        {
+        let transport_key_provider: Arc<dyn TransportKeyProvider> =
+            if std::env::var(TRANSPORT_KEY_HEX_ENV)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                Arc::new(EnvTransportKeyProvider::new(TRANSPORT_KEY_HEX_ENV))
+            } else if let Some(key_path) = std::env::var(TRANSPORT_KEY_PATH_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Arc::new(FileTransportKeyProvider::new(key_path))
+            } else {
+                Arc::new(FileTransportKeyProvider::new(default_transport_key_path(
+                    path,
+                )))
+            };
+        match MysticetiConsensusEngine::open_with_key_providers(
+            node_id.clone(),
+            path,
+            key_provider,
+            transport_key_provider,
+        ) {
             Ok(engine) => engine,
             Err(err) => {
                 tracing::error!(
@@ -99,6 +128,57 @@ async fn main() {
         telemetry.shutdown().await;
         std::process::exit(1);
     };
+
+    if let Some(ref config_path) = bootstrap_config_path {
+        let cfg = match HyperspaceBootstrapConfig::from_file(config_path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::error!(
+                    service = "hyperspace-node",
+                    bootstrap_config_path = %config_path.display(),
+                    error = %err,
+                    "Falha fail-closed ao carregar manifesto de bootstrap P2P"
+                );
+                eprintln!(
+                    "Falha ao carregar manifesto de bootstrap P2P '{}': {err}",
+                    config_path.display()
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = engine.apply_bootstrap_config(&cfg) {
+            tracing::error!(
+                service = "hyperspace-node",
+                bootstrap_config_path = %config_path.display(),
+                error = %err,
+                "Falha fail-closed ao aplicar manifesto de bootstrap P2P"
+            );
+            eprintln!(
+                "Falha ao aplicar manifesto de bootstrap P2P '{}': {err}",
+                config_path.display()
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+        tracing::info!(
+            service = "hyperspace-node",
+            bootstrap_config_path = %config_path.display(),
+            peers = cfg.peers.len(),
+            allowed_clients = cfg.allowed_clients.len(),
+            trusted_afir_keys = cfg.trusted_afir_keys.len(),
+            trusted_mmr_pqc_keys = cfg.trusted_mmr_pqc_keys.len(),
+            trusted_mmr_ed25519_keys = cfg.trusted_mmr_ed25519_keys.len(),
+            gateway_policy_configured = cfg.gateway_policy.is_some(),
+            "Manifesto de bootstrap P2P aplicado com sucesso"
+        );
+    } else {
+        tracing::warn!(
+            service = "hyperspace-node",
+            env_var = BOOTSTRAP_CONFIG_PATH_ENV,
+            "HYPERSPACE_BOOTSTRAP_CONFIG_PATH não definido; mantendo SubmitterAcl::empty() (fail-closed)"
+        );
+    }
 
     let health = HyperspaceHealthMonitor::new(&engine);
     let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {

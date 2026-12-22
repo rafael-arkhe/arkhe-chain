@@ -69,7 +69,7 @@ erros dessa coleta não impedem a limpeza em `finally`.
 **Estado atual:** a corrida nativa de 2026-10-20 produziu 22/22 receipts na mesma
 tupla, com limpeza confirmada. O vetor `seccomp-inventory` executou 396 casos,
 cobriu 360/360 regras, avaliou o BPF candidato carregado e passou a revisão da
-cadeia herdada (2 filtros no alvo, 1 no controlo, delta candidato de 1). A
+cadeia herdada (2 filtros no alvo, 1 no controle, delta candidato de 1). A
 evidência está em
 `docs/evidence/2026-10-20T134143Z-unified-dynamic-trial5/unified-results.json`.
 

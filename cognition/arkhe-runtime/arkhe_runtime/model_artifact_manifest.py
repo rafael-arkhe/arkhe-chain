@@ -51,6 +51,18 @@ MODEL_ARTIFACT_SIGNATURE_DOMAIN = b"ARKHE:MODEL:ARTIFACT:MANIFEST:v1\x00"
 MODEL_ARTIFACT_SIGNATURE_ALGORITHM = "Ed25519"
 MODEL_ARTIFACT_INVARIANT = "INV-ARKHE-09"
 
+AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
+AIBOM_BOM_FORMAT = "CycloneDX"
+AIBOM_SPEC_VERSION = "1.5"
+AIBOM_OFFLINE_VERIFIER_PATH = "H5 -> V2"
+ALLOWED_AI_ARTIFACT_KINDS: frozenset[str] = frozenset({"model", "tokenizer", "dataset", "engine"})
+RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
+RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
+RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
+GOV2_TARGETS: tuple[str, str] = ("TW4", "TW5")
+RING6_CANONICAL_ESCALATION_PATH = "L4 -> RING 6 (R1-R9)"
+RING6_REQUIRED_STAGES: tuple[str, ...] = ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9")
+
 ALLOWED_QAT_SCHEMES: frozenset[str] = frozenset({"1.58-bit", "BitLLM", "1.58-bit/BitLLM"})
 REQUIRED_QAT_TERNARY_LEVELS: tuple[int, int, int] = (-1, 0, 1)
 REQUIRED_ATTENTION_TYPE = "GQA"
@@ -694,6 +706,302 @@ def verify_model_artifact_manifest(
 
 
 @dataclass(frozen=True)
+class AiArtifactPin:
+    """Contrato imutável de pinagem de artefato de IA (`A1/A2/GOV1/GOV3`, Ring 0–6 v7).
+
+    Lista cada modelo, tokenizer, dataset ou engine pinado por commit SHA imutável de
+    40 dígitos hexadecimais (`hf_commit_sha`), digest `weights_sha256` de 64 hex,
+    dual-epoch (`policy_epoch` + `safety_plane_epoch`) e referência de assinatura
+    verificável offline (`H5 -> V2`).
+    """
+
+    model_id: str
+    hf_commit_sha: str
+    weights_sha256: str
+    policy_epoch: int
+    safety_plane_epoch: int
+    signature_ref: str
+    artifact_kind: str = "model"
+    artifact_uri: str | None = None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed e serializa o pin de artefato de IA."""
+        model_id = _require_non_empty_exact_identifier(self.model_id, "model_id")
+        hf_commit_sha = _require_non_zero_hex(self.hf_commit_sha, "hf_commit_sha", length=40)
+        weights_sha256 = _require_non_zero_hex(self.weights_sha256, "weights_sha256", length=64)
+        policy_epoch = _require_strict_pos_int(self.policy_epoch, "policy_epoch")
+        safety_plane_epoch = _require_strict_pos_int(self.safety_plane_epoch, "safety_plane_epoch")
+        if not isinstance(self.signature_ref, str) or not self.signature_ref.strip():
+            raise ModelArtifactManifestError(
+                "Campo obrigatório 'signature_ref' ausente ou vazio para verificação offline H5 -> V2.",
+                reason="missing_signature_ref",
+            )
+        signature_ref = self.signature_ref.strip()
+        if (
+            not isinstance(self.artifact_kind, str)
+            or self.artifact_kind.strip() not in ALLOWED_AI_ARTIFACT_KINDS
+        ):
+            raise ModelArtifactManifestError(
+                f"artifact_kind deve estar em {sorted(ALLOWED_AI_ARTIFACT_KINDS)}; "
+                f"recebido {self.artifact_kind!r}.",
+                reason="invalid_artifact_kind",
+            )
+        artifact_kind = self.artifact_kind.strip()
+        payload: dict[str, Any] = {
+            "artifact_kind": artifact_kind,
+            "hf_commit_sha": hf_commit_sha,
+            "model_id": model_id,
+            "policy_epoch": policy_epoch,
+            "safety_plane_epoch": safety_plane_epoch,
+            "signature_ref": signature_ref,
+            "weights_sha256": weights_sha256,
+        }
+        if self.artifact_uri is not None:
+            if not isinstance(self.artifact_uri, str) or not self.artifact_uri.strip():
+                raise ModelArtifactManifestError(
+                    "artifact_uri deve ser string não vazia quando fornecida.",
+                    reason="invalid_artifact_uri",
+                )
+            uri = self.artifact_uri.strip()
+            uri_lower = uri.lower()
+            if "/resolve/" in uri_lower:
+                if (
+                    any(
+                        f"/resolve/{alias}/" in uri_lower
+                        for alias in ("main", "master", "latest", "head", "stable", "prod")
+                    )
+                    or f"/resolve/{hf_commit_sha}/" not in uri_lower
+                ):
+                    raise ModelArtifactManifestError(
+                        f"artifact_uri mutável ou divergente de hf_commit_sha ({hf_commit_sha}): {uri!r}.",
+                        reason="mutable_artifact_uri_forbidden",
+                    )
+            payload["artifact_uri"] = uri
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AiArtifactPin:
+        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON."""
+        if not isinstance(data, Mapping):
+            raise ModelArtifactManifestError(
+                "Entrada de AiArtifactPin deve ser um objeto JSON.",
+                reason="invalid_aibom_artifact",
+            )
+        pin = cls(
+            model_id=data.get("model_id", ""),
+            hf_commit_sha=data.get("hf_commit_sha", ""),
+            weights_sha256=data.get("weights_sha256", ""),
+            policy_epoch=data.get("policy_epoch", 0),
+            safety_plane_epoch=data.get("safety_plane_epoch", 0),
+            signature_ref=data.get("signature_ref", ""),
+            artifact_kind=data.get("artifact_kind", "model"),
+            artifact_uri=data.get("artifact_uri"),
+        )
+        pin.to_canonical_dict()
+        return pin
+
+
+@dataclass(frozen=True)
+class AibomDocument:
+    """Documento AIBOM (`A1/GOV3`, CycloneDX AI / SPDX) validável offline por `H5 -> V2`.
+
+    Codifica explicitamente os refinamentos Ring 0–6 v7 exigidos para promoção em `GOV4`:
+    - `MTACE -> {H4, FS}`
+    - `H5 <-> FS` (`in-flight` / `consumed`)
+    - `FS -> R6 -> H5 + L5 + V1`
+    - `V0 -> H5` (âncora formal condicionando `GOV4`)
+    - `GOV2 -> {TW4, TW5}`
+    - Caminho canônico único `L4 -> RING 6 (R1-R9)` (`R8` RFC 3161 Freshness e `R9` Policy Validation).
+    """
+
+    artifacts: tuple[AiArtifactPin, ...]
+    v0_formal_anchor_digest: str
+    signature_ref: str
+    ring0_fs_state: str = "consumed"
+    ring0_mtace_targets: tuple[str, ...] = RING0_MTACE_TARGETS
+    ring0_fs_escalation_chain: tuple[str, ...] = RING0_FS_ESCALATION_CHAIN
+    gov2_targets: tuple[str, ...] = GOV2_TARGETS
+    canonical_escalation_path: str = RING6_CANONICAL_ESCALATION_PATH
+    ring6_stages: tuple[str, ...] = RING6_REQUIRED_STAGES
+    offline_verifier_path: str = AIBOM_OFFLINE_VERIFIER_PATH
+    bom_format: str = AIBOM_BOM_FORMAT
+    spec_version: str = AIBOM_SPEC_VERSION
+    schema_version: str = AIBOM_SCHEMA_VERSION
+    aibom_digest: str | None = None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida estruturalmente em modo fail-closed e serializa o `AibomDocument`."""
+        if self.schema_version != AIBOM_SCHEMA_VERSION:
+            raise ModelArtifactManifestError(
+                f"AIBOM schema_version incompatível: esperado '{AIBOM_SCHEMA_VERSION}', "
+                f"recebido {self.schema_version!r}.",
+                reason="invalid_aibom_schema_version",
+            )
+        if not isinstance(self.artifacts, (tuple, list)) or len(self.artifacts) == 0:
+            raise ModelArtifactManifestError(
+                "AIBOM deve declarar ao menos um AiArtifactPin imutável.",
+                reason="empty_aibom_artifacts",
+            )
+        canonical_artifacts = []
+        for pin in self.artifacts:
+            if not isinstance(pin, AiArtifactPin):
+                raise ModelArtifactManifestError(
+                    "Todos os itens de AibomDocument.artifacts devem ser AiArtifactPin.",
+                    reason="invalid_aibom_artifact",
+                )
+            canonical_artifacts.append(pin.to_canonical_dict())
+
+        v0_anchor = _require_non_zero_hex(
+            self.v0_formal_anchor_digest, "v0_formal_anchor_digest", length=64
+        )
+        if not isinstance(self.signature_ref, str) or not self.signature_ref.strip():
+            raise ModelArtifactManifestError(
+                "AIBOM exige signature_ref verificável offline em H5 -> V2.",
+                reason="missing_aibom_signature_ref",
+            )
+        if self.ring0_fs_state not in RING0_FS_STATES:
+            raise ModelArtifactManifestError(
+                f"ring0_fs_state inválido: esperado em {sorted(RING0_FS_STATES)}, "
+                f"recebido {self.ring0_fs_state!r}.",
+                reason="invalid_ring0_fs_state",
+            )
+        if tuple(self.ring0_mtace_targets) != RING0_MTACE_TARGETS:
+            raise ModelArtifactManifestError(
+                f"MTACE deve direcionar exclusivamente para {RING0_MTACE_TARGETS}; "
+                f"recebido {self.ring0_mtace_targets!r}.",
+                reason="invalid_ring0_mtace_targets",
+            )
+        if tuple(self.ring0_fs_escalation_chain) != RING0_FS_ESCALATION_CHAIN:
+            raise ModelArtifactManifestError(
+                f"Cadeia de escalonamento FS inválida: esperado {RING0_FS_ESCALATION_CHAIN}, "
+                f"recebido {self.ring0_fs_escalation_chain!r}.",
+                reason="invalid_ring0_fs_escalation_chain",
+            )
+        if tuple(self.gov2_targets) != GOV2_TARGETS:
+            raise ModelArtifactManifestError(
+                f"GOV2 deve referenciar {GOV2_TARGETS}; recebido {self.gov2_targets!r}.",
+                reason="invalid_gov2_targets",
+            )
+        if self.canonical_escalation_path != RING6_CANONICAL_ESCALATION_PATH:
+            raise ModelArtifactManifestError(
+                f"Caminho canônico Ring 6 inválido: esperado '{RING6_CANONICAL_ESCALATION_PATH}', "
+                f"recebido {self.canonical_escalation_path!r}.",
+                reason="invalid_ring6_escalation_path",
+            )
+        if tuple(self.ring6_stages) != RING6_REQUIRED_STAGES:
+            raise ModelArtifactManifestError(
+                f"RING 6 deve incluir todos os estágios R1–R9 (incluindo R8 e R9); "
+                f"recebido {self.ring6_stages!r}.",
+                reason="invalid_ring6_stages",
+            )
+        if self.offline_verifier_path != AIBOM_OFFLINE_VERIFIER_PATH:
+            raise ModelArtifactManifestError(
+                f"offline_verifier_path deve ser '{AIBOM_OFFLINE_VERIFIER_PATH}'; "
+                f"recebido {self.offline_verifier_path!r}.",
+                reason="invalid_offline_verifier_path",
+            )
+        return {
+            "artifacts": canonical_artifacts,
+            "bom_format": str(self.bom_format).strip(),
+            "canonical_escalation_path": self.canonical_escalation_path,
+            "gov2_targets": list(GOV2_TARGETS),
+            "offline_verifier_path": self.offline_verifier_path,
+            "ring0_fs_escalation_chain": list(RING0_FS_ESCALATION_CHAIN),
+            "ring0_fs_state": self.ring0_fs_state,
+            "ring0_mtace_targets": list(RING0_MTACE_TARGETS),
+            "ring6_stages": list(RING6_REQUIRED_STAGES),
+            "schema_version": self.schema_version,
+            "signature_ref": self.signature_ref.strip(),
+            "spec_version": str(self.spec_version).strip(),
+            "v0_formal_anchor_digest": v0_anchor,
+        }
+
+    def compute_aibom_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico determinístico do `AibomDocument`."""
+        return sha256_canonical(self.to_canonical_dict())
+
+    def verify_offline(
+        self,
+        *,
+        expected_model_id: str | None = None,
+        expected_weights_sha256: str | None = None,
+        require_consumed_fs_state: bool = True,
+    ) -> str:
+        """Verifica o AIBOM offline (`H5 -> V2`) sem dependência de rede e retorna o digest."""
+        computed_digest = self.compute_aibom_digest()
+        if self.aibom_digest is not None:
+            declared = _require_non_zero_hex(self.aibom_digest, "aibom_digest", length=64)
+            if declared != computed_digest:
+                raise ModelArtifactManifestError(
+                    f"aibom_digest declarado ({declared}) diverge do calculado ({computed_digest}).",
+                    reason="aibom_digest_mismatch",
+                )
+        if require_consumed_fs_state and self.ring0_fs_state != "consumed":
+            raise ModelArtifactManifestError(
+                "GOV4 exige estado FS 'consumed' no handoff H5 <-> FS antes da promoção.",
+                reason="ring0_fs_not_consumed",
+            )
+        if expected_model_id is not None or expected_weights_sha256 is not None:
+            norm_weights = (
+                _require_non_zero_hex(expected_weights_sha256, "expected_weights_sha256", length=64)
+                if expected_weights_sha256 is not None
+                else None
+            )
+            matched = False
+            for pin in self.artifacts:
+                model_ok = (
+                    expected_model_id is None or pin.model_id.strip() == expected_model_id.strip()
+                )
+                weights_ok = (
+                    norm_weights is None or pin.weights_sha256.strip().lower() == norm_weights
+                )
+                if model_ok and weights_ok:
+                    matched = True
+                    break
+            if not matched:
+                raise ModelArtifactManifestError(
+                    f"AIBOM não contém pin correspondente para model_id={expected_model_id!r} "
+                    f"e weights_sha256={norm_weights!r}.",
+                    reason="aibom_artifact_pin_mismatch",
+                )
+        return computed_digest
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AibomDocument:
+        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro."""
+        if not isinstance(data, Mapping):
+            raise ModelArtifactManifestError(
+                "Documento AIBOM deve ser um objeto JSON.",
+                reason="invalid_aibom_document",
+            )
+        raw_artifacts = data.get("artifacts")
+        if not isinstance(raw_artifacts, list) or len(raw_artifacts) == 0:
+            raise ModelArtifactManifestError(
+                "Documento AIBOM exige lista não vazia em 'artifacts'.",
+                reason="empty_aibom_artifacts",
+            )
+        pins = tuple(AiArtifactPin.from_dict(item) for item in raw_artifacts)
+        doc = cls(
+            artifacts=pins,
+            v0_formal_anchor_digest=data.get("v0_formal_anchor_digest", ""),
+            signature_ref=data.get("signature_ref", ""),
+            ring0_fs_state=data.get("ring0_fs_state", ""),
+            ring0_mtace_targets=tuple(data.get("ring0_mtace_targets", ())),
+            ring0_fs_escalation_chain=tuple(data.get("ring0_fs_escalation_chain", ())),
+            gov2_targets=tuple(data.get("gov2_targets", ())),
+            canonical_escalation_path=data.get("canonical_escalation_path", ""),
+            ring6_stages=tuple(data.get("ring6_stages", ())),
+            offline_verifier_path=data.get("offline_verifier_path", ""),
+            bom_format=data.get("bom_format", AIBOM_BOM_FORMAT),
+            spec_version=data.get("spec_version", AIBOM_SPEC_VERSION),
+            schema_version=data.get("schema_version", ""),
+            aibom_digest=data.get("aibom_digest"),
+        )
+        doc.to_canonical_dict()
+        return doc
+
+
+@dataclass(frozen=True)
 class ModelPinRecord:
     """Registro imutável de pinagem de um `ModelArtifactManifest` no `ModelRegistry`."""
 
@@ -719,6 +1027,7 @@ class ModelPromotionRecord:
     promoted_at: int
     promoted_by: str
     global_agi_validated: bool = False
+    aibom_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -757,6 +1066,7 @@ class ModelRegistryLifecycleAdapter(Protocol):
         weights_bytes: bytes | None = None,
         expected_manifest: ModelArtifactManifest | None = None,
         f1_manifest: ExperimentManifest | None = None,
+        aibom_document: AibomDocument | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -775,15 +1085,28 @@ class ModelRegistryLifecycleAdapter(Protocol):
 
 
 __all__ = [
+    "AIBOM_BOM_FORMAT",
+    "AIBOM_OFFLINE_VERIFIER_PATH",
+    "AIBOM_SCHEMA_VERSION",
+    "AIBOM_SPEC_VERSION",
+    "ALLOWED_AI_ARTIFACT_KINDS",
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
+    "GOV2_TARGETS",
     "MODEL_ARTIFACT_INVARIANT",
     "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
+    "RING0_FS_ESCALATION_CHAIN",
+    "RING0_FS_STATES",
+    "RING0_MTACE_TARGETS",
+    "RING6_CANONICAL_ESCALATION_PATH",
+    "RING6_REQUIRED_STAGES",
+    "AiArtifactPin",
+    "AibomDocument",
     "ArtifactProvenanceBlock",
     "HarnessArtifactBlock",
     "ModelArtifactManifest",

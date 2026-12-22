@@ -53,6 +53,15 @@ REQUIRED_CONNECTOR_SLA_FIELDS = (
     "rto_seconds",
     "max_retries",
 )
+CONNECTOR_MAX_TIMEOUT_MS = {
+    "agievm": 5000,
+    "juno": 10000,
+    "salesforce-crm-bridge": 10000,
+    "mcp": 5000,
+}
+REQUIRED_CONNECTOR_FAIL_CLOSED_MODES = {
+    "salesforce-crm-bridge": ("ERR_WITNESS_REQUIRED", "ERR_ROLLBACK_DETECTED"),
+}
 FAIL_CLOSED_MODE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 ASCII_DIAGRAM_TOKENS = ("-->", "->", "┌", "+---")
@@ -597,6 +606,38 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
             if "max_retries" in sla_values:
                 if not isinstance(sla_values["max_retries"], int) or sla_values["max_retries"] < 0:
                     errors.append(f"{prefix}: sla.max_retries must be an integer >= 0")
+            max_timeout_ms = CONNECTOR_MAX_TIMEOUT_MS.get(name)
+            if (
+                max_timeout_ms is not None
+                and "timeout_ms" in sla_values
+                and sla_values["timeout_ms"] > max_timeout_ms
+            ):
+                errors.append(
+                    f"{prefix}: sla.timeout_ms ({sla_values['timeout_ms']}) exceeds canonical ceiling {max_timeout_ms}"
+                )
+
+        if name == "juno":
+            failover = entry.get("multi_endpoint_failover")
+            if not isinstance(failover, dict):
+                errors.append(f"{prefix}: missing or invalid 'multi_endpoint_failover' object")
+            else:
+                if failover.get("supported") is not True:
+                    errors.append(
+                        f"{prefix}: multi_endpoint_failover.supported must be true, "
+                        f"got {failover.get('supported')!r}"
+                    )
+                status = failover.get("status")
+                if not isinstance(status, str) or status.strip() != "implemented":
+                    errors.append(
+                        f"{prefix}: multi_endpoint_failover.status must be 'implemented', "
+                        f"got {status!r}"
+                    )
+                config_field = failover.get("config_field")
+                if not isinstance(config_field, str) or not config_field.strip():
+                    errors.append(
+                        f"{prefix}: multi_endpoint_failover.config_field must be a non-empty string, "
+                        f"got {config_field!r}"
+                    )
 
         # 3. fail_closed_modes: non-empty list of verifiable error/rejection codes.
         modes = entry.get("fail_closed_modes")
@@ -618,6 +659,11 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
                 if mode in seen_modes:
                     errors.append(f"{prefix}: duplicate fail_closed_modes entry {mode!r}")
                 seen_modes.add(mode)
+            for required_mode in REQUIRED_CONNECTOR_FAIL_CLOSED_MODES.get(name, ()):
+                if required_mode not in seen_modes:
+                    errors.append(
+                        f"{prefix}: fail_closed_modes missing required code {required_mode!r}"
+                    )
 
         # 4. integration_test_refs: non-empty list of existing relative test file paths.
         test_refs = entry.get("integration_test_refs")
@@ -1230,13 +1276,34 @@ def check_slo_budgets_parity(root=ROOT, budgets_path=None, blueprints_path=None)
         for field in ("p95_ms", "p99_ms", "timeout_ms"):
             val = slo_entry.get(field)
             bp_val = bp_sla.get(field)
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val <= 0
+            ):
                 errors.append(f"slo_budgets[connectors.{conn_name}]: {field} must be > 0")
-            elif isinstance(bp_val, (int, float)) and not isinstance(bp_val, bool) and val > bp_val:
-                errors.append(
-                    f"slo_budgets[connectors.{conn_name}]: {field}={val} exceeds blueprint SLA {bp_val}"
+            else:
+                if (
+                    isinstance(bp_val, (int, float))
+                    and not isinstance(bp_val, bool)
+                    and val > bp_val
+                ):
+                    errors.append(
+                        f"slo_budgets[connectors.{conn_name}]: {field}={val} exceeds blueprint SLA {bp_val}"
+                    )
+                max_timeout_ms = (
+                    CONNECTOR_MAX_TIMEOUT_MS.get(conn_name) if field == "timeout_ms" else None
                 )
-        p95, p99 = slo_entry.get("p95_ms"), slo_entry.get("p99_ms")
+                if max_timeout_ms is not None and val > max_timeout_ms:
+                    errors.append(
+                        f"slo_budgets[connectors.{conn_name}]: timeout_ms={val} exceeds canonical ceiling {max_timeout_ms}"
+                    )
+        p95, p99, timeout_ms = (
+            slo_entry.get("p95_ms"),
+            slo_entry.get("p99_ms"),
+            slo_entry.get("timeout_ms"),
+        )
         if (
             isinstance(p95, (int, float))
             and isinstance(p99, (int, float))
@@ -1245,6 +1312,16 @@ def check_slo_budgets_parity(root=ROOT, budgets_path=None, blueprints_path=None)
             and p95 > p99
         ):
             errors.append(f"slo_budgets[connectors.{conn_name}]: p95_ms ({p95}) > p99_ms ({p99})")
+        if (
+            isinstance(p99, (int, float))
+            and isinstance(timeout_ms, (int, float))
+            and not isinstance(p99, bool)
+            and not isinstance(timeout_ms, bool)
+            and p99 > timeout_ms
+        ):
+            errors.append(
+                f"slo_budgets[connectors.{conn_name}]: p99_ms ({p99}) > timeout_ms ({timeout_ms})"
+            )
         err_rate = slo_entry.get("max_error_rate")
         if (
             isinstance(err_rate, bool)
@@ -1273,13 +1350,30 @@ def check_slo_budgets_parity(root=ROOT, budgets_path=None, blueprints_path=None)
         for field in ("p95_ms", "p99_ms", "timeout_ms"):
             val = svc.get(field)
             bp_val = bp_sla.get(field)
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val <= 0
+            ):
                 errors.append(f"slo_budgets[services.{svc_name}]: {field} must be > 0")
-            elif isinstance(bp_val, (int, float)) and not isinstance(bp_val, bool) and val > bp_val:
-                errors.append(
-                    f"slo_budgets[services.{svc_name}]: {field}={val} exceeds blueprint '{bp_ref}' SLA {bp_val}"
+            else:
+                if (
+                    isinstance(bp_val, (int, float))
+                    and not isinstance(bp_val, bool)
+                    and val > bp_val
+                ):
+                    errors.append(
+                        f"slo_budgets[services.{svc_name}]: {field}={val} exceeds blueprint '{bp_ref}' SLA {bp_val}"
+                    )
+                max_timeout_ms = (
+                    CONNECTOR_MAX_TIMEOUT_MS.get(bp_ref) if field == "timeout_ms" else None
                 )
-        p95, p99 = svc.get("p95_ms"), svc.get("p99_ms")
+                if max_timeout_ms is not None and val > max_timeout_ms:
+                    errors.append(
+                        f"slo_budgets[services.{svc_name}]: timeout_ms={val} exceeds canonical '{bp_ref}' ceiling {max_timeout_ms}"
+                    )
+        p95, p99, timeout_ms = svc.get("p95_ms"), svc.get("p99_ms"), svc.get("timeout_ms")
         if (
             isinstance(p95, (int, float))
             and isinstance(p99, (int, float))
@@ -1288,6 +1382,16 @@ def check_slo_budgets_parity(root=ROOT, budgets_path=None, blueprints_path=None)
             and p95 > p99
         ):
             errors.append(f"slo_budgets[services.{svc_name}]: p95_ms ({p95}) > p99_ms ({p99})")
+        if (
+            isinstance(p99, (int, float))
+            and isinstance(timeout_ms, (int, float))
+            and not isinstance(p99, bool)
+            and not isinstance(timeout_ms, bool)
+            and p99 > timeout_ms
+        ):
+            errors.append(
+                f"slo_budgets[services.{svc_name}]: p99_ms ({p99}) > timeout_ms ({timeout_ms})"
+            )
         err_rate = svc.get("max_error_rate")
         if (
             isinstance(err_rate, bool)

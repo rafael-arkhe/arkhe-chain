@@ -86,6 +86,7 @@ test('resolveNextLiveMessage deduplica mensagens repetidas de ciclos de polling'
 test('ArkheDrawer, LiveStatus e CopyButton são exportados pelo barrel components/ui.tsx com contratos ARIA completos', () => {
   const uiBarrel = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
   assert.ok(uiBarrel.includes('ArkheDrawer'), 'ui.tsx deve exportar ArkheDrawer');
+  assert.ok(uiBarrel.includes('canCloseArkheDrawer'), 'ui.tsx deve exportar canCloseArkheDrawer');
   assert.ok(uiBarrel.includes('LiveStatus'), 'ui.tsx deve exportar LiveStatus');
   assert.ok(uiBarrel.includes('CopyButton'), 'ui.tsx deve exportar CopyButton');
   assert.ok(uiBarrel.includes('useFocusTrap'), 'ui.tsx deve exportar useFocusTrap');
@@ -186,5 +187,93 @@ test('account-management, bancada, desenvolvimento, shell e development.css apli
     devCss,
     /\.nav-section\{[^}]*color:var\(--arkhe-sidebar-muted\)/,
     'development.css deve estilizar .nav-section com --arkhe-sidebar-muted',
+  );
+});
+
+test('canCloseArkheDrawer bloqueia fechamento enquanto busy está ativo', () => {
+  const canCloseArkheDrawer = loadPureFunction(
+    'components/drawer.tsx',
+    'canCloseArkheDrawer',
+    'busy',
+  );
+
+  assert.equal(canCloseArkheDrawer(), true);
+  assert.equal(canCloseArkheDrawer(undefined), true);
+  assert.equal(canCloseArkheDrawer(false), true);
+  assert.equal(canCloseArkheDrawer(true), false);
+
+  const drawerSrc = readFileSync(join(root, 'components/drawer.tsx'), 'utf8');
+  assert.ok(
+    drawerSrc.includes('readonly busy?: boolean'),
+    'ArkheDrawerProps deve declarar readonly busy?: boolean',
+  );
+  assert.match(
+    drawerSrc,
+    /'aria-busy':\s*busy\s*\?\s*(?:'true'|\('true' as const\))\s*:\s*undefined/,
+    'ArkheDrawer deve expor aria-busy quando busy estiver ativo',
+  );
+  assert.equal(
+    drawerSrc.includes('onEscape: () => onCloseRef.current()'),
+    false,
+    'useFocusTrap não deve chamar onCloseRef.current() incondicionalmente no Escape',
+  );
+  const canCloseMatches = drawerSrc.match(/canCloseArkheDrawer\(/g) ?? [];
+  assert.ok(
+    canCloseMatches.length >= 2,
+    'ArkheDrawer deve consultar canCloseArkheDrawer no useFocusTrap e no listener keydown não-modal',
+  );
+});
+
+test('auditoria/page.tsx passa busy ao ArkheDrawer e desabilita fechar, inputs PEM e retry durante mutações', () => {
+  const auditoria = readFileSync(join(root, 'app/auditoria/page.tsx'), 'utf8');
+
+  assert.match(
+    auditoria,
+    /const\s+\[retryingJobId,\s*setRetryingJobId\]\s*=\s*useState<string\s*\|\s*null>\(null\)/,
+    'auditoria/page.tsx deve manter estado retryingJobId',
+  );
+  const retryBlock = auditoria.match(/async function handleRetryJob\([\s\S]*?\n  \}/);
+  assert.ok(retryBlock, 'auditoria/page.tsx deve definir handleRetryJob');
+  assert.ok(
+    retryBlock[0].includes('setRetryingJobId(jobId)') &&
+      retryBlock[0].includes('finally') &&
+      retryBlock[0].includes('setRetryingJobId(null)'),
+    'handleRetryJob deve controlar retryingJobId com try/finally',
+  );
+
+  assert.match(
+    auditoria,
+    /const\s+drawerBusy\s*=\s*exportBusy\s*\|\|\s*signingJobId\s*!==\s*null\s*\|\|\s*retryingJobId\s*!==\s*null/,
+    'auditoria/page.tsx deve derivar drawerBusy de exportBusy, signingJobId e retryingJobId',
+  );
+  assert.match(
+    auditoria,
+    /<ArkheDrawer[\s\S]*?busy=\{drawerBusy\}/,
+    'ArkheDrawer em auditoria/page.tsx deve receber busy={drawerBusy}',
+  );
+  assert.equal(
+    auditoria.includes('onClose={() => setDrawerOpen(false)}'),
+    false,
+    'ArkheDrawer não deve usar onClose incondicional sem checar drawerBusy',
+  );
+  assert.match(
+    auditoria,
+    /aria-label="Fechar painel"[\s\S]*?disabled=\{drawerBusy\}/,
+    'Botão Fechar painel deve ficar desabilitado enquanto drawerBusy estiver ativo',
+  );
+  assert.match(
+    auditoria,
+    /<input[\s\S]*?type="file"[\s\S]*?disabled=\{exportBusy\}[\s\S]*?setGovernancePemFile/,
+    'Input PEM de criação deve ficar desabilitado enquanto exportBusy estiver ativo',
+  );
+  assert.match(
+    auditoria,
+    /<input[\s\S]*?type="file"[\s\S]*?disabled=\{signingJobId === job\.id\}[\s\S]*?setManualPemFile/,
+    'Input PEM manual deve ficar desabilitado enquanto signingJobId === job.id',
+  );
+  assert.match(
+    auditoria,
+    /disabled=\{retryingJobId === job\.id\}[\s\S]*?handleRetryJob\(job\.id\)[\s\S]*?Reenfileirando…/,
+    'Botão Tentar novamente deve ficar desabilitado com rótulo Reenfileirando… enquanto retryingJobId === job.id',
   );
 });

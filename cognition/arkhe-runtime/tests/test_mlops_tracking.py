@@ -1461,11 +1461,28 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
     assert exc_dvc.value.reason == "dvc_manifest_sha256_mismatch"
 
     # Promoção com todos os vínculos íntegros é aprovada e resolvida
+    from arkhe_runtime.model_artifact_manifest import AiArtifactPin, AibomDocument
+
+    valid_aibom = AibomDocument(
+        artifacts=(
+            AiArtifactPin(
+                model_id=result.manifest.model_id,
+                hf_commit_sha="1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                weights_sha256=result.weights_sha256,
+                policy_epoch=3,
+                safety_plane_epoch=5,
+                signature_ref="sig:ed25519:h5-v2-mlops",
+            ),
+        ),
+        v0_formal_anchor_digest=_hex64("9"),
+        signature_ref="sig:ed25519:h5-v2-mlops",
+    )
     promo = registry.promote(
         result.manifest.model_id,
         promotion_bundle=result.promotion_bundle,
         actor_id="mlops-promoter",
         weights_bytes=result.weights_bytes,
+        aibom_document=valid_aibom,
         expected_dvc_manifest_sha256=expected_dvc_manifest,
         now=RECORDED_AT + 20,
     )
