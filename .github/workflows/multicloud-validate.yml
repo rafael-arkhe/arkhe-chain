@@ -398,6 +398,13 @@ jobs:
             terraform -chdir="ops/multicloud/infra/environments/$environment" init -backend=false -input=false
             terraform -chdir="ops/multicloud/infra/environments/$environment" validate
           done
+      - name: Validate Infracost FinOps configuration and static resource ceilings
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f ops/multicloud/infra/infracost.yml
+          python -m unittest \
+            ops.multicloud.tests.test_infra_manifests.InfraManifestTests.test_infracost_config_covers_dev_and_routing -v
 
   kind-admission:
     name: kind-sigstore-admission
