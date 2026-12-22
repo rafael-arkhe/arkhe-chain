@@ -20,10 +20,139 @@ CANONICAL_PROTO_RELPATH = (
     "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
 )
 CANONICAL_BUF_YAML_RELPATH = "integration/arkhe-federation-proto/buf.yaml"
+CANONICAL_OOD_HARNESS_CONTRACT_RELPATH = "deploy/federation/ood-eval-harness-contract.v1.json"
+QUADRATIC_OOD_HARNESS_CONTRACT_CANDIDATES: tuple[str, ...] = (
+    "deploy/federation/ood-eval-harness-contract.v1.json",
+    "spec/ood-eval-harness-contract.v1.json",
+)
+CANONICAL_OOD_HARNESS_SOURCE_RELPATH = (
+    "cognition/arkhe-runtime/arkhe_runtime/cognitive_candidate_pipeline.py"
+)
+HARNESS_CONTRACT_SCHEMA_VERSION = "arkhe.f3.unified-ood-harness.v1"
+HARNESS_CONTRACT_PROTOCOL_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
+HARNESS_CONTRACT_RUNNER_ID = "arkhe-unified-ood-harness-v1"
+REQUIRED_OOD_HARNESS_CONTRACT_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "protocol_version",
+    "runner_id",
+    "shared_across_domains",
+    "domain_specific_plugins_allowed",
+    "required_record_fields",
+    "harness_code_hash",
+    "contract_digest",
+)
+REQUIRED_OOD_HARNESS_RECORD_FIELDS: tuple[str, ...] = (
+    "contract_version",
+    "runner_id",
+    "harness_code_hash",
+    "domains_evaluated",
+    "domain_harness_hashes",
+    "plugins_enabled",
+    "domain_scaffolding_overrides",
+    "execution_digest",
+)
 DEFAULT_MIN_CANONICAL_PROTO_SHA = "99f5102a51da721f136adef7b4166fd79172885d"
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
+
+
+def _canonical_json_bytes(payload: object) -> bytes:
+    """Serializa payload em JSON canônico UTF-8 determinístico para cálculo de digest SHA-256."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class HarnessContractParity:
+    """Regra de paridade fail-closed do contrato de harness único de avaliação OOD entre repositórios."""
+
+    schema_version: str = HARNESS_CONTRACT_SCHEMA_VERSION
+    protocol_version: str = HARNESS_CONTRACT_PROTOCOL_VERSION
+    runner_id: str = HARNESS_CONTRACT_RUNNER_ID
+    required_fields: tuple[str, ...] = REQUIRED_OOD_HARNESS_CONTRACT_FIELDS
+    required_record_fields: tuple[str, ...] = REQUIRED_OOD_HARNESS_RECORD_FIELDS
+    shared_across_domains: bool = True
+    domain_specific_plugins_allowed: bool = False
+    manifest_relpath: str = CANONICAL_OOD_HARNESS_CONTRACT_RELPATH
+    peer_manifest_candidates: tuple[str, ...] = QUADRATIC_OOD_HARNESS_CONTRACT_CANDIDATES
+    source_relpath: str = CANONICAL_OOD_HARNESS_SOURCE_RELPATH
+
+    def __post_init__(self) -> None:
+        if not self.schema_version.strip():
+            raise ValueError("HarnessContractParity exige schema_version não vazio")
+        if not self.protocol_version.strip():
+            raise ValueError("HarnessContractParity exige protocol_version não vazio")
+        if not self.runner_id.strip():
+            raise ValueError("HarnessContractParity exige runner_id não vazio")
+        if not self.required_fields:
+            raise ValueError("HarnessContractParity exige required_fields não vazio")
+        if not self.required_record_fields:
+            raise ValueError("HarnessContractParity exige required_record_fields não vazio")
+
+    def canonical_harness_code_hash(self) -> str:
+        """Retorna o digest SHA-256 canônico idêntico ao `UnifiedOodHarnessRunner.canonical_default()`."""
+        spec = {
+            "contract_version": self.schema_version,
+            "protocol_version": self.protocol_version,
+            "runner_id": self.runner_id,
+            "shared_across_domains": self.shared_across_domains,
+            "domain_specific_plugins_allowed": self.domain_specific_plugins_allowed,
+        }
+        return hashlib.sha256(_canonical_json_bytes(spec)).hexdigest()
+
+    def compute_contract_digest(self, payload: Mapping[str, object]) -> str:
+        """Calcula o digest SHA-256 determinístico do manifesto de contrato (excluindo `contract_digest`)."""
+        filtered = {key: value for key, value in payload.items() if key != "contract_digest"}
+        return hashlib.sha256(_canonical_json_bytes(filtered)).hexdigest()
+
+    def canonical_manifest_payload(self) -> dict[str, object]:
+        """Gera o documento JSON canônico do contrato de harness único de avaliação OOD."""
+        base: dict[str, object] = {
+            "schema_version": self.schema_version,
+            "protocol_version": self.protocol_version,
+            "runner_id": self.runner_id,
+            "shared_across_domains": self.shared_across_domains,
+            "domain_specific_plugins_allowed": self.domain_specific_plugins_allowed,
+            "required_record_fields": list(self.required_record_fields),
+            "harness_code_hash": self.canonical_harness_code_hash(),
+        }
+        base["contract_digest"] = self.compute_contract_digest(base)
+        return base
+
+    def validate_contract_document(self, doc: object, *, label: str) -> list[str]:
+        """Valida schema, campos obrigatórios, invariantes e digests de um documento de contrato."""
+        raise NotImplementedError(
+            "HarnessContractParity.validate_contract_document ainda não implementado"
+        )
+
+    def validate_source_alignment(
+        self,
+        source_content: str,
+        manifest_doc: Mapping[str, object],
+        *,
+        label: str,
+    ) -> list[str]:
+        """Valida alinhamento entre o código-fonte canônico do harness OOD e o manifesto federado."""
+        raise NotImplementedError(
+            "HarnessContractParity.validate_source_alignment ainda não implementado"
+        )
+
+    def verify(
+        self,
+        chain_dir: Path,
+        *,
+        quadratic_dir: Path | None = None,
+        federated_manifest_path: Path | None = None,
+        require_peer_manifest: bool = False,
+    ) -> tuple[list[str], dict[str, object]]:
+        """Executa a checagem de paridade fail-closed entre `arkhe-chain` e `quadratic-agi`/manifesto federado."""
+        raise NotImplementedError("HarnessContractParity.verify ainda não implementado")
 
 
 @dataclass(frozen=True)
