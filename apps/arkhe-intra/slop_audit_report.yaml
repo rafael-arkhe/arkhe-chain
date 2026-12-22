@@ -1,7 +1,7 @@
 slop_audit:
   target: "apps/arkhe-intra"
   mode: "ratchet"
-  commit: "68da70ef3"
+  commit: "5730f2917"
   token_source: "packages/tokens/src/dtcg/*.tokens.json"
   design_spec_hash: "0x111b852d23bd4f59"
   baseline_commit: "68da70ef3"
@@ -18,5 +18,5 @@ slop_audit:
     ownership: { dtcg_registry_present: true, dtcg_inventory_hex: [], dtcg_semantic_refs: [] }
     fragmentation: { competing_libs: 0, sparkles: 0, em_dashes: 11, arrow_labels: 3 }
   regressions: 0
-  improvements: 5
+  improvements: 0
   verdict: "PASS_RATCHET"

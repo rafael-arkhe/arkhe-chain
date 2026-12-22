@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compareWithBaseline, scanTargetSlop } from './slop-scanner.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(root));
@@ -1455,6 +1456,15 @@ writeFileSync(join(distDir, 'index.d.ts'), buildIndexDts(), 'utf8');
 
 if (process.argv.includes('--gate')) {
   const strict = process.argv.includes('--strict');
+  const targetArg = process.argv.find((a) => a.startsWith('--target='));
+  const baselineArg = process.argv.find((a) => a.startsWith('--baseline='));
+  const defaultTargetDir = join(repoRoot, 'apps', 'arkhe-intra');
+  const targetDir = targetArg ? resolve(repoRoot, targetArg.slice('--target='.length)) : defaultTargetDir;
+  const isDefaultTarget = resolve(targetDir) === resolve(defaultTargetDir);
+  const baselinePath = baselineArg
+    ? resolve(repoRoot, baselineArg.slice('--baseline='.length))
+    : join(root, 'slop_baseline.json');
+
   const mod = await import(pathToFileURL(join(distDir, 'index.js')).href);
   const surfaceCssFiles = [
     { name: 'apps/chladni-dashboard', rel: 'apps/chladni-dashboard/public/dashboard.css' },
@@ -1466,6 +1476,15 @@ if (process.argv.includes('--gate')) {
     .map((entry) => ({ name: entry.name, css: readFileSync(join(repoRoot, entry.rel), 'utf8') }));
 
   const counters = mod.measureSurfaceSlopCounters(surfaceCssFiles);
+  const scan = scanTargetSlop({
+    targetDir,
+    repoRoot,
+    pkgRoot: root,
+    dtcgDir,
+    doNotCreate: mod.SLOP_SPEC_CONTRACT.policy.doNotCreate,
+    competingUiLibraries: mod.SLOP_SPEC_CONTRACT.policy.competingUiLibraries,
+  });
+
   const templateFiles = [
     'apps/chladni-dashboard/public/index.html',
     'apps/preflight/src/app/app.html',
@@ -1489,7 +1508,8 @@ if (process.argv.includes('--gate')) {
     contrastPairs.push({ fg: palette.axis.$value, bg, minRatio: 4.5, label: `chart.${mode}.axis` });
   }
 
-  const interactiveDivMatches = [...templateFiles.matchAll(/<div\b[^>]*\b(?:onClick|\(click\))\s*=/gs)].map((m) => m[0]);
+  const templateInteractiveDivs = [...templateFiles.matchAll(/<div\b[^>]*\b(?:onClick|\(click\))\s*=/gs)].map((m) => m[0]);
+  const interactiveDivMatches = [...new Set([...templateInteractiveDivs, ...scan.findings.interactiveDivMatches])];
   const evaluation = mod.evaluateSlopGates({
     commit: 'HEAD',
     designSpecHash: mod.SLOP_DESIGN_SPEC_HASH,
@@ -1504,55 +1524,98 @@ if (process.argv.includes('--gate')) {
       ],
       tokensCss: tokensCssOutput,
     },
-    tokens: { hardcodedViolations: [], contractDrift: false, removedBaselineTokens: [] },
+    tokens: {
+      hardcodedViolations: scan.findings.hardcodedViolations,
+      contractDrift: scan.dtcgSemanticRefs.length > 0,
+      removedBaselineTokens: [],
+    },
     typography: {
       minBodyFontPx: parseInt(dashboardCraft.typography.minBodySize.$value, 10),
-      dimBodyMatches: [],
+      dimBodyMatches: scan.findings.dimBodyMatches,
       typeScaleSteps: dashboardCraft.typography.modularScalePx.length,
-      gradientHeadingMatches: [],
+      gradientHeadingMatches: scan.findings.gradientHeadingMatches,
     },
     color: {
-      defaultPaletteBrandMatches: [],
-      unjustifiedAiColors: [],
+      defaultPaletteBrandMatches: scan.findings.defaultPaletteBrandMatches,
+      unjustifiedAiColors: scan.findings.unjustifiedAiColors,
       contrastPairs,
-      pureBlackGlowMatches: [],
+      pureBlackGlowMatches: scan.findings.pureBlackGlowMatches,
       hasThemeToggle: tokensCssOutput.includes('[data-theme="dark"]') && tokensCssOutput.includes('[data-theme="light"]'),
     },
     layout: {
       radiusScalesPerSurface: counters.radii_per_surface,
-      offScaleSpacings: [],
+      offScaleSpacings: scan.findings.offScaleSpacings,
       nestedCardMatches: [],
-      boilerplateSkeletonMatches: [],
+      boilerplateSkeletonMatches: scan.findings.boilerplateSkeletonMatches,
       hasStructuredLoading: templateFiles.includes('data-loading-state="loading"') && templateFiles.includes('aria-busy="true"'),
     },
     motion: {
       unjustifiedMotionMatches: [],
-      inconsistentMotionMatches: [],
-      reducedMotionCollapsesTo0ms: tokensCssOutput.includes('--craft-duration-fast: 0ms;'),
-      layoutAnimationProperties: [],
+      inconsistentMotionMatches: scan.findings.inconsistentMotionMatches,
+      reducedMotionCollapsesTo0ms: tokensCssOutput.includes('--craft-duration-fast: 0ms;') && scan.reducedMotionOk,
+      layoutAnimationProperties: scan.findings.layoutAnimationProperties,
     },
     a11y: {
       interactiveDivMatches,
       headingSkips: [],
       unlabeledInputs: [],
-      missingAriaStates: [],
+      missingAriaStates: scan.findings.focusRemovedMatches,
     },
     ownership: {
       surfaces: ['packages/tokens', 'apps/chladni-dashboard', 'apps/preflight', 'apps/arkhe-intra'],
       inventedProps: [],
-      duplicatedPatterns: [],
+      duplicatedPatterns: scan.findings.duplicatedPatterns,
     },
     fragmentation: {
-      competingLibraries: [],
+      competingLibraries: scan.findings.competingLibraries,
       tellScoreMaxAllowed: mod.SLOP_SPEC_CONTRACT.tellScoreMaxAllowed,
     },
   });
 
   const ratchet = mod.evaluateSlopRatchet(evaluation, { strict, counters });
+  const baselineMetrics =
+    (isDefaultTarget || baselineArg) && existsSync(baselinePath)
+      ? JSON.parse(readFileSync(baselinePath, 'utf8')).metrics
+      : null;
+  const targetComparison = compareWithBaseline(scan.metrics, baselineMetrics, {
+    defaultToZero: !isDefaultTarget && !baselineArg,
+  });
+
+  const combinedReasons = [
+    ...ratchet.reasons,
+    ...targetComparison.regressions.map(
+      (r) =>
+        `Regressão net-new em ${r.metric}: current=${r.current} > baseline=${r.baseline} (+${r.delta})`,
+    ),
+  ];
+  const combinedNetNew = [
+    ...ratchet.netNewViolations,
+    ...targetComparison.regressions.map((r) => ({
+      counter: r.metric,
+      baseline: r.baseline,
+      current: r.current,
+      delta: r.delta,
+    })),
+  ];
+  const passed = ratchet.passed && targetComparison.regressions.length === 0;
+  const verdict = passed ? 'PASS' : (ratchet.verdict === 'FAIL_A11Y' ? 'FAIL_A11Y' : 'FAIL_SLOP');
+
   const yamlReport = mod.serializeSlopAuditReportYaml(evaluation.report);
   console.log(yamlReport);
-  console.log(JSON.stringify({ mode: ratchet.mode, passed: ratchet.passed, verdict: ratchet.verdict, netNewViolations: ratchet.netNewViolations, reasons: ratchet.reasons }, null, 2));
-  if (!ratchet.passed) {
+  console.log(
+    JSON.stringify(
+      {
+        mode: ratchet.mode,
+        passed,
+        verdict,
+        netNewViolations: combinedNetNew,
+        reasons: combinedReasons,
+      },
+      null,
+      2,
+    ),
+  );
+  if (!passed) {
     process.exit(1);
   }
 } else {

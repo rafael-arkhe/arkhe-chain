@@ -15,6 +15,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  MAX_RADIUS_SCALES,
+  compareWithBaseline,
+  formatRelPath,
+  scanTargetSlop,
+} from './slop-scanner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
@@ -40,30 +46,8 @@ const REPORT_PATH = outArg
   : path.join(TARGET_DIR, 'slop_audit_report.yaml');
 const THRESHOLD = thresholdArg ? Number(thresholdArg.split('=')[1]) : 25;
 
-// Policy constants aligned with SLOP-I1..I28
-const MIN_UI_FONT_PX = 13;
-const MAX_RADIUS_SCALES = 3;
-const BANNED_DEFAULT_ACCENT_HEX = new Set([
-  '#7c3aed', '#6d28d9', '#5b21b6', '#8b5cf6', '#a78bfa', '#a855f7', '#4f46e5', '#6366f1',
-]);
-const BANNED_TAILWIND_CLASSES = [
-  'bg-indigo-', 'text-indigo-', 'bg-violet-', 'text-violet-',
-  'bg-purple-', 'text-purple-', 'text-zinc-500', 'opacity-40',
-];
-
-function walk(dir, exts, out = []) {
-  if (!fs.existsSync(dir)) return out;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === '.next' || entry.name === 'dist') continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) walk(full, exts, out);
-    else if (exts.includes(path.extname(entry.name))) out.push(full);
-  }
-  return out;
-}
-
 function rel(file) {
-  return path.relative(REPO_ROOT, file).replace(/\\/g, '/');
+  return formatRelPath(file, REPO_ROOT, TARGET_DIR);
 }
 
 function sha256(text) {
@@ -78,52 +62,18 @@ function gitCommit() {
   }
 }
 
-function collectAllowedHex(node, out = new Set()) {
-  if (!node || typeof node !== 'object') return out;
-  if (typeof node.$value === 'string' && /^#[0-9a-f]{3,8}$/i.test(node.$value)) {
-    out.add(node.$value.toLowerCase());
-  }
-  for (const v of Object.values(node)) collectAllowedHex(v, out);
-  return out;
-}
-
 function run() {
   const failures = [];
-  const dtcgFiles = ['primitives.tokens.json', 'semantic.tokens.json', 'surfaces.tokens.json']
-    .map(f => path.join(DTCG_DIR, f));
 
-  // G0: Validate W3C DTCG contract parses cleanly and separate primitive inventory vs semantic refs
-  let combinedDtcg = '';
-  const allowedHex = new Set();
-  const dtcgInventory = [];
-  const dtcgSemanticRefs = [];
-  const bannedRefNames = ['palette.violet.'];
+  // G0: Validate W3C DTCG contract parses cleanly and scan target via shared scanner
+  let scan;
   try {
-    for (const file of dtcgFiles) {
-      const raw = fs.readFileSync(file, 'utf8');
-      const base = path.basename(file);
-      combinedDtcg += raw;
-      const parsed = JSON.parse(raw);
-      collectAllowedHex(parsed, allowedHex);
-      if (base === 'primitives.tokens.json') {
-        for (const m of raw.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
-          if (BANNED_DEFAULT_ACCENT_HEX.has(m[0].toLowerCase())) {
-            dtcgInventory.push(m[0].toLowerCase());
-          }
-        }
-      } else {
-        for (const ref of bannedRefNames) {
-          for (const _m of raw.matchAll(new RegExp(ref.replace('.', '\\.'), 'g'))) {
-            dtcgSemanticRefs.push(ref + '*');
-          }
-        }
-        for (const m of raw.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
-          if (BANNED_DEFAULT_ACCENT_HEX.has(m[0].toLowerCase())) {
-            dtcgSemanticRefs.push(m[0].toLowerCase());
-          }
-        }
-      }
-    }
+    scan = scanTargetSlop({
+      targetDir: TARGET_DIR,
+      repoRoot: REPO_ROOT,
+      pkgRoot: PKG_ROOT,
+      dtcgDir: DTCG_DIR,
+    });
   } catch (err) {
     console.error('SLOP-G0 REJECTED_BUILD: invalid DTCG tokens:', err.message);
     process.exit(1);
@@ -139,141 +89,15 @@ function run() {
     }
   }
 
-  const cssFiles = walk(TARGET_DIR, ['.css']);
-  const tsxFiles = walk(TARGET_DIR, ['.tsx', '.ts']).filter(f => !f.endsWith('.d.ts'));
-
-  const uncontractedHex = new Set();
-  let appBannedPaletteHits = 0;
-  let hardcodedHex = 0;
-  let microTextHits = 0;
-  let dimTextHits = 0;
-  let gradientTextHits = 0;
-  let offScaleSpacing = 0;
-  const radiusByFile = {};
-  let transitionAllHits = 0;
-  let layoutAnimHits = 0;
-  let reducedMotionOk = false;
-  let interactiveDivHits = 0;
-  let focusRemovedHits = 0;
-  let sparkleHits = 0;
-  let emDashHits = 0;
-  let arrowLabelHits = 0;
-  const notes = [];
-
-  for (const file of cssFiles) {
-    const text = fs.readFileSync(file, 'utf8');
-    const r = rel(file);
-    if (/prefers-reduced-motion\s*:\s*reduce/i.test(text)) reducedMotionOk = true;
-
-    for (const m of text.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
-      const hex = m[0].toLowerCase();
-      if (BANNED_DEFAULT_ACCENT_HEX.has(hex)) {
-        appBannedPaletteHits++;
-        notes.push(`D3 ${r}: banned default accent ${hex}`);
-      }
-      if (!allowedHex.has(hex)) {
-        hardcodedHex++;
-        uncontractedHex.add(hex);
-      }
-    }
-
-    for (const m of text.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi)) {
-      const sz = Number(m[1]);
-      if (sz > 0 && sz < MIN_UI_FONT_PX) microTextHits++;
-    }
-    if (/background-clip\s*:\s*text/i.test(text) && /gradient/i.test(text)) {
-      gradientTextHits++;
-      notes.push(`D2 ${r}: gradient text detected`);
-    }
-
-    const radii = new Set();
-    for (const m of text.matchAll(/border-radius\s*:\s*(\d+)px/gi)) {
-      const val = m[1] + 'px';
-      if (val !== '0px' && val !== '999px' && val !== '9999px') radii.add(val);
-    }
-    radiusByFile[r] = radii.size;
-
-    for (const m of text.matchAll(/\b(?:padding|gap)\s*:\s*(\d+)px/gi)) {
-      const px = Number(m[1]);
-      if (px > 0 && px % 4 !== 0) offScaleSpacing++;
-    }
-
-    if (/transition\s*:\s*all\b/i.test(text)) {
-      transitionAllHits++;
-      notes.push(`D5 ${r}: transition: all banned`);
-    }
-    for (const m of text.matchAll(/transition(?:-property)?\s*:\s*[^;}{]*\b(width|height|top|left|right|bottom|margin|padding)\b/gi)) {
-      layoutAnimHits++;
-      notes.push(`D5 ${r}: layout property transition (${m[1]})`);
-    }
-    if (/outline\s*:\s*(?:none|0)\b/i.test(text) && !/:focus-visible/i.test(text)) {
-      focusRemovedHits++;
-      notes.push(`D6 ${r}: outline removed without :focus-visible`);
-    }
-  }
-
-  for (const file of tsxFiles) {
-    const text = fs.readFileSync(file, 'utf8');
-    const r = rel(file);
-    for (const cls of BANNED_TAILWIND_CLASSES) {
-      if (text.includes(cls)) {
-        if (cls.includes('zinc-500') || cls.includes('opacity-40')) dimTextHits++;
-        else appBannedPaletteHits++;
-        notes.push(`D2/D3 ${r}: banned class ${cls}`);
-      }
-    }
-    for (const _m of text.matchAll(/<(?:div|span)\b[^>]*\bonClick\s*=/g)) {
-      interactiveDivHits++;
-      notes.push(`D6 ${r}: interactive div/span with onClick`);
-    }
-    if (/\bSparkles\b/.test(text)) {
-      sparkleHits++;
-      notes.push(`D8 ${r}: Sparkles icon`);
-    }
-    if (/—/.test(text)) emDashHits++;
-    if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelHits++;
-  }
-
-  if (!reducedMotionOk) {
-    const sharedA11y = path.join(REPO_ROOT, 'packages', 'preflight-a11y', 'src', 'styles', 'a11y.css');
-    if (fs.existsSync(sharedA11y) && /prefers-reduced-motion/i.test(fs.readFileSync(sharedA11y, 'utf8'))) {
-      reducedMotionOk = true;
-    }
-  }
-
-  let competingLibs = 0;
-  const targetPkgPath = path.join(TARGET_DIR, 'package.json');
-  if (fs.existsSync(targetPkgPath)) {
-    const pkg = JSON.parse(fs.readFileSync(targetPkgPath, 'utf8'));
-    const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies });
-    const stateLibs = ['zustand', 'redux', '@reduxjs/toolkit', 'jotai', 'recoil', 'mobx'].filter(d => deps.includes(d));
-    if (stateLibs.length > 1) competingLibs++;
-    const modalLibs = ['@radix-ui/react-dialog', '@headlessui/react', 'react-modal'].filter(d => deps.includes(d));
-    if (modalLibs.length > 1) competingLibs++;
-  }
-
-  const maxRadiusFound = Math.max(0, ...Object.values(radiusByFile));
-
-  const current = {
-    dtcg_banned_palette_inventory: dtcgInventory.length,
-    dtcg_banned_semantic_refs: dtcgSemanticRefs.length,
-    app_banned_palette_hits: appBannedPaletteHits,
-    hardcoded: hardcodedHex,
-    distinct_uncontracted_hex: uncontractedHex.size,
-    micro_text: microTextHits,
-    dim_text: dimTextHits,
-    gradient_text: gradientTextHits,
-    radius_scales_max: maxRadiusFound,
-    off_scale_spacing: offScaleSpacing,
-    transition_all: transitionAllHits,
-    layout_animations: layoutAnimHits,
-    interactive_divs: interactiveDivHits,
-    focus_removed: focusRemovedHits,
-    competing_libs: competingLibs,
-    sparkles: sparkleHits,
-    em_dashes: emDashHits,
-    arrow_labels: arrowLabelHits,
-  };
+  const {
+    combinedDtcg,
+    allowedHex,
+    dtcgInventory,
+    dtcgSemanticRefs,
+    metrics: current,
+    reducedMotionOk,
+    notes,
+  } = scan;
 
   // Transparent, UNCAPPED score breakdown (0 = spotless, higher = more slop)
   // Inventory of primitives scores 0; only semantic references to banned palettes score 10.
@@ -298,18 +122,12 @@ function run() {
   const tellScoreRaw = Object.values(breakdown).reduce((a, b) => a + b, 0);
 
   // Ratchet check against frozen slop_baseline.json
-  const regressions = [];
-  const improvements = [];
+  let regressions = [];
+  let improvements = [];
   let baseline = null;
   if (fs.existsSync(BASELINE_PATH)) {
     baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
-    for (const [k, v] of Object.entries(current)) {
-      const b = baseline.metrics?.[k];
-      if (typeof b === 'number') {
-        if (v > b) regressions.push({ metric: k, baseline: b, current: v });
-        else if (v < b) improvements.push({ metric: k, baseline: b, current: v });
-      }
-    }
+    ({ regressions, improvements } = compareWithBaseline(current, baseline.metrics));
     if (UPDATE_BASELINE && regressions.length === 0 && improvements.length > 0) {
       baseline.commit = gitCommit();
       for (const imp of improvements) baseline.metrics[imp.metric] = imp.current;

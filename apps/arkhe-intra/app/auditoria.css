@@ -245,7 +245,7 @@
 /* Right-hand Export Slide-Over Drawer */
 .auditoria-drawer {
   background: #ffffff;
-  border: 1px solid var(--arkhe-input-border, #5b768c);
+  border: 1px solid var(--arkhe-input-border, #64748b);
   border-radius: var(--radius-lg);
   padding: 20px;
   display: flex;
