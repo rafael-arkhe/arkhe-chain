@@ -27,6 +27,7 @@ try:
 except ImportError:  # pragma: no cover - fallback não-Unix
     resource = None  # type: ignore[assignment]
 
+from arkhe_runtime.distributed_contract import DistributedExecutor
 from arkhe_runtime.eval_receipt import (
     ConstitutionalEnvelopeSummary,
     EvaluationReceipt,
@@ -42,10 +43,16 @@ from arkhe_runtime.gate import (
     _extract_aligned_weight_vectors,
     compute_weights_hash,
 )
+from arkhe_runtime.mlops_tracking import (
+    DriftEnvelope,
+    EvalRunRecord,
+    ExperimentTracker,
+    MlopsTrackingError,
+    evaluate_drift_envelope,
+)
 
 DEFAULT_CPU_LIMIT_SECS = 5
 DEFAULT_WALL_TIMEOUT_SECS = 10.0
-DEFAULT_MEM_LIMIT_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_DELTA_NORM = 5.0
 DEFAULT_MAX_FORGETTING = 0.15
 DEFAULT_MAX_WEIGHT_DELTA_BPS = 5000
@@ -167,13 +174,15 @@ def _load_evaluator_signing_key() -> tuple[str, str]:
 
 
 def _evaluate_probe_loss(
-    weights_vec: np.ndarray, probes: Sequence[Mapping[str, Any]]
+    weights_vec: np.ndarray,
+    probes: Sequence[Mapping[str, Any]],
+    *,
+    executor: DistributedExecutor | None = None,
 ) -> tuple[float, float]:
     """Avalia MSE e entropia proxy determinística sobre as sondas held-out."""
-    losses: list[float] = []
-    abs_outputs: list[float] = []
     dim = int(weights_vec.size)
-    for probe in probes:
+
+    def _eval_single_probe(probe: Mapping[str, Any]) -> tuple[float, float]:
         raw_x = probe.get("input")
         target = float(probe.get("target", 0.0))
         if not isinstance(raw_x, Sequence) or len(raw_x) == 0:
@@ -186,14 +195,120 @@ def _evaluate_probe_loss(
             raise EvaluationReceiptError("Sonda held-out contém valores não finitos.")
         pred = float(np.dot(weights_vec, x))
         err = pred - target
-        losses.append(err * err)
-        abs_outputs.append(abs(pred) + 1e-6)
+        return err * err, abs(pred) + 1e-6
+
+    if executor is not None:
+        if not isinstance(executor, DistributedExecutor):
+            raise EvaluationReceiptError(
+                "executor deve implementar o contrato DistributedExecutor.",
+                reason="invalid_distributed_executor",
+            )
+        probe_results = executor.map_batch(_eval_single_probe, probes)
+    else:
+        probe_results = [_eval_single_probe(probe) for probe in probes]
+
+    losses = [item[0] for item in probe_results]
+    abs_outputs = [item[1] for item in probe_results]
 
     mean_loss = float(np.mean(losses))
     probs = np.asarray(abs_outputs, dtype=np.float64)
     probs = probs / float(np.sum(probs))
     entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0))))
     return mean_loss, max(0.0, entropy)
+
+
+def _record_and_enforce_mlops(
+    *,
+    receipt: EvaluationReceipt,
+    tracker: ExperimentTracker | None,
+    drift_envelope: DriftEnvelope | None,
+    experiment_name: str,
+    commit_sha: str | None,
+    model_id: str,
+    model_version: str | None,
+    latency_p99_ms: float,
+    embedding_drift_psi: float,
+    extra_metrics: Mapping[str, float] | None,
+    executor_backend: str,
+    max_delta_norm: float,
+    max_forgetting_tolerance: float,
+    max_weight_delta_bps: int,
+    recorded_at: int,
+) -> None:
+    """Registra `EvalRunRecord` no `ExperimentTracker` e aplica `DriftEnvelope` fail-closed."""
+    if tracker is not None and not isinstance(tracker, ExperimentTracker):
+        raise MlopsTrackingError(
+            "tracker deve implementar o protocolo ExperimentTracker.",
+            reason="invalid_experiment_tracker",
+        )
+    if drift_envelope is not None and not isinstance(drift_envelope, DriftEnvelope):
+        raise MlopsTrackingError(
+            "drift_envelope deve ser instância válida de DriftEnvelope.",
+            reason="invalid_drift_envelope",
+        )
+
+    metrics: dict[str, float] = {
+        "budget_ratio": float(receipt.budget_ratio),
+        "delta_norm": float(receipt.delta_norm),
+        "embedding_drift_psi": float(embedding_drift_psi),
+        "entropy_after": float(receipt.step_metrics.entropy_e6) / 1_000_000.0,
+        "forgetting_estimate": float(receipt.forgetting_estimate),
+        "latency_p99_ms": float(latency_p99_ms),
+        "loss_after": float(receipt.step_metrics.loss_after_e6) / 1_000_000.0,
+        "loss_before": float(receipt.step_metrics.loss_before_e6) / 1_000_000.0,
+        "loss_delta": float(receipt.step_metrics.loss_delta_e6) / 1_000_000.0,
+    }
+    if extra_metrics:
+        for key, value in extra_metrics.items():
+            metrics[str(key)] = float(value)
+
+    record = EvalRunRecord(
+        run_id=receipt.receipt_id,
+        experiment_name=experiment_name,
+        commit_sha=commit_sha or receipt.parent_digest,
+        model_id=model_id,
+        model_version=model_version or f"ckpt-{receipt.checkpoint_digest[:12]}",
+        dataset_manifest_blake3=receipt.benchmark_suite_digest,
+        weights_sha256=receipt.checkpoint_digest,
+        params={
+            "evaluator_key_id": receipt.evaluator_key_id,
+            "executor_backend": executor_backend,
+            "max_delta_norm": float(max_delta_norm),
+            "max_forgetting_tolerance": float(max_forgetting_tolerance),
+            "max_weight_delta_bps": int(max_weight_delta_bps),
+        },
+        metrics=metrics,
+        recorded_at=max(1, int(recorded_at)),
+        artifact_digests={
+            "benchmark_suite_digest": receipt.benchmark_suite_digest,
+            "parent_digest": receipt.parent_digest,
+            "receipt_hash": receipt.receipt_hash(),
+        },
+        tags={
+            "eval_runner": "arkhe_runtime.eval_runner",
+            "within_constitutional_bounds": str(
+                receipt.constitutional_envelope.within_constitutional_bounds
+            ).lower(),
+        },
+    )
+
+    if tracker is not None:
+        tracker.log_run(record)
+
+    if drift_envelope is not None:
+        verdict = (
+            tracker.evaluate_drift(record, drift_envelope, checked_at=max(1, int(recorded_at)))
+            if tracker is not None
+            else evaluate_drift_envelope(
+                record, drift_envelope, checked_at=max(1, int(recorded_at))
+            )
+        )
+        if not verdict.passed:
+            raise MlopsTrackingError(
+                f"DriftEnvelope violado em eval_runner ({verdict.status.value}): "
+                f"{', '.join(verdict.reasons)}",
+                reason=verdict.status.value,
+            )
 
 
 def evaluate_checkpoints_and_sign(
@@ -208,6 +323,16 @@ def evaluate_checkpoints_and_sign(
     max_forgetting_tolerance: float = DEFAULT_MAX_FORGETTING,
     max_weight_delta_bps: int = DEFAULT_MAX_WEIGHT_DELTA_BPS,
     issued_at: int | None = None,
+    tracker: ExperimentTracker | None = None,
+    drift_envelope: DriftEnvelope | None = None,
+    executor: DistributedExecutor | None = None,
+    experiment_name: str = "arkhe-eval-runner",
+    commit_sha: str | None = None,
+    model_id: str = "arkhe-candidate-checkpoint",
+    model_version: str | None = None,
+    latency_p99_ms: float | None = None,
+    embedding_drift_psi: float | None = None,
+    extra_metrics: Mapping[str, float] | None = None,
 ) -> EvaluationReceipt:
     """Carrega checkpoints em modo somente leitura, mede métricas independentes e assina recibo."""
     parent = _load_checkpoint_artifact(parent_checkpoint)
@@ -226,8 +351,10 @@ def evaluate_checkpoints_and_sign(
     candidate_norm = float(np.linalg.norm(after_vec))
     budget_ratio = min(10.0, delta_norm / max(1e-9, float(max_delta_norm)))
 
-    loss_before, _ = _evaluate_probe_loss(before_vec, probes)
-    loss_after, entropy_after = _evaluate_probe_loss(after_vec, probes)
+    started_perf = time.perf_counter()
+    loss_before, _ = _evaluate_probe_loss(before_vec, probes, executor=executor)
+    loss_after, entropy_after = _evaluate_probe_loss(after_vec, probes, executor=executor)
+    elapsed_ms = max(0.001, (time.perf_counter() - started_perf) * 1000.0)
     loss_delta = loss_after - loss_before
     # Esquecimento catastrófico: degradação relativa de perda na suíte held-out.
     forgetting_estimate = max(0.0, loss_delta / max(1.0, loss_before))
@@ -301,7 +428,7 @@ def evaluate_checkpoints_and_sign(
     now = int(time.time()) if issued_at is None else int(issued_at)
     resolved_id = receipt_id or f"eval-{checkpoint_digest[:12]}-{now}"
 
-    return sign_evaluation_receipt(
+    receipt = sign_evaluation_receipt(
         receipt_id=resolved_id,
         checkpoint_digest=checkpoint_digest,
         parent_digest=parent_digest,
@@ -318,6 +445,31 @@ def evaluate_checkpoints_and_sign(
         private_key_hex=private_key_hex,
         issued_at=now,
     )
+
+    if tracker is not None or drift_envelope is not None:
+        resolved_latency_ms = elapsed_ms if latency_p99_ms is None else float(latency_p99_ms)
+        resolved_drift_psi = (
+            forgetting_estimate if embedding_drift_psi is None else float(embedding_drift_psi)
+        )
+        _record_and_enforce_mlops(
+            receipt=receipt,
+            tracker=tracker,
+            drift_envelope=drift_envelope,
+            experiment_name=experiment_name,
+            commit_sha=commit_sha,
+            model_id=model_id,
+            model_version=model_version,
+            latency_p99_ms=resolved_latency_ms,
+            embedding_drift_psi=resolved_drift_psi,
+            extra_metrics=extra_metrics,
+            executor_backend=executor.backend_name() if executor is not None else "local",
+            max_delta_norm=max_delta_norm,
+            max_forgetting_tolerance=max_forgetting_tolerance,
+            max_weight_delta_bps=max_weight_delta_bps,
+            recorded_at=now,
+        )
+
+    return receipt
 
 
 @dataclass(frozen=True)
@@ -349,6 +501,14 @@ class IsolatedEvaluatorClient:
         max_delta_norm: float = DEFAULT_MAX_DELTA_NORM,
         max_forgetting_tolerance: float = DEFAULT_MAX_FORGETTING,
         max_weight_delta_bps: int = DEFAULT_MAX_WEIGHT_DELTA_BPS,
+        tracker: ExperimentTracker | None = None,
+        drift_envelope: DriftEnvelope | None = None,
+        experiment_name: str = "arkhe-eval-runner",
+        commit_sha: str | None = None,
+        model_id: str = "arkhe-candidate-checkpoint",
+        model_version: str | None = None,
+        latency_p99_ms: float | None = None,
+        embedding_drift_psi: float | None = None,
     ) -> tuple[EvaluationReceipt, tuple[str, ...]]:
         """Executa avaliação independente isolada e retorna `(EvaluationReceipt, env_keys_seen)`."""
         payload = {
@@ -372,6 +532,7 @@ class IsolatedEvaluatorClient:
         if self.config.mem_limit_bytes is not None:
             isolated_env["ARKHE_EVAL_MEM_LIMIT_BYTES"] = str(self.config.mem_limit_bytes)
 
+        started_perf = time.perf_counter()
         try:
             proc = subprocess.run(
                 [self.config.python_bin, "-s", "-m", "arkhe_runtime.eval_runner"],
@@ -387,6 +548,7 @@ class IsolatedEvaluatorClient:
                 f"Falha ou timeout no avaliador isolado: {exc}",
                 reason="evaluator_subprocess_failed",
             ) from exc
+        elapsed_ms = max(0.001, (time.perf_counter() - started_perf) * 1000.0)
 
         if proc.returncode != 0:
             raise EvaluationReceiptError(
@@ -397,6 +559,28 @@ class IsolatedEvaluatorClient:
         data = json.loads(proc.stdout)
         receipt = EvaluationReceipt.from_mapping(data["receipt"])
         env_keys = tuple(str(k) for k in data.get("env_keys_seen", ()))
+        if tracker is not None or drift_envelope is not None:
+            _record_and_enforce_mlops(
+                receipt=receipt,
+                tracker=tracker,
+                drift_envelope=drift_envelope,
+                experiment_name=experiment_name,
+                commit_sha=commit_sha,
+                model_id=model_id,
+                model_version=model_version,
+                latency_p99_ms=elapsed_ms if latency_p99_ms is None else float(latency_p99_ms),
+                embedding_drift_psi=(
+                    receipt.forgetting_estimate
+                    if embedding_drift_psi is None
+                    else float(embedding_drift_psi)
+                ),
+                extra_metrics=None,
+                executor_backend="isolated_subprocess",
+                max_delta_norm=max_delta_norm,
+                max_forgetting_tolerance=max_forgetting_tolerance,
+                max_weight_delta_bps=max_weight_delta_bps,
+                recorded_at=receipt.issued_at,
+            )
         return receipt, env_keys
 
 
