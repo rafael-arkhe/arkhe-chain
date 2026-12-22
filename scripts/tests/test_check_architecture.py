@@ -231,6 +231,89 @@ class SloBudgetsParityTests(unittest.TestCase):
                 msg=f"expected arkhe-runtime timeout_ms breach error, got: {errors}",
             )
 
+    def test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass(self):
+        """Remover arkhe-custody/arkhe_serving_gateway, rota não-health, fail_on_missing_auth ou guardrail k6/Makefile deve falhar fechado."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            base_budgets = json.loads((ROOT / SLO_BUDGETS_REL_PATH).read_text(encoding="utf-8"))
+
+            # 1. Ausência de arkhe-custody ou arkhe_serving_gateway deve falhar fechado.
+            for svc_name in ("arkhe-custody", "arkhe_serving_gateway"):
+                mutated_budgets = json.loads(json.dumps(base_budgets))
+                mutated_budgets["services"].pop(svc_name, None)
+                mutated_path = tmp_root / f"missing-{svc_name}.json"
+                mutated_path.write_text(json.dumps(mutated_budgets), encoding="utf-8")
+                errors = check_slo_budgets_parity(ROOT, budgets_path=mutated_path)
+                self.assertTrue(
+                    any(f"missing required service '{svc_name}'" in err for err in errors),
+                    msg=f"expected missing service error for {svc_name}, got: {errors}",
+                )
+
+            # 2. Serviço com apenas rotas de health/ready (sem rota funcional) deve falhar fechado.
+            health_only = json.loads(json.dumps(base_budgets))
+            health_only["services"]["arkhe-runtime"]["routes"] = [
+                {"name": "health", "method": "GET", "path": "/health", "expected_status": 200},
+                {"name": "v1_health", "method": "GET", "path": "/v1/health", "expected_status": 200},
+            ]
+            health_only_path = tmp_root / "health-only.json"
+            health_only_path.write_text(json.dumps(health_only), encoding="utf-8")
+            health_errors = check_slo_budgets_parity(ROOT, budgets_path=health_only_path)
+            self.assertTrue(
+                any(
+                    "services.arkhe-runtime" in err and "non-health" in err for err in health_errors
+                ),
+                msg=f"expected non-health route error, got: {health_errors}",
+            )
+
+            # 3. Desabilitar fail_on_missing_auth em load/stress deve falhar fechado.
+            auth_bypass_budgets = json.loads(json.dumps(base_budgets))
+            auth_bypass_budgets["profiles"]["load"]["fail_on_missing_auth"] = False
+            auth_bypass_budgets["profiles"]["stress"].pop("fail_on_missing_auth", None)
+            auth_bypass_path = tmp_root / "auth-bypass-budgets.json"
+            auth_bypass_path.write_text(json.dumps(auth_bypass_budgets), encoding="utf-8")
+            auth_budget_errors = check_slo_budgets_parity(ROOT, budgets_path=auth_bypass_path)
+            self.assertTrue(
+                any(
+                    "profiles.load" in err and "fail_on_missing_auth" in err
+                    for err in auth_budget_errors
+                ),
+                msg=f"expected load fail_on_missing_auth error, got: {auth_budget_errors}",
+            )
+            self.assertTrue(
+                any(
+                    "profiles.stress" in err and "fail_on_missing_auth" in err
+                    for err in auth_budget_errors
+                ),
+                msg=f"expected stress fail_on_missing_auth error, got: {auth_budget_errors}",
+            )
+
+            # 4. Script k6 que apenas filtra requires_auth sem falhar fechado deve falhar.
+            permissive_k6 = tmp_root / "http-slo.k6.js"
+            permissive_k6.write_text(
+                "const activeRoutes = serviceConfig.routes.filter((r) => !(r.requires_auth && !AUTH_TOKEN));\n",
+                encoding="utf-8",
+            )
+            k6_errors = check_slo_budgets_parity(ROOT, k6_script_path=permissive_k6)
+            self.assertTrue(
+                any("http-slo.k6.js" in err and "fail-closed" in err for err in k6_errors),
+                msg=f"expected k6 fail-closed auth error, got: {k6_errors}",
+            )
+
+            # 5. Makefile sem acoplamento de npm run test:load:budgets em check-contracts deve falhar.
+            uncoupled_makefile = tmp_root / "Makefile"
+            uncoupled_makefile.write_text(
+                "check-contracts:\n\tpython3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)\n",
+                encoding="utf-8",
+            )
+            makefile_errors = check_slo_budgets_parity(ROOT, makefile_path=uncoupled_makefile)
+            self.assertTrue(
+                any(
+                    "Makefile" in err and "npm run test:load:budgets" in err
+                    for err in makefile_errors
+                ),
+                msg=f"expected Makefile check-contracts coupling error, got: {makefile_errors}",
+            )
+
 
 class ConnectorBlueprintsGuardTests(unittest.TestCase):
     def test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes(self):
@@ -317,6 +400,12 @@ def test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes(
     ConnectorBlueprintsGuardTests(
         "test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes"
     ).test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes()
+
+
+def test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass():
+    SloBudgetsParityTests(
+        "test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass"
+    ).test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass()
 
 
 if __name__ == "__main__":
