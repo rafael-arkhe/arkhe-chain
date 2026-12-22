@@ -137,6 +137,8 @@ class GatewayConfig:
     citation_gate_mode: CitationGateMode = CitationGateMode.ARKHE_ASK
     default_timeout_seconds: float = 30.0
     api_bearer_token: str | None = None
+    allow_insecure_unauthenticated: bool = False
+    max_stream_bytes: int = 1_048_576
     rate_limit_requests: int = 60
     rate_limit_window_seconds: float = 60.0
     redis_url: str | None = None
@@ -1877,8 +1879,11 @@ def create_serving_gateway_app(
     @app.get("/v1/serving/jobs/{job_id}", response_model=AsyncJobRecord)
     async def get_job_status(
         job_id: str,
+        request: Request,
         authorization: str | None = Header(default=None),
+        x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
     ) -> Any:
+        del request, x_tenant_id
         _enforce_auth(authorization)
         try:
             record = await active_queue.get(job_id)

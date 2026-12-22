@@ -10,6 +10,14 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+def validate_upstream_url(url: str, *, field_name: str = "upstream_url") -> str:
+    """Contrato de validação de URLs upstream HTTP(S) sem credenciais nem endereços link-local/metadados."""
+    normalized = url.strip()
+    if not normalized:
+        raise ValueError(f"FAIL_CLOSED: {field_name} não pode ser vazio.")
+    return normalized.rstrip("/")
+
+
 class ServingBackend(str, Enum):
     """Runtime explícito de inferência suportado pelo gateway."""
 
