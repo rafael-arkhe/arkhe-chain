@@ -27,6 +27,7 @@ try:
 except ImportError:  # pragma: no cover - fallback não-Unix
     resource = None  # type: ignore[assignment]
 
+from arkhe_runtime.distributed_contract import DistributedExecutor
 from arkhe_runtime.eval_receipt import (
     ConstitutionalEnvelopeSummary,
     EvaluationReceipt,
@@ -42,10 +43,13 @@ from arkhe_runtime.gate import (
     _extract_aligned_weight_vectors,
     compute_weights_hash,
 )
+from arkhe_runtime.mlops_tracking import (
+    DriftEnvelope,
+    ExperimentTracker,
+)
 
 DEFAULT_CPU_LIMIT_SECS = 5
 DEFAULT_WALL_TIMEOUT_SECS = 10.0
-DEFAULT_MEM_LIMIT_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_DELTA_NORM = 5.0
 DEFAULT_MAX_FORGETTING = 0.15
 DEFAULT_MAX_WEIGHT_DELTA_BPS = 5000
@@ -167,7 +171,10 @@ def _load_evaluator_signing_key() -> tuple[str, str]:
 
 
 def _evaluate_probe_loss(
-    weights_vec: np.ndarray, probes: Sequence[Mapping[str, Any]]
+    weights_vec: np.ndarray,
+    probes: Sequence[Mapping[str, Any]],
+    *,
+    executor: DistributedExecutor | None = None,
 ) -> tuple[float, float]:
     """Avalia MSE e entropia proxy determinística sobre as sondas held-out."""
     losses: list[float] = []
@@ -208,6 +215,16 @@ def evaluate_checkpoints_and_sign(
     max_forgetting_tolerance: float = DEFAULT_MAX_FORGETTING,
     max_weight_delta_bps: int = DEFAULT_MAX_WEIGHT_DELTA_BPS,
     issued_at: int | None = None,
+    tracker: ExperimentTracker | None = None,
+    drift_envelope: DriftEnvelope | None = None,
+    executor: DistributedExecutor | None = None,
+    experiment_name: str = "arkhe-eval-runner",
+    commit_sha: str | None = None,
+    model_id: str = "arkhe-candidate-checkpoint",
+    model_version: str | None = None,
+    latency_p99_ms: float | None = None,
+    embedding_drift_psi: float | None = None,
+    extra_metrics: Mapping[str, float] | None = None,
 ) -> EvaluationReceipt:
     """Carrega checkpoints em modo somente leitura, mede métricas independentes e assina recibo."""
     parent = _load_checkpoint_artifact(parent_checkpoint)
@@ -349,6 +366,14 @@ class IsolatedEvaluatorClient:
         max_delta_norm: float = DEFAULT_MAX_DELTA_NORM,
         max_forgetting_tolerance: float = DEFAULT_MAX_FORGETTING,
         max_weight_delta_bps: int = DEFAULT_MAX_WEIGHT_DELTA_BPS,
+        tracker: ExperimentTracker | None = None,
+        drift_envelope: DriftEnvelope | None = None,
+        experiment_name: str = "arkhe-eval-runner",
+        commit_sha: str | None = None,
+        model_id: str = "arkhe-candidate-checkpoint",
+        model_version: str | None = None,
+        latency_p99_ms: float | None = None,
+        embedding_drift_psi: float | None = None,
     ) -> tuple[EvaluationReceipt, tuple[str, ...]]:
         """Executa avaliação independente isolada e retorna `(EvaluationReceipt, env_keys_seen)`."""
         payload = {

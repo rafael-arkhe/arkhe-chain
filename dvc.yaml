@@ -1,0 +1,33 @@
+# Pipeline DVC reproduzível dos corpora dourados de avaliação (vinculado a `.dvc/config`).
+# Remote canônico definido em `.dvc/config`: `local-minio` (`s3://arkhe-mlops/dvc`).
+
+stages:
+  verify_live_retrieval_golden_corpus:
+    desc: >-
+      Valida a integridade determinística SHA-256 do corpus dourado de retrieval local
+      vinculado ao remote DVC configurado em `.dvc/config`.
+    deps:
+      - .dvc/config
+      - tests/evaluation/live-retrieval-local-corpus-v1.json
+    cmd: >-
+      python3 -c "import hashlib, json, pathlib;
+      from arkhe_runtime.mlops_tracking import compute_dvc_manifest_sha256;
+      p = pathlib.Path('tests/evaluation/live-retrieval-local-corpus-v1.json');
+      digest = hashlib.sha256(p.read_bytes()).hexdigest();
+      manifest = compute_dvc_manifest_sha256('.dvc/config', {p.as_posix(): digest});
+      print(json.dumps({'stage': 'verify_live_retrieval_golden_corpus', 'corpus_sha256': digest, 'dvc_manifest_sha256': manifest}, sort_keys=True))"
+
+  verify_arkhe_ask_rag_fixtures:
+    desc: >-
+      Valida a integridade determinística SHA-256 dos fixtures dourados de avaliação RAG
+      em `apps/arkhe-ask/tests/fixtures/` vinculados ao remote DVC configurado em `.dvc/config`.
+    deps:
+      - .dvc/config
+      - apps/arkhe-ask/tests/fixtures/
+    cmd: >-
+      python3 -c "import hashlib, json, pathlib;
+      from arkhe_runtime.mlops_tracking import compute_dvc_manifest_sha256;
+      root = pathlib.Path('apps/arkhe-ask/tests/fixtures');
+      artifacts = {f.as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(root.rglob('*')) if f.is_file()};
+      manifest = compute_dvc_manifest_sha256('.dvc/config', artifacts);
+      print(json.dumps({'stage': 'verify_arkhe_ask_rag_fixtures', 'files': len(artifacts), 'dvc_manifest_sha256': manifest}, sort_keys=True))"

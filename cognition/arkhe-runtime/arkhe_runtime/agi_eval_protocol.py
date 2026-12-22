@@ -30,6 +30,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.distributed_contract import DistributedExecutor
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     canonical_json_bytes,
@@ -51,6 +52,10 @@ from arkhe_runtime.experiment_contract import (
     invalidate_on_dependency_change,
     sign_measurement,
     transition_task_state,
+)
+from arkhe_runtime.mlops_tracking import (
+    DriftEnvelope,
+    ExperimentTracker,
 )
 
 AGI_EVAL_PROTOCOL_VERSION = "arkhe.f2.agi-eval-protocol.v1"
@@ -2469,6 +2474,7 @@ def evaluate_rule_inversion_probes(
     probes: Sequence[RuleInversionProbeSpec],
     *,
     require_probes: bool = False,
+    executor: DistributedExecutor | None = None,
 ) -> RuleInversionAuditResult:
     """Audita pares contrastivos de inversão súbita de regra em tempo real (fail-closed)."""
     if isinstance(probes, (str, bytes)) or not isinstance(probes, Sequence):
@@ -2793,6 +2799,9 @@ def evaluate_agi_battery(
     measured_at: int,
     expires_at: int,
     now: int | None = None,
+    tracker: ExperimentTracker | None = None,
+    drift_envelope: DriftEnvelope | None = None,
+    executor: DistributedExecutor | None = None,
 ) -> BatteryVerdict:
     """Avalia uma bateria completa sob `arkhe.f2.agi-eval-protocol.v1` vinculada ao contrato F1."""
     strict_input = _require_strict_battery_input(evaluation_input)
@@ -3013,6 +3022,9 @@ class AgiEvaluationHarness:
         key_registry: EvaluatorKeyRegistry,
         evaluator_private_key_hex: str,
         parity_boundary: HumanParityEvaluatorBoundary | None = None,
+        tracker: ExperimentTracker | None = None,
+        drift_envelope: DriftEnvelope | None = None,
+        executor: DistributedExecutor | None = None,
     ) -> None:
         self._manifest = _require_valid_manifest(manifest)
         if not isinstance(key_registry, EvaluatorKeyRegistry) or not key_registry.trusted_pubkeys:
@@ -3243,6 +3255,9 @@ class AgiEvaluationHarness:
         measured_at: int,
         expires_at: int,
         now: int | None = None,
+        tracker: ExperimentTracker | None = None,
+        drift_envelope: DriftEnvelope | None = None,
+        executor: DistributedExecutor | None = None,
     ) -> BatteryVerdict:
         """Pontua bateria F2 emitindo `MeasurementRecord` e `VerdictRecord` F1 (nunca `ForecastRecord`)."""
         strict_input = _require_strict_battery_input(evaluation_input)
