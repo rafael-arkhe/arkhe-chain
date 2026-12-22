@@ -1,17 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { writeFileSync } from 'node:fs';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-native-drafts-'));
 const { createDocument, updateDocument, exportDocument } = await import('../lib/documents.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const { createNativeDraftBridge, nativeDraftRecords } = await import('../lib/native-drafts.mjs');
 const { contentBytes } = await import('../lib/crypto.mjs');
 const { root } = await import('../lib/paths.mjs');
+const { DEFAULT_BUDGET, validateBundleBudget } = await import('../scripts/check-bundle-budget.mjs');
 const binary = resolve(root, 'target/debug/examples/intra_draft' + (process.platform === 'win32' ? '.exe' : ''));
 execFileSync('cargo', ['build', '--locked', '-p', 'arkhe-core', '--example', 'intra_draft'], { cwd: root, windowsHide: true, stdio: 'pipe' });
 const author = { id: 'native-author', role: 'author' };
@@ -22,6 +22,23 @@ test('native draft: real Rust identities, persisted retry, canonical readback an
   const doc = createDocument(author, { title: 'Minuta', department: 'Jurídico', body: 'Texto reservado.' });
   const posts = []; let lost = true, corrupt = false;
   let expected;
+  let inFlightGets = 0;
+  let maxInFlightGets = 0;
+  let batchWaiters = [];
+  const waitForConcurrentGets = () => new Promise(resolveWait => {
+    const timer = setTimeout(() => {
+      batchWaiters = batchWaiters.filter(entry => entry.resolve !== resolveWait);
+      resolveWait();
+    }, 50);
+    batchWaiters.push({ resolve: resolveWait, timer });
+    if (batchWaiters.length === 3) {
+      const ready = batchWaiters.splice(0, 3);
+      for (const entry of ready) {
+        clearTimeout(entry.timer);
+        entry.resolve();
+      }
+    }
+  });
   const bridge = createNativeDraftBridge({ config: () => config, build,
     send: async (_cfg, path, payload) => {
       expected = JSON.parse(db().prepare('SELECT prepared FROM native_document_drafts WHERE document_id=? ORDER BY revision DESC').get(doc.id).prepared);
@@ -30,9 +47,16 @@ test('native draft: real Rust identities, persisted retry, canonical readback an
         if (lost) { lost = false; throw new Error('response lost after remote commit'); }
         return Buffer.from(JSON.stringify({ record_hash: 'a'.repeat(64), intent_digest: expected.intent_digest, worker_digest: expected.worker_digest }));
       }
-      if (path.startsWith('/objects/WorkIntent/')) return Buffer.from(corrupt ? '00' : expected.intent_cbor, 'hex');
-      if (path.startsWith('/objects/WorkerExecutionRecord/')) return Buffer.from(expected.worker_cbor, 'hex');
-      return Buffer.from(JSON.stringify({ record_hash: Array(32).fill(170), subject: Array.from(Buffer.from(expected.intent_digest, 'hex')), payload_digest: Array.from(Buffer.from(expected.worker_digest, 'hex')) }));
+      inFlightGets++;
+      maxInFlightGets = Math.max(maxInFlightGets, inFlightGets);
+      try {
+        await waitForConcurrentGets();
+        if (path.startsWith('/objects/WorkIntent/')) return Buffer.from(corrupt ? '00' : expected.intent_cbor, 'hex');
+        if (path.startsWith('/objects/WorkerExecutionRecord/')) return Buffer.from(expected.worker_cbor, 'hex');
+        return Buffer.from(JSON.stringify({ record_hash: Array(32).fill(170), subject: Array.from(Buffer.from(expected.intent_digest, 'hex')), payload_digest: Array.from(Buffer.from(expected.worker_digest, 'hex')) }));
+      } finally {
+        inFlightGets--;
+      }
     }
   });
   await assert.rejects(bridge.register({ id: 'intruder', role: 'author' }, doc.id), { status: 404 });
@@ -47,6 +71,7 @@ test('native draft: real Rust identities, persisted retry, canonical readback an
   corrupt = false;
   const receipt = await bridge.register(author, doc.id);
   assert.equal(receipt.record_hash, 'a'.repeat(64));
+  assert.equal(maxInFlightGets, 3, 'os 3 GETs de leitura canônica pós-/work devem executar em paralelo');
   assert.equal(new Set(posts).size, 1, 'ambiguous delivery must reuse exact persisted bytes');
   await bridge.register(author, doc.id);
   assert.equal(posts.length, 3, 'confirmed request must not be posted again');
@@ -70,8 +95,16 @@ test('Rust adapter rejects malformed content and binds actor and exact content',
 
 test('default bridge uses authenticated loopback HTTP and excludes operator credentials from export', async () => {
   const doc = createDocument(author, { title: 'HTTP', department: 'Teste', body: 'Documento.' });
+  const doc503 = createDocument(author, { title: 'HTTP 503', department: 'Teste', body: 'Erro temporário.' });
   let requests = 0;
+  let forceUnavailable = false;
   const server = createServer(async (req, res) => {
+    if (forceUnavailable) {
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('runtime indisponivel');
+      return;
+    }
     requests++;
     assert.equal(req.headers.authorization, 'Bearer ' + config.token);
     const prepared = JSON.parse(db().prepare('SELECT prepared FROM native_document_drafts WHERE document_id=?').get(doc.id).prepared);
@@ -87,6 +120,7 @@ test('default bridge uses authenticated loopback HTTP and excludes operator cred
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const path = join(process.env.ARKHE_INTRA_DATA_DIR, 'native-drafts.json');
+  const originalFetch = globalThis.fetch;
   try {
     writeFileSync(path, JSON.stringify({ ...config, endpoint: `http://127.0.0.1:${server.address().port}/` }));
     const bridge = createNativeDraftBridge();
@@ -96,9 +130,54 @@ test('default bridge uses authenticated loopback HTTP and excludes operator cred
     const exported = JSON.stringify(nativeDraftRecords(doc.id));
     assert.equal(exported.includes(config.token), false);
     assert.equal(exported.includes(config.endpoint), false);
+
+    forceUnavailable = true;
+    let bodyCancelled = false;
+    globalThis.fetch = async (...args) => {
+      const response = await originalFetch(...args);
+      if (response.body) {
+        const originalCancel = response.body.cancel.bind(response.body);
+        response.body.cancel = (...cancelArgs) => {
+          bodyCancelled = true;
+          return originalCancel(...cancelArgs);
+        };
+      }
+      return response;
+    };
+    await assert.rejects(bridge.register(author, doc503.id), { status: 503 });
+    assert.equal(bodyCancelled, true, 'erro HTTP 503 deve cancelar response.body para liberar o socket undici');
+
     writeFileSync(path, JSON.stringify({ ...config, endpoint: 'http://example.com/' }));
     assert.throws(() => bridge.status(author, doc.id), { status: 503 });
   } finally {
+    globalThis.fetch = originalFetch;
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+test('bundle budget gate enforces Next.js initial JS chunk limits fail-closed', () => {
+  assert.equal(DEFAULT_BUDGET.maxSharedRawBytes > 0 && DEFAULT_BUDGET.maxRouteRawBytes > 0, true);
+  const fakeNext = mkdtempSync(join(tmpdir(), 'arkhe-intra-budget-'));
+  assert.equal(validateBundleBudget(join(fakeNext, 'ausente')).ok, false);
+
+  const chunksDir = join(fakeNext, 'static', 'chunks');
+  mkdirSync(chunksDir, { recursive: true });
+  writeFileSync(join(chunksDir, 'shared.js'), 'console.log("shared");\n');
+  writeFileSync(join(chunksDir, 'page.js'), 'console.log("page");\n');
+  writeFileSync(
+    join(fakeNext, 'build-manifest.json'),
+    JSON.stringify({ rootMainFiles: ['static/chunks/shared.js'] }),
+  );
+  writeFileSync(
+    join(fakeNext, 'app-build-manifest.json'),
+    JSON.stringify({ pages: { '/page': ['static/chunks/shared.js', 'static/chunks/page.js'] } }),
+  );
+
+  const okResult = validateBundleBudget(fakeNext);
+  assert.equal(okResult.ok, true);
+  assert.equal(okResult.routeCount, 1);
+
+  const overBudget = validateBundleBudget(fakeNext, { maxSharedRawBytes: 5 });
+  assert.equal(overBudget.ok, false);
+  assert.match(overBudget.errors[0], /rootMainFiles/);
 });
