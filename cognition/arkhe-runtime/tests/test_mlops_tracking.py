@@ -1265,3 +1265,211 @@ def test_cli_wrapper_ingests_eval_receipt_and_fails_on_drift(
     )
     assert proc_tampered.returncode == 1
     assert "FAIL_CLOSED:" in proc_tampered.stderr
+
+
+def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: valida Ray + MLflow + DVC F1 + gate no `PretrainingModelRegistry`."""
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningJobSpec,
+        FineTuningMethod,
+        FineTuningPipelineError,
+        OodF6EvaluationEvidence,
+        RayFineTuningPipeline,
+    )
+    from arkhe_runtime.independent_assurance import (
+        AssuranceGateStatus,
+        PretrainingPromotionGate,
+    )
+    from arkhe_runtime.model_artifact_manifest import ModelRegistryLifecycleError
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+    from arkhe_runtime.ray_executor import RayExecutorAdapter
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+
+    # 1. Contrato dvc.yaml deve declarar o estágio F1 de fine-tuning vinculado a .dvc/config
+    dvc_yaml_path = REPO_ROOT / "dvc.yaml"
+    assert dvc_yaml_path.is_file()
+    dvc_yaml_text = dvc_yaml_path.read_text(encoding="utf-8")
+    assert "verify_f1_finetuning_dataset:" in dvc_yaml_text
+    assert "cognition/benchmarks/v2/ptbr_tech_code_fertility.jsonl" in dvc_yaml_text
+
+    f1_dataset_path = (
+        REPO_ROOT / "cognition" / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+    )
+    f1_dataset_sha256 = hashlib.sha256(f1_dataset_path.read_bytes()).hexdigest()
+    expected_dvc_manifest = compute_dvc_manifest_sha256(
+        DVC_CONFIG_PATH,
+        {f1_dataset_path.relative_to(REPO_ROOT).as_posix(): f1_dataset_sha256},
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    base_manifest = sign_model_artifact_manifest(
+        _sample_model_manifest(),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-base-signer",
+        signed_at=RECORDED_AT,
+    )
+
+    # Stub Ray para exercitar o caminho backend='ray' sem depender de cluster externo
+    class _StubRayFuture:
+        def __init__(self, value: Any) -> None:
+            self.value = value
+
+    class _StubRayRemoteFn:
+        def __init__(self, fn: Any) -> None:
+            self._fn = fn
+
+        def remote(self, item: Any) -> _StubRayFuture:
+            return _StubRayFuture(self._fn(item))
+
+    class _StubRayModule:
+        def __init__(self) -> None:
+            self.initialized = False
+            self.remote_calls = 0
+
+        def is_initialized(self) -> bool:
+            return self.initialized
+
+        def init(self, **_kwargs: Any) -> None:
+            self.initialized = True
+
+        def shutdown(self) -> None:
+            self.initialized = False
+
+        def remote(self, fn: Any = None, **_kwargs: Any) -> Any:
+            self.remote_calls += 1
+            if fn is not None:
+                return _StubRayRemoteFn(fn)
+            return lambda wrapped: _StubRayRemoteFn(wrapped)
+
+        def get(self, futures: list[_StubRayFuture]) -> list[Any]:
+            return [f.value for f in futures]
+
+    stub_ray = _StubRayModule()
+    stub_mlflow = _StubMlflowModule()
+    tracker = MlflowOrLocalTracker(
+        tmp_path / "ft_mlflow_ledger.jsonl",
+        tracking_uri="http://127.0.0.1:5000",
+        mlflow_module=stub_mlflow,
+    )
+
+    spec = FineTuningJobSpec(
+        job_id="ft-dpo-mlflow-001",
+        method=FineTuningMethod.DPO,
+        base_model_id=base_manifest.model_id,
+        target_model_id="arkhe-10m-bitllm-dpo",
+        target_model_version="v0.2.0-dpo",
+        base_weights_sha256=base_manifest.weights_sha256,
+        f1_dataset_manifest_blake3=f1_dataset_sha256,
+        f1_experiment_hash=_hex64("c"),
+        dvc_manifest_sha256=expected_dvc_manifest,
+        commit_sha=COMMIT_SHA,
+        experiment_name="arkhe-ray-dpo-tracking",
+        learning_rate=1e-4,
+        num_epochs=2,
+        batch_size=4,
+        dpo_beta=0.15,
+        num_shards=2,
+        min_ood_f6_score=0.75,
+    )
+
+    with RayExecutorAdapter(ray_module=stub_ray, allow_local_fallback=False) as ray_exec:
+        pipeline = RayFineTuningPipeline(
+            ray_executor=ray_exec,
+            tracker=tracker,
+            dvc_config_path=DVC_CONFIG_PATH,
+        )
+
+        # Sem OOD F6 aprovado -> falha fechada (não emite bundle), mas registra trilha no MLflow/ledger
+        with pytest.raises(FineTuningPipelineError) as exc_no_ood:
+            pipeline.run(
+                spec,
+                base_manifest=base_manifest,
+                ood_evidence=OodF6EvaluationEvidence(
+                    f2_independent_eval_digest=_hex64("f"),
+                    f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+                    f6_decision_digest=_hex64("a"),
+                    ood_score=0.55,
+                    retention_score=0.95,
+                    ece=0.05,
+                    external_replication_count=1,
+                ),
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-signer",
+                recorded_at=RECORDED_AT + 5,
+            )
+        assert exc_no_ood.value.reason == "ood_f6_score_below_threshold"
+        assert stub_mlflow.logged_tags[-1]["arkhe.eval_gate_status"] == "independent_fail"
+
+        # Com OOD F6 aprovado -> executa no stub Ray, registra MLflow/ledger e promove no ModelRegistry
+        result = pipeline.run(
+            spec,
+            base_manifest=base_manifest,
+            ood_evidence=OodF6EvaluationEvidence(
+                f2_independent_eval_digest=_hex64("f"),
+                f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+                f6_decision_digest=_hex64("a"),
+                ood_score=0.88,
+                retention_score=0.98,
+                ece=0.02,
+                external_replication_count=1,
+            ),
+            signing_private_key_hex=priv_hex,
+            signer_id="arkhe-ft-signer",
+            recorded_at=RECORDED_AT + 10,
+        )
+
+    assert stub_ray.remote_calls >= 2
+    assert result.ray_backend == "ray"
+    assert stub_mlflow.experiment_name == "arkhe-ray-dpo-tracking"
+    assert stub_mlflow.logged_params[-1]["dataset_manifest_blake3"] == f1_dataset_sha256
+    assert (
+        stub_mlflow.logged_params[-1]["artifact_digest.dvc_manifest_sha256"]
+        == expected_dvc_manifest
+    )
+    assert stub_mlflow.logged_metrics[-1]["ood_score"] == 0.88
+    assert stub_mlflow.logged_tags[-1]["arkhe.eval_gate_status"] == "independent_pass"
+    assert stub_mlflow.logged_tags[-1]["arkhe.ray_backend"] == "ray"
+
+    registry.pin(
+        result.manifest,
+        actor_id="mlops-pinner",
+        weights_bytes=result.weights_bytes,
+        now=RECORDED_AT + 15,
+    )
+
+    # Divergência no dvc_manifest_sha256 esperado bloqueia promoção fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_dvc:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=result.promotion_bundle,
+            actor_id="mlops-promoter",
+            weights_bytes=result.weights_bytes,
+            expected_dvc_manifest_sha256=_hex64("1"),
+            now=RECORDED_AT + 16,
+        )
+    assert exc_dvc.value.reason == "dvc_manifest_sha256_mismatch"
+
+    # Promoção com todos os vínculos íntegros é aprovada e resolvida
+    promo = registry.promote(
+        result.manifest.model_id,
+        promotion_bundle=result.promotion_bundle,
+        actor_id="mlops-promoter",
+        weights_bytes=result.weights_bytes,
+        expected_dvc_manifest_sha256=expected_dvc_manifest,
+        now=RECORDED_AT + 20,
+    )
+    assert promo.model_id == result.manifest.model_id
+    assert promo.global_agi_validated is False
+    resolved = registry.resolve(result.manifest.model_id, weights_bytes=result.weights_bytes)
+    assert resolved.verified is True
