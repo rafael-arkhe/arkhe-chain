@@ -120,12 +120,15 @@ async fn json_rpc_call(
         "method": method,
         "params": params,
     });
-    let resp = client
-        .post(endpoint)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| GatewayError::RpcQuorum(format!("falha RPC {endpoint}: {e}")))?;
+    let req = client.post(endpoint).json(&payload);
+    let resp = arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |_, _| false,
+        |req, name, value| req.header(name, value),
+    )
+    .send()
+    .await
+    .map_err(|e| GatewayError::RpcQuorum(format!("falha RPC {endpoint}: {e}")))?;
     if !resp.status().is_success() {
         return Err(GatewayError::RpcQuorum(format!(
             "HTTP {} em {endpoint}",
