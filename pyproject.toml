@@ -27,6 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+analytics = ["arkhe-rf[analytics]"]
 rsi-jax = ["arkhe-rsi-jax[jax]"]
 cpsat = ["quadratic-agi[cpsat]"]
 ml = ["torch>=2.0"]
