@@ -105,7 +105,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
   }
 
   const handleActionDrawerOpenChange: BusyGuardedDrawerOpenChange = open => {
-    if (!open) closeActionDrawer();
+    if (!open && !busy) closeActionDrawer();
   };
 
   function selectAccountAction(
