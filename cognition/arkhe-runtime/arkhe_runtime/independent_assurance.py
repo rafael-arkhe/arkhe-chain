@@ -4873,6 +4873,7 @@ class PretrainingPromotionBundle:
     f6_decision_digest: str | None = None
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
+    tokenizer_digest: str = ""
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -4905,6 +4906,11 @@ class PretrainingPromotionBundle:
                 self.shard_report_digest.strip().lower()
                 if isinstance(self.shard_report_digest, str)
                 else None
+            ),
+            "tokenizer_digest": (
+                self.tokenizer_digest.strip().lower()
+                if isinstance(self.tokenizer_digest, str)
+                else ""
             ),
             "weights_sha256": str(self.weights_sha256).strip().lower(),
         }

@@ -78,6 +78,7 @@ QAT_WEIGHT_BITS = 1.58
 REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH = "shard_report_digest_manifest_mismatch"
 REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH = "mup_evidence_digest_manifest_mismatch"
 REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH = "tokenizer_digest_manifest_mismatch"
+REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH = "tokenizer_digest_bundle_mismatch"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(

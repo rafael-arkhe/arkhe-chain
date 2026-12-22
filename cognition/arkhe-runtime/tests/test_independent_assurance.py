@@ -1223,6 +1223,7 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         f6_decision_digest=f6_decision.decision_digest,
         shard_report_digest=_hex64("5"),
         mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -1448,6 +1449,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         f1_hash: str,
         shard_report_digest: str | None,
         mup_evidence_digest: str | None,
+        tokenizer_digest: str = _hex64("1"),
     ) -> PretrainingPromotionBundle:
         return PretrainingPromotionBundle(
             f1_experiment_hash=f1_hash,
@@ -1460,14 +1462,16 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             f6_decision_digest=f6_decision.decision_digest,
             shard_report_digest=shard_report_digest,
             mup_evidence_digest=mup_evidence_digest,
+            tokenizer_digest=tokenizer_digest,
             global_agi_validated=False,
         )
 
-    # 1. Ausência de shard_report_digest e mup_evidence_digest no bundle -> bloqueado fail-closed
+    # 1. Ausência de shard_report_digest, mup_evidence_digest e tokenizer_digest no bundle -> bloqueado fail-closed
     missing_digests_bundle = _make_bundle(
         f1_hash=manifest_measured_mup.artifact_digest(),
         shard_report_digest=None,
         mup_evidence_digest=None,
+        tokenizer_digest="",
     )
     dec_missing = gate.evaluate(
         missing_digests_bundle,
@@ -1483,6 +1487,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
     assert dec_missing.global_agi_validated is False
     assert "missing_shard_report_digest" in dec_missing.reasons
     assert "missing_mup_evidence_digest" in dec_missing.reasons
+    assert "missing_tokenizer_digest" in dec_missing.reasons
     with pytest.raises(PretrainingPromotionError) as exc_missing:
         gate.enforce(
             missing_digests_bundle,
@@ -1495,6 +1500,33 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             now=NOW,
         )
     assert "missing_shard_report_digest" in exc_missing.value.reasons
+    assert "missing_tokenizer_digest" in exc_missing.value.reasons
+
+    # 1b. tokenizer_digest nulo ("0"*64), espaços ou malformado -> bloqueado fail-closed
+    for bad_tok, expected_reason in (
+        ("   ", "missing_tokenizer_digest"),
+        ("0" * 64, "invalid_tokenizer_digest"),
+        ("not-a-sha256", "invalid_tokenizer_digest"),
+    ):
+        bad_tok_bundle = _make_bundle(
+            f1_hash=manifest_measured_mup.artifact_digest(),
+            shard_report_digest=clean_shard_report.report_digest,
+            mup_evidence_digest=measured_mup_spec.evidence_digest,
+            tokenizer_digest=bad_tok,
+        )
+        dec_bad_tok = gate.evaluate(
+            bad_tok_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_measured_mup,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=clean_shard_report,
+            now=NOW,
+        )
+        assert dec_bad_tok.eligible is False
+        assert dec_bad_tok.global_agi_validated is False
+        assert expected_reason in dec_bad_tok.reasons
 
     # 2. MuPCoordinateCheckSpec sintético (sem evidence_digest medido) -> rejeitado fail-closed
     synthetic_mup_bundle = _make_bundle(
@@ -1822,6 +1854,7 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         f6_decision_digest=f6_decision.decision_digest,
         shard_report_digest=shard_report_self_declared.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
+        tokenizer_digest=_hex64("1"),
         global_agi_validated=False,
     )
     dec_self_declared = gate.evaluate(
@@ -1922,6 +1955,7 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         f6_decision_digest=f6_decision.decision_digest,
         shard_report_digest=shard_report_measured.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
+        tokenizer_digest=measured_tokenizer.frozen_sha256,
         global_agi_validated=False,
     )
     dec_measured = gate.enforce(

@@ -52,6 +52,7 @@ from arkhe_runtime.pretraining_pipeline import (
     CANONICAL_SCALE_LADDER,
     REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH,
     REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH,
+    REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH,
     REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,
     SCALE_TIER_BLUEPRINTS,
     PretrainingModelRegistry,
@@ -82,6 +83,7 @@ def _make_valid_promotion_bundle(
     *,
     shard_report_digest: str,
     mup_evidence_digest: str,
+    tokenizer_digest: str = TOKENIZER_DIGEST,
     f1_experiment_hash: str = F1_EXPERIMENT_HASH,
 ) -> PretrainingPromotionBundle:
     return PretrainingPromotionBundle(
@@ -94,6 +96,7 @@ def _make_valid_promotion_bundle(
         evidence_metrics={"ood_score": 0.84, "retention_score": 0.97, "ece": 0.03},
         shard_report_digest=shard_report_digest,
         mup_evidence_digest=mup_evidence_digest,
+        tokenizer_digest=tokenizer_digest,
         global_agi_validated=False,
     )
 
@@ -593,6 +596,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         weights_sha256=artifact_1b.weights_sha256,
         external_replication_count=0,
         evidence_metrics={"cross_entropy_loss": 1.05, "perplexity": 2.86},
+        tokenizer_digest=artifact_1b.manifest.tokenizer_digest,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -866,6 +870,28 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
         weights_bytes=artifact_1b.weights_bytes,
         now=FIXED_NOW,
     )
+
+    # 1b. Sem f1_manifest (f1_manifest=None), divergência ou omissão/zero de promotion_bundle.tokenizer_digest -> bloqueado fail-closed
+    for bad_bundle_tok in (_flip_hex_char(TOKENIZER_DIGEST), "", "0" * 64):
+        bundle_tok_mismatch = _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            tokenizer_digest=bad_bundle_tok,
+        )
+        with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_tok:
+            registry.promote(
+                model_id,
+                promotion_bundle=bundle_tok_mismatch,
+                actor_id="promoter-01",
+                weights_bytes=artifact_1b.weights_bytes,
+                f1_manifest=None,
+                now=FIXED_NOW + 5,
+            )
+        assert exc_bundle_tok.value.reason == REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH
+        assert exc_bundle_tok.value.reasons == (REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH,)
+        assert exc_bundle_tok.value.invariant == MODEL_ARTIFACT_INVARIANT
+        assert registry.active_model_id is None
 
     # 2. f1_manifest com tokenizer.frozen_sha256 divergente (passado diretamente) -> bloqueado fail-closed
     mismatched_f1_manifest = _make_f1_pretraining_manifest(
