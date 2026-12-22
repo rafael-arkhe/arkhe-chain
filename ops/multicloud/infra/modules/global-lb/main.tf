@@ -44,6 +44,11 @@ variable "caa_issuers" {
     error_message = "caa_issuers deve conter ao menos um emissor não vazio."
   }
 }
+variable "enable_dnssec" {
+  type        = bool
+  default     = true
+  description = "Quando true, ativa DNSSEC Anycast na zona Cloudflare."
+}
 variable "enable_cdn_cache_rules" {
   type        = bool
   default     = true
@@ -188,6 +193,10 @@ resource "cloudflare_record" "caa" {
     value = each.value
   }
 }
+resource "cloudflare_zone_dnssec" "this" {
+  count   = var.enable_dnssec ? 1 : 0
+  zone_id = var.zone_id
+}
 resource "cloudflare_ruleset" "cdn_cache" {
   count       = var.enable_cdn_cache_rules ? 1 : 0
   zone_id     = var.zone_id
@@ -256,6 +265,10 @@ output "cdn_cache_policy" {
 output "cdn_cache_ruleset_id" {
   description = "ID do ruleset Cloudflare http_request_cache_settings quando enable_cdn_cache_rules=true."
   value       = var.enable_cdn_cache_rules ? cloudflare_ruleset.cdn_cache[0].id : null
+}
+output "dnssec_enabled" {
+  description = "Indica se DNSSEC Anycast está habilitado na zona Cloudflare."
+  value       = var.enable_dnssec && length(cloudflare_zone_dnssec.this) > 0
 }
 output "finops_budget" {
   description = "Contrato FinOps de alocação de custos e teto mensal do roteamento global Cloudflare."
