@@ -16,7 +16,15 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from arkhe_runtime.eval_receipt import sha256_canonical
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_MUP_NUMERIC_TOLERANCE,
+    NumericTolerancePolicy,
+    VerificationMode,
+    normalize_canonical_float,
+    sha256_canonical,
+    verify_exact_digest,
+    verify_numeric_within_tolerance,
+)
 from arkhe_runtime.experiment_contract import ExperimentContractError
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
@@ -124,7 +132,7 @@ def _require_finite_float(
             f"Campo numérico '{field_name}' abaixo do mínimo {min_value}: {value!r}.",
             reason=f"invalid_{field_name}",
         )
-    return fval
+    return normalize_canonical_float(fval, field_name=field_name)
 
 
 def _normalize_param_groups(groups: Any, field_name: str) -> tuple[str, ...]:
@@ -432,8 +440,20 @@ class MuPCoordinateCheckSpec:
             measured_widths=widths,
         )
 
-    def to_canonical_dict(self) -> dict[str, Any]:
+    def to_canonical_dict(
+        self,
+        *,
+        numeric_tolerance: NumericTolerancePolicy = DEFAULT_MUP_NUMERIC_TOLERANCE,
+    ) -> dict[str, Any]:
         """Serializa a especificação de coordinate check μP em formato canônico."""
+        if (
+            not isinstance(numeric_tolerance, NumericTolerancePolicy)
+            or numeric_tolerance.mode is not VerificationMode.NUMERIC_TOLERANCE
+        ):
+            raise PretrainingArchContractError(
+                "MuPCoordinateCheckSpec exige NumericTolerancePolicy explícita válida.",
+                reason="invalid_numeric_tolerance_policy",
+            )
         mup_enabled = _require_bool(self.mup_enabled, "mup_enabled")
         coord_passed = _require_bool(self.coordinate_check_passed, "coordinate_check_passed")
         scales = _validate_strictly_increasing_ints(
@@ -481,14 +501,23 @@ class MuPCoordinateCheckSpec:
             digest = _require_hex64(self.evidence_digest, "evidence_digest")
             evidence_dict = self.evidence.to_canonical_dict()
             expected_digest = self.evidence.canonical_digest()
-            if digest != expected_digest:
+            digest_check = verify_exact_digest(
+                expected_digest, digest, field_name="evidence_digest"
+            )
+            if not digest_check.passed:
                 raise PretrainingArchContractError(
                     "evidence_digest diverge do SHA-256 canônico da CoordinateCheckEvidence.",
                     reason="mup_evidence_digest_mismatch",
                 )
-            if round(drift, 9) != round(float(evidence_dict["optimal_lr_drift"]), 9):
+            drift_check = verify_numeric_within_tolerance(
+                float(evidence_dict["optimal_lr_drift"]),
+                drift,
+                policy=numeric_tolerance,
+            )
+            if not drift_check.passed:
                 raise PretrainingArchContractError(
-                    "optimal_lr_drift declarado diverge da CoordinateCheckEvidence medida.",
+                    "optimal_lr_drift declarado diverge da CoordinateCheckEvidence medida "
+                    f"sob política {numeric_tolerance.policy_id}.",
                     reason="mup_evidence_drift_mismatch",
                 )
             expected_passed = bool(
@@ -572,11 +601,13 @@ class PretrainingArchitectureOptimizerContract:
         self,
         *,
         require_measured_mup_evidence: bool = False,
+        numeric_tolerance: NumericTolerancePolicy = DEFAULT_MUP_NUMERIC_TOLERANCE,
     ) -> PretrainingArchitectureOptimizerContract:
         """Valida em modo fail-closed o contrato completo, opcionalmente exigindo evidência medida."""
         return validate_arch_optimizer_contract(
             self,
             require_measured_mup_evidence=require_measured_mup_evidence,
+            numeric_tolerance=numeric_tolerance,
         )
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -598,9 +629,11 @@ class PretrainingArchitectureOptimizerContract:
 def _validate_scale_tier_and_architecture(
     arch: ArchitectureSpec,
     mup: MuPCoordinateCheckSpec,
+    *,
+    numeric_tolerance: NumericTolerancePolicy = DEFAULT_MUP_NUMERIC_TOLERANCE,
 ) -> None:
     arch_dict = arch.to_canonical_dict()
-    mup_dict = mup.to_canonical_dict()
+    mup_dict = mup.to_canonical_dict(numeric_tolerance=numeric_tolerance)
     tier = arch.scale_tier
     total_params = arch_dict["total_params"]
     active_params = arch_dict["active_params"]
@@ -796,6 +829,7 @@ def validate_arch_optimizer_contract(
     contract: PretrainingArchitectureOptimizerContract,
     *,
     require_measured_mup_evidence: bool = False,
+    numeric_tolerance: NumericTolerancePolicy = DEFAULT_MUP_NUMERIC_TOLERANCE,
 ) -> PretrainingArchitectureOptimizerContract:
     """Valida em modo fail-closed o contrato de arquitetura, μP, WSD, Muon/AdamW e precisão."""
     if not isinstance(contract, PretrainingArchitectureOptimizerContract):
@@ -829,7 +863,11 @@ def validate_arch_optimizer_contract(
             reason="invalid_numeric_precision_spec",
         )
 
-    _validate_scale_tier_and_architecture(contract.architecture, contract.mup_coordinate_check)
+    _validate_scale_tier_and_architecture(
+        contract.architecture,
+        contract.mup_coordinate_check,
+        numeric_tolerance=numeric_tolerance,
+    )
     _validate_optimizer_partition(contract.optimizer_partition)
     _validate_numeric_precision(contract.numeric_precision)
 

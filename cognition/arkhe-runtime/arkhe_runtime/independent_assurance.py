@@ -56,9 +56,69 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     verify_frozen_baseline,
 )
 from arkhe_runtime.eval_receipt import (
+    CROSS_CPU_STRICT_1ULP_POLICY as CROSS_CPU_STRICT_1ULP_POLICY,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_ISOFLOP_NUMERIC_TOLERANCE as DEFAULT_ISOFLOP_NUMERIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_MUP_NUMERIC_TOLERANCE as DEFAULT_MUP_NUMERIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_PRETRAINING_METRIC_TOLERANCE as DEFAULT_PRETRAINING_METRIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_EXACT_DIGEST_MISMATCH as REASON_EXACT_DIGEST_MISMATCH,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_INVALID_EXACT_DIGEST as REASON_INVALID_EXACT_DIGEST,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_INVALID_NUMERIC_TOLERANCE_POLICY as REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_NUMERIC_NON_FINITE as REASON_NUMERIC_NON_FINITE,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_NUMERIC_TOLERANCE_EXCEEDED as REASON_NUMERIC_TOLERANCE_EXCEEDED,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_VERIFICATION_MODE_MISMATCH as REASON_VERIFICATION_MODE_MISMATCH,
+)
+from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    normalize_canonical_float,
     pubkey_hex_from_private_hex,
+    verify_exact_digest,
+    verify_numeric_mapping_within_tolerance,
+)
+from arkhe_runtime.eval_receipt import (
+    ExactDigestVerificationResult as ExactDigestVerificationResult,
+)
+from arkhe_runtime.eval_receipt import (
+    ExactDigestVerifier as ExactDigestVerifier,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericComparisonResult as NumericComparisonResult,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericTolerancePolicy as NumericTolerancePolicy,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericToleranceVerifier as NumericToleranceVerifier,
+)
+from arkhe_runtime.eval_receipt import (
+    VerificationMode as VerificationMode,
+)
+from arkhe_runtime.eval_receipt import (
+    float64_ulp_distance as float64_ulp_distance,
+)
+from arkhe_runtime.eval_receipt import (
+    normalize_canonical_payload as normalize_canonical_payload,
+)
+from arkhe_runtime.eval_receipt import (
+    verify_numeric_within_tolerance as verify_numeric_within_tolerance,
 )
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
@@ -584,7 +644,7 @@ def _require_finite_float(value: Any, field_name: str) -> float:
             f"F6: métrica '{field_name}' deve ser finita.",
             reason=f"invalid_metric_{field_name}",
         )
-    return round(fval, 6)
+    return normalize_canonical_float(round(fval, 6), field_name=field_name)
 
 
 def _is_forecast_artifact(artifact: Any) -> bool:
@@ -970,7 +1030,9 @@ def _normalize_metrics_map(metrics: Mapping[str, Any]) -> dict[str, float]:
             and not isinstance(val, bool)
             and math.isfinite(float(val))
         ):
-            normalized[str(key)] = round(float(val), 6)
+            normalized[str(key)] = normalize_canonical_float(
+                round(float(val), 6), field_name=str(key)
+            )
     return normalized
 
 
@@ -5647,6 +5709,9 @@ def verify_pretraining_promotion_eligibility(
     f6_decision: ValidationGateDecision | None = None,
     shard_report: ShardVerificationReport | None = None,
     shard_verification_report: ShardVerificationReport | None = None,
+    isoflop_empirical_report: Any | None = None,
+    reference_metrics: Mapping[str, float] | None = None,
+    numeric_tolerance: NumericTolerancePolicy = DEFAULT_PRETRAINING_METRIC_TOLERANCE,
     requested_global_agi_claim: bool = False,
     min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
     now: int | None = None,
@@ -5716,6 +5781,19 @@ def verify_pretraining_promotion_eligibility(
         )
 
     reasons: list[str] = []
+    if (
+        not isinstance(numeric_tolerance, NumericTolerancePolicy)
+        or numeric_tolerance.mode is not VerificationMode.NUMERIC_TOLERANCE
+    ):
+        return _make_decision(
+            eligible=False,
+            status=AssuranceGateStatus.FAILED,
+            bundle_digest="0" * 64,
+            weights_hex="0" * 64,
+            replication_count=0,
+            reasons=(REASON_INVALID_NUMERIC_TOLERANCE_POLICY,),
+        )
+
     bundle_digest = bundle.compute_digest()
 
     f1_hash = _normalize_sha256_hex(bundle.f1_experiment_hash)
@@ -5808,13 +5886,36 @@ def verify_pretraining_promotion_eligibility(
         else:
             reasons.append("global_agi_validated_locked_false")
 
-    # Verificação cruzada de weights_sha256 contra ModelRegistry.
+    # Verificação cruzada de weights_sha256 contra ModelRegistry (EXACT_DIGEST, fail-closed).
     if expected_weights_sha256 is not None:
         normalized_expected = _normalize_sha256_hex(expected_weights_sha256)
         if normalized_expected is None:
             reasons.append("invalid_expected_weights_sha256")
-        elif weights_hex != normalized_expected:
+        elif not verify_exact_digest(
+            normalized_expected, weights_hex, field_name="weights_sha256"
+        ).passed:
             reasons.append("weights_sha256_mismatch")
+
+    # Verificação numérica explícita cross-CPU de reference_metrics (NUMERIC_TOLERANCE).
+    if reference_metrics is not None:
+        if not isinstance(reference_metrics, Mapping) or not isinstance(
+            bundle.evidence_metrics, Mapping
+        ):
+            reasons.append("invalid_reference_metrics")
+        else:
+            metrics_ok, metric_results = verify_numeric_mapping_within_tolerance(
+                reference_metrics,
+                bundle.evidence_metrics,
+                policy=numeric_tolerance,
+            )
+            if not metrics_ok:
+                if any(res.reason == REASON_NUMERIC_NON_FINITE for res in metric_results.values()):
+                    reasons.append(REASON_NUMERIC_NON_FINITE)
+                if any(
+                    res.reason == REASON_NUMERIC_TOLERANCE_EXCEEDED
+                    for res in metric_results.values()
+                ):
+                    reasons.append(REASON_NUMERIC_TOLERANCE_EXCEEDED)
 
     # Verificação cruzada F1 (ExperimentManifest).
     if f1_manifest is not None:
@@ -5830,6 +5931,7 @@ def verify_pretraining_promotion_eligibility(
                     validate_arch_optimizer_contract(
                         f1_manifest.pretraining_arch_contract,
                         require_measured_mup_evidence=True,
+                        numeric_tolerance=numeric_tolerance,
                     )
             except PretrainingArchContractError as exc:
                 reasons.append("invalid_f1_manifest")
@@ -5841,7 +5943,11 @@ def verify_pretraining_promotion_eligibility(
                 if exc.reason:
                     reasons.append(exc.reason)
             else:
-                if f1_hash != f1_manifest.artifact_digest():
+                if not verify_exact_digest(
+                    f1_manifest.artifact_digest(),
+                    f1_hash,
+                    field_name="f1_experiment_hash",
+                ).passed:
                     reasons.append("f1_experiment_hash_mismatch")
                 if f1_manifest.is_pretraining:
                     if f1_manifest.pretraining_arch_contract is None:
@@ -5943,9 +6049,11 @@ def verify_pretraining_promotion_eligibility(
                 ):
                     reasons.append("shard_report_contract_digest_mismatch")
 
-    # Verificação cruzada F4 (ForecastRecord / AvcConditionalForecast).
+    # Verificação cruzada F4 (ForecastRecord / AvcConditionalForecast e relatório empírico IsoFLOP).
     if f4_forecast is not None:
-        if isinstance(f4_forecast, AvcConditionalForecast):
+        if isinstance(f4_forecast, AvcConditionalForecast) or isinstance(
+            getattr(f4_forecast, "forecast_record", None), ForecastRecord
+        ):
             f4_record: Any = f4_forecast.forecast_record
         else:
             f4_record = f4_forecast
@@ -5955,6 +6063,26 @@ def verify_pretraining_promotion_eligibility(
             reasons.append("invalid_f4_forecast_record")
         elif forecast_id != f4_record.forecast_id:
             reasons.append("isoflop_forecast_id_mismatch")
+
+    if isoflop_empirical_report is not None:
+        from arkhe_runtime.isoflop_scaling_fitter import (
+            IsoFlopScalingError,
+            IsoFlopScalingForecast,
+            verify_isoflop_empirical_report,
+        )
+
+        scaling_fc = f4_forecast if isinstance(f4_forecast, IsoFlopScalingForecast) else None
+        try:
+            verify_isoflop_empirical_report(
+                isoflop_empirical_report,
+                forecast=scaling_fc,
+                numeric_tolerance=numeric_tolerance,
+            )
+        except IsoFlopScalingError as exc:
+            reasons.append(exc.reason or "invalid_isoflop_empirical_report")
+        else:
+            if forecast_id and isoflop_empirical_report.forecast_id.strip() != forecast_id:
+                reasons.append("isoflop_empirical_forecast_id_mismatch")
 
     # Verificação cruzada F2 (BatteryVerdict independente).
     if f2_verdict is not None:
@@ -5973,7 +6101,11 @@ def verify_pretraining_promotion_eligibility(
                 reasons.append("f2_verdict_budget_exceeded")
             if f2_verdict.global_agi_validated:
                 reasons.append("f2_verdict_invalid_global_agi_claim")
-            if f2_digest != f2_verdict.measurement.digest():
+            if not verify_exact_digest(
+                f2_verdict.measurement.digest(),
+                f2_digest,
+                field_name="f2_independent_eval_digest",
+            ).passed:
                 reasons.append("f2_independent_eval_digest_mismatch")
 
     # Verificação cruzada F6 (ValidationGateDecision).
@@ -5994,7 +6126,11 @@ def verify_pretraining_promotion_eligibility(
                 reasons.append("external_replication_count_exceeds_f6_verified")
             if (
                 bundle.f6_decision_digest is not None
-                and _normalize_sha256_hex(bundle.f6_decision_digest) != f6_decision.decision_digest
+                and not verify_exact_digest(
+                    f6_decision.decision_digest,
+                    bundle.f6_decision_digest,
+                    field_name="f6_decision_digest",
+                ).passed
             ):
                 reasons.append("f6_decision_digest_mismatch")
 
@@ -6026,7 +6162,12 @@ def verify_pretraining_promotion_eligibility(
 class PretrainingPromotionGate:
     """Ponte fail-closed conectando F1, F2, F4 e F6 à elegibilidade de promoção de modelos."""
 
-    def __init__(self, *, min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS) -> None:
+    def __init__(
+        self,
+        *,
+        min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
+        numeric_tolerance: NumericTolerancePolicy = DEFAULT_PRETRAINING_METRIC_TOLERANCE,
+    ) -> None:
         if (
             isinstance(min_external_replications, bool)
             or not isinstance(min_external_replications, int)
@@ -6036,11 +6177,24 @@ class PretrainingPromotionGate:
                 "F6: min_external_replications deve ser inteiro >= 1.",
                 reason="invalid_min_external_replications",
             )
+        if (
+            not isinstance(numeric_tolerance, NumericTolerancePolicy)
+            or numeric_tolerance.mode is not VerificationMode.NUMERIC_TOLERANCE
+        ):
+            raise AssurancePreconditionError(
+                "F6: numeric_tolerance deve ser instância válida de NumericTolerancePolicy.",
+                reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+            )
         self._min_external_replications = min_external_replications
+        self._numeric_tolerance = numeric_tolerance
 
     @property
     def min_external_replications(self) -> int:
         return self._min_external_replications
+
+    @property
+    def numeric_tolerance(self) -> NumericTolerancePolicy:
+        return self._numeric_tolerance
 
     def evaluate(
         self,
@@ -6053,6 +6207,9 @@ class PretrainingPromotionGate:
         f6_decision: ValidationGateDecision | None = None,
         shard_report: ShardVerificationReport | None = None,
         shard_verification_report: ShardVerificationReport | None = None,
+        isoflop_empirical_report: Any | None = None,
+        reference_metrics: Mapping[str, float] | None = None,
+        numeric_tolerance: NumericTolerancePolicy | None = None,
         requested_global_agi_claim: bool = False,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
@@ -6065,6 +6222,11 @@ class PretrainingPromotionGate:
             f6_decision=f6_decision,
             shard_report=shard_report,
             shard_verification_report=shard_verification_report,
+            isoflop_empirical_report=isoflop_empirical_report,
+            reference_metrics=reference_metrics,
+            numeric_tolerance=(
+                self._numeric_tolerance if numeric_tolerance is None else numeric_tolerance
+            ),
             requested_global_agi_claim=requested_global_agi_claim,
             min_external_replications=self._min_external_replications,
             now=now,
@@ -6081,6 +6243,9 @@ class PretrainingPromotionGate:
         f6_decision: ValidationGateDecision | None = None,
         shard_report: ShardVerificationReport | None = None,
         shard_verification_report: ShardVerificationReport | None = None,
+        isoflop_empirical_report: Any | None = None,
+        reference_metrics: Mapping[str, float] | None = None,
+        numeric_tolerance: NumericTolerancePolicy | None = None,
         requested_global_agi_claim: bool = False,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
@@ -6093,6 +6258,9 @@ class PretrainingPromotionGate:
             f6_decision=f6_decision,
             shard_report=shard_report,
             shard_verification_report=shard_verification_report,
+            isoflop_empirical_report=isoflop_empirical_report,
+            reference_metrics=reference_metrics,
+            numeric_tolerance=numeric_tolerance,
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
         )
@@ -6119,6 +6287,9 @@ class PretrainingPromotionGate:
         f6_decision: ValidationGateDecision | None = None,
         shard_report: ShardVerificationReport | None = None,
         shard_verification_report: ShardVerificationReport | None = None,
+        isoflop_empirical_report: Any | None = None,
+        reference_metrics: Mapping[str, float] | None = None,
+        numeric_tolerance: NumericTolerancePolicy | None = None,
         requested_global_agi_claim: bool = False,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
@@ -6132,6 +6303,9 @@ class PretrainingPromotionGate:
             f6_decision=f6_decision,
             shard_report=shard_report,
             shard_verification_report=shard_verification_report,
+            isoflop_empirical_report=isoflop_empirical_report,
+            reference_metrics=reference_metrics,
+            numeric_tolerance=numeric_tolerance,
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
         )

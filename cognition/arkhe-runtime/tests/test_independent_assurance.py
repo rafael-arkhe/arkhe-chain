@@ -2931,3 +2931,173 @@ def test_blind_replication_package_export_and_offline_third_party_verification(
     assert isinstance(
         BlindReplicationPackage.from_dict(pkg_a.to_canonical_dict()), BlindReplicationPackage
     )
+
+
+def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_exact_digest():
+    """Teste consumidor no PretrainingPromotionGate: (a) 1-ULP/-0.0 aceito, (b) drift > tol rejeitado, (c) digest adulterado rejeitado."""
+    import math
+
+    from arkhe_runtime.eval_receipt import (
+        CROSS_CPU_STRICT_1ULP_POLICY,
+        REASON_NUMERIC_NON_FINITE,
+        REASON_NUMERIC_TOLERANCE_EXCEEDED,
+    )
+    from arkhe_runtime.isoflop_scaling_fitter import IsoFlopEmpiricalRunReport
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-cross-cpu-tolerance",
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        external_key_registry=fx["external_registry"],
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    weights_sha256 = _hex64("7")
+    shard_digest = _hex64("8")
+    mup_digest = _hex64("9")
+    tokenizer_digest = _hex64("a")
+    f4_isoflop_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-cross-cpu-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="isoflop_validation_loss",
+        predicted_value=2.400000,
+        confidence_interval=(2.30, 2.50),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    forecast_id = f4_isoflop_forecast.forecast_id
+
+    iso_report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=2.400000,
+        actual_loss=2.424000,
+        forecast_id=forecast_id,
+    )
+    iso_report_1ulp_base = replace(
+        iso_report,
+        prediction_error_pct=math.nextafter(iso_report.prediction_error_pct, math.inf),
+    )
+    iso_report_1ulp = replace(
+        iso_report_1ulp_base,
+        evidence_digest=iso_report_1ulp_base.canonical_digest(),
+    )
+
+    ref_metrics = {"ood_score": 0.86, "retention_score": 0.98, "ece": 0.0}
+    bundle_1ulp = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={
+            "ood_score": math.nextafter(0.86, math.inf),
+            "retention_score": 0.98,
+            "ece": -0.0,
+        },
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        tokenizer_digest=tokenizer_digest,
+        global_agi_validated=False,
+    )
+    bundle_pos_zero = replace(
+        bundle_1ulp,
+        evidence_metrics={
+            "ood_score": math.nextafter(0.86, math.inf),
+            "retention_score": 0.98,
+            "ece": 0.0,
+        },
+    )
+    assert bundle_1ulp.compute_digest() == bundle_pos_zero.compute_digest()
+
+    gate = PretrainingPromotionGate(
+        min_external_replications=1,
+        numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY,
+    )
+
+    # (a) Variação controlada cross-CPU (1-ULP e -0.0) aceita sem falso negativo
+    dec_ok = gate.evaluate(
+        bundle_1ulp,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=iso_report_1ulp,
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.global_agi_validated is False
+
+    # (b) Divergência numérica acima da tolerância ou valor não finito (NaN) falha fechado
+    bundle_over_tol = replace(
+        bundle_1ulp,
+        evidence_metrics={"ood_score": 0.86 + 1e-3, "retention_score": 0.98, "ece": 0.0},
+    )
+    dec_over_tol = gate.evaluate(
+        bundle_over_tol,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=iso_report_1ulp,
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_over_tol.eligible is False
+    assert REASON_NUMERIC_TOLERANCE_EXCEEDED in dec_over_tol.reasons
+
+    dec_nan = gate.evaluate(
+        bundle_1ulp,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        reference_metrics={"ood_score": float("nan"), "retention_score": 0.98, "ece": 0.0},
+        now=NOW,
+    )
+    assert dec_nan.eligible is False
+    assert REASON_NUMERIC_NON_FINITE in dec_nan.reasons
+
+    # (c) Adulteração de digest estrutural (weights_sha256 ou evidence_digest IsoFLOP) falha fechado mesmo com métricas idênticas
+    tampered_weights = ("0" if weights_sha256[0] != "0" else "1") + weights_sha256[1:]
+    dec_tampered_weights = gate.evaluate(
+        replace(bundle_1ulp, weights_sha256=tampered_weights),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=iso_report_1ulp,
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_tampered_weights.eligible is False
+    assert "weights_sha256_mismatch" in dec_tampered_weights.reasons
+
+    tampered_iso_digest = (
+        "0" if iso_report.evidence_digest[0] != "0" else "1"
+    ) + iso_report.evidence_digest[1:]
+    dec_tampered_iso = gate.evaluate(
+        bundle_1ulp,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        isoflop_empirical_report=replace(iso_report, evidence_digest=tampered_iso_digest),
+        reference_metrics=ref_metrics,
+        now=NOW,
+    )
+    assert dec_tampered_iso.eligible is False
+    assert "isoflop_empirical_report_digest_mismatch" in dec_tampered_iso.reasons

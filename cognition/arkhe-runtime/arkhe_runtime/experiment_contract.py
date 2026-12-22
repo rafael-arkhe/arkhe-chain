@@ -36,10 +36,72 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from arkhe_runtime.eval_receipt import (
+    CROSS_CPU_STRICT_1ULP_POLICY as CROSS_CPU_STRICT_1ULP_POLICY,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_ISOFLOP_NUMERIC_TOLERANCE as DEFAULT_ISOFLOP_NUMERIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_MUP_NUMERIC_TOLERANCE as DEFAULT_MUP_NUMERIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    DEFAULT_PRETRAINING_METRIC_TOLERANCE as DEFAULT_PRETRAINING_METRIC_TOLERANCE,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_EXACT_DIGEST_MISMATCH as REASON_EXACT_DIGEST_MISMATCH,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_INVALID_EXACT_DIGEST as REASON_INVALID_EXACT_DIGEST,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_INVALID_NUMERIC_TOLERANCE_POLICY as REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_NUMERIC_NON_FINITE as REASON_NUMERIC_NON_FINITE,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_NUMERIC_TOLERANCE_EXCEEDED as REASON_NUMERIC_TOLERANCE_EXCEEDED,
+)
+from arkhe_runtime.eval_receipt import (
+    REASON_VERIFICATION_MODE_MISMATCH as REASON_VERIFICATION_MODE_MISMATCH,
+)
+from arkhe_runtime.eval_receipt import (
     EvaluationReceipt,
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    normalize_canonical_float,
     sha256_canonical,
+    verify_exact_digest,
+)
+from arkhe_runtime.eval_receipt import (
+    ExactDigestVerificationResult as ExactDigestVerificationResult,
+)
+from arkhe_runtime.eval_receipt import (
+    ExactDigestVerifier as ExactDigestVerifier,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericComparisonResult as NumericComparisonResult,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericTolerancePolicy as NumericTolerancePolicy,
+)
+from arkhe_runtime.eval_receipt import (
+    NumericToleranceVerifier as NumericToleranceVerifier,
+)
+from arkhe_runtime.eval_receipt import (
+    VerificationMode as VerificationMode,
+)
+from arkhe_runtime.eval_receipt import (
+    float64_ulp_distance as float64_ulp_distance,
+)
+from arkhe_runtime.eval_receipt import (
+    normalize_canonical_payload as normalize_canonical_payload,
+)
+from arkhe_runtime.eval_receipt import (
+    verify_numeric_mapping_within_tolerance as verify_numeric_mapping_within_tolerance,
+)
+from arkhe_runtime.eval_receipt import (
+    verify_numeric_within_tolerance as verify_numeric_within_tolerance,
 )
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
@@ -452,7 +514,7 @@ def _require_finite_number(
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    return fval
+    return normalize_canonical_float(fval, field_name=field_name)
 
 
 def _require_strict_non_neg_int(value: Any, field_name: str) -> int:
@@ -1606,7 +1668,8 @@ class TokenizerFertilityReport:
         payload = self.canonical_payload()
         report_digest = _require_hex(self.report_digest, 64, "report_digest")
         expected = sha256_canonical(payload)
-        if report_digest != expected:
+        digest_check = verify_exact_digest(expected, report_digest, field_name="report_digest")
+        if not digest_check.passed:
             raise ExperimentContractError(
                 "report_digest do TokenizerFertilityReport diverge do conteúdo canônico medido.",
                 reason="fertility_report_digest_mismatch",

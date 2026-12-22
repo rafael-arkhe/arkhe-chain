@@ -516,10 +516,22 @@ def _stage_forward_backward_qat(
 
 
 def serialize_weights_deterministic(params: Mapping[str, np.ndarray]) -> bytes:
-    """Serializa tensores de pesos em formato binário canônico little-endian determinístico."""
+    """Serializa tensores de pesos em formato binário canônico little-endian determinístico.
+
+    Normaliza `-0.0` para `+0.0` em IEEE-754 float32 antes da serialização (evitando
+    divergência espúria de `weights_sha256` entre CPUs/arquiteturas) e falha fechado
+    diante de qualquer valor `NaN` ou `±Inf`.
+    """
     chunks: list[bytes] = [b"ARKHE_WEIGHTS_V1"]
     for name in sorted(params.keys()):
         arr = np.ascontiguousarray(params[name], dtype="<f4")
+        if not np.all(np.isfinite(arr)):
+            raise ModelArtifactManifestError(
+                f"Tensor de pesos '{name}' contém valores não finitos (NaN/Inf); "
+                "serialização bloqueada em modo fail-closed.",
+                reason="numeric_non_finite_value",
+            )
+        arr = np.where(arr == np.float32(0.0), np.float32(0.0), arr).astype("<f4", copy=False)
         name_bytes = name.encode("utf-8")
         chunks.append(struct.pack("<I", len(name_bytes)))
         chunks.append(name_bytes)

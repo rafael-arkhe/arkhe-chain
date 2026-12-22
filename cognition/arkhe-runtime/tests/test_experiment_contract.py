@@ -2008,3 +2008,171 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
 
     # 5. Modo CLI --ci-check executa verificação autocontida sem --output-dir
     assert bench_mod.main(["--ci-check"]) == 0
+
+
+def test_numeric_tolerance_policy_and_negative_zero_canonical_hashing() -> None:
+    """Valida normalização `-0.0 -> 0.0`, rejeição `NaN`/`Inf` e separação `NUMERIC_TOLERANCE` vs `EXACT_DIGEST`."""
+    import math
+
+    from arkhe_runtime.eval_receipt import (
+        CROSS_CPU_STRICT_1ULP_POLICY,
+        REASON_EXACT_DIGEST_MISMATCH,
+        REASON_INVALID_EXACT_DIGEST,
+        REASON_NUMERIC_NON_FINITE,
+        REASON_NUMERIC_TOLERANCE_EXCEEDED,
+        REASON_VERIFICATION_MODE_MISMATCH,
+        EvaluationReceiptError,
+        NumericTolerancePolicy,
+        VerificationMode,
+        canonical_json_bytes,
+        float64_ulp_distance,
+        sha256_canonical,
+        verify_exact_digest,
+        verify_numeric_within_tolerance,
+    )
+
+    # 1. Normalização canônica de -0.0 -> 0.0 evita divergência espúria de hash entre CPUs
+    neg_zero_payload = {"drift": -0.0, "nested": [-0.0, {"val": -0.0}]}
+    pos_zero_payload = {"drift": 0.0, "nested": [0.0, {"val": 0.0}]}
+    assert canonical_json_bytes(neg_zero_payload) == canonical_json_bytes(pos_zero_payload)
+    assert b"-0.0" not in canonical_json_bytes(neg_zero_payload)
+    assert sha256_canonical(neg_zero_payload) == sha256_canonical(pos_zero_payload)
+
+    # 2. NaN e ±Inf falham fechado na serialização canônica
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(EvaluationReceiptError) as exc_nf:
+            canonical_json_bytes({"metric": non_finite})
+        assert exc_nf.value.reason == REASON_NUMERIC_NON_FINITE
+
+    # 3. Política de tolerância rejeita mode=EXACT_DIGEST e valores inválidos
+    with pytest.raises(EvaluationReceiptError) as exc_mode:
+        NumericTolerancePolicy(
+            rtol=1e-9,
+            atol=1e-9,
+            max_ulp=1,
+            policy_id="bad-mode",
+            mode=VerificationMode.EXACT_DIGEST,
+        )
+    assert exc_mode.value.reason == REASON_VERIFICATION_MODE_MISMATCH
+
+    # 4. Distância ULP e tolerância estrita 1-ULP cross-CPU
+    assert float64_ulp_distance(-0.0, 0.0) == 0
+    one_ulp = math.nextafter(1.25, math.inf)
+    two_ulps = math.nextafter(one_ulp, math.inf)
+    assert float64_ulp_distance(1.25, one_ulp) == 1
+    assert float64_ulp_distance(1.25, two_ulps) == 2
+
+    res_neg_zero = verify_numeric_within_tolerance(-0.0, 0.0, policy=CROSS_CPU_STRICT_1ULP_POLICY)
+    assert res_neg_zero.passed is True
+    assert res_neg_zero.mode is VerificationMode.NUMERIC_TOLERANCE
+
+    res_1ulp = verify_numeric_within_tolerance(1.25, one_ulp, policy=CROSS_CPU_STRICT_1ULP_POLICY)
+    assert res_1ulp.passed is True
+    assert res_1ulp.ulp_diff == 1
+
+    res_2ulp = verify_numeric_within_tolerance(1.25, two_ulps, policy=CROSS_CPU_STRICT_1ULP_POLICY)
+    assert res_2ulp.passed is False
+    assert res_2ulp.reason == REASON_NUMERIC_TOLERANCE_EXCEEDED
+
+    res_nan = verify_numeric_within_tolerance(
+        1.25, float("nan"), policy=CROSS_CPU_STRICT_1ULP_POLICY
+    )
+    assert res_nan.passed is False
+    assert res_nan.reason == REASON_NUMERIC_NON_FINITE
+
+    # 5. Digest estrutural permanece estritamente exato (EXACT_DIGEST)
+    digest_ok = "a" * 64
+    exact_ok = verify_exact_digest(digest_ok, digest_ok, field_name="weights_sha256")
+    assert exact_ok.passed is True
+    assert exact_ok.mode is VerificationMode.EXACT_DIGEST
+
+    exact_tampered = verify_exact_digest(
+        digest_ok, "b" + digest_ok[1:], field_name="weights_sha256"
+    )
+    assert exact_tampered.passed is False
+    assert exact_tampered.reason == REASON_EXACT_DIGEST_MISMATCH
+
+    exact_zero = verify_exact_digest(digest_ok, "0" * 64, field_name="weights_sha256")
+    assert exact_zero.passed is False
+    assert exact_zero.reason == REASON_INVALID_EXACT_DIGEST
+
+
+def test_mup_and_isoflop_contracts_separate_numeric_tolerance_from_exact_digest() -> None:
+    """Separa tolerância cross-CPU (1-ULP/-0.0) de digest exato em μP (`mup-lr-transfer-drift`) e IsoFLOP (`isoflop-prediction-error`)."""
+    import math
+
+    from arkhe_runtime.eval_receipt import CROSS_CPU_STRICT_1ULP_POLICY
+    from arkhe_runtime.isoflop_scaling_fitter import (
+        IsoFlopEmpiricalRunReport,
+        IsoFlopScalingError,
+        verify_isoflop_empirical_report,
+    )
+    from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
+    from arkhe_runtime.pretraining_arch_contract import PretrainingArchContractError
+
+    # 1. μP (mup-lr-transfer-drift): 1-ULP / -0.0 aceito sob política explícita; drift maior e digest adulterado falham fechado
+    mup_spec = run_mup_coordinate_check(parameterization="mup", hyperparams_exported=True)
+    assert mup_spec.evidence is not None
+    assert mup_spec.evidence_digest is not None
+
+    # (a) 1-ULP ou -0.0 em optimal_lr_drift dentro de CROSS_CPU_STRICT_1ULP_POLICY -> aceito
+    neg_zero_or_1ulp_drift = (
+        -0.0
+        if mup_spec.optimal_lr_drift == 0.0
+        else math.nextafter(mup_spec.optimal_lr_drift, math.inf)
+    )
+    mup_1ulp = replace(mup_spec, optimal_lr_drift=neg_zero_or_1ulp_drift)
+    canonical_1ulp = mup_1ulp.to_canonical_dict(numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY)
+    assert canonical_1ulp["optimal_lr_drift"] == 0.0 or math.isfinite(
+        canonical_1ulp["optimal_lr_drift"]
+    )
+    assert not math.copysign(1.0, canonical_1ulp["optimal_lr_drift"]) < 0.0
+
+    # (b) Divergência acima da tolerância em optimal_lr_drift -> falha fechado
+    mup_bad_drift = replace(mup_spec, optimal_lr_drift=mup_spec.optimal_lr_drift + 1e-4)
+    with pytest.raises(PretrainingArchContractError) as exc_mup_drift:
+        mup_bad_drift.to_canonical_dict(numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY)
+    assert exc_mup_drift.value.reason == "mup_evidence_drift_mismatch"
+
+    # (c) Adulteração de 1 caractere em evidence_digest mesmo com drift idêntico -> falha fechado
+    tampered_mup_digest = (
+        "0" if mup_spec.evidence_digest[0] != "0" else "1"
+    ) + mup_spec.evidence_digest[1:]
+    mup_tampered = replace(mup_spec, evidence_digest=tampered_mup_digest)
+    with pytest.raises(PretrainingArchContractError) as exc_mup_digest:
+        mup_tampered.to_canonical_dict(numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY)
+    assert exc_mup_digest.value.reason == "mup_evidence_digest_mismatch"
+
+    # 2. IsoFLOP (isoflop-prediction-error): 1-ULP aceito, divergência acima da tolerância e digest adulterado falham fechado
+    iso_report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=2.500000,
+        actual_loss=2.525000,
+        forecast_id="fc-isoflop-cross-cpu-001",
+    )
+    verify_isoflop_empirical_report(iso_report, numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY)
+
+    # (a) 1-ULP em prediction_error_pct com digest canônico válido -> aceito
+    err_1ulp = math.nextafter(iso_report.prediction_error_pct, math.inf)
+    iso_1ulp_base = replace(iso_report, prediction_error_pct=err_1ulp)
+    iso_1ulp = replace(iso_1ulp_base, evidence_digest=iso_1ulp_base.canonical_digest())
+    verify_isoflop_empirical_report(iso_1ulp, numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY)
+
+    # (b) Divergência numérica acima de CROSS_CPU_STRICT_1ULP_POLICY -> falha fechado
+    iso_bad_err_base = replace(
+        iso_report, prediction_error_pct=iso_report.prediction_error_pct + 0.05
+    )
+    iso_bad_err = replace(iso_bad_err_base, evidence_digest=iso_bad_err_base.canonical_digest())
+    with pytest.raises(IsoFlopScalingError) as exc_iso_err:
+        verify_isoflop_empirical_report(iso_bad_err, numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY)
+    assert exc_iso_err.value.reason == "isoflop_prediction_error_mismatch"
+
+    # (c) Adulteração de evidence_digest com valores numéricos idênticos -> falha fechado
+    tampered_iso_digest = (
+        "0" if iso_report.evidence_digest[0] != "0" else "1"
+    ) + iso_report.evidence_digest[1:]
+    iso_tampered = replace(iso_report, evidence_digest=tampered_iso_digest)
+    with pytest.raises(IsoFlopScalingError) as exc_iso_digest:
+        verify_isoflop_empirical_report(
+            iso_tampered, numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY
+        )
+    assert exc_iso_digest.value.reason == "isoflop_empirical_report_digest_mismatch"
