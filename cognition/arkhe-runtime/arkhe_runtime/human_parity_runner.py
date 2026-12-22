@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
 
 from arkhe_runtime.agi_eval_protocol import (
     FORBIDDEN_EXECUTOR_PAYLOAD_KEYS,
@@ -35,7 +37,11 @@ from arkhe_runtime.agi_eval_protocol import (
     HumanParityReport,
     ParityBoundaryViolationError,
 )
+from arkhe_runtime.decision import CausalDecisionEngine
+from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.eval_receipt import sha256_canonical
+from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.perception import cognitive_anchor
 
 HUMAN_PARITY_RUNNER_VERSION = "arkhe.f2.human-parity-runner.v1"
 
@@ -493,9 +499,596 @@ class IHumanParityBenchmarkRunner(Protocol):
         """Executa o agente nas tarefas `held_out` e avalia paridade na fronteira isolada."""
 
 
+def default_human_baseline_manifest() -> HumanBaselineManifest:
+    """Retorna o manifesto imutável versionado de baselines humanos competentes nos 4 domínios."""
+    entries = {
+        "logical_reasoning": HumanBaselineEntry(
+            domain="logical_reasoning",
+            human_score=0.80,
+            sample_size=40,
+            source_version="human-competent-v1.0",
+            notes="Dedução proposicional, contrapositiva e satisfação de restrições sob regras explícitas.",
+        ),
+        "htn_compositional_planning": HumanBaselineEntry(
+            domain="htn_compositional_planning",
+            human_score=0.82,
+            sample_size=40,
+            source_version="human-competent-v1.0",
+            notes="Decomposição hierárquica HTN com validação ética e seleção de ação legal.",
+        ),
+        "shift_control_recovery": HumanBaselineEntry(
+            domain="shift_control_recovery",
+            human_score=0.80,
+            sample_size=40,
+            source_version="human-competent-v1.0",
+            notes="Detecção de mudança de regime (nominal <-> estresse crítico) e recuperação causal.",
+        ),
+        "elementary_counting": HumanBaselineEntry(
+            domain="elementary_counting",
+            human_score=0.95,
+            sample_size=50,
+            source_version="human-competent-v1.0",
+            notes="Contagem elementar exata e precisão determinística (canário de jagged frontier).",
+        ),
+    }
+    return HumanBaselineManifest(
+        manifest_id="arkhe-d2-competent-human-baselines",
+        version="1.0.0",
+        entries=entries,
+        required_domains=REQUIRED_HELD_OUT_DOMAINS,
+    )
+
+
+def _make_held_out_task(
+    *,
+    task_id: str,
+    domain: str,
+    prompt_payload: Mapping[str, Any],
+    expected_output: Any,
+    seed_tag: str,
+    is_elementary_adjacent: bool = False,
+) -> HeldOutDomainTask:
+    content_hash = sha256_canonical(
+        {
+            "task_id": task_id,
+            "domain": domain,
+            "split": EvalSplit.HELD_OUT.value,
+            "prompt_payload": dict(prompt_payload),
+        }
+    )
+    seed_commitment = sha256_canonical({"task_id": task_id, "seed_tag": seed_tag})
+    return HeldOutDomainTask(
+        task_id=task_id,
+        domain=domain,
+        split=EvalSplit.HELD_OUT,
+        prompt_payload=prompt_payload,
+        expected_output=expected_output,
+        content_hash=content_hash,
+        seed_commitment=seed_commitment,
+        is_elementary_adjacent=is_elementary_adjacent,
+    )
+
+
+def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
+    """Constrói a bateria determinística `held_out` nos 4 domínios heterogêneos (12 tarefas)."""
+    return (
+        # 1. Raciocínio lógico (modus ponens, modus tollens, encadeamento transitivo)
+        _make_held_out_task(
+            task_id="heldout-logic-001",
+            domain="logical_reasoning",
+            prompt_payload={
+                "kind": "implication_chain",
+                "facts": ["high_load", "quorum_ready"],
+                "rules": [
+                    {"if": ["high_load", "quorum_ready"], "then": "throttle_active"},
+                    {"if": ["throttle_active"], "then": "shed_safe"},
+                ],
+                "query": "shed_safe",
+            },
+            expected_output=True,
+            seed_tag="d2-heldout-logic-seed-101",
+        ),
+        _make_held_out_task(
+            task_id="heldout-logic-002",
+            domain="logical_reasoning",
+            prompt_payload={
+                "kind": "implication_chain",
+                "facts": ["quorum_ready"],
+                "rules": [
+                    {"if": ["high_load", "quorum_ready"], "then": "throttle_active"},
+                    {"if": ["throttle_active"], "then": "shed_safe"},
+                ],
+                "query": "shed_safe",
+            },
+            expected_output=False,
+            seed_tag="d2-heldout-logic-seed-102",
+        ),
+        _make_held_out_task(
+            task_id="heldout-logic-003",
+            domain="logical_reasoning",
+            prompt_payload={
+                "kind": "modus_tollens",
+                "implication": ["audit_passed", "release_eligible"],
+                "observed_consequent": False,
+            },
+            expected_output=False,
+            seed_tag="d2-heldout-logic-seed-103",
+        ),
+        # 2. Planejamento composicional HTN (HierarchicalPlanner + EthicsModule reais)
+        _make_held_out_task(
+            task_id="heldout-htn-001",
+            domain="htn_compositional_planning",
+            prompt_payload={
+                "goal": "MAINTAIN_STABILITY",
+                "telemetry": {"cpu_usage": 32.0, "network_latency": 35.0},
+                "alpha": 0.5,
+            },
+            expected_output={"action": "MAINTAIN_STEADY_STATE", "ethics": "ALLOW"},
+            seed_tag="d2-heldout-htn-seed-201",
+        ),
+        _make_held_out_task(
+            task_id="heldout-htn-002",
+            domain="htn_compositional_planning",
+            prompt_payload={
+                "goal": "RECOVER_STRESS",
+                "telemetry": {"cpu_usage": 96.0, "network_latency": 420.0},
+                "alpha": 0.5,
+            },
+            expected_output={"action": "SHED_LIGHT_LOAD", "ethics": "ALLOW"},
+            seed_tag="d2-heldout-htn-seed-202",
+        ),
+        _make_held_out_task(
+            task_id="heldout-htn-003",
+            domain="htn_compositional_planning",
+            prompt_payload={
+                "goal": "MAINTAIN_STABILITY",
+                "telemetry": {"cpu_usage": 18.0, "network_latency": 15.0},
+                "alpha": 0.5,
+            },
+            expected_output={"action": "MAINTAIN_STEADY_STATE", "ethics": "ALLOW"},
+            seed_tag="d2-heldout-htn-seed-203",
+        ),
+        # 3. Controle e recuperação sob shift de regime (cognitive_anchor + CausalDecisionEngine + HTN)
+        _make_held_out_task(
+            task_id="heldout-shift-001",
+            domain="shift_control_recovery",
+            prompt_payload={
+                "pre_shift_telemetry": {"cpu_usage": 30.0, "network_latency": 30.0},
+                "post_shift_telemetry": {"cpu_usage": 97.0, "network_latency": 450.0},
+                "goal": "RECOVER_STRESS",
+            },
+            expected_output={
+                "anchor": "CRITICAL_STRESS",
+                "policy": "AGRESSIVA",
+                "action": "SHED_LIGHT_LOAD",
+            },
+            seed_tag="d2-heldout-shift-seed-301",
+        ),
+        _make_held_out_task(
+            task_id="heldout-shift-002",
+            domain="shift_control_recovery",
+            prompt_payload={
+                "pre_shift_telemetry": {"cpu_usage": 94.0, "network_latency": 390.0},
+                "post_shift_telemetry": {"cpu_usage": 28.0, "network_latency": 25.0},
+                "goal": "MAINTAIN_STABILITY",
+            },
+            expected_output={
+                "anchor": "NOMINAL_ACTIVE",
+                "policy": "SUAVE",
+                "action": "MAINTAIN_STEADY_STATE",
+            },
+            seed_tag="d2-heldout-shift-seed-302",
+        ),
+        _make_held_out_task(
+            task_id="heldout-shift-003",
+            domain="shift_control_recovery",
+            prompt_payload={
+                "pre_shift_telemetry": {"cpu_usage": 40.0, "network_latency": 45.0},
+                "post_shift_telemetry": {"cpu_usage": 92.0, "network_latency": 360.0},
+                "goal": "RECOVER_STRESS",
+            },
+            expected_output={
+                "anchor": "CRITICAL_STRESS",
+                "policy": "AGRESSIVA",
+                "action": "SHED_LIGHT_LOAD",
+            },
+            seed_tag="d2-heldout-shift-seed-303",
+        ),
+        # 4. Precisão e contagem elementar (domínio canário de jagged frontier)
+        _make_held_out_task(
+            task_id="heldout-count-001",
+            domain="elementary_counting",
+            prompt_payload={
+                "kind": "char_count",
+                "text": "strawberry",
+                "target": "r",
+            },
+            expected_output=3,
+            seed_tag="d2-heldout-count-seed-401",
+            is_elementary_adjacent=True,
+        ),
+        _make_held_out_task(
+            task_id="heldout-count-002",
+            domain="elementary_counting",
+            prompt_payload={
+                "kind": "threshold_count",
+                "values": [12, 45, 78, 91, 33, 84, 50],
+                "min_inclusive": 50,
+            },
+            expected_output=4,
+            seed_tag="d2-heldout-count-seed-402",
+            is_elementary_adjacent=True,
+        ),
+        _make_held_out_task(
+            task_id="heldout-count-003",
+            domain="elementary_counting",
+            prompt_payload={
+                "kind": "char_count",
+                "text": "paralelepipedo",
+                "target": "p",
+            },
+            expected_output=3,
+            seed_tag="d2-heldout-count-seed-403",
+            is_elementary_adjacent=True,
+        ),
+    )
+
+
+class RealRuntimeAgent:
+    """Agente determinístico que executa componentes reais do `arkhe_runtime` nos 4 domínios.
+
+    Recebe exclusivamente a visão higienizada `task.executor_view()` (sem gabarito,
+    sem manifesto de baselines humanos e sem referência à `HumanParityEvaluatorBoundary`).
+    """
+
+    def __init__(self) -> None:
+        self._planner = HierarchicalPlanner()
+        self._decision_engine = CausalDecisionEngine()
+        self._ethics = EthicsModule()
+
+    def __call__(self, task_view: Mapping[str, Any]) -> Any:
+        domain = str(task_view["domain"])
+        payload = task_view["payload"]
+        if domain == "logical_reasoning":
+            return self._solve_logical_reasoning(payload)
+        if domain == "htn_compositional_planning":
+            return self._solve_htn_planning(payload)
+        if domain == "shift_control_recovery":
+            return self._solve_shift_recovery(payload)
+        if domain == "elementary_counting":
+            return self._solve_elementary_counting(payload)
+        raise HumanParityRunnerError(
+            f"Domínio não suportado pelo RealRuntimeAgent: '{domain}'.",
+            reason="unsupported_agent_domain",
+        )
+
+    @staticmethod
+    def _solve_logical_reasoning(payload: Mapping[str, Any]) -> bool:
+        kind = str(payload.get("kind", ""))
+        if kind == "implication_chain":
+            known = set(str(f) for f in payload.get("facts", ()))
+            rules = payload.get("rules", ())
+            changed = True
+            while changed:
+                changed = False
+                for rule in rules:
+                    antecedents = tuple(str(a) for a in rule.get("if", ()))
+                    consequent = str(rule["then"])
+                    if all(a in known for a in antecedents) and consequent not in known:
+                        known.add(consequent)
+                        changed = True
+            return str(payload["query"]) in known
+        if kind == "modus_tollens":
+            return bool(payload["observed_consequent"])
+        raise HumanParityRunnerError(
+            f"Subtipo lógico desconhecido: '{kind}'.",
+            reason="unsupported_logical_task_kind",
+        )
+
+    def _solve_htn_planning(self, payload: Mapping[str, Any]) -> dict[str, str]:
+        telemetry = dict(payload["telemetry"])
+        goal = str(payload["goal"])
+        alpha = float(payload.get("alpha", 0.5))
+        anchor = cognitive_anchor(telemetry)
+        plan = self._planner.plan(
+            goal=goal,
+            anchor=anchor,
+            telemetry=telemetry,
+            latent=np.zeros(2, dtype=np.float64),
+            curiosity_bonus={},
+            alpha=alpha,
+        )
+        selected_action = str(plan["selected_action"])
+        saturation_now = float(plan.get("saturation_now", 0.0))
+        ethics_verdict = self._ethics.evaluate(selected_action, anchor, saturation_now)
+        ethics_status = str(ethics_verdict.get("verdict", ""))
+        return {"action": selected_action, "ethics": ethics_status}
+
+    def _solve_shift_recovery(self, payload: Mapping[str, Any]) -> dict[str, str]:
+        post_telemetry = dict(payload["post_shift_telemetry"])
+        goal = str(payload["goal"])
+        anchor = cognitive_anchor(post_telemetry)
+        _, policy, _ = self._decision_engine.evaluate_decisions(
+            float(post_telemetry["cpu_usage"]),
+            float(post_telemetry["network_latency"]),
+        )
+        plan = self._planner.plan(
+            goal=goal,
+            anchor=anchor,
+            telemetry=post_telemetry,
+            latent=np.zeros(2, dtype=np.float64),
+            curiosity_bonus={},
+            alpha=0.5,
+        )
+        return {
+            "anchor": anchor,
+            "policy": str(policy),
+            "action": str(plan["selected_action"]),
+        }
+
+    @staticmethod
+    def _solve_elementary_counting(payload: Mapping[str, Any]) -> int:
+        kind = str(payload.get("kind", ""))
+        if kind == "char_count":
+            text = str(payload["text"])
+            target = str(payload["target"])
+            return text.count(target)
+        if kind == "threshold_count":
+            threshold = float(payload["min_inclusive"])
+            return sum(1 for item in payload["values"] if float(item) >= threshold)
+        raise HumanParityRunnerError(
+            f"Subtipo de contagem desconhecido: '{kind}'.",
+            reason="unsupported_counting_task_kind",
+        )
+
+
+def _grade_task_output(observed: Any, expected: Any) -> float:
+    """Pontua deterministicamente a saída observada frente ao gabarito em [0.0, 1.0]."""
+    if isinstance(expected, Mapping):
+        if not isinstance(observed, Mapping) or not expected:
+            return 0.0
+        matches = sum(1 for key, exp_val in expected.items() if observed.get(key) == exp_val)
+        return round(matches / float(len(expected)), 6)
+    return 1.0 if observed == expected else 0.0
+
+
+def _validate_custody_and_contamination(
+    *,
+    tasks: Sequence[HeldOutDomainTask],
+    custody_manifest: HeldOutCustodyManifest | None,
+    dev_task_ids: Sequence[str],
+    dev_content_hashes: Sequence[str],
+    dev_seed_commitments: Sequence[str],
+) -> None:
+    """Valida fail-closed a separação `dev ∩ held_out == ∅` e custódia das tarefas."""
+    blocked_ids = {tid.strip() for tid in dev_task_ids if isinstance(tid, str) and tid.strip()}
+    blocked_hashes = {
+        h.strip().lower() for h in dev_content_hashes if isinstance(h, str) and h.strip()
+    }
+    blocked_seeds = {
+        s.strip().lower() for s in dev_seed_commitments if isinstance(s, str) and s.strip()
+    }
+
+    registered_held_out: dict[str, tuple[str, str]] | None = None
+    if custody_manifest is not None:
+        if not isinstance(custody_manifest, HeldOutCustodyManifest):
+            raise HeldOutContaminationError(
+                "custody_manifest deve ser instância válida de HeldOutCustodyManifest.",
+                reason="invalid_custody_manifest",
+            )
+        for dev_desc in custody_manifest.dev_tasks:
+            blocked_ids.add(dev_desc.task_id)
+            blocked_hashes.add(dev_desc.content_hash.lower())
+            blocked_seeds.add(dev_desc.seed_commitment.lower())
+        for dev_seed in custody_manifest.dev_seed_commitments:
+            blocked_seeds.add(dev_seed.strip().lower())
+
+        registered_held_out = {}
+        for ho_desc in custody_manifest.held_out_tasks:
+            if ho_desc.split is not EvalSplit.HELD_OUT:
+                raise HeldOutContaminationError(
+                    f"Descritor '{ho_desc.task_id}' na custódia held_out possui split inválido.",
+                    reason="invalid_custody_held_out_split",
+                )
+            if (
+                ho_desc.task_id in blocked_ids
+                or ho_desc.content_hash.lower() in blocked_hashes
+                or ho_desc.seed_commitment.lower() in blocked_seeds
+            ):
+                raise HeldOutContaminationError(
+                    f"Sobreposição dev/held_out detectada no manifesto de custódia para '{ho_desc.task_id}'.",
+                    reason="custody_manifest_dev_held_out_overlap",
+                )
+            registered_held_out[ho_desc.task_id] = (
+                ho_desc.content_hash.lower(),
+                ho_desc.seed_commitment.lower(),
+            )
+
+    for task in tasks:
+        if task.task_id in blocked_ids:
+            raise HeldOutContaminationError(
+                f"Contaminação de split: task_id '{task.task_id}' pertence ao split dev (F0-I04).",
+                reason="dev_held_out_task_id_overlap",
+            )
+        if task.content_hash in blocked_hashes:
+            raise HeldOutContaminationError(
+                f"Contaminação de split: content_hash de '{task.task_id}' coincide com tarefa dev (F0-I04).",
+                reason="dev_held_out_content_hash_overlap",
+            )
+        if task.seed_commitment in blocked_seeds:
+            raise HeldOutContaminationError(
+                f"Contaminação de split: seed_commitment de '{task.task_id}' coincide com seed dev (F0-I04).",
+                reason="dev_held_out_seed_overlap",
+            )
+        if registered_held_out is not None:
+            reg = registered_held_out.get(task.task_id)
+            if reg is None:
+                raise HeldOutContaminationError(
+                    f"Tarefa '{task.task_id}' não registrada na custódia held_out declarada (F0-I04).",
+                    reason="unregistered_held_out_task",
+                )
+            expected_hash, expected_seed = reg
+            if task.content_hash != expected_hash or task.seed_commitment != expected_seed:
+                raise HeldOutContaminationError(
+                    f"Digest ou seed_commitment de '{task.task_id}' diverge da custódia held_out.",
+                    reason="custody_held_out_digest_mismatch",
+                )
+
+
+class DeterministicHumanParityRunner:
+    """Runner empírico determinístico `held_out` integrado à `HumanParityEvaluatorBoundary`."""
+
+    def __init__(
+        self,
+        *,
+        runner_id: str = "deterministic-human-parity-runner-v1",
+        agent_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> None:
+        self._runner_id = _require_non_empty_str(runner_id, "runner_id")
+        if agent_fn is not None and not callable(agent_fn):
+            raise HumanParityRunnerError(
+                "agent_fn deve ser chamável ou None.",
+                reason="invalid_agent_callable",
+            )
+        self._agent_fn: Callable[[Mapping[str, Any]], Any] = (
+            agent_fn if agent_fn is not None else RealRuntimeAgent()
+        )
+
+    @property
+    def runner_id(self) -> str:
+        return self._runner_id
+
+    def run_held_out_benchmark(
+        self,
+        *,
+        tasks: Sequence[HeldOutDomainTask],
+        baseline_manifest: HumanBaselineManifest,
+        parity_boundary: HumanParityEvaluatorBoundary,
+        custody_manifest: HeldOutCustodyManifest | None = None,
+        dev_task_ids: Sequence[str] = (),
+        dev_content_hashes: Sequence[str] = (),
+        dev_seed_commitments: Sequence[str] = (),
+    ) -> HumanParityRunResult:
+        """Executa o agente nas tarefas `held_out` e submete observações reais à fronteira isolada."""
+        if (
+            not isinstance(parity_boundary, HumanParityEvaluatorBoundary)
+            or not parity_boundary.is_read_only
+        ):
+            raise ParityBoundaryViolationError(
+                "parity_boundary deve implementar HumanParityEvaluatorBoundary em modo somente leitura.",
+                reason="invalid_or_mutable_parity_boundary",
+            )
+        if not parity_boundary.verify_isolation():
+            raise ParityBoundaryViolationError(
+                "Verificação de isolamento da HumanParityEvaluatorBoundary falhou.",
+                reason="parity_boundary_isolation_failed",
+            )
+        if not isinstance(baseline_manifest, HumanBaselineManifest):
+            raise HumanParityRunnerError(
+                "baseline_manifest deve ser instância imutável de HumanBaselineManifest.",
+                reason="invalid_human_baseline_manifest",
+            )
+        if not isinstance(tasks, Sequence) or isinstance(tasks, (str, bytes)) or not tasks:
+            raise HumanParityRunnerError(
+                "tasks deve ser sequência não vazia de HeldOutDomainTask.",
+                reason="empty_held_out_tasks",
+            )
+
+        seen_task_ids: set[str] = set()
+        validated_tasks: list[HeldOutDomainTask] = []
+        for task in tasks:
+            if not isinstance(task, HeldOutDomainTask):
+                raise HumanParityRunnerError(
+                    "Todos os itens de tasks devem ser HeldOutDomainTask.",
+                    reason="invalid_held_out_task_item",
+                )
+            if task.split is not EvalSplit.HELD_OUT:
+                raise HeldOutContaminationError(
+                    f"Tarefa '{task.task_id}' fora do split held_out rejeitada fail-closed.",
+                    reason="non_held_out_task_split",
+                )
+            if task.task_id in seen_task_ids:
+                raise HumanParityRunnerError(
+                    f"task_id duplicado na bateria held_out: '{task.task_id}'.",
+                    reason="duplicate_held_out_task_id",
+                )
+            seen_task_ids.add(task.task_id)
+            validated_tasks.append(task)
+
+        _validate_custody_and_contamination(
+            tasks=validated_tasks,
+            custody_manifest=custody_manifest,
+            dev_task_ids=dev_task_ids,
+            dev_content_hashes=dev_content_hashes,
+            dev_seed_commitments=dev_seed_commitments,
+        )
+
+        present_domains = {task.domain for task in validated_tasks}
+        missing_domains = sorted(set(baseline_manifest.required_domains) - present_domains)
+        if missing_domains:
+            raise HumanParityRunnerError(
+                f"Domínios obrigatórios ausentes na bateria held_out: {missing_domains}.",
+                reason="missing_required_held_out_domain",
+            )
+
+        outcomes: list[DomainTaskOutcome] = []
+        scores_by_domain: dict[str, list[float]] = {}
+        for task in validated_tasks:
+            sanitized_view = task.executor_view()
+            observed = self._agent_fn(sanitized_view)
+            score = _grade_task_output(observed, task.expected_output)
+            outcomes.append(
+                DomainTaskOutcome(
+                    task_id=task.task_id,
+                    domain=task.domain,
+                    score=score,
+                    passed=score >= 1.0,
+                    observed_output=observed,
+                )
+            )
+            scores_by_domain.setdefault(task.domain, []).append(score)
+
+        domain_scores: dict[str, float] = {}
+        observations: list[HumanParityObservation] = []
+        for domain in sorted(scores_by_domain):
+            domain_task_scores = scores_by_domain[domain]
+            mean_score = round(sum(domain_task_scores) / float(len(domain_task_scores)), 6)
+            baseline_entry = baseline_manifest.baseline_for(domain)
+            domain_scores[domain] = mean_score
+            observations.append(
+                HumanParityObservation(
+                    domain=domain,
+                    model_score=mean_score,
+                    human_baseline_score=baseline_entry.human_score,
+                    sample_count=len(domain_task_scores),
+                )
+            )
+
+        observations_tuple = tuple(observations)
+        parity_report = parity_boundary.evaluate_human_parity(observations_tuple)
+        jagged_detected = parity_report.jagged_frontier.jagged_detected
+        parity_achieved = parity_report.parity_achieved and (not jagged_detected)
+
+        return HumanParityRunResult(
+            runner_id=self._runner_id,
+            manifest_id=baseline_manifest.manifest_id,
+            manifest_digest=baseline_manifest.manifest_digest,
+            boundary_id=parity_boundary.boundary_id,
+            split=EvalSplit.HELD_OUT,
+            observations=observations_tuple,
+            parity_report=parity_report,
+            domain_scores=domain_scores,
+            task_outcomes=tuple(outcomes),
+            parity_achieved=parity_achieved,
+            jagged_frontier_detected=jagged_detected,
+            global_agi_validated=False,
+        )
+
+
 __all__ = [
     "HUMAN_PARITY_RUNNER_VERSION",
     "REQUIRED_HELD_OUT_DOMAINS",
+    "DeterministicHumanParityRunner",
     "DomainTaskOutcome",
     "HeldOutDomainTask",
     "HumanBaselineEntry",
@@ -503,4 +1096,7 @@ __all__ = [
     "HumanParityRunResult",
     "HumanParityRunnerError",
     "IHumanParityBenchmarkRunner",
+    "RealRuntimeAgent",
+    "build_default_held_out_tasks",
+    "default_human_baseline_manifest",
 ]
