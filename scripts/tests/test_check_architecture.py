@@ -11,9 +11,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
     ADR_TEMPLATE_REL_PATH,
+    CONNECTOR_BLUEPRINTS_REL_PATH,
     RUST_CRATE_ROOTS,
     SLO_BUDGETS_REL_PATH,
     check_adr_catalog,
+    check_connector_blueprints,
     check_slo_budgets_parity,
     discover_adr_files,
     discover_crates,
@@ -196,7 +198,10 @@ class SloBudgetsParityTests(unittest.TestCase):
 
             budgets = json.loads((ROOT / SLO_BUDGETS_REL_PATH).read_text(encoding="utf-8"))
             budgets["connectors"]["agievm"]["p95_ms"] = 999
+            budgets["connectors"]["agievm"]["timeout_ms"] = 15000
+            budgets["connectors"]["juno"]["timeout_ms"] = 30000
             budgets["services"]["arkhe-ask"]["p99_ms"] = 9999
+            budgets["services"]["arkhe-runtime"]["timeout_ms"] = 15000
             mutated = tmp_root / "slo-budgets.json"
             mutated.write_text(json.dumps(budgets), encoding="utf-8")
 
@@ -208,8 +213,87 @@ class SloBudgetsParityTests(unittest.TestCase):
                 msg=f"expected connector SLA breach error, got: {errors}",
             )
             self.assertTrue(
+                any("connectors.agievm" in err and "timeout_ms=15000" in err for err in errors),
+                msg=f"expected agievm timeout_ms breach error, got: {errors}",
+            )
+            self.assertTrue(
+                any("connectors.juno" in err and "timeout_ms=30000" in err for err in errors),
+                msg=f"expected juno timeout_ms breach error, got: {errors}",
+            )
+            self.assertTrue(
                 any("services.arkhe-ask" in err and "exceeds blueprint" in err for err in errors),
                 msg=f"expected service SLA breach error, got: {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "services.arkhe-runtime" in err and "timeout_ms=15000" in err for err in errors
+                ),
+                msg=f"expected arkhe-runtime timeout_ms breach error, got: {errors}",
+            )
+
+
+class ConnectorBlueprintsGuardTests(unittest.TestCase):
+    def test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes(self):
+        """Relaxar timeout_ms, desativar failover Juno ou omitir códigos witness do CRM Bridge deve falhar fechado."""
+        self.assertEqual(check_connector_blueprints(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            catalog = json.loads((ROOT / CONNECTOR_BLUEPRINTS_REL_PATH).read_text(encoding="utf-8"))
+            catalog["connectors"]["agievm"]["sla"]["timeout_ms"] = 15000
+            catalog["connectors"]["juno"]["sla"]["timeout_ms"] = 30000
+            catalog["connectors"]["juno"]["multi_endpoint_failover"] = {
+                "supported": False,
+                "status": "deferred_to_dedicated_pr",
+                "note": "obsoleto",
+            }
+            catalog["connectors"]["salesforce-crm-bridge"]["fail_closed_modes"] = [
+                mode
+                for mode in catalog["connectors"]["salesforce-crm-bridge"]["fail_closed_modes"]
+                if mode not in {"ERR_WITNESS_REQUIRED", "ERR_ROLLBACK_DETECTED"}
+            ]
+            mutated = tmp_root / "connectors-blueprints.json"
+            mutated.write_text(json.dumps(catalog), encoding="utf-8")
+
+            errors = check_connector_blueprints(ROOT, catalog_path=mutated)
+            self.assertTrue(
+                any(
+                    "connector_blueprints[agievm]" in err
+                    and "exceeds canonical ceiling 5000" in err
+                    for err in errors
+                ),
+                msg=f"expected agievm timeout ceiling error, got: {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "connector_blueprints[juno]" in err and "exceeds canonical ceiling 10000" in err
+                    for err in errors
+                ),
+                msg=f"expected juno timeout ceiling error, got: {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "connector_blueprints[juno]" in err
+                    and "multi_endpoint_failover.supported must be true" in err
+                    for err in errors
+                ),
+                msg=f"expected juno failover supported error, got: {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "connector_blueprints[salesforce-crm-bridge]" in err
+                    and "ERR_WITNESS_REQUIRED" in err
+                    for err in errors
+                ),
+                msg=f"expected missing ERR_WITNESS_REQUIRED error, got: {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "connector_blueprints[salesforce-crm-bridge]" in err
+                    and "ERR_ROLLBACK_DETECTED" in err
+                    for err in errors
+                ),
+                msg=f"expected missing ERR_ROLLBACK_DETECTED error, got: {errors}",
             )
 
 
@@ -227,6 +311,12 @@ def test_fuzz_workspace_member_registered_in_architecture_json():
     WorkspaceArchitectureRegistrationTests(
         "test_fuzz_workspace_member_registered_in_architecture_json"
     ).test_fuzz_workspace_member_registered_in_architecture_json()
+
+
+def test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes():
+    ConnectorBlueprintsGuardTests(
+        "test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes"
+    ).test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes()
 
 
 if __name__ == "__main__":

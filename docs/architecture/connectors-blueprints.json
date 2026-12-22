@@ -29,15 +29,15 @@
       "sla": {
         "p95_ms": 1500,
         "p99_ms": 3000,
-        "timeout_ms": 30000,
+        "timeout_ms": 10000,
         "rpo_seconds": 60,
         "rto_seconds": 300,
         "max_retries": 3
       },
       "multi_endpoint_failover": {
-        "supported": false,
-        "status": "deferred_to_dedicated_pr",
-        "note": "Failover multi-endpoint ainda não implementado no cliente Juno; previsto para PR dedicado."
+        "supported": true,
+        "status": "implemented",
+        "config_field": "fallback_nodes"
       },
       "fail_closed_modes": [
         "REJECTED_UNAUTHORIZED_RELAYER",
@@ -61,7 +61,7 @@
       "sla": {
         "p95_ms": 80,
         "p99_ms": 100,
-        "timeout_ms": 15000,
+        "timeout_ms": 5000,
         "rpo_seconds": 0,
         "rto_seconds": 120,
         "max_retries": 3
@@ -98,7 +98,9 @@
         "FAIL_CLOSED",
         "REJECTED_CONFLICTING_REPLAY",
         "REJECTED_UNAUTHORIZED_FIELD",
-        "REJECTED_EXPIRED_APPROVAL"
+        "REJECTED_EXPIRED_APPROVAL",
+        "ERR_WITNESS_REQUIRED",
+        "ERR_ROLLBACK_DETECTED"
       ],
       "integration_test_refs": [
         "integration/arkhe-crm-bridge/tests/protocol_v2.rs",
