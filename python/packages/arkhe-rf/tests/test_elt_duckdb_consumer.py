@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
+import os
+import re
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import numpy as np
@@ -413,10 +417,46 @@ def test_elt_rejects_schema_drift_and_preserves_upstream_lineage(tmp_path: Path)
         )
 
 
+def _is_ci_or_strict_analytics_env() -> bool:
+    """Retorna True quando o ambiente exige falha explícita para o extra `analytics`."""
+    truthy = {"1", "true", "yes", "on"}
+    return any(
+        os.environ.get(var, "").strip().lower() in truthy
+        for var in ("CI", "GITHUB_ACTIONS", "ARKHE_REQUIRE_ANALYTICS")
+    )
+
+
+def _import_analytics_modules() -> tuple[Any, Any]:
+    """Importa `pyarrow` e `polars` bloqueando skip silencioso em CI ou instalação parcial."""
+    loaded: dict[str, Any] = {}
+    missing: list[str] = []
+
+    for mod_name in ("pyarrow", "polars"):
+        try:
+            loaded[mod_name] = importlib.import_module(mod_name)
+        except ImportError:
+            missing.append(mod_name)
+
+    if not missing:
+        return loaded["pyarrow"], loaded["polars"]
+
+    missing_csv = ", ".join(missing)
+    strict_required = _is_ci_or_strict_analytics_env() or bool(loaded)
+    if strict_required:
+        pytest.fail(
+            f"Dependências do extra `analytics` ausentes ({missing_csv}) em ambiente de CI/estrito; "
+            "skip silencioso bloqueado. Instale com `uv sync --package arkhe-rf --extra analytics --group dev`."
+        )
+
+    pytest.skip(
+        f"Dependências opcionais do extra `analytics` ausentes localmente ({missing_csv}); "
+        "instale com `uv sync --package arkhe-rf --extra analytics --group dev`."
+    )
+
+
 def test_elt_arrow_polars_roundtrip_consumer(tmp_path: Path) -> None:
     """Valida interoperabilidade real zero-copy Arrow (`rel.arrow()`) e Polars DataFrame."""
-    pa = pytest.importorskip("pyarrow")
-    pl = pytest.importorskip("polars")
+    pa, pl = _import_analytics_modules()
 
     input_parquet = tmp_path / "rf_frames.parquet"
     output_parquet = tmp_path / "rf_features_arrow_polars.parquet"
@@ -465,3 +505,82 @@ def test_elt_arrow_polars_roundtrip_consumer(tmp_path: Path) -> None:
         extractor.to_arrow_table(tmp_path / "nao_existe.parquet")
     with pytest.raises(ELTContractError, match="inexistente"):
         extractor.to_polars_dataframe(tmp_path / "nao_existe.parquet")
+
+
+def test_elt_arrow_polars_blocks_silent_skip_in_ci(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Garante que ausência de pyarrow/polars em CI falhe explicitamente em vez de dar skip."""
+    monkeypatch.setenv("CI", "true")
+
+    def _raise_missing(name: str, package: str | None = None) -> Any:
+        if name in {"pyarrow", "polars"}:
+            raise ModuleNotFoundError(f"No module named '{name}'", name=name)
+        return importlib.import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _raise_missing)
+
+    with pytest.raises(pytest.fail.Exception, match="skip silencioso bloqueado"):
+        _import_analytics_modules()
+
+
+def test_ci_workflows_declare_arkhe_rf_analytics_extra() -> None:
+    """Garante que ci.yml, python-monorepo-ci.yml e pyproject.toml ativem o extra `analytics`."""
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[4]
+    ci_yml = repo_root / ".github" / "workflows" / "ci.yml"
+    monorepo_yml = repo_root / ".github" / "workflows" / "python-monorepo-ci.yml"
+    root_pyproject = repo_root / "pyproject.toml"
+
+    assert ci_yml.is_file(), f"Workflow ausente: {ci_yml}"
+    assert monorepo_yml.is_file(), f"Workflow ausente: {monorepo_yml}"
+    assert root_pyproject.is_file(), f"Manifesto raiz ausente: {root_pyproject}"
+
+    ci_text = ci_yml.read_text(encoding="utf-8")
+    arkhe_rf_job_match = re.search(
+        r"(?ms)^  arkhe-rf-tests:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)",
+        ci_text,
+    )
+    assert arkhe_rf_job_match is not None, "Job `arkhe-rf-tests` não encontrado em ci.yml"
+    arkhe_rf_job_block = arkhe_rf_job_match.group(1)
+    assert re.search(
+        r'uv_sync_args:\s*"[^"]*--package arkhe-rf[^"]*--extra analytics[^"]*"',
+        arkhe_rf_job_block,
+    ), "Job `arkhe-rf-tests` em .github/workflows/ci.yml deve incluir `--extra analytics` em `uv_sync_args`."
+
+    monorepo_text = monorepo_yml.read_text(encoding="utf-8")
+    matrix_entry_match = re.search(
+        r"(?ms)- package:\s*arkhe-rf\n(.*?)(?=^\s+- package:|\n\s+steps:|\Z)",
+        monorepo_text,
+    )
+    assert matrix_entry_match is not None, (
+        "Entrada `package: arkhe-rf` não encontrada em python-monorepo-ci.yml"
+    )
+    matrix_entry_block = matrix_entry_match.group(1)
+    assert re.search(r'^\s+extra:\s*"?analytics"?\s*$', matrix_entry_block, re.MULTILINE), (
+        'Entrada `arkhe-rf` em .github/workflows/python-monorepo-ci.yml deve declarar `extra: "analytics"`.'
+    )
+
+    uv_workspace_job_match = re.search(
+        r"(?ms)^  uv-workspace-and-native:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)",
+        monorepo_text,
+    )
+    assert uv_workspace_job_match is not None, (
+        "Job `uv-workspace-and-native` não encontrado em python-monorepo-ci.yml"
+    )
+    uv_sync_lines = [
+        line.strip() for line in uv_workspace_job_match.group(1).splitlines() if "uv sync --frozen" in line
+    ]
+    assert uv_sync_lines, "Nenhum comando `uv sync --frozen` encontrado em uv-workspace-and-native"
+    for sync_line in uv_sync_lines:
+        assert "--extra analytics" in sync_line, (
+            "Comando `uv sync --frozen` em `uv-workspace-and-native` deve incluir `--extra analytics`: "
+            f"{sync_line}"
+        )
+
+    pyproject_data = tomllib.loads(root_pyproject.read_text(encoding="utf-8"))
+    opt_deps = pyproject_data.get("project", {}).get("optional-dependencies", {})
+    analytics_deps = opt_deps.get("analytics", [])
+    assert "arkhe-rf[analytics]" in analytics_deps, (
+        'pyproject.toml raiz deve declarar `analytics = ["arkhe-rf[analytics]"]` em '
+        "[project.optional-dependencies]."
+    )

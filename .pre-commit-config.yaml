@@ -133,7 +133,7 @@ repos:
         name: Verificador dos portões de release
         entry: python3 scripts/check_release_gates.py --check
         language: system
-        stages: [manual]
+        files: '^(config/release-gates\.json|docs/STATUS\.md|\.github/workflows/(arkhe-verify-release|gate0-report-verify|salesforce-crm-bridge|windows-msi|windows-release)\.yml)$'
         pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR

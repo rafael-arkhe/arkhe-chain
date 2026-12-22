@@ -497,6 +497,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+analytics = [
+    { name = "arkhe-rf", extra = ["analytics"] },
+]
 cpsat = [
     { name = "quadratic-agi", extra = ["cpsat"] },
 ]
@@ -528,6 +531,7 @@ requires-dist = [
     { name = "arkhe-native", editable = "python/arkhe-native" },
     { name = "arkhe-python-runtime", editable = "integrations/arkhe-python-runtime" },
     { name = "arkhe-rf", editable = "python/packages/arkhe-rf" },
+    { name = "arkhe-rf", extras = ["analytics"], marker = "extra == 'analytics'", editable = "python/packages/arkhe-rf" },
     { name = "arkhe-rsi-jax", editable = "python/packages/arkhe-rsi-jax" },
     { name = "arkhe-rsi-jax", extras = ["jax"], marker = "extra == 'rsi-jax'", editable = "python/packages/arkhe-rsi-jax" },
     { name = "arkhe-runtime", editable = "cognition/arkhe-runtime" },
@@ -546,7 +550,7 @@ requires-dist = [
     { name = "sophia-v5", editable = "python/packages/sophia-v5" },
     { name = "torch", marker = "extra == 'ml'", specifier = ">=2.0" },
 ]
-provides-extras = ["rsi-jax", "cpsat", "ml", "dev"]
+provides-extras = ["analytics", "rsi-jax", "cpsat", "ml", "dev"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -607,6 +611,11 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+analytics = [
+    { name = "polars", version = "1.44.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "polars", version = "2.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pyarrow" },
+]
 dashboard = [
     { name = "streamlit" },
 ]
@@ -635,6 +644,8 @@ requires-dist = [
     { name = "gps", marker = "extra == 'gps'", specifier = ">=3.0" },
     { name = "matplotlib", specifier = ">=3.7" },
     { name = "numpy", specifier = ">=1.24" },
+    { name = "polars", marker = "extra == 'analytics'", specifier = ">=1.0" },
+    { name = "pyarrow", marker = "extra == 'analytics'", specifier = ">=17" },
     { name = "pyserial", marker = "extra == 'serial'", specifier = ">=3.5" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "qiskit", marker = "extra == 'quantum'", specifier = ">=2.0" },
@@ -644,7 +655,7 @@ requires-dist = [
     { name = "streamlit", marker = "extra == 'dashboard'", specifier = ">=1.30" },
     { name = "torch", marker = "extra == 'ml'", specifier = ">=2.0" },
 ]
-provides-extras = ["serial", "gps", "ml", "quantum", "dashboard", "dev", "scripts"]
+provides-extras = ["analytics", "serial", "gps", "ml", "quantum", "dashboard", "dev", "scripts"]
 
 [[package]]
 name = "arkhe-rsi-jax"

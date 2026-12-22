@@ -1156,7 +1156,7 @@ jobs:
       tests_path: tests
       python_version: "3.12"
       working_directory: "."
-      uv_sync_args: "--package arkhe-rf --group dev"
+      uv_sync_args: "--package arkhe-rf --extra analytics --group dev"
       timeout_minutes: 15
 
   ci-evidence-gate:
