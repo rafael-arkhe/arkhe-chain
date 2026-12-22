@@ -273,15 +273,15 @@ describe('Clean custom session isolation across PipelineService and workbench vi
     expect(ytLinks.some((href) => href.includes('Compositor%20A%20Demo%20Vocal%20A'))).toBe(true);
     expect(ytLinks.some((href) => href.includes('Compositor%20B%20Riff%20B'))).toBe(true);
 
-    // 2. IntervalAlignmentView: omits empty key example and renders Unicode — on gap step cards
+    // 2. IntervalAlignmentView: omits empty key example and renders Unicode en-dash on gap step cards
     const alignFixture = TestBed.createComponent(IntervalAlignmentView);
     alignFixture.detectChanges();
     const alignText = (alignFixture.nativeElement as HTMLElement).textContent ?? '';
     expect(alignText).not.toContain('(ex.:');
-    expect(alignText).toContain('—');
+    expect(alignText).toContain('–');
     expect(alignText).not.toContain('&mdash;');
 
-    // 3. MelodicContourD3: omits null year commas, renders Unicode — in rest tooltips, shows custom footer
+    // 3. MelodicContourD3: omits null year commas, renders Unicode en-dash in rest tooltips, shows custom footer
     const contourFixture = TestBed.createComponent(MelodicContourD3);
     contourFixture.detectChanges();
     const contourEl = contourFixture.nativeElement as HTMLElement;
@@ -293,7 +293,7 @@ describe('Clean custom session isolation across PipelineService and workbench vi
     expect(contourText).not.toContain('(Compositor A, )');
     expect(contourText).not.toContain('(Compositor B, )');
     expect(contourText).not.toContain(', )');
-    expect(contourText).toContain('—');
+    expect(contourText).toContain('–');
     expect(contourText).not.toContain('&mdash;');
     expect(contourText).toContain('Alinhamento Personalizado');
     expect(contourText).not.toContain('Descida Inicial do Gancho');
@@ -306,7 +306,7 @@ describe('Clean custom session isolation across PipelineService and workbench vi
     contourFixture.componentInstance.hoveredData.set({ beat: 1.0, pitchA: 62, pitchB: null });
     contourFixture.detectChanges();
     const tooltipTextBNull = contourEl.textContent ?? '';
-    expect(tooltipTextBNull).toContain('—');
+    expect(tooltipTextBNull).toContain('–');
     expect(tooltipTextBNull).not.toContain('&mdash;');
 
     // 4. ScriptViewerModal: shows custom pair label instead of stale preset name

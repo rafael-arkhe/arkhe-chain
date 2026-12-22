@@ -251,11 +251,11 @@ export function computeContourPitchBounds(
             <div class="text-slate-400 text-[10px] mb-1">TEMPO {{ hoveredData()!.beat.toFixed(2) }}</div>
             <div class="flex items-center space-x-2">
               <span class="text-amber-400 font-bold">A ({{ targetA().title }}):</span>
-              <span>{{ hoveredData()!.pitchA !== null ? pitchToName(hoveredData()!.pitchA!) + ' (' + hoveredData()!.pitchA + ')' : '—' }}</span>
+              <span>{{ hoveredData()!.pitchA !== null ? pitchToName(hoveredData()!.pitchA!) + ' (' + hoveredData()!.pitchA + ')' : '–' }}</span>
             </div>
             <div class="flex items-center space-x-2">
               <span class="text-rose-400 font-bold">B ({{ targetB().title }}):</span>
-              <span>{{ hoveredData()!.pitchB !== null ? pitchToName(hoveredData()!.pitchB!) + ' (' + hoveredData()!.pitchB + ')' : '—' }}</span>
+              <span>{{ hoveredData()!.pitchB !== null ? pitchToName(hoveredData()!.pitchB!) + ' (' + hoveredData()!.pitchB + ')' : '–' }}</span>
             </div>
             <div class="mt-1 pt-1 border-t border-slate-800 text-[10px] font-bold">
               @if (hoveredData()!.pitchA !== null && hoveredData()!.pitchB !== null) {
@@ -292,13 +292,13 @@ export function computeContourPitchBounds(
                 <tr class="border-b border-slate-800/60 hover:bg-slate-900/40">
                   <td class="px-4 py-2 text-slate-200">{{ row.beat.toFixed(2) }}</td>
                   <td class="px-4 py-2 text-amber-200">
-                    {{ row.pitchA !== null ? row.pitchNameA + ' (MIDI ' + row.pitchA + ')' : '—' }}
+                    {{ row.pitchA !== null ? row.pitchNameA + ' (MIDI ' + row.pitchA + ')' : '–' }}
                   </td>
                   <td class="px-4 py-2 text-rose-200">
-                    {{ row.pitchB !== null ? row.pitchNameB + ' (MIDI ' + row.pitchB + ')' : '—' }}
+                    {{ row.pitchB !== null ? row.pitchNameB + ' (MIDI ' + row.pitchB + ')' : '–' }}
                   </td>
                   <td class="px-4 py-2 font-bold" [class]="row.delta === 0 ? 'text-emerald-400' : 'text-slate-200'">
-                    {{ row.delta !== null ? row.delta + (row.delta === 1 ? ' semitom' : ' semitons') : '—' }}
+                    {{ row.delta !== null ? row.delta + (row.delta === 1 ? ' semitom' : ' semitons') : '–' }}
                   </td>
                 </tr>
               }

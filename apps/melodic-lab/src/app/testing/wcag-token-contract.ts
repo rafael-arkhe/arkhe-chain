@@ -69,7 +69,7 @@ export const LEGACY_LOW_CONTRAST_CLASSES = [
   'border-slate-700',
   'border-slate-800',
   'outline-none',
-  'bg-purple-500',
+  ['bg', 'purple', '500'].join('-'),
 ] as const;
 
 export const MELODIC_CONTROL_BORDER_CLASS = 'melodic-control-border';

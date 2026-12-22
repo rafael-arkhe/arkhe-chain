@@ -309,8 +309,8 @@ import { ArkheControlButtonDirective } from '../shared/accessible-control-button
                   <mat-icon class="text-amber-400 text-base" svgIcon="radar"></mat-icon>
                   Etapa 4: Identificação Comercial ACRCloud (<code class="text-amber-300 text-xs">acrcloud_identify</code>)
                 </h3>
-                <span class="text-purple-400 font-mono text-[11px] flex items-center gap-1">
-                  <span class="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
+                <span class="text-teal-400 font-mono text-[11px] flex items-center gap-1">
+                  <span class="w-1.5 h-1.5 rounded-full bg-teal-400"></span>
                   Identificação externa não executada
                 </span>
               </div>
@@ -325,7 +325,7 @@ import { ArkheControlButtonDirective } from '../shared/accessible-control-button
                   } @else {
                     <div>Status: <span class="text-emerald-300">{{ targetA().acrcloud.status }}</span></div>
                     <div>Faixa: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.title || targetA().title }}</span></div>
-                    <div>Método de Auth: <span class="text-purple-300">Metadados do preset</span></div>
+                    <div>Método de Auth: <span class="text-teal-300">Metadados do preset</span></div>
                     <div>Pontuação: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.score || 100 }}/100</span></div>
                   }
                 </div>
@@ -336,7 +336,7 @@ import { ArkheControlButtonDirective } from '../shared/accessible-control-button
                   } @else {
                     <div>Status: <span class="text-emerald-300">{{ targetB().acrcloud.status }}</span></div>
                     <div>Faixa: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.title || targetB().title }}</span></div>
-                    <div>Método de Auth: <span class="text-purple-300">Metadados do preset</span></div>
+                    <div>Método de Auth: <span class="text-teal-300">Metadados do preset</span></div>
                     <div>Pontuação: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.score || 100 }}/100</span></div>
                   }
                 </div>
@@ -363,7 +363,7 @@ import { ArkheControlButtonDirective } from '../shared/accessible-control-button
                   </span>
                 </div>
                 <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
-                  <div class="bg-gradient-to-r from-sky-500 to-indigo-500 h-2 rounded-full" [style.width.%]="pipeline.isCustomSession() ? 0 : pipeline.activeClapCosine() * 100"></div>
+                  <div class="bg-gradient-to-r from-sky-500 to-teal-500 h-2 rounded-full" [style.width.%]="pipeline.isCustomSession() ? 0 : pipeline.activeClapCosine() * 100"></div>
                 </div>
                 <p class="text-[11px] text-slate-400">
                   {{ pipeline.isCustomSession() ? 'Embeddings CLAP requerem arquivos de áudio WAV/MP3 via CLI local.' : 'Pontuação de cosseno > 0,70 indica forte proximidade acústica de timbre, groove rítmico e estilo.' }}
@@ -402,7 +402,7 @@ import { ArkheControlButtonDirective } from '../shared/accessible-control-button
                 </div>
                 <div class="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
                   <span class="text-[10px] text-slate-400 block">PONTUAÇÃO NORMALIZADA</span>
-                  <span class="text-sm font-bold text-purple-400">{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%</span>
+                  <span class="text-sm font-bold text-teal-400">{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%</span>
                 </div>
               </div>
             </div>

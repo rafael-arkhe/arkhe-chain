@@ -413,7 +413,7 @@ const caseNegative: CasePreset = {
   yearB: 2013,
   clapCosine: 0.124,
   historicalQuote: 'A música é uma revelação mais alta do que toda sabedoria e filosofia.',
-  historicalQuoteAuthor: 'Ludwig van Beethoven — Expressões artísticas independentes separadas por dois séculos.',
+  historicalQuoteAuthor: 'Ludwig van Beethoven – Expressões artísticas independentes separadas por dois séculos.',
   targetA: {
     id: 'A',
     title: 'Symphony No. 5 in C Minor, Op. 67',
