@@ -4,7 +4,7 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
-  # Cenário positivo: disparo dos 6 alertas SOC Falco/SIEM com labels e annotations esperadas
+  # Cenário positivo: disparo dos 7 alertas SOC Falco/SIEM com labels e annotations esperadas
   - interval: 1m
     input_series:
       - series: 'falco_events_total{rule="Arkhe Terminal Shell in Container",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-runtime-0"}'
@@ -16,6 +16,8 @@ tests:
       - series: 'falco_events_total{rule="Arkhe Unexpected Egress Connection",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-ask-0"}'
         values: '0 1 2 3 4 4 4'
       - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
+        values: '0 1x6'
+      - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
         values: '0 1x6'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 0 0 0 0 0'
@@ -116,6 +118,27 @@ tests:
               mttd_target: "5m"
               mttr_target: "30m"
 
+      - eval_time: 2m
+        alertname: ArkheSocIndicatorRemovalDetected
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Audit Log or Evidence Tampering"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-witness-0
+              severity: critical
+              soc: "true"
+              siem: falco
+              category: defense_evasion
+              mitre_atlas_tactic: defense_evasion
+              mitre_atlas_technique: indicator_removal
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Remoção ou adulteração de logs de auditoria/evidências detectada em container Arkhe (arkhe-prod/arkhe-witness-0)"
+              description: "Falco detectou remoção, truncamento ou adulteração de logs de auditoria, arquivos WAL, bancos SQLite de testemunha ou evidências V1/H5 (Arkhe Audit Log or Evidence Tampering) nos últimos 5 minutos. Acionar contenção imediata TRACE L4 -> L5 (PB-IR-06), preservar snapshot/memória e verificar integridade V1/H5."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocIndicatorRemovalDetected"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
       - eval_time: 4m
         alertname: ArkheSocFalcoExporterDown
         exp_alerts:
@@ -147,6 +170,8 @@ tests:
         values: '0 1 2 2 2 2 2 2'
       - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
         values: '2x8'
+      - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
+        values: '0x8'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 1 1 1 1 1 1'
 
@@ -169,6 +194,10 @@ tests:
 
       - eval_time: 6m
         alertname: ArkheSocFalcoPrivilegeEscalation
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocIndicatorRemovalDetected
         exp_alerts: []
 
       - eval_time: 6m

@@ -10,7 +10,7 @@ A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e su
 
 | Severidade | Classificação | Exemplos de Eventos | Meta MTTD | Contenção Automática (`ir_quarantine_forensics.py`) | MTTR Completo | Canal / Receiver Alertmanager |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **SEV-1** | Crítico | Shell em container, leitura de segredos, escrita em binários de sistema, escalação de privilégio, queda de `falco-exporter`, quarentena L10 ativa (`PB-IR-05`), falha de prontidão do Safety Sidecar (`PB-IR-05`) | `<= 5m` | `<= 5m` (`300s`) | `<= 30m` | `oncall-soc` (`soc-webhook-critical`) |
+| **SEV-1** | Crítico | Shell em container, leitura de segredos, escrita em binários de sistema, escalação de privilégio, remoção/adulteração de logs de auditoria ou evidências `V1`/`H5` (`PB-IR-06`), queda de `falco-exporter`, quarentena L10 ativa (`PB-IR-05`), falha de prontidão do Safety Sidecar (`PB-IR-05`) | `<= 5m` | `<= 5m` (`300s`) | `<= 30m` | `oncall-soc` (`soc-webhook-critical`) |
 | **SEV-2** | Alto | Conexões egress inesperadas (`>= 3` em 5m), pico de vetos/erros do Safety Sidecar (`>= 5` em 5m, `PB-IR-05`), anomalia de rede sem evidência de comprometimento de credenciais | `<= 15m` | `<= 15m` (`900s`) | `<= 2h` | `oncall-soc` (`soc-webhook-warning`) |
 | **SEV-3** | Médio | Tentativas bloqueadas por NetworkPolicy/admissão sem impacto operacional, ajustes de baseline Falco | `<= 60m` | `<= 30m` (`1800s`) | `<= 24h` | `oncall-soc` (`soc-webhook-warning`) |
 
@@ -244,3 +244,30 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **2. Contenção:** Confirmar rejeição *fail-closed* dos lotes de spam sem mutação do índice `Bm25Index` e preservar âncora `FS -> H5 + V1`.
 - **3. Coleta Forense:** Preservar digests BLAKE3 dos lotes bloqueados e logs de ingestão do tenant.
 - **4. Recuperação:** Auditar origem da ingestão, rotacionar credenciais comprometidas do tenant e validar retomada limpa da janela de ingestão.
+
+---
+
+## ArkheSocIndicatorRemovalDetected
+
+- **Playbook:** `PB-IR-06` — Remoção de Indicadores e Adulteração de Evidências (MITRE ATLAS: `Defense Evasion` / `Indicator Removal`)
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `Contenção Automática <= 5m (300s)` | `MTTR Completo <= 30m`
+- **Regra Falco / Alerta:** `Arkhe Audit Log or Evidence Tampering` (`increase(falco_events_total{rule="Arkhe Audit Log or Evidence Tampering"}[5m]) >= 1`, `for: 0m`)
+- **Categoria:** `defense_evasion` (`mitre_atlas_tactic="defense_evasion"`, `mitre_atlas_technique="indicator_removal"`)
+- **1. Triagem:**
+  1. Inspecione imediatamente o evento Falco para `k8s_ns_name`, `k8s_pod_name`, `container`, `file=%fd.name`, `syscall=%evt.type`, `proc=%proc.name` e `cmdline=%proc.cmdline`.
+  2. Identifique quais ativos sensíveis de auditoria ou prova foram atingidos em `arkhe_audit_evidence_paths` (`/var/log/arkhe`, `*.wal`, `*-wal`, `*.sqlite-wal`, `witness*.db`, `/var/lib/arkhe/evidence`, `/var/lib/arkhe/v1`, `/var/lib/arkhe/h5`).
+  3. Correlacione com alertas simultâneos de `ArkheSocFalcoShellInContainer`, `ArkheSocFalcoPrivilegeEscalation` ou `ArkheSocFalcoExporterDown`.
+- **2. Contenção Imediata (TRACE `L4 -> L5` / Quarentena Fail-Closed):**
+  1. Acione escalonamento imediato **TRACE `L4 -> L5`** em modo *fail-closed* (`emergency.halt=true` via `ops/multicloud/scripts/ir_quarantine_forensics.py --mode runtime`) e aplique isolamento total de rede ao pod (`NetworkPolicy` *deny-all* com `ingress: []` e `egress: []`, label `arkhe.io/quarantine=true` e desconexão dos endpoints de `Service` via `app.kubernetes.io/name-`).
+  2. **Não execute `kubectl delete pod`** nem reinicie o container antes de concluir a preservação prioritária de snapshot e memória.
+- **3. Coleta Forense (Preservação Prioritária de Snapshot/Memória e Integridade `V1`/`H5`):**
+  1. Execute **preservação prioritária de snapshot do filesystem/volumes** (incluindo camada overlay, `/var/log/arkhe`, volumes SQLite/WAL e diretórios `V1`/`H5`) e **captura de memória/árvore de processos e sockets** do pod isolado antes de qualquer ação destrutiva.
+  2. Execute **verificação de integridade `V1`/`H5`**, conferindo raízes de prova, recibos AFiR/WormGraph, checksums SHA-256/BLAKE3 e consistência do banco `witness*.db` e arquivos `*.wal`/`*.sqlite-wal` contra réplicas imutáveis remotas.
+  3. Gere e valide o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle`.
+- **4. Erradicação / Rotação:**
+  1. Somente após confirmar preservação integral de snapshot/memória e auditoria `V1`/`H5`, encerre o pod comprometido e recrie o workload exclusivamente a partir de imagem assinada com digest imutável verificado.
+  2. Rotacione tokens de ServiceAccount, chaves de assinatura e credenciais expostas ao workload; restaure bancos `witness*.db` e evidências `V1`/`H5` apenas a partir de backups íntegros verificados.
+- **5. Pós-Incidente:**
+  1. Conduza revisão *blameless* em até 48h úteis, documentando a janela de exposição de evidências e eventuais lacunas de trilha de auditoria.
+  2. Reforce montagens *append-only* / envio contínuo remoto de logs e valide a cadeia completa com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
