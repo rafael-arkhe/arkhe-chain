@@ -79,6 +79,8 @@ COMPUTE_GATE_HOLD: str = "HOLD"
 
 LOCAL_PROMOTABLE_EPISTEMIC_LABELS: frozenset[str] = frozenset({EPISTEMIC_LABEL_DERIVED})
 REASON_UNVERIFIED_CONFIRMED_SELF_REPORT: str = "unverified_confirmed_self_report"
+OOD_TRACE_VECTOR_SCHEMA_VERSION: str = "arkhe.ood-trace-vector.v1"
+DEFAULT_OOD_TRACE_SEEDS: tuple[int, ...] = (7, 19, 42)
 
 _LOCAL_PROMOTABLE_EPISTEMIC_LABELS: frozenset[str] = LOCAL_PROMOTABLE_EPISTEMIC_LABELS
 _REQUIRED_TELEMETRY_COST_FIELDS: tuple[str, ...] = (
@@ -263,18 +265,113 @@ class EpisodeComputeLedger:
         return sha256_canonical(self.to_canonical_dict())
 
 
+class OodTraceVectorError(AgiEvalProtocolError):
+    """Falha fail-closed na geração, validação ou reprodução de `OodTraceVector` multi-passo OOD."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_ood_trace_vector",
+        epistemic_label: str = EPISTEMIC_LABEL_HYPOTHESIS,
+        gate_status: str = COMPUTE_GATE_HOLD,
+    ) -> None:
+        self.epistemic_label = epistemic_label
+        self.gate_status = gate_status
+        super().__init__(message, reason=reason, invariant="F0-I03")
+
+
+@dataclass(frozen=True)
+class OodTraceVector:
+    """Contrato canônico de vetor determinístico de traço multi-passo OOD com semente fixa."""
+
+    vector_id: str
+    seed: int
+    domain: str
+    environment_id: str
+    harness_id: str
+    horizon_steps: int
+    perturbation_step: int
+    steps: tuple[OodEpisodeStep, ...]
+    trace_digest: str
+    in_distribution_baseline_score: float | None = None
+    schema_version: str = OOD_TRACE_VECTOR_SCHEMA_VERSION
+    epistemic_label: str = EPISTEMIC_LABEL_DERIVED
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        """Serializa os campos determinísticos sem `trace_digest` para cálculo de hash canônico."""
+        raise NotImplementedError("OodTraceVector.to_canonical_payload ainda não implementado.")
+
+    def compute_trace_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do vetor de traço OOD."""
+        raise NotImplementedError("OodTraceVector.compute_trace_digest ainda não implementado.")
+
+    def validate(
+        self,
+        *,
+        policy: GenericHarnessPolicy | None = None,
+        manifest: ExperimentManifest | None = None,
+    ) -> None:
+        """Valida em modo fail-closed todos os invariantes estruturais e epistêmicos do vetor."""
+        raise NotImplementedError("OodTraceVector.validate ainda não implementado.")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o vetor completo (incluindo `trace_digest`) para auditoria e replicação."""
+        raise NotImplementedError("OodTraceVector.to_canonical_dict ainda não implementado.")
+
+    def to_episode(self, *, episode_id: str | None = None) -> LongHorizonOodEpisode:
+        """Converte o vetor verificado em `LongHorizonOodEpisode` compatível com o harness OOD."""
+        raise NotImplementedError("OodTraceVector.to_episode ainda não implementado.")
+
+
+def generate_ood_trace_vector(
+    *,
+    seed: int,
+    domain: str,
+    environment_id: str,
+    harness_id: str,
+    horizon_steps: int = 4,
+    perturbation_step: int | None = None,
+    vector_id: str | None = None,
+    agent_fn: Callable[[Mapping[str, Any]], str] | None = None,
+    in_distribution_baseline_score: float | None = None,
+    manifest: ExperimentManifest | None = None,
+) -> OodTraceVector:
+    """Gera um `OodTraceVector` multi-passo determinístico com semente fixa."""
+    raise NotImplementedError("generate_ood_trace_vector ainda não implementado.")
+
+
+def verify_ood_trace_vector(
+    vector: OodTraceVector,
+    *,
+    expected_seed: int | None = None,
+    policy: GenericHarnessPolicy | None = None,
+    manifest: ExperimentManifest | None = None,
+    agent_fn: Callable[[Mapping[str, Any]], str] | None = None,
+    recompute_trace: bool = True,
+) -> OodTraceVector:
+    """Verifica em modo fail-closed a integridade e reprodutibilidade determinística de um `OodTraceVector`."""
+    raise NotImplementedError("verify_ood_trace_vector ainda não implementado.")
+
+
 __all__ = [
     "COMPUTE_GATE_HOLD",
     "COMPUTE_GATE_READY",
+    "DEFAULT_OOD_TRACE_SEEDS",
     "EPISTEMIC_LABEL_CONFIRMED",
     "EPISTEMIC_LABEL_DERIVED",
     "EPISTEMIC_LABEL_HYPOTHESIS",
     "LOCAL_PROMOTABLE_EPISTEMIC_LABELS",
+    "OOD_TRACE_VECTOR_SCHEMA_VERSION",
     "REASON_UNVERIFIED_CONFIRMED_SELF_REPORT",
     "ComputeLedgerAuditError",
     "EpisodeComputeLedger",
     "EvaluatorInstrument",
+    "OodTraceVector",
+    "OodTraceVectorError",
+    "generate_ood_trace_vector",
     "sha256_canonical",
+    "verify_ood_trace_vector",
 ]
 
 
@@ -577,6 +674,41 @@ class EvaluatorInstrument:
         )
         policy.validate_episode(episode)
         return episode
+
+    def generate_ood_trace_vector(
+        self,
+        *,
+        seed: int,
+        domain: str,
+        environment_id: str,
+        policy: GenericHarnessPolicy,
+        horizon_steps: int = 4,
+        perturbation_step: int | None = None,
+        vector_id: str | None = None,
+        agent_fn: Callable[[Mapping[str, Any]], str] | None = None,
+        harness_config: Mapping[str, Any] | None = None,
+        in_distribution_baseline_score: float | None = None,
+        manifest: ExperimentManifest | None = None,
+    ) -> OodTraceVector:
+        """Gera um `OodTraceVector` determinístico validado contra `GenericHarnessPolicy`."""
+        raise NotImplementedError(
+            "EvaluatorInstrument.generate_ood_trace_vector ainda não implementado."
+        )
+
+    def verify_ood_trace_vector(
+        self,
+        vector: OodTraceVector,
+        *,
+        expected_seed: int | None = None,
+        policy: GenericHarnessPolicy | None = None,
+        manifest: ExperimentManifest | None = None,
+        agent_fn: Callable[[Mapping[str, Any]], str] | None = None,
+        recompute_trace: bool = True,
+    ) -> OodTraceVector:
+        """Verifica em modo fail-closed um `OodTraceVector` sob o instrumento de avaliação."""
+        raise NotImplementedError(
+            "EvaluatorInstrument.verify_ood_trace_vector ainda não implementado."
+        )
 
     def evaluate_long_horizon_ood(
         self,
