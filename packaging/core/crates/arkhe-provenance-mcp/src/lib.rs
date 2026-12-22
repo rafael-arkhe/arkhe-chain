@@ -125,16 +125,28 @@ pub async fn verify_and_record_envelope(
     workload_identity: Option<&WorkloadIdentity>,
     wormgraph: &WormGraph,
 ) -> anyhow::Result<Digest32> {
-    let _ = workload_identity;
+    if let Some(wi) = workload_identity {
+        wi.validate()
+            .map_err(|err| anyhow::anyhow!("workload_identity inválido: {err}"))?;
+    }
     let policy = match (tenant, rosters) {
         (Some(t), Some(r)) => r.suite_policy_for(t),
         _ => SuitePolicy::mldsa65_only(),
     };
     let canonical_digest = verify_receipt_envelope(envelope, public_key, &policy)
         .map_err(|err| anyhow::anyhow!("receipt envelope verification failed: {err}"))?;
+    let subject_digest = match workload_identity {
+        Some(wi) => {
+            let mut bound = [0u8; 64];
+            bound[..32].copy_from_slice(&canonical_digest);
+            bound[32..].copy_from_slice(&wi.commitment_digest().0);
+            Digest32::blake3(ENVELOPE_WORKLOAD_SUBJECT_DOMAIN, &bound)
+        }
+        None => Digest32(canonical_digest),
+    };
     let evidence = WormGraph::build_canonical_envelope(
         format!("receipt-envelope/v{}/{}", envelope.version, envelope.suite),
-        Digest32(canonical_digest),
+        subject_digest,
         Digest32(envelope.payload_digest),
         envelope.mmr_proof.map(|proof| Digest32(proof.root)),
         Vec::new(),
