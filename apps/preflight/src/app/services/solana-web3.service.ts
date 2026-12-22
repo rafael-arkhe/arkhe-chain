@@ -178,6 +178,13 @@ export class SolanaWeb3Service {
 
   // --- RPC Communication with Automatic Backend Proxy Fallback ---
 
+  /**
+   * Executa uma chamada JSON-RPC Solana.
+   *
+   * @throws {SolanaProxyError} Quando `/api/solana-proxy` retorna status HTTP não-OK,
+   * resposta não-JSON/inválida ou erro JSON-RPC (sem propagar `SyntaxError` bruto de gateway).
+   * @throws {Error} Quando o endpoint RPC direto retorna erro JSON-RPC.
+   */
   async callRpc<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
     const rpcUrl = this.getRpcUrl();
     const payload = {
