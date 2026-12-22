@@ -80,6 +80,7 @@ COMMIT_SHA=$(git rev-parse HEAD)
 python validate_rsi_artifacts.py \
   --artifact-dir "$OUT_DIR" \
   --expected-commit "$COMMIT_SHA" \
+  --trusted-pubkey "$TRUSTED_NOSTR_PUBKEY" \
   --split-ablation-reports \
   --require-checkpoints \
   --require-evidence \

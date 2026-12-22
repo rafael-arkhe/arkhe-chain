@@ -13,7 +13,17 @@ from arkhe_rsi_jax import validate_rsi_artifacts as validator
 from jax import random
 
 
-def _build_bundle(mod, state, hist, *, mode: str, dim: int, n_samples: int, seed: int) -> dict:
+def _build_bundle(
+    mod,
+    state,
+    hist,
+    *,
+    mode: str,
+    dim: int,
+    n_samples: int,
+    seed: int,
+    extensions_digest: str | None = None,
+) -> dict:
     root_key = random.PRNGKey(seed)
     _, _, _, _, k_nostr = random.split(root_key, 5)
     privkey = rsi_evidence.generate_nostr_private_key_hex()
@@ -35,6 +45,7 @@ def _build_bundle(mod, state, hist, *, mode: str, dim: int, n_samples: int, seed
         seed=seed,
         nostr_event=nostr_ev,
         nostr_private_key_hex=privkey,
+        extensions_digest=extensions_digest,
     )
 
 
@@ -164,3 +175,107 @@ def test_validate_rsi_artifacts_rejects_artificial_trajectory_regressions(tmp_pa
     ev_dir.mkdir(parents=True)
     (ev_dir / "bad_purity.json").write_text(json.dumps(bad_purity), encoding="utf-8")
     assert validator.main(["--artifact-dir", str(tmp_path)]) == 1
+
+
+@pytest.mark.fast
+def test_validate_rsi_artifacts_cli_validates_real_evidence_bundle_with_trusted_pubkey(tmp_path):
+    """CLI de validate_rsi_artifacts valida bundle real sem monkeypatch com --trusted-pubkey e falha fechado sem chave ou revogada."""
+    seed = 42
+    dim = 16
+    n_samples = 8
+    root_key = random.PRNGKey(seed)
+    k_init, k_train, k_eval, _, _ = random.split(root_key, 5)
+    state = v31.RSIState(dim=dim, key=k_init)
+    hist = v31.train(
+        state,
+        k_train,
+        steps=4,
+        lr=v31.DEFAULT_LR,
+        mode="sharp",
+        optimizer="adam",
+        n_samples=n_samples,
+        eval_key=k_eval,
+    )
+
+    alignment_metrics, coupled_trajectory = rsi_evidence.derive_alignment_and_coupled_trajectory(
+        hist, mode="sharp"
+    )
+    extensions = rsi_evidence.build_extensions_attachment(
+        alignment_metrics=alignment_metrics,
+        coupled_trajectory=coupled_trajectory,
+    )
+    ext_digest = rsi_evidence.compute_extensions_digest(extensions)
+    bundle = _build_bundle(
+        v31,
+        state,
+        hist,
+        mode="sharp",
+        dim=dim,
+        n_samples=n_samples,
+        seed=seed,
+        extensions_digest=ext_digest,
+    )
+
+    ev_path = tmp_path / "evidence" / "real_v31_sharp.json"
+    rsi_evidence.write_evidence_bundle(ev_path, bundle)
+    rsi_evidence.write_extensions_attachment(
+        rsi_evidence.default_extensions_path(ev_path),
+        extensions,
+    )
+    (tmp_path / "replication_manifest.json").write_text(
+        json.dumps(
+            {
+                "initial_model_sha256": "a" * 64,
+                "harness_sha256": "b" * 64,
+                "seeds": [seed],
+                "compute_cost": {
+                    "estimated_flops": 1.0e6,
+                    "wall_clock_seconds": 0.25,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pubkey = bundle["nostr_event"]["pubkey"]
+    other_pubkey = rsi_evidence.bip340_pubkey_from_seckey(
+        rsi_evidence.generate_nostr_private_key_hex()
+    )
+    assert other_pubkey != pubkey
+
+    # 1. Sucesso com --trusted-pubkey explícita (única e repetível)
+    assert validator.main(["--artifact-dir", str(tmp_path), "--trusted-pubkey", pubkey]) == 0
+    assert (
+        validator.main(
+            [
+                "--artifact-dir",
+                str(tmp_path),
+                "--trusted-pubkey",
+                other_pubkey,
+                "--trusted-pubkey",
+                pubkey,
+            ]
+        )
+        == 0
+    )
+
+    # 2. Fail-closed quando --trusted-pubkey é omitida
+    assert validator.main(["--artifact-dir", str(tmp_path)]) == 1
+
+    # 3. Rejeição quando a chave confiável não corresponde ao assinante
+    assert validator.main(["--artifact-dir", str(tmp_path), "--trusted-pubkey", other_pubkey]) == 1
+
+    # 4. Rejeição quando a chave confiável também está em --revoked-pubkey
+    assert (
+        validator.main(
+            [
+                "--artifact-dir",
+                str(tmp_path),
+                "--trusted-pubkey",
+                pubkey,
+                "--revoked-pubkey",
+                pubkey,
+            ]
+        )
+        == 1
+    )

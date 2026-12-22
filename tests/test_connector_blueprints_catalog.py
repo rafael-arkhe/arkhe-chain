@@ -65,21 +65,24 @@ def test_real_connector_blueprints_catalog_passes_validator() -> None:
         set(catalog["connectors"].keys())
     )
 
-    # Defaults atuais dos clientes refletidos no catálogo e em scripts/load/slo-budgets.json.
-    assert catalog["connectors"]["agievm"]["sla"]["timeout_ms"] == 15000
-    assert catalog["connectors"]["juno"]["sla"]["timeout_ms"] == 30000
+    # Defaults canônicos dos clientes refletidos no catálogo e em scripts/load/slo-budgets.json.
+    assert catalog["connectors"]["agievm"]["sla"]["timeout_ms"] == 5000
+    assert catalog["connectors"]["juno"]["sla"]["timeout_ms"] == 10000
 
     juno_failover = catalog["connectors"]["juno"].get("multi_endpoint_failover")
     assert isinstance(juno_failover, dict), (
         "Conector 'juno' deve registrar explicitamente o estado de failover multi-endpoint."
     )
-    assert juno_failover.get("supported") is False
-    assert juno_failover.get("status") == "deferred_to_dedicated_pr"
-    assert isinstance(juno_failover.get("note"), str) and juno_failover["note"].strip()
+    assert juno_failover.get("supported") is True
+    assert juno_failover.get("status") == "implemented"
+    assert juno_failover.get("config_field") == "fallback_nodes"
+
+    crm_modes = set(catalog["connectors"]["salesforce-crm-bridge"]["fail_closed_modes"])
+    assert {"ERR_WITNESS_REQUIRED", "ERR_ROLLBACK_DETECTED"}.issubset(crm_modes)
 
     slo_budgets = _load_real_slo_budgets()
-    assert slo_budgets["connectors"]["agievm"]["timeout_ms"] == 15000
-    assert slo_budgets["connectors"]["juno"]["timeout_ms"] == 30000
+    assert slo_budgets["connectors"]["agievm"]["timeout_ms"] == 5000
+    assert slo_budgets["connectors"]["juno"]["timeout_ms"] == 10000
 
     # Garante que o CLI real não reporta nenhum erro de connector_blueprints ou slo_budgets.
     proc = _run_check_architecture()

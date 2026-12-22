@@ -409,7 +409,9 @@ fn tensorrt_yolov8_backend_falha_fechado_sem_engine_e_publica_no_atomic_snapshot
     let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-ipc-test");
     std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
     let fake_engine = test_dir.join("yolov8n_test.engine");
-    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
+    let fake_engine_bytes = b"trt-engine-header";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine de teste");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
     let worker_script = test_dir.join("mock_orin_worker.py");
     std::fs::write(
         &worker_script,
@@ -464,6 +466,7 @@ finally:
 
     let cfg = TensorRtYoloV8Config {
         engine_path: fake_engine,
+        expected_engine_sha256: Some(fake_engine_sha256),
         worker_command: worker_script,
         confidence_threshold: 0.45,
         max_disparity_px: 64,
@@ -530,7 +533,9 @@ fn shm_ipc_timeout_falha_fechado_e_limpa_dev_shm() {
     ));
     std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
     let fake_engine = test_dir.join("timeout_test.engine");
-    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
+    let fake_engine_bytes = b"trt-engine-header";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine de teste");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
     let worker_script = test_dir.join("hanging_worker.py");
     std::fs::write(
         &worker_script,
@@ -560,6 +565,7 @@ time.sleep(5.0)
     {
         let cfg = TensorRtYoloV8Config {
             engine_path: fake_engine,
+            expected_engine_sha256: Some(fake_engine_sha256),
             worker_command: worker_script,
             ipc_timeout_ms: 80,
             shm_prefix: "vis_timeout".to_string(),
@@ -743,7 +749,9 @@ fn vision_pipeline_rejeita_hardware_accelerated_false_fail_closed() {
     let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-nohw-test");
     std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
     let fake_engine = test_dir.join("nohw_test.engine");
-    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
+    let fake_engine_bytes = b"trt-engine-header";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine de teste");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
     let worker_script = test_dir.join("nohw_worker.py");
     std::fs::write(
         &worker_script,
@@ -775,6 +783,7 @@ while True:
 
     let cfg = TensorRtYoloV8Config {
         engine_path: fake_engine,
+        expected_engine_sha256: Some(fake_engine_sha256),
         worker_command: worker_script,
         ipc_timeout_ms: 200,
         ..TensorRtYoloV8Config::default()
@@ -952,7 +961,9 @@ fn auditoria_hil_orin_executa_ekf_1khz_concorrente_com_worker_shm() {
     let test_dir = PathBuf::from("/tmp/arkhe-perception-hil-audit-test");
     std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
     let fake_engine = test_dir.join("hil_audit.engine");
-    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine");
+    let fake_engine_bytes = b"trt-engine-header";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
     let worker_script = test_dir.join("fast_hil_worker.py");
     std::fs::write(
         &worker_script,
@@ -997,6 +1008,7 @@ finally:
     let options = AuditOptions {
         hil_orin: true,
         trt_engine_path: Some(fake_engine),
+        trt_engine_sha256: Some(fake_engine_sha256),
         worker_command: Some(worker_script),
         ..AuditOptions::default()
     };

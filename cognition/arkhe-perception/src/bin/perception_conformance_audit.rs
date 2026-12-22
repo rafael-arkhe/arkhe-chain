@@ -54,6 +54,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     args.next().ok_or("argumento ausente após --trt-engine")?,
                 ));
             }
+            "--trt-engine-sha256" => {
+                options.trt_engine_sha256 = Some(
+                    args.next()
+                        .ok_or("argumento ausente após --trt-engine-sha256")?
+                        .trim()
+                        .to_ascii_lowercase(),
+                );
+            }
             "--stereo-dataset" => {
                 options.stereo_dataset_dir = Some(PathBuf::from(
                     args.next()

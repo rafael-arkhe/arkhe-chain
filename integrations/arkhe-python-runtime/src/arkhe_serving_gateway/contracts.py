@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import math
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ALLOWED_VISION_MIME_TYPES: frozenset[str] = frozenset({"image/png", "image/jpeg", "image/webp"})
+_HEX_LOWER: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def _validate_sha256_hex(value: str, field_name: str) -> str:
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64 or any(ch not in _HEX_LOWER for ch in cleaned):
+        raise ValueError(
+            f"Campo '{field_name}' deve conter exatamente 64 caracteres hexadecimais (SHA-256)."
+        )
+    return cleaned
+
+
+_DEFAULT_V0_FORMAL_ANCHOR_DIGEST = hashlib.sha256(
+    b"ARKHE:V0:H5:TTS:GOV4:FORMAL_ANCHOR:v7"
+).hexdigest()
+_DEFAULT_GOV2_MANDATE_DIGEST = hashlib.sha256(b"ARKHE:GOV2:TW4:TW5:TTS:MANDATE:v7").hexdigest()
+_REQUIRED_GATE_CHAIN = frozenset({"G1", "G2", "G3", "G4", "G5", "G6"})
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
@@ -279,6 +302,310 @@ class QueueUnavailableError(ServingGatewayError):
         super().__init__(error_code=error_code, detail=detail, http_status=503)
 
 
+class ExecutionState(str, Enum):
+    """Estado de execução H5 <-> FS para prevenção de replay e consumo único de R0."""
+
+    IN_FLIGHT = "in-flight"
+    CONSUMED = "consumed"
+    ABORTED = "aborted"
+
+
+class ContainmentLevel(str, Enum):
+    """Níveis de contenção Ring 0-6 v7 com escalonamento severo L5 e downgrade L2 -> L1 -> L0."""
+
+    L0 = "L0"
+    L1 = "L1"
+    L2 = "L2"
+    L4 = "L4"
+    L5 = "L5"
+
+
+class TtsVoicePolicy(BaseModel):
+    """Política GOV1 -> G3 de allowlist de vozes sintéticas, consent_scope e dual-epoch no TTS."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    policy_epoch: int = Field(default=1, ge=1)
+    safety_plane_epoch: int = Field(default=1, ge=1)
+    allowed_tts_voices: tuple[str, ...] = Field(default=("pt_BR-faber-medium",))
+    allowed_consent_scopes: tuple[str, ...] = Field(default=("tts.synthetic.approved_voice",))
+    v0_formal_anchor_digest: str = Field(
+        default=_DEFAULT_V0_FORMAL_ANCHOR_DIGEST,
+        min_length=64,
+        max_length=64,
+    )
+    gov2_mandate_digest: str = Field(
+        default=_DEFAULT_GOV2_MANDATE_DIGEST,
+        min_length=64,
+        max_length=64,
+    )
+    mtace_attestation_id: str = Field(
+        default="mtace-h4-fs-dual-tee-v7", min_length=1, max_length=128
+    )
+    require_c2pa_provenance: bool = Field(default=True)
+    g3_signing_key: str = Field(
+        default="arkhe-g3-safety-plane-independent-key-v7",
+        min_length=16,
+        repr=False,
+    )
+    gate_signing_key: str = Field(
+        default="arkhe-g1-g6-receipt-chain-key-v7",
+        min_length=16,
+        repr=False,
+    )
+
+    @model_validator(mode="after")
+    def _validate_policy_fail_closed(self) -> TtsVoicePolicy:
+        if not self.allowed_tts_voices or any(not v.strip() for v in self.allowed_tts_voices):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_tts_voices deve conter ao menos uma voz aprovada em GOV1."
+            )
+        if not self.allowed_consent_scopes or any(
+            not s.strip() for s in self.allowed_consent_scopes
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_consent_scopes deve conter ao menos um escopo de consentimento válido."
+            )
+        if self.g3_signing_key == self.gate_signing_key:
+            raise ValueError(
+                "FAIL_CLOSED: g3_signing_key deve ser independente de gate_signing_key (G3 SafetyPlane)."
+            )
+        return self
+
+    def is_voice_allowed(self, voice: str) -> bool:
+        """Verifica se a voz solicitada pertence à allowlist GOV1."""
+        normalized = voice.strip()
+        return bool(normalized) and normalized in self.allowed_tts_voices
+
+    def is_consent_scope_allowed(self, consent_scope: str | None) -> bool:
+        """Verifica se o consent_scope é autorizado pelo G3 SafetyPlane."""
+        if not consent_scope:
+            return False
+        normalized = consent_scope.strip()
+        return bool(normalized) and normalized in self.allowed_consent_scopes
+
+
+class SyntheticProvenanceTag(BaseModel):
+    """Marcador C4/C2PA obrigatório anexado à saída sintética de áudio e metadados do TTS."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ring_stage: Literal["C4"] = "C4"
+    standard: Literal["C2PA-v2.1"] = "C2PA-v2.1"
+    claim_generator: str = Field(default="arkhe-serving-gateway/tts-gate", min_length=1)
+    digital_source_type: Literal[
+        "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+    ] = "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+    synthetic_audio: Literal[True] = True
+    voice_id: str = Field(min_length=1, max_length=128)
+    consent_scope: str = Field(min_length=1, max_length=128)
+    audio_sha256: str = Field(min_length=64, max_length=64)
+    c2pa_manifest_digest: str = Field(min_length=64, max_length=64)
+    receipt_id: str = Field(min_length=1, max_length=128)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ReceiptEpochHeader(BaseModel):
+    """Cabeçalho R0 com dual-epoch, cadeia completa G1-G6, G3 independente e estado H5 <-> FS."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    receipt_id: str = Field(min_length=1, max_length=128)
+    candidate_act_stage: Literal["G0"] = "G0"
+    non_effective_until_fs: Literal[True] = True
+    policy_epoch: int = Field(ge=1)
+    safety_plane_epoch: int = Field(ge=1)
+    gate_signatures: dict[str, str]
+    g3_independent_signature: str = Field(min_length=64, max_length=64)
+    h5_fs_state: ExecutionState = Field(default=ExecutionState.IN_FLIGHT)
+    h4_dual_tee_attestation: str = Field(min_length=1, max_length=128)
+    v0_formal_anchor_digest: str = Field(min_length=64, max_length=64)
+    gov2_tripwire_targets: tuple[Literal["TW4", "TW5"], ...] = ("TW4", "TW5")
+    tripwire_audit_targets: tuple[str, ...] = ("TW1", "TW2", "TW3", "TW4", "TW5")
+    fs_commit_targets: tuple[str, ...] = ("R6", "H5", "L5", "V1")
+    canonical_recovery_route: Literal["L4 -> RING 6 (R1-R7)"] = "L4 -> RING 6 (R1-R7)"
+    containment_level: ContainmentLevel = Field(default=ContainmentLevel.L0)
+    downgrade_path: tuple[ContainmentLevel, ...] = (
+        ContainmentLevel.L2,
+        ContainmentLevel.L1,
+        ContainmentLevel.L0,
+    )
+    receipt_digest: str = Field(min_length=64, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_gate_chain(self) -> ReceiptEpochHeader:
+        if set(self.gate_signatures.keys()) != _REQUIRED_GATE_CHAIN:
+            raise ValueError(
+                "FAIL_CLOSED: ReceiptEpochHeader exige cadeia completa de assinaturas G1-G6."
+            )
+        for gate_id, sig in self.gate_signatures.items():
+            if len(sig) != 64:
+                raise ValueError(
+                    f"FAIL_CLOSED: assinatura inválida para o portão {gate_id} em ReceiptEpochHeader."
+                )
+        if self.gate_signatures["G3"] != self.g3_independent_signature:
+            raise ValueError(
+                "FAIL_CLOSED: g3_independent_signature deve corresponder à assinatura G3 da cadeia."
+            )
+        return self
+
+
+class TtsAntiDeepfakeRejectedError(ServingGatewayError):
+    """Erro 403 fail-closed levantado pelo veto G3/GOV1/FS contra síntese TTS não autorizada."""
+
+    def __init__(
+        self,
+        error_code: str,
+        detail: str,
+        *,
+        containment_level: ContainmentLevel = ContainmentLevel.L5,
+        recovery_route: str = "L4 -> RING 6 (R1-R7)",
+    ) -> None:
+        super().__init__(error_code=error_code, detail=detail, http_status=403)
+        self.containment_level = containment_level
+        self.recovery_route = recovery_route
+
+
+class VisionPayloadError(ServingGatewayError):
+    """Erro fail-closed (413/422) levantado quando o payload visual viola limites de segurança."""
+
+    def __init__(self, error_code: str, detail: str, *, http_status: int = 422) -> None:
+        super().__init__(error_code=error_code, detail=detail, http_status=http_status)
+
+
+class GroundedRegion(BaseModel):
+    """Região visual extraída por VLM/OCR ancorada ao `image_sha256` da imagem original."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    region_id: str = Field(min_length=1, max_length=128)
+    label: str = Field(default="text", min_length=1, max_length=64)
+    text: str = Field(min_length=1)
+    bbox: tuple[float, float, float, float]
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    image_sha256: str = Field(min_length=64, max_length=66)
+
+    @field_validator("image_sha256")
+    @classmethod
+    def _validate_region_image_sha256(cls, value: str) -> str:
+        return _validate_sha256_hex(value, "image_sha256")
+
+    @field_validator("bbox")
+    @classmethod
+    def _validate_bbox(
+        cls, value: tuple[float, float, float, float]
+    ) -> tuple[float, float, float, float]:
+        x1, y1, x2, y2 = value
+        if not all(math.isfinite(coord) for coord in (x1, y1, x2, y2)):
+            raise ValueError("Coordenadas de 'bbox' devem ser números finitos.")
+        if x1 < 0.0 or y1 < 0.0 or x2 > 1.0 or y2 > 1.0:
+            raise ValueError(
+                "Coordenadas de 'bbox' devem estar normalizadas no intervalo [0.0, 1.0]."
+            )
+        if x1 >= x2 or y1 >= y2:
+            raise ValueError("Coordenadas de 'bbox' exigem x1 < x2 e y1 < y2.")
+        return (x1, y1, x2, y2)
+
+
+class GroundedDocumentResult(BaseModel):
+    """Resultado estruturado de extração visual/OCR selado e assinado com `image_sha256`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str = Field(min_length=1, max_length=128)
+    model: str = Field(min_length=1, max_length=256)
+    backend: ServingBackend
+    mime_type: str = Field(min_length=1, max_length=64)
+    image_sha256: str = Field(min_length=64, max_length=66)
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    payload_bytes: int = Field(ge=1)
+    extracted_text: str = Field(min_length=1)
+    regions: list[GroundedRegion] = Field(min_length=1)
+    record_digest: str = Field(min_length=64, max_length=66)
+    signature: str = Field(min_length=64, max_length=128)
+    signature_alg: str = Field(min_length=1, max_length=64)
+
+    @field_validator("mime_type")
+    @classmethod
+    def _validate_result_mime_type(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ALLOWED_VISION_MIME_TYPES:
+            raise ValueError(
+                f"Tipo MIME {value!r} não suportado. Permitidos: {sorted(ALLOWED_VISION_MIME_TYPES)}."
+            )
+        return normalized
+
+    @field_validator("image_sha256")
+    @classmethod
+    def _validate_doc_image_sha256(cls, value: str) -> str:
+        return _validate_sha256_hex(value, "image_sha256")
+
+    @field_validator("record_digest")
+    @classmethod
+    def _validate_record_digest(cls, value: str) -> str:
+        return _validate_sha256_hex(value, "record_digest")
+
+    @model_validator(mode="after")
+    def _validate_regions_anchored(self) -> GroundedDocumentResult:
+        for region in self.regions:
+            if region.image_sha256 != self.image_sha256:
+                raise ValueError(
+                    f"Região {region.region_id!r} possui image_sha256 divergente do documento."
+                )
+        return self
+
+
+class VisionExtractRequest(BaseModel):
+    """Requisição para extração documental/OCR via VLM em `POST /v1/serving/vision/extract`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str = Field(min_length=1, max_length=128)
+    model: str = Field(min_length=1, max_length=256)
+    backend: ServingBackend = Field(default=ServingBackend.VLLM)
+    mime_type: str = Field(min_length=1, max_length=64)
+    image_base64: str = Field(min_length=1)
+    expected_image_sha256: str | None = Field(default=None, min_length=64, max_length=66)
+    prompt: str = Field(
+        default=(
+            "Extraia o texto e as regiões ancoradas do documento em JSON com "
+            "'extracted_text' e 'regions' ([{region_id, label, text, bbox, confidence}])."
+        ),
+        min_length=1,
+    )
+    max_tokens: int = Field(default=1024, ge=1, le=32_768)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+
+    @field_validator("mime_type")
+    @classmethod
+    def _validate_request_mime_type(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ALLOWED_VISION_MIME_TYPES:
+            raise ValueError(
+                f"Tipo MIME {value!r} não suportado. Permitidos: {sorted(ALLOWED_VISION_MIME_TYPES)}."
+            )
+        return normalized
+
+    @field_validator("expected_image_sha256")
+    @classmethod
+    def _validate_expected_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_sha256_hex(value, "expected_image_sha256")
+
+
+class VisionExtractResponse(BaseModel):
+    """Resposta HTTP 200 de `POST /v1/serving/vision/extract` com `GroundedDocumentResult` assinado."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    result: GroundedDocumentResult
+    fail_closed: bool = Field(default=True)
+    latency_ms: float = Field(ge=0.0)
+
+
 @runtime_checkable
 class CitationVerifierProtocol(Protocol):
     """Contrato assíncrono para verificadores de citação (`arkhe-ask` ou `arkhe-native`)."""
@@ -354,6 +681,7 @@ class VoiceSessionConfig(BaseModel):
     sample_rate_hz: int = Field(default=16000, ge=8000, le=48000)
     language: str = Field(default="pt-BR", min_length=2, max_length=16)
     voice: str = Field(default="pt_BR-faber-medium", min_length=1, max_length=128)
+    consent_scope: str = Field(default="tts.synthetic.approved_voice", min_length=1, max_length=128)
     system_prompt: str | None = Field(default=None)
     max_tokens: int = Field(default=512, ge=1, le=32_768)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -422,6 +750,9 @@ class VoiceStreamEvent(BaseModel):
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)
     fail_closed: bool = Field(default=True)
+    synthetic_provenance: SyntheticProvenanceTag | None = None
+    receipt_header: ReceiptEpochHeader | None = None
+    containment_level: ContainmentLevel | None = None
 
 
 class TranscriptChunk(BaseModel):
@@ -442,6 +773,8 @@ class TtsAudioChunk(BaseModel):
     mime_type: str = Field(default="audio/pcm;rate=16000", min_length=3, max_length=128)
     chunk_index: int = Field(default=0, ge=0)
     is_final: bool = False
+    synthetic_provenance: SyntheticProvenanceTag | None = None
+    receipt_header: ReceiptEpochHeader | None = None
 
 
 @runtime_checkable

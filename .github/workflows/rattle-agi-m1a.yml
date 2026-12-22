@@ -31,6 +31,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache Cargo registry and build state (rattle-agi-m1a)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rattle-agi-m1a
+
       - name: Verificar formatação Rust de rattle-agi-m1a
         run: cargo fmt --manifest-path rattle-agi-m1a/Cargo.toml --all -- --check
 

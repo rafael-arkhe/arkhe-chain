@@ -1,4 +1,4 @@
-import {ApplicationConfig, mergeApplicationConfig} from '@angular/core';
+import {ApplicationConfig, CSP_NONCE, inject, mergeApplicationConfig, REQUEST_CONTEXT} from '@angular/core';
 import {provideRouter} from '@angular/router';
 import {provideServerRendering, withRoutes} from '@angular/ssr';
 import {appConfig} from './app.config';
@@ -9,6 +9,11 @@ const serverConfig: ApplicationConfig = {
   providers: [
     provideRouter(routes),
     provideServerRendering(withRoutes(serverRoutes)),
+    {
+      provide: CSP_NONCE,
+      useFactory: () =>
+        (inject(REQUEST_CONTEXT, {optional: true}) as {cspNonce?: string} | null)?.cspNonce ?? null,
+    },
   ],
 };
 

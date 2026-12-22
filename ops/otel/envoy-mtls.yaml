@@ -44,11 +44,19 @@ static_resources:
                           route:
                             cluster: arkhe_mcp_cluster
                             timeout: 15s
+                            retry_policy:
+                              retry_on: "connect-failure,refused-stream,reset"
+                              num_retries: 2
+                              per_try_timeout: 5s
                         - match:
                             prefix: "/"
                           route:
                             cluster: arkhe_runtime_cluster
                             timeout: 15s
+                            retry_policy:
+                              retry_on: "connect-failure,refused-stream,reset"
+                              num_retries: 2
+                              per_try_timeout: 5s
                 http_filters:
                   - name: envoy.filters.http.router
                     typed_config:
@@ -56,8 +64,21 @@ static_resources:
 
   clusters:
     - name: arkhe_runtime_cluster
+      connect_timeout: 2s
       type: STRICT_DNS
       lb_policy: ROUND_ROBIN
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            max_connections: 256
+            max_pending_requests: 128
+            max_requests: 512
+            max_retries: 3
+      outlier_detection:
+        consecutive_5xx: 5
+        interval: 10s
+        base_ejection_time: 30s
+        max_ejection_percent: 50
       transport_socket:
         name: envoy.transport_sockets.tls
         typed_config:
@@ -89,8 +110,21 @@ static_resources:
                       port_value: 8080
 
     - name: arkhe_mcp_cluster
+      connect_timeout: 2s
       type: STRICT_DNS
       lb_policy: ROUND_ROBIN
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            max_connections: 256
+            max_pending_requests: 128
+            max_requests: 512
+            max_retries: 3
+      outlier_detection:
+        consecutive_5xx: 5
+        interval: 10s
+        base_ejection_time: 30s
+        max_ejection_percent: 50
       transport_socket:
         name: envoy.transport_sockets.tls
         typed_config:
@@ -122,8 +156,21 @@ static_resources:
                       port_value: 8787
 
     - name: otel_collector
+      connect_timeout: 2s
       type: STRICT_DNS
       lb_policy: ROUND_ROBIN
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            max_connections: 256
+            max_pending_requests: 128
+            max_requests: 512
+            max_retries: 3
+      outlier_detection:
+        consecutive_5xx: 5
+        interval: 10s
+        base_ejection_time: 30s
+        max_ejection_percent: 50
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions

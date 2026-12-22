@@ -88,8 +88,9 @@ app.use(
  * Handle all other requests by rendering the Angular application.
  */
 app.use((req, res, next) => {
+  const cspNonce = typeof res.locals['cspNonce'] === 'string' ? res.locals['cspNonce'] : undefined;
   angularApp
-    .handle(req)
+    .handle(req, { cspNonce })
     .then((response) =>
       response ? writeResponseToNodeResponse(response, res) : next(),
     )

@@ -124,6 +124,9 @@ from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     ExperimentContractError,
     ExperimentManifest,
+    FineTuningAdapterArtifact,
+    FineTuningDatasetManifestF1,
+    FineTuningMethod,
     ForecastRecord,
     MeasurementRecord,
     ShardVerificationReport,
@@ -163,6 +166,9 @@ REPLICATOR_INDEPENDENCE_AUDIT_DOMAIN = b"ARKHE:F6:REPLICATOR_INDEPENDENCE_AUDIT:
 PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
 PRETRAINING_PROMOTION_BUNDLE_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_BUNDLE:v1\x00"
 PRETRAINING_PROMOTION_DECISION_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_DECISION:v1\x00"
+FINETUNING_PROMOTION_GATE_VERSION = "arkhe.f6.finetuning-promotion-gate.v1"
+FINETUNING_PROMOTION_BUNDLE_DOMAIN = b"ARKHE:F6:FINETUNING_PROMOTION_BUNDLE:v1\x00"
+FINETUNING_PROMOTION_DECISION_DOMAIN = b"ARKHE:F6:FINETUNING_PROMOTION_DECISION:v1\x00"
 PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
     {
         "cross_entropy_loss",
@@ -6309,3 +6315,445 @@ class PretrainingPromotionGate:
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
         )
+
+    def evaluate_finetuning(
+        self,
+        bundle: FineTuningPromotionBundle,
+        *,
+        expected_base_model_digest: str | None = None,
+        expected_tokenizer_digest: str | None = None,
+        expected_adapter_sha256: str | None = None,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
+        adapter_artifact: FineTuningAdapterArtifact | None = None,
+        f2_verdict: BatteryVerdict | None = None,
+        f6_decision: ValidationGateDecision | None = None,
+        requested_global_agi_claim: bool = False,
+        now: int | None = None,
+    ) -> PretrainingPromotionDecision:
+        """Avalia em modo fail-closed um `FineTuningPromotionBundle` (SFT/QLoRA/DPO)."""
+        return verify_finetuning_promotion_eligibility(
+            bundle,
+            expected_base_model_digest=expected_base_model_digest,
+            expected_tokenizer_digest=expected_tokenizer_digest,
+            expected_adapter_sha256=expected_adapter_sha256,
+            f1_finetune_dataset_manifest=f1_finetune_dataset_manifest,
+            adapter_artifact=adapter_artifact,
+            f2_verdict=f2_verdict,
+            f6_decision=f6_decision,
+            requested_global_agi_claim=requested_global_agi_claim,
+            min_external_replications=self._min_external_replications,
+            now=now,
+        )
+
+    def assert_finetuning_eligible(
+        self,
+        bundle: FineTuningPromotionBundle,
+        *,
+        expected_base_model_digest: str | None = None,
+        expected_tokenizer_digest: str | None = None,
+        expected_adapter_sha256: str | None = None,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
+        adapter_artifact: FineTuningAdapterArtifact | None = None,
+        f2_verdict: BatteryVerdict | None = None,
+        f6_decision: ValidationGateDecision | None = None,
+        requested_global_agi_claim: bool = False,
+        now: int | None = None,
+    ) -> PretrainingPromotionDecision:
+        """Exige aprovação fail-closed do `FineTuningPromotionBundle` ou levanta `PretrainingPromotionError`."""
+        decision = self.evaluate_finetuning(
+            bundle,
+            expected_base_model_digest=expected_base_model_digest,
+            expected_tokenizer_digest=expected_tokenizer_digest,
+            expected_adapter_sha256=expected_adapter_sha256,
+            f1_finetune_dataset_manifest=f1_finetune_dataset_manifest,
+            adapter_artifact=adapter_artifact,
+            f2_verdict=f2_verdict,
+            f6_decision=f6_decision,
+            requested_global_agi_claim=requested_global_agi_claim,
+            now=now,
+        )
+        if not decision.eligible:
+            primary_reason = (
+                decision.reasons[0] if decision.reasons else "finetuning_promotion_rejected"
+            )
+            raise PretrainingPromotionError(
+                "PretrainingPromotionGate bloqueou promoção de fine-tuning em modo fail-closed: "
+                + ", ".join(decision.reasons),
+                reason=primary_reason,
+                reasons=decision.reasons,
+            )
+        return decision
+
+
+@dataclass(frozen=True)
+class FineTuningPromotionBundle:
+    """Contrato imutável da ponte fail-closed F1/F2/F6 para promoção de adaptadores SFT/QLoRA/DPO."""
+
+    method: FineTuningMethod
+    base_model_id: str
+    base_model_digest: str
+    tokenizer_digest: str
+    f1_dataset_digest: str
+    adapter_sha256: str
+    f2_independent_eval_digest: str
+    f6_assurance_verdict: AssuranceGateStatus
+    external_replication_count: int
+    ood_metrics: Mapping[str, float] = field(default_factory=dict)
+    eval_contamination_rate_pct: float = 0.0
+    f6_decision_digest: str | None = None
+    global_agi_validated: bool = False
+    promotion_gate_version: str = FINETUNING_PROMOTION_GATE_VERSION
+
+    def canonical_payload(self) -> dict[str, Any]:
+        verdict_val = (
+            self.f6_assurance_verdict.value
+            if isinstance(self.f6_assurance_verdict, AssuranceGateStatus)
+            else str(self.f6_assurance_verdict)
+        )
+        method_val = (
+            self.method.value if isinstance(self.method, FineTuningMethod) else str(self.method)
+        )
+        return {
+            "adapter_sha256": str(self.adapter_sha256).strip().lower(),
+            "base_model_digest": str(self.base_model_digest).strip().lower(),
+            "base_model_id": str(self.base_model_id).strip(),
+            "eval_contamination_rate_pct": (
+                normalize_canonical_float(
+                    round(float(self.eval_contamination_rate_pct), 6),
+                    field_name="eval_contamination_rate_pct",
+                )
+                if not isinstance(self.eval_contamination_rate_pct, bool)
+                and isinstance(self.eval_contamination_rate_pct, (int, float))
+                and math.isfinite(float(self.eval_contamination_rate_pct))
+                else -1.0
+            ),
+            "external_replication_count": self.external_replication_count,
+            "f1_dataset_digest": str(self.f1_dataset_digest).strip().lower(),
+            "f2_independent_eval_digest": str(self.f2_independent_eval_digest).strip().lower(),
+            "f6_assurance_verdict": verdict_val,
+            "f6_decision_digest": (
+                self.f6_decision_digest.strip().lower()
+                if isinstance(self.f6_decision_digest, str)
+                else None
+            ),
+            "global_agi_validated": bool(self.global_agi_validated),
+            "method": method_val,
+            "ood_metrics": _normalize_metrics_map(self.ood_metrics),
+            "promotion_gate_version": self.promotion_gate_version,
+            "tokenizer_digest": str(self.tokenizer_digest).strip().lower(),
+        }
+
+    def compute_digest(self) -> str:
+        return _sha256_domain(FINETUNING_PROMOTION_BUNDLE_DOMAIN, self.canonical_payload())
+
+    def to_registry_payload(self) -> dict[str, Any]:
+        payload = self.canonical_payload()
+        payload["bundle_digest"] = self.compute_digest()
+        return payload
+
+
+def verify_finetuning_promotion_eligibility(
+    bundle: FineTuningPromotionBundle,
+    *,
+    expected_base_model_digest: str | None = None,
+    expected_tokenizer_digest: str | None = None,
+    expected_adapter_sha256: str | None = None,
+    f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
+    adapter_artifact: FineTuningAdapterArtifact | None = None,
+    f2_verdict: BatteryVerdict | None = None,
+    f6_decision: ValidationGateDecision | None = None,
+    requested_global_agi_claim: bool = False,
+    min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
+    now: int | None = None,
+) -> PretrainingPromotionDecision:
+    """Verifica em modo fail-closed a elegibilidade de promoção de adaptador SFT/QLoRA/DPO."""
+    effective_now = int(time.time()) if now is None else now
+    if (
+        isinstance(min_external_replications, bool)
+        or not isinstance(min_external_replications, int)
+        or min_external_replications < 1
+    ):
+        min_external_replications = DEFAULT_MIN_BLIND_REPLICATIONS
+
+    def _make_decision(
+        *,
+        eligible: bool,
+        status: AssuranceGateStatus,
+        bundle_digest: str,
+        adapter_hex: str,
+        replication_count: int,
+        reasons: Sequence[str],
+    ) -> PretrainingPromotionDecision:
+        dedup_reasons = tuple(dict.fromkeys(reasons))
+        payload = {
+            "adapter_sha256": adapter_hex,
+            "bundle_digest": bundle_digest,
+            "eligible": eligible,
+            "evaluated_at": effective_now,
+            "external_replication_count": replication_count,
+            "gate_version": FINETUNING_PROMOTION_GATE_VERSION,
+            "global_agi_validated": False,
+            "reasons": list(dedup_reasons),
+            "status": status.value,
+        }
+        return PretrainingPromotionDecision(
+            eligible=eligible,
+            status=status,
+            global_agi_validated=False,
+            bundle_digest=bundle_digest,
+            weights_sha256=adapter_hex,
+            external_replication_count=replication_count,
+            reasons=dedup_reasons,
+            decision_digest=_sha256_domain(FINETUNING_PROMOTION_DECISION_DOMAIN, payload),
+            evaluated_at=effective_now,
+            gate_version=FINETUNING_PROMOTION_GATE_VERSION,
+        )
+
+    if not isinstance(bundle, FineTuningPromotionBundle):
+        return _make_decision(
+            eligible=False,
+            status=AssuranceGateStatus.FAILED,
+            bundle_digest="0" * 64,
+            adapter_hex="0" * 64,
+            replication_count=0,
+            reasons=("invalid_finetuning_promotion_bundle",),
+        )
+
+    reasons: list[str] = []
+    bundle_digest = bundle.compute_digest()
+
+    if not isinstance(bundle.method, FineTuningMethod):
+        reasons.append("invalid_finetuning_method")
+
+    if not isinstance(bundle.base_model_id, str) or not bundle.base_model_id.strip():
+        reasons.append("missing_base_model_id")
+
+    base_digest = _normalize_sha256_hex(bundle.base_model_digest)
+    if base_digest is None:
+        reasons.append("invalid_or_missing_base_model_digest")
+
+    tokenizer_digest = _normalize_sha256_hex(bundle.tokenizer_digest)
+    if tokenizer_digest is None:
+        reasons.append("invalid_or_missing_tokenizer_digest")
+
+    f1_dataset_digest = _normalize_sha256_hex(bundle.f1_dataset_digest)
+    if f1_dataset_digest is None:
+        reasons.append("invalid_or_missing_f1_dataset_digest")
+
+    adapter_hex = _normalize_sha256_hex(bundle.adapter_sha256)
+    if adapter_hex is None:
+        reasons.append("invalid_or_missing_adapter_weights_sha256")
+
+    f2_digest = _normalize_sha256_hex(bundle.f2_independent_eval_digest)
+    if f2_digest is None:
+        reasons.append("missing_or_invalid_f2_independent_eval_digest")
+
+    f6_approved = bundle.f6_assurance_verdict is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    if not f6_approved:
+        reasons.append("missing_ood_f6_evidence")
+        reasons.append("f6_assurance_verdict_not_approved")
+
+    if (
+        isinstance(bundle.external_replication_count, bool)
+        or not isinstance(bundle.external_replication_count, int)
+        or bundle.external_replication_count < 0
+    ):
+        replication_count = 0
+        reasons.append("invalid_external_replication_count")
+    else:
+        replication_count = bundle.external_replication_count
+        if replication_count < min_external_replications:
+            reasons.append("insufficient_external_replications")
+
+    # Contaminação > 0% bloqueia promoção fail-closed
+    raw_contam = bundle.eval_contamination_rate_pct
+    if (
+        isinstance(raw_contam, bool)
+        or not isinstance(raw_contam, (int, float))
+        or not math.isfinite(float(raw_contam))
+        or float(raw_contam) < 0.0
+    ):
+        reasons.append("invalid_eval_contamination_rate_pct")
+    elif float(raw_contam) > 0.0:
+        reasons.append("finetuning_eval_contamination_detected")
+
+    # Evidência OOD F6 obrigatória (proíbe promoção apenas por cross-entropy loss)
+    if not isinstance(bundle.ood_metrics, Mapping) or not bundle.ood_metrics:
+        reasons.append("missing_ood_f6_evidence")
+    else:
+        metric_keys: set[str] = set()
+        valid_ood_score = False
+        for raw_key, raw_val in bundle.ood_metrics.items():
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                reasons.append("invalid_ood_metrics")
+                continue
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(float(raw_val))
+            ):
+                reasons.append("invalid_ood_metrics")
+                continue
+            key_lower = raw_key.strip().lower()
+            metric_keys.add(key_lower)
+            if key_lower == "ood_score" and 0.0 <= float(raw_val) <= 1.0:
+                valid_ood_score = True
+        if metric_keys and metric_keys.issubset(PRETRAINING_ONLY_METRIC_KEYS):
+            reasons.append("pretraining_only_metrics_rejected")
+            reasons.append("missing_ood_f6_evidence")
+        elif not valid_ood_score:
+            reasons.append("missing_ood_f6_evidence")
+
+    if bundle.global_agi_validated or requested_global_agi_claim:
+        reasons.append("global_agi_validated_locked_false")
+
+    # Verificações cruzadas contra o pin base e artefatos
+    if expected_base_model_digest is not None:
+        norm_expected_base = _normalize_sha256_hex(expected_base_model_digest)
+        if norm_expected_base is None or base_digest is None:
+            reasons.append("base_model_digest_mismatch")
+        elif not hmac.compare_digest(norm_expected_base, base_digest):
+            reasons.append("base_model_digest_mismatch")
+
+    if expected_tokenizer_digest is not None:
+        norm_expected_tok = _normalize_sha256_hex(expected_tokenizer_digest)
+        if norm_expected_tok is None or tokenizer_digest is None:
+            reasons.append("tokenizer_digest_mismatch")
+        elif not hmac.compare_digest(norm_expected_tok, tokenizer_digest):
+            reasons.append("tokenizer_digest_mismatch")
+
+    if expected_adapter_sha256 is not None:
+        norm_expected_adapter = _normalize_sha256_hex(expected_adapter_sha256)
+        if norm_expected_adapter is None or adapter_hex is None:
+            reasons.append("adapter_weights_sha256_mismatch")
+        elif not hmac.compare_digest(norm_expected_adapter, adapter_hex):
+            reasons.append("adapter_weights_sha256_mismatch")
+
+    if f1_finetune_dataset_manifest is not None:
+        if not isinstance(f1_finetune_dataset_manifest, FineTuningDatasetManifestF1):
+            reasons.append("invalid_f1_finetune_dataset_manifest")
+        else:
+            try:
+                manifest_digest = f1_finetune_dataset_manifest.canonical_digest()
+            except ExperimentContractError as exc:
+                reasons.append(exc.reason or "invalid_f1_finetune_dataset_manifest")
+            else:
+                if f1_dataset_digest is None or not hmac.compare_digest(
+                    manifest_digest, f1_dataset_digest
+                ):
+                    reasons.append("f1_dataset_digest_mismatch")
+                manifest_tok = _normalize_sha256_hex(f1_finetune_dataset_manifest.tokenizer_digest)
+                if (
+                    manifest_tok is None
+                    or tokenizer_digest is None
+                    or not hmac.compare_digest(manifest_tok, tokenizer_digest)
+                ):
+                    reasons.append("tokenizer_digest_mismatch")
+                if f1_finetune_dataset_manifest.method != bundle.method:
+                    reasons.append("finetuning_method_mismatch")
+
+    if adapter_artifact is not None:
+        if not isinstance(adapter_artifact, FineTuningAdapterArtifact):
+            reasons.append("invalid_finetuning_adapter_artifact")
+        else:
+            try:
+                adapter_artifact.to_canonical_dict()
+            except ExperimentContractError as exc:
+                reasons.append(exc.reason or "invalid_finetuning_adapter_artifact")
+            else:
+                art_base = _normalize_sha256_hex(adapter_artifact.base_model_digest)
+                if (
+                    art_base is None
+                    or base_digest is None
+                    or not hmac.compare_digest(art_base, base_digest)
+                ):
+                    reasons.append("base_model_digest_mismatch")
+                art_tok = _normalize_sha256_hex(adapter_artifact.tokenizer_digest)
+                if (
+                    art_tok is None
+                    or tokenizer_digest is None
+                    or not hmac.compare_digest(art_tok, tokenizer_digest)
+                ):
+                    reasons.append("tokenizer_digest_mismatch")
+                art_f1 = _normalize_sha256_hex(adapter_artifact.f1_dataset_digest)
+                if (
+                    art_f1 is None
+                    or f1_dataset_digest is None
+                    or not hmac.compare_digest(art_f1, f1_dataset_digest)
+                ):
+                    reasons.append("f1_dataset_digest_mismatch")
+                art_sha = _normalize_sha256_hex(adapter_artifact.adapter_sha256)
+                if (
+                    art_sha is None
+                    or adapter_hex is None
+                    or not hmac.compare_digest(art_sha, adapter_hex)
+                ):
+                    reasons.append("adapter_weights_sha256_mismatch")
+                if adapter_artifact.method != bundle.method:
+                    reasons.append("finetuning_method_mismatch")
+
+    if f2_verdict is not None:
+        if not isinstance(f2_verdict, BatteryVerdict):
+            reasons.append("invalid_f2_verdict")
+        else:
+            if f2_verdict.status is not ProtocolVerdictStatus.PASSED:
+                reasons.append("f2_verdict_not_passed")
+            if (
+                not f2_verdict.contamination_audit.clean
+                or not f2_verdict.contamination_audit.disjoint_splits
+                or f2_verdict.contamination_audit.violations
+            ):
+                reasons.append("f2_verdict_contaminated")
+            if not verify_exact_digest(
+                f2_verdict.measurement.digest(),
+                f2_digest,
+                field_name="f2_independent_eval_digest",
+            ).passed:
+                reasons.append("f2_independent_eval_digest_mismatch")
+
+    if f6_decision is not None:
+        if not isinstance(f6_decision, ValidationGateDecision):
+            reasons.append("invalid_f6_decision")
+        else:
+            if (
+                f6_decision.status is not AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+                or not f6_decision.protocol_assurance_passed
+            ):
+                reasons.append("f6_decision_not_approved")
+            if f6_decision.global_agi_validated:
+                reasons.append("f6_decision_invalid_global_agi_claim")
+            if len(f6_decision.verified_blind_replications) < min_external_replications:
+                reasons.append("f6_decision_insufficient_blind_replications")
+            if (
+                bundle.f6_decision_digest is not None
+                and not verify_exact_digest(
+                    f6_decision.decision_digest,
+                    bundle.f6_decision_digest,
+                    field_name="f6_decision_digest",
+                ).passed
+            ):
+                reasons.append("f6_decision_digest_mismatch")
+
+    if reasons:
+        only_replication_missing = set(reasons) == {"insufficient_external_replications"}
+        return _make_decision(
+            eligible=False,
+            status=(
+                AssuranceGateStatus.NOT_DEMONSTRATED
+                if only_replication_missing
+                else AssuranceGateStatus.FAILED
+            ),
+            bundle_digest=bundle_digest,
+            adapter_hex=adapter_hex or ("0" * 64),
+            replication_count=replication_count,
+            reasons=reasons,
+        )
+
+    return _make_decision(
+        eligible=True,
+        status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        bundle_digest=bundle_digest,
+        adapter_hex=adapter_hex or ("0" * 64),
+        replication_count=replication_count,
+        reasons=("finetuning_promotion_eligible_in_protocol_scope_global_agi_false",),
+    )

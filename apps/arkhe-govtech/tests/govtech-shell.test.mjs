@@ -12,6 +12,8 @@ import {
   GOVTECH_TABS,
   buildGovTechQueryUrl,
   buildGovTechUrl,
+  filterGovEvidenceEvents,
+  formatGovEvidenceCsv,
   parseGovTechQueryState,
   parseGovTechTab,
   readGovSigningPem,
@@ -559,6 +561,164 @@ test('test_govtech_forms_reset_file_inputs_and_clear_stale_state_on_error', asyn
   assert.ok(
     policyClearErrorMatch.index > policySubmitIdx && policyClearErrorMatch.index < policyCallSubmitIdx,
     "GovPolicy deve executar setError('') após e.preventDefault() e antes de submit()",
+  );
+});
+
+test('test_govtech_evidence_filters_csv_sanitization_and_copy_code_consumer', () => {
+  const sampleEvents = [
+    {
+      seq: 1,
+      hash: 'aabbcc0011223344',
+      event: {
+        at: '2026-04-10T12:00:00Z',
+        action: 'created',
+        actor: 'Ana Silva',
+        caseId: 'case-merenda-01',
+        status: 'draft',
+      },
+    },
+    {
+      seq: 2,
+      hash: 'ddeeff5566778899',
+      event: {
+        at: '2026-04-10T12:05:00Z',
+        action: 'approve',
+        actor: 'Carlos "Auditor", SEMED',
+        caseId: 'case-merenda-01',
+        status: 'authorized',
+      },
+    },
+    {
+      seq: 3,
+      hash: '9988776655443322',
+      event: {
+        at: '2026-04-10T12:10:00Z',
+        action: 'policy-updated',
+        actor: '=CMD|" /C calc"!A0',
+        caseId: '',
+      },
+    },
+  ];
+
+  // Sem filtros retorna todos os eventos
+  assert.equal(filterGovEvidenceEvents(sampleEvents).length, 3);
+  assert.equal(
+    filterGovEvidenceEvents(sampleEvents, { q: '   ', action: DEFAULT_GOVTECH_FILTER_ALL }).length,
+    3,
+  );
+
+  // Busca case-insensitive em ator, ação, hash e caseId
+  assert.deepEqual(
+    filterGovEvidenceEvents(sampleEvents, { q: 'ANA SILVA' }).map(e => e.seq),
+    [1],
+  );
+  assert.deepEqual(
+    filterGovEvidenceEvents(sampleEvents, { q: 'POLICY-UPDATED' }).map(e => e.seq),
+    [3],
+  );
+  assert.deepEqual(
+    filterGovEvidenceEvents(sampleEvents, { q: 'DDEEFF5566' }).map(e => e.seq),
+    [2],
+  );
+  assert.deepEqual(
+    filterGovEvidenceEvents(sampleEvents, { q: 'CASE-MERENDA-01' }).map(e => e.seq),
+    [1, 2],
+  );
+
+  // Filtro por ação isolado e combinado com texto
+  assert.deepEqual(
+    filterGovEvidenceEvents(sampleEvents, { action: 'approve' }).map(e => e.seq),
+    [2],
+  );
+  assert.deepEqual(
+    filterGovEvidenceEvents(sampleEvents, { q: 'merenda', action: 'created' }).map(e => e.seq),
+    [1],
+  );
+  assert.deepEqual(
+    filterGovEvidenceEvents(sampleEvents, { q: 'inexistente', action: 'created' }),
+    [],
+  );
+
+  // Formatação CSV: cabeçalho, escape RFC 4180 e neutralização contra CSV formula injection (=, +, -, @)
+  const injectionEvents = [
+    ...sampleEvents,
+    {
+      seq: 4,
+      hash: '+1+1',
+      event: {
+        at: '2026-04-10T12:15:00Z',
+        action: '-2+3',
+        actor: '@SUM(A1:A2)',
+        caseId: '  =HYPERLINK("https://evil.test","clique")',
+        status: 'rejected',
+      },
+    },
+  ];
+  const csv = formatGovEvidenceCsv(injectionEvents);
+  const lines = csv.split('\n');
+  assert.equal(lines[0], 'seq,at,action,actor,caseId,status,hash');
+  assert.equal(lines.length, 5);
+  assert.equal(
+    lines[1],
+    '1,2026-04-10T12:00:00Z,created,Ana Silva,case-merenda-01,draft,aabbcc0011223344',
+  );
+  assert.equal(
+    lines[2],
+    '2,2026-04-10T12:05:00Z,approve,"Carlos ""Auditor"", SEMED",case-merenda-01,authorized,ddeeff5566778899',
+  );
+  assert.equal(
+    lines[3],
+    '3,2026-04-10T12:10:00Z,policy-updated,"\'=CMD|"" /C calc""!A0",,,9988776655443322',
+  );
+  assert.equal(
+    lines[4],
+    '4,2026-04-10T12:15:00Z,\'-2+3,\'@SUM(A1:A2),"\'  =HYPERLINK(""https://evil.test"",""clique"")",rejected,\'+1+1',
+  );
+
+  // Verificação de consumidor na aba evidence de components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const evidenceStart = appSrc.indexOf("tab === 'evidence'");
+  const connectorsStart = appSrc.indexOf("tab === 'connectors'");
+  assert.ok(
+    evidenceStart !== -1 && connectorsStart > evidenceStart,
+    "Aba 'evidence' deve existir antes de 'connectors' em components/govtech-app.tsx",
+  );
+  const evidenceTabSrc = appSrc.slice(evidenceStart, connectorsStart);
+
+  assert.match(
+    appSrc,
+    /filterGovEvidenceEvents\(/,
+    'components/govtech-app.tsx deve chamar filterGovEvidenceEvents',
+  );
+  assert.match(
+    appSrc,
+    /formatGovEvidenceCsv\(/,
+    'components/govtech-app.tsx deve chamar formatGovEvidenceCsv',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /Exportar CSV/,
+    'Aba evidence deve expor botão Exportar CSV',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /<GovCopyCode[^>]*value=\{e\.hash\}/,
+    'Aba evidence deve usar GovCopyCode para copiar e.hash',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /<GovCopyCode[^>]*value=\{j\.operationId\}/,
+    'Aba evidence deve usar GovCopyCode para copiar j.operationId',
+  );
+  assert.doesNotMatch(
+    evidenceTabSrc,
+    /<code>\{e\.hash\}<\/code>/,
+    'Aba evidence não deve manter <code>{e.hash}</code> plano',
+  );
+  assert.doesNotMatch(
+    evidenceTabSrc,
+    /<code>\{j\.operationId\}<\/code>/,
+    'Aba evidence não deve manter <code>{j.operationId}</code> plano',
   );
 });
 

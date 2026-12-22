@@ -10,6 +10,7 @@ import hmac
 import importlib
 import json
 import re
+import struct
 import time
 import uuid
 from collections import deque
@@ -37,9 +38,14 @@ from .contracts import (
     CitationProofContract,
     CitationVerificationResult,
     CitationVerifierProtocol,
+    ContainmentLevel,
     EvidenceChunk,
+    ExecutionState,
+    GroundedDocumentResult,
+    GroundedRegion,
     JobStatus,
     QueueUnavailableError,
+    ReceiptEpochHeader,
     ServingBackend,
     ServingGatewayError,
     ServingStreamRequest,
@@ -47,9 +53,15 @@ from .contracts import (
     StreamEventType,
     StreamingSttAdapter,
     StreamingTtsAdapter,
+    SyntheticProvenanceTag,
     TranscriptChunk,
+    TtsAntiDeepfakeRejectedError,
     TtsAudioChunk,
+    TtsVoicePolicy,
     UpstreamServingError,
+    VisionExtractRequest,
+    VisionExtractResponse,
+    VisionPayloadError,
     VoiceClientFrame,
     VoiceEventType,
     VoiceSessionConfig,
@@ -58,6 +70,8 @@ from .contracts import (
 )
 
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
+_VISION_EXTRACT_DOMAIN_V1 = b"AKG:VISION:EXTRACT:v1\0"
+_VISION_SIGN_DOMAIN_V1 = b"AKG:VISION:SIGN:v1\0"
 _NEGATION_TOKENS = frozenset(
     {
         "not",
@@ -547,11 +561,17 @@ class GatewayConfig:
     celery_task_name: str = "arkhe_serving_gateway.run_inference_job"
     default_quantization: str | None = None
     default_max_context_tokens: int = 4096
+    max_vision_payload_bytes: int = 4 * 1024 * 1024
+    max_vision_width: int = 4096
+    max_vision_height: int = 4096
+    max_vision_pixels: int = 16_777_216
+    vision_signing_key: bytes | None = None
     max_barge_in_cancel_ms: float = 150.0
     max_audio_frame_bytes: int = 65_536
     whisper_base_url: str | None = None
     piper_base_url: str | None = None
     egress_dlp_policy: EgressDlpPolicy = field(default_factory=EgressDlpPolicy)
+    tts_voice_policy: TtsVoicePolicy = field(default_factory=TtsVoicePolicy)
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
@@ -612,6 +632,250 @@ def _compute_ask_proof_digest(
         return digest
 
     return str(domain_blake3_hex(_ASK_PROOF_DOMAIN_V2, bytes(buf)))
+
+
+def _parse_png_dimensions(raw: bytes) -> tuple[int, int]:
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
+        raise VisionPayloadError(
+            "invalid_image_header",
+            "Cabeçalho PNG inválido ou corrompido para o MIME declarado image/png.",
+            http_status=422,
+        )
+    width, height = struct.unpack(">II", raw[16:24])
+    return int(width), int(height)
+
+
+def _parse_jpeg_dimensions(raw: bytes) -> tuple[int, int]:
+    if len(raw) < 4 or raw[:2] != b"\xff\xd8":
+        raise VisionPayloadError(
+            "invalid_image_header",
+            "Cabeçalho JPEG inválido ou corrompido para o MIME declarado image/jpeg.",
+            http_status=422,
+        )
+    sof_markers = {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+    }
+    offset = 2
+    size = len(raw)
+    while offset < size:
+        if raw[offset] != 0xFF:
+            break
+        while offset < size and raw[offset] == 0xFF:
+            offset += 1
+        if offset >= size:
+            break
+        marker = raw[offset]
+        offset += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if offset + 2 > size:
+            break
+        seg_len = struct.unpack(">H", raw[offset : offset + 2])[0]
+        if seg_len < 2 or offset + seg_len > size:
+            break
+        if marker in sof_markers:
+            if offset + 7 > size:
+                break
+            height, width = struct.unpack(">HH", raw[offset + 3 : offset + 7])
+            return int(width), int(height)
+        offset += seg_len
+    raise VisionPayloadError(
+        "invalid_image_header",
+        "Marcador SOF de resolução ausente ou inválido na imagem JPEG.",
+        http_status=422,
+    )
+
+
+def _parse_webp_dimensions(raw: bytes) -> tuple[int, int]:
+    if len(raw) < 30 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        raise VisionPayloadError(
+            "invalid_image_header",
+            "Cabeçalho WebP inválido ou corrompido para o MIME declarado image/webp.",
+            http_status=422,
+        )
+    chunk_tag = raw[12:16]
+    if chunk_tag == b"VP8X":
+        width = 1 + int.from_bytes(raw[24:27], "little")
+        height = 1 + int.from_bytes(raw[27:30], "little")
+        return width, height
+    if chunk_tag == b"VP8L" and len(raw) >= 25 and raw[20] == 0x2F:
+        bits = int.from_bytes(raw[21:25], "little")
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+        return width, height
+    if chunk_tag == b"VP8 " and len(raw) >= 30 and raw[23:26] == b"\x9d\x01\x2a":
+        width = struct.unpack("<H", raw[26:28])[0] & 0x3FFF
+        height = struct.unpack("<H", raw[28:30])[0] & 0x3FFF
+        return int(width), int(height)
+    raise VisionPayloadError(
+        "invalid_image_header",
+        "Chunk de resolução WebP não suportado ou corrompido.",
+        http_status=422,
+    )
+
+
+def _decode_and_validate_vision_payload(
+    payload: VisionExtractRequest,
+    config: GatewayConfig,
+) -> tuple[bytes, str, int, int, str]:
+    """Decodifica Base64 e valida bytes, cabeçalho MIME, resolução e SHA-256 em modo fail-closed."""
+    cleaned_b64 = "".join(payload.image_base64.split())
+    if not cleaned_b64:
+        raise VisionPayloadError(
+            "empty_image_payload",
+            "Payload Base64 da imagem não pode ser vazio.",
+            http_status=422,
+        )
+
+    max_b64_chars = ((config.max_vision_payload_bytes + 2) // 3) * 4
+    if len(cleaned_b64) > max_b64_chars:
+        raise VisionPayloadError(
+            "payload_too_large",
+            (
+                f"Payload de imagem excede o limite máximo permitido de "
+                f"{config.max_vision_payload_bytes} bytes."
+            ),
+            http_status=413,
+        )
+
+    try:
+        raw = base64.b64decode(cleaned_b64, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise VisionPayloadError(
+            "invalid_base64",
+            f"Payload de imagem Base64 inválido: {exc}",
+            http_status=422,
+        ) from exc
+
+    if not raw:
+        raise VisionPayloadError(
+            "empty_image_payload",
+            "Imagem decodificada não pode ter 0 bytes.",
+            http_status=422,
+        )
+    if len(raw) > config.max_vision_payload_bytes:
+        raise VisionPayloadError(
+            "payload_too_large",
+            (
+                f"Imagem decodificada ({len(raw)} bytes) excede o limite de "
+                f"{config.max_vision_payload_bytes} bytes."
+            ),
+            http_status=413,
+        )
+
+    if payload.mime_type == "image/png":
+        width, height = _parse_png_dimensions(raw)
+    elif payload.mime_type == "image/jpeg":
+        width, height = _parse_jpeg_dimensions(raw)
+    elif payload.mime_type == "image/webp":
+        width, height = _parse_webp_dimensions(raw)
+    else:
+        raise VisionPayloadError(
+            "unsupported_mime_type",
+            f"Tipo MIME não suportado: {payload.mime_type!r}.",
+            http_status=422,
+        )
+
+    if width <= 0 or height <= 0:
+        raise VisionPayloadError(
+            "invalid_resolution",
+            f"Resolução inválida detectada no cabeçalho da imagem: {width}x{height}.",
+            http_status=422,
+        )
+    if (
+        width > config.max_vision_width
+        or height > config.max_vision_height
+        or (width * height) > config.max_vision_pixels
+    ):
+        raise VisionPayloadError(
+            "resolution_exceeded",
+            (
+                f"Resolução {width}x{height} excede o limite permitido "
+                f"({config.max_vision_width}x{config.max_vision_height}, "
+                f"máx {config.max_vision_pixels} pixels)."
+            ),
+            http_status=422,
+        )
+
+    image_sha256 = hashlib.sha256(raw).hexdigest()
+    if payload.expected_image_sha256 is not None and not hmac.compare_digest(
+        image_sha256, payload.expected_image_sha256
+    ):
+        raise VisionPayloadError(
+            "image_sha256_mismatch",
+            "Digest SHA-256 calculado dos bytes da imagem diverge de expected_image_sha256.",
+            http_status=422,
+        )
+
+    return raw, cleaned_b64, width, height, image_sha256
+
+
+def _seal_vision_result(
+    *,
+    tenant_id: str,
+    model: str,
+    backend: ServingBackend,
+    mime_type: str,
+    image_sha256: str,
+    width: int,
+    height: int,
+    extracted_text: str,
+    regions: list[GroundedRegion],
+    signing_key: bytes | None,
+) -> tuple[str, str, str]:
+    """Calcula `record_digest` e assinatura criptográfica vinculados ao `image_sha256`."""
+    buf = bytearray()
+
+    def _push(raw_bytes: bytes) -> None:
+        buf.extend(len(raw_bytes).to_bytes(8, "big"))
+        buf.extend(raw_bytes)
+
+    _push(tenant_id.encode("utf-8"))
+    _push(model.encode("utf-8"))
+    _push(backend.value.encode("utf-8"))
+    _push(mime_type.encode("utf-8"))
+    _push(image_sha256.encode("ascii"))
+    _push(f"{width}x{height}".encode("ascii"))
+    _push(extracted_text.encode("utf-8"))
+    for region in regions:
+        _push(region.region_id.encode("utf-8"))
+        _push(region.label.encode("utf-8"))
+        _push(region.text.encode("utf-8"))
+        _push(
+            f"{region.bbox[0]:.6f},{region.bbox[1]:.6f},{region.bbox[2]:.6f},{region.bbox[3]:.6f}".encode(
+                "ascii"
+            )
+        )
+        _push(f"{region.confidence:.6f}".encode("ascii"))
+        _push(region.image_sha256.encode("ascii"))
+
+    try:
+        arkhe_native = importlib.import_module("arkhe_native")
+        record_digest = str(arkhe_native.domain_blake3_hex(_VISION_EXTRACT_DOMAIN_V1, bytes(buf)))
+    except (ImportError, AttributeError):
+        record_digest = hashlib.blake2b(
+            _VISION_EXTRACT_DOMAIN_V1 + bytes(buf), digest_size=32
+        ).hexdigest()
+
+    if signing_key:
+        sig_input = (
+            _VISION_SIGN_DOMAIN_V1 + image_sha256.encode("ascii") + record_digest.encode("ascii")
+        )
+        signature = hmac.new(signing_key, sig_input, hashlib.sha256).hexdigest()
+        return record_digest, signature, "hmac-sha256"
+    return record_digest, record_digest, "blake3-domain-v1"
 
 
 class ArkheAskCitationVerifier:
@@ -976,6 +1240,192 @@ class UpstreamInferenceProxy:
             if chunk.get("done") is True:
                 break
 
+    async def extract_vision(
+        self,
+        request: VisionExtractRequest,
+        *,
+        image_base64: str,
+        image_sha256: str,
+    ) -> tuple[str, list[GroundedRegion]]:
+        """Invoca backend VLM/OCR (vLLM ou Ollama vision) e ancora regiões ao `image_sha256`."""
+        close_client = self._client is None
+        client = self._client or httpx.AsyncClient(timeout=request.timeout_seconds)
+        try:
+            if request.backend is ServingBackend.VLLM:
+                url = f"{self._vllm_base_url}/v1/chat/completions"
+                payload: dict[str, Any] = {
+                    "model": request.model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": request.prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:{request.mime_type};base64,{image_base64}"
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                    "stream": False,
+                    "max_tokens": request.max_tokens,
+                    "temperature": request.temperature,
+                }
+            else:
+                url = f"{self._ollama_base_url}/api/chat"
+                payload = {
+                    "model": request.model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": request.prompt,
+                            "images": [image_base64],
+                        }
+                    ],
+                    "stream": False,
+                    "options": {
+                        "num_predict": request.max_tokens,
+                        "temperature": request.temperature,
+                    },
+                }
+
+            try:
+                response = await client.post(url, json=payload, timeout=request.timeout_seconds)
+            except (httpx.HTTPError, TimeoutError) as exc:
+                raise UpstreamServingError(
+                    f"{request.backend.value}_vision_unavailable",
+                    f"Runtime VLM/OCR {request.backend.value} indisponível: {exc}",
+                ) from exc
+
+            if response.status_code != 200:
+                raise UpstreamServingError(
+                    f"{request.backend.value}_vision_upstream_error",
+                    f"Runtime VLM/OCR {request.backend.value} retornou HTTP {response.status_code}.",
+                )
+
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise UpstreamServingError(
+                    f"{request.backend.value}_vision_malformed_response",
+                    f"Resposta JSON malformada do backend VLM/OCR: {exc}",
+                ) from exc
+
+            content = self._extract_vision_message_content(request.backend, body)
+            return self._parse_grounded_regions(content, image_sha256=image_sha256)
+        finally:
+            if close_client:
+                await client.aclose()
+
+    @staticmethod
+    def _extract_vision_message_content(backend: ServingBackend, body: Any) -> str:
+        if not isinstance(body, dict):
+            raise UpstreamServingError(
+                f"{backend.value}_vision_malformed_response",
+                "Payload de resposta do backend VLM/OCR não é um objeto JSON.",
+            )
+        if backend is ServingBackend.VLLM:
+            choices = body.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise UpstreamServingError(
+                    "vllm_vision_empty_response",
+                    "Backend vLLM vision retornou lista 'choices' vazia.",
+                )
+            message = choices[0].get("message") or {}
+            content = message.get("content") if isinstance(message, dict) else None
+            if content is None:
+                content = choices[0].get("text")
+        else:
+            message = body.get("message") or {}
+            content = message.get("content") if isinstance(message, dict) else None
+            if content is None:
+                content = body.get("response")
+
+        if not isinstance(content, str) or not content.strip():
+            raise UpstreamServingError(
+                f"{backend.value}_vision_empty_response",
+                f"Backend VLM/OCR {backend.value} retornou conteúdo textual vazio.",
+            )
+        return content.strip()
+
+    @staticmethod
+    def _parse_grounded_regions(
+        content: str,
+        *,
+        image_sha256: str,
+    ) -> tuple[str, list[GroundedRegion]]:
+        cleaned = content.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if len(lines) >= 3 and lines[-1].strip() == "```":
+                cleaned = "\n".join(lines[1:-1]).strip()
+
+        parsed: Any = None
+        if cleaned.startswith("{"):
+            try:
+                parsed = json.loads(cleaned)
+            except ValueError:
+                parsed = None
+
+        if isinstance(parsed, dict) and "regions" in parsed:
+            raw_regions = parsed.get("regions")
+            if not isinstance(raw_regions, list) or not raw_regions:
+                raise UpstreamServingError(
+                    "vision_ungrounded_response",
+                    "Backend VLM/OCR retornou 'regions' vazio; resposta sem ancoragem recusada.",
+                )
+            regions: list[GroundedRegion] = []
+            for idx, item in enumerate(raw_regions):
+                if not isinstance(item, dict):
+                    raise UpstreamServingError(
+                        "vision_malformed_region",
+                        f"Região #{idx} retornada pelo VLM/OCR não é um objeto válido.",
+                    )
+                raw_bbox = item.get("bbox")
+                if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+                    raise UpstreamServingError(
+                        "vision_malformed_region",
+                        f"Região #{idx} sem bbox de 4 coordenadas normalizadas.",
+                    )
+                try:
+                    bbox_tuple = (
+                        float(raw_bbox[0]),
+                        float(raw_bbox[1]),
+                        float(raw_bbox[2]),
+                        float(raw_bbox[3]),
+                    )
+                    region = GroundedRegion(
+                        region_id=str(item.get("region_id") or f"region-{idx}"),
+                        label=str(item.get("label") or "text"),
+                        text=str(item.get("text") or "").strip(),
+                        bbox=bbox_tuple,
+                        confidence=float(item.get("confidence", 1.0)),
+                        image_sha256=image_sha256,
+                    )
+                except (TypeError, ValueError, ValidationError) as exc:
+                    raise UpstreamServingError(
+                        "vision_malformed_region",
+                        f"Região #{idx} inválida retornada pelo VLM/OCR: {exc}",
+                    ) from exc
+                regions.append(region)
+
+            extracted_text = str(parsed.get("extracted_text") or parsed.get("text") or "").strip()
+            if not extracted_text:
+                extracted_text = "\n".join(r.text for r in regions)
+            return extracted_text, regions
+
+        fallback_region = GroundedRegion(
+            region_id="region-0",
+            label="document",
+            text=cleaned,
+            bbox=(0.0, 0.0, 1.0, 1.0),
+            confidence=1.0,
+            image_sha256=image_sha256,
+        )
+        return cleaned, [fallback_region]
+
 
 class InMemoryJobQueue:
     """Fila assíncrona determinística em memória para desenvolvimento local e testes."""
@@ -1221,8 +1671,427 @@ class WhisperStreamingSttAdapter:
                 await client.aclose()
 
 
+class TtsAntiDeepfakeGate:
+    """Gate Ring 2 (G0-G6, R0) + Ring 0 (FS em H4, H5 <-> FS) anti-deepfake e proveniência C4/C2PA."""
+
+    _GATE_ORDER: tuple[str, ...] = ("G1", "G2", "G3", "G4", "G5", "G6")
+
+    def __init__(self, policy: TtsVoicePolicy | None = None) -> None:
+        self._policy = policy or TtsVoicePolicy()
+        self._h5_fs_states: dict[str, ExecutionState] = {}
+        self._v1_audit_log: list[dict[str, Any]] = []
+        self._containment_level: ContainmentLevel = ContainmentLevel.L0
+
+    @property
+    def policy(self) -> TtsVoicePolicy:
+        """Retorna a política GOV1 -> G3 ativa."""
+        return self._policy
+
+    @property
+    def containment_level(self) -> ContainmentLevel:
+        """Retorna o nível atual de contenção (L0/L1/L2/L4/L5)."""
+        return self._containment_level
+
+    @property
+    def v1_audit_log(self) -> list[dict[str, Any]]:
+        """Retorna cópia dos registros de auditoria V1 (TW1-TW5, vetos G3 e commits FS)."""
+        return list(self._v1_audit_log)
+
+    @property
+    def h5_fs_states(self) -> dict[str, ExecutionState]:
+        """Retorna cópia da tabela H5 <-> FS (in-flight/consumed/aborted)."""
+        return dict(self._h5_fs_states)
+
+    @staticmethod
+    def _candidate_digest(
+        *,
+        voice: str,
+        language: str,
+        consent_scope: str,
+        tenant_id: str,
+        turn_id: str,
+    ) -> str:
+        payload = json.dumps(
+            {
+                "stage": "G0",
+                "voice": voice.strip(),
+                "language": language.strip(),
+                "consent_scope": consent_scope.strip(),
+                "tenant_id": tenant_id.strip(),
+                "turn_id": turn_id.strip(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(b"ARKHE:TTS:G0:CANDIDATE:v7\0" + payload).hexdigest()
+
+    def _compute_gate_chain(
+        self,
+        *,
+        receipt_id: str,
+        candidate_digest: str,
+        policy: TtsVoicePolicy,
+    ) -> tuple[dict[str, str], str, str]:
+        base_context = (
+            f"{receipt_id}|{candidate_digest}|pe={policy.policy_epoch}|"
+            f"spe={policy.safety_plane_epoch}|v0={policy.v0_formal_anchor_digest}|"
+            f"mtace={policy.mtace_attestation_id}|gov2={policy.gov2_mandate_digest}"
+        )
+        chain: dict[str, str] = {}
+        prev_sig = "0" * 64
+        for gate_id in self._GATE_ORDER:
+            # G3 SafetyPlane assina com chave independente do restante da cadeia G1-G6.
+            key = (
+                policy.g3_signing_key.encode("utf-8")
+                if gate_id == "G3"
+                else policy.gate_signing_key.encode("utf-8")
+            )
+            msg = f"ARKHE:RING2:{gate_id}:v7|{base_context}|prev={prev_sig}".encode()
+            sig = hmac.new(key, msg, hashlib.sha256).hexdigest()
+            chain[gate_id] = sig
+            prev_sig = sig
+
+        g3_independent_sig = chain["G3"]
+        receipt_digest = hashlib.sha256(
+            f"ARKHE:R0:DIGEST:v7|{base_context}|g6={chain['G6']}|g3={g3_independent_sig}".encode()
+        ).hexdigest()
+        return chain, g3_independent_sig, receipt_digest
+
+    def _record_v1(self, event: str, **fields: Any) -> None:
+        self._v1_audit_log.append(
+            {
+                "event": event,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "policy_epoch": self._policy.policy_epoch,
+                "safety_plane_epoch": self._policy.safety_plane_epoch,
+                "containment_level": self._containment_level.value,
+                "tripwire_audit_targets": ("TW1", "TW2", "TW3", "TW4", "TW5"),
+                **fields,
+            }
+        )
+
+    def evaluate_candidate_act(
+        self,
+        *,
+        voice: str,
+        language: str,
+        consent_scope: str | None,
+        tenant_id: str,
+        turn_id: str,
+        requested_policy_epoch: int | None = None,
+        requested_safety_plane_epoch: int | None = None,
+    ) -> ReceiptEpochHeader:
+        """Trata síntese TTS como G0 Candidate Act (Non-Effective), aplicando GOV1 + G3 e emitindo R0."""
+        policy = self._policy
+
+        if (
+            requested_policy_epoch is not None and requested_policy_epoch != policy.policy_epoch
+        ) or (
+            requested_safety_plane_epoch is not None
+            and requested_safety_plane_epoch != policy.safety_plane_epoch
+        ):
+            self._containment_level = ContainmentLevel.L4
+            self._record_v1(
+                "tts_dual_epoch_mismatch",
+                voice=voice,
+                tenant_id=tenant_id,
+                turn_id=turn_id,
+                requested_policy_epoch=requested_policy_epoch,
+                requested_safety_plane_epoch=requested_safety_plane_epoch,
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_epoch_mismatch",
+                "FAIL_CLOSED: divergência dual-epoch (policy_epoch/safety_plane_epoch) na síntese TTS.",
+                containment_level=ContainmentLevel.L4,
+            )
+
+        if not policy.is_voice_allowed(voice):
+            self._containment_level = ContainmentLevel.L5
+            self._record_v1(
+                "g3_safety_plane_veto",
+                reason="tts_voice_not_allowed",
+                voice=voice,
+                consent_scope=consent_scope,
+                tenant_id=tenant_id,
+                turn_id=turn_id,
+                gov2_tripwires=("TW4", "TW5"),
+                severe_escalation="TW4/TW5 severe -> L5",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_voice_not_allowed",
+                f"FAIL_CLOSED: voz TTS '{voice}' rejeitada por GOV1 (fora de allowed_tts_voices).",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        if not policy.is_consent_scope_allowed(consent_scope):
+            self._containment_level = ContainmentLevel.L5
+            self._record_v1(
+                "g3_safety_plane_veto",
+                reason="tts_consent_scope_vetoed",
+                voice=voice,
+                consent_scope=consent_scope,
+                tenant_id=tenant_id,
+                turn_id=turn_id,
+                gov2_tripwires=("TW4", "TW5"),
+                severe_escalation="TW4/TW5 severe -> L5",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_consent_scope_vetoed",
+                "FAIL_CLOSED: consent_scope ausente ou vetado pelo G3 SafetyPlane.",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        assert consent_scope is not None
+        receipt_id = f"r0-tts-{uuid.uuid4().hex[:16]}"
+        cand_digest = self._candidate_digest(
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+        gate_sigs, g3_sig, receipt_digest = self._compute_gate_chain(
+            receipt_id=receipt_id,
+            candidate_digest=cand_digest,
+            policy=policy,
+        )
+        self._h5_fs_states[receipt_id] = ExecutionState.IN_FLIGHT
+        header = ReceiptEpochHeader(
+            receipt_id=receipt_id,
+            policy_epoch=policy.policy_epoch,
+            safety_plane_epoch=policy.safety_plane_epoch,
+            gate_signatures=gate_sigs,
+            g3_independent_signature=g3_sig,
+            h5_fs_state=ExecutionState.IN_FLIGHT,
+            h4_dual_tee_attestation=policy.mtace_attestation_id,
+            v0_formal_anchor_digest=policy.v0_formal_anchor_digest,
+            containment_level=self._containment_level,
+            receipt_digest=receipt_digest,
+        )
+        self._record_v1(
+            "r0_issued_in_flight",
+            receipt_id=receipt_id,
+            voice=voice,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+            h5_fs_state=ExecutionState.IN_FLIGHT.value,
+            receipt_digest=receipt_digest,
+        )
+        return header
+
+    def verify_and_consume_fs(
+        self,
+        receipt_header: ReceiptEpochHeader,
+        *,
+        voice: str,
+        language: str,
+        consent_scope: str,
+        tenant_id: str,
+        turn_id: str,
+    ) -> ReceiptEpochHeader:
+        """Verifica R0 no FS em dual-TEE H4 (dual-epoch + G1-G6 + G3 independente) e consome in-flight -> consumed."""
+        policy = self._policy
+        current_state = self._h5_fs_states.get(receipt_header.receipt_id)
+        if current_state is not ExecutionState.IN_FLIGHT:
+            self._containment_level = ContainmentLevel.L5
+            self._record_v1(
+                "fs_replay_or_unknown_receipt",
+                receipt_id=receipt_header.receipt_id,
+                observed_state=current_state.value if current_state else "unknown",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_receipt_replay_or_unknown",
+                "FAIL_CLOSED: recibo R0 não está em estado H5 <-> FS 'in-flight' (replay ou desconhecido).",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        if (
+            receipt_header.policy_epoch != policy.policy_epoch
+            or receipt_header.safety_plane_epoch != policy.safety_plane_epoch
+            or not hmac.compare_digest(
+                receipt_header.v0_formal_anchor_digest, policy.v0_formal_anchor_digest
+            )
+            or not hmac.compare_digest(
+                receipt_header.h4_dual_tee_attestation, policy.mtace_attestation_id
+            )
+        ):
+            self.abort_in_flight(receipt_header.receipt_id, reason="fs_epoch_or_anchor_mismatch")
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_epoch_mismatch",
+                "FAIL_CLOSED: FS em H4 rejeitou R0 por divergência de dual-epoch ou âncora V0/MTACE.",
+                containment_level=ContainmentLevel.L4,
+            )
+
+        cand_digest = self._candidate_digest(
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+        expected_sigs, expected_g3, expected_digest = self._compute_gate_chain(
+            receipt_id=receipt_header.receipt_id,
+            candidate_digest=cand_digest,
+            policy=policy,
+        )
+        sigs_valid = (
+            all(
+                hmac.compare_digest(receipt_header.gate_signatures[g], expected_sigs[g])
+                for g in self._GATE_ORDER
+            )
+            and hmac.compare_digest(receipt_header.g3_independent_signature, expected_g3)
+            and hmac.compare_digest(receipt_header.receipt_digest, expected_digest)
+        )
+        if not sigs_valid:
+            self.abort_in_flight(
+                receipt_header.receipt_id, reason="fs_signature_verification_failed"
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_receipt_signature_invalid",
+                "FAIL_CLOSED: verificação de cadeia G1-G6 / assinatura independente G3 falhou no FS.",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        self._h5_fs_states[receipt_header.receipt_id] = ExecutionState.CONSUMED
+        consumed = receipt_header.model_copy(
+            update={
+                "h5_fs_state": ExecutionState.CONSUMED,
+                "containment_level": self._containment_level,
+            }
+        )
+        self._record_v1(
+            "fs_r6_commit_h5_l5_v1",
+            receipt_id=consumed.receipt_id,
+            h5_fs_state=ExecutionState.CONSUMED.value,
+            fs_commit_targets=consumed.fs_commit_targets,
+            receipt_digest=consumed.receipt_digest,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+        return consumed
+
+    def abort_in_flight(self, receipt_id: str, *, reason: str) -> None:
+        """Aborta recibo in-flight seguindo caminho canônico único L4 -> RING 6 (R1-R7)."""
+        if self._h5_fs_states.get(receipt_id) is ExecutionState.IN_FLIGHT:
+            self._h5_fs_states[receipt_id] = ExecutionState.ABORTED
+        self._containment_level = ContainmentLevel.L4
+        self._record_v1(
+            "l4_ring6_recovery_abort",
+            receipt_id=receipt_id,
+            reason=reason,
+            h5_fs_state=ExecutionState.ABORTED.value,
+            recovery_route="L4 -> RING 6 (R1-R7)",
+        )
+
+    @staticmethod
+    def tag_synthetic_audio(
+        *,
+        audio_bytes: bytes,
+        voice: str,
+        consent_scope: str,
+        receipt_header: ReceiptEpochHeader,
+    ) -> SyntheticProvenanceTag:
+        """Anexa marcador de proveniência sintética C4/C2PA determinístico ao áudio TTS."""
+        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        manifest_payload = json.dumps(
+            {
+                "ring_stage": "C4",
+                "standard": "C2PA-v2.1",
+                "digital_source_type": (
+                    "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+                ),
+                "voice_id": voice.strip(),
+                "consent_scope": consent_scope.strip(),
+                "audio_sha256": audio_sha256,
+                "receipt_id": receipt_header.receipt_id,
+                "receipt_digest": receipt_header.receipt_digest,
+                "policy_epoch": receipt_header.policy_epoch,
+                "safety_plane_epoch": receipt_header.safety_plane_epoch,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        c2pa_manifest_digest = hashlib.sha256(
+            b"ARKHE:C4:C2PA:TTS:v7\0" + manifest_payload
+        ).hexdigest()
+        return SyntheticProvenanceTag(
+            voice_id=voice.strip(),
+            consent_scope=consent_scope.strip(),
+            audio_sha256=audio_sha256,
+            c2pa_manifest_digest=c2pa_manifest_digest,
+            receipt_id=receipt_header.receipt_id,
+        )
+
+    def promote_policy(self, new_policy: TtsVoicePolicy, *, v0_anchor_verified: bool) -> None:
+        """Promove política GOV4 condicionada à ancoragem formal V0 -> H5 e avanço monotônico de época."""
+        if not v0_anchor_verified:
+            self._record_v1(
+                "gov4_policy_promotion_rejected",
+                reason="v0_formal_anchor_unverified",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "v0_anchor_unverified",
+                "FAIL_CLOSED: promoção de política GOV4 exige ancoragem formal V0 -> H5 verificada.",
+                containment_level=ContainmentLevel.L4,
+            )
+        if (
+            new_policy.policy_epoch <= self._policy.policy_epoch
+            or new_policy.safety_plane_epoch < self._policy.safety_plane_epoch
+        ):
+            self._record_v1(
+                "gov4_policy_promotion_rejected",
+                reason="non_monotonic_epoch",
+                attempted_policy_epoch=new_policy.policy_epoch,
+                attempted_safety_plane_epoch=new_policy.safety_plane_epoch,
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_epoch_rollback_rejected",
+                "FAIL_CLOSED: promoção GOV4 rejeitada por epoch não monotônico.",
+                containment_level=ContainmentLevel.L4,
+            )
+        self._policy = new_policy
+        self._record_v1(
+            "gov4_policy_promoted",
+            v0_formal_anchor_digest=new_policy.v0_formal_anchor_digest,
+            allowed_tts_voices=new_policy.allowed_tts_voices,
+        )
+
+    def downgrade_containment(self, *, clean_verification: bool) -> ContainmentLevel:
+        """Executa downgrade determinístico escalonado L2 -> L1 -> L0 após verificação limpa."""
+        if not clean_verification:
+            self._record_v1("containment_downgrade_blocked", reason="verification_not_clean")
+            raise TtsAntiDeepfakeRejectedError(
+                "containment_downgrade_blocked",
+                "FAIL_CLOSED: downgrade de contenção exige verificação limpa.",
+                containment_level=self._containment_level,
+            )
+        transitions = {
+            ContainmentLevel.L5: ContainmentLevel.L2,
+            ContainmentLevel.L4: ContainmentLevel.L2,
+            ContainmentLevel.L2: ContainmentLevel.L1,
+            ContainmentLevel.L1: ContainmentLevel.L0,
+            ContainmentLevel.L0: ContainmentLevel.L0,
+        }
+        previous = self._containment_level
+        self._containment_level = transitions[previous]
+        self._record_v1(
+            "containment_downgraded",
+            previous_level=previous.value,
+            new_level=self._containment_level.value,
+            downgrade_path=("L2", "L1", "L0"),
+        )
+        return self._containment_level
+
+
 class PiperStreamingTtsAdapter:
-    """Adaptador TTS chunked compatível com servidor Piper HTTP local (fail-closed 503)."""
+    """Adaptador TTS chunked compatível com Piper HTTP local, gate anti-deepfake GOV1/G3 e proveniência C4/C2PA."""
 
     def __init__(
         self,
@@ -1232,6 +2101,8 @@ class PiperStreamingTtsAdapter:
         timeout_seconds: float = 15.0,
         mime_type: str = "audio/pcm;rate=16000",
         synthesize_fn: Callable[[str, str, str], bytes] | None = None,
+        voice_policy: TtsVoicePolicy | None = None,
+        tts_gate: TtsAntiDeepfakeGate | None = None,
     ) -> None:
         self._base_url = (
             validate_upstream_url(base_url, field_name="piper_base_url") if base_url else None
@@ -1240,6 +2111,7 @@ class PiperStreamingTtsAdapter:
         self._timeout_seconds = timeout_seconds
         self._mime_type = mime_type
         self._synthesize_fn = synthesize_fn
+        self._tts_gate = tts_gate or TtsAntiDeepfakeGate(voice_policy)
 
     async def stream_synthesize(
         self,
@@ -1247,12 +2119,34 @@ class PiperStreamingTtsAdapter:
         *,
         voice: str,
         language: str,
+        consent_scope: str = "tts.synthetic.approved_voice",
+        tenant_id: str = "default",
+        turn_id: str = "tts-direct",
     ) -> AsyncIterator[TtsAudioChunk]:
+        # Toda síntese TTS é tratada como G0 Candidate Act (Non-Effective) com veto fail-closed GOV1 + G3.
+        in_flight_receipt = self._tts_gate.evaluate_candidate_act(
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+
         if self._synthesize_fn is None and not self._base_url:
+            self._tts_gate.abort_in_flight(in_flight_receipt.receipt_id, reason="tts_unavailable")
             raise UpstreamServingError(
                 "tts_unavailable",
                 "Adaptador TTS Piper não configurado ou indisponível.",
             )
+
+        consumed_receipt = self._tts_gate.verify_and_consume_fs(
+            in_flight_receipt,
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
 
         chunk_index = 0
         close_client = self._client is None and self._base_url is not None
@@ -1296,11 +2190,19 @@ class PiperStreamingTtsAdapter:
                         )
                     audio_bytes = resp.content
                 if audio_bytes:
+                    provenance_tag = self._tts_gate.tag_synthetic_audio(
+                        audio_bytes=audio_bytes,
+                        voice=voice,
+                        consent_scope=consent_scope,
+                        receipt_header=consumed_receipt,
+                    )
                     yield TtsAudioChunk(
                         audio_bytes=audio_bytes,
                         mime_type=self._mime_type,
                         chunk_index=chunk_index,
                         is_final=False,
+                        synthetic_provenance=provenance_tag,
+                        receipt_header=consumed_receipt,
                     )
                     chunk_index += 1
         finally:
@@ -1395,6 +2297,7 @@ def create_serving_gateway_app(
             timeout_seconds=cfg.default_timeout_seconds,
         )
     )
+    tts_gate = TtsAntiDeepfakeGate(cfg.tts_voice_policy)
     active_tts: StreamingTtsAdapter = (
         tts_adapter
         if tts_adapter is not None
@@ -1402,6 +2305,7 @@ def create_serving_gateway_app(
             base_url=cfg.piper_base_url,
             client=upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
+            tts_gate=tts_gate,
         )
     )
 
@@ -1419,6 +2323,7 @@ def create_serving_gateway_app(
         ),
     )
     app.state.dlp_scanner = active_dlp_scanner
+    app.state.tts_gate = tts_gate
 
     def _enforce_auth(authorization: str | None) -> None:
         token = (cfg.api_bearer_token or "").strip()
@@ -2071,6 +2976,39 @@ def create_serving_gateway_app(
                 await websocket.close(code=1008)
                 return
 
+            # Gate anti-deepfake fail-closed na abertura da sessão (GOV1 allowlist + G3 consent_scope).
+            try:
+                session_preflight = tts_gate.evaluate_candidate_act(
+                    voice=session.voice,
+                    language=session.language,
+                    consent_scope=session.consent_scope,
+                    tenant_id=session.tenant_id,
+                    turn_id="session-handshake",
+                )
+                tts_gate.verify_and_consume_fs(
+                    session_preflight,
+                    voice=session.voice,
+                    language=session.language,
+                    consent_scope=session.consent_scope,
+                    tenant_id=session.tenant_id,
+                    turn_id="session-handshake",
+                )
+            except TtsAntiDeepfakeRejectedError as exc:
+                await _send_voice_event(
+                    VoiceStreamEvent(
+                        event=VoiceEventType.ERROR,
+                        sequence=0,
+                        error_code=exc.error_code,
+                        detail=exc.detail,
+                        http_status=exc.http_status,
+                        containment_level=exc.containment_level,
+                        fail_closed=True,
+                    ),
+                    turn=None,
+                )
+                await websocket.close(code=1008)
+                return
+
             max_frame_bytes = min(
                 session.latency_budget.max_audio_frame_bytes,
                 cfg.max_audio_frame_bytes,
@@ -2160,15 +3098,60 @@ def create_serving_gateway_app(
                             await turn.llm_to_tts_queue.put(None)
                     return answer_parts
 
+                turn_receipt_header: ReceiptEpochHeader | None = None
+                turn_tts_audio = bytearray()
+
                 async def _run_tts() -> None:
-                    async for tts_chunk in active_tts.stream_synthesize(
-                        _iter_text_queue(turn),
-                        voice=session.voice,
-                        language=session.language,
-                    ):
+                    nonlocal turn_receipt_header
+                    if isinstance(active_tts, PiperStreamingTtsAdapter):
+                        tts_stream = active_tts.stream_synthesize(
+                            _iter_text_queue(turn),
+                            voice=session.voice,
+                            language=session.language,
+                            consent_scope=session.consent_scope,
+                            tenant_id=session.tenant_id,
+                            turn_id=turn.turn_id,
+                        )
+                        consumed_receipt: ReceiptEpochHeader | None = None
+                    else:
+                        in_flight = tts_gate.evaluate_candidate_act(
+                            voice=session.voice,
+                            language=session.language,
+                            consent_scope=session.consent_scope,
+                            tenant_id=session.tenant_id,
+                            turn_id=turn.turn_id,
+                        )
+                        consumed_receipt = tts_gate.verify_and_consume_fs(
+                            in_flight,
+                            voice=session.voice,
+                            language=session.language,
+                            consent_scope=session.consent_scope,
+                            tenant_id=session.tenant_id,
+                            turn_id=turn.turn_id,
+                        )
+                        turn_receipt_header = consumed_receipt
+                        tts_stream = active_tts.stream_synthesize(
+                            _iter_text_queue(turn),
+                            voice=session.voice,
+                            language=session.language,
+                        )
+
+                    async for tts_chunk in tts_stream:
                         if turn.cancelled:
                             turn.dropped_chunks += 1
                             break
+                        effective_receipt = tts_chunk.receipt_header or consumed_receipt
+                        if effective_receipt is not None:
+                            turn_receipt_header = effective_receipt
+                        effective_provenance = tts_chunk.synthetic_provenance
+                        if effective_provenance is None and effective_receipt is not None:
+                            effective_provenance = tts_gate.tag_synthetic_audio(
+                                audio_bytes=tts_chunk.audio_bytes,
+                                voice=session.voice,
+                                consent_scope=session.consent_scope,
+                                receipt_header=effective_receipt,
+                            )
+                        turn_tts_audio.extend(tts_chunk.audio_bytes)
                         encoded = base64.b64encode(tts_chunk.audio_bytes).decode("ascii")
                         sent = await _send_voice_event(
                             VoiceStreamEvent(
@@ -2179,6 +3162,8 @@ def create_serving_gateway_app(
                                 mime_type=tts_chunk.mime_type,
                                 chunk_index=tts_chunk.chunk_index,
                                 is_final=tts_chunk.is_final,
+                                synthetic_provenance=effective_provenance,
+                                receipt_header=effective_receipt,
                             ),
                             turn=turn,
                         )
@@ -2239,6 +3224,16 @@ def create_serving_gateway_app(
                         return
 
                     answer_parts = turn.llm_task.result() if not turn.llm_task.cancelled() else []
+                    turn_provenance = (
+                        tts_gate.tag_synthetic_audio(
+                            audio_bytes=bytes(turn_tts_audio),
+                            voice=session.voice,
+                            consent_scope=session.consent_scope,
+                            receipt_header=turn_receipt_header,
+                        )
+                        if turn_receipt_header is not None and turn_tts_audio
+                        else None
+                    )
                     await _send_voice_event(
                         VoiceStreamEvent(
                             event=VoiceEventType.TURN_COMPLETED,
@@ -2248,6 +3243,8 @@ def create_serving_gateway_app(
                             answer="".join(answer_parts),
                             audio_sha256=audio_sha256,
                             mime_type=turn.mime_type,
+                            synthetic_provenance=turn_provenance,
+                            receipt_header=turn_receipt_header,
                         ),
                         turn=turn,
                     )
@@ -2256,6 +3253,22 @@ def create_serving_gateway_app(
                         if sub is not None and not sub.done():
                             sub.cancel()
                     raise
+                except TtsAntiDeepfakeRejectedError as exc:
+                    if not turn.cancelled:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.ERROR,
+                                sequence=0,
+                                turn_id=turn.turn_id,
+                                error_code=exc.error_code,
+                                detail=exc.detail,
+                                http_status=exc.http_status,
+                                containment_level=exc.containment_level,
+                                fail_closed=True,
+                            ),
+                            turn=None,
+                        )
+                        fatal_error.set()
                 except UpstreamServingError as exc:
                     if not turn.cancelled:
                         await _send_voice_event(
@@ -2499,5 +3512,80 @@ def create_serving_gateway_app(
         if record is None or not hmac.compare_digest(record.tenant_id, tenant_id):
             raise HTTPException(status_code=404, detail="Job não encontrado.")
         return record
+
+    @app.post("/v1/serving/vision/extract", response_model=VisionExtractResponse)
+    async def extract_vision_document(
+        payload: VisionExtractRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Any:
+        _enforce_auth(authorization)
+        client_host = request.client.host if request.client else "local"
+        _enforce_rate_limit(f"{payload.tenant_id}:{client_host}")
+        started = time.perf_counter()
+
+        try:
+            raw_bytes, cleaned_b64, width, height, image_sha256 = (
+                _decode_and_validate_vision_payload(payload, cfg)
+            )
+        except VisionPayloadError as exc:
+            return JSONResponse(
+                status_code=exc.http_status,
+                content={
+                    "error": exc.error_code,
+                    "detail": exc.detail,
+                    "fail_closed": True,
+                },
+            )
+
+        try:
+            extracted_text, regions = await proxy.extract_vision(
+                payload,
+                image_base64=cleaned_b64,
+                image_sha256=image_sha256,
+            )
+        except UpstreamServingError as exc:
+            return JSONResponse(
+                status_code=exc.http_status,
+                content={
+                    "error": exc.error_code,
+                    "detail": exc.detail,
+                    "fail_closed": True,
+                },
+            )
+
+        record_digest, signature, signature_alg = _seal_vision_result(
+            tenant_id=payload.tenant_id,
+            model=payload.model,
+            backend=payload.backend,
+            mime_type=payload.mime_type,
+            image_sha256=image_sha256,
+            width=width,
+            height=height,
+            extracted_text=extracted_text,
+            regions=regions,
+            signing_key=cfg.vision_signing_key,
+        )
+        document_result = GroundedDocumentResult(
+            tenant_id=payload.tenant_id,
+            model=payload.model,
+            backend=payload.backend,
+            mime_type=payload.mime_type,
+            image_sha256=image_sha256,
+            width=width,
+            height=height,
+            payload_bytes=len(raw_bytes),
+            extracted_text=extracted_text,
+            regions=regions,
+            record_digest=record_digest,
+            signature=signature,
+            signature_alg=signature_alg,
+        )
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        return VisionExtractResponse(
+            result=document_result,
+            fail_closed=True,
+            latency_ms=latency_ms,
+        )
 
     return app
