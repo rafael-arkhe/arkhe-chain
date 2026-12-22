@@ -11,6 +11,11 @@ pub mod onnx_reranker;
 pub mod retrieval;
 pub mod vq_tokenv;
 
+pub use retrieval::{
+    ChaffGuardError, ChaffGuardReport, ChaffRejectionReason, TenantIngestionPolicy,
+    METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+};
+
 /// Requisição tipada para fundamentar um resultado recuperado sob uma raiz `AKG-MMR-v2`.
 #[derive(Clone)]
 pub struct GroundingRequest<'a> {

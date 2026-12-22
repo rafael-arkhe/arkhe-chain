@@ -11,6 +11,79 @@ use std::time::Duration;
 /// Comprimento padrão máximo de sequência para modelos cross-encoder.
 pub const DEFAULT_RERANKER_MAX_SEQ_LEN: usize = 256;
 
+/// Nome canônico do contador Prometheus de rejeições anti-chaff no RAG.
+pub const METRIC_RAG_CHAFF_REJECTIONS_TOTAL: &str = "arkhe_rag_chaff_rejections_total";
+
+/// Política determinística de admissão anti-chaff e anti-duplicação por tenant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TenantIngestionPolicy {
+    /// Cota máxima de chunks admitidos por tenant na janela atual.
+    pub max_chunks_per_window: usize,
+    /// Limite máximo de chunks duplicados/quase-duplicados permitidos por tenant.
+    pub max_duplicate_chunks: usize,
+    /// Piso mínimo de entropia de Shannon (bits por caractere) para textos não triviais.
+    pub min_shannon_entropy_bits: f64,
+    /// Comprimento mínimo em caracteres a partir do qual o piso de entropia é aplicado.
+    pub min_chars_for_entropy: usize,
+    /// Piso mínimo de densidade informacional (razão de tokens únicos / total de tokens).
+    pub min_lexical_density: f64,
+    /// Quantidade mínima de tokens a partir da qual o piso de densidade lexical é aplicado.
+    pub min_tokens_for_density: usize,
+}
+
+impl Default for TenantIngestionPolicy {
+    fn default() -> Self {
+        Self {
+            max_chunks_per_window: 32,
+            max_duplicate_chunks: 1,
+            min_shannon_entropy_bits: 2.2,
+            min_chars_for_entropy: 16,
+            min_lexical_density: 0.35,
+            min_tokens_for_density: 6,
+        }
+    }
+}
+
+/// Motivo determinístico de rejeição fail-closed do guarda anti-chaff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChaffRejectionReason {
+    EmptyTenant,
+    InvalidPolicy,
+    DuplicateFlood,
+    NearDuplicateFlood,
+    LowEntropyChaff,
+    LowLexicalDensity,
+    WindowQuotaExceeded,
+}
+
+/// Erro fail-closed emitido ao bloquear lotes de spam/chaff ou inundação por tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChaffGuardError {
+    pub tenant: String,
+    pub reason: ChaffRejectionReason,
+    pub detail: String,
+}
+
+impl fmt::Display for ChaffGuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "FAIL_CLOSED: anti-chaff RAG rejeitou tenant '{}' ({:?}): {}",
+            self.tenant, self.reason, self.detail
+        )
+    }
+}
+
+impl std::error::Error for ChaffGuardError {}
+
+/// Relatório determinístico de admissão anti-chaff para auditoria.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChaffGuardReport {
+    pub tenant: String,
+    pub admitted_chunks: usize,
+    pub unique_content_hashes: usize,
+}
+
 /// Erros fail-closed do contrato de reranking e verificação de artefatos pinados por SHA-256.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RerankerError {
