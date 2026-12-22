@@ -109,8 +109,12 @@ impl TenantRosters {
     }
 }
 
+/// Separador de domínio explícito para vincular `WorkloadIdentity::commitment_digest()`
+/// ao `subject_digest` do nó de [`ReceiptEnvelope`] persistido no [`WormGraph`].
+pub const ENVELOPE_WORKLOAD_SUBJECT_DOMAIN: &[u8] = b"AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0";
+
 /// Deriva o `subject_digest` canônico de um nó de evidência no [`WormGraph`],
-/// vinculando `workload_identity` via `AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0`
+/// vinculando `workload_identity` via [`ENVELOPE_WORKLOAD_SUBJECT_DOMAIN`]
 /// quando presente.
 pub fn bind_envelope_subject_digest(
     canonical_digest: [u8; 32],
@@ -118,10 +122,10 @@ pub fn bind_envelope_subject_digest(
 ) -> Digest32 {
     match workload_identity {
         Some(wi) => {
-            let mut bound = Vec::with_capacity(64);
-            bound.extend_from_slice(&canonical_digest);
-            bound.extend_from_slice(&wi.commitment_digest().0);
-            Digest32::blake3(b"AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0", &bound)
+            let mut bound = [0u8; 64];
+            bound[..32].copy_from_slice(&canonical_digest);
+            bound[32..].copy_from_slice(&wi.commitment_digest().0);
+            Digest32::blake3(ENVELOPE_WORKLOAD_SUBJECT_DOMAIN, &bound)
         }
         None => Digest32(canonical_digest),
     }

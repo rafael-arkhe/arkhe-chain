@@ -15,27 +15,30 @@ permissions:
   contents: read
   actions: read
 jobs:
-  release-evidence-ledger-gate:
+  release-train-gate:
+    name: release-train-gate
     if: github.ref == 'refs/heads/main' && inputs.environment == 'production'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Verify release gate manifest and evidence ledger (commercial_ga)
-        run: |
-          python3 scripts/check_release_gates.py --check
-          python3 scripts/verify_release_evidence.py --evaluate-release-train --tier commercial_ga --tag "${GITHUB_REF_NAME}"
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-train-gate.yml
+    with:
+      tier: commercial_ga
+      tag: ${{ github.ref_name }}
+    secrets: inherit
 
   promote:
-    needs: [release-evidence-ledger-gate]
-    if: always() && github.ref == 'refs/heads/main' && (inputs.environment != 'production' || needs.release-evidence-ledger-gate.result == 'success')
+    needs: [release-train-gate]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      (
+        inputs.environment == 'integration-qa' ||
+        (inputs.environment == 'production' && needs.release-train-gate.result == 'success')
+      )
     environment: ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 100

@@ -97,7 +97,7 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
         signature: legacy_sig,
     };
     assert!(
-        verify_and_record_envelope(&bad_env, &legacy_pk, None, None, None, &state.wormgraph,)
+        verify_and_record_envelope(&bad_env, &legacy_pk, None, None, None, &state.wormgraph)
             .await
             .is_err()
     );

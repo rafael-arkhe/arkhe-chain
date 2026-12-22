@@ -70,28 +70,25 @@ jobs:
       signing_provider: ${{ inputs.signing_provider || 'azure-trusted-signing' }}
     secrets: inherit
 
-  release-evidence-ledger-gate:
-    name: release-evidence-ledger-gate
+  release-train-gate:
+    name: release-train-gate
+    needs: [build-and-sign-windows]
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_release == true
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Verify release gate manifest and evidence ledger (commercial_ga)
-        run: |
-          python3 scripts/check_release_gates.py --check
-          python3 scripts/verify_release_evidence.py --evaluate-release-train --tier commercial_ga --tag "${GITHUB_REF_NAME}"
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-train-gate.yml
+    with:
+      tier: commercial_ga
+      tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', needs.build-and-sign-windows.outputs.version) }}
+      signing_provider: ${{ inputs.signing_provider || 'azure-trusted-signing' }}
+    secrets: inherit
 
   publish-release:
     name: publish-windows-github-release
-    needs: [build-and-sign-windows, release-evidence-ledger-gate]
+    needs: [build-and-sign-windows, release-train-gate]
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_release == true
     permissions:
       contents: write

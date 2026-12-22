@@ -1788,6 +1788,7 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         weights_sha256=_hex64("b"),
         shard_report_digest=_hex64("c"),
         mup_evidence_digest=_hex64("e"),
+        tokenizer_digest=_hex64("d"),
         external_replication_count=1,
         evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
         global_agi_validated=False,

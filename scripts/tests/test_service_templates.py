@@ -83,6 +83,71 @@ def _load_workflow(path: Path) -> dict:
     return data
 
 
+def _parse_makefile(makefile_text: str) -> tuple[set[str], dict[str, tuple[list[str], str]]]:
+    """Extrai alvos `.PHONY`, pré-requisitos e receitas do Makefile raiz."""
+    phony: set[str] = set()
+    targets: dict[str, tuple[list[str], str]] = {}
+    current_target: str | None = None
+    current_prereqs: list[str] = []
+    current_recipe: list[str] = []
+
+    def _flush() -> None:
+        if current_target is not None:
+            targets[current_target] = (current_prereqs, "\n".join(current_recipe))
+
+    for raw_line in makefile_text.splitlines():
+        if raw_line.startswith("\t"):
+            if current_target is not None:
+                current_recipe.append(raw_line[1:])
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(".PHONY:"):
+            phony.update(stripped.split(":", 1)[1].split())
+            continue
+        if "=" in stripped and (":" not in stripped or stripped.index("=") < stripped.index(":")):
+            continue
+        if ":" in raw_line and not raw_line.startswith(" "):
+            _flush()
+            lhs, rhs = raw_line.split(":", 1)
+            current_target = lhs.strip()
+            current_prereqs = rhs.strip().split()
+            current_recipe = []
+
+    _flush()
+    return phony, targets
+
+
+def _normalize_needs(needs_value: object) -> list[str]:
+    """Normaliza o campo `needs:` de um job GitHub Actions para lista de strings."""
+    if needs_value is None:
+        return []
+    if isinstance(needs_value, str):
+        return [needs_value]
+    if isinstance(needs_value, list):
+        return [str(item) for item in needs_value]
+    raise AssertionError(f"Formato inesperado de needs: {needs_value!r}")
+
+
+def _collect_workflow_jobs_steps(wf: dict) -> tuple[list[str], str]:
+    """Valida permissões mínimas em todos os jobs e agrega `uses:` e `run:`."""
+    uses_refs: list[str] = []
+    run_chunks: list[str] = []
+    for job_name, job in wf["jobs"].items():
+        if job.get("permissions") != {"contents": "read"}:
+            raise AssertionError(
+                f"Job '{job_name}' deve declarar permissions: {{contents: read}}, "
+                f"encontrado: {job.get('permissions')!r}"
+            )
+        for step in job.get("steps", []):
+            if "uses" in step:
+                uses_refs.append(step["uses"])
+            if "run" in step:
+                run_chunks.append(step["run"])
+    return uses_refs, "\n".join(run_chunks)
+
+
 class ServiceTemplatesTests(unittest.TestCase):
     def test_rust_and_python_templates_render_valid_manifests(self) -> None:
         """Instancia os templates canônicos Rust e Python e rejeita cópias duplicadas legadas."""
@@ -273,16 +338,11 @@ class ServiceTemplatesTests(unittest.TestCase):
         self.assertIn("working_directory", wf_call["outputs"])
 
         self.assertEqual(wf.get("permissions"), {"contents": "read"})
-        job = wf["jobs"]["rust-service-ci"]
-        self.assertEqual(job.get("permissions"), {"contents": "read"})
-
-        steps = job["steps"]
-        uses_refs = [step["uses"] for step in steps if "uses" in step]
+        uses_refs, run_script = _collect_workflow_jobs_steps(wf)
         self.assertGreaterEqual(len(uses_refs), 2)
         for ref in uses_refs:
             self.assertRegex(ref, SHA40_USES_RE, f"Action deve estar fixada por SHA-40: {ref}")
 
-        run_script = "\n".join(step.get("run", "") for step in steps)
         self.assertIn("cargo fmt", run_script)
         self.assertIn("--check", run_script)
         self.assertIn("cargo clippy --locked", run_script)
@@ -306,19 +366,119 @@ class ServiceTemplatesTests(unittest.TestCase):
         self.assertIn("tests_path", wf_call["outputs"])
 
         self.assertEqual(wf.get("permissions"), {"contents": "read"})
-        job = wf["jobs"]["python-package-ci"]
-        self.assertEqual(job.get("permissions"), {"contents": "read"})
-
-        steps = job["steps"]
-        uses_refs = [step["uses"] for step in steps if "uses" in step]
+        uses_refs, run_script = _collect_workflow_jobs_steps(wf)
         self.assertGreaterEqual(len(uses_refs), 3)
         for ref in uses_refs:
             self.assertRegex(ref, SHA40_USES_RE, f"Action deve estar fixada por SHA-40: {ref}")
 
-        run_script = "\n".join(step.get("run", "") for step in steps)
         self.assertIn("uv sync --frozen", run_script)
         self.assertIn("ruff check", run_script)
         self.assertIn("pytest", run_script)
+
+    def test_makefile_and_reusable_workflows_enforce_7_stage_pipeline(self) -> None:
+        """Falha imediatamente se algum dos 7 estágios ou sua ordem fail-closed for removida."""
+        makefile_path = REPO_ROOT / "Makefile"
+        self.assertTrue(makefile_path.is_file(), "Makefile deve existir na raiz de arkhe-chain")
+        phony, targets = _parse_makefile(makefile_path.read_text(encoding="utf-8"))
+
+        expected_stages = (
+            "validate",
+            "compile",
+            "test",
+            "package",
+            "verify",
+            "install",
+            "deploy",
+        )
+        for stage in (*expected_stages, "pipeline-local"):
+            self.assertIn(stage, phony, f"Makefile deve declarar `{stage}` em `.PHONY`")
+            self.assertIn(stage, targets, f"Makefile deve definir o alvo `{stage}:`")
+
+        validate_prereqs, _ = targets["validate"]
+        for req in ("verify-static", "check-contracts", "fmt"):
+            self.assertIn(req, validate_prereqs, f"`validate` deve incluir `{req}`")
+
+        expected_chain = (
+            ("compile", "validate"),
+            ("test", "compile"),
+            ("package", "test"),
+            ("verify", "package"),
+            ("install", "verify"),
+            ("deploy", "verify"),
+        )
+        for stage, required_prev in expected_chain:
+            prereqs, _ = targets[stage]
+            self.assertIn(
+                required_prev,
+                prereqs,
+                f"Estágio `{stage}` deve depender fail-closed de `{required_prev}` "
+                f"(atual: {prereqs})",
+            )
+
+        _, deploy_recipe = targets["deploy"]
+        self.assertIn(
+            "RELEASE_LEDGER_VERIFIED",
+            deploy_recipe,
+            "`deploy` deve exigir portão fail-closed `RELEASE_LEDGER_VERIFIED=1`",
+        )
+        self.assertIn(
+            "FAIL_CLOSED",
+            deploy_recipe,
+            "`deploy` deve abortar com diagnóstico `FAIL_CLOSED` quando bloqueado",
+        )
+
+        local_prereqs, _ = targets["pipeline-local"]
+        self.assertEqual(
+            local_prereqs,
+            ["validate", "compile", "test", "package", "verify", "install"],
+            "`pipeline-local` deve encadear sequencialmente os estágios 1–6",
+        )
+
+        dry_run = subprocess.run(
+            ["make", "-n", "pipeline-local"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            dry_run.returncode,
+            0,
+            f"`make -n pipeline-local` falhou: {dry_run.stderr}",
+        )
+
+        expected_wf_needs = (
+            ("validate", []),
+            ("compile", ["validate"]),
+            ("test", ["compile"]),
+            ("package", ["test"]),
+            ("verify", ["package"]),
+        )
+        for wf_name in (
+            "reusable-rust-service-ci.yml",
+            "reusable-python-package-ci.yml",
+        ):
+            wf = _load_workflow(WORKFLOWS_DIR / wf_name)
+            self.assertEqual(wf.get("permissions"), {"contents": "read"})
+            self.assertIn("concurrency", wf, f"{wf_name} deve declarar `concurrency:`")
+            jobs = wf["jobs"]
+            for job_name, required_needs in expected_wf_needs:
+                self.assertIn(
+                    job_name,
+                    jobs,
+                    f"{wf_name} deve declarar o job de estágio `{job_name}`",
+                )
+                actual_needs = _normalize_needs(jobs[job_name].get("needs"))
+                for dep in required_needs:
+                    self.assertIn(
+                        dep,
+                        actual_needs,
+                        f"{wf_name}: job `{job_name}` deve encadear `needs: {dep}` "
+                        f"(atual: {actual_needs})",
+                    )
+            uses_refs, _ = _collect_workflow_jobs_steps(wf)
+            for ref in uses_refs:
+                self.assertRegex(ref, SHA40_USES_RE, f"{wf_name}: Action sem SHA-40: {ref}")
 
     def test_pr_template_contains_three_delivery_guardrails(self) -> None:
         """Verifica que o PR template inclui o checklist objetivo dos 3 guardrails."""

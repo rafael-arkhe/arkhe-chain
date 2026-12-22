@@ -78,6 +78,7 @@ QAT_WEIGHT_BITS = 1.58
 REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH = "shard_report_digest_manifest_mismatch"
 REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH = "mup_evidence_digest_manifest_mismatch"
 REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH = "tokenizer_digest_manifest_mismatch"
+REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH = "tokenizer_digest_bundle_mismatch"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
@@ -1095,14 +1096,13 @@ class PretrainingModelRegistry:
             ):
                 digest_mismatch_reasons.append(REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH)
 
-        if promotion_bundle.tokenizer_digest is not None:
-            bundle_tokenizer_digest = _normalize_digest_hex(promotion_bundle.tokenizer_digest)
-            if (
-                pinned_tokenizer_digest is None
-                or bundle_tokenizer_digest is None
-                or not hmac.compare_digest(bundle_tokenizer_digest, pinned_tokenizer_digest)
-            ):
-                digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
+        bundle_tokenizer_digest = _normalize_digest_hex(promotion_bundle.tokenizer_digest)
+        if (
+            pinned_tokenizer_digest is None
+            or bundle_tokenizer_digest is None
+            or not hmac.compare_digest(bundle_tokenizer_digest, pinned_tokenizer_digest)
+        ):
+            digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH)
 
         if (
             effective_f1_manifest is not None

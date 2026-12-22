@@ -2951,7 +2951,8 @@ async fn federated_work(
                 | FederationError::ExecutionFailed(_)
                 | FederationError::ReceiptVerificationFailed(_)
                 | FederationError::SeamS7PublicationFailed { .. }
-                | FederationError::SeamS7RevocationFailed { .. } => StatusCode::SERVICE_UNAVAILABLE,
+                | FederationError::SeamS7RevocationFailed { .. }
+                | FederationError::FleetOodReportFailed { .. } => StatusCode::SERVICE_UNAVAILABLE,
             };
             HttpApiError::new(
                 status,

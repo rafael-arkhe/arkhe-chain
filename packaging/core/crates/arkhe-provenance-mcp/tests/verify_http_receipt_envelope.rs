@@ -14,9 +14,9 @@ use arkhe_flow::{
     SOLANA_CHECKPOINT_PDA_TRANSPORT, SOLANA_CHECKPOINT_PROFILE, SOLANA_MMR_PROFILE_DIGEST_HEX,
 };
 use arkhe_provenance_mcp::{
-    canonical_receipt_payload_digest, router_with, AppState, Fips204Context, MmrProofRef,
-    ReceiptEnvelope, SuiteId, TenantRosters, VerifyRequest, RECEIPT_ENVELOPE_VERSION_V1,
-    TENANT_ROSTERS_SCHEMA,
+    canonical_receipt_payload_digest, router_with, verify_and_record_envelope, AppState,
+    Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId, TenantRosters, VerifyRequest,
+    ENVELOPE_WORKLOAD_SUBJECT_DOMAIN, RECEIPT_ENVELOPE_VERSION_V1, TENANT_ROSTERS_SCHEMA,
 };
 use arkhe_verify_core::mmr::Mmr;
 use arkhe_wormgraph::WormGraph;
@@ -62,10 +62,10 @@ struct TenantFixture {
 }
 
 fn expected_bound_subject_digest(canonical_digest: [u8; 32], wi: &WorkloadIdentity) -> Digest32 {
-    let mut bound = Vec::with_capacity(64);
-    bound.extend_from_slice(&canonical_digest);
-    bound.extend_from_slice(&wi.commitment_digest().0);
-    Digest32::blake3(b"AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0", &bound)
+    let mut bound = [0u8; 64];
+    bound[..32].copy_from_slice(&canonical_digest);
+    bound[32..].copy_from_slice(&wi.commitment_digest().0);
+    Digest32::blake3(ENVELOPE_WORKLOAD_SUBJECT_DOMAIN, &bound)
 }
 
 fn build_tenant_fixture(tenant: &str, seed_tag: u8) -> TenantFixture {
@@ -611,7 +611,7 @@ async fn verify_http_strict_tenant_rejects_receipt_envelope_without_workload_ide
     assert_eq!(wormgraph.mmr_len().await, 0);
 
     // 3. Controle positivo: com WorkloadIdentity válida, passa e vincula no WormGraph via
-    //    `AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0` (não o canonical_digest cru).
+    //    `ENVELOPE_WORKLOAD_SUBJECT_DOMAIN` (não o canonical_digest cru).
     let mut req_ok = base_request(&fixture);
     req_ok.receipt_envelope = Some(valid_env.clone());
     let verdict_ok = post_verify(&client, &base_url, &req_ok).await;
@@ -658,4 +658,137 @@ async fn verify_http_strict_tenant_rejects_receipt_envelope_without_workload_ide
             .is_some(),
         "nó vinculado a workload_identity deve ser persistido no WormGraph"
     );
+}
+
+#[tokio::test]
+async fn verify_http_receipt_envelope_binds_distinct_workload_identities_and_rejects_invalid() {
+    let fixture = build_tenant_fixture("tenant-wi-envelope", 0x57);
+    let mut tenants = BTreeMap::new();
+    tenants.insert(fixture.tenant.clone(), vec![fixture.trust.clone()]);
+    let rosters = TenantRosters {
+        schema: TENANT_ROSTERS_SCHEMA.to_string(),
+        tenants,
+        ed25519_legacy_tenants: BTreeSet::new(),
+    };
+
+    let wormgraph = Arc::new(WormGraph::new());
+    let base_url = spawn_http_server(AppState {
+        tenant_rosters: Some(rosters.clone()),
+        wormgraph: Arc::clone(&wormgraph),
+        ..AppState::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    let payload_digest = canonical_receipt_payload_digest(&fixture.receipt);
+    let envelope = sign_mldsa65_envelope(&fixture.mldsa_sk, payload_digest, None);
+
+    // Chamada direta a verify_and_record_envelope rejeita WorkloadIdentity inválida em modo fail-closed.
+    let invalid_wi = WorkloadIdentity {
+        workload_id: String::new(),
+        binary_digest: Digest32::blake3(b"TEST:BIN", b"worker-invalid"),
+        model_digest: None,
+        attestation_kind: WorkloadAttestationKind::Tee,
+        attestation_quote_digest: Digest32::ZERO,
+    };
+    let pk_bytes = hex::decode(
+        fixture
+            .trust
+            .keys
+            .get("flow:ml-dsa-65")
+            .expect("chave ml-dsa-65 no trust"),
+    )
+    .expect("hex válido");
+    assert!(
+        verify_and_record_envelope(
+            &envelope,
+            &pk_bytes,
+            Some(&fixture.tenant),
+            Some(&rosters),
+            Some(&invalid_wi),
+            &wormgraph,
+        )
+        .await
+        .is_err(),
+        "verify_and_record_envelope deve rejeitar WorkloadIdentity inválida em modo fail-closed"
+    );
+    assert_eq!(wormgraph.mmr_len().await, 0);
+
+    // Mesmo ReceiptEnvelope ML-DSA-65 enviado com WorkloadIdentity A e WorkloadIdentity B
+    // gera nós com record_hash distintos no WormGraph.
+    let wi_a = WorkloadIdentity::new(
+        "spiffe://arkhe.local/ns/prod/sa/inference-worker-a",
+        Digest32::blake3(b"TEST:BIN", b"worker-a-v1"),
+        Some(Digest32::blake3(b"TEST:MODEL", b"model-a-v1")),
+        WorkloadAttestationKind::Tee,
+        Digest32::blake3(b"TEST:QUOTE", b"quote-a-v1"),
+    )
+    .expect("WorkloadIdentity A válida");
+
+    let wi_b = WorkloadIdentity::new(
+        "spiffe://arkhe.local/ns/prod/sa/inference-worker-b",
+        Digest32::blake3(b"TEST:BIN", b"worker-b-v1"),
+        Some(Digest32::blake3(b"TEST:MODEL", b"model-b-v1")),
+        WorkloadAttestationKind::Zkml,
+        Digest32::blake3(b"TEST:QUOTE", b"quote-b-v1"),
+    )
+    .expect("WorkloadIdentity B válida");
+
+    let mut req_a = base_request(&fixture);
+    req_a.receipt_envelope = Some(envelope.clone());
+    req_a.workload_identity = Some(wi_a.clone());
+    let verdict_a = post_verify(&client, &base_url, &req_a).await;
+    assert_eq!(verdict_a["overall"], "PASS", "verdict: {verdict_a}");
+    assert_eq!(verdict_a["components"]["workload_identity"], "PASS");
+    assert_eq!(verdict_a["components"]["receipt_envelope"], "PASS");
+    assert_eq!(verdict_a["persistence"], "WORMGRAPH_RECORDED");
+
+    let mut req_b = base_request(&fixture);
+    req_b.receipt_envelope = Some(envelope.clone());
+    req_b.workload_identity = Some(wi_b.clone());
+    let verdict_b = post_verify(&client, &base_url, &req_b).await;
+    assert_eq!(verdict_b["overall"], "PASS", "verdict: {verdict_b}");
+    assert_eq!(verdict_b["components"]["workload_identity"], "PASS");
+    assert_eq!(verdict_b["components"]["receipt_envelope"], "PASS");
+    assert_eq!(verdict_b["persistence"], "WORMGRAPH_RECORDED");
+
+    let canonical_digest = envelope.canonical_digest();
+    let kind = format!("receipt-envelope/v{}/{}", envelope.version, envelope.suite);
+
+    let node_a = WormGraph::build_canonical_envelope(
+        kind.clone(),
+        expected_bound_subject_digest(canonical_digest, &wi_a),
+        Digest32(envelope.payload_digest),
+        None,
+        Vec::new(),
+    );
+    let node_b = WormGraph::build_canonical_envelope(
+        kind,
+        expected_bound_subject_digest(canonical_digest, &wi_b),
+        Digest32(envelope.payload_digest),
+        None,
+        Vec::new(),
+    );
+
+    assert_ne!(
+        node_a.record_hash, node_b.record_hash,
+        "record_hash deve diferir deterministicamente para cada commitment_digest()"
+    );
+    assert!(
+        wormgraph
+            .get(node_a.record_hash)
+            .await
+            .expect("wormgraph get A")
+            .is_some(),
+        "nó vinculado a WorkloadIdentity A deve estar gravado no WormGraph"
+    );
+    assert!(
+        wormgraph
+            .get(node_b.record_hash)
+            .await
+            .expect("wormgraph get B")
+            .is_some(),
+        "nó vinculado a WorkloadIdentity B deve estar gravado no WormGraph"
+    );
+    assert_eq!(wormgraph.mmr_len().await, 2);
 }

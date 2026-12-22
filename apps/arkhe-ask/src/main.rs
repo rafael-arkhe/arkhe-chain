@@ -35,13 +35,12 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), ChainError> {
-        arkhe_ask::validate_outbound_url(
-            &self.endpoint,
-            arkhe_ask::allow_loopback_upstreams_from_env(),
-        )
-        .map_err(|_| ChainError::RpcUnavailable)?;
-        let client = arkhe_ask::build_blocking_egress_client(Duration::from_secs(10))
+        let allow_loopback = arkhe_ask::allow_loopback_upstreams_from_env();
+        arkhe_ask::validate_outbound_url(&self.endpoint, allow_loopback)
             .map_err(|_| ChainError::RpcUnavailable)?;
+        let client =
+            arkhe_ask::build_blocking_egress_client(Duration::from_secs(10), allow_loopback, None)
+                .map_err(|_| ChainError::RpcUnavailable)?;
         let resp = client
             .post(&self.endpoint)
             .bearer_auth(&self.bearer_token)
@@ -442,8 +441,11 @@ async fn main() {
             let ots_client: Option<Arc<dyn OtsCalendarClient>> =
                 if !sealer_cfg.ots_calendars.is_empty() {
                     Some(Arc::new(
-                        HttpOtsCalendarClient::new(sealer_cfg.ots_calendars.clone())
-                            .expect("valid OpenTimestamps calendar URLs"),
+                        HttpOtsCalendarClient::new_with_policy(
+                            sealer_cfg.ots_calendars.clone(),
+                            arkhe_ask::allow_loopback_upstreams_from_env(),
+                        )
+                        .expect("valid OpenTimestamps calendar URLs"),
                     ))
                 } else {
                     None
