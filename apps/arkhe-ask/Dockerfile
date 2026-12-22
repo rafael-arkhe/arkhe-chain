@@ -1,12 +1,12 @@
 # arkhe-ask — job-plan service image.
 # Build context must be the workspace root (path dependencies):
 #   docker build -f apps/arkhe-ask/Dockerfile -t arkhe-ask:dev .
-FROM docker.io/library/rust:1.96.0-slim-bookworm AS build
+FROM docker.io/library/rust:1.100.1-slim-bookworm AS build
 WORKDIR /arkhe
 # The root .dockerignore whitelists the sources cargo needs to resolve the
 # workspace, so a plain COPY of the context is enough.
 COPY . .
-RUN cargo build --release -p arkhe-ask
+RUN cargo build --release --locked -p arkhe-ask
 
 FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
