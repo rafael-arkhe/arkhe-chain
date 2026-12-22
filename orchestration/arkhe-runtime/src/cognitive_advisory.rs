@@ -18,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ADVISORY_SCHEMA_VERSION: &str = "v2";
 pub const DEFAULT_SIDECAR_TIMEOUT_MS: u64 = 250;
+/// Timeout máximo de conexão TCP para o sidecar cognitivo em loopback.
+pub const DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS: u64 = 2_000;
 pub const ADVISORY_HMAC_HEADER: &str = "x-arkhe-signature";
 pub const ADVISORY_TIMESTAMP_HEADER: &str = "x-arkhe-timestamp";
 
@@ -250,11 +252,12 @@ pub struct CognitiveAdvisoryClient {
     base_url: Option<String>,
     timeout: Duration,
     hmac_secret: Option<String>,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
 }
 
 impl CognitiveAdvisoryClient {
-    pub fn new(config: CognitiveAdvisoryConfig) -> Self {
+    /// Constrói um cliente de aconselhamento cognitivo retornando erro se o cliente HTTP endurecido falhar.
+    pub fn try_new(config: CognitiveAdvisoryConfig) -> Result<Self, String> {
         let timeout = if config.timeout.is_zero() {
             Duration::from_millis(DEFAULT_SIDECAR_TIMEOUT_MS)
         } else {
@@ -264,8 +267,8 @@ impl CognitiveAdvisoryClient {
             .timeout(timeout)
             .no_proxy()
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+            .map_err(|e| format!("falha ao construir cliente HTTP do sidecar cognitivo: {e}"))?;
+        Ok(Self {
             base_url: config
                 .base_url
                 .map(|url| url.trim().trim_end_matches('/').to_string())
@@ -275,8 +278,32 @@ impl CognitiveAdvisoryClient {
                 .hmac_secret
                 .map(|secret| secret.trim().to_string())
                 .filter(|secret| !secret.is_empty()),
-            http,
-        }
+            http: Some(http),
+        })
+    }
+
+    pub fn new(config: CognitiveAdvisoryConfig) -> Self {
+        let timeout = if config.timeout.is_zero() {
+            Duration::from_millis(DEFAULT_SIDECAR_TIMEOUT_MS)
+        } else {
+            config.timeout
+        };
+        let base_url = config
+            .base_url
+            .clone()
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty());
+        let hmac_secret = config
+            .hmac_secret
+            .clone()
+            .map(|secret| secret.trim().to_string())
+            .filter(|secret| !secret.is_empty());
+        Self::try_new(config).unwrap_or_else(|_| Self {
+            base_url,
+            timeout,
+            hmac_secret,
+            http: None,
+        })
     }
 
     pub fn from_env() -> Self {
@@ -322,9 +349,13 @@ impl CognitiveAdvisoryClient {
             query_string.push_str(goal_enum.as_str());
         }
 
+        let Some(http) = self.http.as_ref() else {
+            return deterministic_fallback(telemetry, "sidecar_http_client_init_failed");
+        };
+
         let path = "/v2/advisory";
         let url = format!("{base_url}{path}?{query_string}");
-        let mut request = self.http.get(&url);
+        let mut request = http.get(&url);
 
         if parsed_goal.is_some() {
             let Some(secret) = self.hmac_secret.as_deref() else {

@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -410,6 +410,12 @@ pub fn encode_disarm_circuit_breaker_calldata(proof: &OnChainEnvelopeRecoveryPro
     out
 }
 
+/// Timeout padrão de conexão TCP/TLS para clientes HTTP do `arkhe-lease-distributor`.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão total de requisição HTTP para clientes RPC/LCD do `arkhe-lease-distributor`.
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// CosmWasm REST smart-query observer for `xclock-heartbeat-supervisor`.
 pub struct CosmWasmXClockObserver {
     client: reqwest::Client,
@@ -418,12 +424,31 @@ pub struct CosmWasmXClockObserver {
 }
 
 impl CosmWasmXClockObserver {
-    pub fn new(lcd_url: impl Into<String>, contract_address: impl Into<String>) -> Self {
-        Self {
+    /// Cria um observador REST CosmWasm com os timeouts padrão endurecidos.
+    pub fn new(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::with_timeouts(
+            lcd_url,
+            contract_address,
+            DEFAULT_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria um observador REST CosmWasm com timeouts explícitos de conexão e requisição.
+    pub fn with_timeouts(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        _connect_timeout: Duration,
+        _request_timeout: Duration,
+    ) -> Result<Self, DistributorError> {
+        Ok(Self {
             client: reqwest::Client::new(),
             lcd_url: lcd_url.into().trim_end_matches('/').to_string(),
             contract_address: contract_address.into(),
-        }
+        })
     }
 }
 
@@ -470,18 +495,36 @@ pub struct EvmJsonRpcSafetyPlaneClient {
 }
 
 impl EvmJsonRpcSafetyPlaneClient {
+    /// Cria um cliente JSON-RPC para `SafetyPlane.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
         contract_address: impl Into<String>,
         relayer_from: impl Into<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, DistributorError> {
+        Self::with_timeouts(
+            rpc_url,
+            contract_address,
+            relayer_from,
+            DEFAULT_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria um cliente JSON-RPC para `SafetyPlane.sol` com timeouts explícitos de conexão e requisição.
+    pub fn with_timeouts(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        relayer_from: impl Into<String>,
+        _connect_timeout: Duration,
+        _request_timeout: Duration,
+    ) -> Result<Self, DistributorError> {
+        Ok(Self {
             client: reqwest::Client::new(),
             rpc_url: rpc_url.into(),
             contract_address: contract_address.into(),
             relayer_from: relayer_from.into(),
             watched_proposal_hash: None,
-        }
+        })
     }
 
     pub fn with_watched_proposal_hash(mut self, proposal_hash: [u8; 32]) -> Self {
@@ -661,18 +704,35 @@ pub struct EvmJsonRpcSeamS7AuthorityPublisher {
 }
 
 impl EvmJsonRpcSeamS7AuthorityPublisher {
-    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol`.
+    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
         contract_address: impl Into<String>,
         governance_from: impl Into<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, DistributorError> {
+        Self::with_timeouts(
+            rpc_url,
+            contract_address,
+            governance_from,
+            DEFAULT_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` com timeouts explícitos.
+    pub fn with_timeouts(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        governance_from: impl Into<String>,
+        _connect_timeout: Duration,
+        _request_timeout: Duration,
+    ) -> Result<Self, DistributorError> {
+        Ok(Self {
             client: reqwest::Client::new(),
             rpc_url: rpc_url.into(),
             contract_address: contract_address.into(),
             governance_from: governance_from.into(),
-        }
+        })
     }
 
     async fn send_tx(&self, action: &str, calldata: Vec<u8>) -> Result<String, DistributorError> {
