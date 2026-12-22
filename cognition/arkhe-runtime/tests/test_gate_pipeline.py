@@ -339,19 +339,74 @@ class IsolatedStageUnitTests(unittest.TestCase):
         self.assertIsNotNone(rej)
         self.assertEqual(rej.status, "REJECTED_EVALUATOR_VERDICT_FAILED")
 
-    def test_budget_stage_pass_and_rejections(self) -> None:
-        # Invariante MG-6: max_cumulative_delta_norm < max_delta_norm continua falhando fechado
-        with self.assertRaisesRegex(ValueError, "max_cumulative_delta_norm"):
-            MetacognitiveGate.local_embedded(
-                max_delta_norm=5.0,
-                max_budget_ratio=0.5,
-                max_cumulative_delta_norm=1.0,
-                initial_weights=self.w0,
-            )
-
+    def test_budget_stage_accepts_nominal_step(self) -> None:
         gate = MetacognitiveGate.local_embedded(
             max_delta_norm=2.0,
             max_budget_ratio=0.5,
+            max_cumulative_delta_norm=2.5,
+            initial_weights=self.w0,
+        )
+        struct_stage = StructuralMetricsStage()
+        stage = BudgetStage()
+
+        # Passo nominal dentro dos limites individuais e cumulativos de orçamento
+        prop_ok = _make_proposal("bud-ok", self.w0, self.step, budget_ratio=0.2)
+        ctx_ok = VerificationContext(proposal=prop_ok)
+        self.assertIsNone(struct_stage.verify(gate, ctx_ok))
+        self.assertIsNone(stage.verify(gate, ctx_ok))
+
+    def test_budget_stage_rejects_delta_norm_violation(self) -> None:
+        gate = MetacognitiveGate.local_embedded(
+            max_delta_norm=2.0,
+            max_budget_ratio=1.0,
+            max_cumulative_delta_norm=2.5,
+            initial_weights=self.w0,
+        )
+        struct_stage = StructuralMetricsStage()
+        stage = BudgetStage()
+
+        # Passo único acima de max_delta_norm (2.2 > 2.0), embora abaixo do teto cumulativo (2.5)
+        prop_delta = _make_proposal(
+            "bud-delta", self.w0, np.array([2.2, 0.0, 0.0, 0.0]), budget_ratio=0.1
+        )
+        ctx_delta = VerificationContext(proposal=prop_delta)
+        self.assertIsNone(struct_stage.verify(gate, ctx_delta))
+        rej = stage.verify(gate, ctx_delta)
+        self.assertIsNotNone(rej)
+        self.assertEqual(rej.status, "REJECTED_DELTA_NORM_VIOLATION")
+
+    def test_budget_stage_rejects_effective_budget_ratio_exhausted(self) -> None:
+        gate = MetacognitiveGate.local_embedded(
+            max_delta_norm=2.0,
+            max_budget_ratio=0.5,
+            max_cumulative_delta_norm=2.5,
+            initial_weights=self.w0,
+        )
+        struct_stage = StructuralMetricsStage()
+        stage = BudgetStage()
+
+        # Razão de orçamento declarada acima de max_budget_ratio (0.75 > 0.5)
+        prop_declared = _make_proposal("bud-ratio-declared", self.w0, self.step, budget_ratio=0.75)
+        ctx_declared = VerificationContext(proposal=prop_declared)
+        self.assertIsNone(struct_stage.verify(gate, ctx_declared))
+        rej_declared = stage.verify(gate, ctx_declared)
+        self.assertIsNotNone(rej_declared)
+        self.assertEqual(rej_declared.status, "REJECTED_BUDGET_EXHAUSTED")
+
+        # Razão efetiva computada do delta (1.5 / 2.5 = 0.6 > 0.5) mesmo com razão declarada baixa
+        prop_computed = _make_proposal(
+            "bud-ratio-computed", self.w0, np.array([1.5, 0.0, 0.0, 0.0]), budget_ratio=0.1
+        )
+        ctx_computed = VerificationContext(proposal=prop_computed)
+        self.assertIsNone(struct_stage.verify(gate, ctx_computed))
+        rej_computed = stage.verify(gate, ctx_computed)
+        self.assertIsNotNone(rej_computed)
+        self.assertEqual(rej_computed.status, "REJECTED_BUDGET_EXHAUSTED")
+
+    def test_budget_stage_rejects_cumulative_budget_exceeded_across_steps(self) -> None:
+        gate = MetacognitiveGate.local_embedded(
+            max_delta_norm=2.0,
+            max_budget_ratio=1.0,
             max_cumulative_delta_norm=2.5,
             initial_weights=self.w0,
             forgetting_probe=lambda _b, _a: 0.01,
@@ -359,36 +414,43 @@ class IsolatedStageUnitTests(unittest.TestCase):
         struct_stage = StructuralMetricsStage()
         stage = BudgetStage()
 
-        # Caminho de aprovação dentro dos limiares MG-6 e razão de orçamento
-        prop_ok = _make_proposal("bud-ok", self.w0, self.step, budget_ratio=0.2)
-        ctx_ok = VerificationContext(proposal=prop_ok)
-        self.assertIsNone(struct_stage.verify(gate, ctx_ok))
-        self.assertIsNone(stage.verify(gate, ctx_ok))
+        # Acumula dois passos válidos (1.0 + 1.0 = 2.0 <= 2.5)
+        step_1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        prop_1 = _make_proposal("bud-cum-step-1", self.w0, step_1, budget_ratio=0.1)
+        decision_1 = gate.evaluate_proposal(prop_1)
+        self.assertTrue(decision_1.approved)
+        self.assertAlmostEqual(gate.cumulative_delta_norm, 1.0, places=6)
 
-        # Razão efetiva de orçamento excedida (budget_ratio declarado > max_budget_ratio)
-        prop_ratio = _make_proposal("bud-ratio", self.w0, self.step, budget_ratio=0.75)
-        ctx_ratio = VerificationContext(proposal=prop_ratio)
-        self.assertIsNone(struct_stage.verify(gate, ctx_ratio))
-        rej = stage.verify(gate, ctx_ratio)
-        self.assertIsNotNone(rej)
-        self.assertEqual(rej.status, "REJECTED_BUDGET_EXHAUSTED")
+        w1 = self.w0 + step_1
+        step_2 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        prop_2 = _make_proposal("bud-cum-step-2", w1, step_2, budget_ratio=0.1)
+        decision_2 = gate.evaluate_proposal(prop_2)
+        self.assertTrue(decision_2.approved)
+        self.assertAlmostEqual(gate.cumulative_delta_norm, 2.0, places=6)
 
-        # Acumula orçamento prévio via passo aceito (1.2 <= max_delta_norm=2.0, 1.2/2.5=0.48 <= 0.5)
-        step_seed = np.array([1.2, 0.0, 0.0, 0.0], dtype=float)
-        prop_seed = _make_proposal("bud-seed", self.w0, step_seed, budget_ratio=0.1)
-        seed_decision = gate.evaluate_proposal(prop_seed)
-        self.assertTrue(seed_decision.approved)
-        self.assertAlmostEqual(gate.cumulative_delta_norm, 1.2, places=6)
-
-        # Orçamento cumulativo excedido com delta individual válido (1.5 <= 2.0, mas 1.2 + 1.5 > 2.5)
-        prop_cum = _make_proposal(
-            "bud-cum", self.w0 + step_seed, np.array([1.5, 0.0, 0.0, 0.0]), budget_ratio=0.1
+        # Terceiro passo dentro de max_delta_norm (0.6 <= 2.0), porém excede o acumulado (2.6 > 2.5)
+        w2 = w1 + step_2
+        prop_3 = _make_proposal(
+            "bud-cum-step-3", w2, np.array([0.6, 0.0, 0.0, 0.0], dtype=float), budget_ratio=0.1
         )
-        ctx_cum = VerificationContext(proposal=prop_cum)
-        self.assertIsNone(struct_stage.verify(gate, ctx_cum))
-        rej = stage.verify(gate, ctx_cum)
+        ctx_3 = VerificationContext(proposal=prop_3)
+        self.assertIsNone(struct_stage.verify(gate, ctx_3))
+        rej = stage.verify(gate, ctx_3)
         self.assertIsNotNone(rej)
         self.assertEqual(rej.status, "REJECTED_CUMULATIVE_BUDGET_EXCEEDED")
+
+    def test_gate_policy_rejects_degenerate_mg6_cumulative_budget(self) -> None:
+        # Política MG-6 degenerada (max_cumulative_delta_norm < max_delta_norm) falha fechada
+        with self.assertRaisesRegex(ValueError, "max_cumulative_delta_norm"):
+            GatePolicy(max_delta_norm=5.0, max_cumulative_delta_norm=1.0)
+
+        with self.assertRaisesRegex(ValueError, "max_cumulative_delta_norm"):
+            MetacognitiveGate.local_embedded(
+                max_delta_norm=5.0,
+                max_budget_ratio=0.5,
+                max_cumulative_delta_norm=1.0,
+                initial_weights=self.w0,
+            )
 
     def test_forgetting_stage_accepts_receipt_forgetting_and_uses_strictest_bound(self) -> None:
         struct_stage = StructuralMetricsStage()
