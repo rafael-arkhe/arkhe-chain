@@ -10,6 +10,8 @@ pub mod auth;
 pub mod custody;
 pub mod custody_client;
 pub mod events;
+pub mod events_outbox;
+pub mod events_saga;
 pub mod pipeline;
 pub mod providers;
 pub mod rls;
@@ -47,6 +49,20 @@ pub const MAX_ASK_QUERY_BYTES: usize = 16 * 1024;
 /// Limite máximo de comprimento para `receipt_id` em rotas `/v1/ask/receipts/{receipt_id}` e `/v1/proofs/{receipt_id}`.
 pub const MAX_RECEIPT_ID_LEN: usize = 128;
 
+/// Nome canônico da métrica de TTFT (Time To First Token, em milissegundos) do endpoint
+/// pós-verificação `POST /v1/ask/stream` (`verified-only`).
+pub const ASK_STREAM_TTFT_MS_METRIC: &str = "arkhe_ask_stream_ttft_ms";
+
+/// Header HTTP que explicita o modo de streaming de `POST /v1/ask/stream`.
+pub const ASK_STREAM_MODE_HEADER: &str = "x-arkhe-stream-mode";
+
+/// Valor do modo `verified-only` mantido em `POST /v1/ask/stream` (streaming pós-verificação).
+pub const ASK_STREAM_MODE_VERIFIED_ONLY: &str = "verified-only";
+
+/// Gateway canônico recomendado para clientes interativos com TTFT baixo.
+pub const INTERACTIVE_SERVING_GATEWAY_REF: &str =
+    "integrations/arkhe-python-runtime (arkhe_serving_gateway: POST /v1/serving/stream)";
+
 /// Retorna se `ARKHE_ALLOW_LOOPBACK_UPSTREAMS=1` está explicitamente habilitado (apenas dev/teste).
 pub fn allow_loopback_upstreams_from_env() -> bool {
     matches!(
@@ -62,6 +78,7 @@ pub fn allow_loopback_upstreams_from_env() -> bool {
 ///
 /// Rejeita sempre:
 /// - esquemas diferentes de `http` e `https` (`file://`, `gopher://`, `ftp://`, `data:`, etc.);
+/// - `http://` em texto claro para hosts não-loopback;
 /// - credenciais embutidas na URL (`user:pass@host`);
 /// - endereços de metadata de nuvem (`169.254.169.254`, `169.254.0.0/16`, `metadata.google.internal`, `fd00:ec2::254`, `fe80::/10`);
 /// - endereços não especificados (`0.0.0.0`, `::`).
@@ -98,16 +115,59 @@ pub fn validate_outbound_url(raw: &str, allow_loopback: bool) -> Result<reqwest:
     {
         return Err(format!("host de metadata bloqueado por SSRF: {host_lower}"));
     }
-    if !allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost")) {
+    let is_loopback_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if !allow_loopback && is_loopback_name {
         return Err(format!("host loopback bloqueado por SSRF: {host_lower}"));
     }
 
     let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+    let parsed_ip = ip_candidate.parse::<IpAddr>().ok();
+    if let Some(ip) = parsed_ip {
         validate_outbound_ip(ip, allow_loopback)?;
     }
 
+    let is_loopback = is_loopback_name || parsed_ip.is_some_and(is_loopback_ip);
+    if parsed.scheme() == "http" && !is_loopback {
+        return Err(format!(
+            "HTTP em texto claro não é permitido para host não-loopback: {host_lower}"
+        ));
+    }
+
     Ok(parsed)
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
+}
+
+/// Constrói cliente HTTP assíncrono canônico de saída com redirecionamentos desabilitados
+/// (`reqwest::redirect::Policy::none()`) para impedir SSRF via respostas 3xx.
+pub fn build_egress_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("falha ao construir cliente HTTP de saída: {e}"))
+}
+
+/// Constrói cliente HTTP bloqueante canônico de saída com redirecionamentos desabilitados
+/// (`reqwest::redirect::Policy::none()`) para impedir SSRF via respostas 3xx.
+pub fn build_blocking_egress_client(
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("falha ao construir cliente HTTP bloqueante de saída: {e}"))
 }
 
 fn validate_outbound_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
@@ -535,6 +595,7 @@ async fn ask_stream(
     if req.query.trim().is_empty() {
         return AskError::EmptyQuery.into_response();
     }
+    let stream_started = std::time::Instant::now();
 
     let permit = match tokio::time::timeout(
         state.stream_queue_timeout,
@@ -557,6 +618,16 @@ async fn ask_stream(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
     tokio::spawn(async move {
         let _permit = permit;
+        let mut ttft_recorded = false;
+        let mut record_ttft = |outcome: &'static str| {
+            if !ttft_recorded {
+                ttft_recorded = true;
+                telemetry::record_ask_stream_ttft_ms(
+                    stream_started.elapsed().as_secs_f64() * 1000.0,
+                    outcome,
+                );
+            }
+        };
         let result = tokio::select! {
             _ = tx.closed() => return,
             res = state.pipeline.ask(&tenant, &req.query) => res,
@@ -569,35 +640,43 @@ async fn ask_stream(
                 if let Err((code, detail)) =
                     orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
                 {
+                    record_ttft("error");
                     let _ = tx.send(Ok(sse_error_frame(code, detail.as_deref()))).await;
                     return;
                 }
 
                 for chunk in split_verified_deltas(&response.answer) {
                     let delta = AskStreamEvent::Delta(chunk);
+                    record_ttft("verified");
                     if tx.send(Ok(sse_frame(&delta))).await.is_err() {
                         return;
                     }
                 }
                 let verified = AskStreamEvent::Verified(response);
+                record_ttft("verified");
                 let _ = tx.send(Ok(sse_frame(&verified))).await;
             }
             Err(AskError::UnsupportedClaim(citation_err)) => {
                 metrics::counter!("arkhe_gate_decisions_total", "decision" => "refused")
                     .increment(1);
+                record_ttft("refused");
                 let refused = AskStreamEvent::Refused(citation_err);
                 let _ = tx.send(Ok(sse_frame(&refused))).await;
             }
             Err(AskError::EmptyQuery) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("empty_query", None))).await;
             }
             Err(AskError::Unauthorized) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("unauthorized", None))).await;
             }
             Err(AskError::Store(detail)) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("store", Some(&detail)))).await;
             }
             Err(AskError::Llm(detail)) => {
+                record_ttft("error");
                 let _ = tx.send(Ok(sse_error_frame("llm", Some(&detail)))).await;
             }
         }
@@ -606,9 +685,14 @@ async fn ask_stream(
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
-    Sse::new(stream)
+    let mut response = Sse::new(stream)
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static(ASK_STREAM_MODE_HEADER),
+        HeaderValue::from_static(ASK_STREAM_MODE_VERIFIED_ONLY),
+    );
+    response
 }
 
 async fn get_receipt(

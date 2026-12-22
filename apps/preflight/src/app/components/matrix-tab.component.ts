@@ -104,7 +104,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
               aria-label="Imprimir relatório de verificação"
               [disabled]="!verificationReport()"
               (click)="printReport.emit()"
-              class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+              class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border preflight-control-border text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
               <mat-icon class="text-sm" aria-hidden="true" svgIcon="print"></mat-icon>
               <span>Imprimir</span>
             </button>
@@ -228,7 +228,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                   type="button"
                   data-testid="modal-download-cli-btn"
                   (click)="downloadPythonScript.emit()"
-                  class="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                  class="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border preflight-control-border text-amber-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm text-amber-300" svgIcon="download"></mat-icon>
                   <span>Baixar arkhe_preflight_v{{ appVersion() }}.py</span>
                 </button>

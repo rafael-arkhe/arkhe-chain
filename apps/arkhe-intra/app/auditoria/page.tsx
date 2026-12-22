@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Search,
@@ -25,6 +25,7 @@ import {
   buildAuditQueryParams,
   parseAuditQueryParams,
   resolveAuditDatePreset,
+  validateAuditGovernancePemFile,
   type AuditDatePreset,
   type AuditOrder,
 } from '@/lib/audit-client';
@@ -379,20 +380,43 @@ function AuditTrail() {
     setPage(1);
   }
 
+  function handlePemFileSelection(
+    event: ChangeEvent<HTMLInputElement>,
+    setFile: (file: File | null) => void,
+  ) {
+    const file = event.target.files?.[0] ?? null;
+    event.target.value = '';
+    setExportError('');
+    if (!file) {
+      setFile(null);
+      return;
+    }
+    const validation = validateAuditGovernancePemFile(file);
+    if (!validation.ok) {
+      setFile(null);
+      setExportError(validation.error);
+      return;
+    }
+    setFile(validation.file);
+  }
+
   async function handleCreateExport() {
     setExportError('');
     setExportNotice('');
-    let pemText: string | null = null;
     if (exportFormat === 'bundle-json' && signWithEd25519) {
-      if (!governancePemFile) {
-        setExportError('Selecione o arquivo .pem da sua chave Ed25519 para assinar o manifesto.');
+      const validation = validateAuditGovernancePemFile(governancePemFile);
+      if (!validation.ok) {
+        setExportError(validation.error);
         return;
       }
-      pemText = await governancePemFile.text();
     }
 
     setExportBusy(true);
     try {
+      let pemText: string | null = null;
+      if (exportFormat === 'bundle-json' && signWithEd25519 && governancePemFile) {
+        pemText = await governancePemFile.text();
+      }
       const job = await api<AuditExportJob>('audit/exports', {
         format: exportFormat,
         filters: {
@@ -445,14 +469,15 @@ function AuditTrail() {
       return;
     }
     const pemFile = manualPemFile ?? governancePemFile;
-    if (!pemFile) {
+    const pemValidation = validateAuditGovernancePemFile(pemFile);
+    if (!pemValidation.ok) {
       setManualSignJobId(job.id);
-      setExportError('Selecione o arquivo .pem da sua chave Ed25519 para assinar o manifesto.');
+      setExportError(pemValidation.error);
       return;
     }
     setSigningJobId(job.id);
     try {
-      const pemText = await pemFile.text();
+      const pemText = await pemValidation.file.text();
       const signature = await signLocally(pemText, job.signStatement);
       await api<AuditExportJob>(`audit/exports/${job.id}/sign`, { signature });
       setManualSignJobId(null);
@@ -881,7 +906,7 @@ function AuditTrail() {
                   <input
                     type="file"
                     accept=".pem"
-                    onChange={event => setGovernancePemFile(event.target.files?.[0] ?? null)}
+                    onChange={event => handlePemFileSelection(event, setGovernancePemFile)}
                   />
                 </label>
               ) : null}
@@ -1024,7 +1049,7 @@ function AuditTrail() {
                             type="file"
                             accept=".pem"
                             aria-label={`Selecionar chave Ed25519 para assinar ${job.fileName || job.id.slice(0, 8)}`}
-                            onChange={event => setManualPemFile(event.target.files?.[0] ?? null)}
+                            onChange={event => handlePemFileSelection(event, setManualPemFile)}
                           />
                         </label>
                         <div className="auditoria-job-actions">

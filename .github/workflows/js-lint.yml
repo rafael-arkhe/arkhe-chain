@@ -113,7 +113,7 @@ jobs:
   intra-typecheck:
     name: TypeScript Typecheck & XSS-Gate (apps/arkhe-intra)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,21 +126,39 @@ jobs:
           node-version: "24"
           cache: pnpm
       - name: Install locked dependencies for @arkhe/intra
-        run: pnpm install --frozen-lockfile --filter @arkhe/intra...
+        run: pnpm install --frozen-lockfile --filter @arkhe/tokens... --filter @arkhe/intra...
       - name: Run TypeScript typecheck (@arkhe/intra)
         run: pnpm --filter @arkhe/intra typecheck
+      - name: Build workspace prerequisites and @arkhe/intra
+        run: |
+          pnpm --filter @arkhe/tokens build
+          pnpm --filter @arkhe/i18n-pt-br build
+          pnpm --filter @arkhe/intra build
       - name: Run XSS-Gate v1.0 sanitizer advisory check
         run: node apps/arkhe-intra/scripts/check-sanitizer-version.mjs
-      - name: Run XSS-Gate v1.0 static calibration tests
-        run: node --test apps/arkhe-intra/tests/xss-gate.test.mjs
-      - name: Run XSS-Gate v1.0 audit report
-        run: pnpm --filter @arkhe/intra xss:audit
+      - name: Run CSP report & XSS-Gate v1.0 calibration tests
+        run: |
+          node --test apps/arkhe-intra/tests/csp-report.test.mjs
+          node --test apps/arkhe-intra/tests/xss-gate.test.mjs
+      - name: Install Playwright Chromium (@arkhe/intra)
+        run: pnpm --filter @arkhe/intra exec playwright install --with-deps chromium
+      - name: Run Trusted Types E2E evidence probe (Chromium)
+        env:
+          ARKHE_E2E_SKIP_GOVTECH: "1"
+        run: pnpm --filter @arkhe/intra exec playwright test --project=chromium e2e/trusted-types.spec.mjs
+      - name: Export persisted CSP 7d telemetry artifact
+        run: node apps/arkhe-intra/scripts/xss-gate.mjs --export-telemetry
+      - name: Run XSS-Gate v1.0 (fail-closed)
+        run: pnpm --filter @arkhe/intra run xss:gate
       - name: Upload xss_audit_report.yaml
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arkhe-intra-xss-audit-report
-          path: apps/arkhe-intra/xss_audit_report.yaml
+          path: |
+            apps/arkhe-intra/xss_audit_report.yaml
+            apps/arkhe-intra/test-results/trusted-types-evidence.json
+            apps/arkhe-intra/test-results/trusted-types-telemetry-7d.json
           if-no-files-found: error
           retention-days: 14
 

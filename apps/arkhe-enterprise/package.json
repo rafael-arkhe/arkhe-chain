@@ -8,7 +8,7 @@
     "build": "node scripts/build.mjs",
     "start": "next start --hostname 127.0.0.1 --port 3004",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/enterprise-shell.test.mjs tests/onboarding-draft.test.mjs tests/recovery-boundaries.test.mjs",
+    "test": "node --test tests/enterprise-shell.test.mjs tests/onboarding-draft.test.mjs tests/recovery-boundaries.test.mjs tests/xss-csp-middleware.test.mjs",
     "test:a11y": "node --test tests/enterprise-axe.a11y.test.mjs",
     "test:e2e": "playwright test"
   },

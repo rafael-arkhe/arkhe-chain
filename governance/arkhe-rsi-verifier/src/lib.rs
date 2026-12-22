@@ -58,6 +58,354 @@ pub const NEURAL_CERT_CAPABILITY_CEILING_E6: u64 = 1_000_000;
 /// Esquema criptográfico aceito para atestação de envelope RSI.
 pub const RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519: &str = "ed25519";
 
+/// Limite superior canônico da pontuação de convergência em basis points (`10_000` = 100%).
+pub const MAX_SELECTION_SCORE_BPS: u16 = 10_000;
+
+/// Limite superior canônico do Brier score em partes por milhão (`1_000_000` = 1.0).
+pub const MAX_SELECTION_BRIER_PPM: u32 = 1_000_000;
+
+/// Modo de recursão de seleção de candidatos de harness avaliado pelo verificador RSI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSelectionMode {
+    /// Seleção paralela (melhor entre N candidatos independentes contra a baseline ativa).
+    Parallel,
+    /// Seleção sequencial (propagação iterativa de restrições sobre candidatos encadeados).
+    Sequential,
+}
+
+impl std::fmt::Display for HarnessSelectionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parallel => write!(f, "parallel"),
+            Self::Sequential => write!(f, "sequential"),
+        }
+    }
+}
+
+/// Métricas determinísticas verificadas de um candidato de harness para comparação contra a baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionDeterministicMetrics {
+    /// Pontuação de convergência em basis points (`0..=10_000`; maior é melhor).
+    pub convergence_score_bps: u16,
+    /// Brier score em partes por milhão (`0..=1_000_000`; menor é melhor).
+    pub brier_score_ppm: u32,
+}
+
+/// Candidato de harness acompanhado de suas métricas determinísticas e envelope RSI assinado.
+#[derive(Clone, Debug)]
+pub struct HarnessSelectionCandidate<'a> {
+    /// Identificador único do candidato ou da baseline ativa.
+    pub candidate_id: &'a str,
+    /// Métricas determinísticas medidas sob o mesmo conjunto de avaliação.
+    pub metrics: SelectionDeterministicMetrics,
+    /// Envelope RSI assinado com Ed25519 sujeito às invariantes de política e certificado.
+    pub envelope: &'a SignedRsiEvidenceEnvelope,
+}
+
+/// Detalhe estruturado de regressão determinística de seleção abaixo da baseline ativa.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRegressionError {
+    /// Modo de recursão de seleção (`parallel` ou `sequential`).
+    pub mode: HarnessSelectionMode,
+    /// Identificador da baseline ativa.
+    pub baseline_id: String,
+    /// Identificador do candidato rejeitado.
+    pub candidate_id: String,
+    /// Métricas determinísticas da baseline ativa.
+    pub baseline_metrics: SelectionDeterministicMetrics,
+    /// Métricas determinísticas do candidato rejeitado.
+    pub candidate_metrics: SelectionDeterministicMetrics,
+    /// Motivo determinístico da regressão detectada.
+    pub reason: String,
+}
+
+impl SelectionRegressionError {
+    /// Código estruturado estável para telemetria e auditoria de regressão de seleção.
+    pub const fn reason_code(&self) -> &'static str {
+        "selection_regression_below_baseline"
+    }
+}
+
+impl std::fmt::Display for SelectionRegressionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "regressão de seleção ({}) abaixo da baseline '{}': candidato '{}' ({}; convergence {} bps vs baseline {} bps; brier {} ppm vs baseline {} ppm)",
+            self.mode,
+            self.baseline_id,
+            self.candidate_id,
+            self.reason,
+            self.candidate_metrics.convergence_score_bps,
+            self.baseline_metrics.convergence_score_bps,
+            self.candidate_metrics.brier_score_ppm,
+            self.baseline_metrics.brier_score_ppm
+        )
+    }
+}
+
+impl std::error::Error for SelectionRegressionError {}
+
+/// Veredito tipado emitido após validação criptográfica e anti-regressão de seleção de harness.
+#[must_use = "o veredito de seleção de harness deve ser verificado pelo consumidor"]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessSelectionVerdict {
+    /// Modo de recursão utilizado (`parallel` ou `sequential`).
+    pub mode: HarnessSelectionMode,
+    /// Quantidade de candidatos avaliados na rodada de seleção.
+    pub evaluated_candidates: usize,
+    /// Identificador da baseline ativa contra a qual os candidatos foram comparados.
+    pub baseline_id: String,
+    /// Hash do acumulador RSI verificado da baseline ativa.
+    pub baseline_accumulator_hash: Digest32,
+    /// Identificador do candidato selecionado sem regressão.
+    pub selected_candidate_id: String,
+    /// Hash do acumulador RSI verificado do candidato selecionado.
+    pub selected_accumulator_hash: Digest32,
+    /// Métricas determinísticas da baseline ativa.
+    pub baseline_metrics: SelectionDeterministicMetrics,
+    /// Métricas determinísticas do candidato selecionado.
+    pub selected_metrics: SelectionDeterministicMetrics,
+    /// Margem de `convergence_score_bps` sobre a baseline (`>= 0`).
+    pub convergence_delta_bps: i32,
+    /// Redução de `brier_score_ppm` em relação à baseline (`>= 0`; positivo indica melhora).
+    pub brier_improvement_ppm: i64,
+}
+
+/// Portão fail-closed de seleção comparativa de candidatos de harness sobre `RsiEvidenceVerifier`.
+pub struct SelectionRegressionGuard<'a> {
+    verifier: &'a dyn RsiEvidenceVerifier,
+}
+
+impl SelectionDeterministicMetrics {
+    /// Valida os limites determinísticos (`convergence_score_bps <= 10_000` e `brier_score_ppm <= 1_000_000`).
+    pub fn validate(&self, mode: HarnessSelectionMode) -> Result<(), RsiVerifierError> {
+        if self.convergence_score_bps > MAX_SELECTION_SCORE_BPS {
+            return Err(RsiVerifierError::SelectionRegressionBelowBaseline {
+                mode,
+                reason: format!(
+                    "convergence_score_bps fora do limite 0..={MAX_SELECTION_SCORE_BPS}: {}",
+                    self.convergence_score_bps
+                ),
+            });
+        }
+        if self.brier_score_ppm > MAX_SELECTION_BRIER_PPM {
+            return Err(RsiVerifierError::SelectionRegressionBelowBaseline {
+                mode,
+                reason: format!(
+                    "brier_score_ppm fora do limite 0..={MAX_SELECTION_BRIER_PPM}: {}",
+                    self.brier_score_ppm
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl From<SelectionRegressionError> for RsiVerifierError {
+    fn from(err: SelectionRegressionError) -> Self {
+        Self::SelectionRegressionBelowBaseline {
+            mode: err.mode,
+            reason: err.to_string(),
+        }
+    }
+}
+
+impl<'a> SelectionRegressionGuard<'a> {
+    /// Cria um novo portão anti-regressão vinculado ao verificador RSI informado.
+    pub fn new(verifier: &'a dyn RsiEvidenceVerifier) -> Self {
+        Self { verifier }
+    }
+
+    /// Retorna o verificador de envelopes RSI associado a este portão.
+    pub fn verifier(&self) -> &'a dyn RsiEvidenceVerifier {
+        self.verifier
+    }
+
+    /// Verifica um único candidato contra a baseline ativa exigindo integridade de envelope RSI
+    /// e ausência de regressão em `convergence_score_bps`, `brier_score_ppm` e envelope neural v3.
+    pub fn verify_candidate_against_baseline(
+        &self,
+        mode: HarnessSelectionMode,
+        baseline: &HarnessSelectionCandidate<'_>,
+        candidate: &HarnessSelectionCandidate<'_>,
+    ) -> Result<HarnessSelectionVerdict, RsiVerifierError> {
+        baseline.metrics.validate(mode)?;
+        candidate.metrics.validate(mode)?;
+        let baseline_acc = self.verifier.verify_envelope(baseline.envelope)?;
+        let candidate_acc = self.verifier.verify_envelope(candidate.envelope)?;
+        self.check_non_regression(
+            mode,
+            baseline,
+            baseline_acc.accumulator_hash(),
+            candidate,
+            candidate_acc.accumulator_hash(),
+            1,
+        )
+    }
+
+    /// Seleciona deterministicamente o melhor candidato sob recursão paralela e bloqueia em modo
+    /// fail-closed caso qualquer envelope viole invariantes ou o melhor candidato regrida abaixo
+    /// da baseline ativa.
+    pub fn select_parallel(
+        &self,
+        baseline: &HarnessSelectionCandidate<'_>,
+        candidates: &[HarnessSelectionCandidate<'_>],
+    ) -> Result<HarnessSelectionVerdict, RsiVerifierError> {
+        let mode = HarnessSelectionMode::Parallel;
+        if candidates.is_empty() {
+            return Err(RsiVerifierError::SelectionRegressionBelowBaseline {
+                mode,
+                reason: "empty_candidate_set".to_string(),
+            });
+        }
+        baseline.metrics.validate(mode)?;
+        let baseline_acc = self.verifier.verify_envelope(baseline.envelope)?;
+
+        let mut best: Option<(&HarnessSelectionCandidate<'_>, Digest32)> = None;
+        for candidate in candidates {
+            candidate.metrics.validate(mode)?;
+            let candidate_acc = self.verifier.verify_envelope(candidate.envelope)?;
+            let is_better = match best {
+                None => true,
+                Some((current_best, _)) => {
+                    candidate.metrics.convergence_score_bps
+                        > current_best.metrics.convergence_score_bps
+                        || (candidate.metrics.convergence_score_bps
+                            == current_best.metrics.convergence_score_bps
+                            && candidate.metrics.brier_score_ppm
+                                < current_best.metrics.brier_score_ppm)
+                        || (candidate.metrics.convergence_score_bps
+                            == current_best.metrics.convergence_score_bps
+                            && candidate.metrics.brier_score_ppm
+                                == current_best.metrics.brier_score_ppm
+                            && candidate.candidate_id < current_best.candidate_id)
+                }
+            };
+            if is_better {
+                best = Some((candidate, candidate_acc.accumulator_hash()));
+            }
+        }
+
+        let (selected, selected_acc_hash) =
+            best.expect("conjunto de candidatos validado como não vazio");
+        self.check_non_regression(
+            mode,
+            baseline,
+            baseline_acc.accumulator_hash(),
+            selected,
+            selected_acc_hash,
+            candidates.len(),
+        )
+    }
+
+    /// Avalia uma cadeia de candidatos sob recursão sequencial (propagação de restrições) e
+    /// bloqueia em modo fail-closed qualquer etapa que viole invariantes de envelope ou regrida
+    /// abaixo da baseline ativa em `convergence_score_bps` ou `brier_score_ppm`.
+    pub fn select_sequential(
+        &self,
+        baseline: &HarnessSelectionCandidate<'_>,
+        chain: &[HarnessSelectionCandidate<'_>],
+    ) -> Result<HarnessSelectionVerdict, RsiVerifierError> {
+        let mode = HarnessSelectionMode::Sequential;
+        if chain.is_empty() {
+            return Err(RsiVerifierError::SelectionRegressionBelowBaseline {
+                mode,
+                reason: "empty_candidate_chain".to_string(),
+            });
+        }
+        baseline.metrics.validate(mode)?;
+        let baseline_acc = self.verifier.verify_envelope(baseline.envelope)?;
+        let baseline_hash = baseline_acc.accumulator_hash();
+
+        let mut last_verdict: Option<HarnessSelectionVerdict> = None;
+        for candidate in chain {
+            candidate.metrics.validate(mode)?;
+            let candidate_acc = self.verifier.verify_envelope(candidate.envelope)?;
+            let verdict = self.check_non_regression(
+                mode,
+                baseline,
+                baseline_hash,
+                candidate,
+                candidate_acc.accumulator_hash(),
+                chain.len(),
+            )?;
+            last_verdict = Some(verdict);
+        }
+
+        Ok(last_verdict.expect("cadeia de candidatos validada como não vazia"))
+    }
+
+    fn check_non_regression(
+        &self,
+        mode: HarnessSelectionMode,
+        baseline: &HarnessSelectionCandidate<'_>,
+        baseline_accumulator_hash: Digest32,
+        candidate: &HarnessSelectionCandidate<'_>,
+        selected_accumulator_hash: Digest32,
+        evaluated_candidates: usize,
+    ) -> Result<HarnessSelectionVerdict, RsiVerifierError> {
+        let convergence_regressed =
+            candidate.metrics.convergence_score_bps < baseline.metrics.convergence_score_bps;
+        let brier_regressed = candidate.metrics.brier_score_ppm > baseline.metrics.brier_score_ppm;
+
+        if convergence_regressed || brier_regressed {
+            let reason = match (convergence_regressed, brier_regressed) {
+                (true, true) => {
+                    "convergence_score_bps_below_baseline_and_brier_score_ppm_above_baseline"
+                }
+                (true, false) => "convergence_score_bps_below_baseline",
+                (false, true) => "brier_score_ppm_above_baseline",
+                (false, false) => unreachable!(),
+            };
+            let err = SelectionRegressionError {
+                mode,
+                baseline_id: baseline.candidate_id.to_string(),
+                candidate_id: candidate.candidate_id.to_string(),
+                baseline_metrics: baseline.metrics,
+                candidate_metrics: candidate.metrics,
+                reason: reason.to_string(),
+            };
+            return Err(err.into());
+        }
+
+        if let (Some(base_cert), Some(cand_cert)) = (
+            baseline.envelope.neural_abstraction_certificate.as_ref(),
+            candidate.envelope.neural_abstraction_certificate.as_ref(),
+        ) {
+            if cand_cert.agent_envelope_e6.safety_e6 < base_cert.agent_envelope_e6.safety_e6
+                || cand_cert.agent_envelope_e6.utility_e6 < base_cert.agent_envelope_e6.utility_e6
+            {
+                let err = SelectionRegressionError {
+                    mode,
+                    baseline_id: baseline.candidate_id.to_string(),
+                    candidate_id: candidate.candidate_id.to_string(),
+                    baseline_metrics: baseline.metrics,
+                    candidate_metrics: candidate.metrics,
+                    reason: "neural_envelope_regressed_below_baseline".to_string(),
+                };
+                return Err(err.into());
+            }
+        }
+
+        Ok(HarnessSelectionVerdict {
+            mode,
+            evaluated_candidates,
+            baseline_id: baseline.candidate_id.to_string(),
+            baseline_accumulator_hash,
+            selected_candidate_id: candidate.candidate_id.to_string(),
+            selected_accumulator_hash,
+            baseline_metrics: baseline.metrics,
+            selected_metrics: candidate.metrics,
+            convergence_delta_bps: i32::from(candidate.metrics.convergence_score_bps)
+                - i32::from(baseline.metrics.convergence_score_bps),
+            brier_improvement_ppm: i64::from(baseline.metrics.brier_score_ppm)
+                - i64::from(candidate.metrics.brier_score_ppm),
+        })
+    }
+}
+
 /// Erro unificado de verificação de envelope e evidência RSI.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum RsiVerifierError {
@@ -109,6 +457,11 @@ pub enum RsiVerifierError {
         candidate_id: String,
         reason: String,
     },
+    #[error("regressão de seleção de candidato abaixo da baseline ativa ({mode}): {reason}")]
+    SelectionRegressionBelowBaseline {
+        mode: HarnessSelectionMode,
+        reason: String,
+    },
     #[error("erro de serialização canônica do envelope: {0}")]
     Serialization(String),
     #[error("falha na verificação canônica de evidência RSI (arkhe-ann-spec): {0}")]
@@ -135,6 +488,7 @@ impl RsiVerifierError {
             Self::NeuralCertificateDigestMismatch { .. } => "certificate_digest_mismatch",
             Self::EvalVerdictHashMismatch { .. } => "eval_verdict_hash_mismatch",
             Self::SelectionRegressionRejected { .. } => "harness_selection_regression_rejected",
+            Self::SelectionRegressionBelowBaseline { .. } => "selection_regression_below_baseline",
             Self::Serialization(_) => "envelope_serialization_error",
             Self::CanonicalEvidence(_) => "canonical_evidence_rejected",
         }

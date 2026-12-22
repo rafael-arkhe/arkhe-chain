@@ -1,5 +1,5 @@
 {
-  "schema_version": "arkhe-formal-bundle-lock-v1",
+  "schema_version": "arkhe-formal-bundle-lock-v2",
   "bundle_name": "arkhe-formal-bundle",
   "version": "v2.0.0",
   "source_repo": "rafael-arkhe/arkhe",
@@ -20,5 +20,18 @@
     "manifest.json": {
       "sha256": "e0b386d4143b997444539354a75fa0ba900f2d1f8ed935a0aa19084fc1da2376"
     }
+  },
+  "trusted_base_manifest": {
+    "axioms_manifest_hash": "12818b26ac469b8726b5be7ebb264ed923b97ffeda4b0e0fba11118d75fc9daf",
+    "binary_hash": "558bbec45aa978720f2a64fe4f1076c0563a933f7f281cc8d5be262febdeb2eb",
+    "compiler_version": "leanprover/lean4:v4.32.0",
+    "declared_scope": "arkhe-formal-bundle:v2.0.0:offline-verification:AGIKernel+agi_params+agi_kernel_vectors",
+    "proof_hash": "203745992cbd5f8cfed5680f66805916a3b830ebad12b2dd0988fb1aed00f0b9",
+    "residual_risks": [
+      "Verificação offline valida integridade SHA-256 do bundle e paridade dos artefatos gerados sem reexecutar o kernel Lean localmente.",
+      "Confiança na proveniência do tarball depende da fixação imutável de formal/bundle.lock.json e de formal/lean-llm-agi/lean-toolchain no repositório."
+    ],
+    "schema_version": "arkhe-trusted-base-manifest-v1",
+    "source_hash": "0cba878ad555a7d944ea52eb67c0402a22192ff5468370d7b11c35311bdc6281"
   }
 }

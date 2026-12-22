@@ -66,5 +66,6 @@
       "lean_shared_artifact": "libleanshared.dylib",
       "container_libdir": "/usr/local/lib/arkhe"
     }
-  }
+  },
+  "trusted_base_sha256": "e704bfa2511824c47ab469075de4d443ae1bc13270597f26518e516573123206"
 }

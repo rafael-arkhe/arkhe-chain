@@ -3,8 +3,8 @@
 
 use arkhe_agent::eval_learning::{
     predict, AtomicCheckpointStore, CheckpointCommitError, FilesystemCheckpointStore,
-    HarnessAttributionLabel, HarnessAttributionSummary, HarnessEditScope, HarnessSelectionOutcome,
-    HarnessSelectionVerdict, RsiConvergenceCheckpoint,
+    HarnessAttributionLabel, HarnessAttributionSummary, HarnessEditScope, HarnessSelectionMode,
+    RsiConvergenceCheckpoint, SelectionRegressionGuard,
 };
 use arkhe_cognition_sdk::Digest32;
 use serde_json::json;
@@ -522,146 +522,182 @@ fn checkpoint_promotion_rejects_confounded_or_unattributed_harness_edit() {
 
 #[test]
 fn checkpoint_promotion_rejects_harness_selection_regression_below_baseline() {
-    let tmp = TempTestDir::new("harness-selection-regression");
+    let tmp = TempTestDir::new("selection-regression-guard");
     let target_path = tmp.path().join("rsi_convergence.checkpoint.json");
     let store = FilesystemCheckpointStore::new();
 
-    // 1. Promove baseline v1 (convergence_score_bps = 9_400, brier_score_ppm = 18_500).
-    let baseline_v1 =
-        RsiConvergenceCheckpoint::new("rsi-baseline-001", 1, 42, 3, 2, 9_400, 18_500, None)
+    // 1. Baseline ativa v1 promovida em disco.
+    let baseline =
+        RsiConvergenceCheckpoint::new("rsi-baseline-v1", 1, 42, 3, 2, 9_400, 18_500, None)
             .expect("construir baseline v1");
     let _ = store
-        .commit_atomic(&target_path, &baseline_v1)
+        .commit_atomic(&target_path, &baseline)
         .expect("promover baseline v1");
 
-    let valid_attr = HarnessAttributionSummary::new(
-        HarnessEditScope::Dom,
-        HarnessAttributionLabel::Helped,
-        Digest32([0x88; 32]),
-        "ext-replicator-02",
-    );
+    let helped_attr = |tag: u8| {
+        Some(HarnessAttributionSummary::new(
+            HarnessEditScope::Inv,
+            HarnessAttributionLabel::Helped,
+            Digest32([tag; 32]),
+            "ext-replicator-02",
+        ))
+    };
 
-    // 2. Candidato com atribuição válida mas regressão em convergence_score_bps (9_200 < 9_400)
-    // deve ser rejeitado em modo fail-closed tanto em `promote()` quanto em `commit_atomic()`.
-    let regressed_convergence = RsiConvergenceCheckpoint::new_with_harness_attribution(
-        "rsi-cand-regressed-conv",
+    // 2. Seleção paralela: melhor entre N candidatos ainda regride em convergence_score_bps
+    //    mesmo portando atribuição `Helped` e época monotônica.
+    let parallel_cand_a = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-parallel-a",
         2,
-        43,
+        101,
         3,
         2,
-        9_200,
-        15_000,
-        Some(baseline_v1.payload_digest),
-        Some(valid_attr.clone()),
+        9_100,
+        17_000,
+        Some(baseline.payload_digest),
+        helped_attr(0x11),
     )
-    .expect("construir candidato com regressão de convergência");
-
-    let staged_conv = store
-        .stage_checkpoint(&target_path, &regressed_convergence)
-        .expect("staging do candidato com regressão de convergência");
-    match store.promote(staged_conv, Some(baseline_v1.payload_digest)) {
-        Err(CheckpointCommitError::HarnessSelectionRegression {
-            baseline_convergence_score_bps,
-            candidate_convergence_score_bps,
-            verdict,
-            ..
-        }) => {
-            assert_eq!(baseline_convergence_score_bps, 9_400);
-            assert_eq!(candidate_convergence_score_bps, 9_200);
-            assert_eq!(verdict.outcome, HarnessSelectionOutcome::RejectRegression);
-            assert!(!verdict.is_promoted());
-            assert_eq!(verdict.convergence_delta_bps, -200);
-        }
-        other => panic!(
-            "esperava HarnessSelectionRegression em promote() para queda de convergence_score_bps, obteve {other:?}"
-        ),
-    }
-    assert!(list_stage_files(tmp.path()).is_empty());
-
-    assert!(
-        matches!(
-            store.commit_atomic(&target_path, &regressed_convergence),
-            Err(CheckpointCommitError::HarnessSelectionRegression { .. })
-        ),
-        "commit_atomic() também deve rejeitar regressão de convergence_score_bps abaixo da baseline"
-    );
-
-    // 3. Candidato com convergence_score_bps maior mas regressão em brier_score_ppm (21_000 > 18_500)
-    // deve ser rejeitado em modo fail-closed.
-    let regressed_brier = RsiConvergenceCheckpoint::new_with_harness_attribution(
-        "rsi-cand-regressed-brier",
+    .expect("construir candidato paralelo A");
+    let parallel_cand_b = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-parallel-b",
         2,
-        44,
+        102,
+        3,
+        2,
+        9_350,
+        16_500,
+        Some(baseline.payload_digest),
+        helped_attr(0x12),
+    )
+    .expect("construir candidato paralelo B");
+
+    let parallel_err = SelectionRegressionGuard::select_parallel(
+        &baseline,
+        &[parallel_cand_a, parallel_cand_b.clone()],
+    )
+    .expect_err("seleção paralela cujo melhor candidato regride abaixo da baseline deve falhar");
+    assert_eq!(
+        parallel_err.reason_code(),
+        "selection_regression_below_baseline"
+    );
+    match parallel_err {
+        CheckpointCommitError::SelectionRegressionBelowBaseline(ref detail) => {
+            assert_eq!(detail.selection_mode, HarnessSelectionMode::Parallel);
+            assert_eq!(detail.candidate_checkpoint_id, "rsi-parallel-b");
+            assert_eq!(detail.baseline_convergence_score_bps, 9_400);
+            assert_eq!(detail.candidate_convergence_score_bps, 9_350);
+        }
+        other => panic!("esperava SelectionRegressionBelowBaseline, obteve {other:?}"),
+    }
+
+    // Promoção direta via `promote()` e `commit_atomic()` também deve bloquear e executar rollback do staging.
+    let staged_regressed_conv = store
+        .stage_checkpoint(&target_path, &parallel_cand_b)
+        .expect("staging de candidato regressivo");
+    let stage_path_conv = staged_regressed_conv.stage_path.clone();
+    let promote_conv_err = store
+        .promote(staged_regressed_conv, Some(baseline.payload_digest))
+        .expect_err("promote() deve bloquear regressão em convergence_score_bps mesmo com Helped");
+    assert_eq!(
+        promote_conv_err.reason_code(),
+        "selection_regression_below_baseline"
+    );
+    assert!(
+        !stage_path_conv.exists(),
+        "rollback verificável deve remover o arquivo de staging após rejeição anti-regressão"
+    );
+    assert!(matches!(
+        store.commit_atomic(&target_path, &parallel_cand_b),
+        Err(CheckpointCommitError::SelectionRegressionBelowBaseline(_))
+    ));
+
+    // 3. Seleção sequencial: propagação de restrições melhora etapa 1 mas degrada brier_score_ppm na etapa 2.
+    let seq_step_1 = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-seq-step-1",
+        2,
+        201,
+        3,
+        2,
+        9_500,
+        17_000,
+        Some(baseline.payload_digest),
+        helped_attr(0x21),
+    )
+    .expect("construir etapa sequencial 1");
+    let seq_step_2_regressed_brier = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-seq-step-2-brier",
+        2,
+        202,
         3,
         2,
         9_600,
-        21_000,
-        Some(baseline_v1.payload_digest),
-        Some(valid_attr.clone()),
+        19_200,
+        Some(baseline.payload_digest),
+        helped_attr(0x22),
     )
-    .expect("construir candidato com regressão de Brier");
+    .expect("construir etapa sequencial 2 com regressão de Brier");
 
-    let staged_brier = store
-        .stage_checkpoint(&target_path, &regressed_brier)
-        .expect("staging do candidato com regressão de Brier");
-    match store.promote(staged_brier, Some(baseline_v1.payload_digest)) {
-        Err(CheckpointCommitError::HarnessSelectionRegression {
-            baseline_brier_score_ppm,
-            candidate_brier_score_ppm,
-            verdict,
-            ..
-        }) => {
-            assert_eq!(baseline_brier_score_ppm, 18_500);
-            assert_eq!(candidate_brier_score_ppm, 21_000);
-            assert_eq!(verdict.outcome, HarnessSelectionOutcome::RejectRegression);
-            assert_eq!(verdict.brier_delta_ppm, 2_500);
+    let seq_err = SelectionRegressionGuard::select_sequential(
+        &baseline,
+        &[seq_step_1.clone(), seq_step_2_regressed_brier.clone()],
+    )
+    .expect_err("seleção sequencial que eleva brier_score_ppm acima da baseline deve falhar");
+    assert_eq!(seq_err.reason_code(), "selection_regression_below_baseline");
+    match seq_err {
+        CheckpointCommitError::SelectionRegressionBelowBaseline(ref detail) => {
+            assert_eq!(detail.selection_mode, HarnessSelectionMode::Sequential);
+            assert_eq!(detail.candidate_checkpoint_id, "rsi-seq-step-2-brier");
+            assert_eq!(detail.baseline_brier_score_ppm, 18_500);
+            assert_eq!(detail.candidate_brier_score_ppm, 19_200);
         }
-        other => panic!(
-            "esperava HarnessSelectionRegression em promote() para alta de brier_score_ppm, obteve {other:?}"
-        ),
+        other => panic!("esperava SelectionRegressionBelowBaseline, obteve {other:?}"),
     }
+
+    let staged_regressed_brier = store
+        .stage_checkpoint(&target_path, &seq_step_2_regressed_brier)
+        .expect("staging de candidato com regressão de Brier");
+    assert!(matches!(
+        store.promote(staged_regressed_brier, Some(baseline.payload_digest)),
+        Err(CheckpointCommitError::SelectionRegressionBelowBaseline(_))
+    ));
     assert!(list_stage_files(tmp.path()).is_empty());
 
-    assert!(
-        matches!(
-            store.commit_atomic(&target_path, &regressed_brier),
-            Err(CheckpointCommitError::HarnessSelectionRegression { .. })
-        ),
-        "commit_atomic() também deve rejeitar regressão de brier_score_ppm acima da baseline"
-    );
-
-    // Baseline v1 permanece intacta em disco após todas as rejeições.
+    // Baseline v1 deve permanecer intacta em disco após todas as rejeições.
     assert_eq!(
         store
             .load_verified(&target_path)
             .expect("recarregar baseline v1")
-            .expect("baseline v1 intacta"),
-        baseline_v1
+            .expect("baseline v1 preservada"),
+        baseline
     );
 
-    // 4. Candidato sem regressão (convergence >= 9_400 e brier <= 18_500) passa no veredito e promove.
-    let non_regressing = RsiConvergenceCheckpoint::new_with_harness_attribution(
-        "rsi-cand-improved",
+    // 4. Seleção paralela com candidato válido sem regressão emite veredito e promove com sucesso.
+    let valid_candidate = RsiConvergenceCheckpoint::new_with_harness_attribution(
+        "rsi-parallel-winner",
         2,
-        45,
+        301,
         4,
         1,
         9_650,
         14_000,
-        Some(baseline_v1.payload_digest),
-        Some(valid_attr),
+        Some(baseline.payload_digest),
+        helped_attr(0x31),
     )
-    .expect("construir candidato melhorado");
-    let verdict = HarnessSelectionVerdict::evaluate(&baseline_v1, &non_regressing);
-    assert!(verdict.is_promoted());
-    assert_eq!(verdict.outcome, HarnessSelectionOutcome::Promote);
+    .expect("construir candidato vencedor sem regressão");
 
-    let staged_ok = store
-        .stage_checkpoint(&target_path, &non_regressing)
-        .expect("staging de candidato válido");
+    let parallel_pool = [parallel_cand_b, valid_candidate.clone()];
+    let (selected, verdict) = SelectionRegressionGuard::select_parallel(&baseline, &parallel_pool)
+        .expect("seleção paralela com candidato superior à baseline deve ser aprovada");
+    assert_eq!(selected.checkpoint_id, "rsi-parallel-winner");
+    assert_eq!(verdict.mode, HarnessSelectionMode::Parallel);
+    assert_eq!(verdict.evaluated_candidates, 2);
+    assert_eq!(verdict.convergence_delta_bps, 250);
+    assert_eq!(verdict.brier_improvement_ppm, 4_500);
+
+    let staged_winner = store
+        .stage_checkpoint(&target_path, selected)
+        .expect("staging do vencedor");
     let receipt = store
-        .promote(staged_ok, Some(baseline_v1.payload_digest))
-        .expect("promover candidato sem regressão");
-    assert_eq!(receipt.promoted_digest, non_regressing.payload_digest);
-    assert_eq!(receipt.previous_digest, Some(baseline_v1.payload_digest));
+        .promote(staged_winner, Some(baseline.payload_digest))
+        .expect("promover candidato vencedor sem regressão");
+    assert_eq!(receipt.promoted_digest, valid_candidate.payload_digest);
 }

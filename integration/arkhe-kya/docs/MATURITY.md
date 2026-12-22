@@ -13,7 +13,7 @@ externa, aceitação comercial ou interoperabilidade com serviços não exercita
 | Apresentação | 1 teste em `tests/presentation.rs` | Contêiner não confiável, contexto/policy fora dele |
 | WASM | 9 casos de paridade nativo/Node, incluindo piso de sequência | Sem browser E2E ou storage browser |
 | Sigstore/witness adapter | 13 testes Node em `anchor/anchor.test.mjs` | Log e witnesses locais; publicação pública pendente |
-| ICP-Brasil/KYA Brasil | ADR-010 e pacote/repositório identificados | Sem credential/certificado real; utilizador escolheu fixtures sintéticas |
+| ICP-Brasil/KYA Brasil | ADR-010 e pacote/repositório identificados | Sem credential/certificado real; usuário escolheu fixtures sintéticas |
 | SafeTensors/ONNX/GGUF real KYA | Não implementado neste PoC | Hash declarado não prova validade do formato/proveniência |
 | Quote TEE | Não implementada | `Observed` ou root pin não bastam |
 | `VERIFIED` de produção | [ADR-007](../../../docs/adr/ADR-007-verified-path.md) define caminho e tabela normativa | Integrações/evidências reais pendentes; não há teste positivo fictício |
@@ -36,5 +36,5 @@ vêm do consumidor. `evaluated_at` não é uma consulta cadastral externa.
 
 Não há integração KYA↔E02 implementada. Um `declared_model_blake3` KYA não é
 automaticamente um `dataset_digest` E02. Referências históricas ao manifest E02
-servem apenas ao controlo de regressão de outro artefacto no mesmo workspace;
+servem apenas ao controle de regressão de outro artefato no mesmo workspace;
 não são eixo de produto ou evidência de identidade/runtime KYA.

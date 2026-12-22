@@ -580,7 +580,71 @@ impl PostCrashReconciliationSource for InMemoryDurableDispatchOutbox {
 #[derive(Debug)]
 pub struct FileDurableDispatchOutbox {
     path: PathBuf,
-    entries: Mutex<BTreeMap<String, DispatchOutboxEntry>>,
+    entries: tokio::sync::Mutex<BTreeMap<String, DispatchOutboxEntry>>,
+}
+
+fn write_atomic_bytes(path: &Path, encoded: &[u8]) -> Result<(), DispatchOutboxError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                DispatchOutboxError::Storage(format!(
+                    "falha ao criar diretório do outbox durável ({}): {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("exec-outbox"),
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut file = fs::File::create(&tmp_path).map_err(|e| {
+        DispatchOutboxError::Storage(format!(
+            "falha ao criar arquivo temporário do outbox ({}): {e}",
+            tmp_path.display()
+        ))
+    })?;
+    file.write_all(encoded).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        DispatchOutboxError::Storage(format!(
+            "falha ao gravar arquivo temporário do outbox ({}): {e}",
+            tmp_path.display()
+        ))
+    })?;
+    file.sync_all().map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        DispatchOutboxError::Storage(format!(
+            "falha ao sincronizar (fsync) outbox durável ({}): {e}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        DispatchOutboxError::Storage(format!(
+            "falha ao renomear atomicamente outbox durável para {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+async fn persist_entries_blocking(
+    path: PathBuf,
+    bytes: Vec<u8>,
+) -> Result<(), DispatchOutboxError> {
+    tokio::task::spawn_blocking(move || write_atomic_bytes(&path, &bytes))
+        .await
+        .map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "falha na tarefa bloqueante de persistência do outbox durável: {e}"
+            ))
+        })?
 }
 
 impl FileDurableDispatchOutbox {
@@ -616,7 +680,7 @@ impl FileDurableDispatchOutbox {
 
         Ok(Self {
             path,
-            entries: Mutex::new(entries),
+            entries: tokio::sync::Mutex::new(entries),
         })
     }
 
@@ -624,71 +688,20 @@ impl FileDurableDispatchOutbox {
         &self.path
     }
 
-    fn lock_entries(
+    async fn lock_entries(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, DispatchOutboxEntry>>, DispatchOutboxError>
-    {
-        self.entries
-            .lock()
-            .map_err(|_| DispatchOutboxError::Storage("mutex do outbox durável envenenado".into()))
+    ) -> tokio::sync::MutexGuard<'_, BTreeMap<String, DispatchOutboxEntry>> {
+        self.entries.lock().await
     }
 
-    fn persist_atomic(
+    async fn persist_atomic(
         &self,
         entries: &BTreeMap<String, DispatchOutboxEntry>,
     ) -> Result<(), DispatchOutboxError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    DispatchOutboxError::Storage(format!(
-                        "falha ao criar diretório do outbox durável ({}): {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
-        let encoded = serde_json::to_vec_pretty(entries).map_err(|e| {
+        let encoded = serde_json::to_vec(entries).map_err(|e| {
             DispatchOutboxError::Storage(format!("falha ao serializar outbox durável: {e}"))
         })?;
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            self.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("exec-outbox"),
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        );
-        let tmp_path = self.path.with_file_name(tmp_name);
-        let mut file = fs::File::create(&tmp_path).map_err(|e| {
-            DispatchOutboxError::Storage(format!(
-                "falha ao criar arquivo temporário do outbox ({}): {e}",
-                tmp_path.display()
-            ))
-        })?;
-        file.write_all(&encoded).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            DispatchOutboxError::Storage(format!(
-                "falha ao gravar arquivo temporário do outbox ({}): {e}",
-                tmp_path.display()
-            ))
-        })?;
-        file.sync_all().map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            DispatchOutboxError::Storage(format!(
-                "falha ao sincronizar (fsync) outbox durável ({}): {e}",
-                tmp_path.display()
-            ))
-        })?;
-        drop(file);
-        fs::rename(&tmp_path, &self.path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            DispatchOutboxError::Storage(format!(
-                "falha ao renomear atomicamente outbox durável para {}: {e}",
-                self.path.display()
-            ))
-        })?;
-        Ok(())
+        persist_entries_blocking(self.path.clone(), encoded).await
     }
 }
 
@@ -699,11 +712,11 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         request: &ExternalProviderRequest,
     ) -> Result<OutboxReserveOutcome, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
+        let mut guard = self.lock_entries().await;
         let mut staged = guard.clone();
         let outcome = apply_begin_execute(&mut staged, idempotency_key, request)?;
         if matches!(outcome, OutboxReserveOutcome::ExecuteAcquired(_)) {
-            self.persist_atomic(&staged)?;
+            self.persist_atomic(&staged).await?;
             *guard = staged;
         }
         Ok(outcome)
@@ -714,10 +727,10 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         receipt: &ExternalProviderReceipt,
     ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
+        let mut guard = self.lock_entries().await;
         let mut staged = guard.clone();
         let entry = apply_mark_committed(&mut staged, idempotency_key, receipt)?;
-        self.persist_atomic(&staged)?;
+        self.persist_atomic(&staged).await?;
         *guard = staged;
         Ok(entry)
     }
@@ -727,10 +740,10 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         reason: &str,
     ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
+        let mut guard = self.lock_entries().await;
         let mut staged = guard.clone();
         let entry = apply_mark_reconciliation_required(&mut staged, idempotency_key, reason)?;
-        self.persist_atomic(&staged)?;
+        self.persist_atomic(&staged).await?;
         *guard = staged;
         Ok(entry)
     }
@@ -740,10 +753,10 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         reason: &str,
     ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
+        let mut guard = self.lock_entries().await;
         let mut staged = guard.clone();
         let entry = apply_mark_compensated(&mut staged, idempotency_key, reason)?;
-        self.persist_atomic(&staged)?;
+        self.persist_atomic(&staged).await?;
         *guard = staged;
         Ok(entry)
     }
@@ -752,12 +765,12 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         &self,
         idempotency_key: &str,
     ) -> Result<Option<DispatchOutboxEntry>, DispatchOutboxError> {
-        let guard = self.lock_entries()?;
+        let guard = self.lock_entries().await;
         Ok(guard.get(idempotency_key).cloned())
     }
 
     async fn pending_reconciliation_count(&self) -> Result<usize, DispatchOutboxError> {
-        let guard = self.lock_entries()?;
+        let guard = self.lock_entries().await;
         Ok(count_pending_reconciliation(&guard))
     }
 }
