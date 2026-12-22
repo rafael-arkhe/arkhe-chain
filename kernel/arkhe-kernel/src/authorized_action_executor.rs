@@ -73,7 +73,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-utils"))]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -2127,6 +2127,224 @@ struct MmapJournalSyncTelemetry {
     expansion_sync_all_barriers: AtomicU64,
     forced_sync_data_calls: AtomicU64,
     steady_state_sync_data_calls: AtomicU64,
+    async_worker_sync_data_calls: AtomicU64,
+}
+
+struct AsyncFlushState {
+    notify_seq: AtomicU64,
+    worker_idle: AtomicBool,
+    worker_in_coalesce: AtomicBool,
+    shutdown: AtomicBool,
+    park_mutex: Mutex<bool>,
+    park_cv: Condvar,
+    #[cfg(test)]
+    inject_io_error: AtomicBool,
+}
+
+struct AsyncFlushWorker {
+    state: Arc<AsyncFlushState>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+const ASYNC_FLUSH_COALESCE_INTERVAL: Duration = Duration::from_millis(10);
+
+impl AsyncFlushWorker {
+    fn spawn(shared: Arc<MmapJournalShared>, sync_file: File) -> Result<Self, String> {
+        let state = Arc::new(AsyncFlushState {
+            notify_seq: AtomicU64::new(0),
+            worker_idle: AtomicBool::new(false),
+            worker_in_coalesce: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            park_mutex: Mutex::new(false),
+            park_cv: Condvar::new(),
+            #[cfg(test)]
+            inject_io_error: AtomicBool::new(false),
+        });
+        let worker_state = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("arkhe-mmap-journal-flush".into())
+            .spawn(move || {
+                let mut dirty_since: Option<std::time::Instant> = None;
+                let mut last_seen_notify = 0u64;
+                loop {
+                    if !shared.healthy.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let issued = shared.ring.issued_ticket();
+                    let completed = shared.ring.completed_ticket();
+                    if issued > completed {
+                        if shared
+                            .leader_active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            match shared.run_leader_loop(None, false) {
+                                Ok(()) => {
+                                    if dirty_since.is_none() {
+                                        dirty_since = Some(std::time::Instant::now());
+                                    }
+                                }
+                                Err(_) => {
+                                    // `run_leader_loop` já marcou `healthy=false` e `last_error`.
+                                    return;
+                                }
+                            }
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                        // Continua drenando o ring antes de sincronizar em disco se houver
+                        // quadros novos, a menos que o intervalo de coalescência tenha expirado.
+                        if dirty_since
+                            .map(|t| t.elapsed() < ASYNC_FLUSH_COALESCE_INTERVAL)
+                            .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                    }
+
+                    if let Some(since) = dirty_since {
+                        if since.elapsed() >= ASYNC_FLUSH_COALESCE_INTERVAL
+                            || worker_state.shutdown.load(Ordering::Acquire)
+                        {
+                            #[cfg(test)]
+                            let sync_res = if worker_state.inject_io_error.load(Ordering::Acquire) {
+                                Err(std::io::Error::other(
+                                    "erro de E/S injetado no worker assíncrono de fdatasync",
+                                ))
+                            } else {
+                                sync_file.sync_data()
+                            };
+                            #[cfg(not(test))]
+                            let sync_res = sync_file.sync_data();
+
+                            match sync_res {
+                                Ok(()) => {
+                                    dirty_since = None;
+                                    #[cfg(test)]
+                                    shared
+                                        .sync_telemetry
+                                        .async_worker_sync_data_calls
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "falha no fdatasync assíncrono do journal mmap: {e}"
+                                    );
+                                    shared.record_error(&msg);
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    if worker_state.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let mut woken = match worker_state.park_mutex.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    if let Some(since) = dirty_since {
+                        worker_state
+                            .worker_in_coalesce
+                            .store(true, Ordering::SeqCst);
+                        let cur_notify = worker_state.notify_seq.load(Ordering::SeqCst);
+                        let cur_pending = shared
+                            .ring
+                            .issued_ticket()
+                            .saturating_sub(shared.ring.completed_ticket());
+                        if cur_notify != last_seen_notify
+                            || cur_pending >= 32
+                            || worker_state.shutdown.load(Ordering::SeqCst)
+                        {
+                            last_seen_notify = cur_notify;
+                            worker_state
+                                .worker_in_coalesce
+                                .store(false, Ordering::Release);
+                            continue;
+                        }
+                        *woken = false;
+                        let remaining =
+                            ASYNC_FLUSH_COALESCE_INTERVAL.saturating_sub(since.elapsed());
+                        if !remaining.is_zero() && !worker_state.shutdown.load(Ordering::Acquire) {
+                            let _ = worker_state.park_cv.wait_timeout(woken, remaining);
+                        }
+                        last_seen_notify = worker_state.notify_seq.load(Ordering::Acquire);
+                        worker_state
+                            .worker_in_coalesce
+                            .store(false, Ordering::Release);
+                        continue;
+                    }
+                    worker_state.worker_idle.store(true, Ordering::SeqCst);
+                    let cur_notify = worker_state.notify_seq.load(Ordering::SeqCst);
+                    if cur_notify != last_seen_notify
+                        || shared.ring.issued_ticket() > shared.ring.completed_ticket()
+                        || worker_state.shutdown.load(Ordering::SeqCst)
+                    {
+                        last_seen_notify = cur_notify;
+                        worker_state.worker_idle.store(false, Ordering::Release);
+                        continue;
+                    }
+                    *woken = false;
+                    while !*woken
+                        && worker_state.notify_seq.load(Ordering::Acquire) == last_seen_notify
+                        && shared.ring.issued_ticket() <= shared.ring.completed_ticket()
+                        && !worker_state.shutdown.load(Ordering::Acquire)
+                    {
+                        woken = match worker_state.park_cv.wait(woken) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    last_seen_notify = worker_state.notify_seq.load(Ordering::Acquire);
+                    worker_state.worker_idle.store(false, Ordering::Release);
+                }
+            })
+            .map_err(|e| format!("falha ao iniciar worker assíncrono do journal mmap: {e}"))?;
+
+        Ok(Self {
+            state,
+            handle: Some(handle),
+        })
+    }
+
+    #[inline]
+    fn notify_if_idle(&self) {
+        self.state.notify_seq.fetch_add(1, Ordering::SeqCst);
+        if self.state.worker_idle.load(Ordering::SeqCst) {
+            if let Ok(mut woken) = self.state.park_mutex.lock() {
+                *woken = true;
+                self.state.park_cv.notify_one();
+            }
+        }
+    }
+
+    #[inline]
+    fn notify_drain(&self) {
+        self.state.notify_seq.fetch_add(1, Ordering::SeqCst);
+        if self.state.worker_idle.load(Ordering::SeqCst)
+            || self.state.worker_in_coalesce.load(Ordering::SeqCst)
+        {
+            if let Ok(mut woken) = self.state.park_mutex.lock() {
+                *woken = true;
+                self.state.park_cv.notify_one();
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.state.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut woken) = self.state.park_mutex.lock() {
+            *woken = true;
+            self.state.park_cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Política explícita de durabilidade em disco do [`MmapNonceJournal`].
@@ -2147,11 +2365,7 @@ pub enum JournalDurabilityPolicy {
     RealtimeShmAsyncFlush,
 }
 
-/// Journal binário append-only pré-alocado com CRC32C e group commit adaptativo
-/// lock-free sobre ring-buffer [`RtFrameShm`] com política explícita de durabilidade
-/// [`JournalDurabilityPolicy`] (preservando `AAE-2`, `AAE-3` e orçamento RT `AAE-6`).
-pub struct MmapNonceJournal {
-    path: PathBuf,
+struct MmapJournalShared {
     durability_policy: JournalDurabilityPolicy,
     inner: Mutex<MmapJournalInner>,
     ring: RtFrameShm,
@@ -2160,6 +2374,15 @@ pub struct MmapNonceJournal {
     healthy: AtomicBool,
     #[cfg(test)]
     sync_telemetry: Arc<MmapJournalSyncTelemetry>,
+}
+
+/// Journal binário append-only pré-alocado com CRC32C e group commit adaptativo
+/// lock-free sobre ring-buffer [`RtFrameShm`] com política explícita de durabilidade
+/// [`JournalDurabilityPolicy`] (preservando `AAE-2`, `AAE-3` e orçamento RT `AAE-6`).
+pub struct MmapNonceJournal {
+    path: PathBuf,
+    shared: Arc<MmapJournalShared>,
+    async_flush: Option<AsyncFlushWorker>,
 }
 
 impl MmapNonceJournal {
@@ -2293,8 +2516,15 @@ impl MmapNonceJournal {
             )
         })?;
 
-        Ok(Self {
-            path,
+        let sync_file_opt = if durability_policy == JournalDurabilityPolicy::RealtimeShmAsyncFlush {
+            Some(file.try_clone().map_err(|e| {
+                format!("falha ao clonar descritor do journal mmap para worker de flush: {e}")
+            })?)
+        } else {
+            None
+        };
+
+        let shared = Arc::new(MmapJournalShared {
             durability_policy,
             inner: Mutex::new(MmapJournalInner {
                 file,
@@ -2311,23 +2541,44 @@ impl MmapNonceJournal {
             healthy: AtomicBool::new(true),
             #[cfg(test)]
             sync_telemetry,
+        });
+
+        let async_flush = if let Some(sync_file) = sync_file_opt {
+            Some(AsyncFlushWorker::spawn(Arc::clone(&shared), sync_file)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            path,
+            shared,
+            async_flush,
         })
     }
 
     /// Retorna a política de durabilidade configurada para este journal.
     pub fn durability_policy(&self) -> JournalDurabilityPolicy {
-        self.durability_policy
+        self.shared.durability_policy
+    }
+
+    #[cfg(test)]
+    fn inject_async_flush_io_error_for_test(&self) {
+        if let Some(worker) = &self.async_flush {
+            worker.state.inject_io_error.store(true, Ordering::Release);
+        }
     }
 
     #[cfg(test)]
     fn sync_telemetry(&self) -> Arc<MmapJournalSyncTelemetry> {
-        Arc::clone(&self.sync_telemetry)
+        Arc::clone(&self.shared.sync_telemetry)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
 
+impl MmapJournalShared {
     fn record_error(&self, err: &str) {
         self.healthy.store(false, Ordering::Release);
         if let Ok(mut guard) = self.last_error.write() {
@@ -2419,12 +2670,14 @@ impl MmapNonceJournal {
             })?;
         }
 
-        let needs_sync = force_sync
-            || guard
-                .drain_buf
-                .iter()
-                .any(|item| item.kind == RtFrameKind::NonceReserveSync);
-        if needs_sync {
+        let has_reserve_sync = guard
+            .drain_buf
+            .iter()
+            .any(|item| item.kind == RtFrameKind::NonceReserveSync);
+        let needs_sync_here = force_sync
+            || (self.durability_policy == JournalDurabilityPolicy::StrictSyncPerBatch
+                && has_reserve_sync);
+        if needs_sync_here {
             guard.file.sync_data().map_err(|e| {
                 let msg = format!("falha no fdatasync em grupo do journal mmap: {e}");
                 self.record_error(&msg);
@@ -2526,63 +2779,6 @@ impl MmapNonceJournal {
         }
     }
 
-    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err(self
-                .current_error()
-                .unwrap_or_else(|| "journal mmap indisponível".into()));
-        }
-        let payload = pack_rt_nonce_entry(entry);
-        let kind = if sync_data {
-            RtFrameKind::NonceReserveSync
-        } else {
-            RtFrameKind::NonceCompleteDeferred
-        };
-        let my_ticket = self
-            .ring
-            .enqueue_lock_free(kind, &payload)
-            .map_err(|e| format!("falha ao enfileirar entrada no RtFrameShm: {e}"))?;
-
-        if !sync_data {
-            // COMPLETED não requer fdatasync síncrono; permanece no ring-buffer lock-free
-            // para ser drenado no próximo lote síncrono ou em drain_pending/Drop (AAE-6).
-            return Ok(());
-        }
-
-        if self
-            .leader_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return self.run_leader_loop(Some(my_ticket), false);
-        }
-
-        let mut spins = 0u32;
-        while self.ring.completed_ticket() < my_ticket {
-            if !self.leader_active.load(Ordering::Acquire)
-                && self.ring.completed_ticket() < my_ticket
-                && self
-                    .leader_active
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                return self.run_leader_loop(Some(my_ticket), false);
-            }
-            spins = spins.saturating_add(1);
-            if spins < 1_536 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err(self
-                .current_error()
-                .unwrap_or_else(|| "journal mmap indisponível".into()));
-        }
-        Ok(())
-    }
-
     fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(self
@@ -2611,17 +2807,125 @@ impl MmapNonceJournal {
     }
 }
 
+impl MmapNonceJournal {
+    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
+        if !self.shared.healthy.load(Ordering::Acquire) {
+            return Err(self
+                .shared
+                .current_error()
+                .unwrap_or_else(|| "journal mmap indisponível".into()));
+        }
+        let payload = pack_rt_nonce_entry(entry);
+        let kind = if sync_data {
+            RtFrameKind::NonceReserveSync
+        } else {
+            RtFrameKind::NonceCompleteDeferred
+        };
+
+        if self.shared.durability_policy == JournalDurabilityPolicy::RealtimeShmAsyncFlush {
+            // Se o ring-buffer RtFrameShm se aproximar da saturação durante um pico de carga,
+            // uma thread drena oportunisticamente para page cache (sem fdatasync) para nunca bloquear.
+            let pending = self
+                .shared
+                .ring
+                .issued_ticket()
+                .saturating_sub(self.shared.ring.completed_ticket());
+            if pending >= 96
+                && self
+                    .shared
+                    .leader_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.shared.run_leader_loop(None, false)?;
+            }
+            let _ticket = self
+                .shared
+                .ring
+                .enqueue_lock_free(kind, &payload)
+                .map_err(|e| format!("falha ao enfileirar entrada no RtFrameShm: {e}"))?;
+            // Notifica o worker na saída do estado ocioso ou quando o ring acumula 32 quadros,
+            // evitando tempestade de `futex_wake` e drenagem síncrona no hot path de 1 kHz.
+            if sync_data {
+                if let Some(worker) = &self.async_flush {
+                    if pending == 32 {
+                        worker.notify_drain();
+                    } else if pending == 0 {
+                        worker.notify_if_idle();
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let my_ticket = self
+            .shared
+            .ring
+            .enqueue_lock_free(kind, &payload)
+            .map_err(|e| format!("falha ao enfileirar entrada no RtFrameShm: {e}"))?;
+
+        if !sync_data {
+            // COMPLETED não requer fdatasync síncrono; permanece no ring-buffer lock-free
+            // para ser drenado no próximo lote síncrono ou em drain_pending/Drop (AAE-6).
+            return Ok(());
+        }
+
+        if self
+            .shared
+            .leader_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return self.shared.run_leader_loop(Some(my_ticket), false);
+        }
+
+        let mut spins = 0u32;
+        while self.shared.ring.completed_ticket() < my_ticket {
+            if !self.shared.leader_active.load(Ordering::Acquire)
+                && self.shared.ring.completed_ticket() < my_ticket
+                && self
+                    .shared
+                    .leader_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return self.shared.run_leader_loop(Some(my_ticket), false);
+            }
+            spins = spins.saturating_add(1);
+            if spins < 1_536 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        if !self.shared.healthy.load(Ordering::Acquire) {
+            return Err(self
+                .shared
+                .current_error()
+                .unwrap_or_else(|| "journal mmap indisponível".into()));
+        }
+        Ok(())
+    }
+
+    fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
+        self.shared.drain_pending(force_sync)
+    }
+}
+
 impl Drop for MmapNonceJournal {
     fn drop(&mut self) {
-        if self.healthy.load(Ordering::Acquire) {
+        if self.shared.healthy.load(Ordering::Acquire) {
             let _ = self.drain_pending(true);
+        }
+        if let Some(worker) = &mut self.async_flush {
+            worker.stop();
         }
     }
 }
 
 impl DurableNonceJournal for MmapNonceJournal {
     fn health_check(&self) -> Result<(), (BlockedCode, String)> {
-        if !self.healthy.load(Ordering::Acquire) {
+        if !self.shared.healthy.load(Ordering::Acquire) {
             return Err((
                 BlockedCode::BlockedDependencyUnavailable,
                 "journal mmap indisponível ou corrompido".into(),
@@ -2647,12 +2951,17 @@ impl DurableNonceJournal for MmapNonceJournal {
     fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String> {
         let mut reconciled = *entry;
         reconciled.state = NonceRecordState::ReconciledSafeStop;
-        self.append_entry(&reconciled, true)
+        self.append_entry(&reconciled, true)?;
+        if self.shared.durability_policy == JournalDurabilityPolicy::RealtimeShmAsyncFlush {
+            self.drain_pending(true)?;
+        }
+        Ok(())
     }
 
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
         self.drain_pending(false)?;
         let guard = self
+            .shared
             .inner
             .lock()
             .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
@@ -2662,6 +2971,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
         self.drain_pending(false)?;
         let guard = self
+            .shared
             .inner
             .lock()
             .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
@@ -2685,7 +2995,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     }
 
     fn abort_handle(&self) {
-        self.healthy.store(false, Ordering::Release);
+        self.shared.healthy.store(false, Ordering::Release);
     }
 }
 
@@ -4554,6 +4864,10 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
     }
 
     /// Abre o executor reproduzindo o [`MmapNonceJournal`] e projetando entradas no SQLite de auditoria.
+    ///
+    /// Utiliza [`JournalDurabilityPolicy::RealtimeShmAsyncFlush`] no hot path de 1 kHz para desacoplar
+    /// `fdatasync` da janela `<= 100 µs` (`AAE-6`), mantendo visibilidade imediata via `RtFrameShm` +
+    /// `write_exact_at` e sincronização síncrona em `sync_all()` / `shutdown()` / `Drop`.
     pub fn open(
         config: HybridNonceWalConfig,
         safety_plane: S,
@@ -4562,7 +4876,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
     ) -> Result<Self, String> {
         Self::open_with_durability_policy(
             config,
-            JournalDurabilityPolicy::StrictSyncPerBatch,
+            JournalDurabilityPolicy::RealtimeShmAsyncFlush,
             safety_plane,
             authorization_store,
             dispatcher,
@@ -6113,6 +6427,147 @@ mod contract_tests {
             err.contains("reversibilidade inválida"),
             "mensagem de erro inesperada: {err}"
         );
+    }
+
+    #[test]
+    fn mmap_nonce_journal_realtime_async_flush_decouples_hot_path_and_flushes_in_background() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-rt-async-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        let entry_uncertain = DurableNonceEntry {
+            nonce: Digest32([0x31; 32]),
+            proposal_hash: Digest32([0x32; 32]),
+            state_hash: Digest32([0x33; 32]),
+            context_id: Digest32([0x34; 32]),
+            consumed_at_ns: 100_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+        let entry_completed = DurableNonceEntry {
+            nonce: Digest32([0x41; 32]),
+            proposal_hash: Digest32([0x42; 32]),
+            state_hash: Digest32([0x43; 32]),
+            context_id: Digest32([0x44; 32]),
+            consumed_at_ns: 200_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+
+        let telemetry;
+        {
+            let journal = MmapNonceJournal::open_with_policy(
+                &path,
+                64,
+                JournalDurabilityPolicy::RealtimeShmAsyncFlush,
+            )
+            .unwrap();
+            assert_eq!(
+                journal.durability_policy(),
+                JournalDurabilityPolicy::RealtimeShmAsyncFlush
+            );
+            telemetry = journal.sync_telemetry();
+
+            journal.reserve_uncertain(&entry_uncertain).unwrap();
+            journal.reserve_uncertain(&entry_completed).unwrap();
+            journal.mark_completed(&entry_completed).unwrap();
+
+            assert_eq!(
+                telemetry
+                    .steady_state_sync_data_calls
+                    .load(Ordering::Acquire),
+                0,
+                "política RealtimeShmAsyncFlush não deve executar fdatasync síncrono no hot path"
+            );
+
+            // Aguarda o worker assíncrono executar pelo menos um flush em background.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while telemetry
+                .async_worker_sync_data_calls
+                .load(Ordering::Acquire)
+                == 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker assíncrono não executou fdatasync em background dentro do prazo"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        assert_eq!(
+            telemetry.forced_sync_data_calls.load(Ordering::Acquire),
+            1,
+            "Drop de MmapNonceJournal em modo RealtimeShmAsyncFlush deve executar sync_data síncrono"
+        );
+
+        let reopened = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+        let uncertain = reopened.list_uncertain().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].nonce, entry_uncertain.nonce);
+        let all = reopened.replay_entries().unwrap();
+        assert_eq!(all.len(), 2);
+        drop(reopened);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_nonce_journal_realtime_async_flush_fails_closed_on_worker_io_error() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-rt-async-err-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0x51; 32]),
+            proposal_hash: Digest32([0x52; 32]),
+            state_hash: Digest32([0x53; 32]),
+            context_id: Digest32([0x54; 32]),
+            consumed_at_ns: 300_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+
+        let journal = MmapNonceJournal::open_with_policy(
+            &path,
+            64,
+            JournalDurabilityPolicy::RealtimeShmAsyncFlush,
+        )
+        .unwrap();
+        journal.inject_async_flush_io_error_for_test();
+        journal.reserve_uncertain(&entry).unwrap();
+
+        // Aguarda o worker processar o lote e marcar healthy=false (fail-closed).
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while journal.health_check().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "erro de E/S no worker assíncrono deve propagar healthy=false (fail-closed)"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let health_err = journal.health_check().unwrap_err();
+        assert_eq!(health_err.0, BlockedCode::BlockedDependencyUnavailable);
+
+        let next_entry = DurableNonceEntry {
+            nonce: Digest32([0x61; 32]),
+            ..entry
+        };
+        let append_err = journal
+            .reserve_uncertain(&next_entry)
+            .expect_err("journal não saudável após falha assíncrona deve recusar novas reservas");
+        assert!(
+            append_err.contains("fdatasync assíncrono"),
+            "mensagem de erro inesperada: {append_err}"
+        );
+
+        drop(journal);
+        let _ = std::fs::remove_file(&path);
     }
 }
 
