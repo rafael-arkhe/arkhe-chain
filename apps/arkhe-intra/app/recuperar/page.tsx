@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
-import { useState } from 'react';
-import { api, validateRecoveryPasswordPair } from '@/lib/client';
+import { useEffect, useState } from 'react';
+import { api, extractInviteTokenFromHash, validateRecoveryPasswordPair } from '@/lib/client';
 import {
   generateRegistrationKey,
   importRegistrationKey,
@@ -12,11 +12,19 @@ import {
 import { Notice, PasswordField } from '@/components/ui';
 
 export default function Recovery() {
+  const [token, setToken] = useState('');
   const [key, setKey] = useState<LocalSigningKey | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+
+  useEffect(() => {
+    const hashToken = extractInviteTokenFromHash(window.location.hash);
+    if (!hashToken) return;
+    setToken(hashToken);
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  }, []);
 
   return (
     <main className="main-content">
@@ -107,13 +115,13 @@ export default function Recovery() {
               if (!passwordCheck.ok) {
                 throw Error(passwordCheck.error);
               }
-              const token = data.get('token');
+              const recoveryToken = token.trim();
               const grant = await api<{
                 grantId: string;
                 targetId: string;
                 revision: number;
                 challenge: string;
-              }>('recovery/inspect', { token });
+              }>('recovery/inspect', { token: recoveryToken });
               const statement = JSON.stringify({
                 domain: 'arkhe-intra/recovery-possession/v1',
                 grantId: grant.grantId,
@@ -124,12 +132,13 @@ export default function Recovery() {
               });
               const signature = await signPossession(key.key, statement);
               await api('recovery/request', {
-                token,
+                token: recoveryToken,
                 password,
                 publicKey: key.publicKey,
                 signature,
               });
               form.reset();
+              setToken('');
               setKey(null);
               setSaved(false);
               setSuccess(
@@ -145,7 +154,15 @@ export default function Recovery() {
           <fieldset disabled={busy}>
             <label>
               Código de recuperação
-              <input name="token" type="password" required maxLength={43} autoComplete="off" />
+              <input
+                name="token"
+                type="password"
+                required
+                maxLength={43}
+                autoComplete="off"
+                value={token}
+                onChange={event => setToken(event.target.value)}
+              />
             </label>
             <PasswordField
               id="recovery-password"

@@ -8,6 +8,8 @@ import {
   ApiError,
   api,
   buildInviteRegistrationLink,
+  buildRecoveryLink,
+  extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
   parseApiResponsePayload,
   resolveApiErrorMessage,
@@ -1501,5 +1503,56 @@ test('api() throws actionable pt-BR ApiError on non-JSON 502/504 HTML and handle
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('recovery link one-click copy in account-management and #token= hash prefill + cleanup in /recuperar', () => {
+  // 1. Contrato puro buildRecoveryLink + extractInviteTokenFromHash
+  const recoveryUrl = buildRecoveryLink('https://intra.arkhe.local/', 'rec-tok+1/2=3');
+  assert.equal(recoveryUrl, 'https://intra.arkhe.local/recuperar#token=rec-tok%2B1%2F2%3D3');
+  const parsedUrl = new URL(recoveryUrl);
+  assert.equal(parsedUrl.pathname, '/recuperar');
+  assert.equal(parsedUrl.search, '');
+  assert.equal(extractInviteTokenFromHash(parsedUrl.hash), 'rec-tok+1/2=3');
+
+  // 2. Superfície account-management.tsx: CopyButton com buildRecoveryLink + cópia do código bruto, sem instrução manual antiga
+  const accountMgmtSrc = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  assert.match(
+    accountMgmtSrc,
+    /import\s*\{[^}]*\bbuildRecoveryLink\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/account-management.tsx deve importar buildRecoveryLink de @/lib/client',
+  );
+  assert.match(
+    accountMgmtSrc,
+    /<CopyButton[\s\S]*?value=\{buildRecoveryLink\([\s\S]*?label="Copiar link de recuperação"/,
+    'components/account-management.tsx deve renderizar CopyButton com buildRecoveryLink e label="Copiar link de recuperação"',
+  );
+  assert.match(
+    accountMgmtSrc,
+    /<CopyButton[\s\S]*?value=\{token\}[\s\S]*?label="Copiar código"/,
+    'components/account-management.tsx deve manter CopyButton para cópia do código bruto',
+  );
+  assert.equal(
+    accountMgmtSrc.includes('Oriente a pessoa a abrir /recuperar'),
+    false,
+    'components/account-management.tsx não deve manter a instrução manual estática "Oriente a pessoa a abrir /recuperar"',
+  );
+
+  // 3. Superfície app/recuperar/page.tsx: leitura de #token= no useEffect, pré-preenchimento controlado e limpeza via replaceState
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bextractInviteTokenFromHash\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/recuperar/page.tsx deve importar extractInviteTokenFromHash de @/lib/client',
+  );
+  assert.match(
+    recoverySrc,
+    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?extractInviteTokenFromHash\(window\.location\.hash\)[\s\S]*?setToken\(hashToken\)[\s\S]*?window\.history\.replaceState\(\s*null\s*,\s*['"]['"]\s*,\s*window\.location\.pathname\s*\+\s*window\.location\.search\s*\)/,
+    'app/recuperar/page.tsx deve extrair #token= via extractInviteTokenFromHash, pré-preencher token e limpar o hash com window.history.replaceState',
+  );
+  assert.match(
+    recoverySrc,
+    /<input[\s\S]*?name="token"[\s\S]*?value=\{token\}[\s\S]*?onChange=/,
+    'app/recuperar/page.tsx deve vincular o input name="token" ao estado controlado token',
+  );
 });
 
