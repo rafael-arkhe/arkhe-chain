@@ -15,6 +15,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -1171,17 +1172,164 @@ class EpisodicMemoryAdapter:
         return summary
 
 
+RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
+
+
+class PersistenceContinuityError(EpisodicMemoryVerificationError):
+    """Erro fail-closed para violações de persistência, continuidade ou tombstone LGPD (`M3`–`M6`, `OD-23`)."""
+
+    def __init__(self, message: str, *, code: str = "FAIL_CLOSED:PERSISTENCE_CONTINUITY") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class SnapshotAnchor:
+    """Âncora atômica de snapshot vinculada ao log append-only, raiz MMR e política (`SS-I9..SS-I12`, `TM-09`)."""
+
+    snapshot_id: str
+    anchor_seq: int
+    mmr_leaf_count: int
+    mmr_root: str
+    log_head_digest: str
+    state_root: str
+    policy_root: str
+    policy_epoch: int
+    safety_plane_epoch: int
+    retraction_count: int = 0
+    prev_snapshot_id: str = ZERO_BYTES32_HEX
+    anchor_digest: str = ""
+
+
+@dataclass(frozen=True)
+class ContinuityReplayToken:
+    """Token verificável de continuidade entre sessões (`SS-I13..SS-I15`, `TM-11`, `TM-13`, `TM-14`)."""
+
+    session_id: str
+    snapshot_anchor: SnapshotAnchor
+    last_committed_seq: int
+    last_valid_frame_seq: int
+    issued_at_seq: int
+    policy_epoch: int
+    safety_plane_epoch: int
+    token_digest: str
+
+
+@dataclass(frozen=True)
+class LgpdTombstoneRecord:
+    """Registro append-only de tombstone LGPD (`OD-23` / `SS-I16`) via crypto-shredding + `RetractionEvent`."""
+
+    tombstone_id: str
+    subject_id_hash: str
+    target_record_hashes: tuple[str, ...]
+    retraction_record_hash: str
+    retraction_leaf_index: int
+    parent_hash: str
+    mmr_root_before: str
+    mmr_root_after: str
+    leaf_count_before: int
+    leaf_count_after: int
+    reason: str
+    key_fingerprint: str
+    shredded_at_seq: int
+    consistency_proof_digest: str
+
+
 class EpisodicMemoryWormGraphAdapter:
-    """Adaptador de compatibilidade que expõe `EpisodicMemoryAdapter` como `WormGraphReceiptClient`."""
+    """Adaptador de compatibilidade que expõe `EpisodicMemoryAdapter` como `WormGraphReceiptClient`.
+
+    Estende a ponte episódica com persistência transacional (`M3`), continuidade entre sessões
+    (`M4`–`M5`) e tombstones LGPD (`M6` / `OD-23`) compatíveis com `ADR-022` e `RetractionEvent`.
+    """
 
     def __init__(
         self,
         adapter: EpisodicMemoryAdapter,
         *,
         verify: bool = True,
+        storage_dir: str | Path | None = None,
     ) -> None:
         self.adapter = adapter
         self.verify = bool(verify)
+        self.storage_dir: Path | None = Path(storage_dir) if storage_dir is not None else None
+        self.last_committed_seq: int = 0
+        self.last_valid_frame_seq: int = 0
+
+    @property
+    def latest_snapshot_anchor(self) -> SnapshotAnchor | None:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    @property
+    def retractions(self) -> tuple[LgpdTombstoneRecord, ...]:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def is_retracted(self, receipt_hash: str) -> bool:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def is_subject_shredded(self, subject_id: str) -> bool:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def commit_snapshot_anchor(
+        self,
+        *,
+        session_id: str,
+        state_projection: Mapping[str, Any] | None = None,
+        simulate_crash_stage: Literal["after_wal", "before_rename", "torn_wal"] | None = None,
+    ) -> SnapshotAnchor:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def recover_from_storage(self) -> SnapshotAnchor | None:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def issue_continuity_token(self, *, session_id: str) -> ContinuityReplayToken:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def resume_session(
+        self,
+        token: ContinuityReplayToken,
+        *,
+        expected_policy_epoch: int | None = None,
+        expected_safety_plane_epoch: int | None = None,
+    ) -> SnapshotAnchor:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def record_subject_pii_payload(
+        self,
+        receipt_hash: str,
+        *,
+        subject_id: str,
+        pii_payload: Mapping[str, Any],
+        consent_scope: str,
+    ) -> str:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def read_subject_pii_payload(
+        self,
+        receipt_hash: str,
+        *,
+        subject_id: str,
+    ) -> dict[str, Any]:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def tombstone_subject_lgpd(
+        self,
+        *,
+        subject_id: str,
+        reason: str,
+        target_receipt_hashes: Sequence[str] | None = None,
+        at_seq: int | None = None,
+    ) -> LgpdTombstoneRecord:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
+
+    def verify_append_only_consistency(
+        self,
+        leaf_count_before: int,
+        mmr_root_before: str,
+        *,
+        leaf_count_after: int | None = None,
+        mmr_root_after: str | None = None,
+    ) -> bool:
+        raise NotImplementedError("M3-M6 interface pendente de implementação")
 
     @staticmethod
     def to_anchored_episode(receipt: AnchoredReceipt) -> AnchoredEpisode:
