@@ -11,6 +11,7 @@ Valida:
 7. Propriedade, pinos `solc`/`evm_version`, fronteiras `.sol` e pinos Foundry em workflows CI.
 8. Fronteira do copiloto Python AGI-N1 (rejeição fail-closed de módulos `agi_n1_copilot` fora de `rafael-arkhe/quadratic-agi`).
 9. Registro obrigatório fail-closed de servidores MCP (`[canonical_mcp_servers]`) e verificadores (`[canonical_verifiers]`).
+10. Regra fechada `SingleHarnessRule` (`[single_harness]`): rejeita módulos `eval_*` e scaffolding ad-hoc por benchmark fora da lista fechada do harness canônico único.
 """
 
 from __future__ import annotations
@@ -637,6 +638,9 @@ def load_registry(registry_path: Path) -> dict:
                     f"{label} {crate_name!r} com canonical_path inválido em [{section_key}]: "
                     f"{norm_path!r}"
                 )
+
+    if "single_harness" in data:
+        SingleHarnessRule.from_registry(data)
     return data
 
 
@@ -2168,6 +2172,11 @@ def validate_repository(
         )
     )
 
+    # 13e. Validar regra fechada SingleHarnessRule (rejeitar eval_* e scaffolding ad-hoc fora do harness único).
+    errors.extend(
+        validate_single_harness_rule(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
+    )
+
     # 14. Validar que toda dependência externa git + rev em Cargo.toml é ancestral do HEAD alvo.
     errors.extend(
         validate_git_dependency_ancestry(
@@ -3370,6 +3379,260 @@ def validate_reserved_python_modules(
                     )
 
     return errors
+
+
+SINGLE_HARNESS_OWNER_REPO = "rafael-arkhe/arkhe-chain"
+SINGLE_HARNESS_CANONICAL_ROOT = "cognition/arkhe-runtime/arkhe_runtime"
+CANONICAL_SINGLE_HARNESS_PATHS: frozenset[str] = frozenset(
+    {
+        "cognition/arkhe-runtime/arkhe_runtime/eval_harness/__init__.py",
+        "cognition/arkhe-runtime/arkhe_runtime/eval_harness/decomposition.py",
+        "cognition/arkhe-runtime/arkhe_runtime/eval_harness/harness_ratio.py",
+        "cognition/arkhe-runtime/arkhe_runtime/eval_harness/instrument.py",
+        "cognition/arkhe-runtime/arkhe_runtime/eval_receipt.py",
+        "cognition/arkhe-runtime/arkhe_runtime/eval_runner.py",
+    }
+)
+EVAL_MODULE_FILE_RE = re.compile(r"^eval_.+\.py$")
+EVAL_PACKAGE_DIR_RE = re.compile(r"^eval_.+$")
+BESPOKE_BENCHMARK_SCAFFOLDING_RE = re.compile(
+    r"^(?!test_)(?:"
+    r"benchmark_scaffold.*|"
+    r".*_benchmark_scaffold.*|"
+    r".*_benchmark_harness.*|"
+    r".*_eval_scaffold.*|"
+    r".*_eval_harness.*|"
+    r".*_eval_runner.*|"
+    r".*_eval_adapter.*"
+    r")\.py$"
+)
+SINGLE_HARNESS_WILDCARD_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]"})
+
+SINGLE_HARNESS_BESPOKE_MODULE = "SINGLE_HARNESS_BESPOKE_MODULE"
+SINGLE_HARNESS_BESPOKE_PACKAGE = "SINGLE_HARNESS_BESPOKE_PACKAGE"
+SINGLE_HARNESS_FOREIGN_REPO = "SINGLE_HARNESS_FOREIGN_REPO"
+SINGLE_HARNESS_PERMISSIVE_RULE_FORBIDDEN = "SINGLE_HARNESS_PERMISSIVE_RULE_FORBIDDEN"
+
+
+@dataclass(frozen=True)
+class SingleHarnessViolation:
+    """Violação fail-closed da regra fechada de harness canônico único."""
+
+    code: str
+    repo_name: str
+    rel_path: str
+    detail: str
+
+    def format_error(self) -> str:
+        return f"[{self.code}] ({self.repo_name}:{self.rel_path}): {self.detail}"
+
+
+@dataclass(frozen=True)
+class SingleHarnessRule:
+    """Regra fechada que restringe módulos `eval_*` e scaffolding de benchmark ao harness único."""
+
+    owner_repo: str = SINGLE_HARNESS_OWNER_REPO
+    canonical_harness_root: str = SINGLE_HARNESS_CANONICAL_ROOT
+    allowed_paths: frozenset[str] = CANONICAL_SINGLE_HARNESS_PATHS
+
+    def validate_closed_list(self) -> None:
+        """Valida que a lista de caminhos permitidos é fechada e sem curingas permissivos."""
+        if not isinstance(self.owner_repo, str) or not self.owner_repo.strip():
+            raise ValueError("[single_harness].owner_repo deve ser uma string não vazia")
+        root_norm = self.canonical_harness_root.strip().strip("/").replace("\\", "/")
+        if not root_norm or root_norm.startswith("/") or ".." in Path(root_norm).parts:
+            raise ValueError(
+                f"[single_harness].canonical_harness_root inválido: {self.canonical_harness_root!r}"
+            )
+        if not self.allowed_paths:
+            raise ValueError("[single_harness].allowed_paths não pode ser vazio")
+
+        root_prefix = f"{root_norm}/"
+        for raw_path in sorted(self.allowed_paths):
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValueError(
+                    f"[single_harness].allowed_paths contém entrada vazia ou inválida: {raw_path!r}"
+                )
+            norm = raw_path.strip().replace("\\", "/")
+            if any(ch in norm for ch in SINGLE_HARNESS_WILDCARD_CHARS):
+                raise ValueError(
+                    f"[{SINGLE_HARNESS_PERMISSIVE_RULE_FORBIDDEN}] "
+                    f"[single_harness].allowed_paths proíbe padrão permissivo/curinga: {raw_path!r}"
+                )
+            if ":" in norm or norm.startswith("/") or ".." in Path(norm).parts:
+                raise ValueError(
+                    f"[single_harness].allowed_paths contém caminho inválido: {raw_path!r}"
+                )
+            if not norm.endswith(".py"):
+                raise ValueError(
+                    f"[single_harness].allowed_paths exige caminho explícito de módulo .py: {raw_path!r}"
+                )
+            if not norm.startswith(root_prefix):
+                raise ValueError(
+                    f"[single_harness].allowed_paths contém caminho fora de "
+                    f"{root_norm!r}: {raw_path!r}"
+                )
+
+    def is_allowed_path(self, repo_name: str, rel_path: str) -> bool:
+        """Retorna True somente se o caminho pertencer à lista fechada do proprietário canônico."""
+        normalized = rel_path.strip().lstrip("./").replace("\\", "/")
+        return repo_name == self.owner_repo and normalized in self.allowed_paths
+
+    def is_governed_eval_or_scaffolding_file(self, rel_path: str) -> bool:
+        """Identifica arquivos Python `eval_*` ou scaffolding ad-hoc específico por benchmark."""
+        normalized = rel_path.strip().lstrip("./").replace("\\", "/")
+        if not normalized.endswith(".py"):
+            return False
+        parts = Path(normalized).parts
+        filename = parts[-1]
+        if EVAL_MODULE_FILE_RE.match(filename):
+            return True
+        if BESPOKE_BENCHMARK_SCAFFOLDING_RE.match(filename):
+            return True
+        return any(EVAL_PACKAGE_DIR_RE.match(part) for part in parts[:-1])
+
+    def is_governed_eval_package_dir(self, dir_name: str) -> bool:
+        """Identifica diretórios de pacote Python com prefixo `eval_*`."""
+        return bool(EVAL_PACKAGE_DIR_RE.match(dir_name))
+
+    @classmethod
+    def from_registry(cls, registry: Mapping[str, Any] | None) -> SingleHarnessRule:
+        """Constrói `SingleHarnessRule` a partir de `[single_harness]` ou do padrão fechado."""
+        if not isinstance(registry, Mapping) or "single_harness" not in registry:
+            return DEFAULT_SINGLE_HARNESS_RULE
+        raw = registry.get("single_harness")
+        if not isinstance(raw, Mapping):
+            raise ValueError("Seção [single_harness] inválida em architecture-registry.toml")
+        owner_repo = raw.get("owner_repo")
+        canonical_root = raw.get("canonical_harness_root")
+        allowed_raw = raw.get("allowed_paths")
+        if not isinstance(owner_repo, str) or not owner_repo.strip():
+            raise ValueError("Campo obrigatório [single_harness].owner_repo ausente ou vazio")
+        if not isinstance(canonical_root, str) or not canonical_root.strip():
+            raise ValueError(
+                "Campo obrigatório [single_harness].canonical_harness_root ausente ou vazio"
+            )
+        if not isinstance(allowed_raw, list) or not allowed_raw:
+            raise ValueError(
+                "Campo obrigatório [single_harness].allowed_paths deve ser lista não vazia de caminhos .py"
+            )
+        if not all(isinstance(item, str) for item in allowed_raw):
+            raise ValueError(
+                "Campo [single_harness].allowed_paths deve conter apenas strings de caminhos relativos"
+            )
+        normalized_paths = frozenset(item.strip().replace("\\", "/") for item in allowed_raw)
+        rule = cls(
+            owner_repo=owner_repo.strip(),
+            canonical_harness_root=canonical_root.strip().strip("/").replace("\\", "/"),
+            allowed_paths=normalized_paths,
+        )
+        rule.validate_closed_list()
+        return rule
+
+    def check_repository(
+        self,
+        repo_root: Path,
+        repo_name: str,
+        skip_top_dirs: set[str] | None = None,
+    ) -> list[SingleHarnessViolation]:
+        """Inspeciona o repositório em busca de scaffolding ou módulos `eval_*` fora da lista fechada."""
+        self.validate_closed_list()
+        violations: list[SingleHarnessViolation] = []
+        skip_top = skip_top_dirs or set()
+
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            current_dir = Path(dirpath)
+            is_root = current_dir == repo_root
+            kept_dirs: list[str] = []
+            for dirname in sorted(dirnames):
+                if dirname in IGNORED_DIRS or (is_root and dirname in skip_top):
+                    continue
+                if self.is_governed_eval_package_dir(dirname):
+                    init_file = current_dir / dirname / "__init__.py"
+                    if init_file.is_file():
+                        rel_init = init_file.relative_to(repo_root).as_posix()
+                        if not self.is_allowed_path(repo_name, rel_init):
+                            if repo_name != self.owner_repo:
+                                violations.append(
+                                    SingleHarnessViolation(
+                                        code=SINGLE_HARNESS_FOREIGN_REPO,
+                                        repo_name=repo_name,
+                                        rel_path=rel_init,
+                                        detail=(
+                                            f"Pacote `eval_*` proibido fora do repositório canônico "
+                                            f"do harness único ({self.owner_repo}:{self.canonical_harness_root})"
+                                        ),
+                                    )
+                                )
+                            else:
+                                violations.append(
+                                    SingleHarnessViolation(
+                                        code=SINGLE_HARNESS_BESPOKE_PACKAGE,
+                                        repo_name=repo_name,
+                                        rel_path=rel_init,
+                                        detail=(
+                                            "Pacote `eval_*` / scaffolding ad-hoc fora da lista "
+                                            f"fechada do harness único ({self.canonical_harness_root})"
+                                        ),
+                                    )
+                                )
+                            continue
+                kept_dirs.append(dirname)
+            dirnames[:] = kept_dirs
+
+            for filename in sorted(filenames):
+                if not filename.endswith(".py"):
+                    continue
+                rel_file = (current_dir / filename).relative_to(repo_root).as_posix()
+                if not self.is_governed_eval_or_scaffolding_file(rel_file):
+                    continue
+                if self.is_allowed_path(repo_name, rel_file):
+                    continue
+                if repo_name != self.owner_repo:
+                    violations.append(
+                        SingleHarnessViolation(
+                            code=SINGLE_HARNESS_FOREIGN_REPO,
+                            repo_name=repo_name,
+                            rel_path=rel_file,
+                            detail=(
+                                "Módulo `eval_*` ou scaffolding de benchmark proibido fora do "
+                                f"repositório canônico do harness único "
+                                f"({self.owner_repo}:{self.canonical_harness_root})"
+                            ),
+                        )
+                    )
+                else:
+                    violations.append(
+                        SingleHarnessViolation(
+                            code=SINGLE_HARNESS_BESPOKE_MODULE,
+                            repo_name=repo_name,
+                            rel_path=rel_file,
+                            detail=(
+                                "Módulo `eval_*` ou scaffolding ad-hoc específico por benchmark "
+                                "rejeitado fora da lista fechada do harness único "
+                                f"({self.canonical_harness_root})"
+                            ),
+                        )
+                    )
+
+        return violations
+
+
+DEFAULT_SINGLE_HARNESS_RULE = SingleHarnessRule()
+
+
+def validate_single_harness_rule(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Aplica `SingleHarnessRule` em modo fail-closed sobre o repositório alvo."""
+    rule = SingleHarnessRule.from_registry(registry)
+    return [
+        violation.format_error()
+        for violation in rule.check_repository(repo_root, repo_name, skip_top_dirs=skip_top_dirs)
+    ]
 
 
 def validate_ecosystem(

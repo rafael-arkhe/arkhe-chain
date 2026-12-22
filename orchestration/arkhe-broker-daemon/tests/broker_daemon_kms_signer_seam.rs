@@ -7,7 +7,10 @@ use arkhe_broker_daemon::{
     config::{current_effective_uid, BrokerDaemonConfig, CapabilitySpec},
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome, SignedBrokerReceipt},
     kill_switch::KillSwitchController,
-    kms::KmsSignerConfig,
+    kms::{
+        EphemeralTokenBroker, EphemeralTokenError, KmsEphemeralTokenBroker, KmsSignerConfig,
+        TokenScope, MAX_EPHEMERAL_TOKEN_TTL_SECS,
+    },
     queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob},
 };
 use arkhe_core::Digest32;
@@ -355,4 +358,191 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
 
     server_task.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ephemeral_agent_token_rejects_expired_replayed_or_out_of_scope_tool() {
+    let now = 1_700_000_500i64;
+    let kms_key = SigningKey::from_bytes(&[0x92u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let (endpoint_url, sign_calls, corrupt_signature, server_task) =
+        spawn_mock_kms_server(kms_key).await;
+
+    let kms_cfg = KmsSignerConfig {
+        endpoint_url,
+        key_id: "broker-ephemeral-token-key-1".into(),
+        public_key_hex: hex::encode(kms_pk),
+        bearer_token_env: None,
+    };
+    let kms_signer = kms_cfg
+        .build_signer()
+        .expect("KmsSignerConfig deve construir assinador KMS");
+    let broker = KmsEphemeralTokenBroker::new(kms_signer);
+
+    let scope = TokenScope {
+        workload_id: "spiffe://arkhe.internal/ns/prod/sa/agent-runner".into(),
+        tool_allowlist: vec!["sql.read".into(), "search.index".into()],
+        action_scope: "read:catalog".into(),
+    };
+
+    // 1. TTL > 300s e TTL == 0 devem falhar fechado.
+    assert_eq!(
+        broker
+            .issue_token(scope.clone(), MAX_EPHEMERAL_TOKEN_TTL_SECS + 1, now)
+            .await
+            .unwrap_err(),
+        EphemeralTokenError::InvalidTtl {
+            requested_secs: MAX_EPHEMERAL_TOKEN_TTL_SECS + 1,
+            max_secs: MAX_EPHEMERAL_TOKEN_TTL_SECS,
+        }
+    );
+    assert_eq!(
+        broker.issue_token(scope.clone(), 0, now).await.unwrap_err(),
+        EphemeralTokenError::InvalidTtl {
+            requested_secs: 0,
+            max_secs: MAX_EPHEMERAL_TOKEN_TTL_SECS,
+        }
+    );
+    assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Emissão de token válido com TTL <= 300s assinada via KMS.
+    let token = broker
+        .issue_token(scope.clone(), 120, now)
+        .await
+        .expect("emissão de token efêmero válido deve ter sucesso");
+    assert_eq!(sign_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(token.issued_at_unix, now);
+    assert_eq!(token.expires_at_unix, now + 120);
+    assert_eq!(token.broker_public_key_hex, hex::encode(kms_pk));
+    assert_eq!(
+        token.key_id.as_deref(),
+        Some("broker-ephemeral-token-key-1")
+    );
+    assert!(!token.nonce.is_empty());
+
+    // 3. Ferramenta fora da tool_allowlist, workload_id divergente, action_scope divergente e
+    //    token adulterado devem ser rejeitados sem consumir o nonce.
+    assert_eq!(
+        broker
+            .verify_and_consume(
+                &token,
+                &scope.workload_id,
+                "shell.exec",
+                &scope.action_scope,
+                now + 10,
+            )
+            .await
+            .unwrap_err(),
+        EphemeralTokenError::ToolOutOfScope {
+            tool: "shell.exec".into(),
+        }
+    );
+    assert_eq!(
+        broker
+            .verify_and_consume(
+                &token,
+                "spiffe://arkhe.internal/ns/prod/sa/other-agent",
+                "sql.read",
+                &scope.action_scope,
+                now + 10,
+            )
+            .await
+            .unwrap_err(),
+        EphemeralTokenError::WorkloadMismatch {
+            expected: "spiffe://arkhe.internal/ns/prod/sa/other-agent".into(),
+            actual: scope.workload_id.clone(),
+        }
+    );
+    assert_eq!(
+        broker
+            .verify_and_consume(
+                &token,
+                &scope.workload_id,
+                "sql.read",
+                "write:catalog",
+                now + 10,
+            )
+            .await
+            .unwrap_err(),
+        EphemeralTokenError::ActionOutOfScope {
+            expected: "write:catalog".into(),
+            actual: scope.action_scope.clone(),
+        }
+    );
+
+    let mut tampered = token.clone();
+    tampered.scope.tool_allowlist.push("shell.exec".into());
+    assert!(matches!(
+        broker
+            .verify_and_consume(
+                &tampered,
+                &scope.workload_id,
+                "shell.exec",
+                &scope.action_scope,
+                now + 10,
+            )
+            .await
+            .unwrap_err(),
+        EphemeralTokenError::InvalidSignature(_)
+    ));
+
+    // 4. Token válido dentro do TTL e escopo deve ser aceito exatamente uma vez.
+    broker
+        .verify_and_consume(
+            &token,
+            &scope.workload_id,
+            "sql.read",
+            &scope.action_scope,
+            now + 10,
+        )
+        .await
+        .expect("primeiro uso válido do token efêmero deve ser aceito");
+
+    // 5. Replay imediato do mesmo token (mesmo nonce) deve ser rejeitado.
+    assert_eq!(
+        broker
+            .verify_and_consume(
+                &token,
+                &scope.workload_id,
+                "sql.read",
+                &scope.action_scope,
+                now + 11,
+            )
+            .await
+            .unwrap_err(),
+        EphemeralTokenError::ReplayedNonce {
+            nonce: token.nonce.clone(),
+        }
+    );
+
+    // 6. Token expirado (inclusive no limite exato now == expires_at) deve ser rejeitado.
+    let exp_token = broker
+        .issue_token(scope.clone(), 60, now)
+        .await
+        .expect("emissão do segundo token deve ter sucesso");
+    assert_eq!(
+        broker
+            .verify_and_consume(
+                &exp_token,
+                &scope.workload_id,
+                "search.index",
+                &scope.action_scope,
+                now + 60,
+            )
+            .await
+            .unwrap_err(),
+        EphemeralTokenError::Expired {
+            now_unix: now + 60,
+            expires_at_unix: now + 60,
+        }
+    );
+
+    // 7. Assinatura corrompida retornada pelo KMS deve falhar fechado na emissão.
+    corrupt_signature.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        broker.issue_token(scope, 60, now).await.unwrap_err(),
+        EphemeralTokenError::SigningFailed(_)
+    ));
+
+    server_task.abort();
 }

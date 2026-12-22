@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -459,6 +460,49 @@ class HermeticReplicationPolicy:
 
 
 DEFAULT_HERMETIC_REPLICATION_POLICY = HermeticReplicationPolicy()
+
+P2P_ZK_CONTRACTS_WORKFLOW = "p2p-zk-contracts.yml"
+LOCKED_INSTALL_WORKFLOWS: tuple[str, ...] = (P2P_ZK_CONTRACTS_WORKFLOW,)
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHA256_CHECK_RE = re.compile(r"\bsha256sum\b[^\n]*(?:-c\b|--check\b)")
+_LOCAL_SHELL_SCRIPT_RE = re.compile(
+    r"""(?:^|[;&|(\s])(?:bash|sh)\s+["']?([A-Za-z0-9_./-]+\.sh)["']?"""
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class LockedInstallWorkflowRule:
+    """Contrato fail-closed de dependências travadas para workflows de CI."""
+
+    workflow_filename: str = P2P_ZK_CONTRACTS_WORKFLOW
+    cargo_locked_subcommands: tuple[str, ...] = (
+        "build",
+        "check",
+        "clippy",
+        "test",
+        "run",
+        "bench",
+        "doc",
+        "metadata",
+        "tree",
+        "fetch",
+        "install",
+        "nextest",
+    )
+    cargo_exempt_subcommands: tuple[str, ...] = ("fmt",)
+    cargo_required_flags: tuple[str, ...] = ("--locked", "--frozen")
+    uv_sync_required_flags: tuple[str, ...] = ("--frozen", "--locked")
+    uv_run_required_flags: tuple[str, ...] = ("--frozen", "--locked", "--no-sync")
+    pnpm_install_required_flags: tuple[str, ...] = ("--frozen-lockfile",)
+    yarn_install_required_flags: tuple[str, ...] = ("--frozen-lockfile", "--immutable")
+    forbid_unlocked_pip_install: bool = True
+    forbid_npm_install: bool = True
+    require_sha256_for_downloads: bool = True
+    require_static_guard_step: bool = True
+    inspect_referenced_shell_scripts: bool = True
+
+
+DEFAULT_LOCKED_INSTALL_WORKFLOW_RULE = LockedInstallWorkflowRule()
 
 _NEEDS_RESULT_EXPR_RE = re.compile(r"^\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}$")
 _PERMISSIVE_SKIP_OR_NEUTRAL_RE = re.compile(
@@ -1372,6 +1416,709 @@ def audit_hermetic_replication_policy(
     return violations
 
 
+def _join_shell_continuations(script: str) -> list[str]:
+    joined: list[str] = []
+    buf = ""
+    for raw_line in script.splitlines():
+        stripped = raw_line.strip()
+        if not buf and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        buf += stripped
+        if buf.strip():
+            joined.append(buf.strip())
+        buf = ""
+    if buf.strip():
+        joined.append(buf.strip())
+    return joined
+
+
+def _split_shell_commands(script: str) -> list[list[str]]:
+    commands: list[list[str]] = []
+    for line in _join_shell_continuations(script):
+        segments = re.split(r"\s*(?:&&|\|\||;)\s*", line)
+        for seg in segments:
+            seg = seg.strip().lstrip("(").rstrip(")").strip()
+            if not seg or seg.startswith("#"):
+                continue
+            try:
+                tokens = shlex.split(seg, comments=True)
+            except ValueError:
+                tokens = seg.split()
+            if tokens:
+                commands.append(tokens)
+    return commands
+
+
+def _strip_command_wrappers(tokens: list[str]) -> list[str]:
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if _SHELL_ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        if tok in ("env", "sudo"):
+            idx += 1
+            continue
+        if tok == "timeout" and idx + 1 < n:
+            idx += 2
+            continue
+        break
+    return tokens[idx:]
+
+
+def _args_before_double_dash(tokens: list[str]) -> list[str]:
+    try:
+        sep = tokens.index("--")
+    except ValueError:
+        return tokens
+    return tokens[:sep]
+
+
+def _extract_js_subcommand(
+    tokens: list[str], value_flags: tuple[str, ...]
+) -> tuple[str | None, list[str]]:
+    args = tokens[1:]
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok in value_flags:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok, args[idx + 1 :]
+    return None, []
+
+
+def _audit_shell_command_tokens(
+    tokens: list[str],
+    rule: LockedInstallWorkflowRule,
+    context_label: str,
+) -> list[str]:
+    cmd = _strip_command_wrappers(tokens)
+    if not cmd:
+        return []
+
+    exe = Path(cmd[0]).name
+    rest = cmd[1:]
+    errors: list[str] = []
+
+    if exe == "cargo":
+        if rest and rest[0].startswith("+"):
+            rest = rest[1:]
+        if not rest:
+            return []
+        subcmd = rest[0]
+        sub_args = _args_before_double_dash(rest[1:])
+        if "--unlocked" in sub_args:
+            errors.append(
+                f"FAIL_CLOSED: {context_label} invokes 'cargo {subcmd}' with forbidden '--unlocked'"
+            )
+            return errors
+        if subcmd in rule.cargo_exempt_subcommands:
+            return []
+        if subcmd == "prove":
+            if sub_args and sub_args[0] == "build":
+                if not any(flag in sub_args for flag in rule.cargo_required_flags):
+                    errors.append(
+                        f"FAIL_CLOSED: {context_label} invokes 'cargo prove build' without "
+                        f"{' or '.join(rule.cargo_required_flags)}"
+                    )
+            return errors
+        if subcmd in rule.cargo_locked_subcommands:
+            if not any(flag in sub_args for flag in rule.cargo_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'cargo {subcmd}' without "
+                    f"{' or '.join(rule.cargo_required_flags)}"
+                )
+        return errors
+
+    if exe == "uv":
+        if not rest:
+            return []
+        subcmd = rest[0]
+        sub_args = _args_before_double_dash(rest[1:])
+        if subcmd == "sync":
+            if not any(flag in sub_args for flag in rule.uv_sync_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'uv sync' without "
+                    f"{' or '.join(rule.uv_sync_required_flags)}"
+                )
+        elif subcmd == "run":
+            if not any(flag in sub_args for flag in rule.uv_run_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'uv run' without "
+                    f"{' or '.join(rule.uv_run_required_flags)}"
+                )
+        elif subcmd == "pip" and len(rest) >= 2 and rest[1] == "install":
+            if rule.forbid_unlocked_pip_install and "--require-hashes" not in sub_args:
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'uv pip install' without '--require-hashes'"
+                )
+        return errors
+
+    if exe in ("pip", "pip3"):
+        if rest and rest[0] == "install":
+            if rule.forbid_unlocked_pip_install and "--require-hashes" not in rest[1:]:
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes '{exe} install' without '--require-hashes'"
+                )
+        return errors
+
+    if (
+        exe in ("python", "python3")
+        and len(rest) >= 3
+        and rest[0] == "-m"
+        and rest[1] == "pip"
+        and rest[2] == "install"
+    ):
+        if rule.forbid_unlocked_pip_install and "--require-hashes" not in rest[3:]:
+            errors.append(
+                f"FAIL_CLOSED: {context_label} invokes '{exe} -m pip install' without '--require-hashes'"
+            )
+        return errors
+
+    if exe == "pnpm":
+        subcmd, sub_args = _extract_js_subcommand(
+            cmd, value_flags=("--dir", "-C", "--filter", "-F", "--config")
+        )
+        if subcmd in ("install", "i"):
+            if not any(flag in sub_args for flag in rule.pnpm_install_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'pnpm {subcmd}' without "
+                    f"{' or '.join(rule.pnpm_install_required_flags)}"
+                )
+        return errors
+
+    if exe == "npm":
+        subcmd, _ = _extract_js_subcommand(cmd, value_flags=("--prefix", "-C"))
+        if rule.forbid_npm_install and subcmd in ("install", "i"):
+            errors.append(
+                f"FAIL_CLOSED: {context_label} invokes 'npm {subcmd}' instead of locked 'npm ci'"
+            )
+        return errors
+
+    if exe == "yarn":
+        subcmd, sub_args = _extract_js_subcommand(cmd, value_flags=("--cwd",))
+        if subcmd in ("install", None):
+            if not any(flag in sub_args for flag in rule.yarn_install_required_flags):
+                errors.append(
+                    f"FAIL_CLOSED: {context_label} invokes 'yarn' without "
+                    f"{' or '.join(rule.yarn_install_required_flags)}"
+                )
+        return errors
+
+    return errors
+
+
+def _infer_repo_root(workflow_path: Path) -> Path | None:
+    resolved = workflow_path.resolve()
+    if resolved.parent.name == "workflows" and resolved.parent.parent.name == ".github":
+        return resolved.parents[2]
+    return None
+
+
+def audit_locked_install_workflow(
+    path: Path,
+    display_path: str | None = None,
+    rule: LockedInstallWorkflowRule = DEFAULT_LOCKED_INSTALL_WORKFLOW_RULE,
+    repo_root: Path | None = None,
+) -> list[Violation]:
+    """Audita de forma fail-closed o contrato ``LockedInstallWorkflowRule`` em um workflow."""
+    label = display_path or str(path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [Violation(label, "", f"FAIL_CLOSED: failed to read workflow file: {exc}")]
+
+    yaml_exc_types: tuple[type[BaseException], ...] = (
+        (_StdlibYamlError, yaml.YAMLError) if yaml is not None else (_StdlibYamlError,)
+    )
+    try:
+        data = _load_yaml_document(raw_text)
+    except yaml_exc_types as exc:
+        return [Violation(label, "", f"FAIL_CLOSED: YAML parse error: {exc}")]
+
+    if not isinstance(data, dict):
+        return [Violation(label, "", "FAIL_CLOSED: workflow root document must be a YAML mapping")]
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        return [Violation(label, "", "FAIL_CLOSED: workflow must declare at least one job")]
+
+    effective_root = repo_root if repo_root is not None else _infer_repo_root(path)
+    violations: list[Violation] = []
+    static_guard_found = False
+
+    for job_name, job_def in jobs.items():
+        job_id = str(job_name)
+        if not isinstance(job_def, dict):
+            violations.append(
+                Violation(label, job_id, "FAIL_CLOSED: job definition must be a YAML mapping")
+            )
+            continue
+
+        steps = job_def.get("steps")
+        if not isinstance(steps, list):
+            continue
+
+        for idx, step in enumerate(steps, start=1):
+            if not isinstance(step, dict):
+                continue
+            step_name = str(step.get("name") or f"step #{idx}")
+            run_script = str(step.get("run") or "")
+            if not run_script:
+                continue
+
+            if (
+                "scripts/check_workflow_permissions.py" in run_script
+                and not _is_continue_on_error_enabled(step)
+                and not _is_continue_on_error_enabled(job_def)
+            ):
+                static_guard_found = True
+
+            if (
+                rule.require_sha256_for_downloads
+                and _HERMETIC_FORBIDDEN_NETWORK_CMD_RE.search(run_script)
+                and not _SHA256_CHECK_RE.search(run_script)
+            ):
+                violations.append(
+                    Violation(
+                        label,
+                        job_id,
+                        f"FAIL_CLOSED: step '{step_name}' downloads remote artifact without "
+                        "SHA-256 verification ('sha256sum -c')",
+                    )
+                )
+
+            for cmd_tokens in _split_shell_commands(run_script):
+                for err in _audit_shell_command_tokens(
+                    cmd_tokens,
+                    rule=rule,
+                    context_label=f"step '{step_name}'",
+                ):
+                    violations.append(Violation(label, job_id, err))
+
+            if rule.inspect_referenced_shell_scripts and effective_root is not None:
+                for match in _LOCAL_SHELL_SCRIPT_RE.finditer(run_script):
+                    rel_script = match.group(1)
+                    script_path = effective_root / rel_script
+                    if not script_path.is_file():
+                        violations.append(
+                            Violation(
+                                label,
+                                job_id,
+                                f"FAIL_CLOSED: step '{step_name}' references missing shell script "
+                                f"'{rel_script}'",
+                            )
+                        )
+                        continue
+                    script_text = script_path.read_text(encoding="utf-8")
+                    for cmd_tokens in _split_shell_commands(script_text):
+                        for err in _audit_shell_command_tokens(
+                            cmd_tokens,
+                            rule=rule,
+                            context_label=f"referenced script '{rel_script}' (from step '{step_name}')",
+                        ):
+                            violations.append(Violation(label, job_id, err))
+
+    if rule.require_static_guard_step and not static_guard_found:
+        violations.append(
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED: workflow must execute static locked-dependency guard "
+                "'python3 scripts/check_workflow_permissions.py' without continue-on-error",
+            )
+        )
+
+    return violations
+
+
+_RUNNER_OS_EXPR_RE = re.compile(r"\$\{\{\s*runner\.os\s*\}\}")
+_HASH_FILES_CALL_RE = re.compile(r"hashFiles\(\s*([^)]+)\)", re.IGNORECASE)
+
+
+def _parse_hash_files_paths(expression: str) -> list[str]:
+    """Extrai literais de caminho dentro de ``hashFiles(...)`` em expressões GitHub Actions."""
+    paths: list[str] = []
+    for call_match in _HASH_FILES_CALL_RE.finditer(expression):
+        inner = call_match.group(1)
+        for token in re.finditer(r"'([^']+)'|\"([^\"]+)\"", inner):
+            val = (token.group(1) or token.group(2) or "").strip()
+            if val and val not in paths:
+                paths.append(val)
+    return paths
+
+
+@dataclasses.dataclass(frozen=True)
+class CacheKeyIsolationRule:
+    """Contrato estático de isolamento de chaves de cache por ecossistema no CI.
+
+    Cada regra exige que chaves de cache do ecossistema contenham:
+    - ``${{ runner.os }}`` para isolar arquitetura/SO do runner;
+    - marcador explícito de versão de toolchain (ex.: ``rust-1.100.1``, ``py3.12``, ``node-24``);
+    - ``hashFiles(...)`` referenciando explicitamente o lockfile correspondente sem globs amplos;
+    - ausência de ``restore-keys`` amplas sem ``hashFiles(...)`` do mesmo lockfile
+      (impedindo restauração cruzada entre lockfiles distintos).
+    """
+
+    ecosystem: str
+    lockfile_patterns: tuple[str, ...]
+    toolchain_pattern: str
+    require_runner_os: bool = True
+    forbid_cross_lockfile_restore_keys: bool = True
+
+    def _matches_lockfile(self, candidate: str) -> bool:
+        normalized = candidate.strip().replace("\\", "/")
+        return any(
+            normalized == lockfile or normalized.endswith(f"/{lockfile}")
+            for lockfile in self.lockfile_patterns
+        )
+
+    def _is_wildcard_lockfile(self, candidate: str) -> bool:
+        normalized = candidate.strip().replace("\\", "/")
+        if not any(ch in normalized for ch in ("*", "?", "[")):
+            return False
+        return any(lockfile in normalized for lockfile in self.lockfile_patterns)
+
+    def validate_cache_key(
+        self,
+        key: str,
+        *,
+        expected_lockfile_prefix: str | None = None,
+    ) -> list[str]:
+        """Valida uma chave de cache contra esta regra e retorna a lista de violações."""
+        errors: list[str] = []
+        trimmed = key.strip()
+        if not trimmed:
+            return [f"cache key vazia para ecossistema '{self.ecosystem}'"]
+
+        if self.require_runner_os and not _RUNNER_OS_EXPR_RE.search(trimmed):
+            errors.append(
+                f"chave de cache '{trimmed}' ({self.ecosystem}) deve incluir '${{{{ runner.os }}}}'"
+            )
+
+        if not re.search(self.toolchain_pattern, trimmed):
+            errors.append(
+                f"chave de cache '{trimmed}' ({self.ecosystem}) deve incluir versão explícita da "
+                f"toolchain compatível com /{self.toolchain_pattern}/"
+            )
+
+        hash_paths = _parse_hash_files_paths(trimmed)
+        if not hash_paths:
+            errors.append(
+                f"chave de cache '{trimmed}' ({self.ecosystem}) deve incluir hashFiles(...) do "
+                f"lockfile ({', '.join(self.lockfile_patterns)})"
+            )
+            return errors
+
+        wildcard_locks = [p for p in hash_paths if self._is_wildcard_lockfile(p)]
+        if wildcard_locks:
+            errors.append(
+                f"chave de cache '{trimmed}' ({self.ecosystem}) usa glob amplo de lockfile "
+                f"({wildcard_locks}), permitindo mistura entre lockfiles distintos"
+            )
+
+        matched_locks = [
+            p for p in hash_paths if self._matches_lockfile(p) and not self._is_wildcard_lockfile(p)
+        ]
+        if not matched_locks:
+            errors.append(
+                f"chave de cache '{trimmed}' ({self.ecosystem}) não referencia lockfile esperado "
+                f"({', '.join(self.lockfile_patterns)}) em hashFiles(...): encontrado {hash_paths}"
+            )
+        elif expected_lockfile_prefix:
+            prefix = expected_lockfile_prefix.strip("/").replace("\\", "/")
+            if not any(p.replace("\\", "/").startswith(f"{prefix}/") for p in matched_locks):
+                errors.append(
+                    f"chave de cache '{trimmed}' ({self.ecosystem}) deve referenciar o lockfile "
+                    f"sob '{prefix}/' em hashFiles(...): encontrado {matched_locks}"
+                )
+
+        return errors
+
+    def validate_restore_keys(
+        self,
+        restore_keys: Any,
+        *,
+        expected_lockfile_prefix: str | None = None,
+    ) -> list[str]:
+        """Rejeita ``restore-keys`` amplas sem ``hashFiles(...)`` do lockfile correspondente."""
+        if not self.forbid_cross_lockfile_restore_keys or restore_keys is None:
+            return []
+
+        lines: list[str] = []
+        if isinstance(restore_keys, str):
+            lines = [line.strip() for line in restore_keys.splitlines() if line.strip()]
+        elif isinstance(restore_keys, list):
+            lines = [str(item).strip() for item in restore_keys if str(item).strip()]
+        else:
+            return [
+                f"restore-keys com tipo inválido ({type(restore_keys).__name__}) para '{self.ecosystem}'"
+            ]
+
+        errors: list[str] = []
+        for entry in lines:
+            entry_errors = self.validate_cache_key(
+                entry,
+                expected_lockfile_prefix=expected_lockfile_prefix,
+            )
+            if entry_errors:
+                errors.append(
+                    f"restore-key ampla '{entry}' ({self.ecosystem}) permite restauração cruzada "
+                    f"entre lockfiles distintos: {'; '.join(entry_errors)}"
+                )
+        return errors
+
+
+CI_CACHE_KEY_ISOLATION_RULES: dict[str, CacheKeyIsolationRule] = {
+    "cargo": CacheKeyIsolationRule(
+        ecosystem="cargo",
+        lockfile_patterns=("Cargo.lock",),
+        toolchain_pattern=r"rust-\d+\.\d+(?:\.\d+)?",
+    ),
+    "uv": CacheKeyIsolationRule(
+        ecosystem="uv",
+        lockfile_patterns=("uv.lock",),
+        toolchain_pattern=r"py(?:thon)?-?3\.\d+",
+    ),
+    "npm": CacheKeyIsolationRule(
+        ecosystem="npm",
+        lockfile_patterns=("package-lock.json",),
+        toolchain_pattern=r"node-?\d+",
+    ),
+    "pnpm": CacheKeyIsolationRule(
+        ecosystem="pnpm",
+        lockfile_patterns=("pnpm-lock.yaml",),
+        toolchain_pattern=r"node-?\d+",
+    ),
+}
+
+CI_REQUIRED_CACHE_ECOSYSTEMS: tuple[str, ...] = ("cargo", "uv", "npm")
+
+
+def _infer_cache_ecosystem(step: dict[str, Any]) -> str | None:
+    """Infere o ecossistema de um passo ``actions/cache`` a partir de ``path`` e ``key``."""
+    with_block = step.get("with")
+    if not isinstance(with_block, dict):
+        return None
+    path_text = str(with_block.get("path") or "").lower()
+    key_text = str(with_block.get("key") or "").lower()
+    combined = f"{path_text}\n{key_text}"
+
+    if (
+        "uv.lock" in combined
+        or ".cache/uv" in combined
+        or "-uv-" in key_text
+        or key_text.startswith("uv-")
+    ):
+        return "uv"
+    if (
+        "package-lock.json" in combined
+        or "~/.npm" in combined
+        or "/.npm" in combined
+        or key_text.startswith("npm-")
+    ):
+        return "npm"
+    if "pnpm-lock.yaml" in combined or "pnpm" in combined:
+        return "pnpm"
+    if (
+        "cargo.lock" in combined
+        or "wasm-verifier" in combined
+        or ".cargo" in combined
+        or key_text.startswith("cargo-")
+    ):
+        return "cargo"
+    return None
+
+
+def audit_ci_cache_isolation(
+    path: Path,
+    display_path: str | None = None,
+    *,
+    rules: dict[str, CacheKeyIsolationRule] | None = None,
+) -> list[Violation]:
+    """Audita o isolamento das chaves de cache (Cargo, uv, npm/pnpm) em ``ci.yml``.
+
+    Fail-closed: rejeita chaves sem ``runner.os``, sem versão de toolchain, sem ``hashFiles(...)``
+    do lockfile correspondente, com globs amplos de lockfile, ou com ``restore-keys`` que cruzem
+    lockfiles distintos.
+    """
+    label = display_path or str(path)
+    active_rules = rules or CI_CACHE_KEY_ISOLATION_RULES
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [Violation(label, "", f"Failed to read workflow file: {exc}")]
+
+    try:
+        doc = _load_yaml_document(raw_text)
+    except Exception as exc:
+        return [Violation(label, "", f"Failed to parse workflow YAML (fail-closed): {exc}")]
+
+    if not isinstance(doc, dict):
+        return [Violation(label, "", "Workflow root must be a YAML mapping (fail-closed).")]
+
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        return [Violation(label, "", "Workflow has no valid 'jobs' mapping (fail-closed).")]
+
+    violations: list[Violation] = []
+    covered_ecosystems: set[str] = set()
+
+    for job_id, job_def in jobs.items():
+        if not isinstance(job_def, dict):
+            continue
+        steps = job_def.get("steps")
+        if not isinstance(steps, list):
+            continue
+
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses") or "").strip()
+            if not uses:
+                continue
+            uses_lower = uses.lower()
+            step_name = str(step.get("name") or f"step[{idx}]")
+            with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
+
+            # 1. actions/cache
+            if uses_lower.startswith("actions/cache@"):
+                ecosystem = _infer_cache_ecosystem(step)
+                if ecosystem is None or ecosystem not in active_rules:
+                    violations.append(
+                        Violation(
+                            label,
+                            str(job_id),
+                            f"Passo '{step_name}' usa actions/cache sem ecossistema reconhecido "
+                            "(cargo/uv/npm/pnpm) para validação de isolamento de lockfile.",
+                        )
+                    )
+                    continue
+                covered_ecosystems.add(ecosystem)
+                rule = active_rules[ecosystem]
+                key_val = str(with_block.get("key") or "")
+                for err in rule.validate_cache_key(key_val):
+                    violations.append(Violation(label, str(job_id), f"Passo '{step_name}': {err}"))
+                for err in rule.validate_restore_keys(with_block.get("restore-keys")):
+                    violations.append(Violation(label, str(job_id), f"Passo '{step_name}': {err}"))
+                continue
+
+            # 2. Swatinem/rust-cache
+            if uses_lower.startswith("swatinem/rust-cache@"):
+                covered_ecosystems.add("cargo")
+                rule = active_rules["cargo"]
+                key_val = str(with_block.get("key") or "")
+                workspaces_val = str(with_block.get("workspaces") or "").strip()
+                expected_prefix = (
+                    workspaces_val if workspaces_val and workspaces_val.startswith(".") else None
+                )
+                for err in rule.validate_cache_key(
+                    key_val,
+                    expected_lockfile_prefix=expected_prefix,
+                ):
+                    violations.append(
+                        Violation(
+                            label,
+                            str(job_id),
+                            f"Passo '{step_name}' (Swatinem/rust-cache): {err}",
+                        )
+                    )
+                continue
+
+            # 3. rafael-arkhe/arkhe/.github/actions/setup-rust-ci
+            if "/.github/actions/setup-rust-ci@" in uses_lower:
+                enable_cache = str(with_block.get("enable-cache", "true")).strip().lower()
+                if enable_cache == "false":
+                    continue
+                covered_ecosystems.add("cargo")
+                rule = active_rules["cargo"]
+                key_val = str(with_block.get("cache-key") or "")
+                for err in rule.validate_cache_key(key_val):
+                    violations.append(
+                        Violation(
+                            label,
+                            str(job_id),
+                            f"Passo '{step_name}' (setup-rust-ci): {err}",
+                        )
+                    )
+                continue
+
+            # 4. actions/setup-node with built-in cache: npm | pnpm
+            if uses_lower.startswith("actions/setup-node@") and with_block.get("cache"):
+                cache_kind = str(with_block.get("cache") or "").strip().lower()
+                if cache_kind in active_rules:
+                    covered_ecosystems.add(cache_kind)
+                    rule = active_rules[cache_kind]
+                    node_ver = str(with_block.get("node-version") or "").strip()
+                    if not node_ver or not re.search(r"\d+", node_ver):
+                        violations.append(
+                            Violation(
+                                label,
+                                str(job_id),
+                                f"Passo '{step_name}' (actions/setup-node cache={cache_kind}) "
+                                "deve declarar 'node-version' explícito.",
+                            )
+                        )
+                    dep_path = str(with_block.get("cache-dependency-path") or "").strip()
+                    if not dep_path:
+                        violations.append(
+                            Violation(
+                                label,
+                                str(job_id),
+                                f"Passo '{step_name}' (actions/setup-node cache={cache_kind}) "
+                                f"deve declarar 'cache-dependency-path' explícito apontando para "
+                                f"{', '.join(rule.lockfile_patterns)} para impedir mistura entre "
+                                "lockfiles distintos.",
+                            )
+                        )
+                    else:
+                        dep_lines = [line.strip() for line in dep_path.splitlines() if line.strip()]
+                        for dep_entry in dep_lines:
+                            if rule._is_wildcard_lockfile(dep_entry) or "*" in dep_entry:
+                                violations.append(
+                                    Violation(
+                                        label,
+                                        str(job_id),
+                                        f"Passo '{step_name}': cache-dependency-path '{dep_entry}' "
+                                        "não pode usar curingas que cruzem lockfiles distintos.",
+                                    )
+                                )
+                            elif not rule._matches_lockfile(dep_entry):
+                                violations.append(
+                                    Violation(
+                                        label,
+                                        str(job_id),
+                                        f"Passo '{step_name}': cache-dependency-path '{dep_entry}' "
+                                        f"não corresponde ao lockfile esperado "
+                                        f"({', '.join(rule.lockfile_patterns)}).",
+                                    )
+                                )
+
+    missing_ecosystems = [
+        eco for eco in CI_REQUIRED_CACHE_ECOSYSTEMS if eco not in covered_ecosystems
+    ]
+    if missing_ecosystems:
+        violations.append(
+            Violation(
+                label,
+                "",
+                "Workflow ci.yml não declara cache isolado para todos os ecossistemas obrigatórios "
+                f"(ausentes: {', '.join(missing_ecosystems)}; encontrados: {sorted(covered_ecosystems)}).",
+            )
+        )
+
+    return violations
+
+
 def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> list[Violation]:
     if not workflows_dir.is_dir():
         return [
@@ -1405,8 +2152,17 @@ def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> l
         violations.extend(audit_workflow_file(wf_path, display_path=display))
         if wf_path.name == CI_WORKFLOW_FILENAME:
             violations.extend(audit_ci_aggregator_fail_closed(wf_path, display_path=display))
+            violations.extend(audit_ci_cache_isolation(wf_path, display_path=display))
         if wf_path.name in HERMETIC_REPLICATION_WORKFLOWS:
             violations.extend(audit_hermetic_replication_policy(wf_path, display_path=display))
+        if wf_path.name in LOCKED_INSTALL_WORKFLOWS:
+            violations.extend(
+                audit_locked_install_workflow(
+                    wf_path,
+                    display_path=display,
+                    repo_root=repo_root,
+                )
+            )
     return violations
 
 
@@ -1439,8 +2195,11 @@ def main(argv: list[str] | None = None) -> int:
             violations.extend(audit_workflow_file(file_path))
             if file_path.name == CI_WORKFLOW_FILENAME:
                 violations.extend(audit_ci_aggregator_fail_closed(file_path))
+                violations.extend(audit_ci_cache_isolation(file_path))
             if file_path.name in HERMETIC_REPLICATION_WORKFLOWS:
                 violations.extend(audit_hermetic_replication_policy(file_path))
+            if file_path.name in LOCKED_INSTALL_WORKFLOWS:
+                violations.extend(audit_locked_install_workflow(file_path, repo_root=repo_root))
         checked_desc = f"{len(args.files)} workflow file(s)"
     else:
         violations = audit_workflows_dir(args.workflows_dir, repo_root=repo_root)

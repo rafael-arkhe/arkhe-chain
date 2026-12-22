@@ -27,7 +27,7 @@ spec:
         helm:
           valueFiles:
             - values.yaml
-            - 'values-{{ index .metadata.labels "arkhe.io/cloud" }}.yaml'
+            - '{{ $cloud := index .metadata.labels "arkhe.io/cloud" }}{{ $env := get .metadata.labels "arkhe.io/environment" | default "" }}{{ ternary (printf "values-%s-staging.yaml" $cloud) (printf "values-%s.yaml" $cloud) (eq $env "staging") }}'
           parameters:
             - name: image.repository
               value: '{{ index .metadata.annotations "arkhe.io/image-repository" }}'

@@ -1,0 +1,361 @@
+"""Testes de contrato para LockedDepSpec em scripts/check_telemetry_deps.py."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+
+SCRIPTS_DIR = pathlib.Path(__file__).resolve().parents[1]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_telemetry_deps as ctd  # noqa: E402
+
+
+def test_fails_on_unpinned_eval_harness_dependency(tmp_path: pathlib.Path) -> None:
+    """Falha fechada quando dependência do harness de avaliação não tem versão exata ou hash em lockfile."""
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "pytest"\nversion = "9.2.0"\n',
+        encoding="utf-8",
+    )
+
+    unpinned_spec = ctd.LockedDepSpec(
+        name="pytest",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version=">=9.0",
+        expected_hash="",
+        role="eval_harness",
+    )
+
+    errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=(unpinned_spec,))
+    assert errors, "esperava falha fechada para dependência de harness de avaliação sem pin/hash"
+    joined = "\n".join(errors)
+    assert "pytest" in joined
+    assert "FAIL_CLOSED:" in joined
+
+    # Mesmo com versão exata e hash válido no spec, lockfile sem hash deve falhar fechado.
+    missing_lock_hash_spec = ctd.LockedDepSpec(
+        name="pytest",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="9.2.0",
+        expected_hash="sha256:" + "a" * 64,
+        role="eval_harness",
+    )
+    missing_hash_errors = ctd.check_locked_telemetry_and_eval_deps(
+        root=tmp_path, specs=(missing_lock_hash_spec,)
+    )
+    assert any("sem hash/checksum" in err for err in missing_hash_errors), missing_hash_errors
+
+
+def test_passes_for_canonical_repo_locked_deps() -> None:
+    """O catálogo canônico LOCKED_TELEMETRY_AND_EVAL_DEPS deve validar contra os lockfiles reais do repositório."""
+    assert ctd.check_locked_telemetry_and_eval_deps(ctd.ROOT) == []
+    assert ctd.main([]) == 0
+
+
+def test_cargo_lock_validates_exact_version_and_checksum(tmp_path: pathlib.Path) -> None:
+    """Valida versão exata e checksum SHA-256 em Cargo.lock, inclusive com múltiplas versões."""
+    valid_hash = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
+    (tmp_path / "Cargo.lock").write_text(
+        "\n".join(
+            [
+                "version = 4",
+                "",
+                "[[package]]",
+                'name = "opentelemetry"',
+                'version = "0.33.1"',
+                f'checksum = "{valid_hash}"',
+                "",
+                "[[package]]",
+                'name = "tracing-subscriber"',
+                'version = "0.2.25"',
+                f'checksum = "{"0" * 64}"',
+                "",
+                "[[package]]",
+                'name = "tracing-subscriber"',
+                'version = "0.3.23"',
+                f'checksum = "{"1" * 64}"',
+                "",
+                "[[package]]",
+                'name = "local-unhashed"',
+                'version = "0.1.0"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    ok_specs = (
+        ctd.LockedDepSpec(
+            name="opentelemetry",
+            ecosystem="cargo",
+            lockfile="Cargo.lock",
+            exact_version="0.33.1",
+            expected_hash=valid_hash,
+            role="telemetry",
+        ),
+        ctd.LockedDepSpec(
+            name="tracing-subscriber",
+            ecosystem="cargo",
+            lockfile="Cargo.lock",
+            exact_version="0.3.23",
+            expected_hash="1" * 64,
+            role="telemetry",
+        ),
+    )
+    assert ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=ok_specs) == []
+
+    # Divergência de versão
+    wrong_version = ctd.LockedDepSpec(
+        name="opentelemetry",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.2",
+        expected_hash=valid_hash,
+        role="telemetry",
+    )
+    ver_errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=(wrong_version,))
+    assert any("divergência de versão" in err for err in ver_errors), ver_errors
+
+    # Divergência de checksum
+    wrong_hash = ctd.LockedDepSpec(
+        name="opentelemetry",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.1",
+        expected_hash="f" * 64,
+        role="telemetry",
+    )
+    hash_errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=(wrong_hash,))
+    assert any("divergência de hash" in err for err in hash_errors), hash_errors
+
+    # Entrada sem checksum em Cargo.lock
+    no_checksum = ctd.LockedDepSpec(
+        name="local-unhashed",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.1.0",
+        expected_hash="a" * 64,
+        role="telemetry",
+    )
+    no_checksum_errors = ctd.check_locked_telemetry_and_eval_deps(
+        root=tmp_path, specs=(no_checksum,)
+    )
+    assert any("sem hash/checksum" in err for err in no_checksum_errors), no_checksum_errors
+
+
+def test_uv_lock_validates_sdist_and_wheel_hashes(tmp_path: pathlib.Path) -> None:
+    """Valida digests sha256 em sdist e wheels no uv.lock."""
+    sdist_hash = "sha256:" + "a" * 64
+    wheel_hash = "sha256:" + "b" * 64
+    (tmp_path / "uv.lock").write_text(
+        "\n".join(
+            [
+                "version = 1",
+                "",
+                "[[package]]",
+                'name = "pytest"',
+                'version = "9.2.0"',
+                f'sdist = {{ url = "https://example.invalid/pytest-9.2.0.tar.gz", hash = "{sdist_hash}" }}',
+                f'wheels = [{{ url = "https://example.invalid/pytest-9.2.0-py3-none-any.whl", hash = "{wheel_hash}" }}]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    for digest in (sdist_hash, wheel_hash):
+        spec = ctd.LockedDepSpec(
+            name="pytest",
+            ecosystem="uv",
+            lockfile="uv.lock",
+            exact_version="9.2.0",
+            expected_hash=digest,
+            role="eval_harness",
+        )
+        assert ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=(spec,)) == []
+
+    bad_hash_spec = ctd.LockedDepSpec(
+        name="pytest",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="9.2.0",
+        expected_hash="sha256:" + "c" * 64,
+        role="eval_harness",
+    )
+    errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=(bad_hash_spec,))
+    assert any("divergência de hash" in err for err in errors), errors
+
+
+def test_npm_package_lock_validates_version_and_sri_integrity(tmp_path: pathlib.Path) -> None:
+    """Valida versão exata e integridade SRI em package-lock.json (v3 e v1)."""
+    sri = "sha512-YCNiTHPXCL7V3SOXfjAW27WcmwhqtInvsSbz8by1nRKZ7n6/GGgZfXtEx2ALLs+yUpiMptPFCT9V4HskTVw8Tg=="
+    lock_payload = {
+        "name": "eval-harness",
+        "lockfileVersion": 3,
+        "packages": {
+            "node_modules/@playwright/test": {
+                "version": "1.65.2",
+                "integrity": sri,
+            }
+        },
+        "dependencies": {
+            "legacy-eval": {
+                "version": "2.0.0",
+                "integrity": sri,
+            }
+        },
+    }
+    (tmp_path / "package-lock.json").write_text(json.dumps(lock_payload), encoding="utf-8")
+
+    ok_specs = (
+        ctd.LockedDepSpec(
+            name="@playwright/test",
+            ecosystem="npm",
+            lockfile="package-lock.json",
+            exact_version="1.65.2",
+            expected_hash=sri,
+            role="eval_harness",
+        ),
+        ctd.LockedDepSpec(
+            name="legacy-eval",
+            ecosystem="npm",
+            lockfile="package-lock.json",
+            exact_version="2.0.0",
+            expected_hash=sri,
+            role="eval_harness",
+        ),
+    )
+    assert ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=ok_specs) == []
+
+    tampered_spec = ctd.LockedDepSpec(
+        name="@playwright/test",
+        ecosystem="npm",
+        lockfile="package-lock.json",
+        exact_version="1.65.2",
+        expected_hash="sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        role="eval_harness",
+    )
+    errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=(tampered_spec,))
+    assert any("divergência de hash" in err for err in errors), errors
+
+
+def test_pnpm_lock_validates_scoped_and_unscoped_integrity(tmp_path: pathlib.Path) -> None:
+    """Valida resolution.integrity inline e multilinha em pnpm-lock.yaml."""
+    sri_a = "sha512-YCNiTHPXCL7V3SOXfjAW27WcmwhqtInvsSbz8by1nRKZ7n6/GGgZfXtEx2ALLs+yUpiMptPFCT9V4HskTVw8Tg=="
+    sri_b = "sha512-6/b5BJjG6hDaRNtgzLIfKr5DfwyiLHO4+ByTLB0cJgWSM8Ll7KqtdblIS6bEkwSF642/Ex91vNqIl3GLXGlceg=="
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "\n".join(
+            [
+                "lockfileVersion: '9.0'",
+                "",
+                "packages:",
+                "",
+                "  '@playwright/test@1.65.2':",
+                f"    resolution: {{integrity: {sri_a}}}",
+                "",
+                "  eval-runner@3.1.4:",
+                "    resolution:",
+                f"      integrity: {sri_b}",
+                "",
+                "  unhashed-eval@1.0.0:",
+                "    engines: {node: '>=20'}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    ok_specs = (
+        ctd.LockedDepSpec(
+            name="@playwright/test",
+            ecosystem="pnpm",
+            lockfile="pnpm-lock.yaml",
+            exact_version="1.65.2",
+            expected_hash=sri_a,
+            role="eval_harness",
+        ),
+        ctd.LockedDepSpec(
+            name="eval-runner",
+            ecosystem="pnpm",
+            lockfile="pnpm-lock.yaml",
+            exact_version="3.1.4",
+            expected_hash=sri_b,
+            role="eval_harness",
+        ),
+    )
+    assert ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=ok_specs) == []
+
+    no_integrity = ctd.LockedDepSpec(
+        name="unhashed-eval",
+        ecosystem="pnpm",
+        lockfile="pnpm-lock.yaml",
+        exact_version="1.0.0",
+        expected_hash=sri_a,
+        role="eval_harness",
+    )
+    errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=(no_integrity,))
+    assert any("sem hash/checksum" in err for err in errors), errors
+
+
+def test_rejects_empty_specs_invalid_ecosystem_and_path_traversal(tmp_path: pathlib.Path) -> None:
+    """Garante falha fechada para catálogo vazio, ecossistema inválido, path traversal e lockfile ausente."""
+    empty_errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=())
+    assert any("FAIL_CLOSED:" in err for err in empty_errors), empty_errors
+
+    bad_specs = (
+        ctd.LockedDepSpec(
+            name="pytest",
+            ecosystem="pip",
+            lockfile="requirements.txt",
+            exact_version="9.2.0",
+            expected_hash="sha256:" + "a" * 64,
+            role="eval_harness",
+        ),
+        ctd.LockedDepSpec(
+            name="opentelemetry",
+            ecosystem="cargo",
+            lockfile="../Cargo.lock",
+            exact_version="0.33.1",
+            expected_hash="a" * 64,
+            role="telemetry",
+        ),
+        ctd.LockedDepSpec(
+            name="opentelemetry",
+            ecosystem="cargo",
+            lockfile="Cargo.lock",
+            exact_version="0.33.1",
+            expected_hash="a" * 64,
+            role="telemetry",
+        ),
+    )
+    errors = ctd.check_locked_telemetry_and_eval_deps(root=tmp_path, specs=bad_specs)
+    joined = "\n".join(errors)
+    assert "ecossistema não suportado" in joined
+    assert "caminho de lockfile inválido" in joined
+    assert "lockfile ausente" in joined
+
+
+class CheckTelemetryDepsContractTests(unittest.TestCase):
+    """Adaptador unittest para compatibilidade com `python3 -m unittest discover -s scripts/tests`."""
+
+    def test_unittest_locked_dep_spec_suite(self) -> None:
+        test_passes_for_canonical_repo_locked_deps()
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            for idx, fn in enumerate(
+                (
+                    test_fails_on_unpinned_eval_harness_dependency,
+                    test_cargo_lock_validates_exact_version_and_checksum,
+                    test_uv_lock_validates_sdist_and_wheel_hashes,
+                    test_npm_package_lock_validates_version_and_sri_integrity,
+                    test_pnpm_lock_validates_scoped_and_unscoped_integrity,
+                    test_rejects_empty_specs_invalid_ecosystem_and_path_traversal,
+                )
+            ):
+                case_dir = base / f"case_{idx}"
+                case_dir.mkdir(parents=True, exist_ok=True)
+                fn(case_dir)

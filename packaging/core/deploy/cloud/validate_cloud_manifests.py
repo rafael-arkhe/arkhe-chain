@@ -287,6 +287,10 @@ def main() -> int:
         "TLSv1.3",
         'enable-modsecurity: "true"',
         'enable-owasp-core-rules: "true"',
+        'nginx.ingress.kubernetes.io/proxy-connect-timeout: "5"',
+        'nginx.ingress.kubernetes.io/proxy-read-timeout: "30"',
+        'nginx.ingress.kubernetes.io/proxy-send-timeout: "30"',
+        'nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503"',
         "/v1/verify",
         "/v1/billing",
     ]:

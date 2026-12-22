@@ -20,6 +20,9 @@ Checks:
    and `mcp:8787/metrics` (`arkhe-provenance-mcp`) with `honor_labels: true` so all
    `arkhe_acal_*` series referenced by `ops/prometheus/slo-rules.yml` (`arkhe_acal_slo_rules`)
    reach Prometheus.
+9. All telemetry and evaluation harness dependencies declared in `LOCKED_TELEMETRY_AND_EVAL_DEPS`
+   satisfy the fail-closed `LockedDepSpec` contract with exact pinned versions and verified
+   cryptographic digests in `Cargo.lock`, `uv.lock`, `package-lock.json`, or `pnpm-lock.yaml`.
 """
 
 from __future__ import annotations
@@ -30,9 +33,471 @@ import pathlib
 import re
 import sys
 import tomllib
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+SUPPORTED_LOCKFILE_ECOSYSTEMS: frozenset[str] = frozenset({"cargo", "uv", "npm", "pnpm"})
+ALLOWED_DEP_ROLES: frozenset[str] = frozenset({"telemetry", "eval_harness"})
+UNPINNED_VERSION_TOKENS_RE = re.compile(r"[\s^~><=*,|!\[\]]")
+EXACT_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+CARGO_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+UV_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+SRI_HASH_RE = re.compile(r"^sha(?:256|384|512)-[A-Za-z0-9+/]+={0,2}$")
+
+
+@dataclass(frozen=True)
+class LockedDepSpec:
+    """Contrato fail-closed de dependência fixada por versão exata e hash em lockfile."""
+
+    name: str
+    ecosystem: str
+    lockfile: str
+    exact_version: str
+    expected_hash: str
+    role: str = "telemetry"
+
+
+# Catálogo canônico de dependências de telemetria e harness de avaliação fixadas em lockfile.
+LOCKED_TELEMETRY_AND_EVAL_DEPS: tuple[LockedDepSpec, ...] = (
+    # Telemetria Rust (Cargo.lock)
+    LockedDepSpec(
+        name="opentelemetry",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.1",
+        expected_hash="8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="opentelemetry_sdk",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.1",
+        expected_hash="372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="opentelemetry-otlp",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.33.1",
+        expected_hash="0756af24841e367128ef31c831999937b8b5c5197d47914590d8f4e2e88c2e1a",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="tracing",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.1.44",
+        expected_hash="63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="tracing-opentelemetry",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.34.0",
+        expected_hash="0a904802a1b902f43638b677ff2a650847e3b4404101b6c586d648e8c1e3e8fe",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="tracing-subscriber",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.3.23",
+        expected_hash="cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="metrics",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.24.6",
+        expected_hash="89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="metrics-exporter-prometheus",
+        ecosystem="cargo",
+        lockfile="Cargo.lock",
+        exact_version="0.18.3",
+        expected_hash="1db0d8f1fc9e62caebd0319e11eaec5822b0186c171568f0480b46a0137f9108",
+        role="telemetry",
+    ),
+    # Telemetria e harness de avaliação Python (uv.lock)
+    LockedDepSpec(
+        name="pytest",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="9.2.0",
+        expected_hash="sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b",
+        role="eval_harness",
+    ),
+    LockedDepSpec(
+        name="httpx",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="0.29.0",
+        expected_hash="sha256:700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593",
+        role="eval_harness",
+    ),
+    LockedDepSpec(
+        name="opentelemetry-api",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="1.46.1",
+        expected_hash="sha256:070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9",
+        role="telemetry",
+    ),
+    LockedDepSpec(
+        name="prometheus-client",
+        ecosystem="uv",
+        lockfile="uv.lock",
+        exact_version="0.26.0",
+        expected_hash="sha256:04a91bcf94e2cf74a44a1a874d651a2e853ed354b6e822f3b7487751465d5c2b",
+        role="telemetry",
+    ),
+    # Harness de avaliação Web/A11y (pnpm-lock.yaml)
+    LockedDepSpec(
+        name="@playwright/test",
+        ecosystem="pnpm",
+        lockfile="pnpm-lock.yaml",
+        exact_version="1.65.2",
+        expected_hash="sha512-YCNiTHPXCL7V3SOXfjAW27WcmwhqtInvsSbz8by1nRKZ7n6/GGgZfXtEx2ALLs+yUpiMptPFCT9V4HskTVw8Tg==",
+        role="eval_harness",
+    ),
+    LockedDepSpec(
+        name="@axe-core/playwright",
+        ecosystem="pnpm",
+        lockfile="pnpm-lock.yaml",
+        exact_version="4.10.2",
+        expected_hash="sha512-6/b5BJjG6hDaRNtgzLIfKr5DfwyiLHO4+ByTLB0cJgWSM8Ll7KqtdblIS6bEkwSF642/Ex91vNqIl3GLXGlceg==",
+        role="eval_harness",
+    ),
+)
+
+
+def validate_locked_dep_spec_fields(spec: LockedDepSpec) -> list[str]:
+    """Valida a integridade estática de um LockedDepSpec em modo fail-closed."""
+    errors: list[str] = []
+    label = f"{spec.name or '<sem-nome>'} ({spec.ecosystem}/{spec.lockfile})"
+
+    if not spec.name or any(ch.isspace() for ch in spec.name):
+        errors.append(f"FAIL_CLOSED: {label}: nome de pacote ausente ou inválido")
+
+    if spec.ecosystem not in SUPPORTED_LOCKFILE_ECOSYSTEMS:
+        errors.append(
+            f"FAIL_CLOSED: {label}: ecossistema não suportado {spec.ecosystem!r} "
+            f"(suportados: {', '.join(sorted(SUPPORTED_LOCKFILE_ECOSYSTEMS))})"
+        )
+
+    if spec.role not in ALLOWED_DEP_ROLES:
+        errors.append(
+            f"FAIL_CLOSED: {label}: papel inválido {spec.role!r} "
+            f"(permitidos: {', '.join(sorted(ALLOWED_DEP_ROLES))})"
+        )
+
+    lock_parts = pathlib.PurePosixPath(spec.lockfile).parts if spec.lockfile else ()
+    if (
+        not spec.lockfile
+        or spec.lockfile.startswith("/")
+        or pathlib.Path(spec.lockfile).is_absolute()
+        or ".." in lock_parts
+    ):
+        errors.append(
+            f"FAIL_CLOSED: {label}: caminho de lockfile inválido ou fora da raiz: {spec.lockfile!r}"
+        )
+
+    if (
+        not spec.exact_version
+        or UNPINNED_VERSION_TOKENS_RE.search(spec.exact_version)
+        or not EXACT_VERSION_RE.fullmatch(spec.exact_version)
+    ):
+        errors.append(
+            f"FAIL_CLOSED: {label}: versão não fixada exatamente ({spec.exact_version!r}); "
+            "faixas, curingas e strings vazias são proibidos"
+        )
+
+    if spec.ecosystem == "cargo":
+        if not CARGO_SHA256_RE.fullmatch(spec.expected_hash):
+            errors.append(
+                f"FAIL_CLOSED: {label}: hash Cargo.lock inválido ({spec.expected_hash!r}); "
+                "esperado SHA-256 hexadecimal de 64 caracteres"
+            )
+    elif spec.ecosystem == "uv":
+        if not UV_SHA256_RE.fullmatch(spec.expected_hash):
+            errors.append(
+                f"FAIL_CLOSED: {label}: hash uv.lock inválido ({spec.expected_hash!r}); "
+                "esperado formato sha256:<64-hex>"
+            )
+    elif spec.ecosystem in {"npm", "pnpm"}:
+        if not SRI_HASH_RE.fullmatch(spec.expected_hash):
+            errors.append(
+                f"FAIL_CLOSED: {label}: hash SRI inválido ({spec.expected_hash!r}); "
+                "esperado sha256-/sha384-/sha512-<base64>"
+            )
+
+    return errors
+
+
+def _load_cargo_lock_entries(path: pathlib.Path) -> dict[tuple[str, str], set[str]]:
+    """Extrai mapa (nome, versão) -> conjunto de checksums de um Cargo.lock."""
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    entries: dict[tuple[str, str], set[str]] = {}
+    for pkg in data.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name")
+        version = pkg.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        hashes = entries.setdefault((name, version), set())
+        checksum = pkg.get("checksum")
+        if isinstance(checksum, str) and checksum.strip():
+            hashes.add(checksum.strip())
+    return entries
+
+
+def _load_uv_lock_entries(path: pathlib.Path) -> dict[tuple[str, str], set[str]]:
+    """Extrai mapa (nome, versão) -> conjunto de hashes sha256 de um uv.lock."""
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    entries: dict[tuple[str, str], set[str]] = {}
+    for pkg in data.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name")
+        version = pkg.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        hashes = entries.setdefault((name, version), set())
+        sdist = pkg.get("sdist")
+        if isinstance(sdist, dict):
+            sdist_hash = sdist.get("hash")
+            if isinstance(sdist_hash, str) and sdist_hash.strip():
+                hashes.add(sdist_hash.strip())
+        wheels = pkg.get("wheels")
+        if isinstance(wheels, list):
+            for wheel in wheels:
+                if isinstance(wheel, dict):
+                    wheel_hash = wheel.get("hash")
+                    if isinstance(wheel_hash, str) and wheel_hash.strip():
+                        hashes.add(wheel_hash.strip())
+    return entries
+
+
+def _load_npm_lock_entries(path: pathlib.Path) -> dict[tuple[str, str], set[str]]:
+    """Extrai mapa (nome, versão) -> conjunto de hashes SRI de um package-lock.json."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries: dict[tuple[str, str], set[str]] = {}
+
+    packages = data.get("packages")
+    if isinstance(packages, dict):
+        for pkg_key, entry in packages.items():
+            if not isinstance(pkg_key, str) or not isinstance(entry, dict):
+                continue
+            version = entry.get("version")
+            if not isinstance(version, str) or not version.strip():
+                continue
+            if "node_modules/" in pkg_key:
+                name = pkg_key.rsplit("node_modules/", 1)[1]
+            else:
+                name = entry.get("name") if isinstance(entry.get("name"), str) else pkg_key
+            if not name:
+                continue
+            hashes = entries.setdefault((name, version.strip()), set())
+            integrity = entry.get("integrity")
+            if isinstance(integrity, str) and integrity.strip():
+                hashes.add(integrity.strip())
+
+    def _walk_v1_dependencies(deps_map: Any) -> None:
+        if not isinstance(deps_map, dict):
+            return
+        for name, entry in deps_map.items():
+            if not isinstance(name, str) or not isinstance(entry, dict):
+                continue
+            version = entry.get("version")
+            if isinstance(version, str) and version.strip():
+                hashes = entries.setdefault((name, version.strip()), set())
+                integrity = entry.get("integrity")
+                if isinstance(integrity, str) and integrity.strip():
+                    hashes.add(integrity.strip())
+            _walk_v1_dependencies(entry.get("dependencies"))
+
+    _walk_v1_dependencies(data.get("dependencies"))
+    return entries
+
+
+def _split_pnpm_package_key(raw_key: str) -> tuple[str, str] | None:
+    """Separa chave de pacote pnpm (ex.: '@playwright/test@1.65.2' ou 'pkg@1.0.0(peer@2.0.0)')."""
+    key = raw_key.strip().strip("'\"")
+    if not key:
+        return None
+    if key.startswith("/"):
+        key = key[1:]
+    # Remove sufixo de peer dependencies entre parênteses (pnpm v9)
+    paren_idx = key.find("(")
+    if paren_idx != -1:
+        key = key[:paren_idx]
+    at_idx = key.rfind("@")
+    if at_idx <= 0:
+        return None
+    name = key[:at_idx]
+    version = key[at_idx + 1 :]
+    if not name or not version:
+        return None
+    return name, version
+
+
+def _load_pnpm_lock_entries(path: pathlib.Path) -> dict[tuple[str, str], set[str]]:
+    """Extrai mapa (nome, versão) -> conjunto de hashes SRI da seção `packages:` de pnpm-lock.yaml."""
+    text = path.read_text(encoding="utf-8")
+    packages_block = _extract_yaml_block(text, "packages", indent=0)
+    entries: dict[tuple[str, str], set[str]] = {}
+    if not packages_block:
+        return entries
+
+    current_pair: tuple[str, str] | None = None
+    in_resolution = False
+    resolution_indent = 0
+
+    for raw_line in packages_block.splitlines():
+        cleaned = _strip_yaml_comment(raw_line.rstrip("\r"))
+        if not cleaned.strip():
+            continue
+        indent = _indent_of(cleaned)
+        stripped = cleaned.strip()
+
+        if indent == 2 and stripped.endswith(":"):
+            current_pair = _split_pnpm_package_key(stripped[:-1])
+            in_resolution = False
+            if current_pair is not None:
+                entries.setdefault(current_pair, set())
+            continue
+
+        if current_pair is None:
+            continue
+
+        if indent <= 2:
+            in_resolution = False
+            continue
+
+        if stripped.startswith("resolution:"):
+            inline_match = re.search(r"integrity\s*:\s*['\"]?([^\s},'\"]+)['\"]?", stripped)
+            if inline_match:
+                entries[current_pair].add(inline_match.group(1))
+                in_resolution = False
+            else:
+                in_resolution = True
+                resolution_indent = indent
+            continue
+
+        if in_resolution:
+            if indent <= resolution_indent:
+                in_resolution = False
+            else:
+                integ_match = re.match(r"^integrity\s*:\s*['\"]?([^\s'\"]+)['\"]?$", stripped)
+                if integ_match:
+                    entries[current_pair].add(integ_match.group(1))
+
+    return entries
+
+
+def _load_lockfile_entries(
+    ecosystem: str, lockfile_path: pathlib.Path
+) -> dict[tuple[str, str], set[str]]:
+    if ecosystem == "cargo":
+        return _load_cargo_lock_entries(lockfile_path)
+    if ecosystem == "uv":
+        return _load_uv_lock_entries(lockfile_path)
+    if ecosystem == "npm":
+        return _load_npm_lock_entries(lockfile_path)
+    if ecosystem == "pnpm":
+        return _load_pnpm_lock_entries(lockfile_path)
+    raise ValueError(f"ecossistema não suportado: {ecosystem!r}")
+
+
+def check_locked_telemetry_and_eval_deps(
+    root: pathlib.Path = ROOT,
+    specs: Sequence[LockedDepSpec] = LOCKED_TELEMETRY_AND_EVAL_DEPS,
+) -> list[str]:
+    """Valida que cada LockedDepSpec possui versão exata e hash verificado em lockfile."""
+    if not specs:
+        return [
+            "FAIL_CLOSED: catálogo LockedDepSpec vazio; ao menos uma dependência fixada é obrigatória"
+        ]
+
+    errors: list[str] = []
+    resolved_root = root.resolve()
+    lockfile_cache: dict[tuple[str, pathlib.Path], dict[tuple[str, str], set[str]] | None] = {}
+
+    for spec in specs:
+        spec_errors = validate_locked_dep_spec_fields(spec)
+        if spec_errors:
+            errors.extend(spec_errors)
+            continue
+
+        label = f"{spec.name}=={spec.exact_version} ({spec.role}, {spec.lockfile})"
+        lockfile_path = (resolved_root / spec.lockfile).resolve()
+        try:
+            lockfile_path.relative_to(resolved_root)
+        except ValueError:
+            errors.append(
+                f"FAIL_CLOSED: {label}: caminho de lockfile escapa da raiz do repositório: {spec.lockfile!r}"
+            )
+            continue
+
+        if not lockfile_path.is_file():
+            errors.append(f"FAIL_CLOSED: {label}: lockfile ausente: {spec.lockfile}")
+            continue
+
+        cache_key = (spec.ecosystem, lockfile_path)
+        if cache_key not in lockfile_cache:
+            try:
+                lockfile_cache[cache_key] = _load_lockfile_entries(spec.ecosystem, lockfile_path)
+            except (OSError, ValueError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
+                lockfile_cache[cache_key] = None
+                errors.append(
+                    f"FAIL_CLOSED: {label}: falha ao interpretar lockfile {spec.lockfile}: {exc}"
+                )
+                continue
+
+        entries = lockfile_cache[cache_key]
+        if entries is None:
+            errors.append(f"FAIL_CLOSED: {label}: lockfile {spec.lockfile} inválido ou ilegível")
+            continue
+
+        key = (spec.name, spec.exact_version)
+        if key not in entries:
+            found_versions = sorted(ver for pkg_name, ver in entries if pkg_name == spec.name)
+            if found_versions:
+                errors.append(
+                    f"FAIL_CLOSED: {label}: divergência de versão em {spec.lockfile} "
+                    f"(esperado {spec.exact_version!r}, encontrado {', '.join(found_versions)})"
+                )
+            else:
+                errors.append(
+                    f"FAIL_CLOSED: {label}: pacote {spec.name!r} ausente em {spec.lockfile}"
+                )
+            continue
+
+        recorded_hashes = entries[key]
+        if not recorded_hashes:
+            errors.append(
+                f"FAIL_CLOSED: {label}: entrada sem hash/checksum criptográfico em {spec.lockfile}"
+            )
+            continue
+
+        if spec.expected_hash not in recorded_hashes:
+            errors.append(
+                f"FAIL_CLOSED: {label}: divergência de hash em {spec.lockfile} "
+                f"(esperado {spec.expected_hash!r}, lockfile={sorted(recorded_hashes)})"
+            )
+
+    return errors
+
 
 ALERTMANAGER_FILE_SD_CONTAINER_PATH = "/etc/prometheus/targets/alertmanager-targets.json"
 ALERTMANAGER_FILE_SD_HOST_PATH = ROOT / "ops/local/alertmanager-targets.json"
@@ -592,6 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
 
     errors: list[str] = []
     errors.extend(check_runtime_service_deps())
+    errors.extend(check_locked_telemetry_and_eval_deps())
     errors.extend(check_otel_collector_contract())
     errors.extend(check_alertmanager_config())
     errors.extend(check_prometheus_file_sd_contract())
@@ -609,6 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: verified arkhe-telemetry dependency contract across {len(RUNTIME_SERVICES)} runtime services, "
+        f"{len(LOCKED_TELEMETRY_AND_EVAL_DEPS)} LockedDepSpec lockfile pins, "
         "Alertmanager SLO routing, and external observability backend wiring."
     )
     return 0
