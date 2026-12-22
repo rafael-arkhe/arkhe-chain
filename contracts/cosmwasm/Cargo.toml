@@ -1,0 +1,25 @@
+# Workspace Cargo dedicado para os 7 contratos CosmWasm (Juno) da Arkhe.
+#
+# Nota de auditoria escopada: `cosmwasm-std 2.3.x` / `cosmwasm-crypto 2.3.x`
+# ainda dependem transitivamente de `crypto-bigint 0.5.5` (RUSTSEC-2026-0387).
+# Este workspace permanece isolado do workspace raiz (`Cargo.toml` / `Cargo.lock`)
+# até que o CosmWasm upstream atualize para `crypto-bigint >= 0.7.6`.
+[workspace]
+resolver = "2"
+members = [
+  "arkhe-cw-secp256k1",
+  "arkhe-gate-fp-core",
+  "bn254-groth16-verifier",
+  "metacognitive-gate",
+  "proof-scheme-router",
+  "receipt-anchor",
+  "xclock-heartbeat-supervisor",
+]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

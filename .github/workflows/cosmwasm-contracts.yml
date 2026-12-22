@@ -58,29 +58,31 @@ jobs:
           echo "/tmp/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
           "/tmp/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
 
-      - name: Cache Cargo artifacts for root workspace
+      - name: Cache Cargo artifacts for CosmWasm workspace
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: contracts-cosmwasm-vm-1.100.1
+          workspaces: contracts/cosmwasm -> target
 
       - name: Run CosmWasm unit and multi-test suite
         run: |
-          cargo test --locked \
+          cargo test --locked --manifest-path contracts/cosmwasm/Cargo.toml \
             -p arkhe-cw-secp256k1 \
+            -p arkhe-gate-fp-core \
             -p bn254-groth16-verifier \
             -p metacognitive-gate \
             -p proof-scheme-router \
             -p receipt-anchor
-          cargo test --locked -p xclock-heartbeat-supervisor --lib
+          cargo test --locked --manifest-path contracts/cosmwasm/Cargo.toml -p xclock-heartbeat-supervisor --lib
 
       - name: Run CosmWasm VM integration test
-        run: cargo test --locked -p xclock-heartbeat-supervisor --test vm_gas_and_unjail -- --nocapture
+        run: cargo test --locked --manifest-path contracts/cosmwasm/Cargo.toml -p xclock-heartbeat-supervisor --test vm_gas_and_unjail -- --nocapture
 
       - name: Build all 5 CosmWasm contracts for wasm32-unknown-unknown
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
         run: >
-          cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib
+          cargo build --locked --manifest-path contracts/cosmwasm/Cargo.toml --profile wasm-release --target wasm32-unknown-unknown --lib
           -p bn254-groth16-verifier
           -p metacognitive-gate
           -p proof-scheme-router
@@ -95,7 +97,7 @@ jobs:
           )
           git diff --exit-code -- contracts/cosmwasm/receipt-anchor/schema/receipt-anchor.json
           test -z "$(git status --porcelain -- contracts/cosmwasm/receipt-anchor/schema)"
-          cargo test --locked -p receipt-anchor deploy_script_dry_run_matches_cosmwasm_schema -- --nocapture
+          cargo test --locked --manifest-path contracts/cosmwasm/Cargo.toml -p receipt-anchor deploy_script_dry_run_matches_cosmwasm_schema -- --nocapture
 
       - name: Verify Juno x/clock v2 pre-registration gate (Sudo(unjail) & 100k gas cap)
         run: bash contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh
