@@ -19,6 +19,39 @@ export interface C2paStatusResponse {
   remediation: string | null;
 }
 
+export interface ProbeFailureState {
+  available: false;
+  verifier: null;
+  installedVersion: null;
+  message: string;
+  remediation: string;
+}
+
+export function resolveProbeFailureState(
+  status: number | null,
+  forceRefresh: boolean,
+): ProbeFailureState | null {
+  if (!forceRefresh) {
+    return null;
+  }
+
+  const message =
+    status !== null
+      ? `Falha ao consultar o verificador C2PA local (HTTP ${status}).`
+      : 'Não foi possível conectar ao servidor local para verificar o status C2PA ou a resposta recebida é inválida.';
+
+  const remediation =
+    'Verifique se o servidor local do Preflight está em execução e respondendo em /api/c2pa/status e tente novamente. As verificações SHA-256 e MMR continuam ativas localmente.';
+
+  return {
+    available: false,
+    verifier: null,
+    installedVersion: null,
+    message,
+    remediation,
+  };
+}
+
 interface C2paInspectSuccessResponse {
   available: true;
   verifier: string;
