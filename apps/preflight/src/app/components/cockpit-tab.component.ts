@@ -421,13 +421,13 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         <div class="craft-surface rounded-2xl p-4">
           <div class="flex items-center justify-between text-xs text-slate-300 mb-2">
             <span>Merkle Mountain Range</span>
-            <mat-icon class="text-indigo-300 text-sm" aria-hidden="true" svgIcon="terrain"></mat-icon>
+            <mat-icon class="text-cyan-300 text-sm" aria-hidden="true" svgIcon="terrain"></mat-icon>
           </div>
           <div class="craft-tabular text-2xl font-bold text-white">
             {{ currentLedger().anchor?.leaf_count || 0 }} <span class="text-xs text-slate-300 font-normal">folhas</span>
           </div>
           <div class="craft-tabular text-[11px] text-slate-300 mt-2 font-mono truncate">
-            Raiz: {{ (currentLedger().anchor?.mmr_root || '—').slice(0, 16) }}…
+            Raiz: {{ (currentLedger().anchor?.mmr_root || '–').slice(0, 16) }}…
           </div>
         </div>
 
@@ -435,7 +435,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         <div class="craft-surface rounded-2xl p-4">
           <div class="flex items-center justify-between text-xs text-slate-300 mb-2">
             <span>Política de Confiança</span>
-            <mat-icon class="text-purple-300 text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+            <mat-icon class="text-teal-300 text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
           </div>
           <div class="text-lg font-bold text-white truncate font-mono">
             {{ currentLedger().trust_policy }}
@@ -630,8 +630,8 @@ export class CockpitTabComponent {
   readonly deckB = input<AudioDeckView | null>(null);
   readonly audioASizeKb = input<string>('0');
   readonly audioBSizeKb = input<string>('0');
-  readonly audioAComputedSha = input<string>('—');
-  readonly audioBComputedSha = input<string>('—');
+  readonly audioAComputedSha = input<string>('–');
+  readonly audioBComputedSha = input<string>('–');
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
   readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
   readonly dropzoneError = input<string | null>(null);

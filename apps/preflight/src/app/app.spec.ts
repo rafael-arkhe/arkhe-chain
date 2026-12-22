@@ -43,7 +43,7 @@ describe('App (Arkhe Preflight Studio)', () => {
 
     // CLI output must reflect canonical verifier metadata
     expect(fixture.componentInstance.generateCliOutput()).toContain(
-      `ARKHE PREFLIGHT ${PREFLIGHT_VERSION.versionTag} — MODO`
+      `ARKHE PREFLIGHT ${PREFLIGHT_VERSION.versionTag} – MODO`
     );
 
     // Four grouped primary navigation tabs are rendered
@@ -601,7 +601,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     const downloadBtn = el.querySelector('[data-testid="download-script-btn"]') as HTMLButtonElement;
     expect(downloadBtn.textContent).toContain('Script Python v24');
     expect(downloadBtn.getAttribute('title')).toBe('Baixar arkhe_preflight_v24.py');
-    expect(app.generateCliOutput()).toContain('ARKHE PREFLIGHT v24 — MODO');
+    expect(app.generateCliOutput()).toContain('ARKHE PREFLIGHT v24 – MODO');
     expect(app.generateCliOutput()).toContain('(5 nov 2026)');
     const dialog = el.querySelector('[role="dialog"]');
     expect(dialog?.textContent).toContain('Especificação Arkhe Preflight v24 (5 nov 2026)');

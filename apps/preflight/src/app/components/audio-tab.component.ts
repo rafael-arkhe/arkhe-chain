@@ -283,7 +283,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5" data-testid="audio-comparative-metrics-panel">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
           <h3 class="text-sm font-semibold text-white flex items-center gap-2">
-            <mat-icon class="text-indigo-400" aria-hidden="true" svgIcon="compare"></mat-icon>
+            <mat-icon class="text-cyan-400" aria-hidden="true" svgIcon="compare"></mat-icon>
             <span>Métricas Comparativas Acústicas e Vetoriais</span>
           </h3>
           <div class="flex flex-wrap items-center gap-2">
@@ -296,16 +296,16 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               [class.bg-cyan-950/70]="audioMetrics().source === 'browser_dsp'"
               [class.text-cyan-300]="audioMetrics().source === 'browser_dsp'"
               [class.border-cyan-700/60]="audioMetrics().source === 'browser_dsp'"
-              [class.bg-indigo-950/70]="audioMetrics().source === 'analyzing'"
-              [class.text-indigo-300]="audioMetrics().source === 'analyzing'"
-              [class.border-indigo-700/60]="audioMetrics().source === 'analyzing'"
+              [class.bg-teal-950/70]="audioMetrics().source === 'analyzing'"
+              [class.text-teal-300]="audioMetrics().source === 'analyzing'"
+              [class.border-teal-700/60]="audioMetrics().source === 'analyzing'"
               [class.bg-amber-950/70]="audioMetrics().source === 'unmeasured'"
               [class.text-amber-300]="audioMetrics().source === 'unmeasured'"
               [class.border-amber-700/60]="audioMetrics().source === 'unmeasured'">
               {{ audioMetrics().badgeLabel }}
             </span>
             @if (audioMetrics().source === 'ledger' && audioMetrics().melodicStatus; as mStatus) {
-              <span class="text-[10px] font-mono text-indigo-300 bg-indigo-950/60 border border-indigo-800/50 px-2 py-0.5 rounded">
+              <span class="text-[10px] font-mono text-teal-300 bg-teal-950/60 border border-teal-800/50 px-2 py-0.5 rounded">
                 {{ mStatus }}
               </span>
             }
@@ -323,10 +323,10 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
           @if (audioMetrics().source === 'analyzing') {
             <div
               data-testid="audio-metrics-analyzing-banner"
-              class="mb-3 rounded-xl border border-indigo-500/40 bg-indigo-950/30 px-4 py-3 flex items-start gap-3 text-xs">
-              <mat-icon class="text-indigo-300 text-[18px] shrink-0 mt-0.5 animate-spin" aria-hidden="true" svgIcon="refresh"></mat-icon>
+              class="mb-3 rounded-xl border border-teal-500/40 bg-teal-950/30 px-4 py-3 flex items-start gap-3 text-xs">
+              <mat-icon class="text-teal-300 text-[18px] shrink-0 mt-0.5 animate-spin" aria-hidden="true" svgIcon="refresh"></mat-icon>
               <div class="space-y-0.5 min-w-0">
-                <div class="font-semibold text-indigo-200">Analisando áudio PCM localmente…</div>
+                <div class="font-semibold text-teal-200">Analisando áudio PCM localmente…</div>
                 <p class="text-slate-200 leading-relaxed">{{ audioMetrics().methodNote }}</p>
               </div>
             </div>
@@ -361,7 +361,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
                 [class.text-white]="card.tone === 'neutral'"
                 [class.text-cyan-300]="card.tone === 'cyan'"
                 [class.text-amber-300]="card.tone === 'amber'"
-                [class.text-purple-300]="card.tone === 'purple'"
+                [class.text-teal-300]="card.tone === 'purple'"
                 [class.text-emerald-300]="card.tone === 'emerald'"
                 [class.text-rose-300]="card.tone === 'rose'">
                 {{ card.value }}
@@ -380,8 +380,8 @@ export class AudioTabComponent {
   readonly currentLedger = input.required<ArkheLedger>();
   readonly deckA = input<AudioDeckView | null>(null);
   readonly deckB = input<AudioDeckView | null>(null);
-  readonly audioAComputedSha = input<string>('—');
-  readonly audioBComputedSha = input<string>('—');
+  readonly audioAComputedSha = input<string>('–');
+  readonly audioBComputedSha = input<string>('–');
   readonly audioASizeKb = input<string>('0');
   readonly audioBSizeKb = input<string>('0');
   readonly audioAWaveformPoints = input<readonly number[]>([]);

@@ -42,8 +42,8 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
                 <span class="w-1.5 h-1.5 rounded-full bg-sky-400"></span>
                 AcoustID: {{ credentials().acoustid }}
               </span>
-              <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-300 border border-purple-500/20 hidden lg:inline-flex items-center gap-1" title="Configuração consultada no servidor">
-                <span class="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
+              <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-teal-500/10 text-teal-300 border border-teal-500/20 hidden lg:inline-flex items-center gap-1" title="Configuração consultada no servidor">
+                <span class="w-1.5 h-1.5 rounded-full bg-teal-400"></span>
                 ACRCloud: {{ credentials().acrcloud }}
               </span>
             </div>

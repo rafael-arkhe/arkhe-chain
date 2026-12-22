@@ -548,7 +548,7 @@ export class App {
         rhythmOnsetIou: 'Analisando…',
         melodicStatus: null,
         methodNote:
-          'Aproximação PCM local em execução no Web Worker (16 kHz mono, até 30 s) — não equivale a embeddings neurais CLAP de servidor.',
+          'Aproximação PCM local em execução no Web Worker (16 kHz mono, até 30 s) – não equivale a embeddings neurais CLAP de servidor.',
         cards: [
           {id: 'rms', label: 'Distância de Energia RMS', value: '…', detail: 'Diferença de amplitude PCM local', tone: 'neutral'},
           {id: 'zcr', label: 'Delta de Cruzamento por Zero (ZCR)', value: '…', detail: 'Variação temporal de sinal PCM', tone: 'cyan'},
@@ -1147,7 +1147,7 @@ export class App {
 
     const lines: string[] = [];
     lines.push('═'.repeat(74));
-    lines.push(`ARKHE PREFLIGHT v${this.appVersion()} — MODO ${rep.mode.toUpperCase()} (${this.releaseDate()})`);
+    lines.push(`ARKHE PREFLIGHT v${this.appVersion()} – MODO ${rep.mode.toUpperCase()} (${this.releaseDate()})`);
     lines.push('═'.repeat(74));
     lines.push(`Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`);
     if (rep.requireTrustPolicy) {
@@ -1160,7 +1160,7 @@ export class App {
 
     for (const c of rep.checks) {
       const icon = c.result === 'PASS' ? '✓' : c.result === 'FAIL' ? '✗' : c.result === 'WARN' ? '⚠' : '○';
-      lines.push(`  ${icon} [${c.severity.padEnd(9)}] ${c.id.padEnd(5)}: ${c.name.padEnd(20)} — ${c.result}`);
+      lines.push(`  ${icon} [${c.severity.padEnd(9)}] ${c.id.padEnd(5)}: ${c.name.padEnd(20)} – ${c.result}`);
       if (c.detail) {
         lines.push(`      └─ ${c.detail}`);
       }
@@ -1184,7 +1184,7 @@ export class App {
       }
     } else {
       lines.push('═'.repeat(74));
-      lines.push(`RESULTADO GERAL: ✓ PASS (${rep.mode.toUpperCase()}) — Aprovado para Release`);
+      lines.push(`RESULTADO GERAL: ✓ PASS (${rep.mode.toUpperCase()}) – Aprovado para Release`);
       lines.push('═'.repeat(74));
       if (rep.contentHash) lines.push(`  content_hash: ${rep.contentHash}`);
       if (rep.txSignature) lines.push(`  tx_signature: ${rep.txSignature}`);
@@ -1619,7 +1619,7 @@ export class App {
     const sim = ledger.similarity;
     const melodicSim = sim?.melodic?.similarity as Record<string, unknown> | undefined;
     const fmt = (val: unknown, digits = 3): string =>
-      typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : '—';
+      typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : '–';
 
     const clapCosine = fmt(sim?.clap_cosine, 4);
     const pitchContourDtw = fmt(melodicSim?.['pitch_contour_dtw'], 3);
@@ -1683,7 +1683,7 @@ export class App {
       sourceLabel: 'DSP Local (Navegador)',
       reason: null,
       melodicStatus: null,
-      methodNote: `Aproximação PCM local calculada no Web Worker (${metrics.sampleRate / 1000} kHz mono, ${metrics.analyzedDurationSec} s analisados em ${metrics.computeTimeMs.toFixed(1)} ms) — não equivale a embeddings neurais CLAP de servidor.`,
+      methodNote: `Aproximação PCM local calculada no Web Worker (${metrics.sampleRate / 1000} kHz mono, ${metrics.analyzedDurationSec} s analisados em ${metrics.computeTimeMs.toFixed(1)} ms) – não equivale a embeddings neurais CLAP de servidor.`,
       cards: [
         {
           id: 'rms_energy_distance',
@@ -1732,10 +1732,10 @@ export class App {
       methodNote:
         'A análise DSP local PCM não pôde ser concluída para os arquivos carregados.',
       cards: [
-        {id: 'rms_energy_distance', label: 'Distância de Energia RMS', value: '—', detail: 'Indisponível', tone: 'neutral'},
-        {id: 'zero_crossing_delta', label: 'Delta de Cruzamento por Zero', value: '—', detail: 'Indisponível', tone: 'cyan'},
-        {id: 'spectral_centroid_cosine', label: 'Cosseno do Centroide Espectral', value: '—', detail: 'Indisponível', tone: 'amber'},
-        {id: 'chroma_correlation', label: 'Correlação Croma (12 bins)', value: '—', detail: 'Indisponível', tone: 'purple'},
+        {id: 'rms_energy_distance', label: 'Distância de Energia RMS', value: '–', detail: 'Indisponível', tone: 'neutral'},
+        {id: 'zero_crossing_delta', label: 'Delta de Cruzamento por Zero', value: '–', detail: 'Indisponível', tone: 'cyan'},
+        {id: 'spectral_centroid_cosine', label: 'Cosseno do Centroide Espectral', value: '–', detail: 'Indisponível', tone: 'amber'},
+        {id: 'chroma_correlation', label: 'Correlação Croma (12 bins)', value: '–', detail: 'Indisponível', tone: 'purple'},
       ],
       errorDetail,
     };

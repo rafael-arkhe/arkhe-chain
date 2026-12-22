@@ -16,7 +16,7 @@ describe('EditorTabComponent', () => {
     fixture.componentRef.setInput('rawJsonString', '{"schema_version":"1.1"}');
     fixture.componentRef.setInput('jsonError', 'JSON inválido');
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('cliOutput', 'ARKHE PREFLIGHT v23 — PASS');
+    fixture.componentRef.setInput('cliOutput', 'ARKHE PREFLIGHT v23 – PASS');
     fixture.detectChanges();
 
     const jsonSpy = vi.fn();
@@ -30,7 +30,7 @@ describe('EditorTabComponent', () => {
 
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('arkhe_preflight_v23.py');
-    expect(el.textContent).toContain('ARKHE PREFLIGHT v23 — PASS');
+    expect(el.textContent).toContain('ARKHE PREFLIGHT v23 – PASS');
     const errorEl = el.querySelector('#ledger-json-editor-error[role="alert"]');
     expect(errorEl?.textContent).toContain('JSON inválido');
 

@@ -26,7 +26,7 @@ import { PipelineService } from '../services/pipeline.service';
             </h1>
 
             <p class="text-slate-300 text-sm leading-relaxed">
-              Sessão personalizada com isolamento de metadados —
+              Sessão personalizada com isolamento de metadados –
               <span class="text-slate-400">
                 identificadores de catálogo, anos e precedentes de presets anteriores não são aplicados a esta comparação.
               </span>
@@ -42,7 +42,7 @@ import { PipelineService } from '../services/pipeline.service';
             </h1>
 
             <p class="text-slate-300 text-sm leading-relaxed">
-              {{ activePreset().shortDesc }} —
+              {{ activePreset().shortDesc }} –
               <span class="text-slate-400">{{ activePreset().legalOutcome }}</span>
             </p>
 
@@ -55,7 +55,7 @@ import { PipelineService } from '../services/pipeline.service';
                     "{{ activePreset().historicalQuote }}"
                   </p>
                   <p class="text-slate-400 text-[11px]">
-                    — {{ activePreset().historicalQuoteAuthor }}
+                    – {{ activePreset().historicalQuoteAuthor }}
                   </p>
                 </div>
               </div>
@@ -91,7 +91,7 @@ import { PipelineService } from '../services/pipeline.service';
             </span>
             <div class="flex items-baseline space-x-1 my-1">
               <span class="text-2xl font-bold text-sky-400">
-                {{ pipeline.isCustomSession() ? '—' : pipeline.activeClapCosine().toFixed(3) }}
+                {{ pipeline.isCustomSession() ? '–' : pipeline.activeClapCosine().toFixed(3) }}
               </span>
             </div>
             <span class="text-[10px] text-slate-400">
@@ -103,11 +103,11 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col justify-between col-span-2 sm:col-span-1">
             <span class="text-[11px] text-slate-400">FPR CONFORMAL</span>
             <div class="flex items-baseline space-x-1 my-1">
-              <span class="text-2xl font-bold text-purple-400">
+              <span class="text-2xl font-bold text-teal-400">
                 &le; {{ (pipeline.alpha() * 100).toFixed(0) }}%
               </span>
             </div>
-            <span class="text-[10px]" [class]="pipeline.calibrationResult().calibration_valid ? 'text-purple-300/80' : 'text-rose-300'">
+            <span class="text-[10px]" [class]="pipeline.calibrationResult().calibration_valid ? 'text-teal-300/80' : 'text-rose-300'">
               k={{ mathCeil((pipeline.calibrationResult().n_calibration + 1) * (1 - pipeline.alpha())) }} {{ pipeline.calibrationResult().calibration_valid ? '(Válido)' : '(Inválido)' }}
             </span>
           </div>

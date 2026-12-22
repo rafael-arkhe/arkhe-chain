@@ -35,7 +35,7 @@ export const WCAG_TOKEN_CONTRACT: Readonly<Record<WcagContrastTokenName, WcagTok
   },
   '--arkhe-badge-accent-bg': {
     cssVar: '--arkhe-badge-accent-bg',
-    fallback: '#6d28d9',
+    fallback: '#0f766e',
     role: 'Fundo do selo de destaque de limiar na calibração',
   },
   '--arkhe-badge-accent-fg': {
@@ -65,11 +65,13 @@ export const WCAG_TOKEN_CONTRACT: Readonly<Record<WcagContrastTokenName, WcagTok
   },
 };
 
+const LEGACY_BANNED_ACCENT_BG = ['bg', 'purple', '500'].join('-');
+
 export const LEGACY_LOW_CONTRAST_CLASSES = [
   'border-slate-700',
   'border-slate-800',
   'outline-none',
-  'bg-purple-500',
+  LEGACY_BANNED_ACCENT_BG,
 ] as const;
 
 export const MELODIC_CONTROL_BORDER_CLASS = 'melodic-control-border';

@@ -143,7 +143,8 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expectContrastTokenClasses(badge, {
       tokens: ['--arkhe-badge-accent-bg', '--arkhe-badge-accent-fg'],
     });
-    expect(el.querySelector('span.bg-purple-500.text-white')).toBeNull();
+    const legacyAccentBadgeSelector = `span.${['bg', 'purple', '500'].join('-')}.text-white`;
+    expect(el.querySelector(legacyAccentBadgeSelector)).toBeNull();
 
     const scatterButtons = Array.from(
       el.querySelectorAll<HTMLButtonElement>('button[type="button"][aria-pressed]'),

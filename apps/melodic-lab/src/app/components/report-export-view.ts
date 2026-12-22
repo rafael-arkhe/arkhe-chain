@@ -122,10 +122,10 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
           </section>
 
           @if (current.anchor; as anchor) {
-            <div class="p-4 rounded-xl bg-slate-950 border border-purple-500/35 border-l-4 border-l-purple-400 space-y-2.5 font-mono text-xs">
+            <div class="p-4 rounded-xl bg-slate-950 border border-teal-500/35 border-l-4 border-l-teal-400 space-y-2.5 font-mono text-xs">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-purple-300 font-bold flex items-center gap-1.5">
-                  <mat-icon class="text-base text-purple-400" aria-hidden="true" svgIcon="link"></mat-icon>
+                <span class="text-teal-300 font-bold flex items-center gap-1.5">
+                  <mat-icon class="text-base text-teal-400" aria-hidden="true" svgIcon="link"></mat-icon>
                   <span>ANCORAGEM SOLANA DEVNET E RAIZ MMR</span>
                 </span>
                 @if (current.c2pa; as c2pa) {
@@ -142,7 +142,7 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
                 </div>
                 <div class="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                   <span class="text-slate-400">Raiz Merkle Mountain Range (MMR)</span>
-                  <span class="text-purple-300 break-all select-all">{{ anchor.mmr_root }}</span>
+                  <span class="text-teal-300 break-all select-all">{{ anchor.mmr_root }}</span>
                 </div>
               </div>
             </div>

@@ -1676,7 +1676,7 @@ function handleCathedralEvent(data, doc = typeof document !== 'undefined' ? docu
     if (v.confidence !== undefined) {
       const pct = (v.confidence * 100).toFixed(1);
       document.getElementById('identityConfidence').textContent = pct + '%';
-      document.getElementById('identityBar').style.width = (v.confidence * 100) + '%';
+      document.getElementById('identityBar').style.transform = `scaleX(${Math.max(0, Math.min(1, Number(v.confidence) || 0))})`;
     }
     if (v.passed !== undefined) {
       const el = document.getElementById('identityVerified');
@@ -1992,7 +1992,7 @@ function renderStats(s, doc = typeof document !== 'undefined' ? document : null,
     const pct = (s.confidence * 100).toFixed(1);
     el('cathConfidence').textContent = pct + '%';
     el('cathConfidence').className = 'value ' + (s.confidence > 0.7 ? 'green' : s.confidence > 0.4 ? 'yellow' : 'red');
-    el('confBar').style.width = (s.confidence * 100) + '%';
+    el('confBar').style.transform = `scaleX(${Math.max(0, Math.min(1, Number(s.confidence) || 0))})`;
     el('confBar').style.background = s.confidence > 0.7 ? 'var(--success)' : s.confidence > 0.4 ? 'var(--warning)' : 'var(--danger)';
     pushTimelineSample(state.confHistory, s.confidence, sampleTs);
     renderEpisodeTimeline(el('confSparkline'), state.confHistory, { min: 0, max: 1, doc });
@@ -2021,7 +2021,7 @@ function renderStats(s, doc = typeof document !== 'undefined' ? document : null,
     const pct = (s.identity_confidence * 100).toFixed(1);
     el('identityConfidence').textContent = pct + '%';
     el('identityConfidence').className = 'value ' + (s.identity_confidence > 0.7 ? 'green' : s.identity_confidence > 0.4 ? 'yellow' : 'red');
-    el('identityBar').style.width = (s.identity_confidence * 100) + '%';
+    el('identityBar').style.transform = `scaleX(${Math.max(0, Math.min(1, Number(s.identity_confidence) || 0))})`;
     el('identityBar').style.background = s.identity_confidence > 0.7 ? 'var(--accent-2)' : s.identity_confidence > 0.4 ? 'var(--warning)' : 'var(--danger)';
   }
   if (s.identity_verified !== undefined) {

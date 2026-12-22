@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -771,6 +771,73 @@ test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_
   assert.equal(capRes.report.tell_score, 100);
   const capYaml = mod.serializeSlopAuditReportYaml(capRes.report);
   assert.deepEqual(mod.validateSlopAuditReport(capYaml), capRes.report);
+});
+
+test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --strict sem violações G1/G4', () => {
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+
+  // Contrato explícito de tokens substitutos em cyan/teal (@arkhe/tokens) no lugar de indigo/purple/#6d28d9
+  for (const requiredToken of [
+    '--brand:',
+    '--skill:',
+    '--accent-tint-bg:',
+    '--status-pending-bg:',
+    '--status-pending-fg:',
+    '--craft-chart-secondary: #2dd4bf;',
+    '--craft-chart-secondary: #0f766e;',
+  ]) {
+    assert.ok(
+      tokensCss.includes(requiredToken),
+      `tokens.css deve expor token substituto canônico ${requiredToken}`,
+    );
+  }
+  assert.equal(
+    tokensCss.toLowerCase().includes('#6d28d9'),
+    false,
+    'tokens.css não deve emitir o hex banido #6d28d9',
+  );
+
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const targets = ['apps/preflight', 'apps/melodic-lab', 'apps/chladni-dashboard'];
+
+  for (const target of targets) {
+    const tmpReport = join(
+      tmpdir(),
+      `slop-audit-${target.replace(/\//g, '-')}-${process.pid}.yaml`,
+    );
+    try {
+      const output = execFileSync(
+        process.execPath,
+        [slopGateScript, '--strict', '--skip-build', `--target=${target}`, `--out=${tmpReport}`],
+        { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      assert.match(output, /verdict:\s*"PASS"/, `${target} deve atingir verdict: "PASS" no slop-gate --strict`);
+      assert.match(
+        output,
+        /dtcg_banned_semantic_refs:\s*0\b/,
+        `${target} deve ter dtcg_banned_semantic_refs: 0 (SLOP-G1)`,
+      );
+      assert.match(
+        output,
+        /app_banned_palette_hits:\s*0\b/,
+        `${target} deve ter app_banned_palette_hits: 0 (SLOP-G1)`,
+      );
+      assert.match(
+        output,
+        /transition_all:\s*0,\s*layout_animations:\s*0\b/,
+        `${target} deve ter transition_all: 0 e layout_animations: 0 (SLOP-G4)`,
+      );
+      const scoreMatch = output.match(/tell_score_raw:\s*(\d+)/);
+      assert.ok(scoreMatch, `${target} deve emitir tell_score_raw`);
+      assert.ok(
+        Number(scoreMatch[1]) <= 25,
+        `${target} deve manter tell_score_raw <= 25 (obtido: ${scoreMatch[1]})`,
+      );
+    } finally {
+      if (existsSync(tmpReport)) unlinkSync(tmpReport);
+    }
+  }
 });
 
 test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json e cobre todas as 6 apps web', () => {
