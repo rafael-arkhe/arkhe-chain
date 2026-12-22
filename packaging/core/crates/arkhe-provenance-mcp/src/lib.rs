@@ -701,6 +701,36 @@ impl PgPoolConfig {
             .idle_timeout(self.idle_timeout)
             .max_lifetime(self.max_lifetime)
     }
+
+    /// Resolve `statement_cache_capacity` com padrão fail-closed `0` para
+    /// compatibilidade com PgBouncer (`poolMode: transaction`), respeitando
+    /// `ARKHE_PG_TRANSACTION_POOLING` e `ARKHE_PG_STATEMENT_CACHE_CAPACITY`.
+    pub fn resolve_statement_cache_capacity_with<F>(lookup: F) -> usize
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if lookup("ARKHE_PG_TRANSACTION_POOLING")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+            .unwrap_or(false)
+        {
+            return 0;
+        }
+        lookup("ARKHE_PG_STATEMENT_CACHE_CAPACITY")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Constrói [`sqlx::postgres::PgConnectOptions`] com `statement_cache_capacity(0)`
+    /// por padrão para compatibilidade com PgBouncer em `poolMode: transaction`.
+    pub fn connect_options(
+        &self,
+        database_url: &str,
+    ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
+        let capacity = Self::resolve_statement_cache_capacity_with(|k| std::env::var(k).ok());
+        Ok(database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .statement_cache_capacity(capacity))
+    }
 }
 
 #[cfg(test)]

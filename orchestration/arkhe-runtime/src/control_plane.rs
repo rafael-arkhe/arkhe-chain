@@ -252,6 +252,11 @@ pub struct PgBrokerDispatchEnqueue {
 }
 
 impl PgBrokerDispatchEnqueue {
+    /// Configuração canônica do pool compatível com PgBouncer (`poolMode: transaction`).
+    pub fn pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(6, std::time::Duration::from_secs(5))
+    }
+
     pub async fn connect(url: &str, tenant_id: &str) -> Result<Self, String> {
         if tenant_id.trim().is_empty() {
             return Err("tenant_id is required".into());
@@ -1063,5 +1068,18 @@ mod auth_tests {
             .expect_err("whitespace-only expected token must fail closed");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert_eq!(err.code, "AUTH_REQUIRED");
+    }
+
+    #[test]
+    fn pg_pool_config_disables_statement_cache_for_pgbouncer() {
+        let cfg = PgBrokerDispatchEnqueue::pool_config();
+        assert_eq!(cfg.statement_cache_capacity, 0);
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+            .expect("PgConnectOptions válido");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgBrokerDispatchEnqueue deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
     }
 }

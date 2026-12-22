@@ -73,6 +73,11 @@ pub struct PgDispatchJournal {
 }
 
 impl PgDispatchJournal {
+    /// Configuração canônica do pool compatível com PgBouncer (`poolMode: transaction`).
+    pub fn pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(8, std::time::Duration::from_secs(5))
+    }
+
     /// Connects to PostgreSQL using a restricted login role (no superuser,
     /// no bypassrls, no createrole, no createdb) and initializes the tenant's
     /// singleton kill-switch row if it does not yet exist.
@@ -1139,5 +1144,23 @@ impl DispatchJournal for PgDispatchJournal {
 impl PostCrashReconciliationSource for PgDispatchJournal {
     async fn pending_reconciliation_count(&self) -> Result<usize, String> {
         self.count_pending_reconciliation_dispatches_async().await
+    }
+}
+
+#[cfg(test)]
+mod pgbouncer_pool_tests {
+    use super::*;
+
+    #[test]
+    fn pg_pool_config_disables_statement_cache_for_pgbouncer() {
+        let cfg = PgDispatchJournal::pool_config();
+        assert_eq!(cfg.statement_cache_capacity, 0);
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+            .expect("PgConnectOptions válido");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgDispatchJournal deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
     }
 }

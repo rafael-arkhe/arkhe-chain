@@ -568,6 +568,11 @@ pub struct PgAp2NonceStore {
 }
 
 impl PgAp2NonceStore {
+    /// Configuração canônica do pool compatível com PgBouncer (`poolMode: transaction`).
+    pub fn pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(8, std::time::Duration::from_secs(5))
+    }
+
     pub async fn connect(database_url: &str) -> Result<Self, String> {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(8)
@@ -1787,4 +1792,22 @@ pub fn build_signed_sd_jwt(
     });
     let kb_jwt = sign_eddsa_jws(Some("kb+jwt"), &kb_payload, holder_key)?;
     Ok(format!("{prefix}{kb_jwt}"))
+}
+
+#[cfg(test)]
+mod pgbouncer_pool_tests {
+    use super::*;
+
+    #[test]
+    fn pg_pool_config_disables_statement_cache_for_pgbouncer() {
+        let cfg = PgAp2NonceStore::pool_config();
+        assert_eq!(cfg.statement_cache_capacity, 0);
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+            .expect("PgConnectOptions válido");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgAp2NonceStore deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
+    }
 }

@@ -130,6 +130,11 @@ pub struct PgBrokerDispatchStore {
 }
 
 impl PgBrokerDispatchStore {
+    /// Configuração canônica do pool compatível com PgBouncer (`poolMode: transaction`).
+    pub fn pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(8, std::time::Duration::from_secs(5))
+    }
+
     pub async fn connect(url: &str, tenant_id: &str) -> Result<Self, String> {
         if tenant_id.trim().is_empty() {
             return Err("tenant_id is required".into());
@@ -1057,5 +1062,23 @@ impl BrokerDispatchStore for InMemoryBrokerDispatchStore {
                 receipt: j.receipt.clone(),
                 result: j.result.clone(),
             }))
+    }
+}
+
+#[cfg(test)]
+mod pgbouncer_pool_tests {
+    use super::*;
+
+    #[test]
+    fn pg_pool_config_disables_statement_cache_for_pgbouncer() {
+        let cfg = PgBrokerDispatchStore::pool_config();
+        assert_eq!(cfg.statement_cache_capacity, 0);
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+            .expect("PgConnectOptions válido");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgBrokerDispatchStore deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
     }
 }
