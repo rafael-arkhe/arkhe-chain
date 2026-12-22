@@ -179,6 +179,92 @@ export class SolanaWeb3Service {
 
   // --- RPC Communication with Automatic Backend Proxy Fallback ---
 
+  private extractRpcErrorMessage(error: string | SolanaRpcErrorPayload | undefined): string | null {
+    if (!error) return null;
+    const raw = typeof error === 'string' ? error : error.message;
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    return cleaned ? cleaned.slice(0, 200) : null;
+  }
+
+  private async parseRpcJsonResponse<T>(response: Response): Promise<SolanaRpcJsonEnvelope<T>> {
+    const rawText = await response.text();
+    const status = response.status;
+    const statusText = (response.statusText || '').trim();
+    const contentType = (response.headers?.get?.('content-type') ?? '').trim();
+    const mediaType = contentType.split(';')[0]?.trim().toLowerCase() || '';
+    const isJsonContentType =
+      mediaType === '' || mediaType === 'application/json' || mediaType.endsWith('+json');
+    const statusLabel = statusText ? `HTTP ${status} (${statusText})` : `HTTP ${status}`;
+
+    let parsed: SolanaRpcJsonEnvelope<T> | null = null;
+    let parseFailed = false;
+
+    if (isJsonContentType && rawText.trim().length > 0) {
+      try {
+        const candidate: unknown = JSON.parse(rawText);
+        if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate as SolanaRpcJsonEnvelope<T>;
+        } else {
+          parseFailed = true;
+        }
+      } catch {
+        parseFailed = true;
+      }
+    }
+
+    if (!response.ok) {
+      const rpcErrorMessage = parsed ? this.extractRpcErrorMessage(parsed.error) : null;
+      const kind: SolanaProxyErrorKind = !isJsonContentType
+        ? 'non_json'
+        : parseFailed
+          ? 'invalid_json'
+          : 'http_error';
+      const summary = rpcErrorMessage
+        ? rpcErrorMessage
+        : !isJsonContentType
+          ? `resposta não-JSON recebida do gateway (${mediaType || 'conteúdo desconhecido'})`
+          : parseFailed
+            ? 'resposta JSON malformada recebida do gateway'
+            : 'falha na requisição Solana';
+      const formattedSummary = summary.endsWith('.') ? summary : `${summary}.`;
+      throw new SolanaProxyError(`Proxy Solana ${statusLabel}: ${formattedSummary}`, {
+        status,
+        statusText,
+        contentType,
+        kind,
+        summary
+      });
+    }
+
+    if (!isJsonContentType) {
+      const summary = `resposta não-JSON recebida do gateway (${mediaType || 'conteúdo desconhecido'})`;
+      throw new SolanaProxyError(`Proxy Solana ${statusLabel}: ${summary}.`, {
+        status,
+        statusText,
+        contentType,
+        kind: 'non_json',
+        summary
+      });
+    }
+
+    if (parseFailed || !parsed) {
+      const summary =
+        rawText.trim().length === 0
+          ? 'resposta vazia recebida do gateway'
+          : 'resposta JSON malformada recebida do gateway';
+      throw new SolanaProxyError(`Proxy Solana ${statusLabel}: ${summary}.`, {
+        status,
+        statusText,
+        contentType,
+        kind: 'invalid_json',
+        summary
+      });
+    }
+
+    return parsed;
+  }
+
   async callRpc<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
     const rpcUrl = this.getRpcUrl();
     const payload = {
@@ -191,8 +277,8 @@ export class SolanaWeb3Service {
     // Mutations use a single request: a lost response must never cause automatic resubmission.
     if (['sendTransaction', 'requestAirdrop'].includes(method)) {
       const response = await fetch('/api/solana-proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rpcUrl, body: payload }), signal: AbortSignal.timeout(15000) });
-      const json = await response.json();
-      if (!response.ok || json.error) throw new Error(json.error?.message || json.error || 'Falha na requisição Solana.');
+      const json = await this.parseRpcJsonResponse<T>(response);
+      if (json.error) throw new Error(this.extractRpcErrorMessage(json.error) || 'Falha na requisição Solana.');
       return json.result as T;
     }
 
@@ -206,9 +292,9 @@ export class SolanaWeb3Service {
       });
 
       if (response.ok) {
-        const json = await response.json();
+        const json = await this.parseRpcJsonResponse<T>(response);
         if (json.error) {
-          throw new Error(json.error.message || `Erro RPC: ${JSON.stringify(json.error)}`);
+          throw new Error(this.extractRpcErrorMessage(json.error) || `Erro RPC: ${JSON.stringify(json.error)}`);
         }
         return json.result as T;
       }
@@ -227,13 +313,9 @@ export class SolanaWeb3Service {
       signal: AbortSignal.timeout(8000)
     });
 
-    if (!proxyResponse.ok) {
-      throw new Error(`Proxy Solana HTTP ${proxyResponse.status}: ${proxyResponse.statusText}`);
-    }
-
-    const proxyJson = await proxyResponse.json();
+    const proxyJson = await this.parseRpcJsonResponse<T>(proxyResponse);
     if (proxyJson.error) {
-      throw new Error(typeof proxyJson.error === 'string' ? proxyJson.error : proxyJson.error.message || 'Erro RPC Solana');
+      throw new Error(this.extractRpcErrorMessage(proxyJson.error) || 'Erro RPC Solana');
     }
 
     return proxyJson.result as T;

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { webcrypto } from 'node:crypto';
-import { SolanaWeb3Service } from './solana-web3.service';
+import { SolanaProxyError, SolanaWeb3Service } from './solana-web3.service';
 import { base58Decode, base58Encode } from './crypto-utils';
 import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
@@ -90,5 +90,68 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect(() => signedMemoTransaction(new Uint8Array([1, 2, 3]), new Uint8Array(32))).toThrow(
       'Assinatura Ed25519 inválida.'
     );
+  });
+
+  it('callRpc surfaces structured HTTP error when mutation proxy returns 502 HTML', async () => {
+    const service = new SolanaWeb3Service();
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('<html><body><h1>502 Bad Gateway</h1><p>nginx</p></body></html>', {
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    let caught: unknown;
+    try {
+      await service.callRpc('sendTransaction', ['AQ==']);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith('/api/solana-proxy', expect.objectContaining({ method: 'POST' }));
+    expect(caught).toBeInstanceOf(SolanaProxyError);
+    const proxyError = caught as SolanaProxyError;
+    expect(proxyError.status).toBe(502);
+    expect(proxyError.statusText).toBe('Bad Gateway');
+    expect(proxyError.kind).toBe('non_json');
+    expect(proxyError.message).toContain('HTTP 502');
+    expect(proxyError.message).toContain('não-JSON');
+    expect(proxyError.message).not.toContain('<html>');
+    expect(proxyError.message).not.toContain('<h1>');
+    expect(proxyError.message).not.toContain('SyntaxError');
+    expect(proxyError.message).not.toContain('Unexpected token');
+  });
+
+  it('callRpc surfaces structured pt-BR errors for non-JSON and malformed JSON proxy fallback responses', async () => {
+    const service = new SolanaWeb3Service();
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(
+        new Response('{"jsonrpc":"2.0","result":', {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    let caught: unknown;
+    try {
+      await service.callRpc('getSlot', []);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(SolanaProxyError);
+    const proxyError = caught as SolanaProxyError;
+    expect(proxyError.status).toBe(200);
+    expect(proxyError.kind).toBe('invalid_json');
+    expect(proxyError.message).toContain('HTTP 200');
+    expect(proxyError.message).toContain('JSON malformada');
+    expect(proxyError.message).not.toContain('SyntaxError');
   });
 });
