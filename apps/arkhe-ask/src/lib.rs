@@ -34,7 +34,7 @@ use pipeline::{
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -148,38 +148,17 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Constrói cliente HTTP assíncrono canônico de saída com redirecionamentos desabilitados
-/// (`reqwest::redirect::Policy::none()`) para impedir SSRF via respostas 3xx.
-pub fn build_egress_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("falha ao construir cliente HTTP de saída: {e}"))
-}
-
-/// Constrói cliente HTTP bloqueante canônico de saída com redirecionamentos desabilitados
-/// (`reqwest::redirect::Policy::none()`) para impedir SSRF via respostas 3xx.
-pub fn build_blocking_egress_client(
-    timeout: Duration,
-) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("falha ao construir cliente HTTP bloqueante de saída: {e}"))
-}
-
 fn validate_outbound_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
     match ip {
         IpAddr::V4(v4) => {
-            if v4.is_unspecified() {
-                return Err(format!("IP não especificado bloqueado por SSRF: {v4}"));
+            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+                return Err(format!("IP não roteável bloqueado por SSRF: {v4}"));
             }
             if v4.is_link_local() {
                 return Err(format!("IP link-local/metadata bloqueado por SSRF: {v4}"));
             }
-            if !allow_loopback && (v4.is_loopback() || v4.is_private()) {
+            let is_cgnat = v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64;
+            if !allow_loopback && (v4.is_loopback() || v4.is_private() || is_cgnat) {
                 return Err(format!("IP interno/loopback bloqueado por SSRF: {v4}"));
             }
         }
@@ -187,8 +166,8 @@ fn validate_outbound_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> 
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return validate_outbound_ip(IpAddr::V4(mapped), allow_loopback);
             }
-            if v6.is_unspecified() {
-                return Err(format!("IPv6 não especificado bloqueado por SSRF: {v6}"));
+            if v6.is_unspecified() || v6.is_multicast() {
+                return Err(format!("IPv6 não roteável bloqueado por SSRF: {v6}"));
             }
             let seg0 = v6.segments()[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
@@ -203,6 +182,127 @@ fn validate_outbound_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Resolvedor DNS fail-closed para egress HTTP do `arkhe-ask`.
+///
+/// Rejeita IPs privados, loopback (quando `allow_loopback == false`), link-local e
+/// endereços de metadata no momento da resolução DNS, mitigando ataques de DNS rebinding.
+#[derive(Clone, Debug)]
+pub struct SafeEgressResolver {
+    allow_loopback: bool,
+}
+
+impl SafeEgressResolver {
+    /// Cria um resolvedor DNS de egress seguro.
+    pub const fn new(allow_loopback: bool) -> Self {
+        Self { allow_loopback }
+    }
+
+    /// Indica se endereços de loopback/privados locais são permitidos (apenas dev/teste).
+    pub const fn allow_loopback(&self) -> bool {
+        self.allow_loopback
+    }
+
+    /// Valida todos os `SocketAddr` retornados por resolução DNS (fail-closed).
+    ///
+    /// Rejeita a resposta inteira se a lista estiver vazia ou se qualquer endereço
+    /// violar a política de saída.
+    pub fn validate_addrs(&self, addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
+        if addrs.is_empty() {
+            return Err("resolução DNS não retornou endereços válidos".into());
+        }
+        for addr in &addrs {
+            validate_outbound_ip(addr.ip(), self.allow_loopback)?;
+        }
+        Ok(addrs)
+    }
+}
+
+impl reqwest::dns::Resolve for SafeEgressResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = self.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if host_lower.is_empty()
+                || host_lower == "metadata.google.internal"
+                || host_lower == "metadata.goog"
+                || host_lower == "instance-data"
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("host de metadata bloqueado na resolução DNS: {host_lower}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !resolver.allow_loopback
+                && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("host loopback bloqueado na resolução DNS: {host_lower}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+            let resolved: Vec<SocketAddr> = if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect()
+            };
+
+            let validated = resolver.validate_addrs(resolved).map_err(|msg| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let addrs: reqwest::dns::Addrs = Box::new(validated.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Constrói um `reqwest::Client` de saída endurecido contra SSRF:
+/// - `reqwest::redirect::Policy::none()` (impede redirecionamentos para redes internas/metadata);
+/// - [`SafeEgressResolver`] (rejeita IPs privados/link-local/metadata na resolução DNS).
+pub fn build_egress_client(
+    timeout: Duration,
+    allow_loopback: bool,
+    user_agent: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)));
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("falha ao construir cliente HTTP de saída seguro: {e}"))
+}
+
+/// Constrói um `reqwest::blocking::Client` de saída endurecido contra SSRF:
+/// - `reqwest::redirect::Policy::none()`;
+/// - [`SafeEgressResolver`].
+pub fn build_blocking_egress_client(
+    timeout: Duration,
+    allow_loopback: bool,
+    user_agent: Option<&str>,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)));
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("falha ao construir cliente HTTP bloqueante de saída seguro: {e}"))
 }
 
 /// Valida `receipt_id` contra path traversal, CRLF e metacaracteres de injeção.
