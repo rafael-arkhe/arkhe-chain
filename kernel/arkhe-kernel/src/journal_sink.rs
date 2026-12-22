@@ -8,6 +8,7 @@
 use crate::authorized_action_executor::{
     write_exact_at, JOURNAL_ENTRY_BYTES, JOURNAL_HEADER_BYTES,
 };
+use crate::rt_frame_shm::RtFrameKind;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -108,6 +109,26 @@ pub trait JournalSink: Send + Sync {
         entry_count: usize,
         requires_sync: bool,
     ) -> Result<(), String>;
+
+    /// Enfileira de forma não-bloqueante (lock-free em ring-buffer SHM, sem `pwrite`,
+    /// `Mutex` ou `Condvar` por entrada no modo `RealtimeShmAsyncFlush`) uma entrada já
+    /// codificada no formato final do journal (`JOURNAL_ENTRY_BYTES` com `CRC32C`),
+    /// garantindo visibilidade em SHM antes do retorno, preservando o orçamento atômico
+    /// `max_pending_entries` fail-closed e a drenagem síncrona obrigatória em
+    /// `flush_disk_checkpoint()` / `Drop`.
+    fn try_enqueue_rt_frame(
+        &self,
+        start_sequence: u64,
+        encoded_entry: &[u8; JOURNAL_ENTRY_BYTES],
+        kind: RtFrameKind,
+    ) -> Result<(), String> {
+        self.write_rt_batch(
+            start_sequence,
+            encoded_entry,
+            1,
+            matches!(kind, RtFrameKind::NonceReserveSync),
+        )
+    }
 
     /// Expande a capacidade pré-alocada (em disco com barreiras `sync_all` e em SHM) para
     /// `new_capacity_entries`, gravando o novo cabeçalho validado por `CRC32C`.
@@ -942,6 +963,32 @@ mod tests {
         assert!(
             sink.health_check().is_err(),
             "health_check deve permanecer fail-closed após estouro da fila"
+        );
+    }
+
+    #[test]
+    fn journal_sink_try_enqueue_rt_frame_contract_fails_closed_on_overflow() {
+        let sink: &dyn JournalSink = &BoundedContractSink::new(2);
+        let frame = [0u8; JOURNAL_ENTRY_BYTES];
+        assert!(sink
+            .try_enqueue_rt_frame(0, &frame, RtFrameKind::NonceReserveSync)
+            .is_ok());
+        assert_eq!(sink.pending_checkpoint_entries(), 1);
+        assert!(sink
+            .try_enqueue_rt_frame(1, &frame, RtFrameKind::NonceCompleteDeferred)
+            .is_ok());
+        assert_eq!(sink.pending_checkpoint_entries(), 2);
+
+        let err = sink
+            .try_enqueue_rt_frame(2, &frame, RtFrameKind::NonceReserveSync)
+            .expect_err("exceder max_pending_entries em try_enqueue_rt_frame deve falhar fechado");
+        assert!(
+            err.contains(CHECKPOINT_QUEUE_OVERFLOW_ERROR),
+            "mensagem inesperada: {err}"
+        );
+        assert!(
+            sink.health_check().is_err(),
+            "health_check deve permanecer fail-closed após estouro em try_enqueue_rt_frame"
         );
     }
 

@@ -4035,6 +4035,24 @@ pub struct ExecutionReceipt {
     pub actuator_response: Vec<u8>,
 }
 
+/// Telemetria de latência por estágio do pipeline normativo [`AuthorizedActionExecutor::execute`]
+/// (em nanossegundos), usada para auditoria e perfilamento do orçamento `AAE-6` (`<= 100 µs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecuteStageTimingsNs {
+    /// Gate 0: leitura da página SHM do kill switch e verificação de saúde das dependências.
+    pub gate0_kill_switch_and_health_ns: u64,
+    /// Etapa 1: `SafetyPlaneClient::enforce` (MCU dual-channel + HMAC + clamps 33 DOF).
+    pub stage1_safety_plane_ns: u64,
+    /// Etapa 2: validação criptográfica Ed25519 do token e vínculo com `state_hash`.
+    pub stage2_ed25519_verify_ns: u64,
+    /// Etapa 3: consumo atômico do nonce em memória + reserva `UNCERTAIN` no journal SHM.
+    pub stage3_nonce_and_journal_reserve_ns: u64,
+    /// Etapa 4: despacho para o atuador + marcação `COMPLETED` no journal SHM.
+    pub stage4_dispatch_and_journal_complete_ns: u64,
+    /// Latência total medida de ponta a ponta em nanossegundos.
+    pub total_ns: u64,
+}
+
 /// Decisão determinística do `AuthorizedActionExecutor`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecutionDecision {
@@ -5395,6 +5413,39 @@ impl<
         observed_state_hash: Digest32,
         now_ns: i64,
     ) -> ExecutionDecision {
+        self.execute_inner(proposal, token, observed_state_hash, now_ns, None)
+    }
+
+    /// Executa o mesmo pipeline normativo de [`Self::execute`] coletando a decomposição de
+    /// latência por estágio em nanossegundos ([`ExecuteStageTimingsNs`]) para auditoria `AAE-6`.
+    pub fn execute_with_stage_profile(
+        &self,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
+    ) -> (ExecutionDecision, ExecuteStageTimingsNs) {
+        let mut timings = ExecuteStageTimingsNs::default();
+        let decision = self.execute_inner(
+            proposal,
+            token,
+            observed_state_hash,
+            now_ns,
+            Some(&mut timings),
+        );
+        (decision, timings)
+    }
+
+    #[inline]
+    fn execute_inner(
+        &self,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
+        mut timings: Option<&mut ExecuteStageTimingsNs>,
+    ) -> ExecutionDecision {
+        let t_start = timings.as_ref().map(|_| std::time::Instant::now());
         // Gate 0: Fail-closed kill switch (espelho cross-process 64B O(1) + atômico local
         // com guarda monotônica de epoch em memória) e watchdog de dependências críticas (AAE-5).
         let shm_ks = match self.kill_switch_shm.read_state() {
@@ -5458,6 +5509,13 @@ impl<
         if let Err((code, reason)) = self.safety_plane.health_check() {
             return ExecutionDecision::Blocked { code, reason };
         }
+        let t_after_gate0 = if let (Some(t), Some(start)) = (timings.as_deref_mut(), t_start) {
+            let now = std::time::Instant::now();
+            t.gate0_kill_switch_and_health_ns = now.duration_since(start).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 1: SafetyPlane (MCU) executada OBRIGATORIAMENTE antes da validação de token e nonce (AAE-4, CG-7).
         let safe_command = match self.safety_plane.enforce(proposal, now_ns) {
@@ -5474,6 +5532,14 @@ impl<
                 reason: "WatchdogStage::DeEnergized bloqueia atuação".into(),
             };
         }
+        let t_after_stage1 = if let (Some(t), Some(prev)) = (timings.as_deref_mut(), t_after_gate0)
+        {
+            let now = std::time::Instant::now();
+            t.stage1_safety_plane_ns = now.duration_since(prev).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 2: Validação criptográfica Ed25519 do token e vínculo com state_hash (AAE-1).
         if !ct_eq_32(&token.proposal_hash.0, &proposal.proposal_hash.0)
@@ -5525,6 +5591,14 @@ impl<
 
         // Tupla (proposal_hash, state_hash, nonce, context_id) já verificada em tempo constante.
         let binding = token_binding;
+        let t_after_stage2 = if let (Some(t), Some(prev)) = (timings.as_deref_mut(), t_after_stage1)
+        {
+            let now = std::time::Instant::now();
+            t.stage2_ed25519_verify_ns = now.duration_since(prev).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 3: Consumo atômico de nonce em memória + reserva síncrona UNCERTAIN no journal mmap (AAE-2, AAE-3).
         let shard_idx = (proposal.nonce.0[0] as usize) & (NONCE_SHARDS - 1);
@@ -5563,6 +5637,14 @@ impl<
                 reason: format!("falha ao sincronizar reserva UNCERTAIN no journal mmap: {err}"),
             };
         }
+        let t_after_stage3 = if let (Some(t), Some(prev)) = (timings.as_deref_mut(), t_after_stage2)
+        {
+            let now = std::time::Instant::now();
+            t.stage3_nonce_and_journal_reserve_ns = now.duration_since(prev).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 4: Despacho do comando já limitado pela SafetyPlane (MCU).
         match self.dispatcher.dispatch(&safe_command) {
@@ -5575,6 +5657,14 @@ impl<
                             "falha ao registrar conclusão COMPLETED no journal mmap: {err}"
                         ),
                     };
+                }
+                if let (Some(t), Some(prev), Some(start)) =
+                    (timings.as_deref_mut(), t_after_stage3, t_start)
+                {
+                    let now = std::time::Instant::now();
+                    t.stage4_dispatch_and_journal_complete_ns =
+                        now.duration_since(prev).as_nanos() as u64;
+                    t.total_ns = now.duration_since(start).as_nanos() as u64;
                 }
                 ExecutionDecision::Approved(ExecutionReceipt {
                     binding,
