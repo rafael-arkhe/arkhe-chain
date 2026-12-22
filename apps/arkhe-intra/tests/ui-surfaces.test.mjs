@@ -1598,3 +1598,115 @@ test('assistente_guards_clear_conversation_with_confirm_dialog', () => {
   );
 });
 
+test('DocumentDetail reconciliation form disables file input while busy, rejects malformed/oversized JSON with pt-BR error, and resets input for re-upload', async () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  // 1. Contrato tipado e constante MAX_RECEIPT_JSON_BYTES (256 KiB)
+  const maxBytesMatch = docDetailSrc.match(/export\s+const\s+MAX_RECEIPT_JSON_BYTES\s*=\s*([^;]+);/);
+  assert.ok(maxBytesMatch, 'document-detail.tsx deve exportar MAX_RECEIPT_JSON_BYTES');
+  const maxBytesValue = Function(`"use strict"; return (${maxBytesMatch[1]});`)();
+  assert.equal(maxBytesValue, 256 * 1024, 'MAX_RECEIPT_JSON_BYTES deve ser 256 KiB (262144 bytes)');
+
+  assert.match(
+    docDetailSrc,
+    /export\s+type\s+ReceiptJsonValidationResult\s*=/,
+    'document-detail.tsx deve declarar o contrato tipado ReceiptJsonValidationResult',
+  );
+
+  // 2. Comportamento executável de parseReceiptJsonFile (extraído e compilado via TypeScript)
+  const fnMatch = docDetailSrc.match(
+    /export\s+async\s+function\s+parseReceiptJsonFile\s*\([\s\S]*?\r?\n\}/,
+  );
+  assert.ok(fnMatch, 'document-detail.tsx deve exportar parseReceiptJsonFile');
+
+  const ts = await import('typescript');
+  const transpiled = ts.default.transpileModule(
+    `const MAX_RECEIPT_JSON_BYTES = ${maxBytesValue};\n${fnMatch[0].replace(/^export\s+/, '')}\nreturn parseReceiptJsonFile;`,
+    { compilerOptions: { target: ts.default.ScriptTarget.ES2022 } },
+  ).outputText;
+  const parseReceiptJsonFile = new Function(transpiled)();
+
+  // 2a. Arquivo acima do limite deve falhar ANTES de chamar file.text()
+  let textCalled = false;
+  const oversized = await parseReceiptJsonFile({
+    size: maxBytesValue + 1,
+    async text() {
+      textCalled = true;
+      return '{}';
+    },
+  });
+  assert.equal(textCalled, false, 'parseReceiptJsonFile não deve chamar file.text() para arquivo acima de MAX_RECEIPT_JSON_BYTES');
+  assert.equal(oversized.ok, false, 'arquivo acima de MAX_RECEIPT_JSON_BYTES deve ser rejeitado');
+  assert.equal(oversized.code, 'oversized');
+  assert.match(oversized.error, /256\s*KiB/i, 'erro de arquivo grande deve informar o limite em pt-BR');
+
+  // 2b. JSON malformado deve retornar mensagem pt-BR amigável sem expor SyntaxError bruto
+  const malformed = await parseReceiptJsonFile({
+    size: 16,
+    async text() {
+      return '{ recibo invalido';
+    },
+  });
+  assert.equal(malformed.ok, false, 'JSON malformado deve ser rejeitado');
+  assert.equal(malformed.code, 'invalid_json');
+  assert.equal(
+    malformed.error,
+    'O arquivo selecionado não contém um JSON válido de recibo.',
+    'JSON malformado deve retornar mensagem amigável exata em pt-BR',
+  );
+  assert.equal(/SyntaxError|Unexpected token/i.test(malformed.error), false, 'erro não deve expor SyntaxError bruto');
+
+  // 2c. JSON válido (objeto) deve ser aceito
+  const valid = await parseReceiptJsonFile({
+    size: 32,
+    async text() {
+      return '{"entry-1":{"logIndex":42}}';
+    },
+  });
+  assert.deepEqual(valid, { ok: true, payload: { 'entry-1': { logIndex: 42 } } });
+
+  // 3. Integração no formulário "Reconciliar ancoragem" (todas as 4 guardas obrigatórias)
+  const formMatch = docDetailSrc.match(
+    /\{d\.state === 'anchoring' && u\?\.role === 'owner' \?\s*\(\s*<form[\s\S]*?<\/form>\s*\)\s*:\s*null\}/,
+  );
+  assert.ok(formMatch, 'DocumentDetail deve renderizar o formulário "Reconciliar ancoragem" para owner em anchoring');
+  const formSrc = formMatch[0];
+
+  assert.equal(
+    formSrc.includes('JSON.parse(await file.text())'),
+    false,
+    'formulário Reconciliar ancoragem não deve manter JSON.parse(await file.text()) inline sem validação',
+  );
+
+  // Guarda 1: disabled={busy} no input file e rótulo 'Validando recibo...' no botão enquanto busy
+  assert.match(
+    formSrc,
+    /<input\b[^>]*type="file"[^>]*accept="\.json"[^>]*name="receipt"[^>]*required[^>]*disabled=\{busy\}[^>]*\/>/,
+    'input de recibo deve declarar disabled={busy}',
+  );
+  assert.match(
+    formSrc,
+    /<button\b[^>]*disabled=\{busy\}[^>]*>[\s\S]*?\{busy \? 'Validando recibo\.\.\.' : 'Validar recibo'\}[\s\S]*?<\/button>/,
+    'botão de envio deve exibir "Validando recibo..." enquanto busy for verdadeiro',
+  );
+
+  // Guarda 2 e 3: validação via parseReceiptJsonFile (tamanho antes de file.text() + try/catch dedicado em JSON.parse)
+  assert.ok(
+    formSrc.includes('await parseReceiptJsonFile('),
+    'formulário Reconciliar ancoragem deve validar o arquivo via parseReceiptJsonFile antes de enviar à API',
+  );
+  assert.match(
+    fnMatch[0],
+    /if\s*\(\s*file\.size\s*>\s*maxBytes\s*\)[\s\S]*?await\s+file\.text\(\)[\s\S]*?try\s*\{[\s\S]*?JSON\.parse\(raw\)[\s\S]*?\}\s*catch/,
+    'parseReceiptJsonFile deve validar file.size antes de file.text() e envolver JSON.parse em try/catch dedicado',
+  );
+
+  // Guarda 4: limpeza de fileInput.value = '' em finally para permitir reenvio imediato com o mesmo nome
+  assert.match(
+    formSrc,
+    /finally\s*\{[\s\S]*?fileInput\.value\s*=\s*''/,
+    'formulário Reconciliar ancoragem deve limpar fileInput.value = "" no bloco finally',
+  );
+});
+
+
