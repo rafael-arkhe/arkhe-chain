@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -765,4 +766,41 @@ test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_
   assert.equal(capRes.report.tell_score, 100);
   const capYaml = mod.serializeSlopAuditReportYaml(capRes.report);
   assert.deepEqual(mod.validateSlopAuditReport(capYaml), capRes.report);
+});
+
+test('apps/arkhe-intra cumpre Shape Lock (<= 3 escalas de raio) e tell_score_raw <= 25 no slop-gate --strict', () => {
+  const reportPath = join(tmpdir(), `arkhe-intra-slop-strict-${process.pid}.yaml`);
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [
+        join(pkgRoot, 'scripts/slop-gate.mjs'),
+        '--strict',
+        '--skip-build',
+        '--target=apps/arkhe-intra',
+        `--out=${reportPath}`,
+      ],
+      { cwd: repoRoot, encoding: 'utf8' },
+    );
+
+    assert.match(out, /verdict:\s*"PASS"/, 'slop-gate --strict deve emitir verdict "PASS" para apps/arkhe-intra');
+
+    const scoreMatch = out.match(/tell_score_raw:\s*(\d+)/);
+    assert.ok(scoreMatch, 'Saída do slop-gate deve reportar tell_score_raw');
+    const tellScoreRaw = Number(scoreMatch[1]);
+    assert.ok(
+      tellScoreRaw <= 25,
+      `tell_score_raw de apps/arkhe-intra deve ser <= 25 (obtido: ${tellScoreRaw})`,
+    );
+
+    const radiusMatch = out.match(/radius_scales_max:\s*(\d+)/);
+    assert.ok(radiusMatch, 'Saída do slop-gate deve reportar radius_scales_max');
+    const radiusScalesMax = Number(radiusMatch[1]);
+    assert.ok(
+      radiusScalesMax <= 3,
+      `radius_scales_max de apps/arkhe-intra deve cumprir Shape Lock <= 3 (obtido: ${radiusScalesMax})`,
+    );
+  } finally {
+    rmSync(reportPath, { force: true });
+  }
 });
