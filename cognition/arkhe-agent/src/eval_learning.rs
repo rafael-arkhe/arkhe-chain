@@ -147,6 +147,136 @@ pub struct HarnessSelectionVerdict {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SelectionRegressionGuard;
 
+/// Valida em modo fail-closed que o checkpoint candidato não regride abaixo da baseline ativa
+/// em checagens determinísticas (`convergence_score_bps` e `brier_score_ppm`).
+pub fn validate_no_baseline_regression(
+    baseline: &RsiConvergenceCheckpoint,
+    candidate: &RsiConvergenceCheckpoint,
+    selection_mode: HarnessSelectionMode,
+) -> Result<HarnessSelectionVerdict, SelectionRegressionError> {
+    let convergence_regressed = candidate.convergence_score_bps < baseline.convergence_score_bps;
+    let brier_regressed = candidate.brier_score_ppm > baseline.brier_score_ppm;
+
+    if convergence_regressed || brier_regressed {
+        let reason = match (convergence_regressed, brier_regressed) {
+            (true, true) => {
+                "convergence_score_bps_below_baseline_and_brier_score_ppm_above_baseline"
+            }
+            (true, false) => "convergence_score_bps_below_baseline",
+            (false, true) => "brier_score_ppm_above_baseline",
+            (false, false) => unreachable!(),
+        };
+        return Err(SelectionRegressionError {
+            selection_mode,
+            baseline_checkpoint_id: baseline.checkpoint_id.clone(),
+            candidate_checkpoint_id: candidate.checkpoint_id.clone(),
+            baseline_convergence_score_bps: baseline.convergence_score_bps,
+            candidate_convergence_score_bps: candidate.convergence_score_bps,
+            baseline_brier_score_ppm: baseline.brier_score_ppm,
+            candidate_brier_score_ppm: candidate.brier_score_ppm,
+            reason: reason.to_owned(),
+        });
+    }
+
+    Ok(HarnessSelectionVerdict {
+        mode: selection_mode,
+        evaluated_candidates: 1,
+        baseline_checkpoint_id: baseline.checkpoint_id.clone(),
+        baseline_digest: baseline.payload_digest,
+        selected_checkpoint_id: candidate.checkpoint_id.clone(),
+        selected_digest: candidate.payload_digest,
+        convergence_delta_bps: i32::from(candidate.convergence_score_bps)
+            - i32::from(baseline.convergence_score_bps),
+        brier_improvement_ppm: i64::from(baseline.brier_score_ppm)
+            - i64::from(candidate.brier_score_ppm),
+    })
+}
+
+impl SelectionRegressionGuard {
+    /// Valida um único candidato contra a baseline ativa sob o modo de seleção informado.
+    pub fn validate_no_baseline_regression(
+        baseline: &RsiConvergenceCheckpoint,
+        candidate: &RsiConvergenceCheckpoint,
+        selection_mode: HarnessSelectionMode,
+    ) -> Result<HarnessSelectionVerdict, SelectionRegressionError> {
+        validate_no_baseline_regression(baseline, candidate, selection_mode)
+    }
+
+    /// Seleciona deterministicamente o melhor candidato em recursão paralela e bloqueia em modo
+    /// fail-closed caso até mesmo o melhor candidato regrida abaixo da baseline ativa.
+    pub fn select_parallel<'a>(
+        baseline: &RsiConvergenceCheckpoint,
+        candidates: &'a [RsiConvergenceCheckpoint],
+    ) -> Result<(&'a RsiConvergenceCheckpoint, HarnessSelectionVerdict), CheckpointCommitError>
+    {
+        baseline.verify_integrity()?;
+        if candidates.is_empty() {
+            return Err(CheckpointCommitError::InvalidCheckpoint(
+                "conjunto de candidatos vazio na seleção paralela de harness".into(),
+            ));
+        }
+
+        let mut best: Option<&'a RsiConvergenceCheckpoint> = None;
+        for candidate in candidates {
+            candidate.verify_integrity()?;
+            let is_better = match best {
+                None => true,
+                Some(current_best) => {
+                    candidate.convergence_score_bps > current_best.convergence_score_bps
+                        || (candidate.convergence_score_bps == current_best.convergence_score_bps
+                            && candidate.brier_score_ppm < current_best.brier_score_ppm)
+                        || (candidate.convergence_score_bps == current_best.convergence_score_bps
+                            && candidate.brier_score_ppm == current_best.brier_score_ppm
+                            && candidate.checkpoint_id < current_best.checkpoint_id)
+                }
+            };
+            if is_better {
+                best = Some(candidate);
+            }
+        }
+
+        let selected = best.expect("lista de candidatos validada como não vazia");
+        let mut verdict =
+            validate_no_baseline_regression(baseline, selected, HarnessSelectionMode::Parallel)
+                .map_err(CheckpointCommitError::SelectionRegressionBelowBaseline)?;
+        verdict.evaluated_candidates = candidates.len();
+        Ok((selected, verdict))
+    }
+
+    /// Avalia uma cadeia de candidatos sob recursão sequencial (propagação de restrições) e
+    /// bloqueia em modo fail-closed qualquer etapa que degrade `convergence_score_bps` ou eleve
+    /// `brier_score_ppm` em relação à baseline ativa.
+    pub fn select_sequential<'a>(
+        baseline: &RsiConvergenceCheckpoint,
+        chain: &'a [RsiConvergenceCheckpoint],
+    ) -> Result<(&'a RsiConvergenceCheckpoint, HarnessSelectionVerdict), CheckpointCommitError>
+    {
+        baseline.verify_integrity()?;
+        if chain.is_empty() {
+            return Err(CheckpointCommitError::InvalidCheckpoint(
+                "cadeia de candidatos vazia na seleção sequencial de harness".into(),
+            ));
+        }
+
+        let mut last_verdict: Option<HarnessSelectionVerdict> = None;
+        for candidate in chain {
+            candidate.verify_integrity()?;
+            let verdict = validate_no_baseline_regression(
+                baseline,
+                candidate,
+                HarnessSelectionMode::Sequential,
+            )
+            .map_err(CheckpointCommitError::SelectionRegressionBelowBaseline)?;
+            last_verdict = Some(verdict);
+        }
+
+        let selected = chain.last().expect("cadeia validada como não vazia");
+        let mut verdict = last_verdict.expect("cadeia validada como não vazia");
+        verdict.evaluated_candidates = chain.len();
+        Ok((selected, verdict))
+    }
+}
+
 /// Escopo tipado da mutação de harness avaliada no ciclo RSI (`INV` ou `DOM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -796,7 +926,51 @@ impl FilesystemCheckpointStore {
             return Err(err);
         }
 
+        self.enforce_active_baseline_non_regression(&staged, &loaded, previous_digest)?;
+
         self.promote_staged(staged, previous_digest)
+    }
+
+    fn enforce_active_baseline_non_regression(
+        &self,
+        staged: &StagedCheckpoint,
+        candidate: &RsiConvergenceCheckpoint,
+        previous_digest: Option<Digest32>,
+    ) -> Result<(), CheckpointCommitError> {
+        if staged.target_path.is_file() {
+            let active = match self.load_verified(&staged.target_path) {
+                Ok(active) => active,
+                Err(err) => {
+                    let reason = err.to_string();
+                    let _ = self.rollback_staged(
+                        &staged.target_path,
+                        &staged.stage_path,
+                        previous_digest,
+                        &reason,
+                    );
+                    return Err(err);
+                }
+            };
+            if let Some(baseline) = active {
+                if let Err(reg_err) = validate_no_baseline_regression(
+                    &baseline,
+                    candidate,
+                    HarnessSelectionMode::Sequential,
+                ) {
+                    let reason = reg_err.to_string();
+                    let _rollback = self.rollback_staged(
+                        &staged.target_path,
+                        &staged.stage_path,
+                        previous_digest,
+                        &reason,
+                    )?;
+                    return Err(CheckpointCommitError::SelectionRegressionBelowBaseline(
+                        reg_err,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Executa `stage -> verificar -> promover` permitindo injetar a rotina de escrita
@@ -975,6 +1149,7 @@ impl AtomicCheckpointStore for FilesystemCheckpointStore {
                         return Err(err);
                     }
                 }
+                self.enforce_active_baseline_non_regression(&staged, &loaded, previous_digest)?;
             }
             Ok(loaded) => {
                 let reason = format!(
@@ -1197,6 +1372,12 @@ fn validate_lineage(
                     actual: candidate.parent_digest,
                 });
             }
+            let _verdict = validate_no_baseline_regression(
+                current,
+                candidate,
+                HarnessSelectionMode::Sequential,
+            )
+            .map_err(CheckpointCommitError::SelectionRegressionBelowBaseline)?;
             Ok(Some(current.payload_digest))
         }
         None => {
