@@ -674,10 +674,11 @@ export function ApiKeysTab() {
         id="api-key-action-dialog"
         open={Boolean(pendingAction)}
         onOpenChange={open => {
-          if (!open && !busy) {
+          if (!open) {
             closeActionDialog();
           }
         }}
+        busy={busy}
         eyebrow={
           pendingAction?.mode === 'revoke'
             ? 'CONFIRMAÇÃO DE REVOGAÇÃO'

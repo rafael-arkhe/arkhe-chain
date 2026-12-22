@@ -676,6 +676,7 @@ function EquipeContent() {
         id="equipe-batch-dialog"
         open={showBatchForm}
         onOpenChange={handleBatchDrawerOpenChange}
+        busy={busy}
         title="Convidar em lote"
         description="Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite concede governança."
         closeLabel="Fechar convite em lote"
@@ -1234,6 +1235,7 @@ function EquipeContent() {
             id="equipe-member-dialog"
             open={Boolean(selectedMember)}
             onOpenChange={handleMemberDrawerOpenChange}
+            busy={busy}
             title={selectedMember?.name ?? ''}
             headerExtra={
               selectedMember ? (
