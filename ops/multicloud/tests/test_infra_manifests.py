@@ -2132,7 +2132,9 @@ class InfraManifestTests(unittest.TestCase):
         events_outbox_path = ROOT / "apps/arkhe-ask/src/events_outbox.rs"
 
         for path in (pg_ha_path, deploy_path, netpol_path, validator_path, events_outbox_path):
-            self.assertTrue(path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}")
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
             self.assertNotIn(
                 b"\r\n",
                 path.read_bytes(),
@@ -2265,11 +2267,17 @@ class InfraManifestTests(unittest.TestCase):
 
         # 5. Paridade entre DEFAULT_MIGRATION_DIRS e .github/workflows/multicloud-validate.yml (pull_request.paths)
         mig_script_path = ROOT / "scripts/check_sql_migrations_zero_downtime.py"
-        spec = importlib.util.spec_from_file_location("check_sql_migrations_zero_downtime", mig_script_path)
+        spec = importlib.util.spec_from_file_location(
+            "check_sql_migrations_zero_downtime", mig_script_path
+        )
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)
         mig_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mig_mod)
+        sys.modules[spec.name] = mig_mod
+        try:
+            spec.loader.exec_module(mig_mod)
+        finally:
+            sys.modules.pop(spec.name, None)
         default_migration_dirs = tuple(mig_mod.DEFAULT_MIGRATION_DIRS)
         self.assertGreaterEqual(len(default_migration_dirs), 5)
 

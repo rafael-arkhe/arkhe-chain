@@ -592,22 +592,25 @@ impl SplitPgPoolsConfig {
         &self,
         database_url: &str,
     ) -> Result<sqlx::postgres::PgConnectOptions, String> {
-        database_url
-            .parse::<sqlx::postgres::PgConnectOptions>()
-            .map_err(|e| format!("invalid Postgres database URL: {e}"))
+        crate::events::parse_pg_connect_options(
+            database_url,
+            crate::events::default_statement_cache_capacity(),
+        )
+        .map_err(|e| format!("invalid Postgres database URL: {e}"))
     }
 
     pub async fn connect(&self, database_url: &str) -> Result<SplitPgPools, String> {
+        let connect_options = self.connect_options(database_url)?;
         let http = sqlx::postgres::PgPoolOptions::new()
             .max_connections(self.http_max_connections)
             .acquire_timeout(self.http_acquire_timeout)
-            .connect(database_url)
+            .connect_with(connect_options.clone())
             .await
             .map_err(|e| format!("HTTP Postgres pool connection failed: {e}"))?;
         let worker = sqlx::postgres::PgPoolOptions::new()
             .max_connections(self.worker_max_connections)
             .acquire_timeout(self.worker_acquire_timeout)
-            .connect(database_url)
+            .connect_with(connect_options)
             .await
             .map_err(|e| format!("worker Postgres pool connection failed: {e}"))?;
         crate::telemetry::record_db_pool_metrics("http", &http);
