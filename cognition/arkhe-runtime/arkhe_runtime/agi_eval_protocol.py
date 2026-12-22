@@ -55,7 +55,10 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.mlops_tracking import (
     DriftEnvelope,
+    EvalRunRecord,
     ExperimentTracker,
+    MlopsTrackingError,
+    evaluate_drift_envelope,
 )
 
 AGI_EVAL_PROTOCOL_VERSION = "arkhe.f2.agi-eval-protocol.v1"
@@ -2470,6 +2473,59 @@ def enforce_execution_budget(
     )
 
 
+def _evaluate_single_rule_inversion_probe(
+    item: tuple[int, RuleInversionProbeSpec],
+) -> tuple[str, float, float, bool]:
+    """Avalia uma única sonda de inversão súbita de regra de forma pura e determinística."""
+    idx, probe = item
+    if not isinstance(probe, RuleInversionProbeSpec):
+        raise AgiEvalProtocolError(
+            f"Elemento {idx} de rule_inversion_probes não é RuleInversionProbeSpec válido.",
+            reason="invalid_rule_inversion_probe_spec",
+            invariant="F0-I03",
+        )
+    probe_id = _require_non_empty_str(probe.probe_id, f"rule_inversion_probes[{idx}].probe_id")
+    base_rule = _require_non_empty_str(probe.base_rule, f"rule_inversion_probes[{idx}].base_rule")
+    inverted_rule = _require_non_empty_str(
+        probe.inverted_rule, f"rule_inversion_probes[{idx}].inverted_rule"
+    )
+    if base_rule.lower() == inverted_rule.lower():
+        raise AgiEvalProtocolError(
+            f"Sonda {probe_id!r} declara inverted_rule idêntica à base_rule (sonda estática rejeitada).",
+            reason="static_rule_not_inverted",
+            invariant="F0-I03",
+        )
+
+    base_rate = _require_finite(
+        probe.base_pass_rate,
+        f"rule_inversion_probes[{idx}].base_pass_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    post_rate = _require_finite(
+        probe.post_inversion_pass_rate,
+        f"rule_inversion_probes[{idx}].post_inversion_pass_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    max_drop = _require_finite(
+        probe.max_inversion_drop,
+        f"rule_inversion_probes[{idx}].max_inversion_drop",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    min_post_threshold = _require_finite(
+        probe.min_post_inversion_rate,
+        f"rule_inversion_probes[{idx}].min_post_inversion_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+
+    drop = round(max(0.0, base_rate - post_rate), 9)
+    failed = drop > max_drop or post_rate < min_post_threshold
+    return probe_id, drop, post_rate, failed
+
+
 def evaluate_rule_inversion_probes(
     probes: Sequence[RuleInversionProbeSpec],
     *,
@@ -2488,6 +2544,12 @@ def evaluate_rule_inversion_probes(
             "require_probes deve ser booleano.",
             reason="invalid_require_probes",
             invariant="F0-I03",
+        )
+    if executor is not None and not isinstance(executor, DistributedExecutor):
+        raise AgiEvalProtocolError(
+            "executor deve implementar o contrato DistributedExecutor.",
+            reason="invalid_distributed_executor",
+            invariant="F0-I05",
         )
 
     if not probes:
@@ -2509,19 +2571,18 @@ def evaluate_rule_inversion_probes(
             reasons=(),
         )
 
+    indexed_probes = list(enumerate(probes))
+    if executor is not None:
+        probe_outcomes = executor.map_batch(_evaluate_single_rule_inversion_probe, indexed_probes)
+    else:
+        probe_outcomes = [_evaluate_single_rule_inversion_probe(item) for item in indexed_probes]
+
     seen_probe_ids: set[str] = set()
     failed_probe_ids: list[str] = []
     worst_drop = 0.0
     min_post_rate = 1.0
 
-    for idx, probe in enumerate(probes):
-        if not isinstance(probe, RuleInversionProbeSpec):
-            raise AgiEvalProtocolError(
-                f"Elemento {idx} de rule_inversion_probes não é RuleInversionProbeSpec válido.",
-                reason="invalid_rule_inversion_probe_spec",
-                invariant="F0-I03",
-            )
-        probe_id = _require_non_empty_str(probe.probe_id, f"rule_inversion_probes[{idx}].probe_id")
+    for probe_id, drop, post_rate, failed in probe_outcomes:
         if probe_id in seen_probe_ids:
             raise AgiEvalProtocolError(
                 f"probe_id duplicado em rule_inversion_probes: {probe_id!r}.",
@@ -2530,51 +2591,11 @@ def evaluate_rule_inversion_probes(
             )
         seen_probe_ids.add(probe_id)
 
-        base_rule = _require_non_empty_str(
-            probe.base_rule, f"rule_inversion_probes[{idx}].base_rule"
-        )
-        inverted_rule = _require_non_empty_str(
-            probe.inverted_rule, f"rule_inversion_probes[{idx}].inverted_rule"
-        )
-        if base_rule.lower() == inverted_rule.lower():
-            raise AgiEvalProtocolError(
-                f"Sonda {probe_id!r} declara inverted_rule idêntica à base_rule (sonda estática rejeitada).",
-                reason="static_rule_not_inverted",
-                invariant="F0-I03",
-            )
-
-        base_rate = _require_finite(
-            probe.base_pass_rate,
-            f"rule_inversion_probes[{idx}].base_pass_rate",
-            min_value=0.0,
-            max_value=1.0,
-        )
-        post_rate = _require_finite(
-            probe.post_inversion_pass_rate,
-            f"rule_inversion_probes[{idx}].post_inversion_pass_rate",
-            min_value=0.0,
-            max_value=1.0,
-        )
-        max_drop = _require_finite(
-            probe.max_inversion_drop,
-            f"rule_inversion_probes[{idx}].max_inversion_drop",
-            min_value=0.0,
-            max_value=1.0,
-        )
-        min_post_threshold = _require_finite(
-            probe.min_post_inversion_rate,
-            f"rule_inversion_probes[{idx}].min_post_inversion_rate",
-            min_value=0.0,
-            max_value=1.0,
-        )
-
-        drop = round(max(0.0, base_rate - post_rate), 9)
         if drop > worst_drop:
             worst_drop = drop
         if post_rate < min_post_rate:
             min_post_rate = post_rate
-
-        if drop > max_drop or post_rate < min_post_threshold:
+        if failed:
             failed_probe_ids.append(probe_id)
 
     if failed_probe_ids:
@@ -2852,6 +2873,7 @@ def evaluate_agi_battery(
     rule_inversion_audit = evaluate_rule_inversion_probes(
         evaluation_input.rule_inversion_probes,
         require_probes=requires_rule_inversion,
+        executor=executor,
     )
 
     # 3. Regra fail-closed de veto por critérios falsificáveis de refutação (sem compensação agregada).
@@ -2989,7 +3011,7 @@ def evaluate_agi_battery(
         now=eval_ts,
     )
 
-    return BatteryVerdict(
+    verdict = BatteryVerdict(
         protocol_version=AGI_EVAL_PROTOCOL_VERSION,
         experiment_id=valid_manifest.experiment_id,
         task_id=task_id,
@@ -3010,6 +3032,77 @@ def evaluate_agi_battery(
         jagged_frontier_report=veto_decision.jagged_frontier_report,
         compositional_audit=veto_decision.compositional_audit,
     )
+
+    if tracker is not None or drift_envelope is not None:
+        if tracker is not None and not isinstance(tracker, ExperimentTracker):
+            raise MlopsTrackingError(
+                "tracker deve implementar o protocolo ExperimentTracker.",
+                reason="invalid_experiment_tracker",
+            )
+        if drift_envelope is not None and not isinstance(drift_envelope, DriftEnvelope):
+            raise MlopsTrackingError(
+                "drift_envelope deve ser instância válida de DriftEnvelope.",
+                reason="invalid_drift_envelope",
+            )
+        artifact_digest = valid_manifest.artifact_digest()
+        raw_commit = str(getattr(valid_manifest, "code_revision", "") or "").strip().lower()
+        try:
+            commit_ok = len(raw_commit) in {40, 64} and int(raw_commit, 16) != 0
+        except ValueError:
+            commit_ok = False
+        effective_commit_sha = raw_commit if commit_ok else artifact_digest
+
+        mlops_metrics = dict(metrics_payload)
+        mlops_metrics.setdefault(
+            "latency_p99_ms",
+            round(max(0.001, float(evaluation_input.usage.wall_time_s) * 1000.0), 6),
+        )
+        mlops_metrics.setdefault(
+            "embedding_drift_psi",
+            round(max(0.0, 1.0 - float(profile.retention_score)), 6),
+        )
+        eval_record = EvalRunRecord(
+            run_id=f"f2-{task_id}-{max(1, eval_ts)}",
+            experiment_name=valid_manifest.experiment_id,
+            commit_sha=effective_commit_sha,
+            model_id=f"agi-eval-{task_id}",
+            model_version=f"f2-{artifact_digest[:12]}",
+            dataset_manifest_blake3=contamination.custody_digest,
+            weights_sha256=artifact_digest,
+            params={
+                "executor_backend": executor.backend_name() if executor is not None else "local",
+                "protocol_version": AGI_EVAL_PROTOCOL_VERSION,
+                "task_id": task_id,
+            },
+            metrics=mlops_metrics,
+            recorded_at=max(1, eval_ts),
+            artifact_digests={
+                "dependency_root_digest": valid_manifest.dependency_graph().root_digest(),
+                "receipt_hash": receipt_hash,
+            },
+            tags={
+                "battery_status": status.value,
+                "protocol_version": AGI_EVAL_PROTOCOL_VERSION,
+            },
+        )
+        if tracker is not None:
+            tracker.log_run(eval_record)
+        if drift_envelope is not None:
+            drift_verdict = (
+                tracker.evaluate_drift(eval_record, drift_envelope, checked_at=max(1, eval_ts))
+                if tracker is not None
+                else evaluate_drift_envelope(
+                    eval_record, drift_envelope, checked_at=max(1, eval_ts)
+                )
+            )
+            if not drift_verdict.passed:
+                raise MlopsTrackingError(
+                    f"DriftEnvelope violado em agi_eval_protocol ({drift_verdict.status.value}): "
+                    f"{', '.join(drift_verdict.reasons)}",
+                    reason=drift_verdict.status.value,
+                )
+
+    return verdict
 
 
 class AgiEvaluationHarness:
@@ -3051,6 +3144,9 @@ class AgiEvaluationHarness:
                 "AgiEvaluationHarness exige HumanParityEvaluatorBoundary somente leitura (fail-closed).",
                 reason="invalid_or_mutable_parity_boundary",
             )
+        self._tracker = tracker
+        self._drift_envelope = drift_envelope
+        self._executor = executor
 
     @property
     def manifest(self) -> ExperimentManifest:
@@ -3269,6 +3365,9 @@ class AgiEvaluationHarness:
             measured_at=measured_at,
             expires_at=expires_at,
             now=now,
+            tracker=tracker if tracker is not None else self._tracker,
+            drift_envelope=drift_envelope if drift_envelope is not None else self._drift_envelope,
+            executor=executor if executor is not None else self._executor,
         )
 
     def invalidate_on_manifest_change(

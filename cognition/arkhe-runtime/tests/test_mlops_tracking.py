@@ -771,3 +771,103 @@ def test_mlflow_http_tracker_fail_closed_on_server_error() -> None:
             tracker.ensure_experiment("arkhe-error-case")
     finally:
         server.stop()
+
+
+def test_eval_runner_logs_record_and_enforces_drift_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: falha se `eval_runner` deixar de acoplar `MlflowOrLocalTracker` / `evaluate_drift_envelope`."""
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    priv_hex, _ = generate_evaluator_keypair()
+
+    parent_ckpt = {"weights": [1.0, -2.0, 0.5, 0.25]}
+    healthy_ckpt = {"weights": [1.02, -2.0, 0.5, 0.25]}
+    degraded_ckpt = {"weights": [2.8, -0.2, -0.5, 1.25]}
+    heldout_suite = {
+        "suite_id": "heldout-mlops-consumer-v1",
+        "probes": [
+            {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+            {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+            {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+            {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+        ],
+    }
+
+    ledger_path = tmp_path / "eval_runner_ledger.jsonl"
+    tracker = MlflowOrLocalTracker(ledger_path)
+    envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+    )
+
+    # 1. Caminho saudável: registra EvalRunRecord + DriftCheckVerdict(PASS) e retorna recibo assinado.
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint=parent_ckpt,
+        candidate_checkpoint=healthy_ckpt,
+        heldout_suite=heldout_suite,
+        private_key_hex=priv_hex,
+        receipt_id="eval-runner-healthy-001",
+        issued_at=RECORDED_AT,
+        tracker=tracker,
+        drift_envelope=envelope,
+        experiment_name="arkhe-eval-runner-consumer",
+        commit_sha=COMMIT_SHA,
+        model_id="arkhe-10m-bitllm",
+        model_version="v0.2.0",
+        latency_p99_ms=25.0,
+        embedding_drift_psi=0.05,
+    )
+    records = tracker.read_records()
+    assert len(records) == 1
+    assert records[0].run_id == "eval-runner-healthy-001"
+    assert records[0].weights_sha256 == receipt.checkpoint_digest
+    assert records[0].dataset_manifest_blake3 == receipt.benchmark_suite_digest
+    assert records[0].metrics["latency_p99_ms"] == 25.0
+    assert records[0].metrics["embedding_drift_psi"] == 0.05
+
+    # 2. Regressão de drift / latência acima do envelope -> falha fechada (MlopsTrackingError) e persiste auditoria.
+    with pytest.raises(MlopsTrackingError) as exc_info:
+        evaluate_checkpoints_and_sign(
+            parent_checkpoint=parent_ckpt,
+            candidate_checkpoint=degraded_ckpt,
+            heldout_suite=heldout_suite,
+            private_key_hex=priv_hex,
+            receipt_id="eval-runner-drifted-002",
+            issued_at=RECORDED_AT + 10,
+            tracker=tracker,
+            drift_envelope=envelope,
+            experiment_name="arkhe-eval-runner-consumer",
+            commit_sha=COMMIT_SHA,
+            model_id="arkhe-10m-bitllm",
+            model_version="v0.2.1",
+            latency_p99_ms=145.0,
+            embedding_drift_psi=0.45,
+        )
+    assert exc_info.value.reason == DriftVerdictStatus.REJECTED_DRIFT_REGRESSION.value
+    assert len(tracker.read_records()) == 2
+
+    ledger_entries = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    verdict_entries = [e for e in ledger_entries if e.get("entry_kind") == "drift_verdict"]
+    assert len(verdict_entries) == 2
+    assert verdict_entries[0]["verdict"]["passed"] is True
+    assert verdict_entries[1]["verdict"]["passed"] is False
+    assert (
+        verdict_entries[1]["verdict"]["status"]
+        == DriftVerdictStatus.REJECTED_DRIFT_REGRESSION.value
+    )
+
+    # 3. Contrato dvc.yaml vinculado a .dvc/config e aos corpora dourados do repositório.
+    dvc_yaml_path = REPO_ROOT / "dvc.yaml"
+    assert dvc_yaml_path.is_file(), "dvc.yaml ausente na raiz de arkhe-chain"
+    dvc_yaml_text = dvc_yaml_path.read_text(encoding="utf-8")
+    assert ".dvc/config" in dvc_yaml_text
+    assert "tests/evaluation/live-retrieval-local-corpus-v1.json" in dvc_yaml_text
+    assert "apps/arkhe-ask/tests/fixtures/" in dvc_yaml_text

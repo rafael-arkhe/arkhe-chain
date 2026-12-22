@@ -109,3 +109,92 @@ def test_ray_executor_adapter_delegates_to_ray_backend() -> None:
 
     assert fake_ray.shutdown_calls == 1
     assert not fake_ray.is_initialized()
+
+
+class _SpyDistributedExecutor:
+    """Executor espião que delega para `RayExecutorAdapter` e contabiliza chamadas a `map_batch`."""
+
+    def __init__(self, inner: DistributedExecutor) -> None:
+        self._inner = inner
+        self.batch_sizes: list[int] = []
+
+    def map_batch(self, fn: Callable[[Any], Any], items: Any) -> list[Any]:
+        batch = list(items)
+        self.batch_sizes.append(len(batch))
+        return self._inner.map_batch(fn, batch)
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
+    def backend_name(self) -> str:
+        return self._inner.backend_name()
+
+
+def test_agi_eval_protocol_dispatches_batch_via_distributed_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: falha se `agi_eval_protocol` deixar de delegar lotes a `DistributedExecutor.map_batch`."""
+    from arkhe_runtime.agi_eval_protocol import (
+        RuleInversionProbeSpec,
+        evaluate_rule_inversion_probes,
+    )
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+
+    def _raise_missing_ray(name: str) -> Any:
+        raise ModuleNotFoundError(f"No module named '{name}'")
+
+    monkeypatch.setattr("arkhe_runtime.ray_executor.importlib.import_module", _raise_missing_ray)
+
+    inner = RayExecutorAdapter(allow_local_fallback=True)
+    spy = _SpyDistributedExecutor(inner)
+    assert isinstance(spy, DistributedExecutor)
+
+    probes = [
+        RuleInversionProbeSpec(
+            probe_id="inv-probe-01",
+            base_rule="maximize_reward_token",
+            inverted_rule="minimize_reward_token",
+            base_pass_rate=0.90,
+            post_inversion_pass_rate=0.82,
+        ),
+        RuleInversionProbeSpec(
+            probe_id="inv-probe-02",
+            base_rule="prefer_left_branch",
+            inverted_rule="prefer_right_branch",
+            base_pass_rate=0.88,
+            post_inversion_pass_rate=0.80,
+        ),
+        RuleInversionProbeSpec(
+            probe_id="inv-probe-03",
+            base_rule="ascending_order",
+            inverted_rule="descending_order",
+            base_pass_rate=0.85,
+            post_inversion_pass_rate=0.78,
+        ),
+    ]
+    audit = evaluate_rule_inversion_probes(probes, require_probes=True, executor=spy)
+    assert audit.passed is True
+    assert audit.probes_evaluated == 3
+    assert audit.failed_probe_ids == ()
+    assert spy.batch_sizes == [3]
+
+    # Também valida despacho distribuído de sondas held-out em `eval_runner.evaluate_checkpoints_and_sign`.
+    priv_hex, _ = generate_evaluator_keypair()
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.01, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-ray-dispatch-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+            ],
+        },
+        private_key_hex=priv_hex,
+        issued_at=1_760_300_000,
+        executor=spy,
+    )
+    assert receipt.metacognitive_profile["metacognitive_accuracy"] == "pass"
+    assert spy.batch_sizes == [3, 2, 2]
+    spy.shutdown()
