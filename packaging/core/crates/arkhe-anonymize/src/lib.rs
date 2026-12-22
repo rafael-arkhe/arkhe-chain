@@ -3,10 +3,11 @@
 //! A released payload is not an ANPD anonymization opinion. The engine does not
 //! store a reverse map, does not query SERPRO, and does not submit to ANPD.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Deterministic invariant id matching `integration/arkhe-exec-adapter`.
 pub const NO_DIRECT_IDENTIFIER_ID: &str = "invariant.no-direct-identifier";
@@ -282,6 +283,166 @@ pub fn evaluate_no_direct_identifier_body(
         "kind": "invariant",
         "output_sha256": output_sha256,
     }))
+}
+
+/// Configuração fail-closed do cofre efêmero de mascaramento de PII por sessão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionVaultConfig {
+    /// Tempo de vida (TTL) da sessão em segundos. Valor `0` falha fechado.
+    pub ttl_secs: u64,
+    /// Número máximo de tokens distintos permitidos por sessão. Valor `0` falha fechado.
+    pub max_tokens_per_session: usize,
+    /// Número máximo de sessões ativas simultâneas no cofre. Valor `0` falha fechado.
+    pub max_sessions: usize,
+}
+
+impl Default for SessionVaultConfig {
+    fn default() -> Self {
+        Self {
+            ttl_secs: 300,
+            max_tokens_per_session: 1_024,
+            max_sessions: 4_096,
+        }
+    }
+}
+
+/// Payload mascarado seguro para envio à inferência LLM, sem identificadores diretos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaskedPayload {
+    pub session_id: String,
+    pub masked_text: String,
+    pub token_count: usize,
+    pub counts_by_kind: BTreeMap<String, usize>,
+    pub expires_at_unix_secs: u64,
+    pub input_sha256: String,
+    pub masked_sha256: String,
+}
+
+/// Evento estruturado de auditoria para operações de unmask e revogação (sem PII bruto).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmaskAuditEvent {
+    pub session_id: String,
+    pub timestamp_unix_secs: u64,
+    pub allowed: bool,
+    pub reason: String,
+    pub tokens_restored: usize,
+    pub payload_sha256: String,
+}
+
+/// Erros fail-closed emitidos pelo `PiiMaskVault`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultError {
+    InvalidConfig,
+    Unauthorized,
+    SessionNotFound,
+    SessionExpired,
+    SessionRevoked,
+    CapacityExceeded,
+    UnknownToken(String),
+    ResidualPiiDetected,
+    Unimplemented,
+}
+
+impl fmt::Display for VaultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig => write!(f, "FAIL_CLOSED: invalid session vault configuration"),
+            Self::Unauthorized => write!(f, "FAIL_CLOSED: unauthorized session or token"),
+            Self::SessionNotFound => write!(f, "FAIL_CLOSED: session not found"),
+            Self::SessionExpired => write!(f, "FAIL_CLOSED: session TTL expired"),
+            Self::SessionRevoked => write!(f, "FAIL_CLOSED: session revoked"),
+            Self::CapacityExceeded => write!(f, "FAIL_CLOSED: vault capacity exceeded"),
+            Self::UnknownToken(tok) => write!(f, "FAIL_CLOSED: unknown PII token {tok}"),
+            Self::ResidualPiiDetected => {
+                write!(f, "FAIL_CLOSED: direct identifier remained after masking")
+            }
+            Self::Unimplemented => write!(f, "FAIL_CLOSED: PiiMaskVault not yet implemented"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {}
+
+/// Contrato do cofre efêmero de mascaramento e desmascaramento de PII por sessão.
+pub trait PiiMaskVault {
+    /// Substitui identificadores diretos por tokens determinísticos `[PII:<TIPO>:<IDX>]`
+    /// vinculados à sessão autenticada dentro do TTL configurado.
+    fn mask(
+        &mut self,
+        session_id: &str,
+        auth_token: &str,
+        input: &str,
+        now_unix_secs: u64,
+    ) -> Result<MaskedPayload, VaultError>;
+
+    /// Restaura tokens `[PII:<TIPO>:<IDX>]` somente para a sessão autenticada,
+    /// ativa dentro do TTL e não revogada, registrando evento de auditoria.
+    fn unmask(
+        &mut self,
+        session_id: &str,
+        auth_token: &str,
+        masked_text: &str,
+        now_unix_secs: u64,
+    ) -> Result<String, VaultError>;
+
+    /// Revoga imediatamente a sessão e apaga seu mapa reverso em memória.
+    fn revoke_session(&mut self, session_id: &str, now_unix_secs: u64) -> Result<(), VaultError>;
+
+    /// Remove sessões expiradas e retorna a quantidade purgada.
+    fn purge_expired(&mut self, now_unix_secs: u64) -> usize;
+
+    /// Retorna a trilha de auditoria de eventos de unmask/revogação.
+    fn audit_log(&self) -> &[UnmaskAuditEvent];
+}
+
+/// Implementação em memória do `PiiMaskVault` (stub inicial de interface).
+#[derive(Debug, Default)]
+pub struct InMemoryPiiMaskVault {
+    _config: SessionVaultConfig,
+    audit_events: Vec<UnmaskAuditEvent>,
+}
+
+impl InMemoryPiiMaskVault {
+    pub fn new(config: SessionVaultConfig) -> Self {
+        Self {
+            _config: config,
+            audit_events: Vec::new(),
+        }
+    }
+}
+
+impl PiiMaskVault for InMemoryPiiMaskVault {
+    fn mask(
+        &mut self,
+        _session_id: &str,
+        _auth_token: &str,
+        _input: &str,
+        _now_unix_secs: u64,
+    ) -> Result<MaskedPayload, VaultError> {
+        Err(VaultError::Unimplemented)
+    }
+
+    fn unmask(
+        &mut self,
+        _session_id: &str,
+        _auth_token: &str,
+        _masked_text: &str,
+        _now_unix_secs: u64,
+    ) -> Result<String, VaultError> {
+        Err(VaultError::Unimplemented)
+    }
+
+    fn revoke_session(&mut self, _session_id: &str, _now_unix_secs: u64) -> Result<(), VaultError> {
+        Err(VaultError::Unimplemented)
+    }
+
+    fn purge_expired(&mut self, _now_unix_secs: u64) -> usize {
+        0
+    }
+
+    fn audit_log(&self) -> &[UnmaskAuditEvent] {
+        &self.audit_events
+    }
 }
 
 #[cfg(test)]
