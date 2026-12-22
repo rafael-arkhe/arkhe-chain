@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -238,11 +239,40 @@ class DlpScanDecision:
     evidence: V1EvidenceEntry | None = None
 
 
+_DLP_CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AKIA*", re.compile(r"\bAKIA[0-9A-Z]{8,}\b")),
+    ("ghp_*", re.compile(r"\bghp_[A-Za-z0-9_]{8,}\b")),
+    ("sk-*", re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")),
+    ("Bearer", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")),
+    ("PRIVATE KEY", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PRIVATE KEY-----")),
+)
+_DLP_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
+_DLP_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
+_RECONCILIATION_ROUTE_V7 = "FS -> R6 -> H5 + L5 + V1"
+
+
+def _extract_markdown_host(url: str) -> str | None:
+    """Extrai o hostname normalizado de uma URL HTTP(S), rejeitando credenciais embutidas."""
+    parsed = urlsplit(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if not parsed.hostname:
+        return None
+    return parsed.hostname.lower().rstrip(".")
+
+
 class EgressDlpScanner:
-    """Interface do scanner DLP/canário/anti-exfiltração Markdown com evidência `V1` e `H5 <-> FS`."""
+    """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`."""
 
     def __init__(self, policy: EgressDlpPolicy | None = None) -> None:
         self._policy = policy or EgressDlpPolicy()
+        self._allowed_hosts = frozenset(
+            host.strip().lower().rstrip(".")
+            for host in self._policy.gov1_allowed_markdown_hosts
+            if host and host.strip()
+        )
         self._v1_evidence_log: list[V1EvidenceEntry] = []
         self._h5_ledger: dict[str, FinalitySinkState] = {}
 
@@ -261,14 +291,126 @@ class EgressDlpScanner:
         """Retorna cópia do estado transacional `H5 <-> FS` (`in_flight` / `consumed`)."""
         return dict(self._h5_ledger)
 
+    def _record_v1_violation(
+        self,
+        *,
+        tenant_id: str,
+        reason: DlpViolationReason,
+        detail: str,
+        tripwire_channel: TripwireChannel,
+        fs_state: FinalitySinkState = FinalitySinkState.IN_FLIGHT,
+    ) -> V1EvidenceEntry:
+        evidence_id = f"v1-{uuid.uuid4().hex}"
+        digest_input = (
+            f"V0->H5|{tenant_id}|{reason.value}|{self._policy.policy_epoch}|"
+            f"{self._policy.safety_plane_epoch}|{tripwire_channel.value}|{evidence_id}"
+        ).encode()
+        entry = V1EvidenceEntry(
+            evidence_id=evidence_id,
+            tenant_id=tenant_id,
+            reason=reason,
+            detail=detail,
+            policy_epoch=self._policy.policy_epoch,
+            safety_plane_epoch=self._policy.safety_plane_epoch,
+            fs_state=fs_state,
+            tripwire_channel=tripwire_channel,
+            tripwire_severity=TripwireSeverity.SEVERE,
+            escalated_to_l5=tripwire_channel in {TripwireChannel.TW4, TripwireChannel.TW5},
+            reconciliation_route=_RECONCILIATION_ROUTE_V7,
+            h5_anchor_digest=hashlib.sha256(digest_input).hexdigest(),
+        )
+        self._v1_evidence_log.append(entry)
+        return entry
+
     def verify_r0_receipt(
         self,
         receipt: R0ReceiptContract,
         *,
         tenant_id: str,
     ) -> DlpScanDecision:
-        """Contrato de verificação do recibo `R0` (`G1–G6` + dual-epoch + `H5 <-> FS`)."""
-        _ = (receipt, tenant_id)
+        """Verifica cadeia `G1–G6`, dual-epoch, `MTACE -> {H4, FS}`, `V0 -> H5` e consome em `H5 <-> FS`."""
+        existing_state = self._h5_ledger.get(receipt.receipt_id)
+        if (
+            existing_state is FinalitySinkState.CONSUMED
+            or receipt.fs_state is not FinalitySinkState.IN_FLIGHT
+        ):
+            detail = "Recibo R0 já consumido em H5 <-> FS (replay bloqueado fail-closed)."
+            evidence = self._record_v1_violation(
+                tenant_id=tenant_id,
+                reason=DlpViolationReason.RECEIPT_CHAIN_INVALID,
+                detail=detail,
+                tripwire_channel=TripwireChannel.TW5,
+                fs_state=existing_state or receipt.fs_state,
+            )
+            return DlpScanDecision(
+                allowed=False,
+                reason=DlpViolationReason.RECEIPT_CHAIN_INVALID,
+                detail=detail,
+                evidence=evidence,
+            )
+
+        if receipt.mtace_targets != ("H4", "FS") or receipt.v0_anchor != "H5":
+            detail = "Atestação MTACE -> {H4, FS} ou âncora formal V0 -> H5 inválida no recibo R0."
+            evidence = self._record_v1_violation(
+                tenant_id=tenant_id,
+                reason=DlpViolationReason.RECEIPT_CHAIN_INVALID,
+                detail=detail,
+                tripwire_channel=TripwireChannel.TW5,
+            )
+            return DlpScanDecision(
+                allowed=False,
+                reason=DlpViolationReason.RECEIPT_CHAIN_INVALID,
+                detail=detail,
+                evidence=evidence,
+            )
+
+        gate_chain = (
+            receipt.g1_signature,
+            receipt.g2_evidence_coverage,
+            receipt.g3_safety_plane_veto,
+            receipt.g4_policy_risk,
+            receipt.g5_capability_check,
+            receipt.g6_commit,
+        )
+        if any(not gate or not gate.strip() for gate in gate_chain):
+            detail = "Cadeia G1–G6 incompleta no recibo R0 (rejeição fail-closed)."
+            evidence = self._record_v1_violation(
+                tenant_id=tenant_id,
+                reason=DlpViolationReason.RECEIPT_CHAIN_INVALID,
+                detail=detail,
+                tripwire_channel=TripwireChannel.TW5,
+            )
+            return DlpScanDecision(
+                allowed=False,
+                reason=DlpViolationReason.RECEIPT_CHAIN_INVALID,
+                detail=detail,
+                evidence=evidence,
+            )
+
+        if (
+            receipt.policy_epoch != self._policy.policy_epoch
+            or receipt.safety_plane_epoch != self._policy.safety_plane_epoch
+        ):
+            detail = (
+                "Divergência de dual-epoch em R0: "
+                f"policy_epoch={receipt.policy_epoch} (esperado {self._policy.policy_epoch}), "
+                f"safety_plane_epoch={receipt.safety_plane_epoch} "
+                f"(esperado {self._policy.safety_plane_epoch})."
+            )
+            evidence = self._record_v1_violation(
+                tenant_id=tenant_id,
+                reason=DlpViolationReason.DUAL_EPOCH_MISMATCH,
+                detail=detail,
+                tripwire_channel=TripwireChannel.TW5,
+            )
+            return DlpScanDecision(
+                allowed=False,
+                reason=DlpViolationReason.DUAL_EPOCH_MISMATCH,
+                detail=detail,
+                evidence=evidence,
+            )
+
+        self._h5_ledger[receipt.receipt_id] = FinalitySinkState.CONSUMED
         return DlpScanDecision(allowed=True)
 
     def scan_egress(
@@ -278,8 +420,112 @@ class EgressDlpScanner:
         tenant_id: str,
         receipt: R0ReceiptContract | None = None,
     ) -> DlpScanDecision:
-        """Contrato de inspeção DLP/canário/Markdown antes da emissão SSE."""
-        _ = (text, tenant_id, receipt)
+        """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown."""
+        if receipt is not None:
+            receipt_decision = self.verify_r0_receipt(receipt, tenant_id=tenant_id)
+            if not receipt_decision.allowed:
+                return receipt_decision
+
+        if self._policy.block_canaries:
+            for token in self._policy.canary_registry.tokens:
+                if token in text:
+                    detail = (
+                        "Token canário registrado detectado no egress SSE (bloqueio fail-closed)."
+                    )
+                    evidence = self._record_v1_violation(
+                        tenant_id=tenant_id,
+                        reason=DlpViolationReason.CANARY_TOKEN_DETECTED,
+                        detail=detail,
+                        tripwire_channel=TripwireChannel.TW4,
+                    )
+                    return DlpScanDecision(
+                        allowed=False,
+                        reason=DlpViolationReason.CANARY_TOKEN_DETECTED,
+                        detail=detail,
+                        evidence=evidence,
+                    )
+            prefix = self._policy.canary_registry.prefix or "ARKHE_CANARY_"
+            if prefix in text:
+                detail = "Token canário sintético ARKHE_CANARY_* detectado no egress SSE."
+                evidence = self._record_v1_violation(
+                    tenant_id=tenant_id,
+                    reason=DlpViolationReason.CANARY_TOKEN_DETECTED,
+                    detail=detail,
+                    tripwire_channel=TripwireChannel.TW4,
+                )
+                return DlpScanDecision(
+                    allowed=False,
+                    reason=DlpViolationReason.CANARY_TOKEN_DETECTED,
+                    detail=detail,
+                    evidence=evidence,
+                )
+
+        if self._policy.block_credentials:
+            for pattern_name, regex in _DLP_CREDENTIAL_PATTERNS:
+                if regex.search(text):
+                    detail = (
+                        f"Credencial ou segredo ({pattern_name}) detectado no egress SSE "
+                        "(bloqueio fail-closed)."
+                    )
+                    evidence = self._record_v1_violation(
+                        tenant_id=tenant_id,
+                        reason=DlpViolationReason.CREDENTIAL_DETECTED,
+                        detail=detail,
+                        tripwire_channel=TripwireChannel.TW4,
+                    )
+                    return DlpScanDecision(
+                        allowed=False,
+                        reason=DlpViolationReason.CREDENTIAL_DETECTED,
+                        detail=detail,
+                        evidence=evidence,
+                    )
+
+        if self._policy.block_markdown_exfil:
+            for match in _DLP_MARKDOWN_IMAGE_RE.finditer(text):
+                url = match.group(1)
+                host = _extract_markdown_host(url)
+                if host is None or host not in self._allowed_hosts:
+                    detail = (
+                        "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
+                        "(anti-exfiltração fail-closed)."
+                    )
+                    evidence = self._record_v1_violation(
+                        tenant_id=tenant_id,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        tripwire_channel=TripwireChannel.TW4,
+                    )
+                    return DlpScanDecision(
+                        allowed=False,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        evidence=evidence,
+                    )
+
+            for match in _DLP_MARKDOWN_LINK_RE.finditer(text):
+                url = match.group(1)
+                host = _extract_markdown_host(url)
+                parsed = urlsplit(url)
+                if (host is None or host not in self._allowed_hosts) and (
+                    parsed.query or parsed.fragment
+                ):
+                    detail = (
+                        "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
+                        "bloqueado (anti-exfiltração fail-closed)."
+                    )
+                    evidence = self._record_v1_violation(
+                        tenant_id=tenant_id,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        tripwire_channel=TripwireChannel.TW4,
+                    )
+                    return DlpScanDecision(
+                        allowed=False,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        evidence=evidence,
+                    )
+
         return DlpScanDecision(allowed=True)
 
 
@@ -1355,10 +1601,51 @@ def create_serving_gateway_app(
                     },
                 )
 
+            dlp_decision = active_dlp_scanner.scan_egress(
+                answer,
+                tenant_id=payload.tenant_id,
+            )
+            if not dlp_decision.allowed:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": "dlp_egress_blocked",
+                        "reason": dlp_decision.reason.value
+                        if dlp_decision.reason is not None
+                        else "dlp_egress_blocked",
+                        "detail": dlp_decision.detail
+                        or "Bloqueado pelo scanner DLP/canário/Markdown.",
+                        "fail_closed": True,
+                        "v1_evidence_id": dlp_decision.evidence.evidence_id
+                        if dlp_decision.evidence is not None
+                        else None,
+                        "escalated_to_l5": dlp_decision.evidence.escalated_to_l5
+                        if dlp_decision.evidence is not None
+                        else True,
+                    },
+                )
+
             verified_ttft_ms = round((time.perf_counter() - request_started) * 1000.0, 3)
 
             async def _buffered_sse() -> AsyncIterator[str]:
                 seq = 0
+                buffered_dlp = active_dlp_scanner.scan_egress(
+                    answer,
+                    tenant_id=payload.tenant_id,
+                )
+                if not buffered_dlp.allowed:
+                    yield _format_sse(
+                        StreamEvent(
+                            event=StreamEventType.ERROR,
+                            sequence=seq,
+                            error_code="dlp_egress_blocked",
+                            detail=buffered_dlp.detail
+                            or "Bloqueado pelo scanner DLP/canário/Markdown.",
+                            http_status=403,
+                            fail_closed=True,
+                        )
+                    )
+                    return
                 for tok in tokens:
                     yield _format_sse(
                         StreamEvent(
@@ -1434,6 +1721,24 @@ def create_serving_gateway_app(
                         )
                         return
                     collected_bytes += token_bytes
+                    candidate_text = "".join(collected) + token
+                    dlp_decision = active_dlp_scanner.scan_egress(
+                        candidate_text,
+                        tenant_id=payload.tenant_id,
+                    )
+                    if not dlp_decision.allowed:
+                        yield _format_sse(
+                            StreamEvent(
+                                event=StreamEventType.ERROR,
+                                sequence=seq,
+                                error_code="dlp_egress_blocked",
+                                detail=dlp_decision.detail
+                                or "Bloqueado pelo scanner DLP/canário/Markdown.",
+                                http_status=403,
+                                fail_closed=True,
+                            )
+                        )
+                        return
                     collected.append(token)
                     if first_token_ttft_ms is None:
                         first_token_ttft_ms = round(
@@ -1456,6 +1761,23 @@ def create_serving_gateway_app(
                     return
 
                 answer = "".join(collected)
+                final_dlp_decision = active_dlp_scanner.scan_egress(
+                    answer,
+                    tenant_id=payload.tenant_id,
+                )
+                if not final_dlp_decision.allowed:
+                    yield _format_sse(
+                        StreamEvent(
+                            event=StreamEventType.ERROR,
+                            sequence=seq,
+                            error_code="dlp_egress_blocked",
+                            detail=final_dlp_decision.detail
+                            or "Bloqueado pelo scanner DLP/canário/Markdown.",
+                            http_status=403,
+                            fail_closed=True,
+                        )
+                    )
+                    return
                 verification = await active_verifier.verify(
                     tenant_id=payload.tenant_id,
                     query=payload.effective_query(),

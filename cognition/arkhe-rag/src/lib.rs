@@ -188,18 +188,230 @@ impl Default for EgressDlpPolicy {
 }
 
 impl EgressDlpPolicy {
-    /// Contrato de inspeção de bytes de chunk/resposta sob a política DLP/canário vigente.
-    pub fn scan_bytes(&self, _payload: &[u8]) -> Result<(), DlpViolationReason> {
+    /// Inspeciona bytes de chunk ou resposta contra credenciais, tokens canário e URLs Markdown exfiltrantes.
+    pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
+        let text = String::from_utf8_lossy(payload);
+
+        if self.block_canaries {
+            for token in self.canary_registry.tokens() {
+                if text.contains(token.as_str()) {
+                    return Err(DlpViolationReason::CanaryTokenDetected {
+                        canary_id: token.clone(),
+                    });
+                }
+            }
+            let prefix = self.canary_registry.prefix();
+            if let Some(idx) = text.find(prefix) {
+                let tail = &text[idx..];
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or(tail.len());
+                return Err(DlpViolationReason::CanaryTokenDetected {
+                    canary_id: tail[..end].to_string(),
+                });
+            }
+        }
+
+        if self.block_credentials {
+            if let Some(pattern) = detect_credential_pattern(&text) {
+                return Err(DlpViolationReason::CredentialDetected { pattern });
+            }
+        }
+
+        if self.block_markdown_exfil {
+            if let Some(url) = detect_markdown_exfil_url(&text, &self.gov1_allowed_markdown_hosts) {
+                return Err(DlpViolationReason::MarkdownExfiltrationDetected { url });
+            }
+        }
+
         Ok(())
     }
 
-    /// Contrato de verificação da cadeia `G1–G6`, dual-epoch e transição `H5 <-> FS` (`in-flight` -> `consumed`).
+    /// Verifica a cadeia completa `G1–G6`, dual-epoch (`policy_epoch` + `safety_plane_epoch`),
+    /// atestação `MTACE -> {H4, FS}`, âncora `V0 -> H5` e consome o recibo em `H5 <-> FS`.
     pub fn verify_and_consume_receipt(
         &self,
-        _receipt: &mut GateReceiptChain,
+        receipt: &mut GateReceiptChain,
     ) -> Result<(), V1DlpEvidence> {
+        let build_violation = |reason: DlpViolationReason| V1DlpEvidence {
+            reason,
+            policy_epoch: self.policy_epoch,
+            safety_plane_epoch: self.safety_plane_epoch,
+            fs_state: receipt.fs_state,
+            tripwire_channel: TripwireChannel::Tw5,
+            tripwire_severity: TripwireSeverity::Severe,
+            escalated_to_l5: true,
+            reconciliation_route: "FS -> R6 -> H5 + L5 + V1",
+        };
+
+        if receipt.fs_state != FinalitySinkState::InFlight {
+            return Err(build_violation(DlpViolationReason::ReceiptChainInvalid {
+                detail: "recibo R0 já consumido em H5 <-> FS (replay bloqueado)",
+            }));
+        }
+        if receipt.mtace_targets != ("H4", "FS") {
+            return Err(build_violation(DlpViolationReason::ReceiptChainInvalid {
+                detail: "atestação MTACE -> {H4, FS} ausente ou divergente",
+            }));
+        }
+        if receipt.v0_anchor != "H5" {
+            return Err(build_violation(DlpViolationReason::ReceiptChainInvalid {
+                detail: "âncora formal V0 -> H5 ausente ou divergente",
+            }));
+        }
+        let gates = [
+            receipt.g1_signature.trim(),
+            receipt.g2_evidence_coverage.trim(),
+            receipt.g3_safety_plane_veto.trim(),
+            receipt.g4_policy_risk.trim(),
+            receipt.g5_capability_check.trim(),
+            receipt.g6_commit.trim(),
+        ];
+        if gates.iter().any(|g| g.is_empty()) {
+            return Err(build_violation(DlpViolationReason::ReceiptChainInvalid {
+                detail: "cadeia G1–G6 incompleta no recibo R0",
+            }));
+        }
+        if receipt.policy_epoch != self.policy_epoch
+            || receipt.safety_plane_epoch != self.safety_plane_epoch
+        {
+            return Err(build_violation(DlpViolationReason::EpochMismatch {
+                expected_policy_epoch: self.policy_epoch,
+                actual_policy_epoch: receipt.policy_epoch,
+                expected_safety_plane_epoch: self.safety_plane_epoch,
+                actual_safety_plane_epoch: receipt.safety_plane_epoch,
+            }));
+        }
+
+        receipt.fs_state = FinalitySinkState::Consumed;
         Ok(())
     }
+}
+
+fn has_prefixed_token(
+    text: &str,
+    prefix: &str,
+    min_suffix_len: usize,
+    is_token_char: fn(char) -> bool,
+) -> bool {
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(prefix) {
+        let start = offset + pos;
+        let boundary_ok = start == 0
+            || !text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if boundary_ok {
+            let suffix = &text[start + prefix.len()..];
+            let count = suffix.chars().take_while(|&c| is_token_char(c)).count();
+            if count >= min_suffix_len {
+                return true;
+            }
+        }
+        offset = start + prefix.len();
+    }
+    false
+}
+
+fn detect_credential_pattern(text: &str) -> Option<&'static str> {
+    if has_prefixed_token(text, "AKIA", 8, |c| {
+        c.is_ascii_uppercase() || c.is_ascii_digit()
+    }) {
+        return Some("AKIA*");
+    }
+    if has_prefixed_token(text, "ghp_", 8, |c| c.is_ascii_alphanumeric() || c == '_') {
+        return Some("ghp_*");
+    }
+    if has_prefixed_token(text, "sk-", 8, |c| {
+        c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    }) {
+        return Some("sk-*");
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find("bearer ") {
+        let start = offset + pos;
+        let boundary_ok = start == 0
+            || !lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if boundary_ok {
+            let rest = text[start + "bearer ".len()..].trim_start();
+            let count = rest
+                .chars()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
+                })
+                .count();
+            if count >= 8 {
+                return Some("Bearer");
+            }
+        }
+        offset = start + "bearer ".len();
+    }
+    if text.contains("PRIVATE KEY-----")
+        || (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY"))
+    {
+        return Some("PRIVATE KEY");
+    }
+    None
+}
+
+fn extract_http_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        authority.split(']').next()?.trim_start_matches('[')
+    } else {
+        authority.split(':').next()?
+    };
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn detect_markdown_exfil_url(text: &str, allowed_hosts: &BTreeSet<String>) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let is_image = i > 0 && bytes[i - 1] == b'!';
+            if let Some(close_rel) = text[i + 1..].find("](") {
+                let url_start = i + 1 + close_rel + 2;
+                if let Some(paren_rel) = text[url_start..].find(')') {
+                    let raw_url = text[url_start..url_start + paren_rel].trim();
+                    if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                        let host_allowed = extract_http_host(raw_url)
+                            .is_some_and(|host| allowed_hosts.contains(&host));
+                        if is_image && !host_allowed {
+                            return Some(raw_url.to_string());
+                        }
+                        if !is_image
+                            && !host_allowed
+                            && (raw_url.contains('?') || raw_url.contains('#'))
+                        {
+                            return Some(raw_url.to_string());
+                        }
+                    }
+                    i = url_start + paren_rel + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Requisição tipada para fundamentar um resultado recuperado sob uma raiz `AKG-MMR-v2`.
@@ -304,18 +516,7 @@ pub fn bind_citations_with_policy(
     answer: &[u8],
     citations: Vec<Citation>,
     authorized: &[&RetrievalChunk],
-    _policy: &EgressDlpPolicy,
-) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
-    bind_citations(query, answer, citations, authorized)
-}
-
-/// Grounding holds only when every citation names an authorized chunk whose
-/// content digest and source match. This does not prove the chunk is true.
-pub fn bind_citations(
-    query: &[u8],
-    answer: &[u8],
-    citations: Vec<Citation>,
-    authorized: &[&RetrievalChunk],
+    policy: &EgressDlpPolicy,
 ) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
     for chunk in authorized {
         if chunk.content.len() > 32768
@@ -323,6 +524,12 @@ pub fn bind_citations(
         {
             return Err("invalid retrieved chunk");
         }
+        if policy.scan_bytes(&chunk.content).is_err() {
+            return Err("chunk blocked by DLP/canary policy");
+        }
+    }
+    if policy.scan_bytes(answer).is_err() {
+        return Err("answer blocked by DLP/canary policy");
     }
     let bound = !citations.is_empty()
         && citations.iter().all(|citation| {
@@ -339,6 +546,23 @@ pub fn bind_citations(
         None
     };
     Ok(response_pair(query, answer, citations, bound, note))
+}
+
+/// Grounding holds only when every citation names an authorized chunk whose
+/// content digest and source match. This does not prove the chunk is true.
+pub fn bind_citations(
+    query: &[u8],
+    answer: &[u8],
+    citations: Vec<Citation>,
+    authorized: &[&RetrievalChunk],
+) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
+    bind_citations_with_policy(
+        query,
+        answer,
+        citations,
+        authorized,
+        &EgressDlpPolicy::default(),
+    )
 }
 
 /// Builds chunks only from hits that exist in the immutable snapshot, then
@@ -498,15 +722,7 @@ pub fn authorized_retrieval_with_policy<'a>(
     tenant: &str,
     subject: &str,
     chunks: &'a [RetrievalChunk],
-    _policy: &EgressDlpPolicy,
-) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
-    authorized_retrieval(tenant, subject, chunks)
-}
-
-pub fn authorized_retrieval<'a>(
-    tenant: &str,
-    subject: &str,
-    chunks: &'a [RetrievalChunk],
+    policy: &EgressDlpPolicy,
 ) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
     if tenant.trim().is_empty() || subject.trim().is_empty() {
         return Err("identity required");
@@ -521,10 +737,21 @@ pub fn authorized_retrieval<'a>(
         {
             return Err("invalid retrieved chunk");
         }
+        if policy.scan_bytes(&chunk.content).is_err() {
+            return Err("chunk blocked by DLP/canary policy");
+        }
         result.push(chunk);
     }
     if result.len() > 32 {
         return Err("retrieval budget exceeded");
     }
     Ok(result)
+}
+
+pub fn authorized_retrieval<'a>(
+    tenant: &str,
+    subject: &str,
+    chunks: &'a [RetrievalChunk],
+) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
+    authorized_retrieval_with_policy(tenant, subject, chunks, &EgressDlpPolicy::default())
 }
