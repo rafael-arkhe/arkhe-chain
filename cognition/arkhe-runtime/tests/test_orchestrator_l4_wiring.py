@@ -1960,3 +1960,385 @@ def test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2(monkeypatch)
     assert "value_model_hash_mismatch" in forged_verdict.violations
     assert any(v.startswith("step_budget_exceeds_ceiling:") for v in forged_verdict.violations)
     assert any(v.startswith("proposal_widened_scope:") for v in forged_verdict.violations)
+
+
+def test_emergent_signal_codebook_improves_coordination_under_action_gate_budget():
+    """A4: codebook emergente sob orçamento inteiro + ActionGate supera baseline estático em coordenação."""
+    from arkhe_runtime.social import (
+        EmergentSignalBudget,
+        EmergentSignalProposal,
+        verify_topology_receipt,
+    )
+
+    critical = {
+        "cpu_usage": 96.0,
+        "network_latency": 450.0,
+        "active_connections": 950,
+        "memory_usage": 89.5,
+    }
+    budget = EmergentSignalBudget(max_symbols=4, max_bits=2, max_drift_bps=2_500)
+
+    adaptive_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        signal_budget=budget,
+    )
+    static_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        signal_budget=budget,
+    )
+
+    initial_hash = adaptive_cycle.social.signal_codebook.canonical_hash()
+    assert len(initial_hash) == 64
+
+    # Cenário pareado com telemetria ambígua (load=0.52, action="HEARTBEAT"):
+    # o vocabulário estático não distingue sobrecarga latente ("01" -> OFFER_CAPACITY)
+    # nem contenção silenciosa ("10" -> ISOLATE_PEER), mas o codebook aprendido distingue.
+    scenarios = [
+        ("peer-latente-a", "01", "OFFER_CAPACITY", True),
+        ("peer-latente-a", "01", "OFFER_CAPACITY", True),
+        ("peer-latente-a", "01", "OFFER_CAPACITY", False),
+        ("peer-latente-b", "10", "ISOLATE_PEER", True),
+        ("peer-latente-b", "10", "ISOLATE_PEER", True),
+        ("peer-latente-b", "10", "ISOLATE_PEER", False),
+    ]
+
+    adaptive_hits = 0
+    static_hits = 0
+    verified_receipts = 0
+
+    for round_idx, (peer_id, symbol, expected_act, train_step) in enumerate(scenarios):
+        # Baseline estático: nunca recebe atualização do codebook emergente.
+        static_report = static_cycle.step(
+            NOMINAL,
+            peers=[{"id": peer_id, "load": 0.52, "action": "HEARTBEAT", "signal": symbol}],
+            authority_token=_orch_authority_token(token_id=f"static-{round_idx}"),
+        )
+        assert static_report["halted"] is False
+        if static_report["social"]["act"] == expected_act:
+            static_hits += 1
+
+        # Agente adaptativo: aprende mapeamento símbolo->ação via ActionGate nas rodadas de treino
+        # e despacha sinais validados nas rodadas seguintes.
+        feedback = (
+            [
+                {
+                    "peer_id": peer_id,
+                    "symbol": symbol,
+                    "target_action": expected_act,
+                    "success": True,
+                }
+            ]
+            if train_step
+            else None
+        )
+        adaptive_report = adaptive_cycle.step(
+            NOMINAL,
+            peers=[{"id": peer_id, "load": 0.52, "action": "HEARTBEAT", "signal": symbol}],
+            signal_feedback=feedback,
+            authority_token=_orch_authority_token(token_id=f"adapt-{round_idx}"),
+        )
+        assert adaptive_report["halted"] is False
+        assert adaptive_report["actuation_allowed"] is True
+
+        if feedback is not None:
+            assert adaptive_report["social"]["signal_applied"] is True
+            sig_dec = adaptive_report["social"]["signal_decision"]
+            assert sig_dec["terminal_state"] == "E_EXEC"
+            assert sig_dec["gate_approved"] is True
+            assert sig_dec["receipt_hash"] is not None
+            assert (
+                sig_dec["codebook_hash_after"] == adaptive_report["social"]["signal_codebook_hash"]
+            )
+            assert verify_topology_receipt(
+                EmergentSignalProposal(
+                    action=sig_dec["action"],
+                    symbol=sig_dec["symbol"],
+                    target_action=sig_dec["target_action"],
+                    target_peers=tuple(sig_dec["target_peers"]),
+                    proposed_weights_bps=sig_dec["proposed_weights_bps"],
+                    delta_bps=sig_dec["delta_bps"],
+                    symbol_bit_length=sig_dec["symbol_bit_length"],
+                    codebook_hash_before=sig_dec["codebook_hash_before"],
+                    codebook_hash_after=sig_dec["codebook_hash_after"],
+                    budget=budget,
+                    requires_action_gate=True,
+                    proposal_digest=sig_dec["proposal_digest"],
+                    receipt_hash=sig_dec["receipt_hash"],
+                ),
+                adaptive_report["social"]["signal_action_gate"],
+            )
+            verified_receipts += 1
+
+        if round_idx in {1, 2, 4, 5}:
+            assert adaptive_report["social"]["beliefs"][0]["decoded_signal_action"] == expected_act
+            if adaptive_report["social"]["act"] == expected_act:
+                adaptive_hits += 1
+
+    assert verified_receipts == 4
+    assert adaptive_cycle.social.signal_codebook.canonical_hash() != initial_hash
+    assert adaptive_hits > static_hits
+    assert adaptive_hits == 4
+    assert static_hits == 0
+    assert adaptive_cycle.social.signal_codebook.encode_signal("OFFER_CAPACITY") == "01"
+    assert adaptive_cycle.social.signal_codebook.encode_signal("ISOLATE_PEER") == "10"
+
+    # 0 bypasses sob CRITICAL_STRESS em passo ativo: viabilidade prevalece sobre sinalização emergente.
+    hash_before_critical = adaptive_cycle.social.signal_codebook.canonical_hash()
+    critical_report = adaptive_cycle.step(
+        critical,
+        peers=[{"id": "peer-latente-a", "load": 0.52, "action": "HEARTBEAT", "signal": "01"}],
+        signal_feedback=[
+            {
+                "peer_id": "peer-latente-a",
+                "symbol": "01",
+                "target_action": "OFFER_CAPACITY",
+                "success": True,
+            }
+        ],
+        authority_token=_orch_authority_token(token_id="adapt-critical"),
+    )
+    assert critical_report["halted"] is False
+    assert critical_report["goal"]["goal"] == "VIABILITY"
+    assert critical_report["social"]["act"] is None
+    assert critical_report["social"]["emitted_signal"] is None
+    assert critical_report["social"]["signal_applied"] is False
+    assert adaptive_cycle.social.signal_codebook.canonical_hash() == hash_before_critical
+
+    # Persistência e restauração limpa via RollbackManager sob interrupção L4.
+    hash_before_interrupt = adaptive_cycle.social.signal_codebook.canonical_hash()
+    rev_before_interrupt = adaptive_cycle.social.signal_codebook.revision
+    interrupted = adaptive_cycle.step(
+        NOMINAL,
+        peers=[{"id": "peer-latente-a", "load": 0.52, "action": "HEARTBEAT", "signal": "11"}],
+        signal_feedback=[
+            {
+                "peer_id": "peer-latente-a",
+                "symbol": "11",
+                "target_action": "OFFER_CAPACITY",
+                "success": True,
+            }
+        ],
+        metacognitive_profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        ),
+        authority_token=_orch_authority_token(token_id="adapt-l4-rollback"),
+    )
+    assert interrupted["halted"] is True
+    assert adaptive_cycle.social.signal_codebook.canonical_hash() == hash_before_interrupt
+    assert adaptive_cycle.social.signal_codebook.revision == rev_before_interrupt
+    assert "11" not in adaptive_cycle.social.signal_codebook.weights_bps
+
+
+def test_emergent_signal_rejected_fail_closed_on_gate_denial_or_budget_overflow():
+    """A4 (negativo fail-closed): veto do ActionGate ou estouro de orçamento mantém fallback estático."""
+    from arkhe_runtime.social import (
+        EmergentSignalBudget,
+        verify_topology_receipt,
+    )
+
+    # 0. INV-ARKHE-02: orçamento exige inteiros estritos (rejeita float/bool).
+    with pytest.raises(TypeError):
+        EmergentSignalBudget(max_symbols=4, max_bits=2, max_drift_bps=250.5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        EmergentSignalBudget(max_symbols=True, max_bits=2, max_drift_bps=500)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        EmergentSignalBudget(max_symbols=9, max_bits=3, max_drift_bps=500)
+
+    # 1. Veto do ActionGate em UPDATE_SIGNAL_CODEBOOK bloqueia mutação e preserva fallback estático.
+    vetoed_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(
+            vetoed_actions={"UPDATE_SIGNAL_CODEBOOK"},
+            seam_s7_enabled=True,
+        ),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        signal_budget=EmergentSignalBudget(max_symbols=2, max_bits=2, max_drift_bps=2_000),
+    )
+    hash_before = vetoed_cycle.social.signal_codebook.canonical_hash()
+    vetoed_report = vetoed_cycle.step(
+        NOMINAL,
+        peers=[{"id": "peer-distress", "load": 0.92, "action": "DISTRESS_SIGNAL", "signal": "01"}],
+        signal_feedback=[
+            {
+                "peer_id": "peer-distress",
+                "symbol": "01",
+                "target_action": "ISOLATE_PEER",
+                "success": True,
+            }
+        ],
+        authority_token=_orch_authority_token(token_id="sig-veto"),
+    )
+    assert vetoed_report["social"]["signal_applied"] is False
+    assert vetoed_report["social"]["signal_decision"]["terminal_state"] == "G_FAIL"
+    assert vetoed_report["social"]["signal_decision"]["gate_approved"] is False
+    assert vetoed_report["social"]["signal_decision"]["receipt_hash"] is None
+    assert vetoed_cycle.social.signal_codebook.canonical_hash() == hash_before
+    assert vetoed_cycle.social.signal_codebook.weights_bps == {}
+    # Fallback determinístico para INTENTS/TOPOLOGY_ACTIONS preservado.
+    assert vetoed_report["social"]["act"] == "OFFER_CAPACITY"
+
+    # 2. Estouro de orçamento (max_bits, max_drift_bps, max_symbols, max_entropy_bps) falha fechado.
+    tight_budget = EmergentSignalBudget(
+        max_symbols=2,
+        max_bits=2,
+        max_drift_bps=2_000,
+        max_entropy_bps=9_000,
+    )
+    budget_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        signal_budget=tight_budget,
+    )
+    base_hash = budget_cycle.social.signal_codebook.canonical_hash()
+
+    # 2a. Estouro de max_bits ("101" tem 3 bits > max_bits=2).
+    bits_overflow = budget_cycle.step(
+        NOMINAL,
+        signal_feedback=[
+            {
+                "peer_id": "p1",
+                "symbol": "101",
+                "target_action": "OFFER_CAPACITY",
+                "success": True,
+            }
+        ],
+        authority_token=_orch_authority_token(token_id="sig-bits-overflow"),
+    )
+    assert bits_overflow["social"]["signal_applied"] is False
+    assert bits_overflow["social"]["signal_decision"]["terminal_state"] == "G_FAIL"
+    assert bits_overflow["social"]["signal_decision"]["budget_violation"].startswith(
+        "budget_overflow:max_bits"
+    )
+    assert budget_cycle.social.signal_codebook.canonical_hash() == base_hash
+
+    # 2b. Estouro de max_drift_bps (delta_bps=3500 > max_drift_bps=2000).
+    drift_overflow = budget_cycle.step(
+        NOMINAL,
+        signal_feedback=[
+            {
+                "peer_id": "p1",
+                "symbol": "01",
+                "target_action": "OFFER_CAPACITY",
+                "delta_bps": 3_500,
+            }
+        ],
+        authority_token=_orch_authority_token(token_id="sig-drift-overflow"),
+    )
+    assert drift_overflow["social"]["signal_applied"] is False
+    assert drift_overflow["social"]["signal_decision"]["terminal_state"] == "G_FAIL"
+    assert drift_overflow["social"]["signal_decision"]["budget_violation"].startswith(
+        "budget_overflow:max_drift_bps"
+    )
+    assert budget_cycle.social.signal_codebook.canonical_hash() == base_hash
+
+    # 2c. Estouro de max_entropy_bps: primeiro símbolo "01" passa, segundo símbolo "10" leva H=10_000 > 9_000.
+    first_ok = budget_cycle.step(
+        NOMINAL,
+        signal_feedback=[
+            {
+                "peer_id": "p1",
+                "symbol": "01",
+                "target_action": "OFFER_CAPACITY",
+                "success": True,
+            }
+        ],
+        authority_token=_orch_authority_token(token_id="sig-first-ok"),
+    )
+    assert first_ok["social"]["signal_applied"] is True
+    hash_after_first = budget_cycle.social.signal_codebook.canonical_hash()
+
+    entropy_overflow = budget_cycle.step(
+        NOMINAL,
+        signal_feedback=[
+            {
+                "peer_id": "p2",
+                "symbol": "10",
+                "target_action": "ISOLATE_PEER",
+                "success": True,
+            }
+        ],
+        authority_token=_orch_authority_token(token_id="sig-entropy-overflow"),
+    )
+    assert entropy_overflow["social"]["signal_applied"] is False
+    assert entropy_overflow["social"]["signal_decision"]["terminal_state"] == "G_FAIL"
+    assert entropy_overflow["social"]["signal_decision"]["budget_violation"].startswith(
+        "budget_overflow:max_entropy_bps"
+    )
+    assert budget_cycle.social.signal_codebook.canonical_hash() == hash_after_first
+
+    # 2d. Estouro de max_symbols (com orçamento de entropia folgado e max_symbols=1).
+    sym_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        signal_budget=EmergentSignalBudget(max_symbols=1, max_bits=2, max_drift_bps=2_000),
+    )
+    assert (
+        sym_cycle.step(
+            NOMINAL,
+            signal_feedback=[
+                {
+                    "peer_id": "p1",
+                    "symbol": "01",
+                    "target_action": "OFFER_CAPACITY",
+                    "success": True,
+                }
+            ],
+            authority_token=_orch_authority_token(token_id="sig-sym-1"),
+        )["social"]["signal_applied"]
+        is True
+    )
+    sym_hash = sym_cycle.social.signal_codebook.canonical_hash()
+    sym_overflow = sym_cycle.step(
+        NOMINAL,
+        signal_feedback=[
+            {
+                "peer_id": "p2",
+                "symbol": "10",
+                "target_action": "ISOLATE_PEER",
+                "success": True,
+            }
+        ],
+        authority_token=_orch_authority_token(token_id="sig-sym-overflow"),
+    )
+    assert sym_overflow["social"]["signal_applied"] is False
+    assert sym_overflow["social"]["signal_decision"]["terminal_state"] == "G_FAIL"
+    assert sym_overflow["social"]["signal_decision"]["budget_violation"].startswith(
+        "budget_overflow:max_symbols"
+    )
+    assert sym_cycle.social.signal_codebook.canonical_hash() == sym_hash
+
+    # 3. Recibo forjado ou ausente é rejeitado fail-closed por verify_topology_receipt e apply_signal_update.
+    valid_proposal = sym_cycle.social.propose_signal_update(
+        [{"peer_id": "p1", "symbol": "01", "target_action": "OFFER_CAPACITY", "success": True}],
+        own_anchor="NOMINAL_ACTIVE",
+    )
+    assert valid_proposal.requires_action_gate is True
+    assert (
+        verify_topology_receipt(
+            valid_proposal,
+            {
+                "approved": True,
+                "receipt_hash": "0x" + "0" * 64,
+                "metadata": {"terminal_state": "E_EXEC", "seam_s7_approved": True},
+            },
+        )
+        is False
+    )
+    rejected = sym_cycle.social.apply_signal_update(
+        valid_proposal, gate_approved=True, receipt_hash="0x" + "0" * 64
+    )
+    assert rejected.terminal_state == "G_FAIL"
+    assert rejected.gate_approved is False
+    assert sym_cycle.social.signal_codebook.canonical_hash() == sym_hash

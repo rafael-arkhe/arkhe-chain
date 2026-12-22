@@ -21,10 +21,23 @@ use arkhe_kernel::{
     },
 };
 use arkhe_verify_core::agi_invariants;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedBaseManifest {
+    axioms_manifest_hash: String,
+    binary_hash: String,
+    compiler_version: String,
+    declared_scope: String,
+    proof_hash: String,
+    residual_risks: Vec<String>,
+    schema_version: String,
+    source_hash: String,
+}
 
 #[derive(Deserialize)]
 struct BundleLockFile {
@@ -35,6 +48,52 @@ struct BundleLockFile {
     cache_path: String,
     bundle_sha256: String,
     files: BTreeMap<String, LockedFileDigest>,
+    trusted_base_manifest: TrustedBaseManifest,
+}
+
+fn assert_valid_hex64_nonzero(value: &str, field: &str) {
+    assert!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && value.bytes().any(|b| b != b'0'),
+        "FAIL_CLOSED: {field} must be a non-zero 64-char lowercase hex SHA-256, got {value:?}"
+    );
+}
+
+fn validate_and_hash_trusted_base(lock: &BundleLockFile) -> String {
+    let tbm = &lock.trusted_base_manifest;
+    assert_eq!(
+        tbm.schema_version, "arkhe-trusted-base-manifest-v1",
+        "FAIL_CLOSED: trusted_base_manifest.schema_version mismatch"
+    );
+    assert_valid_hex64_nonzero(&tbm.source_hash, "trusted_base_manifest.source_hash");
+    assert_valid_hex64_nonzero(&tbm.binary_hash, "trusted_base_manifest.binary_hash");
+    assert_valid_hex64_nonzero(&tbm.proof_hash, "trusted_base_manifest.proof_hash");
+    assert_valid_hex64_nonzero(
+        &tbm.axioms_manifest_hash,
+        "trusted_base_manifest.axioms_manifest_hash",
+    );
+    assert_eq!(
+        tbm.binary_hash, lock.bundle_sha256,
+        "FAIL_CLOSED: trusted_base_manifest.binary_hash must equal bundle_sha256"
+    );
+    assert!(
+        !tbm.compiler_version.trim().is_empty(),
+        "FAIL_CLOSED: trusted_base_manifest.compiler_version must not be empty"
+    );
+    assert!(
+        !tbm.declared_scope.trim().is_empty(),
+        "FAIL_CLOSED: trusted_base_manifest.declared_scope must not be empty"
+    );
+    assert!(
+        !tbm.residual_risks.is_empty() && tbm.residual_risks.iter().all(|r| !r.trim().is_empty()),
+        "FAIL_CLOSED: trusted_base_manifest.residual_risks must be non-empty"
+    );
+    let canonical =
+        serde_json::to_string(tbm).expect("canonical JSON serialization of trusted_base_manifest");
+    sha256_hex(canonical.as_bytes())
 }
 
 #[derive(Deserialize)]
@@ -219,7 +278,8 @@ fn load_locked_vectors() -> (BundleLockFile, VectorFile) {
     let lock_raw = std::fs::read_to_string(&lock_path).expect("read formal/bundle.lock.json");
     let lock: BundleLockFile =
         serde_json::from_str(&lock_raw).expect("valid formal/bundle.lock.json");
-    assert_eq!(lock.schema_version, "arkhe-formal-bundle-lock-v1");
+    assert_eq!(lock.schema_version, "arkhe-formal-bundle-lock-v2");
+    let _ = validate_and_hash_trusted_base(&lock);
 
     let bundle_path = repo_root.join(&lock.cache_path);
     let bundle_bytes = std::fs::read(&bundle_path).expect("read locked formal bundle tarball");
@@ -730,6 +790,13 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
         include_str!("../../../verification/artifacts/arkhe_verify_invariants.sha256.json");
     let manifest: serde_json::Value = serde_json::from_str(manifest_raw).unwrap();
     assert_eq!(manifest["sha256"].as_str().unwrap(), PINNED_WASM_SHA256);
+    let (lock, _) = load_locked_vectors();
+    let expected_trusted_base_sha256 = validate_and_hash_trusted_base(&lock);
+    assert_eq!(
+        manifest["trusted_base_sha256"].as_str(),
+        Some(expected_trusted_base_sha256.as_str()),
+        "FAIL_CLOSED: verification/artifacts/arkhe_verify_invariants.sha256.json trusted_base_sha256 mismatch"
+    );
 
     let err = WasmInvariantVerifier::from_bytes(
         EMBEDDED_WASM_BYTES,

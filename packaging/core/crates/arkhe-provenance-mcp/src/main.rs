@@ -1,3 +1,4 @@
+use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
     connect_if_configured, judge, router_with, runtime_client_from_env, serve_stdio_async,
@@ -59,6 +60,9 @@ struct VerifyArgs {
     /// RFC 6962 inclusion proof for an anchor receipt (P-02).
     #[arg(long)]
     anchor_inclusion: Option<PathBuf>,
+    /// Identidade criptográfica canônica do workload emissor (JSON de `WorkloadIdentity`).
+    #[arg(long)]
+    workload_identity: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -105,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
                 expect_invariant_version,
                 anchor_checkpoint,
                 anchor_inclusion,
+                workload_identity,
             } = *args;
             let receipt: Receipt = read_json(&receipt)?;
             let trust: Trust = read_json(&trust)?;
@@ -132,6 +137,10 @@ async fn main() -> anyhow::Result<()> {
                 Some(path) => Some(read_json::<AnchorInclusionProof>(&path)?),
                 None => None,
             };
+            let workload_identity = match workload_identity {
+                Some(path) => Some(read_json::<WorkloadIdentity>(&path)?),
+                None => None,
+            };
             let verdict = judge(&VerifyRequest {
                 receipt,
                 trust,
@@ -155,7 +164,7 @@ async fn main() -> anyhow::Result<()> {
                 anchor_inclusion,
                 receipt_envelope: None,
                 receipt_envelope_mmr_proof: None,
-                workload_identity: None,
+                workload_identity,
             });
             println!("{}", serde_json::to_string_pretty(&verdict)?);
             std::process::exit(verdict.exit_code());
@@ -740,4 +749,35 @@ async fn main() -> anyhow::Result<()> {
         Command::Mcp => serve_stdio_async(runtime_client_from_env()).await?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_verify_parses_workload_identity_flag() {
+        let cli = Cli::try_parse_from([
+            "arkhe-provenance-mcp",
+            "verify",
+            "--receipt",
+            "admission.json",
+            "--trust",
+            "trust.json",
+            "--expect-purpose",
+            "gate0-lab",
+            "--workload-identity",
+            "workload_identity.json",
+        ])
+        .expect("flag --workload-identity deve ser aceita pelo subcomando verify");
+        match cli.command {
+            Command::Verify(args) => {
+                assert_eq!(
+                    args.workload_identity.as_deref(),
+                    Some(std::path::Path::new("workload_identity.json"))
+                );
+            }
+            _ => panic!("esperado subcomando Command::Verify"),
+        }
+    }
 }

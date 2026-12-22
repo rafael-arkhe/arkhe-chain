@@ -729,10 +729,11 @@ async fn egress_resolver_blocks_private_dns_and_redirects() {
 
     // 5. Consumidores reais rejeitam URLs de metadata e não seguem redirecionamentos.
     assert!(
-        HttpOtsCalendarClient::new(vec!["http://169.254.169.254".into()]).is_err(),
-        "HttpOtsCalendarClient::new deve rejeitar IP metadata"
+        HttpOtsCalendarClient::new_with_policy(vec!["http://169.254.169.254".into()], true)
+            .is_err(),
+        "HttpOtsCalendarClient deve rejeitar IP metadata"
     );
-    let ots = HttpOtsCalendarClient::new(vec![base.clone()]).unwrap();
+    let ots = HttpOtsCalendarClient::new_with_policy(vec![base.clone()], true).unwrap();
     assert!(ots.submit_digest(&[0u8; 32]).await.is_err());
     assert!(ots
         .upgrade_commitment("http://169.254.169.254", &[1, 2, 3])
@@ -746,17 +747,23 @@ async fn egress_resolver_blocks_private_dns_and_redirects() {
         query: "evidencia".into(),
         documents: vec![],
     };
-    let blocked_ce = ReqwestCrossEncoderTransport::new(
-        "http://169.254.169.254/latest/meta-data/",
-        Duration::from_secs(2),
-        None,
-    );
     assert!(
-        blocked_ce.score(&ce_req).is_err(),
+        ReqwestCrossEncoderTransport::new_with_policy(
+            "http://169.254.169.254/latest/meta-data/",
+            Duration::from_secs(2),
+            None,
+            true,
+        )
+        .is_err(),
         "ReqwestCrossEncoderTransport deve rejeitar URL metadata"
     );
-    let redirect_ce =
-        ReqwestCrossEncoderTransport::new(format!("{base}/redirect"), Duration::from_secs(2), None);
+    let redirect_ce = ReqwestCrossEncoderTransport::new_with_policy(
+        format!("{base}/redirect"),
+        Duration::from_secs(2),
+        None,
+        true,
+    )
+    .unwrap();
     assert!(
         redirect_ce.score(&ce_req).is_err(),
         "ReqwestCrossEncoderTransport não deve seguir redirect 302"
@@ -773,5 +780,215 @@ async fn egress_resolver_blocks_private_dns_and_redirects() {
         secret_hits.load(Ordering::SeqCst),
         0,
         "nenhum consumidor deve seguir redirecionamento para /secret"
+    );
+}
+
+static SSRF_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvRestore {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvRestore {
+    fn capture(keys: &[&'static str]) -> Self {
+        let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        Self { saved }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, val) in &self.saved {
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reranker_from_env_rejects_metadata_and_plaintext_non_loopback_urls() {
+    use arkhe_ask::providers::invariant::{reranker_from_env, ReqwestCrossEncoderTransport};
+    use std::time::Duration;
+
+    let _lock = SSRF_ENV_LOCK.lock().await;
+    let _restore = EnvRestore::capture(&[
+        "ARKHE_RERANKER",
+        "ARKHE_RERANKER_URL",
+        "ARKHE_RERANKER_TOKEN",
+        "ARKHE_ALLOW_LOOPBACK_UPSTREAMS",
+    ]);
+
+    std::env::remove_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS");
+    std::env::set_var("ARKHE_RERANKER", "http-fail-closed");
+    std::env::set_var("ARKHE_RERANKER_TOKEN", "secret-reranker-token");
+
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://reranker.example.com/score",
+        "http://127.0.0.1:8080/score",
+    ] {
+        std::env::set_var("ARKHE_RERANKER_URL", blocked);
+        assert!(
+            reranker_from_env().is_err(),
+            "reranker_from_env deveria rejeitar URL insegura: {blocked}"
+        );
+        assert!(
+            ReqwestCrossEncoderTransport::new(
+                blocked,
+                Duration::from_secs(1),
+                Some("secret-reranker-token".into()),
+            )
+            .is_err(),
+            "ReqwestCrossEncoderTransport::new deveria rejeitar URL insegura: {blocked}"
+        );
+    }
+
+    // Mesmo com ARKHE_ALLOW_LOOPBACK_UPSTREAMS=1, metadata e HTTP em texto claro não-loopback continuam bloqueados.
+    std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", "1");
+    for always_blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://reranker.example.com/score",
+    ] {
+        std::env::set_var("ARKHE_RERANKER_URL", always_blocked);
+        assert!(
+            reranker_from_env().is_err(),
+            "reranker_from_env deveria rejeitar mesmo com loopback habilitado: {always_blocked}"
+        );
+    }
+
+    // URL HTTPS pública válida é aceita.
+    std::env::remove_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS");
+    std::env::set_var("ARKHE_RERANKER_URL", "https://reranker.example.com/score");
+    assert!(
+        reranker_from_env().is_ok(),
+        "reranker_from_env deveria aceitar URL HTTPS pública válida"
+    );
+}
+
+#[tokio::test]
+async fn reranker_and_ots_clients_reject_http_3xx_redirects() {
+    use arkhe_ask::{
+        custody::{HttpOtsCalendarClient, OtsCalendarClient},
+        providers::invariant::ReqwestCrossEncoderTransport,
+    };
+    use arkhe_rag::retrieval::{CrossEncoderDocument, CrossEncoderRequest, CrossEncoderTransport};
+    use axum::{http::header, routing::post};
+    use std::time::Duration;
+
+    let redirect_app = Router::new()
+        .route(
+            "/score",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://169.254.169.254/latest/meta-data/")],
+                )
+            }),
+        )
+        .route(
+            "/digest",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://169.254.169.254/latest/meta-data/")],
+                )
+            }),
+        )
+        .route(
+            "/timestamp/{commitment}",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://169.254.169.254/latest/meta-data/")],
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, redirect_app).await.unwrap();
+    });
+
+    let (reranker_err, ots_submit_err, ots_upgrade_err) = {
+        let _lock = SSRF_ENV_LOCK.lock().await;
+        let _restore = EnvRestore::capture(&["ARKHE_ALLOW_LOOPBACK_UPSTREAMS"]);
+        std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", "1");
+
+        let transport = ReqwestCrossEncoderTransport::new(
+            format!("{base_url}/score"),
+            Duration::from_secs(2),
+            Some("secret-reranker-token".into()),
+        )
+        .expect("loopback explicitamente permitido deve construir transporte");
+        let req = CrossEncoderRequest {
+            query: "melbourne".into(),
+            documents: vec![CrossEncoderDocument {
+                id: "doc-1".into(),
+                text: "Melbourne is in Victoria.".into(),
+            }],
+        };
+        let reranker_err = tokio::task::spawn_blocking(move || transport.score(&req))
+            .await
+            .expect("spawn_blocking do cross-encoder não deve entrar em pânico")
+            .expect_err("redirecionamento 302 do cross-encoder deve ser rejeitado");
+
+        let ots_client = HttpOtsCalendarClient::new(vec![base_url.clone()])
+            .expect("loopback explicitamente permitido deve construir cliente OTS");
+        let digest = [0x42u8; 32];
+        let ots_submit_err = ots_client
+            .submit_digest(&digest)
+            .await
+            .expect_err("redirecionamento 302 do calendário OTS em /digest deve ser rejeitado");
+        let ots_upgrade_err = ots_client
+            .upgrade_commitment(&base_url, &digest)
+            .await
+            .expect_err("redirecionamento 302 do calendário OTS em /timestamp deve ser rejeitado");
+
+        (reranker_err, ots_submit_err, ots_upgrade_err)
+    };
+
+    assert!(
+        reranker_err.contains("302"),
+        "esperado erro de status HTTP 302 sem seguir redirect (Policy::none), obtido: {reranker_err}"
+    );
+    assert!(
+        ots_submit_err.contains("302"),
+        "esperado erro de status HTTP 302 em submit_digest sem seguir redirect (Policy::none), obtido: {ots_submit_err}"
+    );
+    assert!(
+        ots_upgrade_err.contains("302"),
+        "esperado erro de status HTTP 302 em upgrade_commitment sem seguir redirect (Policy::none), obtido: {ots_upgrade_err}"
+    );
+}
+
+#[tokio::test]
+async fn ots_calendar_client_rejects_link_local_metadata_url() {
+    use arkhe_ask::custody::HttpOtsCalendarClient;
+
+    let _lock = SSRF_ENV_LOCK.lock().await;
+    let _restore = EnvRestore::capture(&["ARKHE_ALLOW_LOOPBACK_UPSTREAMS"]);
+    std::env::remove_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS");
+
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fe80::1]/",
+        "http://calendar.example.com",
+    ] {
+        assert!(
+            HttpOtsCalendarClient::new(vec![blocked.to_string()]).is_err(),
+            "HttpOtsCalendarClient::new deveria rejeitar URL bloqueada por SSRF: {blocked}"
+        );
+    }
+
+    assert!(
+        HttpOtsCalendarClient::new(vec!["https://a.pool.opentimestamps.org".to_string()]).is_ok(),
+        "HttpOtsCalendarClient::new deveria aceitar URL HTTPS pública de calendário OTS"
     );
 }

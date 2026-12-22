@@ -208,7 +208,7 @@ pub struct HttpOtsCalendarClient {
 
 impl HttpOtsCalendarClient {
     pub fn new(calendars: Vec<String>) -> Result<Self, String> {
-        Self::new_with_policy(calendars, true)
+        Self::new_with_policy(calendars, crate::allow_loopback_upstreams_from_env())
     }
 
     /// Constrói cliente OpenTimestamps validando todas as URLs e aplicando
@@ -220,8 +220,9 @@ impl HttpOtsCalendarClient {
             if trimmed.is_empty() {
                 continue;
             }
-            crate::validate_outbound_url(trimmed, allow_loopback)
-                .map_err(|e| format!("URL de calendário OpenTimestamps rejeitada: {e}"))?;
+            crate::validate_outbound_url(trimmed, allow_loopback).map_err(|e| {
+                format!("URL de calendário OpenTimestamps rejeitada ({trimmed}): {e}")
+            })?;
             cleaned.push(trimmed.to_string());
         }
         if cleaned.is_empty() {
@@ -250,6 +251,7 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
             let resp = match self
                 .client
                 .post(&url)
+                .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
                 .header(
                     reqwest::header::CONTENT_TYPE,
                     "application/x-www-form-urlencoded",
@@ -310,11 +312,12 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
     ) -> Result<Option<Vec<u8>>, String> {
         let base = calendar_url.trim().trim_end_matches('/');
         crate::validate_outbound_url(base, self.allow_loopback)
-            .map_err(|e| format!("URL de upgrade OpenTimestamps rejeitada: {e}"))?;
+            .map_err(|e| format!("URL de calendário OpenTimestamps rejeitada ({base}): {e}"))?;
         let url = format!("{base}/timestamp/{}", hex::encode(commitment));
         let resp = self
             .client
             .get(&url)
+            .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
             .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
             .send()
             .await

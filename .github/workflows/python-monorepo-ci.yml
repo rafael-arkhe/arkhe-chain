@@ -172,6 +172,12 @@ jobs:
             cognition/arkhe-runtime/arkhe_runtime/mup_coordinate_check.py \
             --max-lr-drift-pct 5.0
 
+      - name: Verify BPE tokenizer fertility benchmark (pt-BR/code)
+        run: |
+          uv run --frozen --no-sync --with "tokenizers==0.23.3" python \
+            cognition/arkhe-runtime/scripts/benchmark_bpe_fertility.py \
+            --ci-check
+
       - name: Verify MLOps ExperimentTracker & fail-closed drift/latency gate
         run: |
           uv run --frozen --no-sync pytest cognition/arkhe-runtime/tests/test_mlops_tracking.py -v

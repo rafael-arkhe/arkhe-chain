@@ -102,9 +102,132 @@ def test_soc_rules_cover_l10_quarantine_and_safety_sidecar() -> None:
             )
 
 
+def test_pb_ir_05_loopback_scrape_and_blindspot_alerts_enforced() -> None:
+    """Garante scrape loopback CG-7 e alertas de ponto cego PB-IR-05 com falha fail-closed."""
+    assert set(soc.REQUIRED_PB_IR_05_LOOPBACK_JOBS) == {
+        "arkhe-jules-daemon",
+        "arkhe-jules-safety-sidecar",
+    }
+
+    prom_cfg = yaml.safe_load((PROMETHEUS / "prometheus.yml").read_text(encoding="utf-8"))
+    jobs_by_name = {
+        j["job_name"]: j
+        for j in (prom_cfg.get("scrape_configs") or [])
+        if isinstance(j, dict) and "job_name" in j
+    }
+    for job_name in soc.REQUIRED_PB_IR_05_LOOPBACK_JOBS:
+        assert job_name in jobs_by_name, (
+            f"Job loopback obrigatório `{job_name}` ausente em ops/prometheus/prometheus.yml."
+        )
+        targets = [
+            t
+            for cfg in (jobs_by_name[job_name].get("static_configs") or [])
+            if isinstance(cfg, dict)
+            for t in (cfg.get("targets") or [])
+        ]
+        assert targets, f"Job `{job_name}` deve declarar ao menos um target loopback 127.0.0.1."
+        assert all(str(t).startswith("127.0.0.1:") for t in targets), (
+            f"Job `{job_name}` deve restringir targets a loopback 127.0.0.1 (CG-7), obtido: {targets}"
+        )
+
+    soc_doc = yaml.safe_load((PROMETHEUS / "soc-security-rules.yml").read_text(encoding="utf-8"))
+    alerts_by_name = {
+        r["alert"]: r
+        for g in (soc_doc.get("groups") or [])
+        if isinstance(g, dict)
+        for r in (g.get("rules") or [])
+        if isinstance(r, dict) and "alert" in r
+    }
+    for alert_name, expected_expr in soc.REQUIRED_PB_IR_05_BLINDSPOT_ALERTS:
+        assert alert_name in alerts_by_name, (
+            f"Alerta de ponto cego obrigatório `{alert_name}` ausente em soc-security-rules.yml."
+        )
+        assert alerts_by_name[alert_name].get("expr") == expected_expr
+        assert (alerts_by_name[alert_name].get("labels") or {}).get("severity") == "critical"
+        assert (alerts_by_name[alert_name].get("labels") or {}).get("category") == (
+            "telemetry-blindspot"
+        )
+
+    runbooks = ROOT / "ops/runbooks"
+
+    # Negativo 1: remover job loopback de prometheus.yml deve falhar fail-closed
+    for dropped_job in soc.REQUIRED_PB_IR_05_LOOPBACK_JOBS:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            prom_path = prom_copy / "prometheus.yml"
+            mut_prom = yaml.safe_load(prom_path.read_text(encoding="utf-8"))
+            mut_prom["scrape_configs"] = [
+                j for j in mut_prom["scrape_configs"] if j.get("job_name") != dropped_job
+            ]
+            prom_path.write_text(yaml.safe_dump(mut_prom), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert "PROM_PB_IR_05_SCRAPE_MISSING" in codes, (
+                f"Remover `{dropped_job}` deveria falhar com PROM_PB_IR_05_SCRAPE_MISSING, "
+                f"obtido: {findings}"
+            )
+
+    # Negativo 2: expor target não-loopback (violação CG-7) deve falhar fail-closed
+    for bad_target in ("0.0.0.0:9100", "arkhe-jules-daemon:9100", "10.0.0.12:9101"):
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            prom_path = prom_copy / "prometheus.yml"
+            mut_prom = yaml.safe_load(prom_path.read_text(encoding="utf-8"))
+            for job in mut_prom["scrape_configs"]:
+                if job.get("job_name") == "arkhe-jules-daemon":
+                    job["static_configs"] = [{"targets": [bad_target]}]
+            prom_path.write_text(yaml.safe_dump(mut_prom), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert "PROM_PB_IR_05_NON_LOOPBACK_TARGET" in codes, (
+                f"Target não-loopback `{bad_target}` deveria falhar com "
+                f"PROM_PB_IR_05_NON_LOOPBACK_TARGET (CG-7), obtido: {findings}"
+            )
+
+    # Negativo 3: remover alerta de ponto cego PB-IR-05 deve falhar fail-closed
+    for dropped_alert, _ in soc.REQUIRED_PB_IR_05_BLINDSPOT_ALERTS:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            soc_path = prom_copy / "soc-security-rules.yml"
+            mut_soc = yaml.safe_load(soc_path.read_text(encoding="utf-8"))
+            for grp in mut_soc.get("groups", []):
+                grp["rules"] = [r for r in grp.get("rules", []) if r.get("alert") != dropped_alert]
+            soc_path.write_text(yaml.safe_dump(mut_soc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert "PROM_SOC_PB_IR_05_BLINDSPOT_ALERT_MISSING" in codes, (
+                f"Remover `{dropped_alert}` deveria falhar com "
+                f"PROM_SOC_PB_IR_05_BLINDSPOT_ALERT_MISSING, obtido: {findings}"
+            )
+
+
 class CloudSecuritySocTests(unittest.TestCase):
     def test_soc_rules_cover_l10_quarantine_and_safety_sidecar(self) -> None:
         test_soc_rules_cover_l10_quarantine_and_safety_sidecar()
+
+    def test_pb_ir_05_loopback_scrape_and_blindspot_alerts_enforced(self) -> None:
+        test_pb_ir_05_loopback_scrape_and_blindspot_alerts_enforced()
 
     def test_real_repository_passes_all_cloud_security_soc_checks(self) -> None:
         findings = soc.run_all_checks(ROOT, run_helm=True)
@@ -393,6 +516,53 @@ resource "azurerm_network_security_group" "unsafe" {
         )
         self.assertEqual(escaped.returncode, 0, escaped.stderr)
         self.assertNotIn("kind: NetworkPolicy", escaped.stdout)
+
+    def test_ray_cluster_chart_covered_by_soc_audit(self) -> None:
+        ray_chart = ROOT / "ops/multicloud/charts/arkhe-ray-cluster"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            charts_dir = tmp_root / "ops/multicloud/charts"
+            charts_dir.mkdir(parents=True, exist_ok=True)
+            (charts_dir / "arkhe-service").symlink_to(CHART)
+            ray_copy = _copy_tree(ray_chart, charts_dir / "arkhe-ray-cluster")
+            (tmp_root / "ops/multicloud/infra").symlink_to(INFRA)
+            (tmp_root / "ops/prometheus").symlink_to(PROMETHEUS)
+            (tmp_root / "ops/runbooks").symlink_to(ROOT / "ops/runbooks")
+            (tmp_root / "docs").symlink_to(ROOT / "docs")
+            (tmp_root / ".github").symlink_to(ROOT / ".github")
+
+            # Repositório íntegro deve passar sem violações
+            self.assertEqual(soc.run_all_checks(tmp_root, run_helm=False), [])
+
+            # Deletar templates/network-policy.yaml de arkhe-ray-cluster deve falhar em run_all_checks
+            np_tpl = ray_copy / "templates/network-policy.yaml"
+            self.assertTrue(
+                np_tpl.is_file(),
+                "templates/network-policy.yaml ausente em ops/multicloud/charts/arkhe-ray-cluster.",
+            )
+            np_tpl.unlink()
+            findings_missing = soc.run_all_checks(tmp_root, run_helm=False)
+            self.assertTrue(
+                any(
+                    f.code == "NETPOL_TEMPLATE_MISSING" and "arkhe-ray-cluster" in f.path
+                    for f in findings_missing
+                ),
+                f"run_all_checks deveria detectar ausência de network-policy.yaml em arkhe-ray-cluster: {findings_missing}",
+            )
+
+            # Desabilitar networkPolicy.enabled em arkhe-ray-cluster/values.yaml deve falhar em run_all_checks
+            values_path = ray_copy / "values.yaml"
+            values_data = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+            values_data["networkPolicy"]["enabled"] = False
+            values_path.write_text(yaml.safe_dump(values_data), encoding="utf-8")
+            findings_disabled = soc.run_all_checks(tmp_root, run_helm=False)
+            self.assertTrue(
+                any(
+                    f.code == "NETPOL_DISABLED_BY_DEFAULT" and "arkhe-ray-cluster" in f.path
+                    for f in findings_disabled
+                ),
+                f"run_all_checks deveria detectar networkPolicy.enabled=false em arkhe-ray-cluster: {findings_disabled}",
+            )
 
 
 if __name__ == "__main__":

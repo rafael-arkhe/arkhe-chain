@@ -278,6 +278,18 @@ impl SolanaRpcReadOnlyClient {
         self.min_alt_quorum
     }
 
+    #[cfg(test)]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self, String> {
+        self.client = Client::builder()
+            .connect_timeout(timeout)
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("arkhe-solana-swap-gateway/0.1")
+            .build()
+            .map_err(|e| format!("failed to build HTTP client with custom timeout: {e}"))?;
+        Ok(self)
+    }
+
     async fn rpc_call_at(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
         // Hard compile-time/runtime guard: ONLY strictly read-only methods are permitted.
         match method {

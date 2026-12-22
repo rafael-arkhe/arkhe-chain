@@ -154,3 +154,39 @@ groups:
           mttr_slo: "2h"
           mttd_target: "15m"
           mttr_target: "2h"
+
+      - alert: ArkheSocJulesDaemonDown
+        expr: up{job="arkhe-jules-daemon"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: arkhe-jules
+          category: telemetry-blindspot
+          pager: oncall-soc
+        annotations:
+          summary: "Alvo de métricas arkhe-jules-daemon indisponível ({{ $labels.instance }})"
+          description: "O alvo Prometheus loopback arkhe-jules-daemon está fora do ar há mais de 2 minutos, criando ponto cego na detecção de quarentena L10 (PB-IR-05)."
+          runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+          mttd_slo: "5m"
+          mttr_slo: "30m"
+          mttd_target: "5m"
+          mttr_target: "30m"
+
+      - alert: ArkheSocSafetySidecarDown
+        expr: up{job="arkhe-jules-safety-sidecar"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: arkhe-safety-sidecar
+          category: telemetry-blindspot
+          pager: oncall-soc
+        annotations:
+          summary: "Alvo de métricas arkhe-jules-safety-sidecar indisponível ({{ $labels.instance }})"
+          description: "O alvo Prometheus loopback arkhe-jules-safety-sidecar está fora do ar há mais de 2 minutos, criando ponto cego na detecção do Safety Sidecar (PB-IR-05)."
+          runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+          mttd_slo: "5m"
+          mttr_slo: "30m"
+          mttd_target: "5m"
+          mttr_target: "30m"

@@ -130,7 +130,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                 <button
                   type="button"
                   (click)="requestAirdrop.emit()"
-                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-200 border border-purple-500/30 text-xs font-semibold cursor-pointer">
+                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-200 border preflight-control-border text-xs font-semibold cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="savings"></mat-icon>
                   <span>+1 SOL Airdrop</span>
                 </button>

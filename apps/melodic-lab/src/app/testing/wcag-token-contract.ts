@@ -72,6 +72,60 @@ export const LEGACY_LOW_CONTRAST_CLASSES = [
   'bg-purple-500',
 ] as const;
 
+export const MELODIC_CONTROL_BORDER_CLASS = 'melodic-control-border';
+
+export const LEGACY_LOW_CONTRAST_BORDER_CLASSES = [
+  'border-slate-800',
+  'border-slate-700',
+  'hover:border-slate-700',
+  'border-amber-500/40',
+  'border-rose-500/40',
+  'border-purple-500/40',
+  'border-emerald-500/40',
+] as const;
+
+export const MIN_TARGET_HEIGHT_CLASS = 'min-h-6';
+export const MIN_TARGET_SQUARE_CLASSES = ['min-w-6', 'min-h-6'] as const;
+
+export function expectMelodicControlBorder(
+  element: Element | null,
+  label = 'controle interativo',
+): void {
+  expect(element, `Elemento esperado ausente (${label})`).toBeTruthy();
+  const classList = element!.classList;
+  expect(
+    classList.contains(MELODIC_CONTROL_BORDER_CLASS),
+    `Esperada classe canônica ${MELODIC_CONTROL_BORDER_CLASS} (>= 3:1 WCAG 2.2 SC 1.4.11) em ${label}`,
+  ).toBe(true);
+
+  for (const forbiddenClass of LEGACY_LOW_CONTRAST_BORDER_CLASSES) {
+    expect(
+      classList.contains(forbiddenClass),
+      `Classe de borda de baixo contraste ${forbiddenClass} não permitida em ${label}`,
+    ).toBe(false);
+  }
+}
+
+export function expectMinTargetSizeClasses(
+  element: Element | null,
+  mode: 'height' | 'square' = 'height',
+  label = 'controle interativo',
+): void {
+  expect(element, `Elemento esperado ausente (${label})`).toBeTruthy();
+  const classList = element!.classList;
+  const required = mode === 'square' ? MIN_TARGET_SQUARE_CLASSES : [MIN_TARGET_HEIGHT_CLASS];
+  for (const cls of required) {
+    expect(
+      classList.contains(cls),
+      `Esperada classe de alvo mínimo >= 24px (${cls}, WCAG 2.2 SC 2.5.8) em ${label}`,
+    ).toBe(true);
+  }
+  expect(classList.contains('py-0.5'), `Classe py-0.5 subdimensionada não permitida em ${label}`).toBe(false);
+  if (mode === 'square') {
+    expect(classList.contains('p-1'), `Classe p-1 subdimensionada não permitida em ${label}`).toBe(false);
+  }
+}
+
 export function expectContrastTokenClasses(
   element: Element | null,
   options: ContrastTokenAssertionOptions,

@@ -34,13 +34,32 @@ impl ReqwestCrossEncoderTransport {
         endpoint: impl Into<String>,
         timeout: Duration,
         bearer_token: Option<String>,
-    ) -> Self {
-        Self {
-            endpoint: endpoint.into(),
+    ) -> Result<Self, String> {
+        Self::new_with_policy(
+            endpoint,
             timeout,
             bearer_token,
-            allow_loopback: true,
-        }
+            crate::allow_loopback_upstreams_from_env(),
+        )
+    }
+
+    /// Constrói transporte HTTP do cross-encoder com política explícita de egress
+    /// (`SafeEgressResolver` + `Policy::none()`).
+    pub fn new_with_policy(
+        endpoint: impl Into<String>,
+        timeout: Duration,
+        bearer_token: Option<String>,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
+        let endpoint = endpoint.into().trim().to_string();
+        crate::validate_outbound_url(&endpoint, allow_loopback)
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        Ok(Self {
+            endpoint,
+            timeout,
+            bearer_token,
+            allow_loopback,
+        })
     }
 
     /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste).
@@ -118,10 +137,12 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
-            let transport = Arc::new(
-                ReqwestCrossEncoderTransport::new(endpoint.clone(), timeout, bearer_token.clone())
-                    .with_allow_loopback(allow_loopback),
-            );
+            let transport = Arc::new(ReqwestCrossEncoderTransport::new_with_policy(
+                endpoint.clone(),
+                timeout,
+                bearer_token.clone(),
+                allow_loopback,
+            )?);
             let mut reranker =
                 CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
             if let Some(token) = bearer_token {

@@ -91,7 +91,7 @@ interface KeyFunctionChip {
             [attr.aria-pressed]="activeFunction() === fn.name ? 'true' : 'false'"
             [attr.aria-label]="'Ir para a função ' + fn.name + ' no script'"
             (click)="jumpToFunction(fn.name)"
-            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            class="px-2 min-h-6 py-1 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-800' : '')"
           >{{ fn.name }}()</button>
         }
@@ -124,7 +124,7 @@ interface KeyFunctionChip {
             <button
               type="button"
               (click)="loadScript()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-mono transition cursor-pointer"
+              class="px-3 py-1.5 rounded-lg border melodic-control-border bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-mono transition cursor-pointer"
             >
               Tentar novamente
             </button>

@@ -204,7 +204,7 @@ interface CalibrationScatterPoint {
               title="Ponto anterior"
               [disabled]="sortedValScores().length === 0"
               (click)="selectPreviousPoint()"
-              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
+              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
             >
               <mat-icon class="text-base" aria-hidden="true" svgIcon="chevron_left"></mat-icon>
             </button>
@@ -215,7 +215,7 @@ interface CalibrationScatterPoint {
               title="Próximo ponto"
               [disabled]="sortedValScores().length === 0"
               (click)="selectNextPoint()"
-              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
+              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
             >
               <mat-icon class="text-base" aria-hidden="true" svgIcon="chevron_right"></mat-icon>
             </button>
