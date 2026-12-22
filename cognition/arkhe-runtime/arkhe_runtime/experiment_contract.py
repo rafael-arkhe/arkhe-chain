@@ -12,7 +12,9 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 
 from __future__ import annotations
 
+import decimal
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -106,6 +108,8 @@ from arkhe_runtime.eval_receipt import (
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
+PREREG_JCS_GOLDEN_VECTOR_SCHEMA_VERSION = "arkhe.f1.prereg-jcs-golden-vector.v1"
+JCS_MAX_SAFE_INT = 9_007_199_254_740_991
 HARNESS_ATTRIBUTION_SCHEMA_VERSION = "arkhe.f1.harness-attribution-summary.v1"
 HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION = "arkhe.f1.harness-evolution-contract.v1"
 HARNESS_SELECTION_VERDICT_SCHEMA_VERSION = "arkhe.f1.harness-selection-verdict.v1"
@@ -628,6 +632,117 @@ def _normalize_prereg_thresholds(thresholds: Mapping[str, float]) -> dict[str, f
     return normalized
 
 
+def _jcs_encode_number(value: int | float) -> str:
+    """Serializa número JSON segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
+    if isinstance(value, bool):
+        raise ExperimentContractError(
+            f"Booleano não é número JCS válido: {value!r}",
+            reason="unsupported_jcs_value_type",
+            invariant="F0-I03",
+        )
+    if isinstance(value, int):
+        if abs(value) > JCS_MAX_SAFE_INT:
+            raise ExperimentContractError(
+                f"Inteiro fora da faixa segura IEEE-754 (±{JCS_MAX_SAFE_INT}) em JCS: {value!r}",
+                reason="invalid_jcs_unsafe_integer",
+                invariant="F0-I03",
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise ExperimentContractError(
+            f"Valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}",
+            reason="invalid_jcs_non_finite_number",
+            invariant="F0-I03",
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise ExperimentContractError(
+            f"Valor numérico não finito proibido em JCS (RFC 8785): {value!r}",
+            reason="invalid_jcs_non_finite_number",
+            invariant="F0-I03",
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _jcs_encode_value(value: Any) -> str:
+    """Serializa valor JSON em forma canônica RFC 8785 (JCS): UTF-8 literal e chaves em ordem UTF-16."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        str_keys: list[str] = []
+        for key in value:
+            if not isinstance(key, str):
+                raise ExperimentContractError(
+                    f"Chave de objeto JCS deve ser string: {key!r}",
+                    reason="invalid_jcs_object_key",
+                    invariant="F0-I03",
+                )
+            str_keys.append(key)
+        sorted_keys = sorted(str_keys, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(value[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise ExperimentContractError(
+        f"Tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}",
+        reason="unsupported_jcs_value_type",
+        invariant="F0-I03",
+    )
+
+
+def jcs_canonical_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos conforme RFC 8785 (JCS)."""
+    return _jcs_encode_value(payload).encode("utf-8")
+
+
+def sha256_jcs_canonical(payload: Any) -> str:
+    """Calcula digest SHA-256 (64 hex minúsculos) sobre a serialização canônica RFC 8785 (JCS)."""
+    return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
+
+
+def verify_prereg_jcs_digest(
+    payload: Mapping[str, Any],
+    expected_digest: str,
+    *,
+    field_name: str = "metrics_thresholds_digest",
+) -> str:
+    """Valida fail-closed o digest SHA-256 canônico JCS (RFC 8785) de um payload de pré-registro."""
+    expected = _require_hex(expected_digest, 64, field_name)
+    observed = sha256_jcs_canonical(payload)
+    if not hmac.compare_digest(observed, expected):
+        raise PosthocMetricRedefinitionError(
+            f"Digest JCS (RFC 8785 + SHA-256) divergente para '{field_name}': "
+            f"esperado={expected}, observado={observed}.",
+            reason="prereg_jcs_digest_mismatch",
+        )
+    return observed
+
+
 @dataclass(frozen=True)
 class CognitivePreregContract:
     """Contrato imutável e assinado em Ed25519 que congela métricas e limiares pré-registrados (F0-I03, F0-I10)."""
@@ -649,7 +764,7 @@ class CognitivePreregContract:
         }
 
     def compute_metrics_thresholds_digest(self) -> str:
-        return sha256_canonical(self.canonical_metrics_thresholds_payload())
+        return sha256_jcs_canonical(self.canonical_metrics_thresholds_payload())
 
     def signing_payload(self) -> dict[str, Any]:
         if self.schema_version != COGNITIVE_PREREG_SCHEMA_VERSION:
@@ -672,7 +787,7 @@ class CognitivePreregContract:
         }
 
     def signing_bytes(self) -> bytes:
-        return PREREG_SIGNATURE_DOMAIN + canonical_json_bytes(self.signing_payload())
+        return PREREG_SIGNATURE_DOMAIN + jcs_canonical_bytes(self.signing_payload())
 
     def to_canonical_dict(self) -> dict[str, Any]:
         payload = self.signing_payload()
@@ -680,7 +795,7 @@ class CognitivePreregContract:
         return payload
 
     def canonical_digest(self) -> str:
-        return sha256_canonical(self.to_canonical_dict())
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 def sign_cognitive_prereg_contract(
@@ -703,7 +818,7 @@ def sign_cognitive_prereg_contract(
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
     pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
 
-    digest = sha256_canonical(
+    digest = sha256_jcs_canonical(
         {
             "metric_names": list(normalized_metrics),
             "thresholds": normalized_thresholds,
@@ -752,7 +867,7 @@ def verify_cognitive_prereg_contract(
         )
 
     expected_digest = contract.compute_metrics_thresholds_digest()
-    if contract.metrics_thresholds_digest != expected_digest:
+    if not hmac.compare_digest(contract.metrics_thresholds_digest, expected_digest):
         raise PosthocMetricRedefinitionError(
             "metrics_thresholds_digest diverge das métricas/limiares congelados "
             "(redefinição post hoc detectada).",
@@ -812,7 +927,9 @@ def assert_prereg_metrics_and_thresholds_unchanged(
             "CognitivePreregContract congelado é obrigatório.",
             reason="missing_cognitive_prereg_contract",
         )
-    if contract.compute_metrics_thresholds_digest() != contract.metrics_thresholds_digest:
+    if not hmac.compare_digest(
+        contract.compute_metrics_thresholds_digest(), contract.metrics_thresholds_digest
+    ):
         raise PosthocMetricRedefinitionError(
             "Digest canônico de métricas/limiares do CognitivePreregContract foi adulterado.",
             reason="posthoc_metric_redefinition_rejected",
@@ -2256,10 +2373,7 @@ class TokenizerFertilityBenchmarkReport:
                     invariant="F0-I03",
                 )
             entry_dict = entry.to_canonical_dict()
-            if (
-                "corpus_sha256" in entry_dict
-                and entry_dict["corpus_sha256"] != corpus_sha256
-            ):
+            if "corpus_sha256" in entry_dict and entry_dict["corpus_sha256"] != corpus_sha256:
                 raise ExperimentContractError(
                     f"corpus_sha256 da entrada {entry_dict['vocab_label']!r} diverge "
                     f"do corpus_sha256 do relatório ({corpus_sha256}).",
@@ -5412,8 +5526,10 @@ __all__ = [
     "HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION",
     "HUMANOID_PERCEPTION_MAX_MS",
     "HUMANOID_PERCEPTION_MIN_MS",
+    "JCS_MAX_SAFE_INT",
     "LOWER_IS_BETTER_BASELINE_METRICS",
     "MIN_HARNESS_CONTRAST_SEEDS",
+    "PREREG_JCS_GOLDEN_VECTOR_SCHEMA_VERSION",
     "PREREG_SIGNATURE_DOMAIN",
     "PREREG_VIOLATION_REASONS",
     "PRETRAINING_1B_PLUS_VOCAB_RANGE",
@@ -5488,8 +5604,10 @@ __all__ = [
     "evaluate_harness_selection_round",
     "evaluate_task_completion",
     "invalidate_on_dependency_change",
+    "jcs_canonical_bytes",
     "measure_bpe_tokenizer_fertility",
     "measurement_from_eval_receipt",
+    "sha256_jcs_canonical",
     "sign_cognitive_prereg_contract",
     "sign_measurement",
     "transition_task_state",
@@ -5500,5 +5618,6 @@ __all__ = [
     "verify_cognitive_prereg_contract",
     "verify_humanoid_envelope_prereg",
     "verify_measurement",
+    "verify_prereg_jcs_digest",
     "verify_pretraining_shards_on_disk",
 ]

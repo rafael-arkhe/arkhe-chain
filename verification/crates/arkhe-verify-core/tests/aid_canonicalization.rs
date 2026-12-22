@@ -116,3 +116,33 @@ fn two_identical_leaves_produce_a_legitimate_root() {
         node_hash(&leaf, &leaf)
     );
 }
+
+#[test]
+fn prereg_jcs_golden_vector_matches_rfc8785_and_sha256() {
+    const PREREG_VECTORS_JSON: &str = include_str!("../../../../tests/vectors/prereg_jcs_v1.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(PREREG_VECTORS_JSON).expect("valid prereg JCS golden vector JSON");
+    assert_eq!(
+        doc["schema_version"],
+        "arkhe.f1.prereg-jcs-golden-vector.v1"
+    );
+    assert_eq!(doc["standard"], "RFC 8785 (JCS) + SHA-256");
+
+    let cross = &doc["prereg_integer_utf16_cross_language"];
+    let raw_payload =
+        serde_json::to_vec(&cross["payload"]).expect("serialize cross-language prereg payload");
+    let canonical = Strict::parse(&raw_payload)
+        .expect("strict JCS parse for cross-language prereg payload")
+        .canonical_bytes();
+
+    let expected_jcs = cross["canonical_jcs_utf8"]
+        .as_str()
+        .expect("canonical_jcs_utf8 string");
+    assert_eq!(
+        String::from_utf8(canonical.clone()).expect("valid UTF-8 JCS output"),
+        expected_jcs
+    );
+
+    let expected_sha256 = cross["sha256_hex"].as_str().expect("sha256_hex string");
+    assert_eq!(hex::encode(sha256(&canonical)), expected_sha256);
+}
