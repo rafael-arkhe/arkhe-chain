@@ -21,6 +21,7 @@ const { verifyBundle } = await import('../public/offline/verify.mjs');
 const { digest } = await import('../lib/crypto.mjs');
 const {
   buildInviteRegistrationLink,
+  buildRecoveryLink,
   extractInviteTokenFromHash,
   parseBulkInviteInput,
   formatIssuedInvitesBulkCopy,
@@ -345,6 +346,24 @@ test('invite registration link helpers use #token= hash fragment and never query
   assert.equal(extractInviteTokenFromHash('#token=%E0%A4%A'), null);
   assert.equal(buildInviteRegistrationLink('http://127.0.0.1:3003', '   '), '');
   assert.equal(buildInviteRegistrationLink('', 'tok-only'), '/registro#token=tok-only');
+});
+
+test('recovery link helper uses #token= hash fragment and round-trips with extractInviteTokenFromHash', () => {
+  const token = 'rec_tok+1/2=3&4';
+  const link = buildRecoveryLink('http://127.0.0.1:3003/', token);
+  assert.equal(link, 'http://127.0.0.1:3003/recuperar#token=rec_tok%2B1%2F2%3D3%264');
+  const parsed = new URL(link);
+  assert.equal(parsed.pathname, '/recuperar');
+  assert.equal(parsed.search, '');
+  assert.equal(parsed.searchParams.has('token'), false);
+  assert.equal(extractInviteTokenFromHash(parsed.hash), token);
+
+  assert.equal(buildRecoveryLink('http://127.0.0.1:3003', '   '), '');
+  assert.equal(buildRecoveryLink('', 'tok-only'), '/recuperar#token=tok-only');
+  assert.equal(
+    buildRecoveryLink('https://intra.arkhe.local///', 'tok_abc'),
+    'https://intra.arkhe.local/recuperar#token=tok_abc',
+  );
 });
 
 test('parseBulkInviteInput parses comma/semicolon/newline lists, CSV headers, roles, deduplication, and 50-item limit', () => {
