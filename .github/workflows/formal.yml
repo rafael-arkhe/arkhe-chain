@@ -195,6 +195,8 @@ jobs:
           persist-credentials: false
       - name: Install wasm32-unknown-unknown target
         run: rustup target add wasm32-unknown-unknown
+      - name: Cache Cargo registry and build state
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Verify formal/bundle.lock.json, agi_params.rs, and WASM bundle digest
         run: python3 scripts/sync_agi_params.py --check
       - name: Rebuild pure WASM invariant module and verify SHA-256 parity
@@ -359,6 +361,8 @@ jobs:
           ref: ${{ steps.upstream-arkhe.outputs.rev }}
           path: _upstream_arkhe
           persist-credentials: false
+      - name: Cache Cargo registry and build state
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Verify upstream arkhe provenance, deterministic bundle_sha256, and parameter parity
         run: python3 scripts/sync_agi_params.py --check --upstream-arkhe-dir _upstream_arkhe --verify-upstream-arkhe _upstream_arkhe
       - name: Install elan (pinned v4.5.0, SHA-256 verified)
@@ -517,7 +521,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache Cargo registry and build state
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cache kani-verifier 0.68.0 toolchain
+        id: cache-kani
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-0.68.0
       - name: Install cargo-kani
+        if: steps.cache-kani.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cargo install --locked kani-verifier --version 0.68.0

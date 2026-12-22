@@ -40,7 +40,7 @@ on:
         value: ${{ jobs.verify.outputs.working_directory }}
 
 concurrency:
-  group: reusable-rust-service-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.package }}
+  group: reusable-rust-service-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.package }}-${{ inputs.features }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

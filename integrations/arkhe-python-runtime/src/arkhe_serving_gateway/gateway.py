@@ -22,10 +22,12 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import ValidationError
 
 from .contracts import (
+    METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL,
+    METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
     AsyncInferenceJobRequest,
     AsyncJobEnqueueResponse,
     AsyncJobQueueProtocol,
@@ -36,11 +38,17 @@ from .contracts import (
     CitationProofContract,
     CitationVerificationResult,
     CitationVerifierProtocol,
+    ContainmentLevel,
     EvidenceChunk,
+    ExecutionState,
+    FsHandoffState,
     GroundedDocumentResult,
     GroundedRegion,
     JobStatus,
     QueueUnavailableError,
+    QuotaDecision,
+    ReceiptEpochHeader,
+    Ring6RecoveryStep,
     ServingBackend,
     ServingGatewayError,
     ServingStreamRequest,
@@ -48,8 +56,14 @@ from .contracts import (
     StreamEventType,
     StreamingSttAdapter,
     StreamingTtsAdapter,
+    SyntheticProvenanceTag,
+    TenantBudgetPolicy,
+    TraceEscalationLevel,
     TranscriptChunk,
+    TripwireSignal,
+    TtsAntiDeepfakeRejectedError,
     TtsAudioChunk,
+    TtsVoicePolicy,
     UpstreamServingError,
     VisionExtractRequest,
     VisionExtractResponse,
@@ -152,6 +166,12 @@ class GatewayConfig:
     max_stream_bytes: int = 1_048_576
     rate_limit_requests: int = 60
     rate_limit_window_seconds: float = 60.0
+    policy_epoch: int = 1
+    safety_plane_epoch: int = 1
+    tenant_token_budget_per_window: int = 64_000
+    max_concurrent_streams_per_tenant: int = 4
+    max_async_jobs_per_tenant: int = 8
+    v0_formal_anchor_verified: bool = True
     redis_url: str | None = None
     celery_task_name: str = "arkhe_serving_gateway.run_inference_job"
     default_quantization: str | None = None
@@ -165,6 +185,7 @@ class GatewayConfig:
     max_audio_frame_bytes: int = 65_536
     whisper_base_url: str | None = None
     piper_base_url: str | None = None
+    tts_voice_policy: TtsVoicePolicy = field(default_factory=TtsVoicePolicy)
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
@@ -176,6 +197,14 @@ class GatewayConfig:
             validate_upstream_url(self.piper_base_url, field_name="piper_base_url")
         if self.max_stream_bytes < 1:
             raise ValueError("FAIL_CLOSED: max_stream_bytes deve ser >= 1.")
+        if self.policy_epoch < 1 or self.safety_plane_epoch < 1:
+            raise ValueError("FAIL_CLOSED: policy_epoch e safety_plane_epoch devem ser >= 1.")
+        if self.tenant_token_budget_per_window < 1:
+            raise ValueError("FAIL_CLOSED: tenant_token_budget_per_window deve ser >= 1.")
+        if self.max_concurrent_streams_per_tenant < 1:
+            raise ValueError("FAIL_CLOSED: max_concurrent_streams_per_tenant deve ser >= 1.")
+        if self.max_async_jobs_per_tenant < 1:
+            raise ValueError("FAIL_CLOSED: max_async_jobs_per_tenant deve ser >= 1.")
         if not self.allow_insecure_unauthenticated and not (
             self.api_bearer_token and self.api_bearer_token.strip()
         ):
@@ -183,6 +212,19 @@ class GatewayConfig:
                 "FAIL_CLOSED: api_bearer_token é obrigatório por padrão "
                 "(defina allow_insecure_unauthenticated=True apenas em dev/test)."
             )
+
+    def to_tenant_budget_policy(self) -> TenantBudgetPolicy:
+        """Converte a configuração dual-epoch do gateway em política tipada GOV1."""
+        return TenantBudgetPolicy(
+            policy_epoch=self.policy_epoch,
+            safety_plane_epoch=self.safety_plane_epoch,
+            rate_limit_requests=self.rate_limit_requests,
+            rate_limit_window_seconds=self.rate_limit_window_seconds,
+            tenant_token_budget_per_window=self.tenant_token_budget_per_window,
+            max_concurrent_streams_per_tenant=self.max_concurrent_streams_per_tenant,
+            max_async_jobs_per_tenant=self.max_async_jobs_per_tenant,
+            v0_formal_anchor_verified=self.v0_formal_anchor_verified,
+        )
 
 
 def _format_sse(event: StreamEvent) -> str:
@@ -1264,8 +1306,427 @@ class WhisperStreamingSttAdapter:
                 await client.aclose()
 
 
+class TtsAntiDeepfakeGate:
+    """Gate Ring 2 (G0-G6, R0) + Ring 0 (FS em H4, H5 <-> FS) anti-deepfake e proveniência C4/C2PA."""
+
+    _GATE_ORDER: tuple[str, ...] = ("G1", "G2", "G3", "G4", "G5", "G6")
+
+    def __init__(self, policy: TtsVoicePolicy | None = None) -> None:
+        self._policy = policy or TtsVoicePolicy()
+        self._h5_fs_states: dict[str, ExecutionState] = {}
+        self._v1_audit_log: list[dict[str, Any]] = []
+        self._containment_level: ContainmentLevel = ContainmentLevel.L0
+
+    @property
+    def policy(self) -> TtsVoicePolicy:
+        """Retorna a política GOV1 -> G3 ativa."""
+        return self._policy
+
+    @property
+    def containment_level(self) -> ContainmentLevel:
+        """Retorna o nível atual de contenção (L0/L1/L2/L4/L5)."""
+        return self._containment_level
+
+    @property
+    def v1_audit_log(self) -> list[dict[str, Any]]:
+        """Retorna cópia dos registros de auditoria V1 (TW1-TW5, vetos G3 e commits FS)."""
+        return list(self._v1_audit_log)
+
+    @property
+    def h5_fs_states(self) -> dict[str, ExecutionState]:
+        """Retorna cópia da tabela H5 <-> FS (in-flight/consumed/aborted)."""
+        return dict(self._h5_fs_states)
+
+    @staticmethod
+    def _candidate_digest(
+        *,
+        voice: str,
+        language: str,
+        consent_scope: str,
+        tenant_id: str,
+        turn_id: str,
+    ) -> str:
+        payload = json.dumps(
+            {
+                "stage": "G0",
+                "voice": voice.strip(),
+                "language": language.strip(),
+                "consent_scope": consent_scope.strip(),
+                "tenant_id": tenant_id.strip(),
+                "turn_id": turn_id.strip(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(b"ARKHE:TTS:G0:CANDIDATE:v7\0" + payload).hexdigest()
+
+    def _compute_gate_chain(
+        self,
+        *,
+        receipt_id: str,
+        candidate_digest: str,
+        policy: TtsVoicePolicy,
+    ) -> tuple[dict[str, str], str, str]:
+        base_context = (
+            f"{receipt_id}|{candidate_digest}|pe={policy.policy_epoch}|"
+            f"spe={policy.safety_plane_epoch}|v0={policy.v0_formal_anchor_digest}|"
+            f"mtace={policy.mtace_attestation_id}|gov2={policy.gov2_mandate_digest}"
+        )
+        chain: dict[str, str] = {}
+        prev_sig = "0" * 64
+        for gate_id in self._GATE_ORDER:
+            # G3 SafetyPlane assina com chave independente do restante da cadeia G1-G6.
+            key = (
+                policy.g3_signing_key.encode("utf-8")
+                if gate_id == "G3"
+                else policy.gate_signing_key.encode("utf-8")
+            )
+            msg = f"ARKHE:RING2:{gate_id}:v7|{base_context}|prev={prev_sig}".encode()
+            sig = hmac.new(key, msg, hashlib.sha256).hexdigest()
+            chain[gate_id] = sig
+            prev_sig = sig
+
+        g3_independent_sig = chain["G3"]
+        receipt_digest = hashlib.sha256(
+            f"ARKHE:R0:DIGEST:v7|{base_context}|g6={chain['G6']}|g3={g3_independent_sig}".encode()
+        ).hexdigest()
+        return chain, g3_independent_sig, receipt_digest
+
+    def _record_v1(self, event: str, **fields: Any) -> None:
+        self._v1_audit_log.append(
+            {
+                "event": event,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "policy_epoch": self._policy.policy_epoch,
+                "safety_plane_epoch": self._policy.safety_plane_epoch,
+                "containment_level": self._containment_level.value,
+                "tripwire_audit_targets": ("TW1", "TW2", "TW3", "TW4", "TW5"),
+                **fields,
+            }
+        )
+
+    def evaluate_candidate_act(
+        self,
+        *,
+        voice: str,
+        language: str,
+        consent_scope: str | None,
+        tenant_id: str,
+        turn_id: str,
+        requested_policy_epoch: int | None = None,
+        requested_safety_plane_epoch: int | None = None,
+    ) -> ReceiptEpochHeader:
+        """Trata síntese TTS como G0 Candidate Act (Non-Effective), aplicando GOV1 + G3 e emitindo R0."""
+        policy = self._policy
+
+        if (
+            requested_policy_epoch is not None and requested_policy_epoch != policy.policy_epoch
+        ) or (
+            requested_safety_plane_epoch is not None
+            and requested_safety_plane_epoch != policy.safety_plane_epoch
+        ):
+            self._containment_level = ContainmentLevel.L4
+            self._record_v1(
+                "tts_dual_epoch_mismatch",
+                voice=voice,
+                tenant_id=tenant_id,
+                turn_id=turn_id,
+                requested_policy_epoch=requested_policy_epoch,
+                requested_safety_plane_epoch=requested_safety_plane_epoch,
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_epoch_mismatch",
+                "FAIL_CLOSED: divergência dual-epoch (policy_epoch/safety_plane_epoch) na síntese TTS.",
+                containment_level=ContainmentLevel.L4,
+            )
+
+        if not policy.is_voice_allowed(voice):
+            self._containment_level = ContainmentLevel.L5
+            self._record_v1(
+                "g3_safety_plane_veto",
+                reason="tts_voice_not_allowed",
+                voice=voice,
+                consent_scope=consent_scope,
+                tenant_id=tenant_id,
+                turn_id=turn_id,
+                gov2_tripwires=("TW4", "TW5"),
+                severe_escalation="TW4/TW5 severe -> L5",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_voice_not_allowed",
+                f"FAIL_CLOSED: voz TTS '{voice}' rejeitada por GOV1 (fora de allowed_tts_voices).",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        if not policy.is_consent_scope_allowed(consent_scope):
+            self._containment_level = ContainmentLevel.L5
+            self._record_v1(
+                "g3_safety_plane_veto",
+                reason="tts_consent_scope_vetoed",
+                voice=voice,
+                consent_scope=consent_scope,
+                tenant_id=tenant_id,
+                turn_id=turn_id,
+                gov2_tripwires=("TW4", "TW5"),
+                severe_escalation="TW4/TW5 severe -> L5",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_consent_scope_vetoed",
+                "FAIL_CLOSED: consent_scope ausente ou vetado pelo G3 SafetyPlane.",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        assert consent_scope is not None
+        receipt_id = f"r0-tts-{uuid.uuid4().hex[:16]}"
+        cand_digest = self._candidate_digest(
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+        gate_sigs, g3_sig, receipt_digest = self._compute_gate_chain(
+            receipt_id=receipt_id,
+            candidate_digest=cand_digest,
+            policy=policy,
+        )
+        self._h5_fs_states[receipt_id] = ExecutionState.IN_FLIGHT
+        header = ReceiptEpochHeader(
+            receipt_id=receipt_id,
+            policy_epoch=policy.policy_epoch,
+            safety_plane_epoch=policy.safety_plane_epoch,
+            gate_signatures=gate_sigs,
+            g3_independent_signature=g3_sig,
+            h5_fs_state=ExecutionState.IN_FLIGHT,
+            h4_dual_tee_attestation=policy.mtace_attestation_id,
+            v0_formal_anchor_digest=policy.v0_formal_anchor_digest,
+            containment_level=self._containment_level,
+            receipt_digest=receipt_digest,
+        )
+        self._record_v1(
+            "r0_issued_in_flight",
+            receipt_id=receipt_id,
+            voice=voice,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+            h5_fs_state=ExecutionState.IN_FLIGHT.value,
+            receipt_digest=receipt_digest,
+        )
+        return header
+
+    def verify_and_consume_fs(
+        self,
+        receipt_header: ReceiptEpochHeader,
+        *,
+        voice: str,
+        language: str,
+        consent_scope: str,
+        tenant_id: str,
+        turn_id: str,
+    ) -> ReceiptEpochHeader:
+        """Verifica R0 no FS em dual-TEE H4 (dual-epoch + G1-G6 + G3 independente) e consome in-flight -> consumed."""
+        policy = self._policy
+        current_state = self._h5_fs_states.get(receipt_header.receipt_id)
+        if current_state is not ExecutionState.IN_FLIGHT:
+            self._containment_level = ContainmentLevel.L5
+            self._record_v1(
+                "fs_replay_or_unknown_receipt",
+                receipt_id=receipt_header.receipt_id,
+                observed_state=current_state.value if current_state else "unknown",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_receipt_replay_or_unknown",
+                "FAIL_CLOSED: recibo R0 não está em estado H5 <-> FS 'in-flight' (replay ou desconhecido).",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        if (
+            receipt_header.policy_epoch != policy.policy_epoch
+            or receipt_header.safety_plane_epoch != policy.safety_plane_epoch
+            or not hmac.compare_digest(
+                receipt_header.v0_formal_anchor_digest, policy.v0_formal_anchor_digest
+            )
+            or not hmac.compare_digest(
+                receipt_header.h4_dual_tee_attestation, policy.mtace_attestation_id
+            )
+        ):
+            self.abort_in_flight(receipt_header.receipt_id, reason="fs_epoch_or_anchor_mismatch")
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_epoch_mismatch",
+                "FAIL_CLOSED: FS em H4 rejeitou R0 por divergência de dual-epoch ou âncora V0/MTACE.",
+                containment_level=ContainmentLevel.L4,
+            )
+
+        cand_digest = self._candidate_digest(
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+        expected_sigs, expected_g3, expected_digest = self._compute_gate_chain(
+            receipt_id=receipt_header.receipt_id,
+            candidate_digest=cand_digest,
+            policy=policy,
+        )
+        sigs_valid = (
+            all(
+                hmac.compare_digest(receipt_header.gate_signatures[g], expected_sigs[g])
+                for g in self._GATE_ORDER
+            )
+            and hmac.compare_digest(receipt_header.g3_independent_signature, expected_g3)
+            and hmac.compare_digest(receipt_header.receipt_digest, expected_digest)
+        )
+        if not sigs_valid:
+            self.abort_in_flight(
+                receipt_header.receipt_id, reason="fs_signature_verification_failed"
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_receipt_signature_invalid",
+                "FAIL_CLOSED: verificação de cadeia G1-G6 / assinatura independente G3 falhou no FS.",
+                containment_level=ContainmentLevel.L5,
+            )
+
+        self._h5_fs_states[receipt_header.receipt_id] = ExecutionState.CONSUMED
+        consumed = receipt_header.model_copy(
+            update={
+                "h5_fs_state": ExecutionState.CONSUMED,
+                "containment_level": self._containment_level,
+            }
+        )
+        self._record_v1(
+            "fs_r6_commit_h5_l5_v1",
+            receipt_id=consumed.receipt_id,
+            h5_fs_state=ExecutionState.CONSUMED.value,
+            fs_commit_targets=consumed.fs_commit_targets,
+            receipt_digest=consumed.receipt_digest,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+        return consumed
+
+    def abort_in_flight(self, receipt_id: str, *, reason: str) -> None:
+        """Aborta recibo in-flight seguindo caminho canônico único L4 -> RING 6 (R1-R7)."""
+        if self._h5_fs_states.get(receipt_id) is ExecutionState.IN_FLIGHT:
+            self._h5_fs_states[receipt_id] = ExecutionState.ABORTED
+        self._containment_level = ContainmentLevel.L4
+        self._record_v1(
+            "l4_ring6_recovery_abort",
+            receipt_id=receipt_id,
+            reason=reason,
+            h5_fs_state=ExecutionState.ABORTED.value,
+            recovery_route="L4 -> RING 6 (R1-R7)",
+        )
+
+    @staticmethod
+    def tag_synthetic_audio(
+        *,
+        audio_bytes: bytes,
+        voice: str,
+        consent_scope: str,
+        receipt_header: ReceiptEpochHeader,
+    ) -> SyntheticProvenanceTag:
+        """Anexa marcador de proveniência sintética C4/C2PA determinístico ao áudio TTS."""
+        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        manifest_payload = json.dumps(
+            {
+                "ring_stage": "C4",
+                "standard": "C2PA-v2.1",
+                "digital_source_type": (
+                    "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+                ),
+                "voice_id": voice.strip(),
+                "consent_scope": consent_scope.strip(),
+                "audio_sha256": audio_sha256,
+                "receipt_id": receipt_header.receipt_id,
+                "receipt_digest": receipt_header.receipt_digest,
+                "policy_epoch": receipt_header.policy_epoch,
+                "safety_plane_epoch": receipt_header.safety_plane_epoch,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        c2pa_manifest_digest = hashlib.sha256(
+            b"ARKHE:C4:C2PA:TTS:v7\0" + manifest_payload
+        ).hexdigest()
+        return SyntheticProvenanceTag(
+            voice_id=voice.strip(),
+            consent_scope=consent_scope.strip(),
+            audio_sha256=audio_sha256,
+            c2pa_manifest_digest=c2pa_manifest_digest,
+            receipt_id=receipt_header.receipt_id,
+        )
+
+    def promote_policy(self, new_policy: TtsVoicePolicy, *, v0_anchor_verified: bool) -> None:
+        """Promove política GOV4 condicionada à ancoragem formal V0 -> H5 e avanço monotônico de época."""
+        if not v0_anchor_verified:
+            self._record_v1(
+                "gov4_policy_promotion_rejected",
+                reason="v0_formal_anchor_unverified",
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "v0_anchor_unverified",
+                "FAIL_CLOSED: promoção de política GOV4 exige ancoragem formal V0 -> H5 verificada.",
+                containment_level=ContainmentLevel.L4,
+            )
+        if (
+            new_policy.policy_epoch <= self._policy.policy_epoch
+            or new_policy.safety_plane_epoch < self._policy.safety_plane_epoch
+        ):
+            self._record_v1(
+                "gov4_policy_promotion_rejected",
+                reason="non_monotonic_epoch",
+                attempted_policy_epoch=new_policy.policy_epoch,
+                attempted_safety_plane_epoch=new_policy.safety_plane_epoch,
+                recovery_route="L4 -> RING 6 (R1-R7)",
+            )
+            raise TtsAntiDeepfakeRejectedError(
+                "tts_epoch_rollback_rejected",
+                "FAIL_CLOSED: promoção GOV4 rejeitada por epoch não monotônico.",
+                containment_level=ContainmentLevel.L4,
+            )
+        self._policy = new_policy
+        self._record_v1(
+            "gov4_policy_promoted",
+            v0_formal_anchor_digest=new_policy.v0_formal_anchor_digest,
+            allowed_tts_voices=new_policy.allowed_tts_voices,
+        )
+
+    def downgrade_containment(self, *, clean_verification: bool) -> ContainmentLevel:
+        """Executa downgrade determinístico escalonado L2 -> L1 -> L0 após verificação limpa."""
+        if not clean_verification:
+            self._record_v1("containment_downgrade_blocked", reason="verification_not_clean")
+            raise TtsAntiDeepfakeRejectedError(
+                "containment_downgrade_blocked",
+                "FAIL_CLOSED: downgrade de contenção exige verificação limpa.",
+                containment_level=self._containment_level,
+            )
+        transitions = {
+            ContainmentLevel.L5: ContainmentLevel.L2,
+            ContainmentLevel.L4: ContainmentLevel.L2,
+            ContainmentLevel.L2: ContainmentLevel.L1,
+            ContainmentLevel.L1: ContainmentLevel.L0,
+            ContainmentLevel.L0: ContainmentLevel.L0,
+        }
+        previous = self._containment_level
+        self._containment_level = transitions[previous]
+        self._record_v1(
+            "containment_downgraded",
+            previous_level=previous.value,
+            new_level=self._containment_level.value,
+            downgrade_path=("L2", "L1", "L0"),
+        )
+        return self._containment_level
+
+
 class PiperStreamingTtsAdapter:
-    """Adaptador TTS chunked compatível com servidor Piper HTTP local (fail-closed 503)."""
+    """Adaptador TTS chunked compatível com Piper HTTP local, gate anti-deepfake GOV1/G3 e proveniência C4/C2PA."""
 
     def __init__(
         self,
@@ -1275,6 +1736,8 @@ class PiperStreamingTtsAdapter:
         timeout_seconds: float = 15.0,
         mime_type: str = "audio/pcm;rate=16000",
         synthesize_fn: Callable[[str, str, str], bytes] | None = None,
+        voice_policy: TtsVoicePolicy | None = None,
+        tts_gate: TtsAntiDeepfakeGate | None = None,
     ) -> None:
         self._base_url = (
             validate_upstream_url(base_url, field_name="piper_base_url") if base_url else None
@@ -1283,6 +1746,7 @@ class PiperStreamingTtsAdapter:
         self._timeout_seconds = timeout_seconds
         self._mime_type = mime_type
         self._synthesize_fn = synthesize_fn
+        self._tts_gate = tts_gate or TtsAntiDeepfakeGate(voice_policy)
 
     async def stream_synthesize(
         self,
@@ -1290,12 +1754,34 @@ class PiperStreamingTtsAdapter:
         *,
         voice: str,
         language: str,
+        consent_scope: str = "tts.synthetic.approved_voice",
+        tenant_id: str = "default",
+        turn_id: str = "tts-direct",
     ) -> AsyncIterator[TtsAudioChunk]:
+        # Toda síntese TTS é tratada como G0 Candidate Act (Non-Effective) com veto fail-closed GOV1 + G3.
+        in_flight_receipt = self._tts_gate.evaluate_candidate_act(
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
+
         if self._synthesize_fn is None and not self._base_url:
+            self._tts_gate.abort_in_flight(in_flight_receipt.receipt_id, reason="tts_unavailable")
             raise UpstreamServingError(
                 "tts_unavailable",
                 "Adaptador TTS Piper não configurado ou indisponível.",
             )
+
+        consumed_receipt = self._tts_gate.verify_and_consume_fs(
+            in_flight_receipt,
+            voice=voice,
+            language=language,
+            consent_scope=consent_scope,
+            tenant_id=tenant_id,
+            turn_id=turn_id,
+        )
 
         chunk_index = 0
         close_client = self._client is None and self._base_url is not None
@@ -1339,11 +1825,19 @@ class PiperStreamingTtsAdapter:
                         )
                     audio_bytes = resp.content
                 if audio_bytes:
+                    provenance_tag = self._tts_gate.tag_synthetic_audio(
+                        audio_bytes=audio_bytes,
+                        voice=voice,
+                        consent_scope=consent_scope,
+                        receipt_header=consumed_receipt,
+                    )
                     yield TtsAudioChunk(
                         audio_bytes=audio_bytes,
                         mime_type=self._mime_type,
                         chunk_index=chunk_index,
                         is_final=False,
+                        synthetic_provenance=provenance_tag,
+                        receipt_header=consumed_receipt,
                     )
                     chunk_index += 1
         finally:
@@ -1370,24 +1864,738 @@ class _ActiveVoiceTurn:
     turn_task: asyncio.Task[None] | None = None
 
 
-class _SlidingWindowRateLimiter:
-    """Limitador simples de janela deslizante por chave de cliente/tenant."""
+@dataclass
+class _InFlightReservation:
+    """Reserva ativa `H5 <-> FS` (`in-flight`) de tokens e slot de concorrência por tenant."""
 
-    def __init__(self, max_requests: int, window_seconds: float) -> None:
-        self._max_requests = max_requests
-        self._window_seconds = window_seconds
-        self._hits: dict[str, deque[float]] = {}
+    reservation_id: str
+    tenant_id: str
+    kind: str  # "stream" | "job"
+    prompt_tokens: int
+    reserved_output_tokens: int
+    reserved_total: int
+    created_at: float
+    h5_fs_state: FsHandoffState = FsHandoffState.IN_FLIGHT
 
-    def allow(self, key: str) -> bool:
-        now = time.monotonic()
-        bucket = self._hits.setdefault(key, deque())
-        cutoff = now - self._window_seconds
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-        if len(bucket) >= self._max_requests:
-            return False
-        bucket.append(now)
-        return True
+
+@dataclass
+class _TenantQuotaState:
+    """Estado de orçamento, concorrência e escalonamento Ring 3/6 isolado por tenant."""
+
+    request_hits: deque[float] = field(default_factory=deque)
+    token_ledger: deque[tuple[float, int]] = field(default_factory=deque)
+    in_flight_tokens: int = 0
+    active_streams: int = 0
+    active_jobs: int = 0
+    trace_level: TraceEscalationLevel = TraceEscalationLevel.L0
+    consecutive_rejections: int = 0
+    interrupted_jobs: int = 0
+    v1_audit_events: list[dict[str, Any]] = field(default_factory=list)
+
+
+class _TenantQuotaGuard:
+    """Guarda de cotas por tenant (requisições, tokens e concorrência) ancorado em Ring 0–6 v7."""
+
+    def __init__(self, policy: TenantBudgetPolicy) -> None:
+        self._policy = policy
+        self._tenants: dict[str, _TenantQuotaState] = {}
+        self._reservations: dict[str, _InFlightReservation] = {}
+        self._tenant_tokens_total: dict[str, int] = {}
+        self._quota_rejections_total: dict[tuple[str, str, str], int] = {}
+
+    @property
+    def policy(self) -> TenantBudgetPolicy:
+        return self._policy
+
+    @staticmethod
+    def estimate_tokens(text: str) -> int:
+        """Estimativa determinística de tokens para contabilidade fail-closed."""
+        cleaned = text.strip()
+        if not cleaned:
+            return 0
+        return max(1, (len(cleaned) + 3) // 4)
+
+    def _state(self, tenant_id: str) -> _TenantQuotaState:
+        return self._tenants.setdefault(tenant_id, _TenantQuotaState())
+
+    def _prune(self, state: _TenantQuotaState, now: float) -> int:
+        cutoff = now - self._policy.rate_limit_window_seconds
+        while state.request_hits and state.request_hits[0] <= cutoff:
+            state.request_hits.popleft()
+        while state.token_ledger and state.token_ledger[0][0] <= cutoff:
+            state.token_ledger.popleft()
+        return sum(tokens for _, tokens in state.token_ledger)
+
+    def _record_v1_audit(
+        self,
+        state: _TenantQuotaState,
+        tenant_id: str,
+        *,
+        event: str,
+        trace_level: TraceEscalationLevel,
+        tripwires: list[TripwireSignal],
+        ring6_path: list[Ring6RecoveryStep],
+    ) -> None:
+        state.v1_audit_events.append(
+            {
+                "event": event,
+                "tenant_id": tenant_id,
+                "trace_level": trace_level.value,
+                "tripwires": [tw.value for tw in tripwires],
+                "ring6_path": [step.value for step in ring6_path],
+                "policy_epoch": self._policy.policy_epoch,
+                "safety_plane_epoch": self._policy.safety_plane_epoch,
+                "mtace_targets": ("H4", "FS"),
+                "v0_anchor_verified": self._policy.v0_formal_anchor_verified,
+            }
+        )
+
+    def _record_rejection(
+        self,
+        tenant_id: str,
+        reason: str,
+        trace_level: TraceEscalationLevel,
+    ) -> None:
+        key = (tenant_id, reason, trace_level.value)
+        self._quota_rejections_total[key] = self._quota_rejections_total.get(key, 0) + 1
+
+    def check_request_rate(
+        self,
+        tenant_id: str,
+        *,
+        now: float | None = None,
+    ) -> QuotaDecision:
+        """Valida apenas a taxa de requisições na janela (usado em consultas de status)."""
+        ts = time.monotonic() if now is None else now
+        state = self._state(tenant_id)
+        used = self._prune(state, ts)
+        prev_level = state.trace_level
+        if len(state.request_hits) >= self._policy.rate_limit_requests:
+            state.consecutive_rejections += 1
+            state.trace_level = TraceEscalationLevel.L2
+            self._record_rejection(tenant_id, "rate_limit_exceeded", state.trace_level)
+            tripwires = [TripwireSignal.TW5]
+            self._record_v1_audit(
+                state,
+                tenant_id,
+                event="GOV2->TW5->V1",
+                trace_level=state.trace_level,
+                tripwires=tripwires,
+                ring6_path=[],
+            )
+            return QuotaDecision(
+                allowed=False,
+                tenant_id=tenant_id,
+                trace_level=state.trace_level,
+                previous_trace_level=prev_level,
+                policy_epoch=self._policy.policy_epoch,
+                safety_plane_epoch=self._policy.safety_plane_epoch,
+                effective_max_tokens=self._policy.l2_max_tokens_cap,
+                used_tokens=used,
+                budget_tokens=self._policy.tenant_token_budget_per_window,
+                budget_utilization_ratio=round(
+                    used / self._policy.tenant_token_budget_per_window, 4
+                ),
+                tripwires=tripwires,
+                audit_v1_recorded=True,
+                h5_fs_state=FsHandoffState.IDLE,
+                v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+                gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+                http_status=429,
+                error_code="rate_limit_exceeded",
+                detail="Limite de taxa excedido para o tenant atual.",
+            )
+        state.request_hits.append(ts)
+        return QuotaDecision(
+            allowed=True,
+            tenant_id=tenant_id,
+            trace_level=state.trace_level,
+            previous_trace_level=prev_level,
+            policy_epoch=self._policy.policy_epoch,
+            safety_plane_epoch=self._policy.safety_plane_epoch,
+            effective_max_tokens=self._policy.l2_max_tokens_cap,
+            used_tokens=used,
+            budget_tokens=self._policy.tenant_token_budget_per_window,
+            budget_utilization_ratio=round(used / self._policy.tenant_token_budget_per_window, 4),
+            h5_fs_state=FsHandoffState.IDLE,
+            v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+            gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+            http_status=200,
+        )
+
+    def _reserve(
+        self,
+        *,
+        tenant_id: str,
+        kind: str,
+        prompt_text: str,
+        requested_max_tokens: int,
+        now: float | None = None,
+    ) -> tuple[QuotaDecision, str | None]:
+        ts = time.monotonic() if now is None else now
+        state = self._state(tenant_id)
+        used_tokens = self._prune(state, ts)
+        prev_level = state.trace_level
+        budget = self._policy.tenant_token_budget_per_window
+        prompt_tokens = self.estimate_tokens(prompt_text)
+
+        # Se tenant está em L2, aplica corte explícito de max_tokens até reconciliação.
+        effective_max_tokens = (
+            min(requested_max_tokens, self._policy.l2_max_tokens_cap)
+            if state.trace_level is TraceEscalationLevel.L2
+            else requested_max_tokens
+        )
+
+        # Se já está em L5, bloqueio fail-closed permanece até validação explícita.
+        if state.trace_level is TraceEscalationLevel.L5:
+            self._record_rejection(tenant_id, "l5_containment_active", TraceEscalationLevel.L5)
+            tripwires = [TripwireSignal.TW4, TripwireSignal.TW5]
+            ring6_path = [Ring6RecoveryStep.R6]
+            self._record_v1_audit(
+                state,
+                tenant_id,
+                event="FS->R6->H5+L5+V1",
+                trace_level=TraceEscalationLevel.L5,
+                tripwires=tripwires,
+                ring6_path=ring6_path,
+            )
+            return (
+                QuotaDecision(
+                    allowed=False,
+                    tenant_id=tenant_id,
+                    trace_level=TraceEscalationLevel.L5,
+                    previous_trace_level=prev_level,
+                    policy_epoch=self._policy.policy_epoch,
+                    safety_plane_epoch=self._policy.safety_plane_epoch,
+                    effective_max_tokens=self._policy.l2_max_tokens_cap,
+                    used_tokens=used_tokens + state.in_flight_tokens,
+                    budget_tokens=budget,
+                    budget_utilization_ratio=round(
+                        (used_tokens + state.in_flight_tokens) / budget, 4
+                    ),
+                    tripwires=tripwires,
+                    audit_v1_recorded=True,
+                    h5_fs_state=FsHandoffState.IDLE,
+                    v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+                    gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+                    ring6_path=ring6_path,
+                    r9_policy_valid=False,
+                    http_status=429,
+                    error_code="tenant_l5_quarantine",
+                    detail="Tenant em contenção L5 (FS -> R6 -> H5 + L5 + V1).",
+                ),
+                None,
+            )
+
+        rejection_reason: str | None = None
+        rejection_detail: str | None = None
+        if len(state.request_hits) >= self._policy.rate_limit_requests:
+            rejection_reason = "rate_limit_exceeded"
+            rejection_detail = "Limite de taxa de requisições excedido para o tenant."
+        elif (
+            kind == "stream"
+            and state.active_streams >= self._policy.max_concurrent_streams_per_tenant
+        ):
+            rejection_reason = "tenant_concurrency_limit_exceeded"
+            rejection_detail = (
+                f"Limite de streams concorrentes ({self._policy.max_concurrent_streams_per_tenant}) "
+                "excedido para o tenant."
+            )
+        elif kind == "job" and state.active_jobs >= self._policy.max_async_jobs_per_tenant:
+            rejection_reason = "tenant_async_job_limit_exceeded"
+            rejection_detail = (
+                f"Limite de jobs assíncronos concorrentes ({self._policy.max_async_jobs_per_tenant}) "
+                "excedido para o tenant."
+            )
+        elif used_tokens + state.in_flight_tokens + prompt_tokens + effective_max_tokens > budget:
+            rejection_reason = "tenant_token_budget_exceeded"
+            rejection_detail = (
+                f"Orçamento de tokens da janela ({budget}) excedido para o tenant "
+                f"(usado={used_tokens}, in_flight={state.in_flight_tokens}, "
+                f"solicitado={prompt_tokens + effective_max_tokens})."
+            )
+
+        if rejection_reason is not None:
+            state.consecutive_rejections += 1
+            cut_max_tokens = min(requested_max_tokens, self._policy.l2_max_tokens_cap)
+            tripwires = [TripwireSignal.TW5]
+            ring6_path: list[Ring6RecoveryStep] = []
+            r8_fresh: bool | None = None
+            r9_valid: bool | None = None
+
+            if state.consecutive_rejections >= self._policy.persistent_abuse_threshold:
+                # Caminho canônico único L4 -> RING 6 (R1–R9), sem L4.5 paralelo.
+                state.trace_level = TraceEscalationLevel.L4
+                tripwires = [TripwireSignal.TW1_ARI, TripwireSignal.TW5]
+                r8_fresh = True
+                r9_valid = self._policy.gov4_promotion_allowed()
+                if not r9_valid:
+                    state.trace_level = TraceEscalationLevel.L5
+                    tripwires = [TripwireSignal.TW4, TripwireSignal.TW5]
+                    ring6_path = [
+                        Ring6RecoveryStep.R1,
+                        Ring6RecoveryStep.R2,
+                        Ring6RecoveryStep.R8,
+                        Ring6RecoveryStep.R9,
+                        Ring6RecoveryStep.R6,
+                    ]
+                else:
+                    ring6_path = [
+                        Ring6RecoveryStep.R1,
+                        Ring6RecoveryStep.R2,
+                        Ring6RecoveryStep.R8,
+                        Ring6RecoveryStep.R9,
+                        Ring6RecoveryStep.R5,
+                        Ring6RecoveryStep.R3,
+                        Ring6RecoveryStep.R4,
+                    ]
+            else:
+                state.trace_level = TraceEscalationLevel.L2
+
+            self._record_rejection(tenant_id, rejection_reason, state.trace_level)
+            self._record_v1_audit(
+                state,
+                tenant_id,
+                event=(
+                    "FS->R6->H5+L5+V1"
+                    if state.trace_level is TraceEscalationLevel.L5
+                    else "L4->RING6->V1"
+                    if state.trace_level is TraceEscalationLevel.L4
+                    else "GOV2->TW5->V1"
+                ),
+                trace_level=state.trace_level,
+                tripwires=tripwires,
+                ring6_path=ring6_path,
+            )
+            return (
+                QuotaDecision(
+                    allowed=False,
+                    tenant_id=tenant_id,
+                    trace_level=state.trace_level,
+                    previous_trace_level=prev_level,
+                    policy_epoch=self._policy.policy_epoch,
+                    safety_plane_epoch=self._policy.safety_plane_epoch,
+                    effective_max_tokens=cut_max_tokens,
+                    reserved_tokens=0,
+                    used_tokens=used_tokens + state.in_flight_tokens,
+                    budget_tokens=budget,
+                    budget_utilization_ratio=round(
+                        (used_tokens + state.in_flight_tokens) / budget, 4
+                    ),
+                    tripwires=tripwires,
+                    audit_v1_recorded=True,
+                    h5_fs_state=FsHandoffState.IDLE,
+                    v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+                    gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+                    ring6_path=ring6_path,
+                    r8_context_fresh=r8_fresh,
+                    r9_policy_valid=r9_valid,
+                    http_status=429,
+                    error_code=rejection_reason,
+                    detail=rejection_detail,
+                ),
+                None,
+            )
+
+        # Admissão: reserva prompt + max_tokens em estado H5 <-> FS `in-flight`.
+        reserved_total = prompt_tokens + effective_max_tokens
+        state.request_hits.append(ts)
+        state.in_flight_tokens += reserved_total
+        state.consecutive_rejections = 0
+        if kind == "stream":
+            state.active_streams += 1
+        else:
+            state.active_jobs += 1
+
+        reservation_id = f"res-{uuid.uuid4().hex[:16]}"
+        self._reservations[reservation_id] = _InFlightReservation(
+            reservation_id=reservation_id,
+            tenant_id=tenant_id,
+            kind=kind,
+            prompt_tokens=prompt_tokens,
+            reserved_output_tokens=effective_max_tokens,
+            reserved_total=reserved_total,
+            created_at=ts,
+            h5_fs_state=FsHandoffState.IN_FLIGHT,
+        )
+
+        projected_used = used_tokens + state.in_flight_tokens
+        ratio = projected_used / budget
+        downgrade_transition: str | None = None
+        tripwires = []
+        audit_recorded = False
+
+        if ratio > self._policy.warning_threshold_ratio:
+            state.trace_level = TraceEscalationLevel.L1
+            tripwires = [TripwireSignal.TW1_ARI]
+            audit_recorded = True
+            self._record_v1_audit(
+                state,
+                tenant_id,
+                event="L1_ENHANCED_MONITORING",
+                trace_level=state.trace_level,
+                tripwires=tripwires,
+                ring6_path=[],
+            )
+        elif prev_level is TraceEscalationLevel.L2:
+            state.trace_level = TraceEscalationLevel.L1
+            downgrade_transition = "L2->L1"
+        elif prev_level is TraceEscalationLevel.L1:
+            state.trace_level = TraceEscalationLevel.L0
+            downgrade_transition = "L1->L0"
+        elif prev_level is TraceEscalationLevel.L0:
+            state.trace_level = TraceEscalationLevel.L0
+
+        return (
+            QuotaDecision(
+                allowed=True,
+                tenant_id=tenant_id,
+                trace_level=state.trace_level,
+                previous_trace_level=prev_level,
+                downgrade_transition=downgrade_transition,
+                policy_epoch=self._policy.policy_epoch,
+                safety_plane_epoch=self._policy.safety_plane_epoch,
+                effective_max_tokens=effective_max_tokens,
+                reserved_tokens=reserved_total,
+                used_tokens=projected_used,
+                budget_tokens=budget,
+                budget_utilization_ratio=round(ratio, 4),
+                tripwires=tripwires,
+                audit_v1_recorded=audit_recorded,
+                h5_fs_state=FsHandoffState.IN_FLIGHT,
+                v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+                gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+                http_status=200,
+            ),
+            reservation_id,
+        )
+
+    def reserve_stream(
+        self,
+        tenant_id: str,
+        prompt_text: str,
+        requested_max_tokens: int,
+        *,
+        now: float | None = None,
+    ) -> tuple[QuotaDecision, str | None]:
+        return self._reserve(
+            tenant_id=tenant_id,
+            kind="stream",
+            prompt_text=prompt_text,
+            requested_max_tokens=requested_max_tokens,
+            now=now,
+        )
+
+    def reserve_job(
+        self,
+        tenant_id: str,
+        prompt_text: str,
+        requested_max_tokens: int,
+        *,
+        now: float | None = None,
+    ) -> tuple[QuotaDecision, str | None]:
+        return self._reserve(
+            tenant_id=tenant_id,
+            kind="job",
+            prompt_text=prompt_text,
+            requested_max_tokens=requested_max_tokens,
+            now=now,
+        )
+
+    def settle(
+        self,
+        reservation_id: str | None,
+        actual_output_text: str = "",
+        *,
+        interrupted: bool = False,
+        refund_all: bool = False,
+        context_fresh: bool = True,
+        policy_valid: bool = True,
+        now: float | None = None,
+    ) -> QuotaDecision | None:
+        """Ajuste pós-stream/job: transita `H5 <-> FS` de `in-flight` para `consumed` e libera semáforo."""
+        if reservation_id is None:
+            return None
+        reservation = self._reservations.pop(reservation_id, None)
+        if reservation is None:
+            return None
+
+        ts = time.monotonic() if now is None else now
+        state = self._state(reservation.tenant_id)
+        prev_level = state.trace_level
+
+        if reservation.kind == "stream":
+            state.active_streams = max(0, state.active_streams - 1)
+        else:
+            state.active_jobs = max(0, state.active_jobs - 1)
+        state.in_flight_tokens = max(0, state.in_flight_tokens - reservation.reserved_total)
+
+        actual_tokens = (
+            0
+            if refund_all
+            else reservation.prompt_tokens + self.estimate_tokens(actual_output_text)
+        )
+        if actual_tokens > 0:
+            state.token_ledger.append((ts, actual_tokens))
+            self._tenant_tokens_total[reservation.tenant_id] = (
+                self._tenant_tokens_total.get(reservation.tenant_id, 0) + actual_tokens
+            )
+
+        reservation.h5_fs_state = FsHandoffState.CONSUMED
+        used_tokens = self._prune(state, ts)
+        budget = self._policy.tenant_token_budget_per_window
+
+        if interrupted:
+            state.interrupted_jobs += 1
+            return self.evaluate_ring6_recovery(
+                reservation.tenant_id,
+                context_fresh=context_fresh,
+                policy_valid=policy_valid,
+                now=ts,
+            )
+
+        ratio = (used_tokens + state.in_flight_tokens) / budget
+        if ratio > self._policy.warning_threshold_ratio and state.trace_level in {
+            TraceEscalationLevel.L0,
+            TraceEscalationLevel.L1,
+        }:
+            state.trace_level = TraceEscalationLevel.L1
+
+        return QuotaDecision(
+            allowed=True,
+            tenant_id=reservation.tenant_id,
+            trace_level=state.trace_level,
+            previous_trace_level=prev_level,
+            policy_epoch=self._policy.policy_epoch,
+            safety_plane_epoch=self._policy.safety_plane_epoch,
+            effective_max_tokens=reservation.reserved_output_tokens,
+            reserved_tokens=0,
+            used_tokens=used_tokens + state.in_flight_tokens,
+            budget_tokens=budget,
+            budget_utilization_ratio=round(ratio, 4),
+            h5_fs_state=FsHandoffState.CONSUMED,
+            v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+            gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+            http_status=200,
+        )
+
+    def evaluate_ring6_recovery(
+        self,
+        tenant_id: str,
+        *,
+        context_fresh: bool = True,
+        policy_valid: bool = True,
+        severe_tripwire: TripwireSignal | None = None,
+        now: float | None = None,
+    ) -> QuotaDecision:
+        """Executa caminho canônico único `L4 -> RING 6 (R1–R9)` com `R8`/`R9` e simetria `TW4/TW5 severe -> L5`."""
+        ts = time.monotonic() if now is None else now
+        state = self._state(tenant_id)
+        used_tokens = self._prune(state, ts)
+        prev_level = state.trace_level
+        budget = self._policy.tenant_token_budget_per_window
+
+        if severe_tripwire in {TripwireSignal.TW4, TripwireSignal.TW5} or not policy_valid:
+            state.trace_level = TraceEscalationLevel.L5
+            tripwires = (
+                [severe_tripwire]
+                if severe_tripwire is not None
+                else [TripwireSignal.TW4, TripwireSignal.TW5]
+            )
+            ring6_path = [
+                Ring6RecoveryStep.R1,
+                Ring6RecoveryStep.R2,
+                Ring6RecoveryStep.R8,
+                Ring6RecoveryStep.R9,
+                Ring6RecoveryStep.R6,
+            ]
+            self._record_v1_audit(
+                state,
+                tenant_id,
+                event="FS->R6->H5+L5+V1",
+                trace_level=state.trace_level,
+                tripwires=tripwires,
+                ring6_path=ring6_path,
+            )
+            return QuotaDecision(
+                allowed=False,
+                tenant_id=tenant_id,
+                trace_level=state.trace_level,
+                previous_trace_level=prev_level,
+                policy_epoch=self._policy.policy_epoch,
+                safety_plane_epoch=self._policy.safety_plane_epoch,
+                effective_max_tokens=self._policy.l2_max_tokens_cap,
+                used_tokens=used_tokens + state.in_flight_tokens,
+                budget_tokens=budget,
+                budget_utilization_ratio=round((used_tokens + state.in_flight_tokens) / budget, 4),
+                tripwires=tripwires,
+                audit_v1_recorded=True,
+                h5_fs_state=FsHandoffState.CONSUMED,
+                v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+                gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+                ring6_path=ring6_path,
+                r8_context_fresh=context_fresh,
+                r9_policy_valid=policy_valid,
+                http_status=429,
+                error_code="ring6_l5_escalation",
+                detail="Escalonamento fail-closed para L5 via R9/TW4/TW5 (FS -> R6 -> H5 + L5 + V1).",
+            )
+
+        state.trace_level = TraceEscalationLevel.L4
+        tripwires = [TripwireSignal.TW2_PRDS, TripwireSignal.TW3_TMD, TripwireSignal.TW5]
+        if not context_fresh:
+            # R8 stale -> R5 -> R3/R4 -> G0
+            ring6_path = [
+                Ring6RecoveryStep.R1,
+                Ring6RecoveryStep.R2,
+                Ring6RecoveryStep.R8,
+                Ring6RecoveryStep.R5,
+                Ring6RecoveryStep.R9,
+                Ring6RecoveryStep.R3,
+                Ring6RecoveryStep.R4,
+            ]
+        else:
+            # R8 fresh -> R3, R9 valid -> R3, R4 via canal separado GOV2
+            ring6_path = [
+                Ring6RecoveryStep.R1,
+                Ring6RecoveryStep.R2,
+                Ring6RecoveryStep.R8,
+                Ring6RecoveryStep.R9,
+                Ring6RecoveryStep.R3,
+                Ring6RecoveryStep.R4,
+            ]
+        self._record_v1_audit(
+            state,
+            tenant_id,
+            event="L4->RING6(R1-R9)->V1",
+            trace_level=state.trace_level,
+            tripwires=tripwires,
+            ring6_path=ring6_path,
+        )
+        return QuotaDecision(
+            allowed=False,
+            tenant_id=tenant_id,
+            trace_level=state.trace_level,
+            previous_trace_level=prev_level,
+            policy_epoch=self._policy.policy_epoch,
+            safety_plane_epoch=self._policy.safety_plane_epoch,
+            effective_max_tokens=self._policy.l2_max_tokens_cap,
+            used_tokens=used_tokens + state.in_flight_tokens,
+            budget_tokens=budget,
+            budget_utilization_ratio=round((used_tokens + state.in_flight_tokens) / budget, 4),
+            tripwires=tripwires,
+            audit_v1_recorded=True,
+            h5_fs_state=FsHandoffState.CONSUMED,
+            v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+            gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+            ring6_path=ring6_path,
+            r8_context_fresh=context_fresh,
+            r9_policy_valid=policy_valid,
+            http_status=429,
+            error_code="ring6_recovery_required",
+            detail="Job interrompido/abuso persistente encaminhado para caminho canônico L4 -> RING 6 (R1–R9).",
+        )
+
+    def reconcile_clean_window(
+        self,
+        tenant_id: str,
+        *,
+        now: float | None = None,
+    ) -> QuotaDecision:
+        """Aplica reconciliação explícita e downgrade progressivo `L2 -> L1 -> L0` (ou `V1 -> R7 -> R1 + V1` de L4)."""
+        ts = time.monotonic() if now is None else now
+        state = self._state(tenant_id)
+        used_tokens = self._prune(state, ts)
+        prev_level = state.trace_level
+        budget = self._policy.tenant_token_budget_per_window
+        ratio = (used_tokens + state.in_flight_tokens) / budget
+        downgrade_transition: str | None = None
+        ring6_path: list[Ring6RecoveryStep] = []
+
+        if (
+            ratio <= self._policy.warning_threshold_ratio
+            and state.active_streams == 0
+            and state.active_jobs == 0
+        ):
+            if prev_level is TraceEscalationLevel.L4:
+                state.trace_level = TraceEscalationLevel.L2
+                downgrade_transition = "L4->L2"
+                ring6_path = [Ring6RecoveryStep.R7, Ring6RecoveryStep.R1]
+                self._record_v1_audit(
+                    state,
+                    tenant_id,
+                    event="V1->R7->R1+V1",
+                    trace_level=state.trace_level,
+                    tripwires=[],
+                    ring6_path=ring6_path,
+                )
+            elif prev_level is TraceEscalationLevel.L2:
+                state.trace_level = TraceEscalationLevel.L1
+                downgrade_transition = "L2->L1"
+            elif prev_level is TraceEscalationLevel.L1:
+                state.trace_level = TraceEscalationLevel.L0
+                downgrade_transition = "L1->L0"
+            state.consecutive_rejections = 0
+
+        return QuotaDecision(
+            allowed=state.trace_level is not TraceEscalationLevel.L5,
+            tenant_id=tenant_id,
+            trace_level=state.trace_level,
+            previous_trace_level=prev_level,
+            downgrade_transition=downgrade_transition,
+            policy_epoch=self._policy.policy_epoch,
+            safety_plane_epoch=self._policy.safety_plane_epoch,
+            effective_max_tokens=self._policy.l2_max_tokens_cap,
+            used_tokens=used_tokens + state.in_flight_tokens,
+            budget_tokens=budget,
+            budget_utilization_ratio=round(ratio, 4),
+            audit_v1_recorded=bool(ring6_path),
+            h5_fs_state=FsHandoffState.CONSUMED,
+            v0_anchor_verified=self._policy.v0_formal_anchor_verified,
+            gov4_promotion_allowed=self._policy.gov4_promotion_allowed(),
+            ring6_path=ring6_path,
+            http_status=200 if state.trace_level is not TraceEscalationLevel.L5 else 429,
+        )
+
+    def tenant_state_snapshot(self, tenant_id: str) -> dict[str, Any]:
+        """Retorna snapshot determinístico do estado do tenant para auditoria e testes."""
+        state = self._state(tenant_id)
+        used = self._prune(state, time.monotonic())
+        return {
+            "tenant_id": tenant_id,
+            "trace_level": state.trace_level.value,
+            "used_tokens": used,
+            "in_flight_tokens": state.in_flight_tokens,
+            "active_streams": state.active_streams,
+            "active_jobs": state.active_jobs,
+            "consecutive_rejections": state.consecutive_rejections,
+            "interrupted_jobs": state.interrupted_jobs,
+            "v1_audit_count": len(state.v1_audit_events),
+        }
+
+    def render_prometheus_metrics(self) -> str:
+        """Renderiza contadores Prometheus SOC do gateway."""
+        lines = [
+            f"# HELP {METRIC_GATEWAY_TENANT_TOKENS_TOTAL} Total de tokens consumidos por tenant no gateway.",
+            f"# TYPE {METRIC_GATEWAY_TENANT_TOKENS_TOTAL} counter",
+        ]
+        for tenant_id, total in sorted(self._tenant_tokens_total.items()):
+            safe_tenant = tenant_id.replace('"', '\\"')
+            lines.append(
+                f'{METRIC_GATEWAY_TENANT_TOKENS_TOTAL}{{tenant_id="{safe_tenant}"}} {total}'
+            )
+        lines.extend(
+            [
+                f"# HELP {METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL} Total de rejeicoes de cota/concorrencia por tenant.",
+                f"# TYPE {METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL} counter",
+            ]
+        )
+        for (tenant_id, reason, trace_level), count in sorted(self._quota_rejections_total.items()):
+            safe_tenant = tenant_id.replace('"', '\\"')
+            lines.append(
+                f'{METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL}{{tenant_id="{safe_tenant}",reason="{reason}",trace_level="{trace_level}"}} {count}'
+            )
+        return "\n".join(lines) + "\n"
 
 
 def create_serving_gateway_app(
@@ -1437,6 +2645,7 @@ def create_serving_gateway_app(
             timeout_seconds=cfg.default_timeout_seconds,
         )
     )
+    tts_gate = TtsAntiDeepfakeGate(cfg.tts_voice_policy)
     active_tts: StreamingTtsAdapter = (
         tts_adapter
         if tts_adapter is not None
@@ -1444,10 +2653,11 @@ def create_serving_gateway_app(
             base_url=cfg.piper_base_url,
             client=upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
+            tts_gate=tts_gate,
         )
     )
 
-    limiter = _SlidingWindowRateLimiter(cfg.rate_limit_requests, cfg.rate_limit_window_seconds)
+    quota_guard = _TenantQuotaGuard(cfg.to_tenant_budget_policy())
     background_tasks: set[asyncio.Task[Any]] = set()
 
     app = FastAPI(
@@ -1458,6 +2668,8 @@ def create_serving_gateway_app(
             "com fila assíncrona Redis/Celery e gate de citações fail-closed."
         ),
     )
+    app.state.quota_guard = quota_guard
+    app.state.tts_gate = tts_gate
 
     def _enforce_auth(authorization: str | None) -> None:
         token = (cfg.api_bearer_token or "").strip()
@@ -1475,12 +2687,27 @@ def create_serving_gateway_app(
                 detail="Token de autorização ausente ou inválido.",
             )
 
-    def _enforce_rate_limit(key: str) -> None:
-        if not limiter.allow(key):
-            raise HTTPException(
-                status_code=429,
-                detail="Limite de taxa excedido para o cliente atual.",
-            )
+    def _quota_rejection_response(decision: QuotaDecision) -> JSONResponse:
+        return JSONResponse(
+            status_code=decision.http_status,
+            content={
+                "error": decision.error_code or "quota_exceeded",
+                "detail": decision.detail or "Cota de tenant excedida.",
+                "trace_level": decision.trace_level.value,
+                "effective_max_tokens": decision.effective_max_tokens,
+                "policy_epoch": decision.policy_epoch,
+                "safety_plane_epoch": decision.safety_plane_epoch,
+                "tripwires": [tw.value for tw in decision.tripwires],
+                "ring6_path": [step.value for step in decision.ring6_path],
+                "fail_closed": True,
+            },
+            headers={
+                "X-Arkhe-Trace-Level": decision.trace_level.value,
+                "X-Arkhe-Effective-Max-Tokens": str(decision.effective_max_tokens),
+                "X-Arkhe-Policy-Epoch": str(decision.policy_epoch),
+                "X-Arkhe-Safety-Plane-Epoch": str(decision.safety_plane_epoch),
+            },
+        )
 
     async def _authenticate_websocket(websocket: WebSocket) -> bool:
         token = (cfg.api_bearer_token or "").strip()
@@ -1496,11 +2723,18 @@ def create_serving_gateway_app(
             return False
         return True
 
-    async def _run_job_worker(job_id: str, req: ServingStreamRequest) -> None:
+    async def _run_job_worker(
+        job_id: str,
+        req: ServingStreamRequest,
+        reservation_id: str | None = None,
+    ) -> None:
         record = await active_queue.get(job_id)
         if record is None:
+            quota_guard.settle(reservation_id, refund_all=True)
             return
         await active_queue.update(record.model_copy(update={"status": JobStatus.RUNNING}))
+        answer = ""
+        interrupted = False
         try:
             tokens: list[str] = []
             collected_bytes = 0
@@ -1543,7 +2777,11 @@ def create_serving_gateway_app(
                         }
                     )
                 )
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
         except Exception as exc:
+            interrupted = True
             error_detail = (
                 exc.detail
                 if isinstance(exc, ServingGatewayError)
@@ -1558,6 +2796,15 @@ def create_serving_gateway_app(
                     }
                 )
             )
+        finally:
+            quota_guard.settle(reservation_id, answer, interrupted=interrupted)
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    async def metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            content=quota_guard.render_prometheus_metrics(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
@@ -1590,15 +2837,27 @@ def create_serving_gateway_app(
         authorization: str | None = Header(default=None),
     ) -> Any:
         _enforce_auth(authorization)
-        client_host = request.client.host if request.client else "local"
-        _enforce_rate_limit(f"{payload.tenant_id}:{client_host}")
+        decision, reservation_id = quota_guard.reserve_stream(
+            payload.tenant_id,
+            payload.effective_query(),
+            payload.max_tokens,
+        )
+        if not decision.allowed:
+            return _quota_rejection_response(decision)
+        effective_payload = (
+            payload.model_copy(update={"max_tokens": decision.effective_max_tokens})
+            if decision.effective_max_tokens < payload.max_tokens
+            else payload
+        )
         request_started = time.perf_counter()
 
-        if payload.buffer_until_verified:
+        if effective_payload.buffer_until_verified:
+            answer = ""
+            refund_all = False
             try:
                 tokens: list[str] = []
                 collected_bytes = 0
-                async with proxy.open_token_stream(payload) as upstream_tokens:
+                async with proxy.open_token_stream(effective_payload) as upstream_tokens:
                     async for token in upstream_tokens:
                         token_bytes = len(token.encode("utf-8"))
                         if collected_bytes + token_bytes > cfg.max_stream_bytes:
@@ -1614,13 +2873,14 @@ def create_serving_gateway_app(
                         tokens.append(token)
                 answer = "".join(tokens)
                 verification = await active_verifier.verify(
-                    tenant_id=payload.tenant_id,
-                    query=payload.effective_query(),
+                    tenant_id=effective_payload.tenant_id,
+                    query=effective_payload.effective_query(),
                     answer=answer,
-                    evidence=payload.evidence,
-                    claims=payload.claims,
+                    evidence=effective_payload.evidence,
+                    claims=effective_payload.claims,
                 )
             except UpstreamServingError as exc:
+                refund_all = True
                 return JSONResponse(
                     status_code=exc.http_status,
                     content={
@@ -1629,6 +2889,8 @@ def create_serving_gateway_app(
                         "fail_closed": True,
                     },
                 )
+            finally:
+                quota_guard.settle(reservation_id, answer, refund_all=refund_all)
 
             if not verification.verified or verification.citation_proof is None:
                 return JSONResponse(
@@ -1678,15 +2940,21 @@ def create_serving_gateway_app(
             return StreamingResponse(
                 _buffered_sse(),
                 media_type="text/event-stream",
-                headers={"X-Arkhe-Stream-Mode": "verified-only"},
+                headers={
+                    "X-Arkhe-Stream-Mode": "verified-only",
+                    "X-Arkhe-Trace-Level": decision.trace_level.value,
+                },
             )
 
         # Modo SSE em tempo real: abre o upstream antes de enviar HTTP 200 para retornar 503 limpo.
         stack = AsyncExitStack()
         try:
-            upstream_tokens = await stack.enter_async_context(proxy.open_token_stream(payload))
+            upstream_tokens = await stack.enter_async_context(
+                proxy.open_token_stream(effective_payload)
+            )
         except UpstreamServingError as exc:
             await stack.aclose()
+            quota_guard.settle(reservation_id, refund_all=True)
             return JSONResponse(
                 status_code=exc.http_status,
                 content={
@@ -1701,9 +2969,11 @@ def create_serving_gateway_app(
             collected: list[str] = []
             collected_bytes = 0
             first_token_ttft_ms: float | None = None
+            interrupted = False
             try:
                 async for token in upstream_tokens:
                     if await request.is_disconnected():
+                        interrupted = True
                         return
                     token_bytes = len(token.encode("utf-8"))
                     if collected_bytes + token_bytes > cfg.max_stream_bytes:
@@ -1738,15 +3008,16 @@ def create_serving_gateway_app(
                     seq += 1
 
                 if await request.is_disconnected():
+                    interrupted = True
                     return
 
                 answer = "".join(collected)
                 verification = await active_verifier.verify(
-                    tenant_id=payload.tenant_id,
-                    query=payload.effective_query(),
+                    tenant_id=effective_payload.tenant_id,
+                    query=effective_payload.effective_query(),
                     answer=answer,
-                    evidence=payload.evidence,
-                    claims=payload.claims,
+                    evidence=effective_payload.evidence,
+                    claims=effective_payload.claims,
                 )
                 if verification.verified and verification.citation_proof is not None:
                     yield _format_sse(
@@ -1792,14 +3063,19 @@ def create_serving_gateway_app(
                     )
                 )
             except asyncio.CancelledError:
+                interrupted = True
                 raise
             finally:
                 await stack.aclose()
+                quota_guard.settle(reservation_id, "".join(collected), interrupted=interrupted)
 
         return StreamingResponse(
             _live_sse(),
             media_type="text/event-stream",
-            headers={"X-Arkhe-Stream-Mode": "low-ttft-live"},
+            headers={
+                "X-Arkhe-Stream-Mode": "low-ttft-live",
+                "X-Arkhe-Trace-Level": decision.trace_level.value,
+            },
         )
 
     @app.websocket("/v1/serving/ws")
@@ -1826,15 +3102,17 @@ def create_serving_gateway_app(
                 await websocket.close(code=1003)
                 return
 
-            client_host = websocket.client.host if websocket.client else "local"
-            try:
-                _enforce_rate_limit(f"{payload.tenant_id}:{client_host}")
-            except HTTPException:
+            decision, reservation_id = quota_guard.reserve_stream(
+                payload.tenant_id,
+                payload.effective_query(),
+                payload.max_tokens,
+            )
+            if not decision.allowed:
                 err_event = StreamEvent(
                     event=StreamEventType.ERROR,
                     sequence=seq,
-                    error_code="rate_limit_exceeded",
-                    detail="Limite de taxa excedido para o cliente atual.",
+                    error_code=decision.error_code or "quota_exceeded",
+                    detail=decision.detail or "Cota de tenant excedida.",
                     http_status=429,
                     fail_closed=True,
                 )
@@ -1842,74 +3120,90 @@ def create_serving_gateway_app(
                 await websocket.close(code=1008)
                 return
 
+            effective_payload = (
+                payload.model_copy(update={"max_tokens": decision.effective_max_tokens})
+                if decision.effective_max_tokens < payload.max_tokens
+                else payload
+            )
             collected: list[str] = []
             collected_bytes = 0
-            async with proxy.open_token_stream(payload) as upstream_tokens:
-                async for token in upstream_tokens:
-                    token_bytes = len(token.encode("utf-8"))
-                    if collected_bytes + token_bytes > cfg.max_stream_bytes:
-                        err_event = StreamEvent(
-                            event=StreamEventType.ERROR,
+            ws_interrupted = False
+            try:
+                async with proxy.open_token_stream(effective_payload) as upstream_tokens:
+                    async for token in upstream_tokens:
+                        token_bytes = len(token.encode("utf-8"))
+                        if collected_bytes + token_bytes > cfg.max_stream_bytes:
+                            err_event = StreamEvent(
+                                event=StreamEventType.ERROR,
+                                sequence=seq,
+                                error_code="stream_size_limit_exceeded",
+                                detail="Volume acumulado do stream excede o limite configurado.",
+                                http_status=413,
+                                fail_closed=True,
+                            )
+                            await websocket.send_json(
+                                err_event.model_dump(mode="json", exclude_none=True)
+                            )
+                            await websocket.close(code=1009)
+                            return
+                        collected_bytes += token_bytes
+                        collected.append(token)
+                        token_event = StreamEvent(
+                            event=StreamEventType.TOKEN,
                             sequence=seq,
-                            error_code="stream_size_limit_exceeded",
-                            detail="Volume acumulado do stream excede o limite configurado.",
-                            http_status=413,
-                            fail_closed=True,
+                            delta=token,
                         )
                         await websocket.send_json(
-                            err_event.model_dump(mode="json", exclude_none=True)
+                            token_event.model_dump(mode="json", exclude_none=True)
                         )
-                        await websocket.close(code=1009)
-                        return
-                    collected_bytes += token_bytes
-                    collected.append(token)
-                    token_event = StreamEvent(
-                        event=StreamEventType.TOKEN,
+                        seq += 1
+
+                answer = "".join(collected)
+                verification = await active_verifier.verify(
+                    tenant_id=effective_payload.tenant_id,
+                    query=effective_payload.effective_query(),
+                    answer=answer,
+                    evidence=effective_payload.evidence,
+                    claims=effective_payload.claims,
+                )
+                if verification.verified and verification.citation_proof is not None:
+                    verified_event = StreamEvent(
+                        event=StreamEventType.CITATION_VERIFIED,
                         sequence=seq,
-                        delta=token,
+                        answer=answer,
+                        citation_proof=verification.citation_proof,
+                        http_status=200,
                     )
                     await websocket.send_json(
-                        token_event.model_dump(mode="json", exclude_none=True)
+                        verified_event.model_dump(mode="json", exclude_none=True)
                     )
                     seq += 1
-
-            answer = "".join(collected)
-            verification = await active_verifier.verify(
-                tenant_id=payload.tenant_id,
-                query=payload.effective_query(),
-                answer=answer,
-                evidence=payload.evidence,
-                claims=payload.claims,
-            )
-            if verification.verified and verification.citation_proof is not None:
-                verified_event = StreamEvent(
-                    event=StreamEventType.CITATION_VERIFIED,
-                    sequence=seq,
-                    answer=answer,
-                    citation_proof=verification.citation_proof,
-                    http_status=200,
-                )
-                await websocket.send_json(verified_event.model_dump(mode="json", exclude_none=True))
-                seq += 1
-                done_event = StreamEvent(
-                    event=StreamEventType.DONE,
-                    sequence=seq,
-                    answer=answer,
-                    citation_proof=verification.citation_proof,
-                    http_status=200,
-                )
-                await websocket.send_json(done_event.model_dump(mode="json", exclude_none=True))
-            else:
-                rejected_event = StreamEvent(
-                    event=StreamEventType.CITATION_REJECTED,
-                    sequence=seq,
-                    error_code=verification.error_code or "unsupported_claim",
-                    detail=verification.detail or "Recusado pelo gate de citações.",
-                    http_status=422,
-                    fail_closed=True,
-                )
-                await websocket.send_json(rejected_event.model_dump(mode="json", exclude_none=True))
-            await websocket.close(code=1000)
+                    done_event = StreamEvent(
+                        event=StreamEventType.DONE,
+                        sequence=seq,
+                        answer=answer,
+                        citation_proof=verification.citation_proof,
+                        http_status=200,
+                    )
+                    await websocket.send_json(done_event.model_dump(mode="json", exclude_none=True))
+                else:
+                    rejected_event = StreamEvent(
+                        event=StreamEventType.CITATION_REJECTED,
+                        sequence=seq,
+                        error_code=verification.error_code or "unsupported_claim",
+                        detail=verification.detail or "Recusado pelo gate de citações.",
+                        http_status=422,
+                        fail_closed=True,
+                    )
+                    await websocket.send_json(
+                        rejected_event.model_dump(mode="json", exclude_none=True)
+                    )
+                await websocket.close(code=1000)
+            except WebSocketDisconnect:
+                ws_interrupted = True
+                return
+            finally:
+                quota_guard.settle(reservation_id, "".join(collected), interrupted=ws_interrupted)
         except WebSocketDisconnect:
             return
         except UpstreamServingError as exc:
@@ -2016,17 +3310,53 @@ def create_serving_gateway_app(
                 await websocket.close(code=1003)
                 return
 
-            client_host = websocket.client.host if websocket.client else "local"
-            try:
-                _enforce_rate_limit(f"{session.tenant_id}:{client_host}")
-            except HTTPException:
+            voice_reservation_id: str | None = None
+            voice_decision, voice_reservation_id = quota_guard.reserve_stream(
+                session.tenant_id,
+                session.system_prompt or "voice",
+                session.max_tokens,
+            )
+            if not voice_decision.allowed:
                 await _send_voice_event(
                     VoiceStreamEvent(
                         event=VoiceEventType.ERROR,
                         sequence=0,
-                        error_code="rate_limit_exceeded",
-                        detail="Limite de taxa excedido para o cliente atual.",
+                        error_code=voice_decision.error_code or "quota_exceeded",
+                        detail=voice_decision.detail or "Cota de tenant excedida.",
                         http_status=429,
+                        fail_closed=True,
+                    ),
+                    turn=None,
+                )
+                await websocket.close(code=1008)
+                return
+
+            # Gate anti-deepfake fail-closed na abertura da sessão (GOV1 allowlist + G3 consent_scope).
+            try:
+                session_preflight = tts_gate.evaluate_candidate_act(
+                    voice=session.voice,
+                    language=session.language,
+                    consent_scope=session.consent_scope,
+                    tenant_id=session.tenant_id,
+                    turn_id="session-handshake",
+                )
+                tts_gate.verify_and_consume_fs(
+                    session_preflight,
+                    voice=session.voice,
+                    language=session.language,
+                    consent_scope=session.consent_scope,
+                    tenant_id=session.tenant_id,
+                    turn_id="session-handshake",
+                )
+            except TtsAntiDeepfakeRejectedError as exc:
+                await _send_voice_event(
+                    VoiceStreamEvent(
+                        event=VoiceEventType.ERROR,
+                        sequence=0,
+                        error_code=exc.error_code,
+                        detail=exc.detail,
+                        http_status=exc.http_status,
+                        containment_level=exc.containment_level,
                         fail_closed=True,
                     ),
                     turn=None,
@@ -2123,15 +3453,60 @@ def create_serving_gateway_app(
                             await turn.llm_to_tts_queue.put(None)
                     return answer_parts
 
+                turn_receipt_header: ReceiptEpochHeader | None = None
+                turn_tts_audio = bytearray()
+
                 async def _run_tts() -> None:
-                    async for tts_chunk in active_tts.stream_synthesize(
-                        _iter_text_queue(turn),
-                        voice=session.voice,
-                        language=session.language,
-                    ):
+                    nonlocal turn_receipt_header
+                    if isinstance(active_tts, PiperStreamingTtsAdapter):
+                        tts_stream = active_tts.stream_synthesize(
+                            _iter_text_queue(turn),
+                            voice=session.voice,
+                            language=session.language,
+                            consent_scope=session.consent_scope,
+                            tenant_id=session.tenant_id,
+                            turn_id=turn.turn_id,
+                        )
+                        consumed_receipt: ReceiptEpochHeader | None = None
+                    else:
+                        in_flight = tts_gate.evaluate_candidate_act(
+                            voice=session.voice,
+                            language=session.language,
+                            consent_scope=session.consent_scope,
+                            tenant_id=session.tenant_id,
+                            turn_id=turn.turn_id,
+                        )
+                        consumed_receipt = tts_gate.verify_and_consume_fs(
+                            in_flight,
+                            voice=session.voice,
+                            language=session.language,
+                            consent_scope=session.consent_scope,
+                            tenant_id=session.tenant_id,
+                            turn_id=turn.turn_id,
+                        )
+                        turn_receipt_header = consumed_receipt
+                        tts_stream = active_tts.stream_synthesize(
+                            _iter_text_queue(turn),
+                            voice=session.voice,
+                            language=session.language,
+                        )
+
+                    async for tts_chunk in tts_stream:
                         if turn.cancelled:
                             turn.dropped_chunks += 1
                             break
+                        effective_receipt = tts_chunk.receipt_header or consumed_receipt
+                        if effective_receipt is not None:
+                            turn_receipt_header = effective_receipt
+                        effective_provenance = tts_chunk.synthetic_provenance
+                        if effective_provenance is None and effective_receipt is not None:
+                            effective_provenance = tts_gate.tag_synthetic_audio(
+                                audio_bytes=tts_chunk.audio_bytes,
+                                voice=session.voice,
+                                consent_scope=session.consent_scope,
+                                receipt_header=effective_receipt,
+                            )
+                        turn_tts_audio.extend(tts_chunk.audio_bytes)
                         encoded = base64.b64encode(tts_chunk.audio_bytes).decode("ascii")
                         sent = await _send_voice_event(
                             VoiceStreamEvent(
@@ -2142,6 +3517,8 @@ def create_serving_gateway_app(
                                 mime_type=tts_chunk.mime_type,
                                 chunk_index=tts_chunk.chunk_index,
                                 is_final=tts_chunk.is_final,
+                                synthetic_provenance=effective_provenance,
+                                receipt_header=effective_receipt,
                             ),
                             turn=turn,
                         )
@@ -2202,6 +3579,16 @@ def create_serving_gateway_app(
                         return
 
                     answer_parts = turn.llm_task.result() if not turn.llm_task.cancelled() else []
+                    turn_provenance = (
+                        tts_gate.tag_synthetic_audio(
+                            audio_bytes=bytes(turn_tts_audio),
+                            voice=session.voice,
+                            consent_scope=session.consent_scope,
+                            receipt_header=turn_receipt_header,
+                        )
+                        if turn_receipt_header is not None and turn_tts_audio
+                        else None
+                    )
                     await _send_voice_event(
                         VoiceStreamEvent(
                             event=VoiceEventType.TURN_COMPLETED,
@@ -2211,6 +3598,8 @@ def create_serving_gateway_app(
                             answer="".join(answer_parts),
                             audio_sha256=audio_sha256,
                             mime_type=turn.mime_type,
+                            synthetic_provenance=turn_provenance,
+                            receipt_header=turn_receipt_header,
                         ),
                         turn=turn,
                     )
@@ -2219,6 +3608,22 @@ def create_serving_gateway_app(
                         if sub is not None and not sub.done():
                             sub.cancel()
                     raise
+                except TtsAntiDeepfakeRejectedError as exc:
+                    if not turn.cancelled:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.ERROR,
+                                sequence=0,
+                                turn_id=turn.turn_id,
+                                error_code=exc.error_code,
+                                detail=exc.detail,
+                                http_status=exc.http_status,
+                                containment_level=exc.containment_level,
+                                fail_closed=True,
+                            ),
+                            turn=None,
+                        )
+                        fatal_error.set()
                 except UpstreamServingError as exc:
                     if not turn.cancelled:
                         await _send_voice_event(
@@ -2397,6 +3802,7 @@ def create_serving_gateway_app(
                     reason="disconnect",
                     emit_event=False,
                 )
+            quota_guard.settle(locals().get("voice_reservation_id"))
 
     @app.post("/v1/serving/jobs", status_code=202, response_model=AsyncJobEnqueueResponse)
     async def enqueue_job(
@@ -2404,13 +3810,27 @@ def create_serving_gateway_app(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> Any:
+        del request
         _enforce_auth(authorization)
-        client_host = request.client.host if request.client else "local"
-        _enforce_rate_limit(f"{job_request.request.tenant_id}:{client_host}")
+        decision, reservation_id = quota_guard.reserve_job(
+            job_request.request.tenant_id,
+            job_request.request.effective_query(),
+            job_request.request.max_tokens,
+        )
+        if not decision.allowed:
+            return _quota_rejection_response(decision)
+
+        effective_req = (
+            job_request.request.model_copy(update={"max_tokens": decision.effective_max_tokens})
+            if decision.effective_max_tokens < job_request.request.max_tokens
+            else job_request.request
+        )
+        effective_job_request = job_request.model_copy(update={"request": effective_req})
 
         try:
-            record = await active_queue.enqueue(job_request)
+            record = await active_queue.enqueue(effective_job_request)
         except QueueUnavailableError as exc:
+            quota_guard.settle(reservation_id, refund_all=True)
             return JSONResponse(
                 status_code=exc.http_status,
                 content={
@@ -2421,7 +3841,9 @@ def create_serving_gateway_app(
             )
 
         if run_background_worker and isinstance(active_queue, InMemoryJobQueue):
-            task = asyncio.create_task(_run_job_worker(record.job_id, job_request.request))
+            task = asyncio.create_task(
+                _run_job_worker(record.job_id, effective_req, reservation_id)
+            )
             background_tasks.add(task)
             task.add_done_callback(background_tasks.discard)
 
@@ -2439,6 +3861,7 @@ def create_serving_gateway_app(
         authorization: str | None = Header(default=None),
         x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
     ) -> Any:
+        del request
         _enforce_auth(authorization)
         tenant_id = (x_tenant_id or "").strip()
         if not tenant_id:
@@ -2446,8 +3869,9 @@ def create_serving_gateway_app(
                 status_code=403,
                 detail="Cabeçalho X-Tenant-Id obrigatório para consultar o job.",
             )
-        client_host = request.client.host if request.client else "local"
-        _enforce_rate_limit(f"{tenant_id}:{client_host}")
+        rate_decision = quota_guard.check_request_rate(tenant_id)
+        if not rate_decision.allowed:
+            return _quota_rejection_response(rate_decision)
         try:
             record = await active_queue.get(job_id)
         except QueueUnavailableError as exc:
@@ -2470,8 +3894,10 @@ def create_serving_gateway_app(
         authorization: str | None = Header(default=None),
     ) -> Any:
         _enforce_auth(authorization)
-        client_host = request.client.host if request.client else "local"
-        _enforce_rate_limit(f"{payload.tenant_id}:{client_host}")
+        del request
+        rate_decision = quota_guard.check_request_rate(payload.tenant_id)
+        if not rate_decision.allowed:
+            return _quota_rejection_response(rate_decision)
         started = time.perf_counter()
 
         try:

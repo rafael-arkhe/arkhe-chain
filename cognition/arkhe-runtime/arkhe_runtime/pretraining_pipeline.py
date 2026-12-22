@@ -50,6 +50,7 @@ from arkhe_runtime.model_artifact_manifest import (
     MODEL_ARTIFACT_INVARIANT,
     REQUIRED_ATTENTION_TYPE,
     REQUIRED_QAT_TERNARY_LEVELS,
+    AibomDocument,
     ModelArtifactManifest,
     ModelArtifactManifestError,
     ModelPinRecord,
@@ -1006,6 +1007,7 @@ class PretrainingModelRegistry:
         weights_bytes: bytes | None = None,
         expected_manifest: ModelArtifactManifest | None = None,
         f1_manifest: ExperimentManifest | None = None,
+        aibom_document: AibomDocument | None = None,
         expected_dvc_manifest_sha256: str | None = None,
         min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
         gate_kwargs: Mapping[str, Any] | None = None,
@@ -1198,6 +1200,33 @@ class PretrainingModelRegistry:
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
 
+        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido, revisão imutável 40-hex,
+        # dual-epoch (policy_epoch + safety_plane_epoch) e verificação offline H5 -> V2.
+        if aibom_document is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote exige AibomDocument (A1/GOV3) verificado offline em H5 -> V2.",
+                reason="missing_aibom_document",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if not isinstance(aibom_document, AibomDocument):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: aibom_document deve ser instância válida de AibomDocument.",
+                reason="invalid_aibom_document",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        try:
+            verified_aibom_digest = aibom_document.verify_offline(
+                expected_model_id=clean_model_id,
+                expected_weights_sha256=pin_record.weights_sha256,
+                require_consumed_fs_state=True,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promote bloqueado na validação offline do AIBOM (H5 -> V2) — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
+
         effective_now = int(time.time()) if now is None else int(now)
 
         try:
@@ -1224,6 +1253,7 @@ class PretrainingModelRegistry:
             promoted_at=effective_now,
             promoted_by=actor_id.strip(),
             global_agi_validated=False,
+            aibom_digest=verified_aibom_digest,
         )
         self._promotions[clean_model_id] = promotion_record
         self._active_model_id = clean_model_id

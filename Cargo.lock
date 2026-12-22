@@ -878,6 +878,8 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "http-body-util",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "p256",
  "reqwest 0.12.28",
  "serde",
@@ -889,6 +891,8 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -1675,6 +1679,7 @@ dependencies = [
  "llguidance",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tract-onnx",
 ]
 

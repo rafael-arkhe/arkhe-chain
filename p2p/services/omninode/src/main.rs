@@ -1,5 +1,8 @@
-use arkhe_p2p_guard::StakeAdmissionConfig;
-use omninode_service::admission::ReputationStakeAdmissionPolicy;
+use arkhe_core::Digest32;
+use arkhe_p2p_guard::{PeerAdmissionPolicy, StakeAdmissionConfig};
+use omninode_service::admission::{
+    load_admission_snapshot_from_path, ReputationStakeAdmissionPolicy,
+};
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::server::OmniNodeServer;
@@ -8,6 +11,9 @@ use omninode_service::Multiaddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+const DEFAULT_ADMISSION_RELOAD_SECS: u64 = 30;
 
 fn parse_allow_volatile_flag() -> Result<bool, String> {
     let mut allow_volatile = false;
@@ -18,6 +24,60 @@ fn parse_allow_volatile_flag() -> Result<bool, String> {
         }
     }
     Ok(allow_volatile)
+}
+
+fn parse_optional_env_path(var_name: &str) -> Option<PathBuf> {
+    std::env::var(var_name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn parse_expected_reputation_root() -> Result<Option<Digest32>, String> {
+    let raw = match std::env::var("OMNINODE_EXPECTED_REPUTATION_ROOT") {
+        Ok(val) => val,
+        Err(_) => return Ok(None),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Digest32::from_hex(trimmed)
+        .map(Some)
+        .map_err(|err| format!("OMNINODE_EXPECTED_REPUTATION_ROOT inválido: {err}"))
+}
+
+fn parse_admission_reload_secs() -> Result<u64, String> {
+    let raw = match std::env::var("OMNINODE_ADMISSION_RELOAD_SECS") {
+        Ok(val) => val,
+        Err(_) => return Ok(DEFAULT_ADMISSION_RELOAD_SECS),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_ADMISSION_RELOAD_SECS);
+    }
+    let secs: u64 = trimmed
+        .parse()
+        .map_err(|err| format!("OMNINODE_ADMISSION_RELOAD_SECS inválido ('{trimmed}'): {err}"))?;
+    if secs == 0 {
+        return Err("OMNINODE_ADMISSION_RELOAD_SECS deve ser maior ou igual a 1".to_string());
+    }
+    Ok(secs)
+}
+
+fn parse_require_admission_snapshot() -> Result<bool, String> {
+    let raw = match std::env::var("OMNINODE_REQUIRE_ADMISSION_SNAPSHOT") {
+        Ok(val) => val,
+        Err(_) => return Ok(false),
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "0" => Ok(false),
+        "true" | "1" => Ok(true),
+        other => Err(format!(
+            "OMNINODE_REQUIRE_ADMISSION_SNAPSHOT inválido ('{other}'): use true/false ou 1/0"
+        )),
+    }
 }
 
 #[tokio::main]
@@ -128,13 +188,171 @@ async fn main() {
         }
     };
 
-    // Política fail-closed por padrão: recusa pares até o carregamento de um snapshot verificado.
-    let admission_policy = Arc::new(ReputationStakeAdmissionPolicy::empty(
-        StakeAdmissionConfig::default(),
-    ));
+    let expected_reputation_root = match parse_expected_reputation_root() {
+        Ok(root) => root,
+        Err(err) => {
+            tracing::error!(service = "omninode", error = %err, "Configuração de raiz de reputação inválida");
+            eprintln!("Erro de configuração no OmniNode: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
 
-    let server = OmniNodeServer::new(storage, listen_addr.clone(), identity, admission_policy);
-    let health = OmniNodeHealthMonitor::new(&server);
+    let admission_reload_secs = match parse_admission_reload_secs() {
+        Ok(secs) => secs,
+        Err(err) => {
+            tracing::error!(service = "omninode", error = %err, "Intervalo de recarga de snapshot inválido");
+            eprintln!("Erro de configuração no OmniNode: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    let require_admission_snapshot = match parse_require_admission_snapshot() {
+        Ok(flag) => flag,
+        Err(err) => {
+            tracing::error!(service = "omninode", error = %err, "Flag OMNINODE_REQUIRE_ADMISSION_SNAPSHOT inválida");
+            eprintln!("Erro de configuração no OmniNode: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    let admission_snapshot_path = parse_optional_env_path("OMNINODE_ADMISSION_SNAPSHOT_PATH");
+    let admission_policy = if let Some(ref snapshot_path) = admission_snapshot_path {
+        match load_admission_snapshot_from_path(snapshot_path, expected_reputation_root) {
+            Ok((config, snapshot)) => {
+                let root_hex = snapshot
+                    .reputation_snapshot
+                    .reputation_state_root()
+                    .to_hex();
+                let captured_at = snapshot.captured_at_unix_secs;
+                tracing::info!(
+                    service = "omninode",
+                    snapshot_path = %snapshot_path.display(),
+                    reputation_state_root = %root_hex,
+                    captured_at_unix_secs = captured_at,
+                    reload_secs = admission_reload_secs,
+                    require_admission_snapshot,
+                    "Snapshot anti-Sybil de admissão carregado e validado com sucesso"
+                );
+                Arc::new(ReputationStakeAdmissionPolicy::with_snapshot(
+                    config, snapshot,
+                ))
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "omninode",
+                    snapshot_path = %snapshot_path.display(),
+                    error = %err,
+                    "Falha ao carregar snapshot anti-Sybil na inicialização (fail-closed)"
+                );
+                eprintln!(
+                    "Inicialização bloqueada (fail-closed): falha ao carregar snapshot anti-Sybil '{}': {err}",
+                    snapshot_path.display()
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    } else {
+        tracing::warn!(
+            service = "omninode",
+            require_admission_snapshot,
+            "OMNINODE_ADMISSION_SNAPSHOT_PATH não definido; política anti-Sybil iniciada em modo fail-closed (CompiledSnapshotState::Missing — todos os pares serão recusados)"
+        );
+        Arc::new(ReputationStakeAdmissionPolicy::empty(
+            StakeAdmissionConfig::default(),
+        ))
+    };
+
+    let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
+    let server = OmniNodeServer::new(
+        storage,
+        listen_addr.clone(),
+        identity,
+        admission_policy_trait,
+    );
+    let health = OmniNodeHealthMonitor::with_admission_snapshot_check(
+        &server,
+        Arc::clone(&admission_policy),
+        require_admission_snapshot,
+    );
+
+    let reloader_task = admission_snapshot_path.as_ref().map(|snapshot_path| {
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let policy = Arc::clone(&admission_policy);
+        let path = snapshot_path.clone();
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(admission_reload_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consome o tick imediato inicial; o snapshot já foi carregado no startup.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        tracing::info!(
+                            service = "omninode",
+                            snapshot_path = %path.display(),
+                            "Reloader periódico de snapshot anti-Sybil encerrado com segurança"
+                        );
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let path_for_io = path.clone();
+                        let load_res = tokio::task::spawn_blocking(move || {
+                            load_admission_snapshot_from_path(&path_for_io, expected_reputation_root)
+                        })
+                        .await;
+                        match load_res {
+                            Ok(Ok((cfg, snap))) => {
+                                let root_hex = snap.reputation_snapshot.reputation_state_root().to_hex();
+                                let captured_at = snap.captured_at_unix_secs;
+                                match policy.update_snapshot_with_config(cfg, Some(snap)) {
+                                    Ok(()) => {
+                                        tracing::info!(
+                                            service = "omninode",
+                                            snapshot_path = %path.display(),
+                                            reputation_state_root = %root_hex,
+                                            captured_at_unix_secs = captured_at,
+                                            "Snapshot anti-Sybil de admissão recarregado em runtime"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(
+                                            service = "omninode",
+                                            snapshot_path = %path.display(),
+                                            error = %err,
+                                            "Falha ao compilar snapshot anti-Sybil recarregado; política degradada para InvalidStateRoot"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                policy.mark_invalid_state_root();
+                                tracing::error!(
+                                    service = "omninode",
+                                    snapshot_path = %path.display(),
+                                    error = %err,
+                                    "Falha ao recarregar snapshot anti-Sybil; política degradada para InvalidStateRoot (fail-closed)"
+                                );
+                            }
+                            Err(join_err) => {
+                                policy.mark_invalid_state_root();
+                                tracing::error!(
+                                    service = "omninode",
+                                    snapshot_path = %path.display(),
+                                    error = %join_err,
+                                    "Erro interno na tarefa de recarga de snapshot anti-Sybil; política degradada para InvalidStateRoot"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (cancel_tx, handle)
+    });
 
     let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {
@@ -146,6 +364,10 @@ async fn main() {
             handle
         }
         Err(err) => {
+            if let Some((cancel_tx, handle)) = reloader_task {
+                let _ = cancel_tx.send(());
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
             tracing::error!(
                 service = "omninode",
                 health_addr = %health_addr,
@@ -179,6 +401,10 @@ async fn main() {
         );
         0
     };
+    if let Some((cancel_tx, handle)) = reloader_task {
+        let _ = cancel_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
     health_task.abort();
     telemetry.shutdown().await;
     if exit_code != 0 {

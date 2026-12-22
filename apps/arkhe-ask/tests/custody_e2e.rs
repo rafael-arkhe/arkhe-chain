@@ -1,5 +1,9 @@
 use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
-use arkhe_ask::events::{ProofJournal, SagaState};
+use arkhe_ask::events::{
+    ProofJournal, SagaCompensationCandidate, SagaCompensationCycleOutcome, SagaCompensationStore,
+    SagaState, SAGA_COMPENSATION_RETRIES_METRIC,
+};
+use arkhe_ask::events_saga::SagaCompensationReconciler;
 use arkhe_ask::pipeline::{AskResponse, ChunkStore, CitationProof, StoredChunk};
 use arkhe_ask::providers::{invariant::InvariantRetriever, EchoProvider};
 use arkhe_ask::{router_with_custody, router_with_readiness_and_custody, ReadinessState};
@@ -24,14 +28,20 @@ use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use axum::middleware;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::BodyExt;
+use opentelemetry::{global, trace::TracerProvider as _};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 
 struct DenseStub(Vec<StoredChunk>);
 
@@ -158,7 +168,21 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
     let crl_der =
         build_p256_crl_der(&root_der, &root_seed, gen_time - 60, gen_time + 86_400, &[]).unwrap();
 
-    // Start live local arkhe-custody server.
+    // Start live local arkhe-custody server with W3C header capture middleware.
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter)
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("custody-e2e")));
+
+    type CapturedCustodyHeaders =
+        Arc<tokio::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+    let captured_custody_headers: CapturedCustodyHeaders =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let capture_for_mw = Arc::clone(&captured_custody_headers);
+
     let custody_service = CustodyService::new(
         Arc::new(InMemoryCustodyStore::default()),
         snapshot_trust.clone(),
@@ -177,7 +201,27 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
     let custody_app = build_custody_router(Arc::new(CustodyAppState {
         service: Arc::new(custody_service),
         bearer_token: "ask-to-custody-token".into(),
-    }));
+    }))
+    .layer(middleware::from_fn(
+        move |req: axum::extract::Request, next: middleware::Next| {
+            let captured = Arc::clone(&capture_for_mw);
+            async move {
+                let path = req.uri().path().to_string();
+                let traceparent = req
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let tracestate = req
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                captured.lock().await.push((path, traceparent, tracestate));
+                next.run(req).await
+            }
+        },
+    ));
     let custody_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let custody_port = custody_listener.local_addr().unwrap().port();
     let custody_handle = tokio::spawn(async move {
@@ -200,61 +244,120 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
         Some(snapshot_trust.clone()),
     );
 
-    // 1. POST /v1/ask -> commits digest-only payload to arkhe-custody and returns custody_receipt.
-    let ask_resp = ask_app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/ask")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-tenant-id", "tenant-alpha")
-                .body(Body::from(
-                    r#"{"query":"Article 5 requires explicit retention windows?"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ask_resp.status(), StatusCode::OK);
-    let ask_bytes = ask_resp.into_body().collect().await.unwrap().to_bytes();
-    let ask_body: AskResponse = serde_json::from_slice(&ask_bytes).unwrap();
-    let receipt = ask_body
-        .custody_receipt
-        .as_ref()
-        .expect("custody_receipt must be populated when arkhe-custody is configured");
-    assert!(receipt.tsa_sealed);
+    let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let expected_tracestate = "arkhe=custody-e2e";
 
-    // 2. GET /v1/proofs/{receipt_id} -> cross-tenant request must be rejected with 404.
-    let cross_tenant_resp = ask_app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(format!("/v1/proofs/{}", receipt.receipt_id))
-                .header("x-tenant-id", "tenant-beta")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(cross_tenant_resp.status(), StatusCode::NOT_FOUND);
+    let (receipt, bundle) = async {
+        // 1. POST /v1/ask -> commits digest-only payload to arkhe-custody and returns custody_receipt.
+        let ask_resp = ask_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/ask")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tenant-id", "tenant-alpha")
+                    .header(
+                        "traceparent",
+                        format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+                    )
+                    .header("tracestate", expected_tracestate)
+                    .body(Body::from(
+                        r#"{"query":"Article 5 requires explicit retention windows?"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_resp.status(), StatusCode::OK);
+        let ask_bytes = ask_resp.into_body().collect().await.unwrap().to_bytes();
+        let ask_body: AskResponse = serde_json::from_slice(&ask_bytes).unwrap();
+        let receipt = ask_body
+            .custody_receipt
+            .clone()
+            .expect("custody_receipt must be populated when arkhe-custody is configured");
+        assert!(receipt.tsa_sealed);
 
-    // 3. GET /v1/proofs/{receipt_id} -> fetches full custody bundle through arkhe-ask.
-    let proof_resp = ask_app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(format!("/v1/proofs/{}", receipt.receipt_id))
-                .header("x-tenant-id", "tenant-alpha")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(proof_resp.status(), StatusCode::OK);
-    let proof_bytes = proof_resp.into_body().collect().await.unwrap().to_bytes();
-    let bundle: MultiRailCustodyBundle = serde_json::from_slice(&proof_bytes).unwrap();
+        // 2. GET /v1/proofs/{receipt_id} -> cross-tenant request must be rejected with 404.
+        let cross_tenant_resp = ask_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/proofs/{}", receipt.receipt_id))
+                    .header("x-tenant-id", "tenant-beta")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_tenant_resp.status(), StatusCode::NOT_FOUND);
+
+        // 3. GET /v1/proofs/{receipt_id} -> fetches full custody bundle through arkhe-ask.
+        let proof_resp = ask_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/proofs/{}", receipt.receipt_id))
+                    .header("x-tenant-id", "tenant-alpha")
+                    .header(
+                        "traceparent",
+                        format!("00-{expected_trace_id}-1111222233334444-01"),
+                    )
+                    .header("tracestate", expected_tracestate)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proof_resp.status(), StatusCode::OK);
+        let proof_bytes = proof_resp.into_body().collect().await.unwrap().to_bytes();
+        let bundle: MultiRailCustodyBundle = serde_json::from_slice(&proof_bytes).unwrap();
+        (receipt, bundle)
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let recorded_headers = captured_custody_headers.lock().await.clone();
+    let commit_trace = recorded_headers
+        .iter()
+        .find(|(path, _, _)| path == "/v1/custody/commit")
+        .expect("arkhe-custody must have received POST /v1/custody/commit");
+    assert!(
+        commit_trace
+            .1
+            .as_deref()
+            .is_some_and(|tp| tp.starts_with(&format!("00-{expected_trace_id}-"))),
+        "arkhe-custody commit must receive propagated W3C trace_id {expected_trace_id}, got {:?}",
+        commit_trace.1
+    );
+    assert_eq!(
+        commit_trace.2.as_deref(),
+        Some(expected_tracestate),
+        "arkhe-custody commit must receive propagated W3C tracestate"
+    );
+
+    let proof_path = format!("/v1/custody/proofs/{}", receipt.receipt_id);
+    let proof_trace = recorded_headers
+        .iter()
+        .rev()
+        .find(|(path, _, _)| path == &proof_path)
+        .expect("arkhe-custody must have received GET /v1/custody/proofs/{id}");
+    assert!(
+        proof_trace
+            .1
+            .as_deref()
+            .is_some_and(|tp| tp.starts_with(&format!("00-{expected_trace_id}-"))),
+        "arkhe-custody get_proof must receive propagated W3C trace_id {expected_trace_id}, got {:?}",
+        proof_trace.1
+    );
+    assert_eq!(
+        proof_trace.2.as_deref(),
+        Some(expected_tracestate),
+        "arkhe-custody get_proof must receive propagated W3C tracestate"
+    );
+
+    tracer_provider.shutdown().unwrap();
 
     // 4. Shut down arkhe-custody and verify bundle completely offline.
     custody_handle.abort();
@@ -620,6 +723,120 @@ async fn ask_outbox_saga_reconciles_or_compensates_after_partial_custody_failure
     assert!(
         metrics_text.contains("arkhe_saga_compensation_total"),
         "expected arkhe_saga_compensation_total in /metrics, got:\n{metrics_text}"
+    );
+
+    // Cenário 3 (fencing em local_abort): expiração de lease (mark_saga_compensated == false)
+    // não deve promover nem reportar Reconciled; promoção válida (true) conclui local_abort.
+    struct LocalAbortFencingStore {
+        promote_result: bool,
+        pending: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait]
+    impl SagaCompensationStore for LocalAbortFencingStore {
+        async fn claim_next_compensation_required(
+            &self,
+            claim_token: &str,
+            _lease_duration: Duration,
+        ) -> Result<Option<SagaCompensationCandidate>, String> {
+            Ok(Some(SagaCompensationCandidate {
+                event_id: "evt-local-abort-fencing".into(),
+                tenant_id: "tenant-alpha".into(),
+                saga_id: "cd".repeat(32),
+                custody_receipt_id: None,
+                compensation_reason: "custody_commit_failed_before_receipt".into(),
+                claim_token: claim_token.to_string(),
+            }))
+        }
+
+        async fn mark_saga_compensated(
+            &self,
+            _candidate: &SagaCompensationCandidate,
+        ) -> Result<bool, String> {
+            if self.promote_result {
+                self.pending.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(self.promote_result)
+        }
+
+        async fn defer_saga_compensation(
+            &self,
+            _candidate: &SagaCompensationCandidate,
+            _retry_after: Duration,
+            _reason: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn pending_saga_compensation_count(&self) -> Result<u64, String> {
+            Ok(self.pending.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    struct UnusedCompensator(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl arkhe_ask::events::SagaCompensator for UnusedCompensator {
+        async fn compensate(
+            &self,
+            _tenant_id: &str,
+            _saga_id: &str,
+            _custody_receipt_id: &str,
+            _stage: &str,
+            _reason: &str,
+        ) -> Result<CustodyCompensateResponse, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("local_abort must not invoke remote custody.compensate".into())
+        }
+    }
+
+    let remote_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let expired_reconciler = SagaCompensationReconciler::new(
+        Arc::new(LocalAbortFencingStore {
+            promote_result: false,
+            pending: std::sync::atomic::AtomicU64::new(1),
+        }),
+        Arc::new(UnusedCompensator(Arc::clone(&remote_calls))),
+    );
+    let expired_outcome = expired_reconciler
+        .reconcile_once(Duration::from_secs(5), Duration::from_millis(25))
+        .await
+        .unwrap();
+    assert_eq!(
+        expired_outcome,
+        SagaCompensationCycleOutcome::RetryScheduled,
+        "local_abort com lease expirado (promoted=false) deve retornar RetryScheduled e não Reconciled"
+    );
+    assert_eq!(
+        remote_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "local_abort não deve chamar custody.compensate remoto"
+    );
+
+    let promoted_reconciler = SagaCompensationReconciler::new(
+        Arc::new(LocalAbortFencingStore {
+            promote_result: true,
+            pending: std::sync::atomic::AtomicU64::new(1),
+        }),
+        Arc::new(UnusedCompensator(Arc::clone(&remote_calls))),
+    );
+    let promoted_outcome = promoted_reconciler
+        .reconcile_once(Duration::from_secs(5), Duration::from_millis(25))
+        .await
+        .unwrap();
+    assert_eq!(
+        promoted_outcome,
+        SagaCompensationCycleOutcome::Reconciled,
+        "local_abort com fencing válido (promoted=true) deve retornar Reconciled"
+    );
+    assert_eq!(remote_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let saga_metrics = arkhe_observability::render_metrics();
+    assert!(
+        saga_metrics.contains(SAGA_COMPENSATION_RETRIES_METRIC)
+            && saga_metrics.contains(r#"outcome="lease_expired""#)
+            && saga_metrics.contains(r#"outcome="local_abort""#),
+        "esperadas métricas lease_expired e local_abort em {SAGA_COMPENSATION_RETRIES_METRIC}, obtido:\n{saga_metrics}"
     );
 
     custody_handle.abort();

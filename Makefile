@@ -83,6 +83,7 @@ check-contracts:
 	python3 contracts/agievm/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
+	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
 
 fmt:
 	cargo fmt --all --check
@@ -97,6 +98,7 @@ verify-kernel:
 	python3 scripts/cognition_conformance.py
 
 up:
+	python3 scripts/dev_doctor.py --check-runtime-ports
 	python3 scripts/live_runtime.py up $(RUNTIME_ARGS)
 
 down:

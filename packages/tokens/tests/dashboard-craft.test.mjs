@@ -834,6 +834,42 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
         Number(scoreMatch[1]) <= 25,
         `${target} deve manter tell_score_raw <= 25 (obtido: ${scoreMatch[1]})`,
       );
+
+      if (target === 'apps/chladni-dashboard' || target === 'apps/preflight') {
+        assert.equal(
+          Number(scoreMatch[1]),
+          0,
+          `${target} deve atingir tell_score_raw === 0 (obtido: ${scoreMatch[1]})`,
+        );
+        assert.match(
+          output,
+          /hardcoded:\s*0\b/,
+          `${target} deve ter hardcoded: 0 (SLOP-I1)`,
+        );
+        assert.match(
+          output,
+          /distinct_uncontracted_hex:\s*0\b/,
+          `${target} deve ter distinct_uncontracted_hex: 0 (SLOP-I1)`,
+        );
+        assert.match(
+          output,
+          /off_scale_spacing:\s*0\b/,
+          `${target} deve ter off_scale_spacing: 0 (SLOP-I13)`,
+        );
+      }
+
+      if (target === 'apps/preflight') {
+        assert.match(
+          output,
+          /micro_text:\s*0\b/,
+          `${target} deve ter micro_text: 0 (SLOP-I4)`,
+        );
+        assert.match(
+          output,
+          /type_scale_ok:\s*true\b/,
+          `${target} deve ter type_scale_ok: true (SLOP-I4/I6)`,
+        );
+      }
     } finally {
       if (existsSync(tmpReport)) unlinkSync(tmpReport);
     }
@@ -878,6 +914,17 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
   assert.ok(intraBase.micro_text <= 194, 'baseline arkhe-intra.micro_text não pode subir acima de 194');
   assert.ok(intraBase.off_scale_spacing <= 246, 'baseline arkhe-intra.off_scale_spacing não pode subir acima de 246');
   assert.ok(intraBase.em_dashes <= 11, 'baseline arkhe-intra.em_dashes não pode subir acima de 11');
+
+  const chladniBase = baseline.targets['apps/chladni-dashboard'].metrics;
+  assert.equal(chladniBase.hardcoded, 0, 'baseline chladni-dashboard.hardcoded deve ser travado em 0');
+  assert.equal(chladniBase.distinct_uncontracted_hex, 0, 'baseline chladni-dashboard.distinct_uncontracted_hex deve ser travado em 0');
+  assert.equal(chladniBase.off_scale_spacing, 0, 'baseline chladni-dashboard.off_scale_spacing deve ser travado em 0');
+
+  const preflightBase = baseline.targets['apps/preflight'].metrics;
+  assert.equal(preflightBase.hardcoded, 0, 'baseline preflight.hardcoded deve ser travado em 0');
+  assert.equal(preflightBase.distinct_uncontracted_hex, 0, 'baseline preflight.distinct_uncontracted_hex deve ser travado em 0');
+  assert.equal(preflightBase.off_scale_spacing, 0, 'baseline preflight.off_scale_spacing deve ser travado em 0');
+  assert.equal(preflightBase.micro_text, 0, 'baseline preflight.micro_text deve ser travado em 0');
 
   // Parseia o comando real configurado em package.json ("node packages/tokens/scripts/slop-gate.mjs --all-apps")
   const tokens = rootSlopGateScript.trim().split(/\s+/);
@@ -975,4 +1022,61 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
       `Saída de slop:gate --all-apps deve cobrir ${appRel}`,
     );
   }
+});
+
+test('governança de CI e ratchet: slop_baseline.json zera G1/G4 em preflight/melodic-lab/chladni-dashboard e workflows executam slop:gate + melodic-lab build', () => {
+  const expectedWebApps = [
+    'apps/arkhe-intra',
+    'apps/arkhe-enterprise',
+    'apps/arkhe-govtech',
+    'apps/preflight',
+    'apps/melodic-lab',
+    'apps/chladni-dashboard',
+  ];
+
+  const baseline = JSON.parse(readFileSync(join(pkgRoot, 'slop_baseline.json'), 'utf8'));
+  for (const appRel of expectedWebApps) {
+    const metrics = baseline.targets?.[appRel]?.metrics;
+    assert.ok(metrics, `slop_baseline.json deve declarar métricas para ${appRel}`);
+    assert.equal(
+      metrics.app_banned_palette_hits,
+      0,
+      `slop_baseline.json deve exigir app_banned_palette_hits === 0 em ${appRel} (obtido: ${metrics.app_banned_palette_hits})`,
+    );
+    assert.equal(
+      metrics.layout_animations,
+      0,
+      `slop_baseline.json deve exigir layout_animations === 0 em ${appRel} (obtido: ${metrics.layout_animations})`,
+    );
+  }
+
+  for (const cleanCopyApp of ['apps/preflight', 'apps/melodic-lab']) {
+    assert.equal(
+      baseline.targets[cleanCopyApp].metrics.em_dashes,
+      0,
+      `slop_baseline.json deve exigir em_dashes === 0 em ${cleanCopyApp}`,
+    );
+  }
+
+  const jsLintWorkflow = readFileSync(join(repoRoot, '.github/workflows/js-lint.yml'), 'utf8');
+  assert.match(
+    jsLintWorkflow,
+    /\bpnpm run slop:gate\b/,
+    '.github/workflows/js-lint.yml deve invocar `pnpm run slop:gate`',
+  );
+  assert.match(
+    jsLintWorkflow,
+    /node --test packages\/tokens\/tests\/\*\.test\.mjs/,
+    '.github/workflows/js-lint.yml deve invocar `node --test packages/tokens/tests/*.test.mjs`',
+  );
+
+  const melodicLabWorkflow = readFileSync(
+    join(repoRoot, '.github/workflows/melodic-lab-ci.yml'),
+    'utf8',
+  );
+  assert.match(
+    melodicLabWorkflow,
+    /\bpnpm --filter @arkhe\/melodic-lab run build\b/,
+    '.github/workflows/melodic-lab-ci.yml deve invocar `pnpm --filter @arkhe/melodic-lab run build`',
+  );
 });

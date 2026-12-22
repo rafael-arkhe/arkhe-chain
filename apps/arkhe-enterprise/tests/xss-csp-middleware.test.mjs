@@ -2,9 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkRootLayoutSource } from '../../arkhe-intra/scripts/check-root-layout-dynamic.mjs';
+import {
+  MAX_CSP_REPORT_BYTES,
+  closeCspReportStore,
+  flushPendingReports,
+  readPersistedSummaries,
+} from '../../arkhe-intra/lib/csp-report.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -131,4 +138,102 @@ test('G14: app/layout.tsx passa no verificador AST exigindo await headers()', ()
   const res = checkRootLayoutSource(layoutSource, 'layout.tsx');
   assert.equal(res.ok, true, res.message || 'app/layout.tsx deve passar em checkRootLayoutSource');
   assert.equal(res.hasAwaitHeaders, true, 'app/layout.tsx deve chamar await headers()');
+});
+
+async function loadCspReportRoute() {
+  const routePath = path.join(APP_ROOT, 'app', 'api', 'csp-report', 'route.ts');
+  assert.equal(
+    fs.existsSync(routePath),
+    true,
+    'apps/arkhe-enterprise/app/api/csp-report/route.ts deve existir para evitar 403 do catch-all',
+  );
+  const source = fs.readFileSync(routePath, 'utf8');
+  const ts = require(require.resolve('typescript', { paths: [APP_ROOT, REPO_ROOT] }));
+  const intraRouteUrl = pathToFileURL(
+    path.join(REPO_ROOT, 'apps', 'arkhe-intra', 'app', 'api', 'csp-report', 'route.ts'),
+  ).href;
+  const intraLibUrl = pathToFileURL(
+    path.join(REPO_ROOT, 'apps', 'arkhe-intra', 'lib', 'csp-report.mjs'),
+  ).href;
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+    },
+    fileName: 'route.ts',
+  }).outputText
+    .replace(/from\s+['"]@intra\/app\/api\/csp-report\/route(?:\.ts)?['"]/g, `from '${intraRouteUrl}'`)
+    .replace(/from\s+['"]@intra\/lib\/csp-report\.mjs['"]/g, `from '${intraLibUrl}'`);
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(transpiled, 'utf8').toString('base64')}`;
+  return await import(dataUrl);
+}
+
+test('POST /api/csp-report responde 204 (application/csp-report), 415 (application/json), 413 (> 64 KiB) e persiste via lib/csp-report.mjs', async () => {
+  const { POST, runtime, dynamic } = await loadCspReportRoute();
+  assert.equal(typeof POST, 'function', 'app/api/csp-report/route.ts deve exportar POST');
+  assert.equal(runtime, 'nodejs');
+  assert.equal(dynamic, 'force-dynamic');
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arkhe-enterprise-csp-'));
+  const prevDir = process.env.ARKHE_INTRA_DATA_DIR;
+  process.env.ARKHE_INTRA_DATA_DIR = dataDir;
+
+  try {
+    const endpoint = 'https://enterprise.arkhe.local/api/csp-report';
+
+    // 1) Content-Type inválido (application/json) -> 415
+    const unsupportedRes = await POST(
+      new Request(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ 'csp-report': {} }),
+      }),
+    );
+    assert.equal(unsupportedRes.status, 415);
+
+    // 2) Payload > 64 KiB -> 413
+    const oversizedBody = 'x'.repeat(MAX_CSP_REPORT_BYTES + 1);
+    const oversizedRes = await POST(
+      new Request(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/csp-report',
+          'content-length': String(Buffer.byteLength(oversizedBody)),
+        },
+        body: oversizedBody,
+      }),
+    );
+    assert.equal(oversizedRes.status, 413);
+
+    // 3) Relatório válido com application/csp-report -> 204 + persistência em SQLite
+    const validRes = await POST(
+      new Request(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/csp-report' },
+        body: JSON.stringify({
+          'csp-report': {
+            'document-uri': 'https://enterprise.arkhe.local/',
+            'effective-directive': 'script-src',
+            'blocked-uri': 'https://enterprise.arkhe.local/static/blocked.js',
+          },
+        }),
+      }),
+    );
+    assert.equal(validRes.status, 204);
+    await flushPendingReports();
+
+    const summaries = readPersistedSummaries({ dataDir });
+    const persisted = summaries.find(
+      row =>
+        row.directive === 'script-src' &&
+        row.documentUri === 'https://enterprise.arkhe.local/',
+    );
+    assert.ok(persisted, 'relatório CSP enviado ao endpoint enterprise deve ser persistido via lib/csp-report.mjs');
+    assert.equal(persisted.classification, 'LEGITIMATE_FIRST_PARTY');
+  } finally {
+    closeCspReportStore(dataDir);
+    if (prevDir === undefined) delete process.env.ARKHE_INTRA_DATA_DIR;
+    else process.env.ARKHE_INTRA_DATA_DIR = prevDir;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 });

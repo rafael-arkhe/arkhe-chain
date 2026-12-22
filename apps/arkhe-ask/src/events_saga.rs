@@ -227,10 +227,19 @@ impl SagaCompensationReconciler {
         } else {
             // Falha ocorreu antes de arkhe-custody emitir custody_receipt_id;
             // não há recibo remoto para tombstone e a linha já está bloqueada do relay Kafka.
-            record_saga_compensation_retry("local_abort");
-            let _ = self.store.mark_saga_compensated(&candidate).await?;
+            let promoted = self.store.mark_saga_compensated(&candidate).await?;
             let pending_after = self.store.pending_saga_compensation_count().await?;
             record_saga_compensation_pending(pending_after);
+            if !promoted {
+                record_saga_compensation_retry("lease_expired");
+                tracing::warn!(
+                    saga_id = %candidate.saga_id,
+                    event_id = %candidate.event_id,
+                    "lease de reconciliação Saga expirou antes de marcar compensated no caminho local_abort"
+                );
+                return Ok(SagaCompensationCycleOutcome::RetryScheduled);
+            }
+            record_saga_compensation_retry("local_abort");
             tracing::warn!(
                 saga_id = %candidate.saga_id,
                 event_id = %candidate.event_id,

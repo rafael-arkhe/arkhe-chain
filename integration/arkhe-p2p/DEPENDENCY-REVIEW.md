@@ -75,7 +75,7 @@ e prazos são limitados. Estes limites não eliminam spam, eclipse ou Sybil.
 Há suporte a múltiplos relays configurados; isso não exige concordância entre
 relays nem prova disponibilidade global. Web-of-trust não foi implementada:
 uma futura allowlist de publishers seria política de descoberta, não substituto
-para digest independente nem evidência de veracidade do artefacto.
+para digest independente nem evidência de veracidade do artefato.
 
 `cargo audit --file integration/arkhe-p2p/Cargo.lock --json` executado em
 2026-10-23: 198 dependências, zero vulnerabilidades encontradas, um aviso
@@ -120,7 +120,7 @@ Validação local da política em 2026-10-23:
   Não se alteraram o manifest ou o lockfile da aplicação nesses testes.
 - YAML do workflow analisado localmente e job presente. Não houve execução
   hospedada, publicação deste workflow ou ativação de monitoramento periódico.
-- Manifest E02: os 101 ficheiros continuam iguais.
+- Manifest E02: os 101 arquivos continuam iguais.
 
 Referência da configuração: [cargo-deny](https://embarkstudios.github.io/cargo-deny/checks/cfg.html).
 
@@ -128,7 +128,7 @@ Referência da configuração: [cargo-deny](https://embarkstudios.github.io/carg
 
 Executados: 13 testes de aquisição, 5 testes Bao, 1 doctest compile-fail;
 `cargo clippy --locked --all-targets -- -D warnings`; formatação Rust;
-manifest E02 com os 101 ficheiros preservados.
+manifest E02 com os 101 arquivos preservados.
 
 Continuam pendentes Bao sobre rede com protocolo explícito e cancelamento,
 smoke público do novo adaptador, integração UI, política opcional de publishers

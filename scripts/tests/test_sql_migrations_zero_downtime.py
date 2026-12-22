@@ -267,9 +267,11 @@ $$ LANGUAGE plpgsql;
                 "storage/sql/migrations",
                 "apps/arkhe-custody/migrations",
                 "integration/arkhe-ritual/migrations",
+                "packaging/core/deploy/cloud/migrations",
             ),
         )
         self.assertEqual(len(linter.HISTORICAL_ARKHE_ASK_MIGRATIONS), 16)
+        self.assertEqual(len(linter.HISTORICAL_CLOUD_MIGRATIONS), 12)
         self.assertEqual(
             linter.HISTORICAL_ARKHE_CUSTODY_MIGRATIONS,
             frozenset(
@@ -331,6 +333,27 @@ $$ LANGUAGE plpgsql;
             )
             self.assertIn(
                 "integration/arkhe-ritual/migrations/20261222000099_blocking.sql", violating_files
+            )
+            rules = {v.rule for v in report.violations}
+            self.assertIn(linter.RULE_MISSING_LOCK_TIMEOUT, rules)
+            self.assertIn(linter.RULE_NON_CONCURRENT_INDEX, rules)
+
+    def test_default_dirs_reject_blocking_migrations_in_cloud_billing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            mig_dir = repo / "packaging/core/deploy/cloud/migrations"
+            mig_dir.mkdir(parents=True)
+            (mig_dir / "20261222000099_blocking_cloud_billing.sql").write_text(
+                "CREATE INDEX idx_blocking_cloud_billing ON billing_accounts (tenant_id);\n",
+                encoding="utf-8",
+            )
+
+            report = linter.run_lint(repo)
+            self.assertEqual(report.status, "failed")
+            violating_files = {v.file for v in report.violations}
+            self.assertIn(
+                "packaging/core/deploy/cloud/migrations/20261222000099_blocking_cloud_billing.sql",
+                violating_files,
             )
             rules = {v.rule for v in report.violations}
             self.assertIn(linter.RULE_MISSING_LOCK_TIMEOUT, rules)

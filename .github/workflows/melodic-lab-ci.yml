@@ -50,3 +50,6 @@ jobs:
 
       - name: Run Vitest unit test suite
         run: pnpm --filter @arkhe/melodic-lab run test --watch=false
+
+      - name: Production build & < 500 kB bundle budget
+        run: pnpm --filter @arkhe/melodic-lab run build

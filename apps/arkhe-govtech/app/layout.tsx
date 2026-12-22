@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
 import '@arkhe/ui/tokens.css';
 import '@arkhe/ui/styles/base.css';
 import '@arkhe/ui/styles/govtech.css';
@@ -34,7 +35,8 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  await headers();
   return (
     <html lang="pt-BR" data-theme="light" data-surface="govtech">
       <body>

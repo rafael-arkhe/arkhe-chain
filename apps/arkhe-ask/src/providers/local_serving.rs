@@ -93,6 +93,13 @@ fn parse_grounded_answer(raw: &str) -> Result<GeneratedAnswer, String> {
     })
 }
 
+fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    for (name, value) in arkhe_telemetry::current_w3c_headers() {
+        req = req.header(name, value);
+    }
+    req
+}
+
 fn build_streaming_http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -214,10 +221,7 @@ impl LlmProvider for OllamaLlmProvider {
             }
         });
 
-        let mut response = self
-            .stream_client
-            .post(&url)
-            .json(&request)
+        let mut response = apply_w3c_headers(self.stream_client.post(&url).json(&request))
             .send()
             .await
             .map_err(|_| "ollama: indisponível ou timeout durante streaming".to_string())?;
@@ -413,6 +417,7 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
         for (name, value) in &cfg.extra_headers {
             req_builder = req_builder.header(name.as_str(), value.as_str());
         }
+        req_builder = apply_w3c_headers(req_builder);
 
         let mut response = req_builder.json(&body).send().await.map_err(|err| {
             let sanitized = cfg.api_key.redact_in(&err.to_string());

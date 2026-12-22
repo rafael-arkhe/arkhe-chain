@@ -47,32 +47,96 @@ test('styles.css imports @arkhe/ui and maps offline typography variables', () =>
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });
 
-test('server.ts enforces Content-Security-Policy with font-src self', async () => {
+function parseCspDirectives(header: string): Map<string, string[]> {
+  const directives = new Map<string, string[]>();
+  for (const part of header.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const [name, ...values] = trimmed.split(/\s+/);
+    directives.set(name.toLowerCase(), values);
+  }
+  return directives;
+}
+
+test('server.ts enforces Content-Security-Policy without unsafe-inline in script-src and rotates 32-hex nonce per request', async () => {
   const serverTs = readFileSync(join(srcRoot, 'server.ts'), 'utf-8');
   const securityHeadersTs = readFileSync(join(srcRoot, 'security-headers.ts'), 'utf-8');
   const {OFFLINE_CSP, securityHeadersMiddleware} = await import('../src/security-headers.ts');
   assert.match(serverTs, /securityHeadersMiddleware/);
+  assert.match(serverTs, /cspNonce/);
   assert.match(securityHeadersTs, /Content-Security-Policy/);
-  assert.match(OFFLINE_CSP, /font-src\s+'self'/);
-  assert.match(OFFLINE_CSP, /script-src-attr\s+'none'/);
-  assert.match(OFFLINE_CSP, /base-uri\s+'none'/);
 
-  const headers = new Map<string, string>();
-  let nextCalled = false;
-  securityHeadersMiddleware(
-    {} as never,
-    {
-      setHeader(name: string, value: string) {
-        headers.set(name.toLowerCase(), value);
-      },
-    } as never,
-    () => {
-      nextCalled = true;
-    },
+  const staticDirectives = parseCspDirectives(OFFLINE_CSP);
+  const staticScriptSrc = staticDirectives.get('script-src') ?? [];
+  assert.ok(staticScriptSrc.includes("'self'"), 'OFFLINE_CSP script-src deve conter \'self\'');
+  assert.ok(
+    !staticScriptSrc.includes("'unsafe-inline'"),
+    'OFFLINE_CSP script-src não deve conter \'unsafe-inline\'',
   );
-  assert.equal(nextCalled, true);
-  assert.equal(headers.get('content-security-policy'), OFFLINE_CSP);
-  assert.equal(headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(staticDirectives.get('font-src'), ["'self'"]);
+  assert.deepEqual(staticDirectives.get('script-src-attr'), ["'none'"]);
+  assert.deepEqual(staticDirectives.get('object-src'), ["'none'"]);
+  assert.deepEqual(staticDirectives.get('base-uri'), ["'none'"]);
+  assert.deepEqual(staticDirectives.get('frame-ancestors'), ["'none'"]);
+
+  const invokeMiddleware = () => {
+    const headers = new Map<string, string>();
+    const locals: Record<string, unknown> = {};
+    let nextCalled = false;
+    securityHeadersMiddleware(
+      {} as never,
+      {
+        locals,
+        setHeader(name: string, value: string) {
+          headers.set(name.toLowerCase(), value);
+        },
+      } as never,
+      () => {
+        nextCalled = true;
+      },
+    );
+    return {headers, locals, nextCalled};
+  };
+
+  const first = invokeMiddleware();
+  const second = invokeMiddleware();
+
+  assert.equal(first.nextCalled, true);
+  assert.equal(second.nextCalled, true);
+
+  for (const res of [first, second]) {
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const csp = res.headers.get('content-security-policy');
+    assert.ok(csp, 'Cabeçalho Content-Security-Policy obrigatório');
+    const directives = parseCspDirectives(csp);
+    const scriptSrc = directives.get('script-src') ?? [];
+    assert.ok(scriptSrc.includes("'self'"), 'script-src deve conter \'self\'');
+    assert.ok(
+      !scriptSrc.includes("'unsafe-inline'"),
+      'script-src não deve conter \'unsafe-inline\'',
+    );
+    assert.deepEqual(directives.get('script-src-attr'), ["'none'"]);
+    assert.deepEqual(directives.get('object-src'), ["'none'"]);
+    assert.deepEqual(directives.get('base-uri'), ["'none'"]);
+    assert.deepEqual(directives.get('frame-ancestors'), ["'none'"]);
+    assert.deepEqual(directives.get('font-src'), ["'self'"]);
+  }
+
+  const extractNonce = (csp: string): string => {
+    const scriptSrc = parseCspDirectives(csp).get('script-src') ?? [];
+    const nonceToken = scriptSrc.find((token) => /^'nonce-[0-9a-f]{32}'$/.test(token));
+    assert.ok(nonceToken, `Esperado nonce 32-hex em script-src, obtido: ${scriptSrc.join(' ')}`);
+    return nonceToken.slice("'nonce-".length, -1);
+  };
+
+  const nonce1 = extractNonce(first.headers.get('content-security-policy') ?? '');
+  const nonce2 = extractNonce(second.headers.get('content-security-policy') ?? '');
+  assert.match(nonce1, /^[0-9a-f]{32}$/);
+  assert.match(nonce2, /^[0-9a-f]{32}$/);
+  assert.notEqual(nonce1, nonce2, 'Cada requisição deve gerar um nonce CSP distinto');
+  assert.equal(first.locals['cspNonce'], nonce1);
+  assert.equal(second.locals['cspNonce'], nonce2);
 });
 
 test('all <mat-icon> usages in Melodic Lab use registered svgIcon names with zero ligatures', () => {
