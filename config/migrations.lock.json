@@ -43,7 +43,9 @@
         "20261221000016_outbox_saga_state.sql": "8072541a1974390d078a6aaccbed9d6ea0472472b8b60ce4c02b78e6c7fb90ba",
         "20261221000017_outbox_saga_compensation_idx.sql": "78d69c7ff80c30aa43a3ff1197577a96ec488868a0b661ad52caefac3b2fa574",
         "20261221000018_outbox_claimable_custody_idx.sql": "fbf4197ce7b2553144fb3472d1197312270649781a0ee4fa755f6c1bf74790d8",
-        "20261222000001_kafka_quarantine_retention.sql": "69e207752a609a5140283d031c67a78fcc2d27e238b8a95cfddcd413b2fa49db"
+        "20261222000001_kafka_quarantine_retention.sql": "69e207752a609a5140283d031c67a78fcc2d27e238b8a95cfddcd413b2fa49db",
+        "20261222000002_kafka_quarantine_expires_at_idx.sql": "06c0a0baeaa78f6a68f10e28086b9dc47feedb7fb8f44bc1af160370904fa317",
+        "20261222000003_kafka_quarantine_purge_batched.sql": "48a173690eeec02204f8c6ac323c6e746f6e0e797dfe3eac4930bab437921cac"
       }
     },
     "arkhe-custody": {

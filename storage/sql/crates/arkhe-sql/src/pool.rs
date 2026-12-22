@@ -1,4 +1,4 @@
-use std::str::FromStr;
+use std::{str::FromStr, time::Duration};
 
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -54,6 +54,7 @@ where
 pub struct PgPoolConfig {
     pub max_connections: u32,
     pub statement_cache_capacity: usize,
+    pub acquire_timeout: Option<Duration>,
 }
 
 impl PgPoolConfig {
@@ -62,6 +63,7 @@ impl PgPoolConfig {
         Self {
             max_connections,
             statement_cache_capacity: DEFAULT_PG_STATEMENT_CACHE_CAPACITY,
+            acquire_timeout: None,
         }
     }
 
@@ -71,6 +73,12 @@ impl PgPoolConfig {
         Self::from_env_with(max_connections, |k| std::env::var(k).ok())
     }
 
+    /// Cria uma configuração a partir do ambiente com `max_connections` e `acquire_timeout`
+    /// explícitos, mantendo `statement_cache_capacity = 0` como padrão seguro para PgBouncer.
+    pub fn from_env_or_defaults(max_connections: u32, acquire_timeout: Duration) -> Self {
+        Self::from_env(max_connections).with_acquire_timeout(acquire_timeout)
+    }
+
     pub(crate) fn from_env_with<F>(max_connections: u32, lookup: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
@@ -78,6 +86,7 @@ impl PgPoolConfig {
         Self {
             max_connections,
             statement_cache_capacity: resolve_statement_cache_capacity_with(lookup),
+            acquire_timeout: None,
         }
     }
 
@@ -87,27 +96,36 @@ impl PgPoolConfig {
         self
     }
 
+    /// Define `acquire_timeout` para o pool PostgreSQL.
+    pub const fn with_acquire_timeout(mut self, acquire_timeout: Duration) -> Self {
+        self.acquire_timeout = Some(acquire_timeout);
+        self
+    }
+
     /// Constrói [`PgConnectOptions`] aplicando `statement_cache_capacity` configurada.
     pub fn connect_options(&self, database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
         Ok(PgConnectOptions::from_str(database_url)?
             .statement_cache_capacity(self.statement_cache_capacity))
     }
 
-    /// Abre um [`PgPool`] com `max_connections` e `statement_cache_capacity` configurados.
+    /// Abre um [`PgPool`] com `max_connections`, `acquire_timeout` e `statement_cache_capacity` configurados.
     pub async fn connect(&self, database_url: &str) -> Result<PgPool, sqlx::Error> {
         let opts = self.connect_options(database_url)?;
-        PgPoolOptions::new()
-            .max_connections(self.max_connections)
-            .connect_with(opts)
-            .await
+        let mut pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        if let Some(timeout) = self.acquire_timeout {
+            pool_opts = pool_opts.acquire_timeout(timeout);
+        }
+        pool_opts.connect_with(opts).await
     }
 
-    /// Cria um [`PgPool`] lazy com `max_connections` e `statement_cache_capacity` configurados.
+    /// Cria um [`PgPool`] lazy com `max_connections`, `acquire_timeout` e `statement_cache_capacity` configurados.
     pub fn connect_lazy(&self, database_url: &str) -> Result<PgPool, sqlx::Error> {
         let opts = self.connect_options(database_url)?;
-        Ok(PgPoolOptions::new()
-            .max_connections(self.max_connections)
-            .connect_lazy_with(opts))
+        let mut pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        if let Some(timeout) = self.acquire_timeout {
+            pool_opts = pool_opts.acquire_timeout(timeout);
+        }
+        Ok(pool_opts.connect_lazy_with(opts))
     }
 }
 
