@@ -763,6 +763,16 @@
               }
             }
           },
+          "202": {
+            "description": "Settlement entered or remained in RECONCILIATION_REQUIRED after RPC timeout; duplicate dispatch blocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconciliationRequiredResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
@@ -1454,7 +1464,8 @@
           "addressLookupTables": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
-          }
+          },
+          "idempotencyKey": { "type": ["string", "null"] }
         },
         "additionalProperties": false
       },
@@ -2043,7 +2054,41 @@
         "type": "object",
         "required": ["txSignature"],
         "properties": {
-          "txSignature": { "type": "string" }
+          "txSignature": { "type": "string" },
+          "idempotencyKey": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "ReconciliationRequiredResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "settlementPhase",
+          "idempotencyKey",
+          "receiptId",
+          "txSignature",
+          "attempts",
+          "duplicateDispatchBlocked"
+        ],
+        "properties": {
+          "status": { "type": "string", "const": "RECONCILIATION_REQUIRED" },
+          "settlementPhase": {
+            "type": "string",
+            "enum": [
+              "PREPARED",
+              "DISPATCHED",
+              "RECONCILIATION_REQUIRED",
+              "COMMITTED",
+              "COMPENSATED"
+            ]
+          },
+          "idempotencyKey": { "type": "string" },
+          "receiptId": { "type": "string" },
+          "txSignature": { "type": "string" },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "lastError": { "type": ["string", "null"] },
+          "authorization": { "type": "null" },
+          "duplicateDispatchBlocked": { "type": "boolean" }
         },
         "additionalProperties": false
       },
@@ -2051,7 +2096,8 @@
         "type": "object",
         "required": ["txSignature"],
         "properties": {
-          "txSignature": { "type": "string" }
+          "txSignature": { "type": "string" },
+          "idempotencyKey": { "type": "string" }
         },
         "additionalProperties": false
       },
@@ -2062,17 +2108,49 @@
           "tracked": { "type": "boolean" },
           "receiptId": { "type": "string" },
           "txSignature": { "type": "string" },
-          "enqueuedAt": { "type": "integer" }
+          "enqueuedAt": { "type": "integer" },
+          "idempotencyKey": { "type": "string" },
+          "settlementPhase": {
+            "type": "string",
+            "enum": [
+              "PREPARED",
+              "DISPATCHED",
+              "RECONCILIATION_REQUIRED",
+              "COMMITTED",
+              "COMPENSATED"
+            ]
+          }
         },
         "additionalProperties": false
       },
       "PendingReconciliationItem": {
         "type": "object",
-        "required": ["receiptId", "txSignature", "enqueuedAt", "attempts", "completed"],
+        "required": [
+          "receiptId",
+          "idempotencyKey",
+          "txSignature",
+          "phase",
+          "enqueuedAt",
+          "updatedAt",
+          "attempts",
+          "completed"
+        ],
         "properties": {
           "receiptId": { "type": "string" },
+          "idempotencyKey": { "type": "string" },
           "txSignature": { "type": "string" },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "PREPARED",
+              "DISPATCHED",
+              "RECONCILIATION_REQUIRED",
+              "COMMITTED",
+              "COMPENSATED"
+            ]
+          },
           "enqueuedAt": { "type": "integer" },
+          "updatedAt": { "type": "integer" },
           "attempts": { "type": "integer", "minimum": 0 },
           "lastError": { "type": ["string", "null"] },
           "completed": { "type": "boolean" }

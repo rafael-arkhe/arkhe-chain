@@ -19,3 +19,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# Placeholders opcionais (`cargo-generate.toml`, padrão `false` para evitar peso de compilação):
+# - `enable_proptest = true`: adicione `proptest = "=1.9.0"` em `[dev-dependencies]`.
+# - `enable_fuzz = true`: registre o alvo `cargo-fuzz` / `libFuzzer` em `fuzz/Cargo.toml`.

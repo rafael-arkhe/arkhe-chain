@@ -318,24 +318,23 @@ def _build_instance_alertmanager_webhook(
     *,
     instance: str,
     starts_at: str,
+    siem: str = "arkhe-jules",
     decision: str = "",
-    extra_description: str = "",
 ) -> dict[str, object]:
-    """Constrói webhook Alertmanager baseado apenas em ``instance`` (sem labels K8s de pod)."""
-    description = rule.get("description", "")
-    if extra_description:
-        description = f"{description} {extra_description}".strip()
+    """Constrói webhook Alertmanager baseado apenas em ``instance`` (sem k8s_ns_name/k8s_pod_name)."""
     labels: dict[str, str] = {
         "alertname": rule["alertname"],
         "severity": rule["severity"],
         "category": rule["category"],
         "instance": instance,
         "soc": "true",
+        "siem": siem,
+        "pager": "oncall-soc",
     }
     if decision:
         labels["decision"] = decision
     return {
-        "receiver": "arkhe-soc-ir-webhook",
+        "receiver": "soc-webhook-critical",
         "status": "firing",
         "alerts": [
             {
@@ -343,7 +342,7 @@ def _build_instance_alertmanager_webhook(
                 "labels": labels,
                 "annotations": {
                     "summary": rule.get("summary", ""),
-                    "description": description,
+                    "description": rule.get("description", ""),
                 },
                 "startsAt": starts_at,
             }
@@ -351,157 +350,182 @@ def _build_instance_alertmanager_webhook(
     }
 
 
-def _verify_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
-    """Valida contenção e bundle forense fail-closed para alertas baseados em ``instance``."""
+def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
+    """Cenários tabletop determinísticos de PB-IR-05 (instance-only) e proteção fail-closed."""
     soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
-    instance_scenarios = (
-        ("ArkheSocL10QuarantineActive", "127.0.0.1:9108", "SEV-1", 300.0, ""),
-        ("ArkheSocSafetySidecarUnhealthy", "127.0.0.1:9109", "SEV-1", 300.0, ""),
-        ("ArkheSocSafetySidecarVetoSpike", "127.0.0.1:9109", "SEV-2", 900.0, "veto"),
-        ("ArkheSocFalcoExporterDown", "falco-exporter:9376", "SEV-1", 300.0, ""),
+    assert "ArkheSocL10QuarantineActive" in soc_rules
+    assert "ArkheSocSafetySidecarUnhealthy" in soc_rules
+    assert "ArkheSocSafetySidecarVetoSpike" in soc_rules
+    assert "ArkheSocFalcoExporterDown" in soc_rules
+
+    # 1. ArkheSocL10QuarantineActive (dry-run, instance loopback sem k8s_ns_name/k8s_pod_name)
+    l10_webhook = _build_instance_alertmanager_webhook(
+        soc_rules["ArkheSocL10QuarantineActive"],
+        instance="127.0.0.1:9100",
+        starts_at="2026-12-22T10:00:15Z",
+        siem="arkhe-jules",
     )
-
-    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb05-instance-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb05-l10-") as tmp:
         tmp_path = Path(tmp)
-        for alertname, instance, expected_sev, expected_ceiling, decision in instance_scenarios:
-            assert alertname in soc_rules, f"Regra {alertname} ausente em soc-security-rules.yml."
-            rule = soc_rules[alertname]
-            webhook = _build_instance_alertmanager_webhook(
-                rule,
-                instance=instance,
-                starts_at="2026-12-20T19:10:10Z",
-                decision=decision,
-            )
+        alert_file = tmp_path / "alert-l10.json"
+        bundle_dir = tmp_path / "bundle-l10"
+        alert_file.write_text(json.dumps(l10_webhook, indent=2), encoding="utf-8")
 
-            alert_file = tmp_path / f"alert-{alertname}.json"
-            bundle_dir = tmp_path / f"bundle-{alertname}"
-            alert_file.write_text(json.dumps(webhook, indent=2), encoding="utf-8")
-
-            proc = _run_ir_cli(
-                "--alert-file",
-                str(alert_file),
-                "--mode",
-                "dry-run",
-                "--output-dir",
-                str(bundle_dir),
-                "--detected-at",
-                "2026-12-20T19:10:00Z",
-                "--contained-at",
-                "2026-12-20T19:10:35Z",
-                "--json",
-            )
-            assert proc.returncode == 0, (
-                f"CLI falhou para {alertname} (instance={instance}): {proc.stderr}\n{proc.stdout}"
-            )
-
-            for filename in (*ir.REQUIRED_BUNDLE_FILES, ir.SHA256SUMS_FILENAME):
-                assert (bundle_dir / filename).is_file(), f"Arquivo ausente: {filename}"
-
-            metadata = json.loads(
-                (bundle_dir / "incident-metadata.json").read_text(encoding="utf-8")
-            )
-            assert metadata["preserve_evidence_before_termination"] is True
-            assert metadata["playbook_containment_ceiling_seconds"] == expected_ceiling
-            alert_meta = metadata["alert"]
-            assert alert_meta["alertname"] == alertname
-            assert alert_meta["severity_level"] == expected_sev
-            assert alert_meta["target_scope"] == ir.AlertTargetScope.INSTANCE.value
-            assert alert_meta["instance"] == instance
-            assert alert_meta["k8s_ns_name"] == ""
-            assert alert_meta["k8s_pod_name"] == ""
-            if decision:
-                assert alert_meta["decision"] == decision
-
-            plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
-            assert plan["mode"] == "dry-run"
-            assert plan["target_scope"] == ir.AlertTargetScope.INSTANCE.value
-            assert plan["target"]["scope"] == ir.AlertTargetScope.INSTANCE.value
-            assert plan["target"]["instance"] == instance
-            assert plan["label_patch"] is None
-            assert plan["network_policy"] is None
-            assert plan["commands"] == []
-            assert plan["runtime_halt"]["emergency_halt"] is True
-            assert any(
-                isinstance(item, dict)
-                and item.get("action") == "enforce_instance_fail_closed_containment"
-                and item.get("instance") == instance
-                for item in plan["containment_actions"]
-            ), f"containment_actions inválido para alerta instance-scoped {alertname}: {plan!r}"
-
-            verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
-            assert verify_proc.returncode == 0, verify_proc.stderr
-            verify_payload = json.loads(verify_proc.stdout)
-            assert verify_payload["ok"] is True
-
-        # Modo runtime para alerta PB-IR-05 grava emergency.halt=true e revogação com target_instance
-        sidecar_alert_file = tmp_path / "alert-ArkheSocSafetySidecarUnhealthy.json"
-        runtime_bundle = tmp_path / "bundle-sidecar-runtime"
-        runtime_state = tmp_path / "runtime-state-sidecar"
-        rt_proc = _run_ir_cli(
+        proc = _run_ir_cli(
             "--alert-file",
-            str(sidecar_alert_file),
-            "--mode",
-            "runtime",
-            "--output-dir",
-            str(runtime_bundle),
-            "--runtime-state-dir",
-            str(runtime_state),
-            "--detected-at",
-            "2026-12-20T19:10:00Z",
-            "--contained-at",
-            "2026-12-20T19:10:25Z",
-        )
-        assert rt_proc.returncode == 0, rt_proc.stderr
-        assert "emergency.halt=true" in (runtime_state / "arkhe-chain.properties").read_text(
-            encoding="utf-8"
-        )
-        revocations = json.loads(
-            (runtime_state / "session-revocations.json").read_text(encoding="utf-8")
-        )
-        assert revocations["fail_closed"] is True
-        assert revocations["target_scope"] == ir.AlertTargetScope.INSTANCE.value
-        assert revocations["target_instance"] == "127.0.0.1:9109"
-        assert _run_ir_cli("--verify-bundle", str(runtime_bundle)).returncode == 0
-
-        # Fail-closed: --mode kubernetes exige k8s_ns_name e k8s_pod_name (rejeita alerta instance-only)
-        k8s_proc = _run_ir_cli(
-            "--alert-file",
-            str(sidecar_alert_file),
-            "--mode",
-            "kubernetes",
-            "--output-dir",
-            str(tmp_path / "bundle-k8s-rejected"),
-            "--detected-at",
-            "2026-12-20T19:10:00Z",
-            "--contained-at",
-            "2026-12-20T19:10:25Z",
-        )
-        assert k8s_proc.returncode != 0, (
-            "--mode kubernetes deve falhar fail-closed para alerta sem k8s_ns_name/k8s_pod_name."
-        )
-
-        # Fail-closed: instance inválido deve ser rejeitado pelo parser
-        bad_instance_webhook = _build_instance_alertmanager_webhook(
-            soc_rules["ArkheSocL10QuarantineActive"],
-            instance="127.0.0.1:9108; rm -rf /",
-            starts_at="2026-12-20T19:10:10Z",
-        )
-        bad_file = tmp_path / "alert-bad-instance.json"
-        bad_file.write_text(json.dumps(bad_instance_webhook), encoding="utf-8")
-        bad_proc = _run_ir_cli(
-            "--alert-file",
-            str(bad_file),
+            str(alert_file),
             "--mode",
             "dry-run",
             "--output-dir",
-            str(tmp_path / "bundle-bad-instance"),
+            str(bundle_dir),
+            "--detected-at",
+            "2026-12-22T10:00:00Z",
+            "--contained-at",
+            "2026-12-22T10:00:40Z",
+            "--json",
         )
-        assert bad_proc.returncode != 0, "Parser deve rejeitar valor malformado de instance."
+        assert proc.returncode == 0, f"CLI falhou para PB-IR-05 L10: {proc.stderr}\n{proc.stdout}"
 
+        metadata = json.loads((bundle_dir / "incident-metadata.json").read_text(encoding="utf-8"))
+        assert metadata["alert"]["target_scope"] == ir.AlertTargetScope.RUNTIME_INSTANCE.value
+        assert metadata["alert"]["instance"] == "127.0.0.1:9100"
 
-def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
-    """Teste consumidor obrigatório para alertas PB-IR-05 e ArkheSocFalcoExporterDown por instance."""
-    _verify_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle()
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["target_scope"] == ir.AlertTargetScope.RUNTIME_INSTANCE.value
+        assert plan["target"]["instance"] == "127.0.0.1:9100"
+        assert plan["runtime_halt"]["emergency_halt"] is True
+        assert plan["commands"] == []
+        action_names = {item["action"] for item in plan["containment_actions"]}
+        assert "enforce_runtime_emergency_halt" in action_names
+        assert "preserve_loopback_telemetry_and_receipts" in action_names
+
+        timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+        assert timeline["mttd_seconds"] == 15.0
+        assert timeline["mttr_containment_seconds"] == 25.0
+        assert timeline["within_mttr_sla"] is True
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # 2. ArkheSocSafetySidecarUnhealthy (runtime, grava emergency.halt=true + revogação de sessão)
+    sidecar_webhook = _build_instance_alertmanager_webhook(
+        soc_rules["ArkheSocSafetySidecarUnhealthy"],
+        instance="127.0.0.1:9101",
+        starts_at="2026-12-22T10:10:10Z",
+        siem="arkhe-safety-sidecar",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb05-sidecar-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-sidecar.json"
+        bundle_dir = tmp_path / "bundle-sidecar"
+        state_dir = tmp_path / "runtime-state"
+        alert_file.write_text(json.dumps(sidecar_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "runtime",
+            "--output-dir",
+            str(bundle_dir),
+            "--runtime-state-dir",
+            str(state_dir),
+            "--detected-at",
+            "2026-12-22T10:10:00Z",
+            "--contained-at",
+            "2026-12-22T10:10:30Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-05 Sidecar: {proc.stderr}\n{proc.stdout}"
+        )
+
+        props = (state_dir / "arkhe-chain.properties").read_text(encoding="utf-8")
+        assert "emergency.halt=true" in props
+        revocations = json.loads(
+            (state_dir / "session-revocations.json").read_text(encoding="utf-8")
+        )
+        assert revocations["target_instance"] == "127.0.0.1:9101"
+        assert revocations["target_scope"] == ir.AlertTargetScope.RUNTIME_INSTANCE.value
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+
+    # 3. ArkheSocSafetySidecarVetoSpike (instance-only SEV-2 com label decision preservado)
+    veto_webhook = _build_instance_alertmanager_webhook(
+        soc_rules["ArkheSocSafetySidecarVetoSpike"],
+        instance="127.0.0.1:9101",
+        starts_at="2026-12-22T10:15:10Z",
+        siem="arkhe-safety-sidecar",
+        decision="veto",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb05-veto-") as tmp:
+        bundle_dir = Path(tmp) / "bundle-veto"
+        _, verification = ir.execute_incident_response(
+            veto_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-22T10:15:00Z",
+            contained_at="2026-12-22T10:15:30Z",
+        )
+        assert verification.ok, (
+            f"Falha para ArkheSocSafetySidecarVetoSpike: {verification.findings}"
+        )
+        veto_meta = json.loads((bundle_dir / "incident-metadata.json").read_text(encoding="utf-8"))
+        assert veto_meta["alert"]["target_scope"] == ir.AlertTargetScope.RUNTIME_INSTANCE.value
+        assert veto_meta["alert"]["severity_level"] == "SEV-2"
+        assert veto_meta["alert"]["decision"] == "veto"
+
+    # 4. ArkheSocFalcoExporterDown (instance-only em dry-run)
+    exporter_webhook = _build_instance_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoExporterDown"],
+        instance="falco-exporter:9376",
+        starts_at="2026-12-22T10:20:05Z",
+        siem="falco",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-falco-exporter-") as tmp:
+        bundle_dir = Path(tmp) / "bundle-exporter"
+        _, verification = ir.execute_incident_response(
+            exporter_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-22T10:20:00Z",
+            contained_at="2026-12-22T10:20:20Z",
+        )
+        assert verification.ok, f"Falha para ArkheSocFalcoExporterDown: {verification.findings}"
+
+    # 4. Negativo fail-closed: instance inválido deve ser rejeitado
+    for bad_instance in ("http://127.0.0.1:9100", "127.0.0.1:99999", "bad host;id"):
+        bad_payload = _build_instance_alertmanager_webhook(
+            soc_rules["ArkheSocL10QuarantineActive"],
+            instance=bad_instance,
+            starts_at="2026-12-22T10:30:00Z",
+        )
+        try:
+            ir.parse_alert_payload(bad_payload, mode="dry-run")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"parse_alert_payload deveria rejeitar instance inválido {bad_instance!r}."
+            )
+
+    # 5. Negativo fail-closed: alerta Falco de pod em modo kubernetes continua exigindo k8s_ns/pod
+    pod_alert_missing_k8s = _build_instance_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        instance="127.0.0.1:9376",
+        starts_at="2026-12-22T10:40:00Z",
+        siem="falco",
+    )
+    try:
+        ir.parse_alert_payload(pod_alert_missing_k8s, mode="kubernetes")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(
+            "Modo kubernetes deve continuar exigindo k8s_ns_name e k8s_pod_name fail-closed."
+        )
 
 
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
@@ -951,8 +975,8 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         _verify_quarantined_pod_excluded_from_allow_policies_and_service_endpoints()
 
     def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle(self) -> None:
-        """PB-IR-05 e ArkheSocFalcoExporterDown baseados em instance geram bundle fail-closed."""
-        _verify_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle()
+        """Cenários tabletop PB-IR-05 (L10 quarantine + Safety Sidecar) com alvo instance-only."""
+        test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""

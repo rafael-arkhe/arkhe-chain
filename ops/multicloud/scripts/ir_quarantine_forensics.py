@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -41,7 +42,15 @@ SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
-_INSTANCE_TARGET_RE = re.compile(r"^[A-Za-z0-9\[][A-Za-z0-9._:\[\]-]{0,254}$")
+_INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+class AlertTargetScope(str, Enum):
+    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes vs instância de runtime)."""
+
+    KUBERNETES_POD = "kubernetes_pod"
+    RUNTIME_INSTANCE = "runtime_instance"
+
 
 REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
     "incident-metadata.json",
@@ -159,13 +168,6 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-class AlertTargetScope(str, Enum):
-    """Escopo canônico do alvo de contenção em alertas SOC/Prometheus."""
-
-    K8S_POD = "k8s_pod"
-    INSTANCE = "instance"
-
-
 @dataclasses.dataclass(frozen=True)
 class AlertContext:
     """Contrato normalizado de alerta compatível com Alertmanager e soc-security-rules.yml."""
@@ -179,7 +181,7 @@ class AlertContext:
     starts_at: str
     summary: str = ""
     description: str = ""
-    target_scope: AlertTargetScope = AlertTargetScope.K8S_POD
+    target_scope: AlertTargetScope = AlertTargetScope.KUBERNETES_POD
     instance: str = ""
     decision: str = ""
 
@@ -190,14 +192,13 @@ class AlertContext:
             "severity_level": self.severity_level,
             "category": self.category,
             "target_scope": self.target_scope.value,
+            "instance": self.instance,
             "k8s_ns_name": self.k8s_ns_name,
             "k8s_pod_name": self.k8s_pod_name,
             "startsAt": self.starts_at,
             "summary": self.summary,
             "description": self.description,
         }
-        if self.instance:
-            payload["instance"] = self.instance
         if self.decision:
             payload["decision"] = self.decision
         return payload
@@ -394,21 +395,6 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
             )
         )
 
-    target = plan.get("target")
-    raw_scope = plan.get("target_scope") or (
-        target.get("scope") if isinstance(target, dict) else None
-    )
-    target_scope = str(raw_scope or AlertTargetScope.K8S_POD.value)
-    valid_scopes = {AlertTargetScope.K8S_POD.value, AlertTargetScope.INSTANCE.value}
-    if target_scope not in valid_scopes:
-        findings.append(
-            VerificationFinding(
-                code="QUARANTINE_INVALID_TARGET_SCOPE",
-                path=rel,
-                message=f"Escopo de alvo de quarentena inválido: {target_scope!r}.",
-            )
-        )
-
     commands = plan.get("commands")
     if isinstance(commands, list):
         for cmd in commands:
@@ -427,43 +413,39 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
                         )
                     )
 
-    if target_scope == AlertTargetScope.INSTANCE.value:
-        instance_val = str(target.get("instance", "")).strip() if isinstance(target, dict) else ""
-        if not instance_val:
-            findings.append(
-                VerificationFinding(
-                    code="INSTANCE_TARGET_MISSING",
-                    path=rel,
-                    message="Plano em escopo 'instance' deve registrar target.instance não vazio.",
-                )
+    target_scope = plan.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
+    if target_scope not in {
+        AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.RUNTIME_INSTANCE.value,
+    }:
+        findings.append(
+            VerificationFinding(
+                code="QUARANTINE_INVALID_TARGET_SCOPE",
+                path=rel,
+                message=f"target_scope inválido em quarantine-plan.json: {target_scope!r}.",
             )
+        )
+
+    if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
         if mode == "kubernetes":
             findings.append(
                 VerificationFinding(
-                    code="INSTANCE_KUBERNETES_MODE_UNSUPPORTED",
+                    code="RUNTIME_INSTANCE_KUBERNETES_MODE_UNSUPPORTED",
                     path=rel,
                     message=(
-                        "Modo kubernetes não é suportado para alertas apenas em escopo 'instance' "
+                        "Modo kubernetes não é suportado para alertas em escopo 'runtime_instance' "
                         "(ausência de k8s_ns_name/k8s_pod_name)."
                     ),
                 )
             )
-        containment_actions = plan.get("containment_actions")
-        has_instance_containment = isinstance(containment_actions, list) and any(
-            isinstance(item, dict)
-            and item.get("action") == "enforce_instance_fail_closed_containment"
-            and item.get("instance") == instance_val
-            for item in containment_actions
-        )
-        if not has_instance_containment:
+        target_obj = plan.get("target")
+        raw_instance = target_obj.get("instance") if isinstance(target_obj, dict) else ""
+        if not isinstance(raw_instance, str) or not raw_instance.strip():
             findings.append(
                 VerificationFinding(
-                    code="INSTANCE_CONTAINMENT_ACTION_MISSING",
+                    code="RUNTIME_INSTANCE_TARGET_MISSING",
                     path=rel,
-                    message=(
-                        "containment_actions deve registrar ação "
-                        "enforce_instance_fail_closed_containment para o alvo instance."
-                    ),
+                    message="Plano runtime_instance deve registrar target.instance válido.",
                 )
             )
         runtime_halt = plan.get("runtime_halt")
@@ -472,20 +454,22 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
                 VerificationFinding(
                     code="RUNTIME_HALT_MISSING",
                     path=rel,
-                    message=(
-                        "Plano em escopo 'instance' deve registrar runtime_halt.emergency_halt=true."
-                    ),
+                    message="Plano runtime_instance deve registrar emergency_halt=true (fail-closed).",
                 )
             )
-        elif mode == "runtime" and (
-            not runtime_halt.get("halt_file") or not runtime_halt.get("session_revocation_file")
-        ):
+        containment_actions = plan.get("containment_actions")
+        has_runtime_halt_action = isinstance(containment_actions, list) and any(
+            isinstance(item, dict) and item.get("action") == "enforce_runtime_emergency_halt"
+            for item in containment_actions
+        )
+        if not has_runtime_halt_action:
             findings.append(
                 VerificationFinding(
-                    code="RUNTIME_HALT_MISSING",
+                    code="RUNTIME_CONTAINMENT_ACTIONS_MISSING",
                     path=rel,
                     message=(
-                        "Plano em modo runtime deve registrar halt_file e session_revocation_file."
+                        "Plano runtime_instance deve registrar ação enforce_runtime_emergency_halt "
+                        "em containment_actions."
                     ),
                 )
             )
@@ -886,9 +870,42 @@ def _validate_k8s_name(value: str, field_name: str) -> str:
 
 
 def _validate_instance_target(value: str) -> str:
+    """Valida fail-closed um alvo Prometheus ``instance`` no formato ``host:port``."""
     cleaned = value.strip()
-    if not cleaned or not _INSTANCE_TARGET_RE.match(cleaned):
-        raise ValueError(f"Campo 'instance' inválido para alvo Prometheus/SOC: {value!r}.")
+    if (
+        not cleaned
+        or "://" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or "/" in cleaned
+        or "\\" in cleaned
+    ):
+        raise ValueError(f"Campo 'instance' inválido para alvo de runtime/scrape: {value!r}.")
+
+    if cleaned.startswith("["):
+        close_idx = cleaned.find("]")
+        if close_idx == -1 or close_idx + 2 > len(cleaned) or cleaned[close_idx + 1] != ":":
+            raise ValueError(f"Campo 'instance' IPv6 inválido (esperado [host]:port): {value!r}.")
+        host = cleaned[1:close_idx]
+        port_raw = cleaned[close_idx + 2 :]
+        try:
+            ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(f"Endereço IPv6 inválido em 'instance': {value!r}.") from exc
+    else:
+        if cleaned.count(":") != 1:
+            raise ValueError(f"Campo 'instance' deve estar no formato host:port: {value!r}.")
+        host, port_raw = cleaned.split(":", 1)
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if not _INSTANCE_HOSTNAME_RE.match(host):
+                raise ValueError(f"Host inválido em 'instance': {value!r}.") from None
+
+    if not port_raw.isdigit():
+        raise ValueError(f"Porta inválida em 'instance': {value!r}.")
+    port = int(port_raw)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Porta fora da faixa 1..65535 em 'instance': {value!r}.")
     return cleaned
 
 
@@ -930,44 +947,37 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
     raw_instance = str(labels.get("instance", "")).strip()
-    decision = redact_secrets(str(labels.get("decision", "")).strip())
 
-    if bool(raw_ns) != bool(raw_pod):
-        raise ValueError(
-            "Payload de alerta deve fornecer ambos 'k8s_ns_name' e 'k8s_pod_name' "
-            "ou omiti-los e informar 'instance'."
-        )
-
-    if raw_ns and raw_pod:
+    if raw_ns or raw_pod:
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
         k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
         instance = _validate_instance_target(raw_instance) if raw_instance else ""
-        target_scope = AlertTargetScope.K8S_POD
+        target_scope = AlertTargetScope.KUBERNETES_POD
+    elif mode == "kubernetes":
+        k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
+        k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
+        instance = ""
+        target_scope = AlertTargetScope.KUBERNETES_POD
     elif raw_instance:
         instance = _validate_instance_target(raw_instance)
-        if mode == "kubernetes":
-            raise ValueError(
-                f"Alerta '{alertname}' baseado apenas em 'instance' ({instance}) não suporta "
-                "--mode kubernetes sem 'k8s_ns_name' e 'k8s_pod_name'; utilize --mode runtime "
-                "ou --mode dry-run."
-            )
-        k8s_ns = ""
-        k8s_pod = ""
-        target_scope = AlertTargetScope.INSTANCE
-    elif mode == "runtime":
         k8s_ns = "local-runtime"
         k8s_pod = "arkhe-runtime-local"
+        target_scope = AlertTargetScope.RUNTIME_INSTANCE
+    elif mode == "runtime":
         instance = ""
-        target_scope = AlertTargetScope.K8S_POD
+        k8s_ns = "local-runtime"
+        k8s_pod = "arkhe-runtime-local"
+        target_scope = AlertTargetScope.RUNTIME_INSTANCE
     else:
         raise ValueError(
-            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name') ou 'instance'."
+            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name') ou 'instance' válido."
         )
 
     summary = redact_secrets(str(annotations.get("summary", payload.get("summary", ""))).strip())
     description = redact_secrets(
         str(annotations.get("description", payload.get("description", ""))).strip()
     )
+    decision = redact_secrets(str(labels.get("decision", "")).strip())
 
     return AlertContext(
         alertname=alertname,
@@ -1062,24 +1072,21 @@ def _execute_runtime_containment(
 ) -> dict[str, Any]:
     runtime_state_dir.mkdir(parents=True, exist_ok=True)
     halt_file = runtime_state_dir / "arkhe-chain.properties"
-    halt_lines = [
-        "# Parada de emergência fail-closed gerada por ir_quarantine_forensics.py",
-        f"# incident_alert={alert.alertname}",
-        f"# target_scope={alert.target_scope.value}",
-    ]
-    if alert.instance:
-        halt_lines.append(f"# target_instance={alert.instance}")
-    halt_lines.extend(
-        [
-            f"# contained_at={contained_at_iso}",
-            "emergency.halt=true",
-            "",
-        ]
+    halt_file.write_text(
+        "\n".join(
+            [
+                "# Parada de emergência fail-closed gerada por ir_quarantine_forensics.py",
+                f"# incident_alert={alert.alertname}",
+                f"# contained_at={contained_at_iso}",
+                "emergency.halt=true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
     )
-    halt_file.write_text("\n".join(halt_lines), encoding="utf-8")
 
     revocation_file = runtime_state_dir / "session-revocations.json"
-    revocation_payload: dict[str, Any] = {
+    revocation_payload = {
         "schema_version": SCHEMA_VERSION,
         "fail_closed": True,
         "action": "revoke_all_active_sessions",
@@ -1087,15 +1094,12 @@ def _execute_runtime_containment(
         "severity": alert.severity,
         "category": alert.category,
         "target_scope": alert.target_scope.value,
+        "target_instance": alert.instance,
         "target_namespace": alert.k8s_ns_name,
         "target_pod": alert.k8s_pod_name,
         "revoked_at": contained_at_iso,
         "halt_file": str(halt_file),
     }
-    if alert.instance:
-        revocation_payload["target_instance"] = alert.instance
-    if alert.decision:
-        revocation_payload["decision"] = alert.decision
     revocation_file.write_text(
         json.dumps(revocation_payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -1140,26 +1144,6 @@ def run_security_recovery_drill(
         return sanitize_structure(report)
 
 
-def _build_target_descriptor(alert: AlertContext) -> dict[str, str]:
-    """Retorna descritor estruturado de alvo compatível com escopos k8s_pod e instance."""
-    if alert.target_scope == AlertTargetScope.INSTANCE:
-        target: dict[str, str] = {
-            "scope": AlertTargetScope.INSTANCE.value,
-            "instance": alert.instance,
-        }
-        if alert.decision:
-            target["decision"] = alert.decision
-        return target
-    target = {
-        "scope": AlertTargetScope.K8S_POD.value,
-        "namespace": alert.k8s_ns_name,
-        "pod": alert.k8s_pod_name,
-    }
-    if alert.instance:
-        target["instance"] = alert.instance
-    return target
-
-
 def _capture_redacted_logs(
     alert: AlertContext,
     *,
@@ -1170,7 +1154,7 @@ def _capture_redacted_logs(
         raw_text = log_source.read_text(encoding="utf-8")
         return redact_secrets(raw_text)
 
-    if mode == "kubernetes" and alert.target_scope == AlertTargetScope.K8S_POD:
+    if mode == "kubernetes":
         kubectl = shutil.which("kubectl")
         if kubectl:
             proc = subprocess.run(
@@ -1184,11 +1168,11 @@ def _capture_redacted_logs(
 
     target_ref = (
         f"instance={alert.instance}"
-        if alert.target_scope == AlertTargetScope.INSTANCE
+        if alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE and alert.instance
         else f"{alert.k8s_ns_name}/{alert.k8s_pod_name}"
     )
     fixture_lines = [
-        f"{alert.starts_at} INFO ir-forensics scope={alert.target_scope.value} target={target_ref}",
+        f"{alert.starts_at} INFO ir-forensics target={target_ref} scope={alert.target_scope.value}",
         f"{alert.starts_at} ALERT soc alertname={alert.alertname} severity={alert.severity} category={alert.category}",
         f"{alert.starts_at} INFO containment mode={mode} preserve_evidence_before_termination=true",
         "",
@@ -1197,25 +1181,37 @@ def _capture_redacted_logs(
 
 
 def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[str, Any]:
-    target_descriptor = _build_target_descriptor(alert)
+    target_doc: dict[str, Any] = {
+        "scope": alert.target_scope.value,
+        "namespace": alert.k8s_ns_name,
+        "pod": alert.k8s_pod_name,
+    }
+    if alert.instance:
+        target_doc["instance"] = alert.instance
+
     if mode == "dry-run":
-        if alert.target_scope == AlertTargetScope.INSTANCE:
+        if alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE:
             return {
                 "schema_version": SCHEMA_VERSION,
                 "source": "dry-run-fixture",
                 "captured_at": alert.starts_at,
-                "target": target_descriptor,
+                "target": target_doc,
                 "processes": [
                     {
                         "pid": 1,
                         "user": "arkhe",
-                        "cmdline": f"arkhe-instance-target ({alert.alertname} @ {alert.instance})",
-                    }
+                        "cmdline": "/usr/local/bin/arkhe-jules-daemon (simulated-tabletop)",
+                    },
+                    {
+                        "pid": 2,
+                        "user": "arkhe",
+                        "cmdline": "/usr/local/bin/arkhe-jules-safety-sidecar (simulated-tabletop)",
+                    },
                 ],
                 "sockets": [
                     {
                         "proto": "tcp",
-                        "local": alert.instance,
+                        "local": alert.instance or "127.0.0.1:9100",
                         "remote": "0.0.0.0:*",
                         "state": "LISTEN",
                     }
@@ -1225,7 +1221,7 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
             "schema_version": SCHEMA_VERSION,
             "source": "dry-run-fixture",
             "captured_at": alert.starts_at,
-            "target": target_descriptor,
+            "target": target_doc,
             "processes": [
                 {"pid": 1, "user": "arkhe", "cmdline": "/usr/local/bin/arkhe-service"},
                 {"pid": 42, "user": "arkhe", "cmdline": "/bin/sh -i (simulated-tabletop)"},
@@ -1245,7 +1241,7 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
             "schema_version": SCHEMA_VERSION,
             "source": f"{mode}-snapshot",
             "captured_at": format_utc_timestamp(datetime.now(UTC)),
-            "target": target_descriptor,
+            "target": target_doc,
             "host_pid": os.getpid(),
             "processes": [{"pid": os.getpid(), "cmdline": "ir_quarantine_forensics.py"}],
             "sockets": [],
@@ -1274,12 +1270,32 @@ def execute_incident_response(
         raise ValueError("detected_at não pode ser posterior a alerted_at (startsAt).")
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
     network_policy: dict[str, Any] | None = None
     label_patch: dict[str, Any] | None = None
     commands: list[list[str]] = []
     containment_actions: list[dict[str, Any]] = []
 
-    if alert.target_scope == AlertTargetScope.K8S_POD:
+    if is_runtime_instance:
+        containment_actions = [
+            {
+                "action": "enforce_runtime_emergency_halt",
+                "target_instance": alert.instance,
+                "setting": "emergency.halt=true",
+                "fail_closed": True,
+            },
+            {
+                "action": "revoke_active_runtime_sessions",
+                "target_instance": alert.instance,
+                "fail_closed": True,
+            },
+            {
+                "action": "preserve_loopback_telemetry_and_receipts",
+                "target_instance": alert.instance,
+                "cg7_loopback_only": True,
+            },
+        ]
+    else:
         network_policy = build_quarantine_network_policy(alert)
         quarantined_app = _infer_quarantined_app_name(alert)
         label_patch = {
@@ -1342,18 +1358,6 @@ def execute_incident_response(
                 "command": commands[2],
             },
         ]
-    else:
-        containment_actions = [
-            {
-                "action": "enforce_instance_fail_closed_containment",
-                "target_scope": AlertTargetScope.INSTANCE.value,
-                "instance": alert.instance,
-                "alertname": alert.alertname,
-                "emergency_halt_planned": True,
-                "session_revocation_action": "revoke_all_active_sessions",
-                "preserve_evidence_before_termination": True,
-            }
-        ]
 
     applied = False
     runtime_halt: dict[str, Any] | None = None
@@ -1375,10 +1379,10 @@ def execute_incident_response(
         applied = True
     elif mode == "dry-run":
         applied = False
-        if alert.target_scope == AlertTargetScope.INSTANCE:
+        if is_runtime_instance:
             runtime_halt = {
                 "emergency_halt": True,
-                "dry_run": True,
+                "planned_only": True,
                 "target_instance": alert.instance,
                 "session_revocation_action": "revoke_all_active_sessions",
             }
@@ -1406,12 +1410,12 @@ def execute_incident_response(
         within_mttr_sla=mttr_seconds <= playbook_ceiling,
     )
 
-    incident_seed = (
-        f"{alert.alertname}|instance:{alert.instance}|{alert.starts_at}"
-        if alert.target_scope == AlertTargetScope.INSTANCE
+    incident_key = (
+        f"{alert.alertname}|{alert.target_scope.value}|{alert.instance}|{alert.starts_at}"
+        if is_runtime_instance
         else f"{alert.alertname}|{alert.k8s_ns_name}|{alert.k8s_pod_name}|{alert.starts_at}"
     )
-    incident_id = hashlib.sha256(incident_seed.encode()).hexdigest()[:16]
+    incident_id = hashlib.sha256(incident_key.encode()).hexdigest()[:16]
 
     incident_metadata = sanitize_structure(
         {
@@ -1426,28 +1430,30 @@ def execute_incident_response(
         }
     )
 
+    plan_target: dict[str, Any] = {
+        "scope": alert.target_scope.value,
+        "namespace": alert.k8s_ns_name,
+        "pod": alert.k8s_pod_name,
+    }
+    if alert.instance:
+        plan_target["instance"] = alert.instance
+
     quarantine_plan = sanitize_structure(
         {
             "schema_version": SCHEMA_VERSION,
             "mode": mode,
-            "applied": applied,
             "target_scope": alert.target_scope.value,
-            "target": _build_target_descriptor(alert),
+            "applied": applied,
+            "target": plan_target,
             "destructive_actions_prohibited": list(PROHIBITED_DESTRUCTIVE_COMMANDS),
             "label_patch": label_patch,
             "network_policy": network_policy,
-            "commands": (
-                commands
-                if alert.target_scope == AlertTargetScope.K8S_POD
-                and mode in {"dry-run", "kubernetes"}
-                else []
-            ),
+            "commands": commands
+            if (not is_runtime_instance and mode in {"dry-run", "kubernetes"})
+            else [],
             "containment_actions": (
                 containment_actions
-                if (
-                    alert.target_scope == AlertTargetScope.INSTANCE
-                    or mode in {"dry-run", "kubernetes"}
-                )
+                if (is_runtime_instance or mode in {"dry-run", "kubernetes"})
                 else []
             ),
             "runtime_halt": runtime_halt,

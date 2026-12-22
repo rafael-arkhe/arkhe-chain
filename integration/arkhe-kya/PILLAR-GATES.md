@@ -1,7 +1,7 @@
 # Gates da proposta versus estado executado
 
 O anexo recebido em 2026-10-23 termina pedindo status + quatro testes, mas esse
-código já existe. Foi feito um replay direcionado e registada a evidência,
+código já existe. Foi feito um replay direcionado e registrada a evidência,
 em vez de criar outra implementação concorrente.
 
 | Pilar da proposta | Estado Arkhe | Evidência / limite |
@@ -13,7 +13,7 @@ em vez de criar outra implementação concorrente.
 | Rekor público | Pendente | Há adaptador testado com log/witnesses locais; não houve publicação pública KYA |
 
 Não se classifica o conjunto dos pilares como resolvido. Os testes de status
-não promovem identidade legal, runtime, interoperabilidade ou demanda a factos.
+não promovem identidade legal, runtime, interoperabilidade ou demanda a fatos.
 
 ## Ajustes ao modelo proposto
 
