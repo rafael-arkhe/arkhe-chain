@@ -36,8 +36,10 @@ from .gateway import (
     ArkheNativeCitationVerifier,
     GatewayConfig,
     InMemoryJobQueue,
+    PiperStreamingTtsAdapter,
     RedisJobQueue,
     UpstreamInferenceProxy,
+    WhisperStreamingSttAdapter,
     create_serving_gateway_app,
 )
 
@@ -59,6 +61,7 @@ __all__ = [
     "GatewayConfig",
     "InMemoryJobQueue",
     "JobStatus",
+    "PiperStreamingTtsAdapter",
     "QueueUnavailableError",
     "RedisJobQueue",
     "ServingBackend",
@@ -77,5 +80,6 @@ __all__ = [
     "VoiceLatencyBudget",
     "VoiceSessionConfig",
     "VoiceStreamEvent",
+    "WhisperStreamingSttAdapter",
     "create_serving_gateway_app",
 ]
