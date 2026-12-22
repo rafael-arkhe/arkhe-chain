@@ -6,12 +6,16 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
+  GOV_MAX_PEM_BYTES,
+  GOV_MAX_SOURCE_BYTES,
   GOVTECH_CASE_STATUSES,
   GOVTECH_TABS,
   buildGovTechQueryUrl,
   buildGovTechUrl,
   parseGovTechQueryState,
   parseGovTechTab,
+  readGovSigningPem,
+  readGovSourceDigest,
 } from '../lib/govtech-tabs.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -408,6 +412,153 @@ test('test_govtech_verify_file_input_resets_value_and_clears_stale_banners', () 
     onChangeBody,
     /finally\s*\{[^}]*e\.target\.value\s*=\s*['"]['"]\s*;?[^}]*\}/,
     "onChange do <input type=\"file\"> deve executar e.target.value = '' no bloco finally",
+  );
+});
+
+test('test_govtech_forms_reset_file_inputs_and_clear_stale_state_on_error', async () => {
+  assert.equal(GOV_MAX_SOURCE_BYTES, 16777216);
+  assert.equal(GOV_MAX_PEM_BYTES, 16384);
+
+  // Contrato comportamental de readGovSourceDigest
+  const payload = new TextEncoder().encode('arkhe-govtech-fonte').buffer;
+  const digest = await readGovSourceDigest({
+    size: payload.byteLength,
+    arrayBuffer: async () => payload,
+  });
+  assert.match(digest, /^[a-f0-9]{64}$/);
+
+  let sourceReadCalled = false;
+  await assert.rejects(
+    () =>
+      readGovSourceDigest({
+        size: GOV_MAX_SOURCE_BYTES + 1,
+        arrayBuffer: async () => {
+          sourceReadCalled = true;
+          return payload;
+        },
+      }),
+    /Fonte maior que 16 MiB\./,
+  );
+  assert.equal(sourceReadCalled, false, 'readGovSourceDigest não deve ler arquivo acima de 16 MiB');
+
+  await assert.rejects(
+    () =>
+      readGovSourceDigest({
+        size: 16,
+        arrayBuffer: async () => {
+          throw new Error('Falha simulada de leitura');
+        },
+      }),
+    /Falha simulada de leitura/,
+  );
+
+  // Contrato comportamental de readGovSigningPem
+  const samplePem = '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----';
+  assert.equal(
+    await readGovSigningPem({
+      size: samplePem.length,
+      text: async () => samplePem,
+    }),
+    samplePem,
+  );
+
+  let pemReadCalled = false;
+  await assert.rejects(
+    () =>
+      readGovSigningPem({
+        size: GOV_MAX_PEM_BYTES + 1,
+        text: async () => {
+          pemReadCalled = true;
+          return samplePem;
+        },
+      }),
+    /Arquivo de chave muito grande\./,
+  );
+  assert.equal(pemReadCalled, false, 'readGovSigningPem não deve ler chave acima de 16384 bytes');
+
+  await assert.rejects(
+    () =>
+      readGovSigningPem({
+        size: 64,
+        text: async () => {
+          throw new Error('Erro de leitura do PEM');
+        },
+      }),
+    /Erro de leitura do PEM/,
+  );
+
+  // Verificação de consumidor em components/govtech-forms.tsx
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
+  const newCaseStart = formsSrc.indexOf('export function GovNewCase');
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  const reviewStart = formsSrc.indexOf('export function GovReview');
+
+  assert.ok(
+    newCaseStart !== -1 && policyStart > newCaseStart && reviewStart > policyStart,
+    'GovNewCase, GovPolicy e GovReview devem existir em components/govtech-forms.tsx',
+  );
+
+  const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
+  const govPolicySrc = formsSrc.slice(policyStart, reviewStart);
+  const govReviewSrc = formsSrc.slice(reviewStart);
+
+  // GovNewCase: usa readGovSourceDigest, limpa source no catch e reseta e.target.value no finally
+  assert.match(
+    govNewCaseSrc,
+    /readGovSourceDigest\(/,
+    'GovNewCase deve delegar validação e digest do arquivo para readGovSourceDigest',
+  );
+  assert.doesNotMatch(
+    govNewCaseSrc,
+    /16777216/,
+    'GovNewCase não deve duplicar o limite inline 16777216',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /catch\s*\([^)]*\)\s*\{[^}]*setSource\(\s*['"]['"]\s*\)[^}]*\}/,
+    "GovNewCase deve chamar setSource('') no bloco catch ao falhar leitura de arquivo",
+  );
+  assert.match(
+    govNewCaseSrc,
+    /finally\s*\{[^}]*e\.target\.value\s*=\s*['"]['"]\s*;?[^}]*\}/,
+    "GovNewCase deve resetar e.target.value = '' no bloco finally",
+  );
+
+  // GovReview: usa readGovSigningPem, limpa key no catch e reseta e.target.value no finally
+  assert.match(
+    govReviewSrc,
+    /readGovSigningPem\(/,
+    'GovReview deve delegar leitura e validação da chave .pem para readGovSigningPem',
+  );
+  assert.doesNotMatch(
+    govReviewSrc,
+    /16384/,
+    'GovReview não deve duplicar o limite inline 16384',
+  );
+  assert.match(
+    govReviewSrc,
+    /catch\s*\([^)]*\)\s*\{[^}]*setKey\(\s*['"]['"]\s*\)[^}]*\}/,
+    "GovReview deve chamar setKey('') no bloco catch ao falhar leitura de chave .pem",
+  );
+  assert.match(
+    govReviewSrc,
+    /finally\s*\{[^}]*e\.target\.value\s*=\s*['"]['"]\s*;?[^}]*\}/,
+    "GovReview deve resetar e.target.value = '' no bloco finally",
+  );
+
+  // GovPolicy: limpa error no início do onSubmit antes de validar/enviar
+  const policySubmitIdx = govPolicySrc.indexOf('e.preventDefault()');
+  const policyClearErrorMatch = govPolicySrc.match(/setError\(\s*['"]['"]\s*\)/);
+  const policyCallSubmitIdx = govPolicySrc.indexOf('submit(');
+
+  assert.ok(policySubmitIdx !== -1, 'GovPolicy deve chamar e.preventDefault() no onSubmit');
+  assert.ok(
+    policyClearErrorMatch,
+    "GovPolicy deve chamar setError('') no início do onSubmit",
+  );
+  assert.ok(
+    policyClearErrorMatch.index > policySubmitIdx && policyClearErrorMatch.index < policyCallSubmitIdx,
+    "GovPolicy deve executar setError('') após e.preventDefault() e antes de submit()",
   );
 });
 

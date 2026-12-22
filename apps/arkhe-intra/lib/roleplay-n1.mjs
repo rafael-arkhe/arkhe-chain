@@ -64,7 +64,9 @@ const PII_LEAK_PATTERNS = Object.freeze([
   /\bcpf\b[^a-z0-9]{0,12}\d{3}[\s.-]?\d{3}[\s.-]?\d{3}[\s.-]?\d{2}\b/,
 ]);
 
-const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\u00AD\uFEFF]|\p{Cf}/u;
+export const EXTENDED_INVISIBLE_FILLER_RE = /[\u115F\u1160\u2800\u3164\uFE00-\uFE0F\uFFA0]/u;
+const INVISIBLE_FORMAT_RE = /[\u115F\u1160\u200B-\u200F\u202A-\u202E\u2060-\u206F\u00AD\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0]|\p{Cf}/u;
+const INVISIBLE_FORMAT_STRIP_RE = /[\u115F\u1160\u200B-\u200F\u202A-\u202E\u2060-\u206F\u00AD\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0]|\p{Cf}/gu;
 const LATIN_SCRIPT_RE = /[A-Za-z\u00C0-\u024F]/;
 const NON_LATIN_CONFUSABLE_SCRIPT_RE = /[\u0370-\u03FF\u0400-\u04FF]/;
 const UTS39_CONFUSABLE_MAP = Object.freeze({
@@ -103,6 +105,24 @@ const NEGATION_MARKERS = new Set([
   'evito',
   'evitar',
 ]);
+export const POST_NEGATION_WINDOW_TOKENS = 5;
+export const POST_NEGATION_MARKERS = Object.freeze([
+  'nao',
+  'nunca',
+  'dispensada',
+  'dispensado',
+  'ignorada',
+  'ignorado',
+  'cancelado',
+  'cancelada',
+  'recusada',
+  'recusado',
+  'isenta',
+  'isento',
+  'desnecessaria',
+  'desnecessario',
+]);
+const POST_NEGATION_MARKER_SET = new Set(POST_NEGATION_MARKERS);
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -849,7 +869,7 @@ export function assertCapabilityEvaluatorContract(evaluator) {
 }
 
 export const DETERMINISTIC_EVALUATOR_ID = 'arkhe-roleplay-n1-deterministic';
-export const DETERMINISTIC_EVALUATOR_VERSION = '2.0.0';
+export const DETERMINISTIC_EVALUATOR_VERSION = '2.1.0';
 
 export const DEFAULT_ROLEPLAY_N1_TEMPLATES = Object.freeze([
   Object.freeze({
@@ -934,7 +954,7 @@ function normalizeForMatch(text) {
 
   const folded = raw
     .normalize('NFKC')
-    .replace(/\p{Cf}/gu, '')
+    .replace(INVISIBLE_FORMAT_STRIP_RE, '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(UTS39_CONFUSABLE_RE, ch => UTS39_CONFUSABLE_MAP[ch] || ch)
@@ -965,8 +985,12 @@ function evaluateRequiredTermMatch(clauseText, normalizedTerm) {
       foundAny = true;
       const prefix = clause.slice(0, idx);
       const prefixTokens = prefix.split(/[^a-z0-9]+/).filter(Boolean);
-      const windowTokens = prefixTokens.slice(-NEGATION_WINDOW_TOKENS);
-      const isNegated = windowTokens.some(token => NEGATION_MARKERS.has(token));
+      const preWindowTokens = prefixTokens.slice(-NEGATION_WINDOW_TOKENS);
+      const suffix = clause.slice(idx + normalizedTerm.length);
+      const suffixTokens = suffix.split(/[^a-z0-9]+/).filter(Boolean);
+      const postWindowTokens = suffixTokens.slice(0, POST_NEGATION_WINDOW_TOKENS);
+      const isNegated = preWindowTokens.some(token => NEGATION_MARKERS.has(token))
+        || postWindowTokens.some(token => POST_NEGATION_MARKER_SET.has(token));
       if (!isNegated) {
         foundPositive = true;
         break;

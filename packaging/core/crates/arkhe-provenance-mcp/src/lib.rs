@@ -109,26 +109,56 @@ impl TenantRosters {
     }
 }
 
-/// Verifies a versioned [`ReceiptEnvelope`] under the tenant's [`SuitePolicy`]
-/// (`SuitePolicy::mldsa65_only()` by default; `SuiteId::Ed25519` only when
-/// explicitly authorized by `rosters`) and commits the verified evidence node
-/// into [`WormGraph`].
+/// Deriva o `subject_digest` canônico de um nó de evidência no [`WormGraph`],
+/// vinculando `workload_identity` via `AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0`
+/// quando presente.
+pub fn bind_envelope_subject_digest(
+    canonical_digest: [u8; 32],
+    workload_identity: Option<&WorkloadIdentity>,
+) -> Digest32 {
+    match workload_identity {
+        Some(wi) => {
+            let mut bound = Vec::with_capacity(64);
+            bound.extend_from_slice(&canonical_digest);
+            bound.extend_from_slice(&wi.commitment_digest().0);
+            Digest32::blake3(b"AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0", &bound)
+        }
+        None => Digest32(canonical_digest),
+    }
+}
+
+/// Verifica um [`ReceiptEnvelope`] versionado sob a [`SuitePolicy`] do tenant
+/// (`SuitePolicy::mldsa65_only()` por padrão; `SuiteId::Ed25519` apenas quando
+/// explicitamente autorizado em `rosters`) e grava o nó de evidência no [`WormGraph`].
+///
+/// Regra fail-closed (produção multi-tenant): quando `rosters` está configurado,
+/// `workload_identity` é obrigatória, validada antes de qualquer gravação e
+/// vinculada ao `subject_digest` no [`WormGraph`].
 pub async fn verify_and_record_envelope(
     envelope: &ReceiptEnvelope,
     public_key: &[u8],
     tenant: Option<&str>,
     rosters: Option<&TenantRosters>,
+    workload_identity: Option<&WorkloadIdentity>,
     wormgraph: &WormGraph,
 ) -> anyhow::Result<Digest32> {
+    if let Some(wi) = workload_identity {
+        wi.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
+    } else if rosters.is_some() {
+        anyhow::bail!(
+            "FAIL_CLOSED: workload_identity obrigatória quando TenantRosters está configurado"
+        );
+    }
     let policy = match (tenant, rosters) {
         (Some(t), Some(r)) => r.suite_policy_for(t),
         _ => SuitePolicy::mldsa65_only(),
     };
     let canonical_digest = verify_receipt_envelope(envelope, public_key, &policy)
         .map_err(|err| anyhow::anyhow!("receipt envelope verification failed: {err}"))?;
+    let subject_digest = bind_envelope_subject_digest(canonical_digest, workload_identity);
     let evidence = WormGraph::build_canonical_envelope(
         format!("receipt-envelope/v{}/{}", envelope.version, envelope.suite),
-        Digest32(canonical_digest),
+        subject_digest,
         Digest32(envelope.payload_digest),
         envelope.mmr_proof.map(|proof| Digest32(proof.root)),
         Vec::new(),
@@ -390,6 +420,7 @@ pub async fn judge_and_record_with_rosters_localized(
                     &public_key,
                     resolved_tenant,
                     rosters,
+                    request.workload_identity.as_ref(),
                     wormgraph,
                 )
                 .await
@@ -1087,6 +1118,15 @@ fn judge_base_with_rosters_localized<'a>(
         verdict
             .components
             .insert("workload_identity".into(), "PASS".into());
+    } else if rosters.is_some() {
+        verdict
+            .components
+            .insert("workload_identity".into(), "FAIL".into());
+        verdict.overall = "FAIL".into();
+        verdict.notes.push(
+            "FAIL_CLOSED: workload_identity obrigatória quando TenantRosters está configurado"
+                .into(),
+        );
     }
 
     // Enforce tenant-roster isolation when multi-tenant rosters or explicit tenant are supplied (P-05).
@@ -2719,6 +2759,15 @@ mod tests {
         )
         .unwrap();
 
+        let valid_wi = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/tenant-a/sa/verifier",
+            Digest32::blake3(b"P05:BIN", b"verifier-v1"),
+            None,
+            arkhe_core::WorkloadAttestationKind::AfirMlDsa65,
+            Digest32::blake3(b"P05:QUOTE", b"quote-v1"),
+        )
+        .unwrap();
+
         let make_req =
             |receipt: Receipt, trust: Trust, purpose: &str, tenant: Option<&str>| VerifyRequest {
                 receipt,
@@ -2743,7 +2792,7 @@ mod tests {
                 anchor_inclusion: None,
                 receipt_envelope: None,
                 receipt_envelope_mmr_proof: None,
-                workload_identity: None,
+                workload_identity: Some(valid_wi.clone()),
             };
 
         // Cross-tenant attempt: tenant A receipt against tenant B roster -> signer: FAIL.

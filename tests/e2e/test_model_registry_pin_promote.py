@@ -871,8 +871,8 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
         now=FIXED_NOW,
     )
 
-    # 1b. Sem f1_manifest (f1_manifest=None), divergência ou omissão/zero de promotion_bundle.tokenizer_digest -> bloqueado fail-closed
-    for bad_bundle_tok in (_flip_hex_char(TOKENIZER_DIGEST), "", "0" * 64):
+    # 1b. Sem f1_manifest (f1_manifest=None), divergência ou omissão/zero/inválido de promotion_bundle.tokenizer_digest -> bloqueado fail-closed
+    for bad_bundle_tok in (_flip_hex_char(TOKENIZER_DIGEST), "", "0" * 64, "not-a-digest"):
         bundle_tok_mismatch = _make_valid_promotion_bundle(
             artifact_1b.weights_sha256,
             shard_report_digest=artifact_1b.manifest.shard_report_digest,
@@ -952,13 +952,45 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
     assert exc_conflict.value.invariant == MODEL_ARTIFACT_INVARIANT
     assert registry.active_model_id is None
 
+    # 4b. PretrainingPromotionGate rejeita tokenizer_digest inválido ou divergente do f1_manifest
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    invalid_tok_decision = gate.evaluate(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            tokenizer_digest="0" * 64,
+        ),
+        expected_weights_sha256=artifact_1b.weights_sha256,
+        now=FIXED_NOW + 19,
+    )
+    assert invalid_tok_decision.eligible is False
+    assert "invalid_tokenizer_digest" in invalid_tok_decision.reasons
+
+    mismatch_tok_decision = gate.evaluate(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            f1_experiment_hash=matching_f1_manifest.artifact_digest(),
+            tokenizer_digest=_flip_hex_char(TOKENIZER_DIGEST),
+        ),
+        expected_weights_sha256=artifact_1b.weights_sha256,
+        f1_manifest=matching_f1_manifest,
+        now=FIXED_NOW + 19,
+    )
+    assert mismatch_tok_decision.eligible is False
+    assert "tokenizer_digest_mismatch" in mismatch_tok_decision.reasons
+
     # 5. Controle positivo: tokenizer_digest igual a f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256 -> promovido
     matching_bundle = _make_valid_promotion_bundle(
         artifact_1b.weights_sha256,
         shard_report_digest=artifact_1b.manifest.shard_report_digest,
         mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
         f1_experiment_hash=matching_f1_manifest.artifact_digest(),
+        tokenizer_digest=TOKENIZER_DIGEST,
     )
+    assert matching_bundle.canonical_payload()["tokenizer_digest"] == TOKENIZER_DIGEST
     promo_record = registry.promote(
         model_id,
         promotion_bundle=matching_bundle,

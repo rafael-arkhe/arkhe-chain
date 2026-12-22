@@ -5181,7 +5181,10 @@ def verify_pretraining_promotion_eligibility(
                         and not hmac.compare_digest(mup_digest, manifest_mup_digest)
                     ):
                         reasons.append("mup_evidence_digest_mismatch")
-                if f1_manifest.pretraining_data_contract is not None:
+                if (
+                    tokenizer_digest is not None
+                    and f1_manifest.pretraining_data_contract is not None
+                ):
                     manifest_tokenizer_digest = _normalize_sha256_hex(
                         getattr(
                             getattr(f1_manifest.pretraining_data_contract, "tokenizer", None),
@@ -5189,10 +5192,8 @@ def verify_pretraining_promotion_eligibility(
                             None,
                         )
                     )
-                    if (
-                        manifest_tokenizer_digest is not None
-                        and tokenizer_digest is not None
-                        and not hmac.compare_digest(tokenizer_digest, manifest_tokenizer_digest)
+                    if manifest_tokenizer_digest is None or not hmac.compare_digest(
+                        tokenizer_digest, manifest_tokenizer_digest
                     ):
                         reasons.append("tokenizer_digest_mismatch")
 
