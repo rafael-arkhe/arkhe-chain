@@ -48,6 +48,18 @@ interface SolanaRawTxResponse {
   };
 }
 
+export class SolanaRpcHttpError extends Error {
+  readonly status: number;
+  readonly statusText: string;
+
+  constructor(status: number, statusText: string, message?: string) {
+    super(message || `Proxy Solana HTTP ${status}${statusText ? `: ${statusText}` : ''}`);
+    this.name = 'SolanaRpcHttpError';
+    this.status = status;
+    this.statusText = statusText;
+  }
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -139,6 +151,13 @@ export class SolanaWeb3Service {
 
   // --- RPC Communication with Automatic Backend Proxy Fallback ---
 
+  /**
+   * Executa uma chamada JSON-RPC Solana.
+   *
+   * @throws {SolanaRpcHttpError} Quando `/api/solana-proxy` retorna status HTTP não-OK (`!response.ok`),
+   * sem tentar decodificar o corpo como JSON antes da verificação de status.
+   * @throws {Error} Quando o endpoint RPC retorna erro JSON-RPC ou falha de rede.
+   */
   async callRpc<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
     const rpcUrl = this.getRpcUrl();
     const payload = {
