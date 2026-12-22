@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { webcrypto } from 'node:crypto';
-import { SolanaWeb3Service } from './solana-web3.service';
+import { SolanaProxyError, SolanaWeb3Service } from './solana-web3.service';
 import { base58Decode, base58Encode } from './crypto-utils';
 import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
@@ -90,5 +90,67 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect(() => signedMemoTransaction(new Uint8Array([1, 2, 3]), new Uint8Array(32))).toThrow(
       'Assinatura Ed25519 inválida.'
     );
+  });
+
+  it('callRpc surfaces structured HTTP error when mutation proxy returns 502 HTML', async () => {
+    const htmlBody = '<!DOCTYPE html><html><body><h1>502 Bad Gateway</h1><p>nginx</p></body></html>';
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(htmlBody, {
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const service = new SolanaWeb3Service();
+    let thrown: unknown;
+    try {
+      await service.callRpc('sendTransaction', ['AQ==']);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(thrown).toBeInstanceOf(SolanaProxyError);
+    expect(thrown).not.toBeInstanceOf(SyntaxError);
+    const proxyError = thrown as SolanaProxyError;
+    expect(proxyError.code).toBe('HTTP_ERROR');
+    expect(proxyError.status).toBe(502);
+    expect(proxyError.message).toContain('HTTP 502');
+    expect(proxyError.message).toContain('resposta HTML inesperada do gateway');
+    expect(proxyError.message).not.toContain('<html>');
+    expect(proxyError.message).not.toContain('<h1>');
+    expect(proxyError.message).not.toContain('SyntaxError');
+  });
+
+  it('callRpc surfaces structured pt-BR errors when proxy fallback returns non-JSON or truncated JSON', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) !== '/api/solana-proxy') {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response('{"jsonrpc":"2.0","result":', {
+        status: 200,
+        statusText: 'OK',
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const service = new SolanaWeb3Service();
+    let thrown: unknown;
+    try {
+      await service.callRpc('getSlot', []);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(SolanaProxyError);
+    expect(thrown).not.toBeInstanceOf(SyntaxError);
+    const proxyError = thrown as SolanaProxyError;
+    expect(proxyError.code).toBe('INVALID_JSON_BODY');
+    expect(proxyError.status).toBe(200);
+    expect(proxyError.message).toContain('corpo JSON inválido');
+    expect(proxyError.message).not.toContain('SyntaxError');
   });
 });

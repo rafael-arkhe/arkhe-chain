@@ -28,6 +28,7 @@ describe('SolanaTabComponent', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -251,5 +252,42 @@ describe('SolanaTabComponent', () => {
       retryBtn!.classList.contains('preflight-control-border') ||
         retryBtn!.classList.contains('arkhe-form-control'),
     ).toBe(true);
+  });
+
+  it('SolanaTab displays readable error banner on non-JSON proxy response', async () => {
+    const htmlBody = '<!DOCTYPE html><html><body><h1>Gateway Error</h1></body></html>';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        if (String(input) !== '/api/solana-proxy') {
+          throw new TypeError('Failed to fetch');
+        }
+        return new Response(htmlBody, {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const store = TestBed.inject(SolanaInspectionStore);
+    const fixture = TestBed.createComponent(SolanaTabComponent);
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+    fixture.detectChanges();
+
+    await store.inspect(CANONICAL_EXAMPLE_SOLANA_SIGNATURE);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const rpcBanner = el.querySelector<HTMLElement>('[data-testid="solana-rpc-error-banner"]');
+    expect(rpcBanner).toBeTruthy();
+    expect(rpcBanner?.getAttribute('role')).toBe('alert');
+    expect(rpcBanner?.textContent).toContain('Proxy Solana retornou resposta não-JSON (HTTP 200');
+    expect(rpcBanner?.textContent).toContain('resposta HTML inesperada do gateway');
+    expect(rpcBanner?.textContent).not.toContain('SyntaxError');
+    expect(rpcBanner?.textContent).not.toContain('Unexpected token');
+    expect(rpcBanner?.textContent).not.toContain('<html>');
+    expect(rpcBanner?.textContent).not.toContain('<h1>');
+    expect(el.querySelector('[data-testid="solana-rule-badge-I5"]')?.textContent?.trim()).toBe('FAIL');
   });
 });
