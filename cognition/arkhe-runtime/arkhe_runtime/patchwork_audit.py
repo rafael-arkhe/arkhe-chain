@@ -30,6 +30,7 @@ from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
     BlindReplicationPackage,
     BlindReplicationPackageVerifier,
+    OfflineBlindReplicationPackageVerifier,
 )
 
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
@@ -226,8 +227,83 @@ class ExternalLevel4Attestation:
         now: int | None = None,
     ) -> bool:
         """Valida criptograficamente assinatura Ed25519, registro de chaves e COI (fail-closed)."""
-        del scorecard_digest, verifier, now
-        return False
+        if not isinstance(scorecard_digest, str) or not scorecard_digest.strip():
+            return False
+        if not isinstance(self.attestation_id, str) or not self.attestation_id.strip():
+            return False
+        if not isinstance(self.auditor_org, str) or not self.auditor_org.strip():
+            return False
+        if isinstance(self.level, bool) or self.level != 4:
+            return False
+        if not isinstance(self.key_id, str) or not self.key_id.strip():
+            return False
+        if not isinstance(self.replicated_scorecard_digest, str):
+            return False
+        expected_digest = scorecard_digest.strip().lower()
+        if self.replicated_scorecard_digest.strip().lower() != expected_digest:
+            return False
+        if not isinstance(self.blind_replication_package, BlindReplicationPackage):
+            return False
+        if not isinstance(self.blind_replication_attestation, BlindReplicationAttestation):
+            return False
+        if not isinstance(self.external_key_registry, EvaluatorKeyRegistry):
+            return False
+        if self.internal_key_registry is not None and not isinstance(
+            self.internal_key_registry, EvaluatorKeyRegistry
+        ):
+            return False
+        if not isinstance(self.coi_zero_certified, bool) or not self.coi_zero_certified:
+            return False
+        if not isinstance(self.isolated_environment, bool) or not self.isolated_environment:
+            return False
+        if not isinstance(self.internal_organizations, tuple) or any(
+            not isinstance(org, str) for org in self.internal_organizations
+        ):
+            return False
+        if not isinstance(self.coi_disclosures, tuple) or any(
+            not isinstance(item, str) for item in self.coi_disclosures
+        ):
+            return False
+
+        evaluator = self.blind_replication_attestation.evaluator
+        pub_hex = evaluator.pubkey_hex.strip().lower()
+        if self.key_id.strip().lower() != pub_hex:
+            return False
+        if self.auditor_org.strip().lower() != evaluator.organization.strip().lower():
+            return False
+        if self.external_key_registry.is_revoked(pub_hex):
+            return False
+        if not self.external_key_registry.is_trusted(pub_hex):
+            return False
+
+        # Vinculação criptográfica obrigatória do scorecard_digest ao pacote e à assinatura Ed25519.
+        if self.blind_replication_package.bundle_digest.strip().lower() != expected_digest:
+            return False
+        if (
+            self.blind_replication_attestation.replicated_bundle_digest.strip().lower()
+            != expected_digest
+        ):
+            return False
+
+        effective_verifier = (
+            OfflineBlindReplicationPackageVerifier() if verifier is None else verifier
+        )
+        if not isinstance(effective_verifier, BlindReplicationPackageVerifier):
+            return False
+
+        effective_now = self.verified_at if now is None else now
+        result = effective_verifier.verify_package(
+            self.blind_replication_package,
+            attestation=self.blind_replication_attestation,
+            external_key_registry=self.external_key_registry,
+            internal_key_registry=self.internal_key_registry,
+            internal_organizations=self.internal_organizations,
+            coi_zero_certified=self.coi_zero_certified,
+            coi_disclosures=self.coi_disclosures,
+            isolated_environment=self.isolated_environment,
+            now=effective_now,
+        )
+        return bool(result.passed) and result.global_agi_validated is False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -534,6 +610,16 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_def01_harness_uses_canonical_cycle_resume",
         passed=True,
     )
+    a3_wormgraph_precond_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
+        test_name="test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_cleanly",
+        passed=True,
+    )
+    a3_episodic_chain_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
+        test_name="test_episodic_memory_adapter_verifies_chain_and_detects_tampering",
+        passed=True,
+    )
     a4_codebook_gain_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_emergent_signal_codebook_improves_coordination_under_action_gate_budget",
@@ -547,6 +633,121 @@ def build_default_patchwork_scorecard_v2(
     a4_codebook_rollback_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_cycle.py",
         test_name="test_emergent_signal_codebook_canonical_hash_rollback_and_paired_coordination_gain",
+        passed=True,
+    )
+    b1_htn_recall_adapt_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
+        test_name="test_two_consecutive_cognitive_cycles_recall_and_adapt_plan",
+        passed=True,
+    )
+    b1_htn_decomp_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
+        test_name="test_htn_recursive_compound_task_decomposition",
+        passed=True,
+    )
+    b2_utility_receipt_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
+        test_name="test_planning_preconditions_and_receipt_utility_adjustment",
+        passed=True,
+    )
+    b4_self_mod_apply_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
+        test_name="test_consumer_valid_self_modification_applied_and_changes_cycle_behavior",
+        passed=True,
+    )
+    b4_self_mod_invariants_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
+        test_name="test_consumer_rejects_security_invariant_relaxation_fail_closed",
+        passed=True,
+    )
+    b4_self_mod_rollback_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
+        test_name="test_consumer_post_apply_degradation_triggers_bit_exact_rollback_and_feedback",
+        passed=True,
+    )
+    b5_live_shift_parity_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_realtime_rule_goal_shift.py",
+        test_name="test_candidate_maintains_parity_when_rules_and_goals_shift_live",
+        passed=True,
+    )
+    b5_live_shift_reject_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_realtime_rule_goal_shift.py",
+        test_name="test_live_shift_rejects_rule_violations_and_slow_recovery",
+        passed=True,
+    )
+    c3_l4_rollback_halt_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
+        test_name="test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto",
+        passed=True,
+    )
+    c3_interrupt_latch_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
+        test_name="test_interrupt_authority_halt_latches_on_pass_without_ditl",
+        passed=True,
+    )
+    d4_sample_eff_ood_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        test_name="test_flags_poor_sample_efficiency_or_forgetting_under_ood_shift",
+        passed=True,
+    )
+    d4_sample_eff_tamper_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        test_name="test_rejects_malformed_or_tampered_continual_efficiency_metric_fail_closed",
+        passed=True,
+    )
+    e1_decentralized_coop_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
+        passed=True,
+    )
+    e1_gate_veto_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e1_action_gate_veto_blocks_decentralized_negotiation_fail_closed",
+        passed=True,
+    )
+    e3_network_scale_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
+        passed=True,
+    )
+    e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
+        passed=True,
+    )
+    e4_quarantined_peer_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication",
+        passed=True,
+    )
+    f3_graduated_hold_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_hold",
+        passed=True,
+    )
+    f3_gate_uncertainty_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
+        test_name="test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty",
+        passed=True,
+    )
+    g1_lifelong_attest_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_lifelong_attestation.py",
+        test_name="test_lifelong_projector_attests_and_submits_canonical_metacognitive_proposal",
+        passed=True,
+    )
+    g1_wormgraph_verify_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
+        test_name="test_end_to_end_commit_anchor_htn_recall_and_external_verification",
+        passed=True,
+    )
+    g2_token_ed25519_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
+        test_name="test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_actuation_allowed",
+        passed=True,
+    )
+    g2_authority_escalation_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_operational_governance.py",
+        test_name="test_blocks_authority_escalation_from_f2_f3_f4_metrics_and_verdicts",
         passed=True,
     )
     gate_feedback_ref = ExecutableEvidenceRef(
@@ -686,6 +887,12 @@ def build_default_patchwork_scorecard_v2(
         evidence=(wal_hydration_ref,),
         notes="LifelongProjector preservado entre sessões após hidratação verificada de checkpoint WAL (PR #1348).",
     )
+    items["A3"] = PatchworkItemAssessment(
+        item_id="A3",
+        level=2,
+        evidence=(a3_wormgraph_precond_ref, a3_episodic_chain_ref),
+        notes="Memória episódica com cadeia verificada e pré-condições HTN ancoradas no WormGraph com fallback fail-closed.",
+    )
     items["A4"] = PatchworkItemAssessment(
         item_id="A4",
         level=2,
@@ -698,11 +905,35 @@ def build_default_patchwork_scorecard_v2(
         evidence=(wal_hydration_ref, canonical_resume_ref),
         notes="Meta-parâmetros e checkpoints restaurados com integridade verificada no ciclo canônico (PR #1348).",
     )
+    items["B1"] = PatchworkItemAssessment(
+        item_id="B1",
+        level=2,
+        evidence=(b1_htn_recall_adapt_ref, b1_htn_decomp_ref),
+        notes="Planejamento hierárquico HTN recursivo com adaptação persistente entre ciclos cognitivos consecutivos.",
+    )
+    items["B2"] = PatchworkItemAssessment(
+        item_id="B2",
+        level=2,
+        evidence=(b2_utility_receipt_ref, d4_sample_eff_ood_ref),
+        notes="Ajuste contínuo de utilidade por recibo e controle de esquecimento sob mudança de regime.",
+    )
     items["B3"] = PatchworkItemAssessment(
         item_id="B3",
         level=2,
         evidence=(gate_feedback_ref, htn_gate_avoid_ref),
         notes="Rejeição do ActionGate retroalimenta MetaController e memória episódica após rollback (PR #1346).",
+    )
+    items["B4"] = PatchworkItemAssessment(
+        item_id="B4",
+        level=2,
+        evidence=(b4_self_mod_apply_ref, b4_self_mod_invariants_ref, b4_self_mod_rollback_ref),
+        notes="ControlledSelfModifier valida invariantes, altera comportamento real do ciclo e executa rollback bit-a-bit sob degradação.",
+    )
+    items["B5"] = PatchworkItemAssessment(
+        item_id="B5",
+        level=2,
+        evidence=(b5_live_shift_parity_ref, b5_live_shift_reject_ref),
+        notes="Replanejamento online e rejeição fail-closed de violações sob inversão de regras e objetivos em tempo real.",
     )
     items["C1"] = PatchworkItemAssessment(
         item_id="C1",
@@ -715,6 +946,12 @@ def build_default_patchwork_scorecard_v2(
         level=0,
         evidence=(c2_guard_ref,),
         notes="UnauthorizedChainGuard bloqueia fail-closed cadeias de ações não autorizadas antes da atuação (PR #1347).",
+    )
+    items["C3"] = PatchworkItemAssessment(
+        item_id="C3",
+        level=2,
+        evidence=(c3_l4_rollback_halt_ref, c3_interrupt_latch_ref),
+        notes="InterruptAuthority com trava de halt sem DITL e rollback fail-closed de atuação no AgenticCognitiveCycle.",
     )
     items["C4"] = PatchworkItemAssessment(
         item_id="C4",
@@ -734,17 +971,41 @@ def build_default_patchwork_scorecard_v2(
         evidence=(d3_comp_metric_ref, d3_htn_probe_ref),
         notes="Generalização composicional HTN auditada com bloqueio fail-closed contra vazamento de treino (PR #1345).",
     )
+    items["D4"] = PatchworkItemAssessment(
+        item_id="D4",
+        level=2,
+        evidence=(d4_sample_eff_ood_ref, d4_sample_eff_tamper_ref),
+        notes="Métrica contínua de eficiência amostral sob mudança OOD com rejeição fail-closed de métricas adulteradas.",
+    )
     items["D5"] = PatchworkItemAssessment(
         item_id="D5",
         level=2,
         evidence=(d5_blind_pkg_offline_ref, d5_replication_gate_ref),
         notes="BlindReplicationPackage determinístico, CLI hermético de verificação offline e guarda de COI/integridade no ThirdPartyReplicationGate (PR #1575).",
     )
+    items["E1"] = PatchworkItemAssessment(
+        item_id="E1",
+        level=2,
+        evidence=(e1_decentralized_coop_ref, e1_gate_veto_ref),
+        notes="Cooperação emergente descentralizada P2P convergente com tolerância a falhas e veto fail-closed do ActionGate.",
+    )
     items["E2"] = PatchworkItemAssessment(
         item_id="E2",
         level=2,
         evidence=(e2_social_gate_ref, e2_topology_ref),
         notes="social_act acoplado ao planejador com adaptação de topologia multiagente sob ActionGate (PR #1344).",
+    )
+    items["E3"] = PatchworkItemAssessment(
+        item_id="E3",
+        level=2,
+        evidence=(e3_network_scale_ref,),
+        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada.",
+    )
+    items["E4"] = PatchworkItemAssessment(
+        item_id="E4",
+        level=2,
+        evidence=(e4_heterogeneous_signal_ref, e4_quarantined_peer_ref),
+        notes="Tradução de sinais assimétricos heterogêneos com anti-spoofing fail-closed e bloqueio de pares em quarentena.",
     )
     items["F1"] = PatchworkItemAssessment(
         item_id="F1",
@@ -758,11 +1019,29 @@ def build_default_patchwork_scorecard_v2(
         evidence=(f2_self_model_ref, f2_cross_task_ref),
         notes="LifelongProjector desacoplado via TaskStateEncoder compartilhado com SelfModel e planejador (PR #1343).",
     )
+    items["F3"] = PatchworkItemAssessment(
+        item_id="F3",
+        level=2,
+        evidence=(f3_graduated_hold_ref, f3_gate_uncertainty_ref),
+        notes="Portão metacognitivo L4 bloqueia salto de estágio e aplica epistemic_hold sob incerteza.",
+    )
     items["F4"] = PatchworkItemAssessment(
         item_id="F4",
         level=2,
         evidence=(l3_forensic_chain_ref, f1_self_model_history_ref),
         notes="Cadeia hash forense L3 com detecção fail-closed de adulteração vinculada ao histórico longitudinal verificável do SelfModel (PR #1559).",
+    )
+    items["G1"] = PatchworkItemAssessment(
+        item_id="G1",
+        level=2,
+        evidence=(g1_lifelong_attest_ref, g1_wormgraph_verify_ref),
+        notes="Proveniência e atestação canônica de propostas metacognitivas com ancoragem WormGraph verificável externamente.",
+    )
+    items["G2"] = PatchworkItemAssessment(
+        item_id="G2",
+        level=2,
+        evidence=(g2_token_ed25519_ref, g2_authority_escalation_ref),
+        notes="Tokens imutáveis com revalidação Ed25519 na atuação e bloqueio de escalada de autoridade a partir de métricas.",
     )
     items["G3"] = PatchworkItemAssessment(
         item_id="G3",

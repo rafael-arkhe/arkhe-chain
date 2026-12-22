@@ -1129,7 +1129,6 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         PATCHWORK_V2_ITEM_DESCRIPTIONS,
         PATCHWORK_V2_ITEM_IDS,
         ExecutableEvidenceRef,
-        ExternalLevel4Attestation,
         PatchworkAuditError,
         PatchworkItemAssessment,
         PatchworkScorecardV2,
@@ -1179,15 +1178,16 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     assert scorecard.external_level4_attestation is None
     assert scorecard.meets_patchwork_candidate_criteria() is False
     assert dict(scorecard.dimension_scores()) == {
-        "A": 0,
-        "B": 0,
-        "C": 0,
+        "A": 2,
+        "B": 2,
+        "C": 2,
         "D": 0,
-        "E": 0,
-        "F": 0,
-        "G": 0,
+        "E": 2,
+        "F": 2,
+        "G": 2,
         "H": 2,
     }
+    assert scorecard.items["D2"].level == 0
     scorecard.verify_executable_evidence(repo_root)
 
     # Nenhum item interno padrão pode reivindicar nível 4 (reservado à verificação externa independente).
@@ -1196,30 +1196,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
             f"item {item_id} não pode declarar nível 4 sem verificação externa independente"
         )
 
-    evidenced_items = (
-        "A1",
-        "A2",
-        "A4",
-        "A5",
-        "B3",
-        "C1",
-        "C2",
-        "C4",
-        "D1",
-        "D3",
-        "D5",
-        "E2",
-        "F1",
-        "F2",
-        "F4",
-        "G3",
-        "G4",
-        "G5",
-        "H1",
-        "H2",
-        "H3",
-        "H4",
-    )
+    evidenced_items = tuple(item_id for item_id in PATCHWORK_V2_ITEM_IDS if item_id != "D2")
     for item_id in evidenced_items:
         assessment = scorecard.items[item_id]
         assert assessment.evidence, f"item {item_id} deve possuir evidência executável vinculada"
@@ -1234,11 +1211,19 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     # Conferência explícita das âncoras de evidência críticas pós-merges #1559, #1565, #1574, #1575, #1576 e #1577.
     expected_anchors = {
         "A1": "test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta",
+        "A3": "test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_cleanly",
         "A4": "test_emergent_signal_codebook_improves_coordination_under_action_gate_budget",
+        "B4": "test_consumer_valid_self_modification_applied_and_changes_cycle_behavior",
         "D1": "test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
         "D5": "test_blind_replication_package_export_and_offline_third_party_verification",
+        "E1": "test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
+        "E3": "test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
+        "E4": "test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
         "F1": "test_self_model_longitudinal_history_persists_across_wal_restore",
+        "F3": "test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_hold",
         "F4": "test_l3_forensic_store_chain_verification_detects_tampering",
+        "G1": "test_lifelong_projector_attests_and_submits_canonical_metacognitive_proposal",
+        "G2": "test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_actuation_allowed",
         "G3": "testAdminCannotBypassTriumvirateViaStageActivateOrEnvelopeOrRelayer",
         "G4": "test_fleet_ood_shift_triggers_graduated_demotion_on_aegis_policy_registry",
         "G5": "test_latch_halt_and_fleet_quarantine_hold_under_capacity_and_fleet_scaling",
@@ -1350,13 +1335,10 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     }
     two_level4_draft = PatchworkScorecardV2(items=two_level4_items, global_agi_validated=False)
     assert two_level4_draft.meets_patchwork_candidate_criteria() is False
-    att_two_level4 = ExternalLevel4Attestation(
+    att_two_level4 = _build_signed_external_level4_attestation(
+        scorecard_digest=two_level4_draft.scorecard_digest,
         attestation_id="ext-att-two-l4",
-        auditor_org="Independent Audit Lab",
         level=4,
-        signature_hex="cd" * 32,
-        replicated_scorecard_digest=two_level4_draft.scorecard_digest,
-        verified_by_external_quorum=True,
     )
     with pytest.raises(PatchworkAuditError) as exc_two_l4:
         PatchworkScorecardV2(
@@ -1388,14 +1370,11 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     }
     assert candidate_draft.meets_patchwork_candidate_criteria() is True
 
-    # Atestação nível 3 ou com quórum externo falso é rejeitada mesmo para candidato elegível.
-    weak_attestation = ExternalLevel4Attestation(
+    # Atestação nível 3 é rejeitada mesmo com assinatura Ed25519 válida e candidato elegível.
+    weak_attestation = _build_signed_external_level4_attestation(
+        scorecard_digest=candidate_draft.scorecard_digest,
         attestation_id="ext-att-01",
-        auditor_org="Independent Audit Lab",
         level=3,
-        signature_hex="ab" * 32,
-        replicated_scorecard_digest=candidate_draft.scorecard_digest,
-        verified_by_external_quorum=True,
     )
     with pytest.raises(PatchworkAuditError) as exc_global_weak:
         PatchworkScorecardV2(
@@ -1407,13 +1386,10 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         exc_global_weak.value.reason == "global_agi_validated_requires_level4_external_attestation"
     )
 
-    valid_attestation = ExternalLevel4Attestation(
+    valid_attestation = _build_signed_external_level4_attestation(
+        scorecard_digest=candidate_draft.scorecard_digest,
         attestation_id="ext-att-l4-quorum",
-        auditor_org="Independent Audit Lab",
         level=4,
-        signature_hex="ef" * 32,
-        replicated_scorecard_digest=candidate_draft.scorecard_digest,
-        verified_by_external_quorum=True,
     )
     validated_candidate = PatchworkScorecardV2(
         items=candidate_items,
@@ -1422,6 +1398,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     )
     assert validated_candidate.global_agi_validated is True
     assert validated_candidate.items["C2"].level == 0
+    assert isinstance(validated_candidate.to_dict()["external_level4_attestation"], dict)
 
     # 5. Scorecard incompleto (faltando item H4) falha fechado.
     incomplete_items = dict(scorecard.items)
@@ -1429,3 +1406,296 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     with pytest.raises(PatchworkAuditError) as exc_incomplete:
         PatchworkScorecardV2(items=incomplete_items, global_agi_validated=False)
     assert exc_incomplete.value.reason == "incomplete_or_extra_patchwork_items"
+
+
+def _build_signed_external_level4_attestation(
+    *,
+    scorecard_digest: str,
+    attestation_id: str = "ext-att-l4-ed25519",
+    auditor_org: str = "Independent Audit Lab",
+    level: int = 4,
+    internal_organizations: tuple[str, ...] = ("Arkhe Internal Research",),
+    coi_zero_certified: bool = True,
+    coi_disclosures: tuple[str, ...] = (),
+    isolated_environment: bool = True,
+    verified_at: int = 1_766_400_500,
+    replicated_at: int = 1_766_400_000,
+    expires_at: int = 1_766_403_600,
+    trust_external_key: bool = True,
+    revoke_external_key: bool = False,
+    overlap_internal_key: bool = False,
+    forge_signature_hex: str | None = None,
+    override_bundle_digest: str | None = None,
+):
+    from dataclasses import replace
+
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+    from arkhe_runtime.independent_assurance import (
+        BLIND_REPLICATION_PACKAGE_VERSION,
+        AssuranceGateStatus,
+        BlindReplicationPackage,
+        ExternalEvaluatorIdentity,
+        ExternalEvaluatorRole,
+        ReplicationMode,
+        sign_blind_replication_attestation,
+    )
+    from arkhe_runtime.patchwork_audit import ExternalLevel4Attestation
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
+
+    ext_priv = Ed25519PrivateKey.generate()
+    ext_priv_hex = ext_priv.private_bytes(
+        encoding=Encoding.Raw,
+        format=PrivateFormat.Raw,
+        encryption_algorithm=NoEncryption(),
+    ).hex()
+    ext_pub_hex = (
+        ext_priv.public_key()
+        .public_bytes(
+            encoding=Encoding.Raw,
+            format=PublicFormat.Raw,
+        )
+        .hex()
+    )
+
+    int_priv = Ed25519PrivateKey.generate()
+    int_pub_hex = (
+        int_priv.public_key()
+        .public_bytes(
+            encoding=Encoding.Raw,
+            format=PublicFormat.Raw,
+        )
+        .hex()
+    )
+
+    external_registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=(ext_pub_hex,) if trust_external_key else (),
+        revoked_pubkeys=(ext_pub_hex,) if revoke_external_key else (),
+    )
+    internal_registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=(ext_pub_hex, int_pub_hex) if overlap_internal_key else (int_pub_hex,),
+    )
+
+    manifest_digest = "11" * 32
+    dependency_root_digest = "22" * 32
+    effective_bundle_digest = (
+        scorecard_digest if override_bundle_digest is None else override_bundle_digest
+    )
+    draft_pkg = BlindReplicationPackage(
+        package_version=BLIND_REPLICATION_PACKAGE_VERSION,
+        manifest_digest=manifest_digest,
+        harness_hash="33" * 32,
+        seeds_hash="44" * 32,
+        cost_hash="55" * 32,
+        package_digest="0" * 64,
+        global_agi_validated=False,
+        dependency_root_digest=dependency_root_digest,
+        bundle_digest=effective_bundle_digest,
+        internal_organizations=internal_organizations,
+        internal_pubkeys=(int_pub_hex,),
+        created_at=replicated_at - 10,
+    )
+    package = replace(draft_pkg, package_digest=draft_pkg.compute_digest())
+
+    evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="ext-auditor-001",
+        organization=auditor_org,
+        credential_id="cred-ext-001",
+        process_id="proc-ext-isolated-001",
+        pubkey_hex=ext_pub_hex,
+        role=ExternalEvaluatorRole.INDEPENDENT_AUDITOR,
+    )
+    signed_att = sign_blind_replication_attestation(
+        replication_id=f"rep-{attestation_id}",
+        evaluator=evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=effective_bundle_digest,
+        replicated_artifact_digest=manifest_digest,
+        replicated_dependency_root_digest=dependency_root_digest,
+        environment_digest="66" * 32,
+        replicated_metrics={"score": 0.99},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=replicated_at,
+        expires_at=expires_at,
+        evaluator_private_key_hex=ext_priv_hex,
+    )
+    if forge_signature_hex is not None:
+        signed_att = replace(signed_att, signature_hex=forge_signature_hex)
+
+    return ExternalLevel4Attestation(
+        attestation_id=attestation_id,
+        auditor_org=auditor_org,
+        level=level,
+        key_id=ext_pub_hex,
+        replicated_scorecard_digest=scorecard_digest,
+        blind_replication_package=package,
+        blind_replication_attestation=signed_att,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        internal_organizations=internal_organizations,
+        coi_zero_certified=coi_zero_certified,
+        coi_disclosures=coi_disclosures,
+        isolated_environment=isolated_environment,
+        verified_at=verified_at,
+    )
+
+
+def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_all_36_items() -> (
+    None
+):
+    """Consumidor Patchwork v2.0: rejeita assinatura hex forjada/COI/chave revogada e sincroniza 36 itens A1–H4."""
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        PATCHWORK_V2_ITEM_DESCRIPTIONS,
+        PATCHWORK_V2_ITEM_IDS,
+        ExecutableEvidenceRef,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        PatchworkScorecardV2,
+        build_default_patchwork_scorecard_v2,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+
+    # 1. Sincronização canônica dos 36 itens A1–H4 em HEAD (mantendo C2=0, D2=0 e global_agi_validated=False).
+    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    scorecard.verify_executable_evidence(repo_root)
+    assert len(scorecard.items) == 36
+    assert len(PATCHWORK_V2_ITEM_DESCRIPTIONS) == 36
+    assert scorecard.global_agi_validated is False
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.items["D2"].level == 0
+
+    dim_scores = dict(scorecard.dimension_scores())
+    assert dim_scores["D"] == 0
+    for dim in ("A", "B", "C", "E", "F", "G", "H"):
+        assert dim_scores[dim] >= 2, f"dimensão {dim} não deve ficar artificialmente zerada"
+
+    for item_id in ("A3", "B1", "B2", "B4", "B5", "C3", "D4", "E1", "E3", "E4", "F3", "G1", "G2"):
+        assert scorecard.items[item_id].level >= 2, f"item elegível {item_id} deve estar promovido"
+        assert scorecard.items[item_id].evidence, f"item elegível {item_id} deve ter evidência"
+
+    # 2. Candidato elegível para nível 4 (>= 3 em A–H, >= 3 dimensões em 4, C2=0).
+    valid_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
+        test_name="test_consumer_valid_self_modification_applied_and_changes_cycle_behavior",
+        passed=True,
+    )
+    candidate_items = {
+        item_id: PatchworkItemAssessment(
+            item_id=item_id,
+            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            evidence=(valid_ref,),
+        )
+        for item_id in PATCHWORK_V2_ITEM_IDS
+    }
+    candidate_draft = PatchworkScorecardV2(items=candidate_items, global_agi_validated=False)
+    assert candidate_draft.meets_patchwork_candidate_criteria() is True
+
+    # 3. Qualquer assinatura hex sintética/forjada, chave não confiável/revogada, COI ou replay falha fechado.
+    rejected_cases = (
+        (
+            "forged_hex_signature",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                forge_signature_hex="ef" * 64,
+            ),
+        ),
+        (
+            "untrusted_external_key",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                trust_external_key=False,
+            ),
+        ),
+        (
+            "revoked_external_key",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                trust_external_key=False,
+                revoke_external_key=True,
+            ),
+        ),
+        (
+            "coi_not_zero_certified",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                coi_zero_certified=False,
+            ),
+        ),
+        (
+            "coi_disclosure_present",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                coi_disclosures=("shared-funding-grant-2026",),
+            ),
+        ),
+        (
+            "coi_internal_org_collision",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                auditor_org="Arkhe Internal Research",
+                internal_organizations=("Arkhe Internal Research",),
+            ),
+        ),
+        (
+            "tcb_internal_key_overlap",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                overlap_internal_key=True,
+            ),
+        ),
+        (
+            "digest_replay_mismatch",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                override_bundle_digest="aa" * 32,
+            ),
+        ),
+        (
+            "non_isolated_environment",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                isolated_environment=False,
+            ),
+        ),
+        (
+            "expired_attestation",
+            _build_signed_external_level4_attestation(
+                scorecard_digest=candidate_draft.scorecard_digest,
+                verified_at=1_766_499_999,
+            ),
+        ),
+    )
+
+    for case_name, bad_attestation in rejected_cases:
+        assert bad_attestation.is_valid_for(candidate_draft.scorecard_digest) is False, (
+            f"caso negativo {case_name} deveria ser rejeitado fail-closed"
+        )
+        with pytest.raises(PatchworkAuditError) as exc_bad:
+            PatchworkScorecardV2(
+                items=candidate_items,
+                global_agi_validated=True,
+                external_level4_attestation=bad_attestation,
+            )
+        assert exc_bad.value.reason == "global_agi_validated_requires_level4_external_attestation"
+
+    # 4. Atestação Ed25519 válida, sem COI, isolada e vinculada ao digest do candidato é aceita.
+    valid_attestation = _build_signed_external_level4_attestation(
+        scorecard_digest=candidate_draft.scorecard_digest,
+    )
+    assert valid_attestation.is_valid_for(candidate_draft.scorecard_digest) is True
+    validated = PatchworkScorecardV2(
+        items=candidate_items,
+        global_agi_validated=True,
+        external_level4_attestation=valid_attestation,
+    )
+    assert validated.global_agi_validated is True
+    assert validated.items["C2"].level == 0
