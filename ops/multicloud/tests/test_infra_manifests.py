@@ -1498,6 +1498,173 @@ class InfraManifestTests(unittest.TestCase):
             "multicloud-validate.yml deve incluir passo opcional/local de infracost breakdown",
         )
 
+    def test_envoy_resilience_circuit_breakers_and_retries(self):
+        expected_clusters = ("arkhe_runtime_cluster", "arkhe_mcp_cluster", "otel_collector")
+        expected_retry_routes = ("/mcp", "/")
+
+        for envoy_path in (ENVOY_CONFIG, ENVOY_MTLS_CONFIG):
+            rel = str(envoy_path.relative_to(ROOT))
+            with self.subTest(envoy=rel):
+                raw = envoy_path.read_bytes()
+                self.assertNotIn(b"\r\n", raw, f"{rel} não deve conter CRLF")
+                config = yaml.safe_load(raw.decode("utf-8"))
+                static_resources = config["static_resources"]
+
+                clusters_by_name = {c["name"]: c for c in static_resources["clusters"]}
+                for cluster_name in expected_clusters:
+                    self.assertIn(cluster_name, clusters_by_name, f"{rel} sem cluster {cluster_name}")
+                    cluster = clusters_by_name[cluster_name]
+                    self.assertEqual(
+                        cluster.get("connect_timeout"),
+                        "2s",
+                        f"{rel}:{cluster_name} deve declarar connect_timeout: 2s",
+                    )
+
+                    thresholds = cluster.get("circuit_breakers", {}).get("thresholds", [])
+                    self.assertIsInstance(
+                        thresholds,
+                        list,
+                        f"{rel}:{cluster_name} deve declarar circuit_breakers.thresholds",
+                    )
+                    default_thresholds = [
+                        t for t in thresholds if t.get("priority", "DEFAULT") == "DEFAULT"
+                    ]
+                    self.assertEqual(
+                        len(default_thresholds),
+                        1,
+                        f"{rel}:{cluster_name} deve declarar exatamente 1 threshold DEFAULT em circuit_breakers",
+                    )
+                    cb = default_thresholds[0]
+                    self.assertEqual(cb.get("max_connections"), 256)
+                    self.assertEqual(cb.get("max_pending_requests"), 128)
+                    self.assertEqual(cb.get("max_requests"), 512)
+                    self.assertEqual(cb.get("max_retries"), 3)
+
+                    outlier = cluster.get("outlier_detection")
+                    self.assertIsInstance(
+                        outlier,
+                        dict,
+                        f"{rel}:{cluster_name} deve declarar outlier_detection",
+                    )
+                    self.assertEqual(outlier.get("consecutive_5xx"), 5)
+                    self.assertEqual(outlier.get("interval"), "10s")
+                    self.assertEqual(outlier.get("base_ejection_time"), "30s")
+                    self.assertEqual(outlier.get("max_ejection_percent"), 50)
+
+                routes_by_prefix: dict[str, dict] = {}
+                for listener in static_resources["listeners"]:
+                    for chain in listener.get("filter_chains", []):
+                        for flt in chain.get("filters", []):
+                            typed = flt.get("typed_config", {})
+                            for vhost in typed.get("route_config", {}).get("virtual_hosts", []):
+                                for route in vhost.get("routes", []):
+                                    prefix = route.get("match", {}).get("prefix")
+                                    if prefix:
+                                        routes_by_prefix[prefix] = route
+
+                for prefix in expected_retry_routes:
+                    self.assertIn(prefix, routes_by_prefix, f"{rel} sem rota {prefix}")
+                    retry_policy = routes_by_prefix[prefix].get("route", {}).get("retry_policy")
+                    self.assertIsInstance(
+                        retry_policy,
+                        dict,
+                        f"{rel} rota {prefix} deve declarar retry_policy segura",
+                    )
+                    self.assertEqual(
+                        retry_policy.get("retry_on"),
+                        "connect-failure,refused-stream,reset",
+                    )
+                    self.assertEqual(retry_policy.get("num_retries"), 2)
+                    self.assertEqual(retry_policy.get("per_try_timeout"), "5s")
+
+    def test_global_lb_enforces_dnssec_by_default(self):
+        for tf_path in (GLOBAL_LB_TF, ROUTING_ENV_TF):
+            self.assertTrue(tf_path.is_file(), f"Arquivo Terraform ausente: {tf_path}")
+            self.assertNotIn(
+                b"\r\n",
+                tf_path.read_bytes(),
+                f"{tf_path.relative_to(ROOT)} não pode conter CRLF",
+            )
+
+        global_lb = GLOBAL_LB_TF.read_text(encoding="utf-8")
+        routing_env = ROUTING_ENV_TF.read_text(encoding="utf-8")
+
+        for tf_name, tf_text in (
+            ("modules/global-lb/main.tf", global_lb),
+            ("environments/routing/main.tf", routing_env),
+        ):
+            dnssec_var = re.search(
+                r'variable\s+"enable_dnssec"\s*\{(?P<body>.*?)\n\}',
+                tf_text,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                dnssec_var, f'Variável "enable_dnssec" não declarada em {tf_name}'
+            )
+            self.assertRegex(
+                dnssec_var.group("body"),
+                r"\btype\s*=\s*bool\b",
+                f"enable_dnssec deve ter type = bool em {tf_name}",
+            )
+            self.assertRegex(
+                dnssec_var.group("body"),
+                r"\bdefault\s*=\s*true\b",
+                f"enable_dnssec deve ter default = true em {tf_name}",
+            )
+
+        dnssec_res = re.search(
+            r'resource\s+"cloudflare_zone_dnssec"\s+"this"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            dnssec_res,
+            'Módulo global-lb deve declarar resource "cloudflare_zone_dnssec" "this"',
+        )
+        dnssec_res_body = dnssec_res.group("body")
+        self.assertRegex(
+            dnssec_res_body,
+            r"count\s*=\s*var\.enable_dnssec\s*\?\s*1\s*:\s*0",
+            "cloudflare_zone_dnssec.this deve usar count = var.enable_dnssec ? 1 : 0",
+        )
+        self.assertRegex(
+            dnssec_res_body,
+            r"zone_id\s*=\s*var\.zone_id\b",
+            "cloudflare_zone_dnssec.this deve apontar para var.zone_id",
+        )
+
+        self.assertRegex(
+            routing_env,
+            r"enable_dnssec\s*=\s*var\.enable_dnssec\b",
+            "environments/routing/main.tf deve propagar enable_dnssec = var.enable_dnssec para module.routing",
+        )
+
+        global_output = re.search(
+            r'output\s+"dnssec_enabled"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            global_output,
+            'modules/global-lb/main.tf deve expor output "dnssec_enabled"',
+        )
+        self.assertIn("var.enable_dnssec", global_output.group("body"))
+
+        routing_output = re.search(
+            r'output\s+"dnssec_enabled"\s*\{(?P<body>.*?)\n\}',
+            routing_env,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            routing_output,
+            'environments/routing/main.tf deve expor output "dnssec_enabled"',
+        )
+        self.assertRegex(
+            routing_output.group("body"),
+            r"value\s*=\s*module\.routing\.dnssec_enabled\b",
+            'output "dnssec_enabled" em environments/routing/main.tf deve referenciar module.routing.dnssec_enabled',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
