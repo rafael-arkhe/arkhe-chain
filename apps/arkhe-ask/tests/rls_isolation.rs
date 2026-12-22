@@ -915,6 +915,8 @@ async fn test_partitioned_chunks_preserves_force_rls_and_tenant_pruning() {
     support::cleanup(&journal, admin, schema).await;
 }
 
+static PG_POOLING_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn test_rls_pool_transaction_pooling_disables_statement_cache() {
     use arkhe_ask::events::{
@@ -922,8 +924,7 @@ fn test_rls_pool_transaction_pooling_disables_statement_cache() {
     };
     use arkhe_ask::providers::pgvector::pgvector_connect_options;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = PG_POOLING_ENV_LOCK.lock().unwrap();
 
     struct EnvRestore(Option<String>);
     impl Drop for EnvRestore {
@@ -1003,6 +1004,50 @@ fn test_rls_pool_transaction_pooling_disables_statement_cache() {
         &pgvector_connect_options(url).unwrap(),
         0,
         "LazyPgVectorStore under PgBouncer transaction pooling",
+    );
+}
+
+#[test]
+fn split_pg_pools_config_disables_statement_cache_for_pgbouncer() {
+    use arkhe_ask::events::{
+        SplitPgPoolsConfig, DEFAULT_PG_STATEMENT_CACHE_CAPACITY, ENV_PG_TRANSACTION_POOLING,
+    };
+
+    let _guard = PG_POOLING_ENV_LOCK.lock().unwrap();
+
+    struct EnvRestore(Option<String>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var(ENV_PG_TRANSACTION_POOLING, v),
+                None => std::env::remove_var(ENV_PG_TRANSACTION_POOLING),
+            }
+        }
+    }
+    let _restore = EnvRestore(std::env::var(ENV_PG_TRANSACTION_POOLING).ok());
+    let url = "postgres://arkhe:arkhe-dev@arkhe-postgres-pooler-rw:6432/arkhe";
+    let cfg = SplitPgPoolsConfig::default();
+
+    std::env::remove_var(ENV_PG_TRANSACTION_POOLING);
+    let default_opts = cfg
+        .connect_options(url)
+        .expect("SplitPgPoolsConfig::connect_options deve aceitar URL válida");
+    let default_debug = format!("{default_opts:?}");
+    let expected_default =
+        format!("statement_cache_capacity: {DEFAULT_PG_STATEMENT_CACHE_CAPACITY}");
+    assert!(
+        default_debug.contains(&expected_default),
+        "SplitPgPoolsConfig padrão deve aplicar `{expected_default}`, obtido: {default_debug}"
+    );
+
+    std::env::set_var(ENV_PG_TRANSACTION_POOLING, "true");
+    let pooled_opts = cfg
+        .connect_options(url)
+        .expect("SplitPgPoolsConfig::connect_options deve aceitar URL sob transaction pooling");
+    let pooled_debug = format!("{pooled_opts:?}");
+    assert!(
+        pooled_debug.contains("statement_cache_capacity: 0"),
+        "SplitPgPoolsConfig sob PgBouncer transaction pooling deve definir statement_cache_capacity: 0, obtido: {pooled_debug}"
     );
 }
 
