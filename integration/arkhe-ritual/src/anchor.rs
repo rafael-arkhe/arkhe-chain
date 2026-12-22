@@ -512,27 +512,120 @@ pub struct HttpRitualAnchorGateway {
     client: reqwest::Client,
 }
 
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn validate_gateway_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidEndpointUrl("gateway url empty".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| Error::InvalidEndpointUrl(format!("invalid gateway url: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url must not contain userinfo".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url must use https or loopback http".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Error::InvalidEndpointUrl("gateway url missing host".into()))?;
+    if is_forbidden_link_local_or_metadata_ip(host) {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url targets forbidden link-local or metadata address".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(Error::InvalidEndpointUrl(
+            "gateway url must use https or loopback".into(),
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+async fn read_gateway_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(Error::ResponseTooLarge { max_bytes });
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| Error::Rejected("invalid anchor gateway response"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::ResponseTooLarge { max_bytes });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl HttpRitualAnchorGateway {
     pub fn new(base_url: impl Into<String>, bearer_token: impl Into<String>) -> Result<Self> {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let base_url = validate_gateway_url(&base_url.into())?;
         let bearer_token = bearer_token.into();
-        require(!base_url.is_empty(), "gateway url empty")?;
         require(
             !bearer_token.trim().is_empty(),
             "gateway bearer token empty",
         )?;
-        let is_https = base_url.starts_with("https://");
-        let is_loopback_http = base_url.starts_with("http://127.0.0.1:")
-            || base_url.starts_with("http://localhost:")
-            || base_url.starts_with("http://[::1]:");
-        require(
-            is_https || is_loopback_http,
-            "gateway url must use https or loopback",
-        )?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_GATEWAY_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_GATEWAY_TIMEOUT)
+            .build()
+            .map_err(|_| Error::Rejected("failed to build anchor gateway http client"))?;
         Ok(Self {
             base_url,
             bearer_token,
-            client: reqwest::Client::new(),
+            client,
         })
     }
 }
@@ -559,12 +652,15 @@ impl RitualAnchorGateway for HttpRitualAnchorGateway {
             .send()
             .await
             .map_err(|_| Error::Rejected("anchor gateway request failed"))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(Error::RedirectRejected(status.as_u16()));
+        }
+        if !status.is_success() {
             return Err(Error::Rejected("anchor gateway rejected request"));
         }
-        let body: GatewayCosignResponsePayload = resp
-            .json()
-            .await
+        let body_bytes = read_gateway_body_bounded(resp, MAX_GATEWAY_RESPONSE_BYTES).await?;
+        let body: GatewayCosignResponsePayload = serde_json::from_slice(&body_bytes)
             .map_err(|_| Error::Rejected("invalid anchor gateway response"))?;
         let (timestamp_proof, gen_time) = match body.timestamp_proof {
             AnchorTimestampProof::Rfc3161Cms {

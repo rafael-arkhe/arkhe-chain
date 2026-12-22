@@ -352,8 +352,8 @@ impl RekorWitnessStore for FileRekorWitnessStore {
         if !target.exists() {
             return Ok(None);
         }
-        let bytes = std::fs::read(&target)
-            .map_err(|_| ChainError::ExternalAnchorRekor("store-io"))?;
+        let bytes =
+            std::fs::read(&target).map_err(|_| ChainError::ExternalAnchorRekor("store-io"))?;
         let witness: RekorInclusionWitness = serde_json::from_slice(&bytes)
             .map_err(|_| ChainError::ExternalAnchorRekor("store-deserialize"))?;
         Ok(Some(witness))
@@ -386,17 +386,152 @@ pub struct HttpRekorSubmitter {
     store: Option<Arc<dyn RekorWitnessStore>>,
 }
 
+fn build_rekor_http_client(timeout: Duration) -> Result<reqwest::Client, ChainError> {
+    let connect_timeout = DEFAULT_REKOR_CONNECT_TIMEOUT.min(timeout);
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|_| ChainError::ExternalAnchorRekor("http-client"))
+}
+
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn validate_rekor_base_url(raw: &str) -> Result<reqwest::Url, ChainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ChainError::ExternalAnchorRekor(
+            REKOR_ERR_INVALID_ENDPOINT_URL,
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| ChainError::ExternalAnchorRekor(REKOR_ERR_INVALID_ENDPOINT_URL))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ChainError::ExternalAnchorRekor(
+            REKOR_ERR_INVALID_ENDPOINT_URL,
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(ChainError::ExternalAnchorRekor(
+            REKOR_ERR_INVALID_ENDPOINT_URL,
+        ));
+    }
+    let host = parsed.host_str().ok_or(ChainError::ExternalAnchorRekor(
+        REKOR_ERR_INVALID_ENDPOINT_URL,
+    ))?;
+    if is_forbidden_link_local_or_metadata_ip(host) {
+        return Err(ChainError::ExternalAnchorRekor(
+            REKOR_ERR_INVALID_ENDPOINT_URL,
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(ChainError::ExternalAnchorRekor(
+            REKOR_ERR_INVALID_ENDPOINT_URL,
+        ));
+    }
+    Ok(parsed)
+}
+
+fn resolve_same_origin_conflict_location(
+    base_url: &str,
+    location: &str,
+) -> Result<String, ChainError> {
+    let base = validate_rekor_base_url(base_url)?;
+    let resolved = base
+        .join(location.trim())
+        .map_err(|_| ChainError::ExternalAnchorRekor(REKOR_ERR_CROSS_ORIGIN_LOCATION))?;
+    if !resolved.username().is_empty() || resolved.password().is_some() {
+        return Err(ChainError::ExternalAnchorRekor(
+            REKOR_ERR_CROSS_ORIGIN_LOCATION,
+        ));
+    }
+    let same_scheme = resolved.scheme() == base.scheme();
+    let same_host = resolved.host_str() == base.host_str();
+    let same_port = resolved.port_or_known_default() == base.port_or_known_default();
+    if !(same_scheme && same_host && same_port) {
+        return Err(ChainError::ExternalAnchorRekor(
+            REKOR_ERR_CROSS_ORIGIN_LOCATION,
+        ));
+    }
+    Ok(resolved.to_string())
+}
+
+async fn read_rekor_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ChainError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(ChainError::ExternalAnchorRekor(
+                REKOR_ERR_RESPONSE_TOO_LARGE,
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| ChainError::ExternalAnchorRekor("http-body"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ChainError::ExternalAnchorRekor(
+                REKOR_ERR_RESPONSE_TOO_LARGE,
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl HttpRekorSubmitter {
     pub fn new(
         base_url: impl Into<String>,
         log_origin: impl Into<String>,
     ) -> Result<Self, ChainError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let raw_base = base_url.into();
+        validate_rekor_base_url(&raw_base)?;
+        let client = build_rekor_http_client(DEFAULT_REKOR_TIMEOUT)?;
         Ok(Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url: raw_base.trim().trim_end_matches('/').to_string(),
             log_origin: log_origin.into(),
             auth: None,
             custom_root_ca_pem: None,
@@ -413,12 +548,11 @@ impl HttpRekorSubmitter {
         log_origin: impl Into<String>,
         signing_key: SigningKey,
     ) -> Result<Self, ChainError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|_| ChainError::ExternalAnchorRekor("http-client"))?;
+        let raw_base = base_url.into();
+        validate_rekor_base_url(&raw_base)?;
+        let client = build_rekor_http_client(DEFAULT_REKOR_TIMEOUT)?;
         Ok(Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url: raw_base.trim().trim_end_matches('/').to_string(),
             log_origin: log_origin.into(),
             auth: None,
             custom_root_ca_pem: None,
@@ -457,10 +591,7 @@ impl HttpRekorSubmitter {
 
     /// Override the HTTP request timeout used when submitting or fetching Rekor entries.
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, ChainError> {
-        self.client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|_| ChainError::ExternalAnchorRekor("http-client"))?;
+        self.client = build_rekor_http_client(timeout)?;
         Ok(self)
     }
 
@@ -521,24 +652,17 @@ impl HttpRekorSubmitter {
             .map_err(|_| ChainError::ExternalAnchorRekor("http-send"))?;
 
         let status = resp.status();
-        let entry_bytes = if status == reqwest::StatusCode::CREATED
-            || status == reqwest::StatusCode::OK
-        {
-            resp.bytes()
-                .await
-                .map_err(|_| ChainError::ExternalAnchorRekor("http-body"))?
-                .to_vec()
+        let entry_bytes = if status.is_redirection() {
+            return Err(ChainError::ExternalAnchorRekor(REKOR_ERR_REDIRECT_REJECTED));
+        } else if status == reqwest::StatusCode::CREATED || status == reqwest::StatusCode::OK {
+            read_rekor_body_bounded(resp, MAX_REKOR_RESPONSE_BYTES).await?
         } else if status == reqwest::StatusCode::CONFLICT {
             let location = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or(ChainError::ExternalAnchorRekor("conflict-no-location"))?;
-            let fetch_url = if location.starts_with("http://") || location.starts_with("https://") {
-                location.to_string()
-            } else {
-                format!("{}/{}", self.base_url, location.trim_start_matches('/'))
-            };
+            let fetch_url = resolve_same_origin_conflict_location(&self.base_url, location)?;
             let existing = self
                 .client
                 .get(&fetch_url)
@@ -546,24 +670,19 @@ impl HttpRekorSubmitter {
                 .send()
                 .await
                 .map_err(|_| ChainError::ExternalAnchorRekor("http-fetch"))?;
+            if existing.status().is_redirection() {
+                return Err(ChainError::ExternalAnchorRekor(REKOR_ERR_REDIRECT_REJECTED));
+            }
             if !existing.status().is_success() {
                 return Err(ChainError::ExternalAnchorRekor("http-status"));
             }
-            existing
-                .bytes()
-                .await
-                .map_err(|_| ChainError::ExternalAnchorRekor("http-body"))?
-                .to_vec()
+            read_rekor_body_bounded(existing, MAX_REKOR_RESPONSE_BYTES).await?
         } else {
             return Err(ChainError::ExternalAnchorRekor("http-status"));
         };
 
-        let witness = witness_from_rekor_entry_json(
-            digest,
-            &self.base_url,
-            &self.log_origin,
-            &entry_bytes,
-        )?;
+        let witness =
+            witness_from_rekor_entry_json(digest, &self.base_url, &self.log_origin, &entry_bytes)?;
         verify_live_witness_rekor_log(digest, &witness)?;
         if let Some(store) = &self.store {
             store.persist(digest, &witness)?;
@@ -1015,7 +1134,9 @@ mod tests {
             if let Ok((mut sock, _)) = evil_listener.accept().await {
                 evil_hit_flag.store(true, Ordering::SeqCst);
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });
@@ -1062,7 +1183,9 @@ mod tests {
             if let Ok((mut sock, _)) = cross_listener.accept().await {
                 cross_hit_flag.store(true, Ordering::SeqCst);
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });
