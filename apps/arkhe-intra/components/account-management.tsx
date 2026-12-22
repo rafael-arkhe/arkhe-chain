@@ -311,6 +311,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
         id="directory-action-dialog"
         open={Boolean(target)}
         onOpenChange={handleActionDrawerOpenChange}
+        busy={busy}
         eyebrow="DECISÃO ASSINADA DE CICLO DE VIDA"
         title={target?.name ?? ''}
         description={target?.email}

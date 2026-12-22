@@ -2717,11 +2717,14 @@ impl FederationCoordinator {
             .with_audit_sink(Arc::new(sink))
             .with_emergent_aggregator(aggregator);
         if let Some(seam_s7) = seam_s7_cfg {
-            let publisher = Arc::new(EvmJsonRpcSeamS7AuthorityPublisher::new(
-                seam_s7.rpc_url,
-                seam_s7.contract_address,
-                seam_s7.governance_from,
-            ));
+            let publisher = Arc::new(
+                EvmJsonRpcSeamS7AuthorityPublisher::new(
+                    seam_s7.rpc_url,
+                    seam_s7.contract_address,
+                    seam_s7.governance_from,
+                )
+                .map_err(|e| FederationError::InvalidConfig(e.to_string()))?,
+            );
             coordinator = coordinator
                 .with_seam_s7_publisher(publisher)
                 .with_strict_seam_s7_publishing(seam_s7.strict)

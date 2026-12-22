@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -25,10 +26,12 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
-from pathlib import Path
-
 import tomllib
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 IGNORED_DIRS = {
     ".git",
@@ -79,9 +82,7 @@ QUADRATIC_AGI_REPO = "rafael-arkhe/quadratic-agi"
 GUARD_WORKFLOW_USES_RE = re.compile(
     r"^\s*uses\s*:\s*[\"']?(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/(?P<workflow>[^@\s\"'#]+)@(?P<ref>[^\s\"'#]+)[\"']?"
 )
-GUARD_REGISTRY_REF_RE = re.compile(
-    r"^\s*registry_ref\s*:\s*[\"']?(?P<ref>[^\s\"'#]+)[\"']?"
-)
+GUARD_REGISTRY_REF_RE = re.compile(r"^\s*registry_ref\s*:\s*[\"']?(?P<ref>[^\s\"'#]+)[\"']?")
 CANONICAL_ENUM_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(ArkheInvariant|VerificationOutcome)\b"
 )
@@ -200,9 +201,8 @@ def load_registry(registry_path: Path) -> dict:
                     )
         if "tracking_prs" in entry:
             tracking_prs = entry.get("tracking_prs")
-            if (
-                not isinstance(tracking_prs, list)
-                or not all(isinstance(pr, str) and pr.strip() for pr in tracking_prs)
+            if not isinstance(tracking_prs, list) or not all(
+                isinstance(pr, str) and pr.strip() for pr in tracking_prs
             ):
                 raise ValueError(
                     f"Entrada [deprecated_duplicates.{crate_name}] possui 'tracking_prs' inválido "
@@ -372,9 +372,7 @@ def load_registry(registry_path: Path) -> dict:
 
     reserved_python = data.get("reserved_python_packages", {})
     if not isinstance(reserved_python, dict):
-        raise ValueError(
-            "Seção [reserved_python_packages] inválida em architecture-registry.toml"
-        )
+        raise ValueError("Seção [reserved_python_packages] inválida em architecture-registry.toml")
     for pkg_name, entry in reserved_python.items():
         if not isinstance(entry, dict):
             raise ValueError(f"Entrada inválida em [reserved_python_packages.{pkg_name}]")
@@ -384,9 +382,7 @@ def load_registry(registry_path: Path) -> dict:
                     f"Pacote Python reservado {pkg_name!r} sem campo obrigatório {field!r}"
                 )
         if entry.get("kind") != "python":
-            raise ValueError(
-                f"Pacote Python reservado {pkg_name!r} deve declarar kind = 'python'"
-            )
+            raise ValueError(f"Pacote Python reservado {pkg_name!r} deve declarar kind = 'python'")
         if "directory_names" in entry:
             dir_names = entry["directory_names"]
             if (
@@ -804,7 +800,11 @@ def _read_workspace_members(repo_root: Path, manifest_rel: str) -> set[str]:
     resolved_root = repo_root.resolve()
     normalized: set[str] = set()
     pkg_table = manifest.get("package")
-    if isinstance(pkg_table, dict) and isinstance(pkg_table.get("name"), str) and pkg_table["name"].strip():
+    if (
+        isinstance(pkg_table, dict)
+        and isinstance(pkg_table.get("name"), str)
+        and pkg_table["name"].strip()
+    ):
         try:
             normalized.add(ws_dir.resolve().relative_to(resolved_root).as_posix())
         except ValueError:
@@ -1671,9 +1671,7 @@ def validate_reserved_crates_on_disk_and_main(
     """Verifica que todo crate reservado local existe em disco e tem `min_rev` alcançável a partir da branch principal."""
     errors: list[str] = []
     has_git = (repo_root / ".git").exists()
-    main_ref = (
-        _resolve_main_git_ref(repo_root, default_branch=default_branch) if has_git else None
-    )
+    main_ref = _resolve_main_git_ref(repo_root, default_branch=default_branch) if has_git else None
 
     for crate_name, spec in sorted(reserved.items()):
         if spec.get("owner_repo") != repo_name:
@@ -2231,7 +2229,9 @@ def validate_satellite_guard_workflow(
     if repo_name == canonical_source:
         return errors
 
-    raw_min_rev = registry_meta.get("min_guard_workflow_rev") if isinstance(registry_meta, dict) else None
+    raw_min_rev = (
+        registry_meta.get("min_guard_workflow_rev") if isinstance(registry_meta, dict) else None
+    )
     if not isinstance(raw_min_rev, str) or not raw_min_rev.strip():
         if require_exists:
             return [
@@ -3563,6 +3563,761 @@ def validate_frozen_legacy_changes(
     return errors
 
 
+# ---------------------------------------------------------------------------
+# Contrato tipado de integridade de protocolo pré-registrado (fail-closed)
+# ---------------------------------------------------------------------------
+
+PREREG_PROTOCOL_MANIFEST_SCHEMA = "arkhe.prereg-protocol-manifest.v1"
+PREREG_PROTOCOL_SIGNATURE_DOMAIN = b"ARKHE:PREREG_PROTOCOL_MANIFEST:v1\x00"
+PREREG_MANIFEST_GLOB_PATTERNS: tuple[str, ...] = (
+    "docs/preregistration/*.json",
+    "**/*.prereg.manifest.json",
+    "**/*prereg*manifest*.json",
+)
+PREREG_PROTECTED_PROTOCOL_PATTERNS: tuple[str, ...] = (
+    "docs/preregistration/**",
+    "cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py",
+    "apps/arkhe-intra/lib/evaluation-core.mjs",
+)
+PREREG_FORBIDDEN_SIGNATURE_SCHEMES: frozenset[str] = frozenset({"", "none", "unsigned"})
+PREREG_ALLOWED_MANIFEST_STATUSES: frozenset[str] = frozenset({"locked", "superseded", "revoked"})
+PREREG_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+PREREG_HEX_RE = re.compile(r"^[0-9a-f]+$")
+
+# Códigos determinísticos de violação do gate de integridade de pré-registro
+PREREG_MANIFEST_INVALID_JSON = "PREREG_MANIFEST_INVALID_JSON"
+PREREG_MANIFEST_SCHEMA_INVALID = "PREREG_MANIFEST_SCHEMA_INVALID"
+PREREG_MANIFEST_DIGEST_MISMATCH = "PREREG_MANIFEST_DIGEST_MISMATCH"
+PREREG_SIGNATURE_INVALID = "PREREG_SIGNATURE_INVALID"
+PREREG_LOCKED_FILE_MISSING = "PREREG_LOCKED_FILE_MISSING"
+PREREG_LOCKED_FILE_DIGEST_MISMATCH = "PREREG_LOCKED_FILE_DIGEST_MISMATCH"
+PREREG_LOCKED_PROTOCOL_MODIFIED_WITHOUT_RESIGN = "PREREG_LOCKED_PROTOCOL_MODIFIED_WITHOUT_RESIGN"
+PREREG_MANIFEST_MISSING_INVALIDATION = "PREREG_MANIFEST_MISSING_INVALIDATION"
+PREREG_SIGNATURE_NOT_ROTATED = "PREREG_SIGNATURE_NOT_ROTATED"
+PREREG_MANIFEST_DELETED_WITHOUT_SUPERSEDE = "PREREG_MANIFEST_DELETED_WITHOUT_SUPERSEDE"
+PREREG_GIT_BASE_UNAVAILABLE = "PREREG_GIT_BASE_UNAVAILABLE"
+
+
+@dataclass(frozen=True)
+class PreregProtocolSignature:
+    """Metadados criptográficos de assinatura de um manifesto de protocolo pré-registrado."""
+
+    signature_scheme: str
+    signer_pubkey_hex: str
+    signature_hex: str
+    signed_at_utc: str
+
+
+@dataclass(frozen=True)
+class PreregProtocolManifest:
+    """Manifesto canônico que trava arquivos de protocolo pré-registrado por SHA-256 e assinatura."""
+
+    schema_version: str
+    protocol_id: str
+    status: str
+    locked_files: Mapping[str, str]
+    manifest_sha256: str
+    signature: PreregProtocolSignature
+    supersedes_manifest_sha256: str | None = None
+    signed_commit_sha: str | None = None
+
+
+@dataclass(frozen=True)
+class PreregIntegrityViolation:
+    """Violação fail-closed detectada pelo gate de integridade de pré-registro."""
+
+    code: str
+    manifest_path: str
+    detail: str
+    affected_file: str | None = None
+
+    def format_error(self) -> str:
+        target = f" [{self.affected_file}]" if self.affected_file else ""
+        return f"[{self.code}] ({self.manifest_path}{target}): {self.detail}"
+
+
+@dataclass(frozen=True)
+class PreregIntegrityReport:
+    """Resultado agregado da verificação de integridade de protocolos pré-registrados."""
+
+    ok: bool
+    manifests_checked: tuple[str, ...] = ()
+    violations: tuple[PreregIntegrityViolation, ...] = ()
+
+    def error_messages(self) -> list[str]:
+        return [v.format_error() for v in self.violations]
+
+    def error_codes(self) -> set[str]:
+        return {v.code for v in self.violations}
+
+
+@dataclass(frozen=True)
+class PreregProtocolIntegrityContract:
+    """Contrato tipado das regras fail-closed para arquivos e manifestos pré-registrados."""
+
+    manifest_globs: tuple[str, ...] = PREREG_MANIFEST_GLOB_PATTERNS
+    protected_file_patterns: tuple[str, ...] = PREREG_PROTECTED_PROTOCOL_PATTERNS
+    require_resign_on_locked_change: bool = True
+    require_invalidation_link: bool = True
+    require_signature_rotation: bool = True
+    extra_manifest_paths: tuple[str, ...] = ()
+
+    def matches_manifest_path(self, rel_path: str) -> bool:
+        normalized = rel_path.strip().lstrip("./").replace("\\", "/")
+        if normalized in self.extra_manifest_paths:
+            return True
+        return any(
+            fnmatch.fnmatch(normalized, pattern)
+            or (pattern.startswith("**/") and fnmatch.fnmatch(normalized, pattern[3:]))
+            for pattern in self.manifest_globs
+        )
+
+
+def compute_prereg_manifest_digest(payload: Mapping[str, Any]) -> str:
+    """Calcula o digest SHA-256 canônico (com separação de domínio) do payload sem assinatura."""
+    canonical_payload = {
+        "schema_version": payload["schema_version"],
+        "protocol_id": payload["protocol_id"],
+        "status": payload["status"],
+        "locked_files": {k: payload["locked_files"][k] for k in sorted(payload["locked_files"])},
+        "supersedes_manifest_sha256": payload.get("supersedes_manifest_sha256"),
+        "signed_commit_sha": payload.get("signed_commit_sha"),
+    }
+    serialized = json.dumps(
+        canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(PREREG_PROTOCOL_SIGNATURE_DOMAIN + serialized).hexdigest()
+
+
+def _normalize_prereg_rel_path(raw_path: Any) -> str | None:
+    """Normaliza e valida um caminho relativo seguro dentro do repositório (sem path traversal)."""
+    if not isinstance(raw_path, str):
+        return None
+    normalized = raw_path.strip().replace("\\", "/")
+    if not normalized or normalized.startswith("/"):
+        return None
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    parts = [part for part in normalized.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _is_valid_nonzero_sha256(value: Any) -> bool:
+    return isinstance(value, str) and bool(SHA256_RE.match(value)) and value != "0" * 64
+
+
+def _verify_prereg_ed25519_signature(
+    pubkey_hex: str,
+    signature_hex: str,
+    manifest_sha256: str,
+) -> bool | None:
+    """Verifica criptograficamente assinatura Ed25519 quando `cryptography` está disponível."""
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        return None
+
+    try:
+        pubkey = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
+        message = PREREG_PROTOCOL_SIGNATURE_DOMAIN + manifest_sha256.encode("ascii")
+        pubkey.verify(bytes.fromhex(signature_hex), message)
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+def parse_prereg_protocol_manifest(
+    raw_text: str,
+    manifest_path: str,
+) -> tuple[PreregProtocolManifest | None, list[PreregIntegrityViolation]]:
+    """Analisa e valida o schema/digest/assinatura de um manifesto pré-registrado."""
+    violations: list[PreregIntegrityViolation] = []
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_INVALID_JSON,
+                manifest_path=manifest_path,
+                detail=f"JSON inválido no manifesto de pré-registro: {exc}",
+            )
+        )
+        return None, violations
+
+    if not isinstance(data, dict):
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_INVALID_JSON,
+                manifest_path=manifest_path,
+                detail="Raiz do manifesto de pré-registro deve ser um objeto JSON.",
+            )
+        )
+        return None, violations
+
+    schema_version = data.get("schema_version")
+    if schema_version != PREREG_PROTOCOL_MANIFEST_SCHEMA:
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_SCHEMA_INVALID,
+                manifest_path=manifest_path,
+                detail=(
+                    f"schema_version inválida: esperado {PREREG_PROTOCOL_MANIFEST_SCHEMA!r}, "
+                    f"recebido {schema_version!r}."
+                ),
+            )
+        )
+
+    protocol_id = data.get("protocol_id")
+    if not isinstance(protocol_id, str) or not protocol_id.strip():
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_SCHEMA_INVALID,
+                manifest_path=manifest_path,
+                detail="Campo obrigatório 'protocol_id' ausente ou vazio.",
+            )
+        )
+
+    status = data.get("status")
+    if not isinstance(status, str) or status not in PREREG_ALLOWED_MANIFEST_STATUSES:
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_SCHEMA_INVALID,
+                manifest_path=manifest_path,
+                detail=(
+                    f"Campo 'status' inválido: {status!r} "
+                    f"(permitidos: {sorted(PREREG_ALLOWED_MANIFEST_STATUSES)})."
+                ),
+            )
+        )
+
+    raw_locked_files = data.get("locked_files")
+    normalized_locked_files: dict[str, str] = {}
+    if not isinstance(raw_locked_files, dict):
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_SCHEMA_INVALID,
+                manifest_path=manifest_path,
+                detail="Campo obrigatório 'locked_files' deve ser um mapa caminho -> sha256.",
+            )
+        )
+    else:
+        if status == "locked" and not raw_locked_files:
+            violations.append(
+                PreregIntegrityViolation(
+                    code=PREREG_MANIFEST_SCHEMA_INVALID,
+                    manifest_path=manifest_path,
+                    detail="Manifesto com status 'locked' deve declarar ao menos um arquivo em 'locked_files'.",
+                )
+            )
+        for raw_file, raw_digest in raw_locked_files.items():
+            norm_file = _normalize_prereg_rel_path(raw_file)
+            if norm_file is None:
+                violations.append(
+                    PreregIntegrityViolation(
+                        code=PREREG_MANIFEST_SCHEMA_INVALID,
+                        manifest_path=manifest_path,
+                        detail=f"Caminho inseguro ou inválido em 'locked_files': {raw_file!r}.",
+                        affected_file=str(raw_file),
+                    )
+                )
+                continue
+            if not _is_valid_nonzero_sha256(raw_digest):
+                violations.append(
+                    PreregIntegrityViolation(
+                        code=PREREG_MANIFEST_SCHEMA_INVALID,
+                        manifest_path=manifest_path,
+                        detail=(
+                            f"SHA-256 inválido ou zerado em 'locked_files' para {norm_file!r}: "
+                            f"{raw_digest!r}."
+                        ),
+                        affected_file=norm_file,
+                    )
+                )
+                continue
+            normalized_locked_files[norm_file] = raw_digest
+
+    supersedes_sha = data.get("supersedes_manifest_sha256")
+    if supersedes_sha is not None and not _is_valid_nonzero_sha256(supersedes_sha):
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_SCHEMA_INVALID,
+                manifest_path=manifest_path,
+                detail=(
+                    f"Campo 'supersedes_manifest_sha256' inválido ou zerado: {supersedes_sha!r}."
+                ),
+            )
+        )
+
+    signed_commit_sha = data.get("signed_commit_sha")
+    if signed_commit_sha is not None and (
+        not isinstance(signed_commit_sha, str) or not GIT_REV_RE.match(signed_commit_sha)
+    ):
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_SCHEMA_INVALID,
+                manifest_path=manifest_path,
+                detail=(
+                    "Campo 'signed_commit_sha' deve ser um SHA Git hexadecimal de 40 caracteres: "
+                    f"{signed_commit_sha!r}."
+                ),
+            )
+        )
+
+    manifest_sha256 = data.get("manifest_sha256")
+    if not _is_valid_nonzero_sha256(manifest_sha256):
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_MANIFEST_DIGEST_MISMATCH,
+                manifest_path=manifest_path,
+                detail=f"Campo 'manifest_sha256' ausente, malformado ou zerado: {manifest_sha256!r}.",
+            )
+        )
+    elif not violations:
+        expected_digest = compute_prereg_manifest_digest(
+            {
+                "schema_version": schema_version,
+                "protocol_id": protocol_id.strip(),
+                "status": status,
+                "locked_files": normalized_locked_files,
+                "supersedes_manifest_sha256": supersedes_sha,
+                "signed_commit_sha": signed_commit_sha,
+            }
+        )
+        if manifest_sha256 != expected_digest:
+            violations.append(
+                PreregIntegrityViolation(
+                    code=PREREG_MANIFEST_DIGEST_MISMATCH,
+                    manifest_path=manifest_path,
+                    detail=(
+                        f"manifest_sha256 diverge do digest canônico: declarado={manifest_sha256}, "
+                        f"calculado={expected_digest}."
+                    ),
+                )
+            )
+
+    sig_raw = data.get("signature")
+    parsed_sig: PreregProtocolSignature | None = None
+    if not isinstance(sig_raw, dict):
+        violations.append(
+            PreregIntegrityViolation(
+                code=PREREG_SIGNATURE_INVALID,
+                manifest_path=manifest_path,
+                detail="Bloco obrigatório 'signature' ausente ou inválido no manifesto.",
+            )
+        )
+    else:
+        scheme = sig_raw.get("signature_scheme")
+        pubkey_hex = sig_raw.get("signer_pubkey_hex")
+        sig_hex = sig_raw.get("signature_hex")
+        signed_at_utc = sig_raw.get("signed_at_utc")
+
+        sig_ok = True
+        if (
+            not isinstance(scheme, str)
+            or scheme.strip().lower() in PREREG_FORBIDDEN_SIGNATURE_SCHEMES
+        ):
+            sig_ok = False
+            violations.append(
+                PreregIntegrityViolation(
+                    code=PREREG_SIGNATURE_INVALID,
+                    manifest_path=manifest_path,
+                    detail=f"Esquema de assinatura ausente ou proibido: {scheme!r}.",
+                )
+            )
+        if (
+            not isinstance(pubkey_hex, str)
+            or not pubkey_hex
+            or not PREREG_HEX_RE.match(pubkey_hex)
+            or set(pubkey_hex) == {"0"}
+        ):
+            sig_ok = False
+            violations.append(
+                PreregIntegrityViolation(
+                    code=PREREG_SIGNATURE_INVALID,
+                    manifest_path=manifest_path,
+                    detail="Campo 'signature.signer_pubkey_hex' ausente, inválido ou zerado.",
+                )
+            )
+        if (
+            not isinstance(sig_hex, str)
+            or len(sig_hex) < 64
+            or not PREREG_HEX_RE.match(sig_hex)
+            or set(sig_hex) == {"0"}
+        ):
+            sig_ok = False
+            violations.append(
+                PreregIntegrityViolation(
+                    code=PREREG_SIGNATURE_INVALID,
+                    manifest_path=manifest_path,
+                    detail="Campo 'signature.signature_hex' ausente, curto demais, inválido ou zerado.",
+                )
+            )
+        if not isinstance(signed_at_utc, str) or not PREREG_ISO_UTC_RE.match(signed_at_utc):
+            sig_ok = False
+            violations.append(
+                PreregIntegrityViolation(
+                    code=PREREG_SIGNATURE_INVALID,
+                    manifest_path=manifest_path,
+                    detail=(
+                        "Campo 'signature.signed_at_utc' deve ser timestamp ISO-8601 UTC "
+                        f"(YYYY-MM-DDTHH:MM:SSZ): {signed_at_utc!r}."
+                    ),
+                )
+            )
+        else:
+            try:
+                datetime.datetime.fromisoformat(signed_at_utc.replace("Z", "+00:00"))
+            except ValueError:
+                sig_ok = False
+                violations.append(
+                    PreregIntegrityViolation(
+                        code=PREREG_SIGNATURE_INVALID,
+                        manifest_path=manifest_path,
+                        detail=f"Timestamp 'signature.signed_at_utc' inválido no calendário: {signed_at_utc!r}.",
+                    )
+                )
+
+        if (
+            sig_ok
+            and isinstance(scheme, str)
+            and scheme.strip().lower()
+            in {
+                "ed25519",
+                "ed25519-detached-v1",
+            }
+        ):
+            if len(pubkey_hex) != 64 or len(sig_hex) != 128:
+                sig_ok = False
+                violations.append(
+                    PreregIntegrityViolation(
+                        code=PREREG_SIGNATURE_INVALID,
+                        manifest_path=manifest_path,
+                        detail=(
+                            "Assinatura Ed25519 exige signer_pubkey_hex de 64 hex e "
+                            "signature_hex de 128 hex."
+                        ),
+                    )
+                )
+            elif _is_valid_nonzero_sha256(manifest_sha256):
+                verified = _verify_prereg_ed25519_signature(pubkey_hex, sig_hex, manifest_sha256)
+                if verified is False:
+                    sig_ok = False
+                    violations.append(
+                        PreregIntegrityViolation(
+                            code=PREREG_SIGNATURE_INVALID,
+                            manifest_path=manifest_path,
+                            detail="Verificação criptográfica Ed25519 da assinatura do manifesto falhou.",
+                        )
+                    )
+
+        if sig_ok:
+            parsed_sig = PreregProtocolSignature(
+                signature_scheme=scheme.strip(),
+                signer_pubkey_hex=pubkey_hex,
+                signature_hex=sig_hex,
+                signed_at_utc=signed_at_utc,
+            )
+
+    if violations or parsed_sig is None:
+        return None, violations
+
+    return (
+        PreregProtocolManifest(
+            schema_version=schema_version,
+            protocol_id=protocol_id.strip(),
+            status=status,
+            locked_files=normalized_locked_files,
+            manifest_sha256=manifest_sha256,
+            signature=parsed_sig,
+            supersedes_manifest_sha256=supersedes_sha,
+            signed_commit_sha=signed_commit_sha,
+        ),
+        [],
+    )
+
+
+def _discover_head_prereg_manifests(
+    repo_root: Path,
+    contract: PreregProtocolIntegrityContract,
+) -> list[str]:
+    """Localiza manifestos de pré-registro no diretório de trabalho ignorando pastas excluídas."""
+    found: set[str] = set()
+    for root_str, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        root_path = Path(root_str)
+        for filename in filenames:
+            if not filename.endswith(".json"):
+                continue
+            rel = (root_path / filename).relative_to(repo_root).as_posix()
+            if contract.matches_manifest_path(rel):
+                found.add(rel)
+    return sorted(found)
+
+
+def _discover_git_ref_prereg_manifests(
+    repo_root: Path,
+    base_ref: str,
+    contract: PreregProtocolIntegrityContract,
+) -> dict[str, str]:
+    """Lê todos os manifestos de pré-registro existentes em `base_ref` via git."""
+    verify_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify_proc.returncode != 0:
+        raise RuntimeError(
+            f"Referência base Git inacessível para verificação de pré-registro ({base_ref!r}): "
+            f"{verify_proc.stderr.strip()}"
+        )
+
+    ls_proc = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", base_ref],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    manifests: dict[str, str] = {}
+    for raw_line in ls_proc.stdout.splitlines():
+        rel = raw_line.strip().lstrip("./")
+        if not rel or not rel.endswith(".json"):
+            continue
+        if any(part in IGNORED_DIRS for part in rel.split("/")):
+            continue
+        if not contract.matches_manifest_path(rel):
+            continue
+        show_proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{rel}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        manifests[rel] = show_proc.stdout
+    return manifests
+
+
+def _collect_all_diff_files_from_git(repo_root: Path, base_ref: str) -> set[str]:
+    """Retorna todos os arquivos adicionados, modificados, renomeados ou removidos entre base_ref e HEAD."""
+    proc = subprocess.run(
+        ["git", "diff", "--name-status", f"{base_ref}...HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    touched: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        for path_part in parts[1:]:
+            cleaned = path_part.strip().lstrip("./")
+            if cleaned:
+                touched.add(cleaned)
+    return touched
+
+
+def validate_prereg_protocol_integrity(
+    repo_root: Path,
+    *,
+    base_ref: str | None = None,
+    contract: PreregProtocolIntegrityContract | None = None,
+) -> PreregIntegrityReport:
+    """Valida em modo fail-closed a integridade dos protocolos pré-registrados contra base_ref...HEAD."""
+    active_contract = contract or PreregProtocolIntegrityContract()
+    violations: list[PreregIntegrityViolation] = []
+    checked_paths: set[str] = set()
+
+    head_paths = _discover_head_prereg_manifests(repo_root, active_contract)
+    head_manifests: dict[str, PreregProtocolManifest] = {}
+
+    for rel_path in head_paths:
+        checked_paths.add(rel_path)
+        manifest_file = repo_root / rel_path
+        raw_text = manifest_file.read_text(encoding="utf-8")
+        parsed, parse_violations = parse_prereg_protocol_manifest(raw_text, rel_path)
+        violations.extend(parse_violations)
+        if parsed is None:
+            continue
+        head_manifests[rel_path] = parsed
+
+        if parsed.status == "locked":
+            for locked_rel, expected_sha in sorted(parsed.locked_files.items()):
+                locked_path = repo_root / locked_rel
+                if not locked_path.is_file():
+                    violations.append(
+                        PreregIntegrityViolation(
+                            code=PREREG_LOCKED_FILE_MISSING,
+                            manifest_path=rel_path,
+                            affected_file=locked_rel,
+                            detail=(
+                                f"Arquivo de protocolo pré-registrado travado ausente em disco: "
+                                f"{locked_rel}."
+                            ),
+                        )
+                    )
+                    continue
+                actual_sha = hashlib.sha256(locked_path.read_bytes()).hexdigest()
+                if actual_sha != expected_sha:
+                    violations.append(
+                        PreregIntegrityViolation(
+                            code=PREREG_LOCKED_FILE_DIGEST_MISMATCH,
+                            manifest_path=rel_path,
+                            affected_file=locked_rel,
+                            detail=(
+                                f"SHA-256 em disco diverge do manifesto travado: "
+                                f"esperado={expected_sha}, atual={actual_sha}."
+                            ),
+                        )
+                    )
+
+    if base_ref and base_ref.strip():
+        clean_base_ref = base_ref.strip()
+        try:
+            base_raw_manifests = _discover_git_ref_prereg_manifests(
+                repo_root, clean_base_ref, active_contract
+            )
+            changed_files = _collect_all_diff_files_from_git(repo_root, clean_base_ref)
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            violations.append(
+                PreregIntegrityViolation(
+                    code=PREREG_GIT_BASE_UNAVAILABLE,
+                    manifest_path=f"<git:{clean_base_ref}>",
+                    detail=str(exc),
+                )
+            )
+            return PreregIntegrityReport(
+                ok=False,
+                manifests_checked=tuple(sorted(checked_paths)),
+                violations=tuple(violations),
+            )
+
+        superseding_by_prior_digest: dict[str, tuple[str, PreregProtocolManifest]] = {
+            manifest.supersedes_manifest_sha256: (mpath, manifest)
+            for mpath, manifest in head_manifests.items()
+            if manifest.supersedes_manifest_sha256
+        }
+
+        for base_path, base_raw in sorted(base_raw_manifests.items()):
+            checked_paths.add(base_path)
+            base_manifest, _base_parse_errors = parse_prereg_protocol_manifest(base_raw, base_path)
+            if base_manifest is None or base_manifest.status != "locked":
+                continue
+
+            changed_locked_files = [
+                locked_rel
+                for locked_rel in sorted(base_manifest.locked_files)
+                if locked_rel in changed_files
+            ]
+
+            if base_path not in head_manifests:
+                superseding = superseding_by_prior_digest.get(base_manifest.manifest_sha256)
+                if superseding is None:
+                    violations.append(
+                        PreregIntegrityViolation(
+                            code=PREREG_MANIFEST_DELETED_WITHOUT_SUPERSEDE,
+                            manifest_path=base_path,
+                            detail=(
+                                "Manifesto pré-registrado travado foi removido ou corrompido sem "
+                                f"novo manifesto válido com supersedes_manifest_sha256={base_manifest.manifest_sha256}."
+                            ),
+                        )
+                    )
+                else:
+                    sup_path, sup_manifest = superseding
+                    if (
+                        active_contract.require_signature_rotation
+                        and sup_manifest.signature.signature_hex
+                        == base_manifest.signature.signature_hex
+                    ):
+                        violations.append(
+                            PreregIntegrityViolation(
+                                code=PREREG_SIGNATURE_NOT_ROTATED,
+                                manifest_path=sup_path,
+                                detail=(
+                                    "Manifesto substituto reutilizou a mesma assinatura criptográfica "
+                                    "do manifesto anterior."
+                                ),
+                            )
+                        )
+                continue
+
+            head_manifest = head_manifests[base_path]
+            manifest_changed = (
+                base_path in changed_files
+                or head_manifest.manifest_sha256 != base_manifest.manifest_sha256
+            )
+
+            if not changed_locked_files and not manifest_changed:
+                continue
+
+            if (
+                active_contract.require_resign_on_locked_change
+                and changed_locked_files
+                and head_manifest.manifest_sha256 == base_manifest.manifest_sha256
+            ):
+                for locked_rel in changed_locked_files:
+                    violations.append(
+                        PreregIntegrityViolation(
+                            code=PREREG_LOCKED_PROTOCOL_MODIFIED_WITHOUT_RESIGN,
+                            manifest_path=base_path,
+                            affected_file=locked_rel,
+                            detail=(
+                                f"Arquivo de protocolo pré-registrado travado {locked_rel!r} foi "
+                                "modificado após o commit de assinatura sem invalidar o manifesto "
+                                "anterior e apresentar nova assinatura."
+                            ),
+                        )
+                    )
+
+            if (
+                active_contract.require_invalidation_link
+                and head_manifest.supersedes_manifest_sha256 != base_manifest.manifest_sha256
+            ):
+                violations.append(
+                    PreregIntegrityViolation(
+                        code=PREREG_MANIFEST_MISSING_INVALIDATION,
+                        manifest_path=base_path,
+                        affected_file=changed_locked_files[0] if changed_locked_files else None,
+                        detail=(
+                            "Alteração em protocolo pré-registrado travado exige invalidação explícita "
+                            f"do manifesto anterior via supersedes_manifest_sha256={base_manifest.manifest_sha256} "
+                            f"(recebido: {head_manifest.supersedes_manifest_sha256!r})."
+                        ),
+                    )
+                )
+
+            if (
+                active_contract.require_signature_rotation
+                and head_manifest.signature.signature_hex == base_manifest.signature.signature_hex
+            ):
+                violations.append(
+                    PreregIntegrityViolation(
+                        code=PREREG_SIGNATURE_NOT_ROTATED,
+                        manifest_path=base_path,
+                        affected_file=changed_locked_files[0] if changed_locked_files else None,
+                        detail=(
+                            "Alteração em protocolo pré-registrado travado exige nova assinatura "
+                            "criptográfica distinta da assinatura do manifesto anterior."
+                        ),
+                    )
+                )
+
+    return PreregIntegrityReport(
+        ok=not violations,
+        manifests_checked=tuple(sorted(checked_paths)),
+        violations=tuple(violations),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Valida o registro arquitetural canônico, manifestos Cargo.toml e manifesto constitucional."
@@ -3644,6 +4399,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Falha fechado se qualquer pino Git `rev` em `Cargo.toml` não for ancestral da branch padrão upstream.",
     )
     parser.add_argument(
+        "--check-prereg-integrity",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="BASE_REF",
+        help=(
+            "Valida fail-closed a integridade de manifestos e arquivos de protocolo pré-registrado "
+            "(se BASE_REF for informado, exige invalidação e re-assinatura em alterações contra BASE_REF...HEAD)."
+        ),
+    )
+    parser.add_argument(
+        "--prereg-only",
+        action="store_true",
+        help="Executa apenas o gate fail-closed de integridade de protocolo pré-registrado.",
+    )
+    parser.add_argument(
         "--upstream-repo-dir",
         action="append",
         default=[],
@@ -3671,7 +4442,14 @@ def main(argv: list[str] | None = None) -> int:
         upstream_repo_dirs[repo_key.strip()] = Path(local_dir.strip()).resolve()
 
     try:
-        if args.foundry_only:
+        if args.prereg_only:
+            prereg_report = validate_prereg_protocol_integrity(
+                repo_root,
+                base_ref=args.check_prereg_integrity or None,
+            )
+            errors = prereg_report.error_messages()
+            target_label = f"{repo_name} (prereg-protocol-integrity)"
+        elif args.foundry_only:
             registry = load_registry(registry_path)
             errors = validate_foundry_configs(
                 repo_root,
@@ -3778,6 +4556,12 @@ def main(argv: list[str] | None = None) -> int:
                     waiver_granted=args.freeze_waiver,
                 )
             )
+        if args.check_prereg_integrity is not None and not args.prereg_only:
+            prereg_report = validate_prereg_protocol_integrity(
+                repo_root,
+                base_ref=args.check_prereg_integrity or None,
+            )
+            errors.extend(prereg_report.error_messages())
     except Exception as exc:
         print(f"ERRO ao carregar registro arquitetural: {exc}", file=sys.stderr)
         return 1
