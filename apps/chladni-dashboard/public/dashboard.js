@@ -2233,7 +2233,15 @@ function exportState() {
   toast(t('chladni.runtime.export_success'), 'success', 2000);
 }
 
-function copyResponse() {
+/**
+ * Copia o texto de `#controlResponse pre` para a área de transferência.
+ * Contrato de resposta:
+ * - Retorna silenciosamente se `#controlResponse pre` não existir.
+ * - Quando `navigator.clipboard?.writeText` está indisponível ou falha (erro síncrono ou rejeição assíncrona),
+ *   emite `toast(t('chladni.runtime.copy_failed'), 'error', 1500)` sem lançar exceção.
+ * - Em sucesso, emite `toast(t('chladni.runtime.copy_success'), 'success', 1500)`.
+ */
+export function copyResponse() {
   const pre = document.querySelector('#controlResponse pre');
   if (!pre) return;
   navigator.clipboard.writeText(pre.textContent).then(
