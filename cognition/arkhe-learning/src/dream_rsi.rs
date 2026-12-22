@@ -1704,6 +1704,145 @@ impl CausalDreamRsiLoop for DeterministicCausalDreamRsiLoop {
     }
 }
 
+// =============================================================================
+// Fase 4 — Contratos RLVR / GRPO Integrados ao Loop Causal Dream-RSI (ACAL)
+// =============================================================================
+
+/// Amostra individual de rollout de raciocínio LLM pertencente a um grupo GRPO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolloutSample {
+    pub task_id: String,
+    pub group_id: u64,
+    pub member_idx: usize,
+    pub prompt: String,
+    pub completion: String,
+    /// Resposta canônica esperada para verificação determinística de recompensa.
+    pub expected_answer: Option<String>,
+    /// Log-probabilidade da política candidata (`policy_logprob`).
+    pub policy_logprob: f64,
+    /// Log-probabilidade da política de referência (`ref_logprob`) para controle KL.
+    pub ref_logprob: f64,
+}
+
+/// Resultado determinístico da verificação RLVR sobre uma amostra de rollout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RlvrVerificationResult {
+    /// Indica se o rollout satisfez o verificador determinístico de recompensa.
+    pub verified: bool,
+    /// Recompensa escalar finita no intervalo `[0.0, 1.0]`.
+    pub reward: f64,
+    /// Recompensa quantizada em basis points (`0..=10_000`).
+    pub reward_bps: u16,
+    /// Digest BLAKE3 com separação de domínio vinculando entrada e veredito.
+    pub verification_digest: Digest32,
+    /// Motivo estruturado quando `!verified`.
+    pub rejection_reason: Option<String>,
+}
+
+/// Configuração fail-closed de atualização GRPO (Group Relative Policy Optimization).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrpoUpdateConfig {
+    /// Tamanho mínimo obrigatório de cada grupo de rollouts (`>= 2`).
+    pub group_size: usize,
+    /// Margem de clipping PPO/GRPO (`clip_eps > 0.0`).
+    pub clip_eps: f64,
+    /// Coeficiente de regularização KL contra a política de referência (`kl_coef >= 0.0`).
+    pub kl_coef: f64,
+    /// Teto máximo de divergência KL média antes de rejeição fail-closed.
+    pub max_kl_divergence: f64,
+    /// Épsilon numérico para normalização de vantagem relativa ao grupo.
+    pub advantage_eps: f64,
+}
+
+impl Default for GrpoUpdateConfig {
+    fn default() -> Self {
+        Self {
+            group_size: 4,
+            clip_eps: 0.2,
+            kl_coef: 0.04,
+            max_kl_divergence: 0.50,
+            advantage_eps: 1e-8,
+        }
+    }
+}
+
+/// Contrato de verificador determinístico de recompensas (RLVR) para rollouts
+/// de raciocínio LLM.
+///
+/// Implementações devem ser determinísticas e fail-closed: saídas malformadas,
+/// vazias ou divergentes da especificação devem produzir `verified = false` e
+/// `reward = 0.0`.
+pub trait RlvrVerifier {
+    /// Identificador estável do verificador incluído na evidência criptográfica.
+    fn verifier_id(&self) -> &str;
+
+    /// Avalia um rollout individual e retorna recompensa verificável e digest.
+    fn verify_rollout(&self, sample: &RolloutSample) -> RlvrVerificationResult;
+}
+
+/// Contrato de lote de rollouts agrupados por tarefa para cálculo de vantagem
+/// relativa ao grupo (GRPO).
+pub trait GroupRolloutBatch {
+    /// Identificador numérico do grupo de rollouts.
+    fn group_id(&self) -> u64;
+
+    /// Identificador da tarefa de raciocínio avaliada pelo grupo.
+    fn task_id(&self) -> &str;
+
+    /// Amostras pertencentes ao grupo.
+    fn samples(&self) -> &[RolloutSample];
+}
+
+/// Lote canônico de rollouts agrupados para atualização GRPO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RlvrRolloutGroup {
+    pub group_id: u64,
+    pub task_id: String,
+    pub samples: Vec<RolloutSample>,
+}
+
+/// Evidência auditável e fail-closed de uma atualização de política GRPO
+/// submetida aos gates SMT/BFT do Dream-RSI.
+///
+/// Quando qualquer gate fail-closed bloqueia a promoção, `admitted` é `false`,
+/// `policy_delta_bps` é `0` e nenhum estado de política é mutado.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrpoUpdateEvidence {
+    pub group_id: u64,
+    pub task_id: String,
+    pub verifier_id: String,
+    pub group_size: usize,
+    pub verified_count: usize,
+    pub rewards: Vec<f64>,
+    pub advantages: Vec<f64>,
+    pub mean_reward: f64,
+    pub reward_std_dev: f64,
+    pub mean_kl_divergence: f64,
+    pub clipped_objective: f64,
+    /// Delta de política proposto em basis points (`0` quando `!admitted`).
+    pub policy_delta_bps: i64,
+    pub admitted: bool,
+    pub rejection_reason: Option<String>,
+    /// Digest BLAKE3 cobrindo rollouts, verificações, vantagens e gates SMT/BFT.
+    pub evidence_digest: Digest32,
+    /// Rótulo epistêmico `τ` (`"DERIVADO"`).
+    pub tau_label: String,
+}
+
+/// Relatório estatístico multi-seed de ablação ACAL do verificador RLVR
+/// (regime acoplado vs. `lesion_reward_verifier(true)`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RlvrVerifierAblationReport {
+    pub n_seeds: usize,
+    pub coupled_stats: RegimeSummaryStats,
+    pub verifier_lesioned_stats: RegimeSummaryStats,
+    pub welch_t_verifier: f64,
+    pub p_upper_verifier: f64,
+    pub effect_margin_verifier: f64,
+    pub falsification_passed: bool,
+    pub tau_label: &'static str,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
