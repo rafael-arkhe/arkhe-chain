@@ -14,8 +14,9 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
+use reqwest::redirect::Policy;
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tracing::Instrument;
 
 #[derive(Parser)]
@@ -159,6 +160,7 @@ pub fn issue(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ActivateRequest {
     key: String,
     instance_name: String,
@@ -316,15 +318,23 @@ async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> R
     }
 }
 
-pub fn router(cfg: Arc<Config>) -> Router {
+pub fn router(cfg: Arc<Config>) -> anyhow::Result<Router> {
+    let http = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .build()?;
     let app = Router::new()
         .route("/v1/activate", post(activate))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(http_trace_middleware))
-        .with_state((cfg, reqwest::Client::new()));
-    arkhe_observability::instrument_router(app, "arkhe-license-issuer")
+        .with_state((cfg, http));
+    Ok(arkhe_observability::instrument_router(
+        app,
+        "arkhe-license-issuer",
+    ))
 }
 
 #[tokio::main]
@@ -379,7 +389,7 @@ async fn main() -> anyhow::Result<()> {
                 creem_base = %cfg.creem_base,
                 "arkhe-license-issuer listening"
             );
-            axum::serve(listener, arkhe_telemetry::instrument(router(cfg)))
+            axum::serve(listener, arkhe_telemetry::instrument(router(cfg)?))
                 .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
                 .await?;
             telemetry.shutdown().await;
@@ -443,34 +453,69 @@ mod tests {
     /// Full HTTP path against a mock Creem that checks the secret header.
     #[tokio::test]
     async fn activate_endpoint_round_trip_with_mock_creem() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        fn active_license_json(instance_name: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({
+                "id": "lic_1", "mode": "test", "object": "license", "product_id": "prod_team",
+                "status": "active", "key": "GOOD-KEY", "activation": 1, "activation_limit": 3,
+                "expires_at": null, "created_at": "2026-10-29T00:00:00.000Z",
+                "instance": { "id": "ins_9", "mode": "test", "object": "license-instance",
+                    "name": instance_name, "status": "active",
+                    "created_at": "2026-10-29T00:00:00.000Z" }
+            })
+        }
+
         async fn mock(
             headers: axum::http::HeaderMap,
             Json(b): Json<serde_json::Value>,
-        ) -> (StatusCode, Json<serde_json::Value>) {
+        ) -> Response {
             if headers.get("x-api-key").map(|v| v.as_bytes()) != Some(b"creem_test_mock") {
-                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
+                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({}))).into_response();
+            }
+            if b["key"] == "REDIRECT-KEY" {
+                return (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/v1/licenses/redirected")],
+                    Json(serde_json::json!({})),
+                )
+                    .into_response();
             }
             if b["key"] != "GOOD-KEY" {
-                return (StatusCode::NOT_FOUND, Json(serde_json::json!({})));
+                return (StatusCode::NOT_FOUND, Json(serde_json::json!({}))).into_response();
             }
             (
                 StatusCode::OK,
-                Json(serde_json::json!({
-                    "id": "lic_1", "mode": "test", "object": "license", "product_id": "prod_team",
-                    "status": "active", "key": "GOOD-KEY", "activation": 1, "activation_limit": 3,
-                    "expires_at": null, "created_at": "2026-10-29T00:00:00.000Z",
-                    "instance": { "id": "ins_9", "mode": "test", "object": "license-instance",
-                        "name": b["instance_name"], "status": "active",
-                        "created_at": "2026-10-29T00:00:00.000Z" }
-                })),
+                Json(active_license_json(b["instance_name"].clone())),
             )
+                .into_response()
         }
+
+        let redirect_followed = Arc::new(AtomicBool::new(false));
+        let redirect_flag = Arc::clone(&redirect_followed);
+        let redirect_target = move || {
+            let flag = Arc::clone(&redirect_flag);
+            async move {
+                flag.store(true, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    Json(active_license_json(serde_json::json!("redirected"))),
+                )
+            }
+        };
+
         let creem = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let creem_addr = creem.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(
                 creem,
-                Router::new().route("/v1/licenses/activate", post(mock)),
+                Router::new()
+                    .route("/v1/licenses/activate", post(mock))
+                    .route(
+                        "/v1/licenses/redirected",
+                        get(redirect_target.clone()).post(redirect_target),
+                    ),
             )
             .await
             .unwrap()
@@ -479,9 +524,14 @@ mod tests {
         let pk = c.signing.verifying_key().to_bytes();
         let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer_addr = issuer.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(issuer, router(c)).await.unwrap() });
+        tokio::spawn(async move { axum::serve(issuer, router(c).unwrap()).await.unwrap() });
 
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
         let call = |key: &'static str| {
             http.post(format!("http://{issuer_addr}/v1/activate"))
                 .json(&serde_json::json!({ "key": key, "instance_name": "ci" }))
@@ -493,6 +543,26 @@ mod tests {
             entitlement::verify(&ok.bytes().await.unwrap(), &[pk], 1_900_000_000, true).unwrap();
         assert_eq!((e.instance_id.as_str(), e.expires_at), ("ins_9", None));
         assert_eq!(call("BAD-KEY").await.unwrap().status(), 403);
+
+        let redirected = call("REDIRECT-KEY").await.unwrap();
+        assert_eq!(redirected.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            !redirect_followed.load(Ordering::SeqCst),
+            "issuer HTTP client must not follow 302 redirects"
+        );
+
+        let unknown_field = http
+            .post(format!("http://{issuer_addr}/v1/activate"))
+            .json(&serde_json::json!({
+                "key": "GOOD-KEY",
+                "instance_name": "ci",
+                "unexpected_field": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(unknown_field.status(), StatusCode::OK);
+        assert_eq!(unknown_field.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
@@ -501,10 +571,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(healthy_cfg)).await;
+            let _ = axum::serve(listener, router(healthy_cfg).unwrap()).await;
         });
 
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
         let health = http
             .get(format!("http://{addr}/healthz"))
             .send()
@@ -534,7 +609,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(degraded_cfg)).await;
+            let _ = axum::serve(listener, router(degraded_cfg).unwrap()).await;
         });
 
         let not_ready = http
