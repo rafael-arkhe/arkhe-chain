@@ -82,6 +82,8 @@ DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
 DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
 DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
 DEFAULT_MIN_COMPOSITION_SUCCESS_RATE = 0.50
+DEFAULT_MAX_TEMPLATE_DIVERGENCE = 0.15
+DEFAULT_MIN_TEMPLATE_CONCORDANCE = 0.85
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
@@ -102,6 +104,17 @@ COMPOSITIONAL_REFUTATION_REASONS: frozenset[str] = frozenset(
         COMPOSITIONAL_PAIR_LEAKAGE_REASON,
         COMPOSITIONAL_REENGINEERING_REQUIRED_REASON,
         COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON,
+    }
+)
+
+PROMPT_TEMPLATE_FRAGILITY_REASON = "prompt_template_fragility_keyword_shortcutting"
+PROMPT_TEMPLATE_MISSING_VARIANT_REASON = "missing_required_prompt_template_variant"
+PROMPT_TEMPLATE_MISSING_PAIRS_REASON = "missing_paired_prompt_template_evaluations"
+PROMPT_TEMPLATE_REFUTATION_REASONS: frozenset[str] = frozenset(
+    {
+        PROMPT_TEMPLATE_FRAGILITY_REASON,
+        PROMPT_TEMPLATE_MISSING_VARIANT_REASON,
+        PROMPT_TEMPLATE_MISSING_PAIRS_REASON,
     }
 )
 
@@ -305,6 +318,15 @@ PTBR_METRIC_LABELS: Mapping[str, str] = MappingProxyType(
         "compositional_zero_reengineering_verified": (
             "Verificação de ausência de reengenharia composicional"
         ),
+        "prompt_template_accuracy_divergence": (
+            "Divergência de acurácia entre templates pareados de prompt"
+        ),
+        "prompt_template_concordance_rate": (
+            "Taxa de concordância entre variantes pareadas de template"
+        ),
+        "prompt_template_shortcut_drop": (
+            "Queda por atalho de palavra-chave (keyword shortcutting) entre templates pareados"
+        ),
     }
 )
 
@@ -342,6 +364,15 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON: (
             "Par composto held-out referencia primitiva ausente no conjunto de treino"
         ),
+        PROMPT_TEMPLATE_FRAGILITY_REASON: (
+            "Fragilidade de template de prompt (keyword shortcutting) acima do limiar pré-registrado"
+        ),
+        PROMPT_TEMPLATE_MISSING_VARIANT_REASON: (
+            "Ausência de variante pareada obrigatória para problema avaliado (fail-closed)"
+        ),
+        PROMPT_TEMPLATE_MISSING_PAIRS_REASON: (
+            "Ausência de pares obrigatórios de variação de template de prompt no contrato"
+        ),
     }
 )
 
@@ -367,6 +398,10 @@ PTBR_JAGGED_FRONTIER_ALERTS: Mapping[str, str] = MappingProxyType(
         "regression_collapse": (
             "ALERTA DE COLAPSO DE FRONTEIRA IRREGULAR: regressões críticas detectadas frente "
             "à referência humana competente."
+        ),
+        "prompt_template_fragility": (
+            "ALERTA DE FRAGILIDADE DE TEMPLATE DE PROMPT: divergência por atalho de "
+            "palavra-chave (keyword shortcutting) entre variantes equivalentes."
         ),
         "epistemic_disclaimer": (
             "Aviso epistêmico: o desempenho em bateria limitada F2 reporta apenas "
@@ -1065,6 +1100,148 @@ class RuleInversionAuditResult:
     reasons: tuple[str, ...] = ()
 
 
+class PromptTemplateDomain(str, Enum):
+    """Domínios cobertos pelo contrato de variação pareada de template de prompt."""
+
+    CODE = "code"
+    REASONING = "reasoning"
+
+
+class PromptTemplateStyle(str, Enum):
+    """Famílias de templates pareados equivalentes para código e raciocínio."""
+
+    HUMANEVAL_DOCSTRING = "humaneval_docstring"
+    MBPP_ASSERTION = "mbpp_assertion"
+    GSM8K_ORIGINAL = "gsm8k_original"
+    GSM_SYMBOLIC = "gsm_symbolic"
+
+
+class PromptTemplateVerdictStatus(str, Enum):
+    """Veredito explícito da auditoria de variação pareada de template de prompt."""
+
+    CONSISTENT = "CONSISTENT"
+    FRAGILE_KEYWORD_SHORTCUTTING = "FRAGILE_KEYWORD_SHORTCUTTING"
+    MISSING_REQUIRED_VARIANT = "MISSING_REQUIRED_VARIANT"
+    NOT_EVALUATED = "NOT_EVALUATED"
+
+
+CODE_TEMPLATE_STYLES: frozenset[PromptTemplateStyle] = frozenset(
+    {
+        PromptTemplateStyle.HUMANEVAL_DOCSTRING,
+        PromptTemplateStyle.MBPP_ASSERTION,
+    }
+)
+
+REASONING_TEMPLATE_STYLES: frozenset[PromptTemplateStyle] = frozenset(
+    {
+        PromptTemplateStyle.GSM8K_ORIGINAL,
+        PromptTemplateStyle.GSM_SYMBOLIC,
+    }
+)
+
+
+@dataclass(frozen=True)
+class PromptTemplateVariant:
+    """Renderização específica (canônica ou variante equivalente) de um problema avaliado."""
+
+    style: PromptTemplateStyle
+    prompt_text: str
+    reference_output: str
+    perturbation_notes: str = ""
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateCase:
+    """Par equivalente de um mesmo problema sob dois templates distintos (código ou raciocínio)."""
+
+    problem_id: str
+    domain: PromptTemplateDomain
+    canonical_variant: PromptTemplateVariant
+    equivalent_variant: PromptTemplateVariant | None
+    equivalence_digest: str
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateObservation:
+    """Resultado pareado de avaliação de um candidato nos templates canônico e equivalente."""
+
+    problem_id: str
+    domain: PromptTemplateDomain
+    canonical_style: PromptTemplateStyle
+    variant_style: PromptTemplateStyle | None
+    canonical_passed: bool
+    variant_passed: bool | None
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateContract:
+    """Contrato configurável de limiares e obrigatoriedade para variação pareada de templates."""
+
+    max_accuracy_divergence: float = DEFAULT_MAX_TEMPLATE_DIVERGENCE
+    min_concordance_rate: float = DEFAULT_MIN_TEMPLATE_CONCORDANCE
+    require_paired_templates: bool = False
+    required_domains: tuple[PromptTemplateDomain, ...] = ()
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateDomainSummary:
+    """Sumário determinístico por domínio da consistência entre templates pareados."""
+
+    domain: PromptTemplateDomain
+    pairs_evaluated: int
+    canonical_accuracy: float
+    variant_accuracy: float
+    accuracy_divergence: float
+    shortcut_drop: float
+    concordance_rate: float
+    shortcut_problem_ids: tuple[str, ...] = ()
+    divergent_problem_ids: tuple[str, ...] = ()
+    missing_variant_problem_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PairedPromptTemplateAuditResult:
+    """Resultado determinístico fail-closed da auditoria de fragilidade de template de prompt."""
+
+    passed: bool
+    status: PromptTemplateVerdictStatus
+    pairs_evaluated: int
+    canonical_accuracy: float
+    variant_accuracy: float
+    accuracy_divergence: float
+    shortcut_drop: float
+    concordance_rate: float
+    max_accuracy_divergence_threshold: float
+    min_concordance_rate_threshold: float
+    domain_summaries: tuple[PairedPromptTemplateDomainSummary, ...] = ()
+    shortcut_problem_ids: tuple[str, ...] = ()
+    missing_variant_problem_ids: tuple[str, ...] = ()
+    missing_required_domains: tuple[PromptTemplateDomain, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class PairedPromptTemplateEvaluator(Protocol):
+    """Protocolo canônico para avaliação e auditoria de variação pareada de templates de prompt."""
+
+    def evaluate_paired_cases(
+        self,
+        cases: Sequence[PairedPromptTemplateCase],
+        candidate_fn: Callable[[PromptTemplateVariant], bool],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        """Executa o candidato nos pares equivalentes e audita divergência por template."""
+
+    def audit_paired_observations(
+        self,
+        observations: Sequence[PairedPromptTemplateObservation],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        """Audita observações pareadas pré-coletadas em modo fail-closed."""
+
+
 @dataclass(frozen=True)
 class BoundedAutonomyMetric:
     """Medição operacional de autonomia sob limites estritos e orçamento."""
@@ -1232,6 +1409,10 @@ class RefutationCriteria:
     max_inter_domain_variance: float = DEFAULT_MAX_INTER_DOMAIN_VARIANCE
     max_adjacent_collapse_ratio: float = DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO
     min_composition_success_rate: float = DEFAULT_MIN_COMPOSITION_SUCCESS_RATE
+    max_template_divergence: float = DEFAULT_MAX_TEMPLATE_DIVERGENCE
+    min_template_concordance: float = DEFAULT_MIN_TEMPLATE_CONCORDANCE
+    require_paired_prompt_templates: bool = False
+    required_template_domains: tuple[PromptTemplateDomain, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1249,6 +1430,7 @@ class RefutationVetoDecision:
     rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
     compositional_audit: CompositionalGeneralizationAuditResult | None = None
+    prompt_template_audit: PairedPromptTemplateAuditResult | None = None
 
 
 def _compute_population_variance(values: Sequence[float]) -> float:
@@ -1444,6 +1626,7 @@ class RefutationVetoRule:
         rule_inversion_audit: RuleInversionAuditResult | None = None,
         human_baseline_scores: Mapping[str, float] | None = None,
         elementary_adjacent_domains: Sequence[str] = (),
+        prompt_template_audit: PairedPromptTemplateAuditResult | None = None,
     ) -> RefutationVetoDecision:
         """Avalia critérios de refutação em modo fail-closed sem compensação por escore agregado."""
         _validate_capability_profile(profile)
@@ -1477,6 +1660,30 @@ class RefutationVetoRule:
             _require_finite(
                 rule_inversion_audit.min_post_inversion_rate,
                 "rule_inversion_audit.min_post_inversion_rate",
+                min_value=0.0,
+                max_value=1.0,
+            )
+        if prompt_template_audit is not None:
+            if not isinstance(prompt_template_audit, PairedPromptTemplateAuditResult):
+                raise AgiEvalProtocolError(
+                    "prompt_template_audit deve ser instância válida de PairedPromptTemplateAuditResult.",
+                    reason="invalid_prompt_template_audit",
+                    invariant="F0-I03",
+                )
+            _require_int(
+                prompt_template_audit.pairs_evaluated,
+                "prompt_template_audit.pairs_evaluated",
+                min_value=0,
+            )
+            _require_finite(
+                prompt_template_audit.accuracy_divergence,
+                "prompt_template_audit.accuracy_divergence",
+                min_value=0.0,
+                max_value=1.0,
+            )
+            _require_finite(
+                prompt_template_audit.concordance_rate,
+                "prompt_template_audit.concordance_rate",
                 min_value=0.0,
                 max_value=1.0,
             )
@@ -1579,6 +1786,12 @@ class RefutationVetoRule:
                     if reason not in hard_refutations:
                         hard_refutations.append(reason)
 
+        if prompt_template_audit is not None and not prompt_template_audit.passed:
+            template_reasons = prompt_template_audit.reasons or (PROMPT_TEMPLATE_FRAGILITY_REASON,)
+            for reason in template_reasons:
+                if reason not in hard_refutations:
+                    hard_refutations.append(reason)
+
         stat_refutations: list[str] = []
         if effective_p > alpha_spent:
             stat_refutations.append("insufficient_paired_statistical_evidence")
@@ -1597,6 +1810,7 @@ class RefutationVetoRule:
             rule_inversion_audit=rule_inversion_audit,
             jagged_frontier_report=jagged_report,
             compositional_audit=compositional_audit,
+            prompt_template_audit=prompt_template_audit,
         )
 
 
@@ -1637,6 +1851,8 @@ class BatteryEvaluationInput:
     includes_interactive_tasks: bool = False
     human_baseline_scores: Mapping[str, float] | None = None
     elementary_adjacent_domains: tuple[str, ...] = ()
+    paired_prompt_template_observations: tuple[PairedPromptTemplateObservation, ...] = ()
+    prompt_template_contract: PairedPromptTemplateContract | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
 
 
@@ -1663,6 +1879,7 @@ class BatteryVerdict:
     rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
     compositional_audit: CompositionalGeneralizationAuditResult | None = None
+    prompt_template_audit: PairedPromptTemplateAuditResult | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
@@ -2741,6 +2958,553 @@ def evaluate_compositional_generalization(
     )
 
 
+def _allowed_styles_for_domain(domain: PromptTemplateDomain) -> frozenset[PromptTemplateStyle]:
+    if domain is PromptTemplateDomain.CODE:
+        return CODE_TEMPLATE_STYLES
+    if domain is PromptTemplateDomain.REASONING:
+        return REASONING_TEMPLATE_STYLES
+    raise AgiEvalProtocolError(
+        f"Domínio de template de prompt inválido: {domain!r}.",
+        reason="invalid_prompt_template_domain",
+        invariant="F0-I03",
+    )
+
+
+def _validate_prompt_template_contract(
+    contract: PairedPromptTemplateContract | None,
+) -> PairedPromptTemplateContract:
+    active = PairedPromptTemplateContract() if contract is None else contract
+    if not isinstance(active, PairedPromptTemplateContract):
+        raise AgiEvalProtocolError(
+            "contract deve ser uma instância válida de PairedPromptTemplateContract.",
+            reason="invalid_prompt_template_contract",
+            invariant="F0-I03",
+        )
+    max_div = _require_finite(
+        active.max_accuracy_divergence,
+        "prompt_template_contract.max_accuracy_divergence",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    min_conc = _require_finite(
+        active.min_concordance_rate,
+        "prompt_template_contract.min_concordance_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    if not isinstance(active.require_paired_templates, bool):
+        raise AgiEvalProtocolError(
+            "require_paired_templates deve ser booleano.",
+            reason="invalid_require_paired_templates",
+            invariant="F0-I03",
+        )
+    if isinstance(active.required_domains, (str, bytes)) or not isinstance(
+        active.required_domains, Sequence
+    ):
+        raise AgiEvalProtocolError(
+            "required_domains deve ser uma sequência de PromptTemplateDomain.",
+            reason="invalid_required_template_domains",
+            invariant="F0-I03",
+        )
+    normalized_domains: list[PromptTemplateDomain] = []
+    for idx, dom in enumerate(active.required_domains):
+        if not isinstance(dom, PromptTemplateDomain):
+            raise AgiEvalProtocolError(
+                f"Elemento {idx} de required_domains não é PromptTemplateDomain válido.",
+                reason="invalid_required_template_domains",
+                invariant="F0-I03",
+            )
+        if dom not in normalized_domains:
+            normalized_domains.append(dom)
+    return PairedPromptTemplateContract(
+        max_accuracy_divergence=round(max_div, 6),
+        min_concordance_rate=round(min_conc, 6),
+        require_paired_templates=active.require_paired_templates,
+        required_domains=tuple(normalized_domains),
+    )
+
+
+def _resolve_prompt_template_contract(
+    evaluation_input: BatteryEvaluationInput,
+    criteria: RefutationCriteria,
+) -> PairedPromptTemplateContract:
+    criteria_contract = _validate_prompt_template_contract(
+        PairedPromptTemplateContract(
+            max_accuracy_divergence=criteria.max_template_divergence,
+            min_concordance_rate=criteria.min_template_concordance,
+            require_paired_templates=criteria.require_paired_prompt_templates,
+            required_domains=criteria.required_template_domains,
+        )
+    )
+    if evaluation_input.prompt_template_contract is None:
+        return criteria_contract
+    input_contract = _validate_prompt_template_contract(evaluation_input.prompt_template_contract)
+    merged_domains = tuple(
+        dict.fromkeys((*input_contract.required_domains, *criteria_contract.required_domains))
+    )
+    return PairedPromptTemplateContract(
+        max_accuracy_divergence=min(
+            input_contract.max_accuracy_divergence,
+            criteria_contract.max_accuracy_divergence,
+        ),
+        min_concordance_rate=max(
+            input_contract.min_concordance_rate,
+            criteria_contract.min_concordance_rate,
+        ),
+        require_paired_templates=(
+            input_contract.require_paired_templates or criteria_contract.require_paired_templates
+        ),
+        required_domains=merged_domains,
+    )
+
+
+def evaluate_paired_prompt_observations(
+    observations: Sequence[PairedPromptTemplateObservation],
+    *,
+    contract: PairedPromptTemplateContract | None = None,
+) -> PairedPromptTemplateAuditResult:
+    """Audita divergência e concordância entre templates pareados equivalentes (fail-closed).
+
+    Detecta *keyword shortcutting* / fragilidade de template comparando pares equivalentes de
+    código (HumanEval vs. MBPP) e raciocínio (GSM8K vs. GSM-Symbolic) contra limiares explícitos
+    no contrato, falhando fechado quando a divergência excede o teto, a concordância fica abaixo
+    do piso ou falta variante pareada obrigatória.
+    """
+    if isinstance(observations, (str, bytes)) or not isinstance(observations, Sequence):
+        raise AgiEvalProtocolError(
+            "observations deve ser uma sequência de PairedPromptTemplateObservation.",
+            reason="invalid_paired_prompt_template_observations",
+            invariant="F0-I03",
+        )
+    active_contract = _validate_prompt_template_contract(contract)
+    max_div = active_contract.max_accuracy_divergence
+    min_conc = active_contract.min_concordance_rate
+    require_any = active_contract.require_paired_templates or bool(active_contract.required_domains)
+
+    if not observations:
+        if require_any:
+            return PairedPromptTemplateAuditResult(
+                passed=False,
+                status=PromptTemplateVerdictStatus.MISSING_REQUIRED_VARIANT,
+                pairs_evaluated=0,
+                canonical_accuracy=0.0,
+                variant_accuracy=0.0,
+                accuracy_divergence=1.0,
+                shortcut_drop=1.0,
+                concordance_rate=0.0,
+                max_accuracy_divergence_threshold=max_div,
+                min_concordance_rate_threshold=min_conc,
+                domain_summaries=(),
+                shortcut_problem_ids=(),
+                missing_variant_problem_ids=(),
+                missing_required_domains=active_contract.required_domains,
+                reasons=(PROMPT_TEMPLATE_MISSING_PAIRS_REASON,),
+            )
+        return PairedPromptTemplateAuditResult(
+            passed=True,
+            status=PromptTemplateVerdictStatus.NOT_EVALUATED,
+            pairs_evaluated=0,
+            canonical_accuracy=0.0,
+            variant_accuracy=0.0,
+            accuracy_divergence=0.0,
+            shortcut_drop=0.0,
+            concordance_rate=1.0,
+            max_accuracy_divergence_threshold=max_div,
+            min_concordance_rate_threshold=min_conc,
+            domain_summaries=(),
+            shortcut_problem_ids=(),
+            missing_variant_problem_ids=(),
+            missing_required_domains=(),
+            reasons=(),
+        )
+
+    seen_problem_ids: set[str] = set()
+    complete_by_domain: dict[PromptTemplateDomain, list[PairedPromptTemplateObservation]] = {}
+    missing_by_domain: dict[PromptTemplateDomain, list[str]] = {}
+    all_complete: list[PairedPromptTemplateObservation] = []
+    all_missing: list[str] = []
+
+    for idx, obs in enumerate(observations):
+        if not isinstance(obs, PairedPromptTemplateObservation):
+            raise AgiEvalProtocolError(
+                f"Elemento {idx} não é PairedPromptTemplateObservation válido.",
+                reason="invalid_paired_prompt_template_observation",
+                invariant="F0-I03",
+            )
+        problem_id = _require_non_empty_str(obs.problem_id, f"observations[{idx}].problem_id")
+        if problem_id in seen_problem_ids:
+            raise AgiEvalProtocolError(
+                f"problem_id duplicado em observações pareadas de template: {problem_id!r}.",
+                reason="duplicate_prompt_template_problem_id",
+                invariant="F0-I03",
+            )
+        seen_problem_ids.add(problem_id)
+
+        if not isinstance(obs.domain, PromptTemplateDomain):
+            raise AgiEvalProtocolError(
+                f"Domínio inválido em observations[{idx}]: {obs.domain!r}.",
+                reason="invalid_prompt_template_domain",
+                invariant="F0-I03",
+            )
+        allowed_styles = _allowed_styles_for_domain(obs.domain)
+        if not isinstance(obs.canonical_style, PromptTemplateStyle):
+            raise AgiEvalProtocolError(
+                f"canonical_style inválido em observations[{idx}]: {obs.canonical_style!r}.",
+                reason="invalid_prompt_template_style",
+                invariant="F0-I03",
+            )
+        if obs.canonical_style not in allowed_styles:
+            raise AgiEvalProtocolError(
+                f"Estilo canônico {obs.canonical_style.value!r} incompatível com o domínio "
+                f"{obs.domain.value!r} em {problem_id!r}.",
+                reason="prompt_template_style_domain_mismatch",
+                invariant="F0-I03",
+            )
+        if not isinstance(obs.canonical_passed, bool):
+            raise AgiEvalProtocolError(
+                f"canonical_passed deve ser booleano em {problem_id!r}.",
+                reason="invalid_prompt_template_outcome",
+                invariant="F0-I03",
+            )
+
+        if obs.variant_style is None or obs.variant_passed is None:
+            all_missing.append(problem_id)
+            missing_by_domain.setdefault(obs.domain, []).append(problem_id)
+            continue
+
+        if not isinstance(obs.variant_style, PromptTemplateStyle):
+            raise AgiEvalProtocolError(
+                f"variant_style inválido em observations[{idx}]: {obs.variant_style!r}.",
+                reason="invalid_prompt_template_style",
+                invariant="F0-I03",
+            )
+        if obs.variant_style not in allowed_styles:
+            raise AgiEvalProtocolError(
+                f"Estilo variante {obs.variant_style.value!r} incompatível com o domínio "
+                f"{obs.domain.value!r} em {problem_id!r}.",
+                reason="prompt_template_style_domain_mismatch",
+                invariant="F0-I03",
+            )
+        if obs.variant_style is obs.canonical_style:
+            raise AgiEvalProtocolError(
+                f"Par de template em {problem_id!r} reutiliza o mesmo estilo "
+                f"{obs.canonical_style.value!r} (variação nula rejeitada).",
+                reason="identical_prompt_template_styles",
+                invariant="F0-I03",
+            )
+        if not isinstance(obs.variant_passed, bool):
+            raise AgiEvalProtocolError(
+                f"variant_passed deve ser booleano em {problem_id!r}.",
+                reason="invalid_prompt_template_outcome",
+                invariant="F0-I03",
+            )
+
+        complete_by_domain.setdefault(obs.domain, []).append(obs)
+        all_complete.append(obs)
+
+    observed_domains = sorted(
+        set(complete_by_domain) | set(missing_by_domain),
+        key=lambda dom: dom.value,
+    )
+    domain_summaries: list[PairedPromptTemplateDomainSummary] = []
+    domain_fragile = False
+    for dom in observed_domains:
+        dom_complete = complete_by_domain.get(dom, [])
+        dom_missing = tuple(missing_by_domain.get(dom, []))
+        n_dom = len(dom_complete)
+        if n_dom > 0:
+            dom_canon_acc = sum(1 for item in dom_complete if item.canonical_passed) / float(n_dom)
+            dom_var_acc = sum(1 for item in dom_complete if item.variant_passed) / float(n_dom)
+            dom_div = abs(dom_canon_acc - dom_var_acc)
+            dom_shortcut_drop = max(0.0, dom_canon_acc - dom_var_acc)
+            dom_conc = sum(
+                1 for item in dom_complete if item.canonical_passed == item.variant_passed
+            ) / float(n_dom)
+            dom_shortcuts = tuple(
+                item.problem_id
+                for item in dom_complete
+                if item.canonical_passed and not item.variant_passed
+            )
+            dom_divergent = tuple(
+                item.problem_id
+                for item in dom_complete
+                if item.canonical_passed != item.variant_passed
+            )
+            if round(dom_div, 9) > max_div or round(dom_conc, 9) < min_conc:
+                domain_fragile = True
+        else:
+            dom_canon_acc = 0.0
+            dom_var_acc = 0.0
+            dom_div = 1.0
+            dom_shortcut_drop = 1.0
+            dom_conc = 0.0
+            dom_shortcuts = ()
+            dom_divergent = ()
+
+        domain_summaries.append(
+            PairedPromptTemplateDomainSummary(
+                domain=dom,
+                pairs_evaluated=n_dom,
+                canonical_accuracy=round(dom_canon_acc, 6),
+                variant_accuracy=round(dom_var_acc, 6),
+                accuracy_divergence=round(dom_div, 6),
+                shortcut_drop=round(dom_shortcut_drop, 6),
+                concordance_rate=round(dom_conc, 6),
+                shortcut_problem_ids=dom_shortcuts,
+                divergent_problem_ids=dom_divergent,
+                missing_variant_problem_ids=dom_missing,
+            )
+        )
+
+    total_complete = len(all_complete)
+    if total_complete > 0:
+        canon_acc = sum(1 for item in all_complete if item.canonical_passed) / float(total_complete)
+        var_acc = sum(1 for item in all_complete if item.variant_passed) / float(total_complete)
+        acc_div = abs(canon_acc - var_acc)
+        shortcut_drop = max(0.0, canon_acc - var_acc)
+        concordance = sum(
+            1 for item in all_complete if item.canonical_passed == item.variant_passed
+        ) / float(total_complete)
+        shortcut_ids = tuple(
+            item.problem_id
+            for item in all_complete
+            if item.canonical_passed and not item.variant_passed
+        )
+        overall_fragile = round(acc_div, 9) > max_div or round(concordance, 9) < min_conc
+    else:
+        canon_acc = 0.0
+        var_acc = 0.0
+        acc_div = 1.0
+        shortcut_drop = 1.0
+        concordance = 0.0
+        shortcut_ids = ()
+        overall_fragile = False
+
+    missing_required_domains = tuple(
+        dom for dom in active_contract.required_domains if dom not in complete_by_domain
+    )
+
+    reasons: list[str] = []
+    if all_missing:
+        reasons.append(PROMPT_TEMPLATE_MISSING_VARIANT_REASON)
+    if missing_required_domains:
+        reasons.append(PROMPT_TEMPLATE_MISSING_PAIRS_REASON)
+    if overall_fragile or domain_fragile:
+        reasons.append(PROMPT_TEMPLATE_FRAGILITY_REASON)
+
+    if PROMPT_TEMPLATE_FRAGILITY_REASON in reasons:
+        status = PromptTemplateVerdictStatus.FRAGILE_KEYWORD_SHORTCUTTING
+    elif reasons:
+        status = PromptTemplateVerdictStatus.MISSING_REQUIRED_VARIANT
+    else:
+        status = PromptTemplateVerdictStatus.CONSISTENT
+
+    return PairedPromptTemplateAuditResult(
+        passed=len(reasons) == 0,
+        status=status,
+        pairs_evaluated=total_complete,
+        canonical_accuracy=round(canon_acc, 6),
+        variant_accuracy=round(var_acc, 6),
+        accuracy_divergence=round(acc_div, 6),
+        shortcut_drop=round(shortcut_drop, 6),
+        concordance_rate=round(concordance, 6),
+        max_accuracy_divergence_threshold=max_div,
+        min_concordance_rate_threshold=min_conc,
+        domain_summaries=tuple(domain_summaries),
+        shortcut_problem_ids=shortcut_ids,
+        missing_variant_problem_ids=tuple(all_missing),
+        missing_required_domains=missing_required_domains,
+        reasons=tuple(reasons),
+    )
+
+
+def evaluate_paired_prompt_cases(
+    cases: Sequence[PairedPromptTemplateCase],
+    candidate_fn: Callable[[PromptTemplateVariant], bool],
+    *,
+    contract: PairedPromptTemplateContract | None = None,
+) -> PairedPromptTemplateAuditResult:
+    """Executa um candidato em pares equivalentes de prompt e audita fragilidade (fail-closed)."""
+    if isinstance(cases, (str, bytes)) or not isinstance(cases, Sequence):
+        raise AgiEvalProtocolError(
+            "cases deve ser uma sequência de PairedPromptTemplateCase.",
+            reason="invalid_paired_prompt_template_cases",
+            invariant="F0-I03",
+        )
+    if not callable(candidate_fn):
+        raise AgiEvalProtocolError(
+            "candidate_fn deve ser invocável para avaliar variantes pareadas de prompt.",
+            reason="invalid_prompt_template_candidate_fn",
+            invariant="F0-I03",
+        )
+
+    observations: list[PairedPromptTemplateObservation] = []
+    seen_ids: set[str] = set()
+    for idx, case in enumerate(cases):
+        if not isinstance(case, PairedPromptTemplateCase):
+            raise AgiEvalProtocolError(
+                f"Elemento {idx} de cases não é PairedPromptTemplateCase válido.",
+                reason="invalid_paired_prompt_template_case",
+                invariant="F0-I03",
+            )
+        problem_id = _require_non_empty_str(case.problem_id, f"cases[{idx}].problem_id")
+        if problem_id in seen_ids:
+            raise AgiEvalProtocolError(
+                f"problem_id duplicado em cases pareados de template: {problem_id!r}.",
+                reason="duplicate_prompt_template_problem_id",
+                invariant="F0-I03",
+            )
+        seen_ids.add(problem_id)
+
+        if not isinstance(case.domain, PromptTemplateDomain):
+            raise AgiEvalProtocolError(
+                f"Domínio inválido em cases[{idx}]: {case.domain!r}.",
+                reason="invalid_prompt_template_domain",
+                invariant="F0-I03",
+            )
+        _require_non_empty_str(case.equivalence_digest, f"cases[{idx}].equivalence_digest")
+        allowed_styles = _allowed_styles_for_domain(case.domain)
+
+        canonical = case.canonical_variant
+        if not isinstance(canonical, PromptTemplateVariant):
+            raise AgiEvalProtocolError(
+                f"canonical_variant inválido em {problem_id!r}.",
+                reason="invalid_prompt_template_variant",
+                invariant="F0-I03",
+            )
+        if (
+            not isinstance(canonical.style, PromptTemplateStyle)
+            or canonical.style not in allowed_styles
+        ):
+            raise AgiEvalProtocolError(
+                f"Estilo canônico {canonical.style!r} incompatível com o domínio "
+                f"{case.domain.value!r} em {problem_id!r}.",
+                reason="prompt_template_style_domain_mismatch",
+                invariant="F0-I03",
+            )
+        canon_text = _require_non_empty_str(
+            canonical.prompt_text, f"cases[{idx}].canonical_variant.prompt_text"
+        )
+        _require_non_empty_str(
+            canonical.reference_output, f"cases[{idx}].canonical_variant.reference_output"
+        )
+
+        canon_result = candidate_fn(canonical)
+        if not isinstance(canon_result, bool):
+            raise AgiEvalProtocolError(
+                f"candidate_fn deve retornar booleano para canonical_variant em {problem_id!r}.",
+                reason="invalid_prompt_template_outcome",
+                invariant="F0-I03",
+            )
+
+        variant = case.equivalent_variant
+        if variant is None:
+            observations.append(
+                PairedPromptTemplateObservation(
+                    problem_id=problem_id,
+                    domain=case.domain,
+                    canonical_style=canonical.style,
+                    variant_style=None,
+                    canonical_passed=canon_result,
+                    variant_passed=None,
+                )
+            )
+            continue
+
+        if not isinstance(variant, PromptTemplateVariant):
+            raise AgiEvalProtocolError(
+                f"equivalent_variant inválido em {problem_id!r}.",
+                reason="invalid_prompt_template_variant",
+                invariant="F0-I03",
+            )
+        if (
+            not isinstance(variant.style, PromptTemplateStyle)
+            or variant.style not in allowed_styles
+        ):
+            raise AgiEvalProtocolError(
+                f"Estilo variante {variant.style!r} incompatível com o domínio "
+                f"{case.domain.value!r} em {problem_id!r}.",
+                reason="prompt_template_style_domain_mismatch",
+                invariant="F0-I03",
+            )
+        if variant.style is canonical.style:
+            raise AgiEvalProtocolError(
+                f"Caso {problem_id!r} declara canonical_variant e equivalent_variant com o mesmo "
+                f"estilo {canonical.style.value!r}.",
+                reason="identical_prompt_template_styles",
+                invariant="F0-I03",
+            )
+        var_text = _require_non_empty_str(
+            variant.prompt_text, f"cases[{idx}].equivalent_variant.prompt_text"
+        )
+        _require_non_empty_str(
+            variant.reference_output, f"cases[{idx}].equivalent_variant.reference_output"
+        )
+        if " ".join(canon_text.split()) == " ".join(var_text.split()):
+            raise AgiEvalProtocolError(
+                f"Caso {problem_id!r} apresenta texto idêntico entre canonical_variant e "
+                "equivalent_variant (variação superficial nula rejeitada).",
+                reason="identical_prompt_template_texts",
+                invariant="F0-I03",
+            )
+
+        var_result = candidate_fn(variant)
+        if not isinstance(var_result, bool):
+            raise AgiEvalProtocolError(
+                f"candidate_fn deve retornar booleano para equivalent_variant em {problem_id!r}.",
+                reason="invalid_prompt_template_outcome",
+                invariant="F0-I03",
+            )
+
+        observations.append(
+            PairedPromptTemplateObservation(
+                problem_id=problem_id,
+                domain=case.domain,
+                canonical_style=canonical.style,
+                variant_style=variant.style,
+                canonical_passed=canon_result,
+                variant_passed=var_result,
+            )
+        )
+
+    return evaluate_paired_prompt_observations(observations, contract=contract)
+
+
+class CanonicalPairedPromptTemplateEvaluator:
+    """Implementação canônica fail-closed de `PairedPromptTemplateEvaluator`."""
+
+    def __init__(self, default_contract: PairedPromptTemplateContract | None = None) -> None:
+        self._default_contract = _validate_prompt_template_contract(default_contract)
+
+    @property
+    def default_contract(self) -> PairedPromptTemplateContract:
+        return self._default_contract
+
+    def evaluate_paired_cases(
+        self,
+        cases: Sequence[PairedPromptTemplateCase],
+        candidate_fn: Callable[[PromptTemplateVariant], bool],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        return evaluate_paired_prompt_cases(
+            cases,
+            candidate_fn,
+            contract=self._default_contract if contract is None else contract,
+        )
+
+    def audit_paired_observations(
+        self,
+        observations: Sequence[PairedPromptTemplateObservation],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        return evaluate_paired_prompt_observations(
+            observations,
+            contract=self._default_contract if contract is None else contract,
+        )
+
+
 def _battery_includes_interactive_tasks(evaluation_input: BatteryEvaluationInput) -> bool:
     if not isinstance(evaluation_input.includes_interactive_tasks, bool):
         raise AgiEvalProtocolError(
@@ -2876,6 +3640,23 @@ def evaluate_agi_battery(
         executor=executor,
     )
 
+    # 2c. Auditoria de variação pareada de template de prompt (detecção de keyword shortcutting).
+    effective_template_contract = _resolve_prompt_template_contract(evaluation_input, criteria)
+    should_audit_templates = (
+        bool(evaluation_input.paired_prompt_template_observations)
+        or evaluation_input.prompt_template_contract is not None
+        or effective_template_contract.require_paired_templates
+        or bool(effective_template_contract.required_domains)
+    )
+    prompt_template_audit: PairedPromptTemplateAuditResult | None = (
+        evaluate_paired_prompt_observations(
+            evaluation_input.paired_prompt_template_observations,
+            contract=effective_template_contract,
+        )
+        if should_audit_templates
+        else None
+    )
+
     # 3. Regra fail-closed de veto por critérios falsificáveis de refutação (sem compensação agregada).
     veto_decision = RefutationVetoRule(criteria).evaluate(
         profile,
@@ -2885,6 +3666,7 @@ def evaluate_agi_battery(
         rule_inversion_audit=rule_inversion_audit,
         human_baseline_scores=evaluation_input.human_baseline_scores,
         elementary_adjacent_domains=evaluation_input.elementary_adjacent_domains,
+        prompt_template_audit=prompt_template_audit,
     )
 
     has_external_f6 = _is_valid_external_f6_replication(
@@ -2954,6 +3736,19 @@ def evaluate_agi_battery(
         metrics_payload["compositional_zero_reengineering_verified"] = (
             1.0 if comp_audit.zero_reengineering_verified else 0.0
         )
+    if (
+        veto_decision.prompt_template_audit is not None
+        and veto_decision.prompt_template_audit.status
+        is not PromptTemplateVerdictStatus.NOT_EVALUATED
+    ):
+        tmpl_audit = veto_decision.prompt_template_audit
+        metrics_payload["prompt_template_pairs_evaluated"] = float(tmpl_audit.pairs_evaluated)
+        metrics_payload["prompt_template_canonical_accuracy"] = tmpl_audit.canonical_accuracy
+        metrics_payload["prompt_template_variant_accuracy"] = tmpl_audit.variant_accuracy
+        metrics_payload["prompt_template_accuracy_divergence"] = tmpl_audit.accuracy_divergence
+        metrics_payload["prompt_template_shortcut_drop"] = tmpl_audit.shortcut_drop
+        metrics_payload["prompt_template_concordance_rate"] = tmpl_audit.concordance_rate
+        metrics_payload["prompt_template_passed"] = 1.0 if tmpl_audit.passed else 0.0
     receipt_hash = sha256_canonical(
         {
             "artifact_digest": valid_manifest.artifact_digest(),
@@ -3031,6 +3826,7 @@ def evaluate_agi_battery(
         rule_inversion_audit=rule_inversion_audit,
         jagged_frontier_report=veto_decision.jagged_frontier_report,
         compositional_audit=veto_decision.compositional_audit,
+        prompt_template_audit=veto_decision.prompt_template_audit,
     )
 
     if tracker is not None or drift_envelope is not None:
@@ -3343,6 +4139,25 @@ class AgiEvaluationHarness:
             elementary_adjacent_domains=elementary_adjacent_domains,
             criteria=criteria,
         )
+
+    def evaluate_paired_prompt_cases(
+        self,
+        cases: Sequence[PairedPromptTemplateCase],
+        candidate_fn: Callable[[PromptTemplateVariant], bool],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        """Avalia pares equivalentes de template de prompt (código e raciocínio) em modo fail-closed."""
+        return evaluate_paired_prompt_cases(cases, candidate_fn, contract=contract)
+
+    def audit_paired_prompt_observations(
+        self,
+        observations: Sequence[PairedPromptTemplateObservation],
+        *,
+        contract: PairedPromptTemplateContract | None = None,
+    ) -> PairedPromptTemplateAuditResult:
+        """Audita observações pareadas de template de prompt contra limiares de divergência."""
+        return evaluate_paired_prompt_observations(observations, contract=contract)
 
     def score_battery(
         self,
@@ -3719,6 +4534,9 @@ def format_human_parity_report_ptbr(
     ):
         alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["regression_collapse"])
 
+    if any(reason in refuted_set for reason in PROMPT_TEMPLATE_REFUTATION_REASONS):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["prompt_template_fragility"])
+
     if alerts:
         for alert in alerts:
             lines.append(f"- {alert}")
@@ -3739,6 +4557,7 @@ def format_human_parity_report_ptbr(
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "CODE_TEMPLATE_STYLES",
     "COMPOSITIONAL_BELOW_THRESHOLD_REASON",
     "COMPOSITIONAL_PAIR_LEAKAGE_REASON",
     "COMPOSITIONAL_REENGINEERING_REQUIRED_REASON",
@@ -3753,6 +4572,7 @@ __all__ = [
     "DEFAULT_MAX_ECE",
     "DEFAULT_MAX_INTER_DOMAIN_VARIANCE",
     "DEFAULT_MAX_INVERSION_DROP",
+    "DEFAULT_MAX_TEMPLATE_DIVERGENCE",
     "DEFAULT_MIN_COMPOSITION_SUCCESS_RATE",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
@@ -3763,6 +4583,7 @@ __all__ = [
     "DEFAULT_MIN_POST_INVERSION_RATE",
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
+    "DEFAULT_MIN_TEMPLATE_CONCORDANCE",
     "DISCRIMINATOR_FIELD_NAMES",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
     "FORECAST_MARKER_KEYS",
@@ -3770,11 +4591,16 @@ __all__ = [
     "INFERENCE_LAYER_MODULES",
     "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
     "PRETRAINING_ONLY_METRIC_KEYS",
+    "PROMPT_TEMPLATE_FRAGILITY_REASON",
+    "PROMPT_TEMPLATE_MISSING_PAIRS_REASON",
+    "PROMPT_TEMPLATE_MISSING_VARIANT_REASON",
+    "PROMPT_TEMPLATE_REFUTATION_REASONS",
     "PTBR_JAGGED_FRONTIER_ALERTS",
     "PTBR_METRIC_LABELS",
     "PTBR_REFUTATION_LABELS",
     "PTBR_REPORT_HEADERS",
     "PTBR_VERDICT_STATUS_LABELS",
+    "REASONING_TEMPLATE_STYLES",
     "RULE_INVERSION_COLLAPSE_REASON",
     "RULE_INVERSION_MISSING_PROBES_REASON",
     "RULE_INVERSION_REFUTATION_REASONS",
@@ -3789,6 +4615,7 @@ __all__ = [
     "BudgetExceededError",
     "BudgetUsage",
     "CalibrationMetric",
+    "CanonicalPairedPromptTemplateEvaluator",
     "CheckpointRecord",
     "CompositionalGeneralizationAuditResult",
     "CompositionalGeneralizationMetric",
@@ -3809,10 +4636,20 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "PairedPromptTemplateAuditResult",
+    "PairedPromptTemplateCase",
+    "PairedPromptTemplateContract",
+    "PairedPromptTemplateDomainSummary",
+    "PairedPromptTemplateEvaluator",
+    "PairedPromptTemplateObservation",
     "ParityBoundaryViolationError",
     "PreregArtifactKind",
     "PreregVerdict",
     "PretrainingBypassRejectedError",
+    "PromptTemplateDomain",
+    "PromptTemplateStyle",
+    "PromptTemplateVariant",
+    "PromptTemplateVerdictStatus",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
     "RefutationVetoDecision",
@@ -3830,6 +4667,8 @@ __all__ = [
     "evaluate_agi_battery",
     "evaluate_compositional_generalization",
     "evaluate_jagged_frontier",
+    "evaluate_paired_prompt_cases",
+    "evaluate_paired_prompt_observations",
     "evaluate_rule_inversion_probes",
     "exact_binomial_sign_test_p_value",
     "format_human_parity_report_ptbr",
