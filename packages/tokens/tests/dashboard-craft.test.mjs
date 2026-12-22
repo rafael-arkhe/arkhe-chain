@@ -766,3 +766,65 @@ test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_
   const capYaml = mod.serializeSlopAuditReportYaml(capRes.report);
   assert.deepEqual(mod.validateSlopAuditReport(capYaml), capRes.report);
 });
+
+test('apps/arkhe-intra mantém radius_scales_max <= 3, em_dashes == 0 e arrow_labels == 0', () => {
+  const intraDir = join(repoRoot, 'apps/arkhe-intra');
+  const walkFiles = (dir, exts, out = []) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (
+        entry.name.startsWith('.') ||
+        entry.name === 'node_modules' ||
+        entry.name === '.next' ||
+        entry.name === 'dist'
+      ) {
+        continue;
+      }
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walkFiles(full, exts, out);
+      else if (exts.some((ext) => entry.name.endsWith(ext))) out.push(full);
+    }
+    return out;
+  };
+
+  const cssFiles = walkFiles(intraDir, ['.css']);
+  const tsxFiles = walkFiles(intraDir, ['.tsx', '.ts']).filter((f) => !f.endsWith('.d.ts'));
+
+  let radiusScalesMax = 0;
+  const radiusViolations = [];
+  for (const file of cssFiles) {
+    const text = readFileSync(file, 'utf8');
+    const radii = new Set();
+    for (const match of text.matchAll(/border-radius\s*:\s*(\d+)px/gi)) {
+      const val = `${match[1]}px`;
+      if (val !== '0px' && val !== '999px' && val !== '9999px') radii.add(val);
+    }
+    if (radii.size > radiusScalesMax) radiusScalesMax = radii.size;
+    if (radii.size > 3) {
+      radiusViolations.push(`${file.slice(repoRoot.length)}: ${radii.size} (${[...radii].join(', ')})`);
+    }
+  }
+
+  const emDashFiles = [];
+  const arrowLabelFiles = [];
+  for (const file of tsxFiles) {
+    const text = readFileSync(file, 'utf8');
+    if (/—/.test(text)) emDashFiles.push(file.slice(repoRoot.length));
+    if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelFiles.push(file.slice(repoRoot.length));
+  }
+
+  assert.ok(
+    radiusScalesMax <= 3,
+    `apps/arkhe-intra deve manter radius_scales_max <= 3 (obtido ${radiusScalesMax}): ${radiusViolations.join('; ')}`,
+  );
+  assert.equal(
+    emDashFiles.length,
+    0,
+    `apps/arkhe-intra deve manter em_dashes == 0 (encontrado em ${emDashFiles.length} arquivo(s): ${emDashFiles.join(', ')})`,
+  );
+  assert.equal(
+    arrowLabelFiles.length,
+    0,
+    `apps/arkhe-intra deve manter arrow_labels == 0 (encontrado em ${arrowLabelFiles.length} arquivo(s): ${arrowLabelFiles.join(', ')})`,
+  );
+});
+
