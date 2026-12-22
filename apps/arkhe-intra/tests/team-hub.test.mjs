@@ -597,3 +597,128 @@ test('formatTeamMembersCsv outputs expected columns, pt-BR labels, and neutraliz
   // Empty directory still emits the header row
   assert.equal(formatTeamMembersCsv([]), 'Nome,E-mail,Papel,Status,Impressão digital BLAKE3');
 });
+
+test('EquipePage ignores drawer close while invite submission is busy', () => {
+  const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+  assert.match(
+    source,
+    /<SlideOverDialog[\s\S]*?id="equipe-batch-dialog"[\s\S]*?onOpenChange=\{handleBatchDrawerOpenChange\}/,
+    'EquipePage must wire handleBatchDrawerOpenChange to #equipe-batch-dialog',
+  );
+  assert.match(
+    source,
+    /<SlideOverDialog[\s\S]*?id="equipe-member-dialog"[\s\S]*?onOpenChange=\{handleMemberDrawerOpenChange\}/,
+    'EquipePage must wire handleMemberDrawerOpenChange to #equipe-member-dialog',
+  );
+
+  const batchMatch = source.match(
+    /const handleBatchDrawerOpenChange:\s*BusyGuardedDrawerOpenChange\s*=\s*open\s*=>\s*\{([\s\S]*?)\r?\n  \};/,
+  );
+  assert.ok(batchMatch, 'EquipePage must define handleBatchDrawerOpenChange');
+  const createBatchHandler = new Function(
+    'busy',
+    'setShowBatchForm',
+    'setBatchDrawerError',
+    'setBatchDrawerSuccess',
+    'setBulkImportStatus',
+    `return open => {${batchMatch[1]}\n};`,
+  );
+
+  let showBatchForm = true;
+  let batchDrawerError = 'erro anterior';
+  let batchDrawerSuccess = 'sucesso anterior';
+  let bulkImportStatus = '2 e-mails carregados';
+  const batchBusyHandler = createBatchHandler(
+    true,
+    next => {
+      showBatchForm = next;
+    },
+    next => {
+      batchDrawerError = next;
+    },
+    next => {
+      batchDrawerSuccess = next;
+    },
+    next => {
+      bulkImportStatus = next;
+    },
+  );
+  batchBusyHandler(false);
+  assert.equal(showBatchForm, true, 'batch invite drawer must stay open while busy');
+  assert.equal(batchDrawerError, 'erro anterior', 'batch drawer error must not clear while busy');
+  assert.equal(batchDrawerSuccess, 'sucesso anterior', 'batch drawer success must not clear while busy');
+  assert.equal(bulkImportStatus, '2 e-mails carregados', 'bulk import status must not clear while busy');
+
+  const batchIdleHandler = createBatchHandler(
+    false,
+    next => {
+      showBatchForm = next;
+    },
+    next => {
+      batchDrawerError = next;
+    },
+    next => {
+      batchDrawerSuccess = next;
+    },
+    next => {
+      bulkImportStatus = next;
+    },
+  );
+  batchIdleHandler(false);
+  assert.equal(showBatchForm, false, 'batch invite drawer must close when not busy');
+  assert.equal(batchDrawerError, '');
+  assert.equal(batchDrawerSuccess, '');
+  assert.equal(bulkImportStatus, '');
+
+  batchIdleHandler(true);
+  assert.equal(showBatchForm, true, 'batch invite drawer must still reopen on open=true');
+
+  const memberMatch = source.match(
+    /const handleMemberDrawerOpenChange:\s*BusyGuardedDrawerOpenChange\s*=\s*open\s*=>\s*\{([\s\S]*?)\r?\n  \};/,
+  );
+  assert.ok(memberMatch, 'EquipePage must define handleMemberDrawerOpenChange');
+  const createMemberHandler = new Function(
+    'busy',
+    'setSelectedMemberId',
+    'setMemberDrawerError',
+    'setMemberDrawerSuccess',
+    `return open => {${memberMatch[1]}\n};`,
+  );
+
+  let selectedMemberId = 'author';
+  let memberDrawerError = 'falha assinada';
+  let memberDrawerSuccess = 'assinatura registrada';
+  const memberBusyHandler = createMemberHandler(
+    true,
+    next => {
+      selectedMemberId = next;
+    },
+    next => {
+      memberDrawerError = next;
+    },
+    next => {
+      memberDrawerSuccess = next;
+    },
+  );
+  memberBusyHandler(false);
+  assert.equal(selectedMemberId, 'author', 'member drawer must stay open while busy');
+  assert.equal(memberDrawerError, 'falha assinada', 'member drawer error must not clear while busy');
+  assert.equal(memberDrawerSuccess, 'assinatura registrada', 'member drawer success must not clear while busy');
+
+  const memberIdleHandler = createMemberHandler(
+    false,
+    next => {
+      selectedMemberId = next;
+    },
+    next => {
+      memberDrawerError = next;
+    },
+    next => {
+      memberDrawerSuccess = next;
+    },
+  );
+  memberIdleHandler(false);
+  assert.equal(selectedMemberId, null, 'member drawer must close when not busy');
+  assert.equal(memberDrawerError, '');
+  assert.equal(memberDrawerSuccess, '');
+});

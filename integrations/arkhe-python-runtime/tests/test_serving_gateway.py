@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -14,9 +17,14 @@ from arkhe_serving_gateway import (
     GatewayConfig,
     InMemoryJobQueue,
     JobStatus,
+    PiperStreamingTtsAdapter,
     RedisJobQueue,
     ServingBackend,
     StreamEventType,
+    TranscriptChunk,
+    TtsAudioChunk,
+    VoiceEventType,
+    WhisperStreamingSttAdapter,
     create_serving_gateway_app,
 )
 from starlette.testclient import TestClient
@@ -665,3 +673,466 @@ def test_vllm_sse_streaming_and_cancellation() -> None:
         await mock_client.aclose()
 
     asyncio.run(_run())
+
+
+def test_voice_websocket_stt_llm_tts_and_barge_in_cancellation() -> None:
+    """Valida pipeline incremental STT -> LLM -> TTS, barge-in determinístico, audio_sha256 e 503 fail-closed."""
+    llm_cancelled_turns: list[str] = []
+    tts_cancelled_count = 0
+
+    class _SlowVllmVoiceStream(httpx.AsyncByteStream):
+        def __init__(self, tokens: list[str], *, delay_between: float, turn_tag: str) -> None:
+            self._tokens = tokens
+            self._delay_between = delay_between
+            self._turn_tag = turn_tag
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            try:
+                for idx, tok in enumerate(self._tokens):
+                    if idx > 0 and self._delay_between > 0:
+                        await asyncio.sleep(self._delay_between)
+                    chunk = json.dumps({"choices": [{"delta": {"content": tok}}]})
+                    yield f"data: {chunk}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                llm_cancelled_turns.append(self._turn_tag)
+                raise
+
+    class _ControllableTtsAdapter:
+        def __init__(self, *, delay_after_first: float = 0.0) -> None:
+            self._delay_after_first = delay_after_first
+
+        async def stream_synthesize(
+            self,
+            text_deltas: AsyncIterator[str],
+            *,
+            voice: str,
+            language: str,
+        ) -> AsyncIterator[TtsAudioChunk]:
+            nonlocal tts_cancelled_count
+            del voice, language
+            idx = 0
+            try:
+                async for delta in text_deltas:
+                    if idx > 0 and self._delay_after_first > 0:
+                        await asyncio.sleep(self._delay_after_first)
+                    yield TtsAudioChunk(
+                        audio_bytes=f"pcm:{delta}".encode(),
+                        mime_type="audio/pcm;rate=16000",
+                        chunk_index=idx,
+                        is_final=False,
+                    )
+                    idx += 1
+            except asyncio.CancelledError:
+                tts_cancelled_count += 1
+                raise
+
+    class _DeterministicSttAdapter:
+        async def stream_transcribe(
+            self,
+            audio_chunks: AsyncIterator[bytes],
+            *,
+            mime_type: str,
+            language: str,
+            sample_rate_hz: int,
+        ) -> AsyncIterator[TranscriptChunk]:
+            del mime_type, language, sample_rate_hz
+            parts: list[str] = []
+            async for raw in audio_chunks:
+                decoded = raw.decode("utf-8", errors="ignore")
+                parts.append(decoded)
+                yield TranscriptChunk(text=decoded, is_final=False)
+            if parts:
+                yield TranscriptChunk(text="", is_final=True)
+
+    def vllm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_text = body["messages"][-1]["content"]
+        if "interromper" in user_text:
+            return httpx.Response(
+                200,
+                stream=_SlowVllmVoiceStream(
+                    ["Primeiro trecho ", "trecho tardio bloqueado ", "nunca deve vazar."],
+                    delay_between=2.0,
+                    turn_tag=user_text,
+                ),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            stream=_SlowVllmVoiceStream(
+                ["Resposta ", "confirmada."],
+                delay_between=0.0,
+                turn_tag=user_text,
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(vllm_handler))
+    app = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            api_bearer_token="segredo-voz",
+            max_barge_in_cancel_ms=150.0,
+            max_audio_frame_bytes=1024,
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+        stt_adapter=_DeterministicSttAdapter(),
+        tts_adapter=_ControllableTtsAdapter(delay_after_first=0.0),
+    )
+
+    with TestClient(app) as client:
+        # 1) Turno completo: STT incremental -> LLM incremental -> TTS chunked -> turn_completed + audio_sha256.
+        with client.websocket_connect("/v1/serving/voice/ws?token=segredo-voz") as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-voz",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                    "mime_type": "audio/wav",
+                    "sample_rate_hz": 16000,
+                    "language": "pt-BR",
+                    "latency_budget": {
+                        "max_barge_in_cancel_ms": 150.0,
+                        "max_audio_frame_bytes": 1024,
+                    },
+                }
+            )
+            part1 = b"status "
+            part2 = b"operacional"
+            expected_sha256 = hashlib.sha256(part1 + part2).hexdigest()
+
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-ok-1",
+                    "audio_b64": base64.b64encode(part1).decode("ascii"),
+                    "vad_speech": True,
+                    "end_of_turn": False,
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-ok-1",
+                    "audio_b64": base64.b64encode(part2).decode("ascii"),
+                    "vad_speech": True,
+                    "end_of_turn": True,
+                }
+            )
+
+            collected: list[dict[str, Any]] = []
+            while True:
+                evt = ws.receive_json()
+                collected.append(evt)
+                if evt["event"] == VoiceEventType.TURN_COMPLETED.value:
+                    break
+
+            transcript_deltas = [
+                e["delta"]
+                for e in collected
+                if e["event"] == VoiceEventType.TRANSCRIPT_DELTA.value and e.get("delta")
+            ]
+            llm_deltas = [
+                e["delta"] for e in collected if e["event"] == VoiceEventType.LLM_DELTA.value
+            ]
+            tts_chunks = [
+                base64.b64decode(e["audio_b64"])
+                for e in collected
+                if e["event"] == VoiceEventType.TTS_AUDIO_CHUNK.value
+            ]
+            assert transcript_deltas == ["status ", "operacional"]
+            assert llm_deltas == ["Resposta ", "confirmada."]
+            assert tts_chunks == [b"pcm:Resposta ", b"pcm:confirmada."]
+            completed = collected[-1]
+            assert completed["turn_id"] == "turn-ok-1"
+            assert completed["transcript"] == "status operacional"
+            assert completed["answer"] == "Resposta confirmada."
+            assert completed["audio_sha256"] == expected_sha256
+            assert completed["mime_type"] == "audio/wav"
+
+            # 2) Barge-in explícito durante síntese ativa cancela llm_task e tts_task sem vazar áudio tardio.
+            barge_audio = b"interromper agora"
+            expected_barge_sha256 = hashlib.sha256(barge_audio).hexdigest()
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-barge-2",
+                    "audio_b64": base64.b64encode(barge_audio).decode("ascii"),
+                    "vad_speech": True,
+                    "end_of_turn": True,
+                }
+            )
+
+            # Aguarda o primeiro chunk de TTS em voo antes de disparar barge_in.
+            saw_first_tts = False
+            while not saw_first_tts:
+                evt = ws.receive_json()
+                assert evt["turn_id"] == "turn-barge-2"
+                if evt["event"] == VoiceEventType.TTS_AUDIO_CHUNK.value:
+                    assert base64.b64decode(evt["audio_b64"]) == b"pcm:Primeiro trecho "
+                    saw_first_tts = True
+
+            ws.send_json(
+                {
+                    "event": "barge_in",
+                    "turn_id": "turn-barge-2",
+                    "reason": "usuario_falou",
+                }
+            )
+
+            interrupted_event: dict[str, Any] | None = None
+            leaked_after_interrupt: list[dict[str, Any]] = []
+            while interrupted_event is None:
+                evt = ws.receive_json()
+                if evt["event"] == VoiceEventType.TURN_INTERRUPTED.value:
+                    interrupted_event = evt
+                elif evt.get("turn_id") == "turn-barge-2":
+                    # Nenhum chunk tardio pode chegar depois do primeiro trecho.
+                    leaked_after_interrupt.append(evt)
+
+            assert interrupted_event["turn_id"] == "turn-barge-2"
+            assert interrupted_event["audio_sha256"] == expected_barge_sha256
+            assert interrupted_event["reason"] == "usuario_falou"
+            assert interrupted_event["cancel_latency_ms"] < 150.0
+            assert leaked_after_interrupt == []
+            assert any("interromper agora" in t for t in llm_cancelled_turns)
+            assert tts_cancelled_count >= 1
+
+            # 3) Barge-in implícito via novo frame audio_chunk com vad_speech=True durante síntese ativa.
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-vad-3",
+                    "audio_b64": base64.b64encode(b"interromper via vad").decode("ascii"),
+                    "vad_speech": True,
+                    "end_of_turn": True,
+                }
+            )
+            while True:
+                evt = ws.receive_json()
+                if evt["event"] == VoiceEventType.TTS_AUDIO_CHUNK.value:
+                    break
+
+            follow_audio = b"novo turno limpo"
+            expected_follow_sha256 = hashlib.sha256(follow_audio).hexdigest()
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-fresh-4",
+                    "audio_b64": base64.b64encode(follow_audio).decode("ascii"),
+                    "vad_speech": True,
+                    "end_of_turn": True,
+                }
+            )
+
+            post_vad_events: list[dict[str, Any]] = []
+            while True:
+                evt = ws.receive_json()
+                post_vad_events.append(evt)
+                if (
+                    evt["event"] == VoiceEventType.TURN_COMPLETED.value
+                    and evt.get("turn_id") == "turn-fresh-4"
+                ):
+                    break
+
+            interrupt_idx = next(
+                i
+                for i, e in enumerate(post_vad_events)
+                if e["event"] == VoiceEventType.TURN_INTERRUPTED.value
+                and e["turn_id"] == "turn-vad-3"
+            )
+            assert post_vad_events[interrupt_idx]["reason"] == "vad_barge_in"
+            assert post_vad_events[interrupt_idx]["cancel_latency_ms"] < 150.0
+            # Zero áudio tardio de turn-vad-3 após turn_interrupted.
+            late_from_old = [
+                e for e in post_vad_events[interrupt_idx + 1 :] if e.get("turn_id") == "turn-vad-3"
+            ]
+            assert late_from_old == []
+            assert post_vad_events[-1]["audio_sha256"] == expected_follow_sha256
+            assert post_vad_events[-1]["answer"] == "Resposta confirmada."
+
+        # 4) Orçamento de tamanho de frame (max_audio_frame_bytes=1024) falha fechado com 413.
+        with client.websocket_connect("/v1/serving/voice/ws?token=segredo-voz") as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-voz",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                }
+            )
+            oversized = b"\x00" * 2048
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-oversized",
+                    "audio_b64": base64.b64encode(oversized).decode("ascii"),
+                    "end_of_turn": True,
+                }
+            )
+            err = ws.receive_json()
+            assert err["event"] == VoiceEventType.ERROR.value
+            assert err["error_code"] == "audio_frame_too_large"
+            assert err["http_status"] == 413
+            assert err["fail_closed"] is True
+
+    # 5) Fail-closed 503 quando adaptadores Whisper/Piper ou LLM upstream estão indisponíveis.
+    unconfigured_app = create_serving_gateway_app(
+        GatewayConfig(vllm_base_url="http://vllm.local"),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+        stt_adapter=WhisperStreamingSttAdapter(base_url=None),
+        tts_adapter=PiperStreamingTtsAdapter(base_url=None),
+    )
+    with (
+        TestClient(unconfigured_app) as client,
+        client.websocket_connect("/v1/serving/voice/ws") as ws,
+    ):
+        ws.send_json(
+            {
+                "tenant_id": "tenant-503",
+                "model": "qwen2.5-7b-instruct",
+                "backend": "vllm",
+            }
+        )
+        ws.send_json(
+            {
+                "event": "audio_chunk",
+                "turn_id": "turn-503",
+                "audio_b64": base64.b64encode(b"teste 503").decode("ascii"),
+                "end_of_turn": True,
+            }
+        )
+        err = ws.receive_json()
+        assert err["event"] == VoiceEventType.ERROR.value
+        assert err["error_code"] == "stt_unavailable"
+        assert err["http_status"] == 503
+        assert err["fail_closed"] is True
+
+    asyncio.run(mock_client.aclose())
+
+
+def test_voice_websocket_adapters_http_and_upstream_503_fail_closed() -> None:
+    """Valida adaptadores HTTP Whisper/Piper no pipeline de voz e falha 503 em LLM/TTS indisponíveis."""
+    tts_should_fail = False
+    llm_should_fail = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": request.content.decode("utf-8")})
+        if request.url.path == "/v1/chat/completions":
+            if llm_should_fail:
+                raise httpx.ConnectError("vllm offline", request=request)
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["Olá ", "Arkhe."]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if request.url.path == "/v1/audio/speech":
+            if tts_should_fail:
+                return httpx.Response(503, text="piper indisponivel")
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, content=f"wav:{body['input']}".encode())
+        return httpx.Response(404)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            whisper_base_url="http://whisper.local",
+            piper_base_url="http://piper.local",
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+    )
+
+    with TestClient(app) as client:
+        # 1) Caminho feliz com adaptadores HTTP Whisper + vLLM + Piper.
+        with client.websocket_connect("/v1/serving/voice/ws") as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-http-voz",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                }
+            )
+            raw_audio = b"saudacao"
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-http-1",
+                    "audio_b64": base64.b64encode(raw_audio).decode("ascii"),
+                    "end_of_turn": True,
+                }
+            )
+            events: list[dict[str, Any]] = []
+            while True:
+                evt = ws.receive_json()
+                events.append(evt)
+                if evt["event"] == VoiceEventType.TURN_COMPLETED.value:
+                    break
+            audio_out = [
+                base64.b64decode(e["audio_b64"])
+                for e in events
+                if e["event"] == VoiceEventType.TTS_AUDIO_CHUNK.value
+            ]
+            assert audio_out == ["wav:Olá ".encode(), b"wav:Arkhe."]
+            assert events[-1]["audio_sha256"] == hashlib.sha256(raw_audio).hexdigest()
+
+        # 2) Falha 503 fail-closed quando LLM upstream está indisponível.
+        llm_should_fail = True
+        with client.websocket_connect("/v1/serving/voice/ws") as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-http-voz",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-llm-503",
+                    "audio_b64": base64.b64encode(b"teste llm 503").decode("ascii"),
+                    "end_of_turn": True,
+                }
+            )
+            err_llm: dict[str, Any] | None = None
+            while err_llm is None:
+                evt = ws.receive_json()
+                if evt["event"] == VoiceEventType.ERROR.value:
+                    err_llm = evt
+            assert err_llm["http_status"] == 503
+            assert err_llm["error_code"] == "vllm_unavailable"
+            assert err_llm["fail_closed"] is True
+        llm_should_fail = False
+
+        # 3) Falha 503 fail-closed quando TTS Piper retorna 503.
+        tts_should_fail = True
+        with client.websocket_connect("/v1/serving/voice/ws") as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-http-voz",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-tts-503",
+                    "audio_b64": base64.b64encode(b"teste tts 503").decode("ascii"),
+                    "end_of_turn": True,
+                }
+            )
+            err_tts: dict[str, Any] | None = None
+            while err_tts is None:
+                evt = ws.receive_json()
+                if evt["event"] == VoiceEventType.ERROR.value:
+                    err_tts = evt
+            assert err_tts["http_status"] == 503
+            assert err_tts["error_code"] == "tts_upstream_error"
+            assert err_tts["fail_closed"] is True
+
+    asyncio.run(mock_client.aclose())

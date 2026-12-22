@@ -65,3 +65,30 @@ test('accountOverview exposes BLAKE3 key fingerprints for all accounts and requi
  assert.equal(overview.accounts.find(a=>a.id==='reviewer').status,'revoked');
  assert.equal(overview.accounts.find(a=>a.id==='owner').status,'active');
 });
+
+test('AccountManagement ignores drawer close while busy',()=>{
+ const source=readFileSync(fileURLToPath(new URL('../components/account-management.tsx',import.meta.url)),'utf8');
+ assert.match(
+  source,
+  /<SlideOverDialog[\s\S]*?id="directory-action-dialog"[\s\S]*?onOpenChange=\{handleActionDrawerOpenChange\}/,
+  'AccountManagement must wire handleActionDrawerOpenChange to #directory-action-dialog',
+ );
+ const handlerMatch=source.match(
+  /const handleActionDrawerOpenChange:\s*BusyGuardedDrawerOpenChange\s*=\s*open\s*=>\s*\{([\s\S]*?)\r?\n  \};/,
+ );
+ assert.ok(handlerMatch,'AccountManagement must define handleActionDrawerOpenChange');
+ const createHandler=new Function('busy','closeActionDrawer',`return open => {${handlerMatch[1]}\n};`);
+
+ let closeCalls=0;
+ const closeActionDrawer=()=>{closeCalls+=1;};
+
+ const busyHandler=createHandler(true,closeActionDrawer);
+ busyHandler(false);
+ assert.equal(closeCalls,0,'drawer close must be ignored while busy is true');
+
+ const idleHandler=createHandler(false,closeActionDrawer);
+ idleHandler(true);
+ assert.equal(closeCalls,0,'opening event must not trigger closeActionDrawer');
+ idleHandler(false);
+ assert.equal(closeCalls,1,'drawer close must proceed once busy is false');
+});

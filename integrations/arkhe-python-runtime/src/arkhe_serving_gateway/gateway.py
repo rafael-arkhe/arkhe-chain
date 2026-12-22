@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import importlib
 import json
@@ -11,8 +13,8 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +28,7 @@ from .contracts import (
     AsyncJobEnqueueResponse,
     AsyncJobQueueProtocol,
     AsyncJobRecord,
+    ChatMessage,
     CitationClaim,
     CitationGateMode,
     CitationProofContract,
@@ -38,7 +41,15 @@ from .contracts import (
     ServingStreamRequest,
     StreamEvent,
     StreamEventType,
+    StreamingSttAdapter,
+    StreamingTtsAdapter,
+    TranscriptChunk,
+    TtsAudioChunk,
     UpstreamServingError,
+    VoiceClientFrame,
+    VoiceEventType,
+    VoiceSessionConfig,
+    VoiceStreamEvent,
 )
 
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
@@ -132,6 +143,10 @@ class GatewayConfig:
     celery_task_name: str = "arkhe_serving_gateway.run_inference_job"
     default_quantization: str | None = None
     default_max_context_tokens: int = 4096
+    max_barge_in_cancel_ms: float = 150.0
+    max_audio_frame_bytes: int = 65_536
+    whisper_base_url: str | None = None
+    piper_base_url: str | None = None
 
 
 def _format_sse(event: StreamEvent) -> str:
@@ -690,6 +705,198 @@ class RedisJobQueue:
         return {"backend": "redis", "ready": bool(pong)}
 
 
+class WhisperStreamingSttAdapter:
+    """Adaptador STT em streaming compatível com servidor Whisper HTTP local (fail-closed 503)."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 15.0,
+        transcribe_fn: Callable[[bytes, str, str, int], str] | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/") if base_url else None
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._transcribe_fn = transcribe_fn
+
+    async def stream_transcribe(
+        self,
+        audio_chunks: AsyncIterator[bytes],
+        *,
+        mime_type: str,
+        language: str,
+        sample_rate_hz: int,
+    ) -> AsyncIterator[TranscriptChunk]:
+        if self._transcribe_fn is None and not self._base_url:
+            raise UpstreamServingError(
+                "stt_unavailable",
+                "Adaptador STT Whisper não configurado ou indisponível.",
+            )
+
+        emitted_any = False
+        close_client = self._client is None and self._base_url is not None
+        client = (
+            self._client
+            if self._client is not None
+            else (
+                httpx.AsyncClient(timeout=self._timeout_seconds)
+                if self._base_url is not None
+                else None
+            )
+        )
+        try:
+            async for raw_chunk in audio_chunks:
+                if not raw_chunk:
+                    continue
+                if self._transcribe_fn is not None:
+                    text = self._transcribe_fn(raw_chunk, mime_type, language, sample_rate_hz)
+                else:
+                    assert client is not None and self._base_url is not None
+                    try:
+                        resp = await client.post(
+                            f"{self._base_url}/v1/audio/transcriptions",
+                            content=raw_chunk,
+                            headers={
+                                "Content-Type": mime_type,
+                                "X-Arkhe-Language": language,
+                                "X-Arkhe-Sample-Rate": str(sample_rate_hz),
+                            },
+                            timeout=self._timeout_seconds,
+                        )
+                    except (httpx.HTTPError, TimeoutError) as exc:
+                        raise UpstreamServingError(
+                            "stt_unavailable",
+                            f"Serviço STT Whisper indisponível: {exc}",
+                        ) from exc
+                    if resp.status_code != 200:
+                        raise UpstreamServingError(
+                            "stt_upstream_error",
+                            f"Serviço STT Whisper retornou HTTP {resp.status_code}.",
+                        )
+                    try:
+                        body = resp.json()
+                        text = str(body.get("text", ""))
+                    except ValueError as exc:
+                        raise UpstreamServingError(
+                            "stt_malformed_response",
+                            f"Resposta malformada do serviço STT Whisper: {exc}",
+                        ) from exc
+                if text:
+                    emitted_any = True
+                    yield TranscriptChunk(text=text, is_final=False)
+            if emitted_any:
+                yield TranscriptChunk(text="", is_final=True)
+        finally:
+            if close_client and client is not None:
+                await client.aclose()
+
+
+class PiperStreamingTtsAdapter:
+    """Adaptador TTS chunked compatível com servidor Piper HTTP local (fail-closed 503)."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 15.0,
+        mime_type: str = "audio/pcm;rate=16000",
+        synthesize_fn: Callable[[str, str, str], bytes] | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/") if base_url else None
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._mime_type = mime_type
+        self._synthesize_fn = synthesize_fn
+
+    async def stream_synthesize(
+        self,
+        text_deltas: AsyncIterator[str],
+        *,
+        voice: str,
+        language: str,
+    ) -> AsyncIterator[TtsAudioChunk]:
+        if self._synthesize_fn is None and not self._base_url:
+            raise UpstreamServingError(
+                "tts_unavailable",
+                "Adaptador TTS Piper não configurado ou indisponível.",
+            )
+
+        chunk_index = 0
+        close_client = self._client is None and self._base_url is not None
+        client = (
+            self._client
+            if self._client is not None
+            else (
+                httpx.AsyncClient(timeout=self._timeout_seconds)
+                if self._base_url is not None
+                else None
+            )
+        )
+        try:
+            async for delta in text_deltas:
+                if not delta or not delta.strip():
+                    continue
+                if self._synthesize_fn is not None:
+                    audio_bytes = self._synthesize_fn(delta, voice, language)
+                else:
+                    assert client is not None and self._base_url is not None
+                    try:
+                        resp = await client.post(
+                            f"{self._base_url}/v1/audio/speech",
+                            json={
+                                "input": delta,
+                                "voice": voice,
+                                "language": language,
+                                "response_format": "pcm",
+                            },
+                            timeout=self._timeout_seconds,
+                        )
+                    except (httpx.HTTPError, TimeoutError) as exc:
+                        raise UpstreamServingError(
+                            "tts_unavailable",
+                            f"Serviço TTS Piper indisponível: {exc}",
+                        ) from exc
+                    if resp.status_code != 200:
+                        raise UpstreamServingError(
+                            "tts_upstream_error",
+                            f"Serviço TTS Piper retornou HTTP {resp.status_code}.",
+                        )
+                    audio_bytes = resp.content
+                if audio_bytes:
+                    yield TtsAudioChunk(
+                        audio_bytes=audio_bytes,
+                        mime_type=self._mime_type,
+                        chunk_index=chunk_index,
+                        is_final=False,
+                    )
+                    chunk_index += 1
+        finally:
+            if close_client and client is not None:
+                await client.aclose()
+
+
+@dataclass
+class _ActiveVoiceTurn:
+    """Estado isolado de um turno de voz para cancelamento determinístico por barge-in."""
+
+    turn_id: str
+    mime_type: str
+    audio_queue: asyncio.Queue[bytes | None] = field(default_factory=asyncio.Queue)
+    llm_to_tts_queue: asyncio.Queue[str | None] = field(default_factory=asyncio.Queue)
+    audio_hasher: Any = field(default_factory=hashlib.sha256)
+    total_audio_bytes: int = 0
+    cancelled: bool = False
+    synthesis_active: bool = False
+    dropped_chunks: int = 0
+    stt_task: asyncio.Task[list[str]] | None = None
+    llm_task: asyncio.Task[list[str]] | None = None
+    tts_task: asyncio.Task[None] | None = None
+    turn_task: asyncio.Task[None] | None = None
+
+
 class _SlidingWindowRateLimiter:
     """Limitador simples de janela deslizante por chave de cliente/tenant."""
 
@@ -716,6 +923,8 @@ def create_serving_gateway_app(
     upstream_client: httpx.AsyncClient | None = None,
     verifier: CitationVerifierProtocol | None = None,
     job_queue: AsyncJobQueueProtocol | None = None,
+    stt_adapter: StreamingSttAdapter | None = None,
+    tts_adapter: StreamingTtsAdapter | None = None,
     run_background_worker: bool = True,
 ) -> FastAPI:
     """Cria a aplicação FastAPI do gateway de serving com SSE, WebSocket e fila assíncrona."""
@@ -746,6 +955,25 @@ def create_serving_gateway_app(
     else:
         active_queue = InMemoryJobQueue()
 
+    active_stt: StreamingSttAdapter = (
+        stt_adapter
+        if stt_adapter is not None
+        else WhisperStreamingSttAdapter(
+            base_url=cfg.whisper_base_url,
+            client=upstream_client,
+            timeout_seconds=cfg.default_timeout_seconds,
+        )
+    )
+    active_tts: StreamingTtsAdapter = (
+        tts_adapter
+        if tts_adapter is not None
+        else PiperStreamingTtsAdapter(
+            base_url=cfg.piper_base_url,
+            client=upstream_client,
+            timeout_seconds=cfg.default_timeout_seconds,
+        )
+    )
+
     limiter = _SlidingWindowRateLimiter(cfg.rate_limit_requests, cfg.rate_limit_window_seconds)
     background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -774,6 +1002,17 @@ def create_serving_gateway_app(
                 status_code=429,
                 detail="Limite de taxa excedido para o cliente atual.",
             )
+
+    async def _authenticate_websocket(websocket: WebSocket) -> bool:
+        if not cfg.api_bearer_token:
+            return True
+        auth_header = websocket.headers.get("authorization")
+        query_token = websocket.query_params.get("token")
+        expected = f"Bearer {cfg.api_bearer_token}"
+        if auth_header != expected and query_token != cfg.api_bearer_token:
+            await websocket.close(code=1008, reason="Não autorizado")
+            return False
+        return True
 
     async def _run_job_worker(job_id: str, req: ServingStreamRequest) -> None:
         record = await active_queue.get(job_id)
@@ -1042,13 +1281,8 @@ def create_serving_gateway_app(
 
     @app.websocket("/v1/serving/ws")
     async def stream_websocket(websocket: WebSocket) -> None:
-        if cfg.api_bearer_token:
-            auth_header = websocket.headers.get("authorization")
-            query_token = websocket.query_params.get("token")
-            expected = f"Bearer {cfg.api_bearer_token}"
-            if auth_header != expected and query_token != cfg.api_bearer_token:
-                await websocket.close(code=1008, reason="Não autorizado")
-                return
+        if not await _authenticate_websocket(websocket):
+            return
 
         await websocket.accept()
         seq = 0
@@ -1133,6 +1367,478 @@ def create_serving_gateway_app(
             )
             await websocket.send_json(err_event.model_dump(mode="json", exclude_none=True))
             await websocket.close(code=1011)
+
+    @app.websocket("/v1/serving/voice/ws")
+    async def stream_voice_websocket(websocket: WebSocket) -> None:
+        """Pipeline bidirecional STT -> LLM -> TTS com cancelamento determinístico por barge-in."""
+        if not await _authenticate_websocket(websocket):
+            return
+
+        await websocket.accept()
+        send_lock = asyncio.Lock()
+        seq = 0
+        fatal_error = asyncio.Event()
+        active_turn: _ActiveVoiceTurn | None = None
+
+        async def _send_voice_event(
+            event: VoiceStreamEvent,
+            *,
+            turn: _ActiveVoiceTurn | None,
+        ) -> bool:
+            nonlocal seq
+            async with send_lock:
+                if turn is not None and turn.cancelled:
+                    turn.dropped_chunks += 1
+                    return False
+                stamped = event.model_copy(update={"sequence": seq})
+                seq += 1
+                await websocket.send_json(stamped.model_dump(mode="json", exclude_none=True))
+                return True
+
+        async def _cancel_active_turn(
+            turn: _ActiveVoiceTurn,
+            *,
+            reason: str,
+            emit_event: bool = True,
+        ) -> None:
+            cancel_started = time.perf_counter()
+            async with send_lock:
+                turn.cancelled = True
+
+            for pending_queue in (turn.audio_queue, turn.llm_to_tts_queue):
+                while True:
+                    try:
+                        item = pending_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if item is not None:
+                        turn.dropped_chunks += 1
+
+            tasks_to_cancel = [
+                task
+                for task in (turn.llm_task, turn.tts_task, turn.stt_task, turn.turn_task)
+                if task is not None and not task.done()
+            ]
+            for task in tasks_to_cancel:
+                task.cancel()
+            if tasks_to_cancel:
+                await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+            if emit_event:
+                cancel_latency_ms = round((time.perf_counter() - cancel_started) * 1000.0, 3)
+                audio_sha256 = turn.audio_hasher.hexdigest() if turn.total_audio_bytes > 0 else None
+                await _send_voice_event(
+                    VoiceStreamEvent(
+                        event=VoiceEventType.TURN_INTERRUPTED,
+                        sequence=0,
+                        turn_id=turn.turn_id,
+                        cancel_latency_ms=cancel_latency_ms,
+                        dropped_chunks=turn.dropped_chunks,
+                        audio_sha256=audio_sha256,
+                        mime_type=turn.mime_type,
+                        reason=reason,
+                    ),
+                    turn=None,
+                )
+
+        try:
+            raw_session = await websocket.receive_json()
+            try:
+                session = VoiceSessionConfig.model_validate(raw_session)
+            except ValidationError as exc:
+                await _send_voice_event(
+                    VoiceStreamEvent(
+                        event=VoiceEventType.ERROR,
+                        sequence=0,
+                        error_code="invalid_voice_session",
+                        detail=str(exc),
+                        http_status=422,
+                        fail_closed=True,
+                    ),
+                    turn=None,
+                )
+                await websocket.close(code=1003)
+                return
+
+            client_host = websocket.client.host if websocket.client else "local"
+            if not limiter.allow(f"{session.tenant_id}:{client_host}"):
+                await _send_voice_event(
+                    VoiceStreamEvent(
+                        event=VoiceEventType.ERROR,
+                        sequence=0,
+                        error_code="rate_limit_exceeded",
+                        detail="Limite de taxa excedido para o cliente atual.",
+                        http_status=429,
+                        fail_closed=True,
+                    ),
+                    turn=None,
+                )
+                await websocket.close(code=1008)
+                return
+
+            max_frame_bytes = min(
+                session.latency_budget.max_audio_frame_bytes,
+                cfg.max_audio_frame_bytes,
+            )
+            max_turn_bytes = session.latency_budget.max_turn_audio_bytes
+
+            async def _iter_audio_queue(turn: _ActiveVoiceTurn) -> AsyncIterator[bytes]:
+                while True:
+                    chunk = await turn.audio_queue.get()
+                    if chunk is None:
+                        break
+                    yield chunk
+
+            async def _iter_text_queue(turn: _ActiveVoiceTurn) -> AsyncIterator[str]:
+                while True:
+                    delta = await turn.llm_to_tts_queue.get()
+                    if delta is None:
+                        break
+                    yield delta
+
+            async def _run_turn(turn: _ActiveVoiceTurn) -> None:
+                async def _run_stt() -> list[str]:
+                    parts: list[str] = []
+                    async for stt_chunk in active_stt.stream_transcribe(
+                        _iter_audio_queue(turn),
+                        mime_type=turn.mime_type,
+                        language=session.language,
+                        sample_rate_hz=session.sample_rate_hz,
+                    ):
+                        if turn.cancelled:
+                            turn.dropped_chunks += 1
+                            break
+                        if stt_chunk.text:
+                            parts.append(stt_chunk.text)
+                        sent = await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.TRANSCRIPT_DELTA,
+                                sequence=0,
+                                turn_id=turn.turn_id,
+                                delta=stt_chunk.text,
+                                is_final=stt_chunk.is_final,
+                            ),
+                            turn=turn,
+                        )
+                        if not sent:
+                            break
+                    return parts
+
+                async def _run_llm(transcript_text: str) -> list[str]:
+                    messages: list[ChatMessage] = []
+                    if session.system_prompt and session.system_prompt.strip():
+                        messages.append(
+                            ChatMessage(role="system", content=session.system_prompt.strip())
+                        )
+                    messages.append(ChatMessage(role="user", content=transcript_text))
+                    llm_request = ServingStreamRequest(
+                        tenant_id=session.tenant_id,
+                        model=session.model,
+                        backend=session.backend,
+                        messages=messages,
+                        max_tokens=session.max_tokens,
+                        temperature=session.temperature,
+                        timeout_seconds=session.timeout_seconds,
+                    )
+                    answer_parts: list[str] = []
+                    try:
+                        async with proxy.open_token_stream(llm_request) as upstream_tokens:
+                            async for token in upstream_tokens:
+                                if turn.cancelled:
+                                    turn.dropped_chunks += 1
+                                    break
+                                answer_parts.append(token)
+                                sent = await _send_voice_event(
+                                    VoiceStreamEvent(
+                                        event=VoiceEventType.LLM_DELTA,
+                                        sequence=0,
+                                        turn_id=turn.turn_id,
+                                        delta=token,
+                                    ),
+                                    turn=turn,
+                                )
+                                if not sent:
+                                    break
+                                await turn.llm_to_tts_queue.put(token)
+                    finally:
+                        if not turn.cancelled:
+                            await turn.llm_to_tts_queue.put(None)
+                    return answer_parts
+
+                async def _run_tts() -> None:
+                    async for tts_chunk in active_tts.stream_synthesize(
+                        _iter_text_queue(turn),
+                        voice=session.voice,
+                        language=session.language,
+                    ):
+                        if turn.cancelled:
+                            turn.dropped_chunks += 1
+                            break
+                        encoded = base64.b64encode(tts_chunk.audio_bytes).decode("ascii")
+                        sent = await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.TTS_AUDIO_CHUNK,
+                                sequence=0,
+                                turn_id=turn.turn_id,
+                                audio_b64=encoded,
+                                mime_type=tts_chunk.mime_type,
+                                chunk_index=tts_chunk.chunk_index,
+                                is_final=tts_chunk.is_final,
+                            ),
+                            turn=turn,
+                        )
+                        if not sent:
+                            break
+
+                try:
+                    turn.stt_task = asyncio.create_task(_run_stt())
+                    transcript_parts = await turn.stt_task
+                    if turn.cancelled:
+                        return
+
+                    final_transcript = "".join(transcript_parts).strip()
+                    audio_sha256 = (
+                        turn.audio_hasher.hexdigest() if turn.total_audio_bytes > 0 else None
+                    )
+                    if not final_transcript:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.TURN_COMPLETED,
+                                sequence=0,
+                                turn_id=turn.turn_id,
+                                transcript="",
+                                answer="",
+                                audio_sha256=audio_sha256,
+                                mime_type=turn.mime_type,
+                            ),
+                            turn=turn,
+                        )
+                        return
+
+                    turn.synthesis_active = True
+                    turn.llm_task = asyncio.create_task(_run_llm(final_transcript))
+                    turn.tts_task = asyncio.create_task(_run_tts())
+                    done_tasks, pending_tasks = await asyncio.wait(
+                        {turn.llm_task, turn.tts_task},
+                        return_when=asyncio.FIRST_EXCEPTION,
+                    )
+                    first_error: BaseException | None = None
+                    for finished in done_tasks:
+                        if not finished.cancelled():
+                            exc = finished.exception()
+                            if exc is not None:
+                                first_error = exc
+                                break
+
+                    if first_error is not None:
+                        for pending_task in pending_tasks:
+                            pending_task.cancel()
+                        if pending_tasks:
+                            await asyncio.gather(*pending_tasks, return_exceptions=True)
+                        raise first_error
+
+                    if pending_tasks:
+                        await asyncio.gather(*pending_tasks)
+
+                    if turn.cancelled:
+                        return
+
+                    answer_parts = turn.llm_task.result() if not turn.llm_task.cancelled() else []
+                    await _send_voice_event(
+                        VoiceStreamEvent(
+                            event=VoiceEventType.TURN_COMPLETED,
+                            sequence=0,
+                            turn_id=turn.turn_id,
+                            transcript=final_transcript,
+                            answer="".join(answer_parts),
+                            audio_sha256=audio_sha256,
+                            mime_type=turn.mime_type,
+                        ),
+                        turn=turn,
+                    )
+                except asyncio.CancelledError:
+                    for sub in (turn.llm_task, turn.tts_task, turn.stt_task):
+                        if sub is not None and not sub.done():
+                            sub.cancel()
+                    raise
+                except UpstreamServingError as exc:
+                    if not turn.cancelled:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.ERROR,
+                                sequence=0,
+                                turn_id=turn.turn_id,
+                                error_code=exc.error_code,
+                                detail=exc.detail,
+                                http_status=exc.http_status,
+                                fail_closed=True,
+                            ),
+                            turn=None,
+                        )
+                        fatal_error.set()
+
+            def _start_turn(turn_id: str | None, mime_type: str | None) -> _ActiveVoiceTurn:
+                effective_turn_id = turn_id or f"turn-{uuid.uuid4().hex[:12]}"
+                effective_mime = mime_type or session.mime_type
+                turn = _ActiveVoiceTurn(turn_id=effective_turn_id, mime_type=effective_mime)
+                turn.turn_task = asyncio.create_task(_run_turn(turn))
+                return turn
+
+            while True:
+                receive_task = asyncio.create_task(websocket.receive_json())
+                fatal_task = asyncio.create_task(fatal_error.wait())
+                done_wait, pending_wait = await asyncio.wait(
+                    {receive_task, fatal_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p_task in pending_wait:
+                    p_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await p_task
+
+                if fatal_task in done_wait and fatal_error.is_set():
+                    await websocket.close(code=1011)
+                    return
+
+                raw_frame = receive_task.result()
+                try:
+                    frame = VoiceClientFrame.model_validate(raw_frame)
+                except ValidationError as exc:
+                    await _send_voice_event(
+                        VoiceStreamEvent(
+                            event=VoiceEventType.ERROR,
+                            sequence=0,
+                            error_code="invalid_voice_frame",
+                            detail=str(exc),
+                            http_status=422,
+                            fail_closed=True,
+                        ),
+                        turn=None,
+                    )
+                    await websocket.close(code=1003)
+                    return
+
+                if frame.event is VoiceEventType.BARGE_IN:
+                    if (
+                        active_turn is not None
+                        and active_turn.turn_task is not None
+                        and not active_turn.turn_task.done()
+                    ):
+                        await _cancel_active_turn(
+                            active_turn,
+                            reason=frame.reason or "client_barge_in",
+                            emit_event=True,
+                        )
+                        active_turn = None
+                    else:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.TURN_INTERRUPTED,
+                                sequence=0,
+                                turn_id=frame.turn_id or "none",
+                                cancel_latency_ms=0.0,
+                                dropped_chunks=0,
+                                reason=frame.reason or "no_active_turn",
+                            ),
+                            turn=None,
+                        )
+                    continue
+
+                # Frame audio_chunk: se VAD detectar fala durante síntese ativa, executa barge-in.
+                if (
+                    frame.vad_speech
+                    and active_turn is not None
+                    and active_turn.synthesis_active
+                    and active_turn.turn_task is not None
+                    and not active_turn.turn_task.done()
+                ):
+                    await _cancel_active_turn(
+                        active_turn,
+                        reason=frame.reason or "vad_barge_in",
+                        emit_event=True,
+                    )
+                    active_turn = None
+
+                if (
+                    active_turn is None
+                    or active_turn.turn_task is None
+                    or active_turn.turn_task.done()
+                ):
+                    active_turn = _start_turn(frame.turn_id, frame.mime_type)
+
+                if frame.audio_b64 is not None:
+                    try:
+                        raw_audio = base64.b64decode(frame.audio_b64, validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.ERROR,
+                                sequence=0,
+                                turn_id=active_turn.turn_id,
+                                error_code="invalid_audio_frame",
+                                detail=f"Payload base64 de áudio inválido: {exc}",
+                                http_status=422,
+                                fail_closed=True,
+                            ),
+                            turn=None,
+                        )
+                        await websocket.close(code=1003)
+                        return
+
+                    if len(raw_audio) > max_frame_bytes:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.ERROR,
+                                sequence=0,
+                                turn_id=active_turn.turn_id,
+                                error_code="audio_frame_too_large",
+                                detail=(
+                                    f"Frame de áudio ({len(raw_audio)} bytes) excede "
+                                    f"max_audio_frame_bytes ({max_frame_bytes})."
+                                ),
+                                http_status=413,
+                                fail_closed=True,
+                            ),
+                            turn=None,
+                        )
+                        await websocket.close(code=1009)
+                        return
+
+                    if active_turn.total_audio_bytes + len(raw_audio) > max_turn_bytes:
+                        await _send_voice_event(
+                            VoiceStreamEvent(
+                                event=VoiceEventType.ERROR,
+                                sequence=0,
+                                turn_id=active_turn.turn_id,
+                                error_code="turn_audio_limit_exceeded",
+                                detail="Volume total de áudio do turno excede o limite configurado.",
+                                http_status=413,
+                                fail_closed=True,
+                            ),
+                            turn=None,
+                        )
+                        await websocket.close(code=1009)
+                        return
+
+                    active_turn.audio_hasher.update(raw_audio)
+                    active_turn.total_audio_bytes += len(raw_audio)
+                    await active_turn.audio_queue.put(raw_audio)
+
+                if frame.end_of_turn:
+                    await active_turn.audio_queue.put(None)
+        except WebSocketDisconnect:
+            return
+        finally:
+            if (
+                active_turn is not None
+                and active_turn.turn_task is not None
+                and not active_turn.turn_task.done()
+            ):
+                await _cancel_active_turn(
+                    active_turn,
+                    reason="disconnect",
+                    emit_event=False,
+                )
 
     @app.post("/v1/serving/jobs", status_code=202, response_model=AsyncJobEnqueueResponse)
     async def enqueue_job(

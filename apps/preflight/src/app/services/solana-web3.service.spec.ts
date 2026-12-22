@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { webcrypto } from 'node:crypto';
-import { SolanaRpcHttpError, SolanaWeb3Service } from './solana-web3.service';
+import { SolanaProxyError, SolanaWeb3Service } from './solana-web3.service';
 import { base58Decode, base58Encode } from './crypto-utils';
 import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
@@ -92,30 +92,37 @@ describe('Solana: real signatures and no synthetic success', () => {
     );
   });
 
-  it('rejects non-OK HTML proxy mutation without SyntaxError', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response('<html><body>502 Bad Gateway</body></html>', {
+  it('callRpc surfaces structured HTTP error when mutation proxy returns 502 HTML', async () => {
+    const htmlBody = '<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>';
+    const fetchSpy = vi.fn().mockResolvedValue(
+      new Response(htmlBody, {
         status: 502,
         statusText: 'Bad Gateway',
-        headers: { 'Content-Type': 'text/html' }
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
       })
     );
-    vi.stubGlobal('fetch', fetchMock);
-    const service = new SolanaWeb3Service();
+    vi.stubGlobal('fetch', fetchSpy);
 
-    let caught: unknown;
+    const service = new SolanaWeb3Service();
+    let caught: unknown = null;
     try {
-      await service.callRpc('sendTransaction', ['AQ==']);
+      await service.callRpc('sendTransaction', ['AQID']);
     } catch (error) {
       caught = error;
     }
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(caught).toBeInstanceOf(SolanaRpcHttpError);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(caught).toBeInstanceOf(SolanaProxyError);
     expect(caught).not.toBeInstanceOf(SyntaxError);
-    expect((caught as SolanaRpcHttpError).status).toBe(502);
-    expect((caught as Error).message).toContain('HTTP 502');
-    expect((caught as Error).message).toContain('502 Bad Gateway');
+
+    const proxyErr = caught as SolanaProxyError;
+    expect(proxyErr.code).toBe('HTTP_ERROR');
+    expect(proxyErr.status).toBe(502);
+    expect(proxyErr.message).toContain('HTTP 502');
+    expect(proxyErr.message).toContain('resposta HTML inesperada do gateway');
+    expect(proxyErr.message).not.toContain('<html>');
+    expect(proxyErr.message).not.toContain('<h1>');
+    expect(proxyErr.message).not.toContain('SyntaxError');
   });
 
   it('preserves structured JSON error detail on non-OK proxy mutation', async () => {
@@ -129,10 +136,18 @@ describe('Solana: real signatures and no synthetic success', () => {
     vi.stubGlobal('fetch', fetchMock);
     const service = new SolanaWeb3Service();
 
-    await expect(service.callRpc('requestAirdrop', ['pubkey', 1000])).rejects.toThrow(
-      'RPC indisponível (HTTP 503).'
-    );
+    let caught: unknown = null;
+    try {
+      await service.callRpc('requestAirdrop', ['pubkey', 1000]);
+    } catch (error) {
+      caught = error;
+    }
+
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(caught).toBeInstanceOf(SolanaProxyError);
+    expect((caught as SolanaProxyError).code).toBe('HTTP_ERROR');
+    expect((caught as SolanaProxyError).status).toBe(502);
+    expect((caught as Error).message).toContain('RPC indisponível (HTTP 503).');
   });
 
   it('rejects non-JSON HTML proxy read response without SyntaxError', async () => {
@@ -149,7 +164,7 @@ describe('Solana: real signatures and no synthetic success', () => {
     vi.stubGlobal('fetch', fetchMock);
     const service = new SolanaWeb3Service();
 
-    let caught: unknown;
+    let caught: unknown = null;
     try {
       await service.callRpc('getSlot', []);
     } catch (error) {
@@ -157,9 +172,10 @@ describe('Solana: real signatures and no synthetic success', () => {
     }
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(caught).toBeInstanceOf(SolanaRpcHttpError);
+    expect(caught).toBeInstanceOf(SolanaProxyError);
     expect(caught).not.toBeInstanceOf(SyntaxError);
-    expect((caught as SolanaRpcHttpError).status).toBe(200);
-    expect((caught as Error).message).toContain('Content-Type inesperado');
+    expect((caught as SolanaProxyError).code).toBe('NON_JSON_RESPONSE');
+    expect((caught as SolanaProxyError).status).toBe(200);
+    expect((caught as Error).message).toContain('resposta não-JSON');
   });
 });
