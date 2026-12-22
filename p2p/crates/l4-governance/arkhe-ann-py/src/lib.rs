@@ -168,6 +168,9 @@ fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
         RsiVerifierError::EvalVerdictHashMismatch { .. } => {
             AnnVerificationError::new_err("[EvalVerdictHashMismatch] eval_verdict_hash_mismatch")
         }
+        RsiVerifierError::SelectionRegressionBelowBaseline { .. } => AnnVerificationError::new_err(
+            "[SelectionRegressionBelowBaseline] selection_regression_below_baseline",
+        ),
         RsiVerifierError::Serialization(reason) => {
             AnnVerificationError::new_err(format!("[Serialization] {reason}"))
         }

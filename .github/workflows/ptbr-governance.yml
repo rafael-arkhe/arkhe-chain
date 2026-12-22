@@ -17,9 +17,9 @@ permissions:
 jobs:
   ptbr-guard:
     name: pt-BR Governance & i18n Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ptbr-guard.yml@ee223a59fde527d60df3bb85d17183b782fadf0c # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ptbr-guard.yml@062a894b27850476c2ba2bf99c519c9328148a00 # main
     with:
       baseline_path: .github/ptbr-baseline.json
       config_path: .github/ptbr-guard.json
-      glossary_ref: ee223a59fde527d60df3bb85d17183b782fadf0c
+      glossary_ref: 062a894b27850476c2ba2bf99c519c9328148a00
       artifact_name: ptbr-governance-report-arkhe-chain

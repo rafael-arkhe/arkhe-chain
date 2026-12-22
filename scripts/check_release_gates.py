@@ -78,6 +78,15 @@ STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{1
 ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
 PINNED_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
 WINDOWS_REUSABLE_WORKFLOW_REL = ".github/workflows/reusable-windows-build-and-sign.yml"
+SALESFORCE_PROMOTE_WORKFLOW_REL = ".github/workflows/salesforce-promote.yml"
+REUSABLE_RELEASE_PUBLISH_TOKEN = "reusable-release-publish.yml"
+RELEASE_EVIDENCE_LEDGER_GATE_JOB = "release-evidence-ledger-gate"
+RELEASE_TRAIN_LEDGER_GATE_JOB = "evidence-ledger-gate"
+REQUIRED_PUBLISH_PROMOTE_WORKFLOW_TIERS: dict[str, str] = {
+    ARKHE_VERIFY_RELEASE_WORKFLOW_REL: "technical_preview",
+    WINDOWS_RELEASE_WORKFLOW_REL: "commercial_ga",
+    SALESFORCE_PROMOTE_WORKFLOW_REL: "commercial_ga",
+}
 PODMAN_CONTAINMENT_WORKFLOW_REL = ".github/workflows/podman-containment-verify.yml"
 PODMAN_PREPARE_SCRIPT_REL = "scripts/prepare_unified_runner.py"
 PODMAN_VERIFIER_SCRIPT_REL = "scripts/containment_verifier.py"
@@ -1470,6 +1479,194 @@ def check_onprem_profile_drift(root: Path, manifest: dict[str, Any]) -> list[str
     return errors
 
 
+def _parse_workflow_jobs(workflow_text: str) -> dict[str, str]:
+    """Extrai blocos de jobs de nível superior (`jobs:`) de um workflow YAML usando apenas stdlib."""
+    jobs: dict[str, list[str]] = {}
+    in_jobs = False
+    current_job: str | None = None
+
+    for raw_line in workflow_text.splitlines():
+        stripped = raw_line.strip()
+        if not in_jobs:
+            if re.match(r"^jobs:\s*(?:#.*)?$", raw_line):
+                in_jobs = True
+            continue
+
+        if raw_line and not raw_line[0].isspace() and not stripped.startswith("#"):
+            break
+
+        job_match = re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", raw_line)
+        if job_match:
+            current_job = job_match.group(1)
+            jobs[current_job] = []
+            continue
+
+        if current_job is not None:
+            jobs[current_job].append(raw_line)
+
+    return {job_id: "\n".join(lines) for job_id, lines in jobs.items()}
+
+
+def _extract_job_needs(job_block: str) -> list[str]:
+    """Extrai a lista de dependências `needs:` declaradas em um bloco de job YAML."""
+    lines = job_block.splitlines()
+    for idx, line in enumerate(lines):
+        inline_list = re.match(r"^    needs:\s*\[([^\]]*)\]\s*(?:#.*)?$", line)
+        if inline_list:
+            return [
+                item.strip().strip("'\"")
+                for item in inline_list.group(1).split(",")
+                if item.strip().strip("'\"")
+            ]
+        inline_scalar = re.match(r"^    needs:\s*([A-Za-z0-9_'\".-]+)\s*(?:#.*)?$", line)
+        if inline_scalar:
+            val = inline_scalar.group(1).strip("'\"")
+            return [val] if val else []
+        if re.match(r"^    needs:\s*(?:#.*)?$", line):
+            needs: list[str] = []
+            for subline in lines[idx + 1 :]:
+                stripped = subline.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                item_match = re.match(r"^      -\s*([A-Za-z0-9_'\".-]+)\s*(?:#.*)?$", subline)
+                if item_match:
+                    needs.append(item_match.group(1).strip("'\""))
+                    continue
+                if len(subline) - len(subline.lstrip(" ")) <= 4:
+                    break
+            return needs
+    return []
+
+
+def _join_non_comment_lines(job_block: str) -> str:
+    """Remove comentários YAML/shell e une continuações de linha (`\\`) em um bloco de job."""
+    joined: list[str] = []
+    pending = ""
+    for raw_line in job_block.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            if pending:
+                joined.append(pending)
+                pending = ""
+            continue
+        combined = f"{pending} {stripped}" if pending else stripped
+        if combined.endswith("\\"):
+            pending = combined[:-1].rstrip()
+        else:
+            joined.append(combined)
+            pending = ""
+    if pending:
+        joined.append(pending)
+    return "\n".join(joined)
+
+
+def _job_invokes_release_publish(job_block: str) -> bool:
+    for raw_line in job_block.splitlines():
+        if re.match(r"^    uses:\s*[^\n#]*" + re.escape(REUSABLE_RELEASE_PUBLISH_TOKEN), raw_line):
+            return True
+    return False
+
+
+def _job_targets_production(job_block: str, workflow_text: str) -> bool:
+    for raw_line in job_block.splitlines():
+        env_match = re.match(r"^    environment:\s*(.+?)\s*(?:#.*)?$", raw_line)
+        if not env_match:
+            continue
+        env_val = env_match.group(1).strip().strip("'\"")
+        if env_val == "production":
+            return True
+        if "inputs.environment" in env_val and re.search(
+            r"\bproduction\b",
+            workflow_text.split("\njobs:", 1)[0],
+        ):
+            return True
+    return False
+
+
+def _job_has_valid_evidence_ledger_commands(
+    job_block: str,
+    *,
+    required_tier: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    normalized = _join_non_comment_lines(job_block)
+    if not re.search(
+        r"\bpython3?\s+scripts/check_release_gates\.py\b[^\n]*--check\b",
+        normalized,
+    ):
+        errors.append("must run `scripts/check_release_gates.py --check`")
+    eval_match = re.search(
+        r"\bpython3?\s+scripts/verify_release_evidence\.py\b([^\n]*)",
+        normalized,
+    )
+    if eval_match is None or "--evaluate-release-train" not in eval_match.group(1):
+        errors.append("must run `scripts/verify_release_evidence.py --evaluate-release-train`")
+    elif required_tier is not None and not re.search(
+        rf"--tier(?:=|\s+){re.escape(required_tier)}\b",
+        eval_match.group(1),
+    ):
+        errors.append(
+            f"must invoke `verify_release_evidence.py --evaluate-release-train --tier {required_tier}`"
+        )
+    return errors
+
+
+def check_release_workflow_ledger_gates(root: Path) -> list[str]:
+    """Exige que todo workflow de publicação ou promoção em produção dependa do portão de ledger."""
+    workflows_dir = root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return []
+
+    errors: list[str] = []
+    for wf_path in sorted(workflows_dir.glob("*.y*ml")):
+        if wf_path.suffix not in {".yml", ".yaml"} or not wf_path.is_file():
+            continue
+        wf_rel = wf_path.relative_to(root).as_posix()
+        text = wf_path.read_text(encoding="utf-8")
+        jobs = _parse_workflow_jobs(text)
+        if not jobs:
+            continue
+
+        protected_jobs: list[str] = []
+        for job_id, job_block in jobs.items():
+            if _job_invokes_release_publish(job_block) or _job_targets_production(job_block, text):
+                protected_jobs.append(job_id)
+
+        if not protected_jobs:
+            continue
+
+        expected_gate_job = (
+            RELEASE_TRAIN_LEDGER_GATE_JOB
+            if wf_rel == RELEASE_TRAIN_WORKFLOW_REL
+            else RELEASE_EVIDENCE_LEDGER_GATE_JOB
+        )
+        required_tier = REQUIRED_PUBLISH_PROMOTE_WORKFLOW_TIERS.get(wf_rel)
+
+        gate_block = jobs.get(expected_gate_job)
+        if gate_block is None:
+            errors.append(
+                f"{wf_rel}: workflow publishes release or promotes to production "
+                f"({', '.join(protected_jobs)}) but is missing job `{expected_gate_job}` "
+                "executing `scripts/verify_release_evidence.py --evaluate-release-train`."
+            )
+            continue
+
+        for cmd_err in _job_has_valid_evidence_ledger_commands(
+            gate_block, required_tier=required_tier
+        ):
+            errors.append(f"{wf_rel}: job `{expected_gate_job}` {cmd_err}.")
+
+        for job_id in protected_jobs:
+            needs = _extract_job_needs(jobs[job_id])
+            if expected_gate_job not in needs:
+                errors.append(
+                    f"{wf_rel}: job `{job_id}` must list `{expected_gate_job}` in `needs:` "
+                    f"(found: {needs!r})."
+                )
+
+    return errors
+
+
 def check_manifest_file_drift(root: Path, computed_manifest: dict[str, Any]) -> list[str]:
     manifest_path = root / MANIFEST_REL
     if not manifest_path.is_file():
@@ -1498,6 +1695,7 @@ def run_all_checks(
     errors.extend(check_manifest_file_drift(root, manifest))
     errors.extend(check_status_md_drift(root, manifest))
     errors.extend(check_onprem_profile_drift(root, manifest))
+    errors.extend(check_release_workflow_ledger_gates(root))
     if base_ref:
         errors.extend(check_git_status_freshness(root, base_ref))
     return manifest, errors

@@ -124,7 +124,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                 type="button"
                 data-testid="cancel-ingestion-btn"
                 (click)="cancelIngestion(true)"
-                class="px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-mono transition cursor-pointer shrink-0"
+                class="px-2 py-1 rounded border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-mono transition cursor-pointer shrink-0"
               >
                 Cancelar
               </button>
@@ -195,7 +195,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               <div class="flex items-center gap-1.5 shrink-0">
                 <label
                   [attr.for]="fileInputId()"
-                  class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
+                  class="relative inline-flex items-center px-2 py-1 rounded border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
                   [class]="
                     accent() === 'amber'
                       ? 'focus-within:outline-amber-400 focus-within:ring-amber-400'
@@ -216,7 +216,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                   (click)="clearMedia()"
                   [attr.aria-label]="'Remover arquivo do Alvo ' + side()"
                   [title]="'Remover arquivo do Alvo ' + side()"
-                  class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                  class="inline-flex items-center justify-center min-w-6 min-h-6 p-1.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
                 >
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
                 </button>
@@ -309,7 +309,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                     type="button"
                     data-testid="fallback-manual-notes-btn"
                     (click)="openManualEditor()"
-                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-mono transition cursor-pointer"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border melodic-control-border bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-mono transition cursor-pointer"
                   >
                     <mat-icon class="text-xs" aria-hidden="true" svgIcon="edit_note"></mat-icon>
                     <span>Editar notas manualmente</span>
@@ -318,11 +318,11 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                     type="button"
                     data-testid="fallback-copy-cli-btn"
                     (click)="copyCliCommand()"
-                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border font-mono transition cursor-pointer"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border melodic-control-border font-mono transition cursor-pointer"
                     [class]="
                       cliCopyState() === 'error'
                         ? 'border-rose-500/50 bg-rose-950/60 hover:bg-rose-900/60 text-rose-200'
-                        : 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200'
+                        : 'bg-slate-900 hover:bg-slate-800 text-slate-200'
                     "
                   >
                     <mat-icon
@@ -388,7 +388,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               />
               <label
                 [attr.for]="fileInputId()"
-                class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
+                class="relative inline-flex items-center px-2 py-1 rounded border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
                 [class]="
                   accent() === 'amber'
                     ? 'focus-within:outline-amber-400 focus-within:ring-amber-400'
@@ -409,7 +409,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                 (click)="clearMedia()"
                 [attr.aria-label]="'Remover arquivo MIDI do Alvo ' + side()"
                 [title]="'Remover arquivo MIDI do Alvo ' + side()"
-                class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                class="inline-flex items-center justify-center min-w-6 min-h-6 p-1.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
               >
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
               </button>

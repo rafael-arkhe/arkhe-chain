@@ -536,6 +536,63 @@ class CycleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cycle.projector.encode_state(wrong_dim)
 
+    def test_emergent_signal_codebook_canonical_hash_rollback_and_paired_coordination_gain(self):
+        """A4: codebook emergente com hash canônico determinístico, rollback e ganho de coordenação."""
+        from arkhe_runtime.social import EmergentSignalBudget
+
+        budget = EmergentSignalBudget(max_symbols=4, max_bits=2, max_drift_bps=2_000)
+        mind = TheoryOfMind(signal_budget=budget)
+        empty_hash = mind.signal_codebook.canonical_hash()
+        self.assertEqual(len(empty_hash), 64)
+
+        # Sem validação do ActionGate, símbolo não aprendido cai no fallback determinístico (None).
+        obs_untrained = mind.observe("peer-x", 0.50, "HEARTBEAT", signal="01")
+        self.assertIsNone(obs_untrained["decoded_signal_action"])
+        self.assertIsNone(mind.social_act("NOMINAL_ACTIVE"))
+
+        # Proposta não muta o codebook até apply_signal_update com recibo válido.
+        proposal = mind.propose_signal_update(
+            [
+                {
+                    "peer_id": "peer-x",
+                    "symbol": "01",
+                    "target_action": "OFFER_CAPACITY",
+                    "success": True,
+                }
+            ],
+            own_anchor="NOMINAL_ACTIVE",
+        )
+        self.assertTrue(proposal.requires_action_gate)
+        self.assertEqual(proposal.action, "UPDATE_SIGNAL_CODEBOOK")
+        self.assertEqual(mind.signal_codebook.canonical_hash(), empty_hash)
+
+        snapshot_before = mind.capture_state()
+        applied = mind.apply_signal_update(
+            proposal,
+            gate_approved=True,
+            receipt_hash="0x" + "ab" * 32,
+        )
+        self.assertTrue(applied.gate_approved)
+        self.assertEqual(applied.terminal_state, "E_EXEC")
+        trained_hash = mind.signal_codebook.canonical_hash()
+        self.assertNotEqual(trained_hash, empty_hash)
+        self.assertEqual(applied.codebook_hash_after, trained_hash)
+
+        # Agora o símbolo "01" despacha OFFER_CAPACITY mesmo com carga ambígua, exceto sob CRITICAL_STRESS.
+        obs_trained = mind.observe("peer-x", 0.50, "HEARTBEAT", signal="01")
+        self.assertEqual(obs_trained["decoded_signal_action"], "OFFER_CAPACITY")
+        self.assertEqual(mind.social_act("NOMINAL_ACTIVE"), "OFFER_CAPACITY")
+        self.assertIsNone(mind.social_act("CRITICAL_STRESS"))
+
+        # Roundtrip de capture_state()/restore_state() restaura exatamente o codebook e o hash canônico.
+        snapshot_trained = mind.capture_state()
+        mind.restore_state(snapshot_before)
+        self.assertEqual(mind.signal_codebook.canonical_hash(), empty_hash)
+        self.assertEqual(mind.signal_codebook.weights_bps, {})
+        mind.restore_state(snapshot_trained)
+        self.assertEqual(mind.signal_codebook.canonical_hash(), trained_hash)
+        self.assertEqual(mind.signal_codebook.encode_signal("OFFER_CAPACITY"), "01")
+
 
 if __name__ == "__main__":
     unittest.main()

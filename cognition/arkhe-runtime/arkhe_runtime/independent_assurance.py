@@ -4873,6 +4873,7 @@ class PretrainingPromotionBundle:
     f6_decision_digest: str | None = None
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
+    tokenizer_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -4904,6 +4905,11 @@ class PretrainingPromotionBundle:
             "shard_report_digest": (
                 self.shard_report_digest.strip().lower()
                 if isinstance(self.shard_report_digest, str)
+                else None
+            ),
+            "tokenizer_digest": (
+                self.tokenizer_digest.strip().lower()
+                if isinstance(self.tokenizer_digest, str)
                 else None
             ),
             "weights_sha256": str(self.weights_sha256).strip().lower(),
@@ -5057,6 +5063,12 @@ def verify_pretraining_promotion_eligibility(
     if mup_digest is None:
         reasons.append("missing_mup_evidence_digest")
 
+    tokenizer_digest: str | None = None
+    if bundle.tokenizer_digest is not None:
+        tokenizer_digest = _normalize_sha256_hex(bundle.tokenizer_digest)
+        if tokenizer_digest is None:
+            reasons.append("invalid_tokenizer_digest")
+
     if (
         shard_report is not None
         and shard_verification_report is not None
@@ -5164,6 +5176,21 @@ def verify_pretraining_promotion_eligibility(
                         and not hmac.compare_digest(mup_digest, manifest_mup_digest)
                     ):
                         reasons.append("mup_evidence_digest_mismatch")
+                if (
+                    tokenizer_digest is not None
+                    and f1_manifest.pretraining_data_contract is not None
+                ):
+                    manifest_tokenizer_digest = _normalize_sha256_hex(
+                        getattr(
+                            getattr(f1_manifest.pretraining_data_contract, "tokenizer", None),
+                            "frozen_sha256",
+                            None,
+                        )
+                    )
+                    if manifest_tokenizer_digest is None or not hmac.compare_digest(
+                        tokenizer_digest, manifest_tokenizer_digest
+                    ):
+                        reasons.append("tokenizer_digest_mismatch")
 
     # Verificação cruzada F1 (ShardVerificationReport em disco).
     if effective_shard_report is not None:

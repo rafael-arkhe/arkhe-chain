@@ -23,9 +23,7 @@ impl PgOperations {
         if tenant.trim().is_empty() {
             return Err(Error::Journal("tenant required".into()));
         }
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = arkhe_sql::pool::PgPoolConfig::from_env(5)
             .connect(url)
             .await
             .map_err(db)?;

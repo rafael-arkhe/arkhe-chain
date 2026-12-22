@@ -1095,6 +1095,15 @@ class PretrainingModelRegistry:
             ):
                 digest_mismatch_reasons.append(REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH)
 
+        if promotion_bundle.tokenizer_digest is not None:
+            bundle_tokenizer_digest = _normalize_digest_hex(promotion_bundle.tokenizer_digest)
+            if (
+                pinned_tokenizer_digest is None
+                or bundle_tokenizer_digest is None
+                or not hmac.compare_digest(bundle_tokenizer_digest, pinned_tokenizer_digest)
+            ):
+                digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
+
         if (
             effective_f1_manifest is not None
             and isinstance(effective_f1_manifest, ExperimentManifest)
@@ -1112,7 +1121,8 @@ class PretrainingModelRegistry:
                 or f1_tokenizer_digest is None
                 or not hmac.compare_digest(f1_tokenizer_digest, pinned_tokenizer_digest)
             ):
-                digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
+                if REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH not in digest_mismatch_reasons:
+                    digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
 
         if digest_mismatch_reasons:
             raise ModelRegistryLifecycleError(

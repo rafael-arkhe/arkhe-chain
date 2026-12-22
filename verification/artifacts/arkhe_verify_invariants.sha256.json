@@ -33,5 +33,6 @@
   "bundle_sha256": "558bbec45aa978720f2a64fe4f1076c0563a933f7f281cc8d5be262febdeb2eb",
   "lean_oracle": "lean-llm-agi/AGIKernel.lean",
   "lean_oracle_repo": "rafael-arkhe/arkhe",
-  "lean_oracle_rev": "ecf22a6c23e83ce515c9dcca691ef373fb82dbcd"
+  "lean_oracle_rev": "ecf22a6c23e83ce515c9dcca691ef373fb82dbcd",
+  "trusted_base_sha256": "e704bfa2511824c47ab469075de4d443ae1bc13270597f26518e516573123206"
 }

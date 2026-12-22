@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   DAY_MS,
@@ -22,6 +24,10 @@ import {
   readPersistedSummaries,
   recordSummaryInMemory,
 } from '../lib/csp-report.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = resolve(__dirname, '..');
+const XSS_GATE_SCRIPT = join(APP_ROOT, 'scripts', 'xss-gate.mjs');
 
 const SELF_ORIGIN = 'https://intra.arkhe.local';
 
@@ -516,5 +522,126 @@ test('POST /api/csp-report rejeita payloads acima de MAX_CSP_REPORT_BYTES com 41
     if (prevDir === undefined) delete process.env.ARKHE_INTRA_DATA_DIR;
     else process.env.ARKHE_INTRA_DATA_DIR = prevDir;
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('xss-gate --export-telemetry exporta determinísticamente trusted-types-telemetry-7d.json a partir de csp-reports.sqlite', () => {
+  const dataDir = makeTempDataDir('arkhe-csp-export-');
+  const outDir = makeTempDataDir('arkhe-csp-export-out-');
+  const outFile = join(outDir, 'trusted-types-telemetry-7d.json');
+  const t0 = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const tDay7 = t0 + 7 * DAY_MS;
+
+  try {
+    // 1) Banco com apenas ruído de extensão em 7 dias completos -> elegível e determinístico
+    persistSummaryRecord(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'inline',
+        'source-file': 'chrome-extension://ext-id/content.js',
+        'document-uri': `${SELF_ORIGIN}/assistente`,
+      },
+      SELF_ORIGIN,
+      { dataDir, now: t0 },
+    );
+    closeCspReportStore(dataDir);
+
+    execFileSync(
+      'node',
+      [
+        XSS_GATE_SCRIPT,
+        '--export-telemetry',
+        '--data-dir',
+        dataDir,
+        '--out',
+        outFile,
+        '--now',
+        String(tDay7),
+      ],
+      { cwd: APP_ROOT, encoding: 'utf8', stdio: 'pipe' },
+    );
+    const firstRaw = readFileSync(outFile, 'utf8');
+
+    execFileSync(
+      'node',
+      [
+        XSS_GATE_SCRIPT,
+        '--export-telemetry',
+        '--data-dir',
+        dataDir,
+        '--out',
+        outFile,
+        '--now',
+        String(tDay7),
+      ],
+      { cwd: APP_ROOT, encoding: 'utf8', stdio: 'pipe' },
+    );
+    const secondRaw = readFileSync(outFile, 'utf8');
+    assert.equal(secondRaw, firstRaw, 'exportação de telemetria 7d deve ser determinística byte a byte');
+
+    const exported = JSON.parse(firstRaw);
+    assert.equal(exported.window_days, 7);
+    assert.equal(exported.violations_legitimate, 0);
+    assert.ok(
+      Array.isArray(exported.sources_independent) && exported.sources_independent.length > 0,
+      'sources_independent deve ser uma lista não vazia de fontes independentes',
+    );
+    assert.equal(exported.eligible_for_enforce, true);
+
+    // 2) Janela insuficiente (< 7 dias) -> window_days < 7 e eligible_for_enforce: false
+    execFileSync(
+      'node',
+      [
+        XSS_GATE_SCRIPT,
+        '--export-telemetry',
+        '--data-dir',
+        dataDir,
+        '--out',
+        outFile,
+        '--now',
+        String(t0 + 2 * DAY_MS),
+      ],
+      { cwd: APP_ROOT, encoding: 'utf8', stdio: 'pipe' },
+    );
+    const shortExport = JSON.parse(readFileSync(outFile, 'utf8'));
+    assert.equal(shortExport.window_days, 2);
+    assert.equal(shortExport.violations_legitimate, 0);
+    assert.equal(shortExport.eligible_for_enforce, false);
+
+    // 3) Com violação legítima persistida -> violations_legitimate == 1 e eligible_for_enforce: false
+    persistSummaryRecord(
+      {
+        'effective-directive': 'require-trusted-types-for',
+        'blocked-uri': 'trusted-types-sink',
+        'source-file': `${SELF_ORIGIN}/_next/static/chunks/app.js`,
+        'document-uri': `${SELF_ORIGIN}/documentos`,
+      },
+      SELF_ORIGIN,
+      { dataDir, now: t0 + 3 * DAY_MS },
+    );
+    closeCspReportStore(dataDir);
+
+    execFileSync(
+      'node',
+      [
+        XSS_GATE_SCRIPT,
+        '--export-telemetry',
+        '--data-dir',
+        dataDir,
+        '--out',
+        outFile,
+        '--now',
+        String(tDay7),
+      ],
+      { cwd: APP_ROOT, encoding: 'utf8', stdio: 'pipe' },
+    );
+    const blockedExport = JSON.parse(readFileSync(outFile, 'utf8'));
+    assert.equal(blockedExport.window_days, 7);
+    assert.equal(blockedExport.violations_legitimate, 1);
+    assert.equal(blockedExport.eligible_for_enforce, false);
+  } finally {
+    closeCspReportStore(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
   }
 });

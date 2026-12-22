@@ -61,4 +61,23 @@ describe('Melodic Lab SVG icon registry', () => {
       firstValueFrom(registry.getNamedSvgIcon('icone_inexistente_melodic')),
     ).rejects.toThrow();
   });
+
+  it('keeps all static SVG literals free of executable or interpolated constructs', () => {
+    const forbiddenPatterns = [
+      /<script\b/i,
+      /\bon[a-z]+\s*=/i,
+      /javascript:/i,
+      /<foreignobject\b/i,
+      /\$\{/,
+    ];
+
+    for (const name of MELODIC_LAB_ICON_NAMES) {
+      const markup = MELODIC_LAB_ICONS[name];
+      expect(markup.startsWith('<svg ')).toBe(true);
+      expect(markup.endsWith('</svg>')).toBe(true);
+      for (const pattern of forbiddenPatterns) {
+        expect(markup).not.toMatch(pattern);
+      }
+    }
+  });
 });
