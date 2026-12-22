@@ -104,6 +104,16 @@ REQUIRED_PB_IR_05_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
+ZERO_TRUST_MATRIX_MTLS_DRIFT = "ZERO_TRUST_MATRIX_MTLS_DRIFT"
+CHART_CLOUD_VALUES_REL_PATHS: tuple[str, ...] = (
+    "ops/multicloud/charts/arkhe-service/values-aws.yaml",
+    "ops/multicloud/charts/arkhe-service/values-azure.yaml",
+)
+_MARKDOWN_DECORATION_RE = re.compile(r"[*`]+")
+ZERO_TRUST_MATRIX_STALE_MTLS_RE = re.compile(
+    r"mtls[^\n]*n[ãa]o\s+implantad[ao][^\n]*chart",
+    flags=re.IGNORECASE,
+)
 
 REQUIRED_ZERO_TRUST_BOUNDARIES: tuple[str, ...] = (
     "Ingress Edge",
@@ -1459,6 +1469,40 @@ def audit_falco_and_prometheus_soc(
     return findings
 
 
+def _overlay_enforces_strict_mtls(values_path: Path) -> bool:
+    """Retorna True se o overlay Helm declarar `serviceMesh.enabled: true` e `mtlsMode: STRICT`."""
+    if not values_path.is_file():
+        return False
+    raw = values_path.read_text(encoding="utf-8")
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(raw)
+        except yaml.YAMLError:
+            return False
+        if not isinstance(doc, dict):
+            return False
+        sm = doc.get("serviceMesh")
+        if not isinstance(sm, dict):
+            return False
+        return sm.get("enabled") is True and str(sm.get("mtlsMode", "")).strip().upper() == "STRICT"
+
+    # Fallback sem PyYAML para auditorias somente Markdown/texto
+    sm_block = re.search(r"(?ms)^serviceMesh:\s*\n((?:[ \t]+[^\n]*\n?)*)", raw)
+    if not sm_block:
+        return False
+    body = sm_block.group(1)
+    has_enabled = re.search(r"^\s+enabled:\s*true\s*$", body, flags=re.MULTILINE | re.IGNORECASE)
+    has_strict = re.search(
+        r"^\s+mtlsMode:\s*[\"']?STRICT[\"']?\s*$", body, flags=re.MULTILINE | re.IGNORECASE
+    )
+    return bool(has_enabled and has_strict)
+
+
+def _cloud_overlays_enforce_strict_mtls(root: Path) -> bool:
+    """Retorna True quando ambos os overlays AWS e Azure habilitam mTLS STRICT."""
+    return all(_overlay_enforces_strict_mtls(root / rel) for rel in CHART_CLOUD_VALUES_REL_PATHS)
+
+
 def audit_zero_trust_matrix(root: Path, *, base: Path | None = None) -> list[Finding]:
     """Audita a matriz canônica Zero-Trust/PKI/KMS/PQC e o vínculo em docs/SECURITY-MODEL.md."""
     base_dir = root if base is None else base
@@ -1522,6 +1566,23 @@ def audit_zero_trust_matrix(root: Path, *, base: Path | None = None) -> list[Fin
                     (
                         "Matriz Zero-Trust/PKI/PQC deve referenciar `ops/runbooks/ir-playbooks.md` "
                         "(e não `ops/runbooks/slo-alerts.md`) para resposta a incidentes."
+                    ),
+                )
+            )
+
+        plain_content = _MARKDOWN_DECORATION_RE.sub("", content)
+        if _cloud_overlays_enforce_strict_mtls(root) and ZERO_TRUST_MATRIX_STALE_MTLS_RE.search(
+            plain_content
+        ):
+            findings.append(
+                Finding(
+                    ZERO_TRUST_MATRIX_MTLS_DRIFT,
+                    _rel(matrix_path, base_dir),
+                    (
+                        "Deriva detectada: `values-aws.yaml` e `values-azure.yaml` declaram "
+                        "`serviceMesh.enabled: true` e `mtlsMode: STRICT`, mas "
+                        "`docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md` ainda afirma que mTLS "
+                        "não foi implantado no chart `arkhe-service`."
                     ),
                 )
             )
