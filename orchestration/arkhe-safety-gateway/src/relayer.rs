@@ -196,9 +196,33 @@ impl PeerChannelPool {
     /// Informa se o circuit-breaker do peer está atualmente aberto.
     pub async fn is_circuit_open(&self, peer: &QuarantinePeerEndpoint) -> bool {
         let key = Self::peer_key(peer);
+        let now = Instant::now();
         let guard = self.circuits.read().await;
-        let _ = guard.get(&key).and_then(|st| st.open_until);
-        false
+        guard
+            .get(&key)
+            .and_then(|st| st.open_until)
+            .is_some_and(|until| now < until)
+    }
+
+    /// Registra uma chamada bem-sucedida ao peer, zerando falhas consecutivas e fechando o circuito.
+    pub async fn record_success(&self, peer: &QuarantinePeerEndpoint) {
+        let key = Self::peer_key(peer);
+        let mut guard = self.circuits.write().await;
+        let entry = guard.entry(key).or_default();
+        entry.consecutive_failures = 0;
+        entry.open_until = None;
+    }
+
+    /// Registra uma falha no peer e abre o circuit-breaker ao atingir `failure_threshold`.
+    pub async fn record_failure(&self, peer: &QuarantinePeerEndpoint) {
+        let key = Self::peer_key(peer);
+        let now = Instant::now();
+        let mut guard = self.circuits.write().await;
+        let entry = guard.entry(key).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= self.resilience.failure_threshold {
+            entry.open_until = Some(now + self.resilience.circuit_open_duration);
+        }
     }
 
     /// Retorna o número de falhas consecutivas registradas para o peer informado.
@@ -462,9 +486,9 @@ impl GatewayQuarantineRelayService {
     #[must_use]
     pub fn server_resilience_config() -> MtlsServerResilienceConfig {
         MtlsServerResilienceConfig {
-            concurrency_limit_per_connection: 0,
-            http2_keepalive_interval: Duration::ZERO,
-            http2_keepalive_timeout: Duration::ZERO,
+            concurrency_limit_per_connection: DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION,
+            http2_keepalive_interval: DEFAULT_GRPC_HTTP2_KEEPALIVE_INTERVAL,
+            http2_keepalive_timeout: DEFAULT_GRPC_HTTP2_KEEPALIVE_TIMEOUT,
         }
     }
 
@@ -477,9 +501,13 @@ impl GatewayQuarantineRelayService {
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), String> {
         let tls = mtls.server_tls_config();
+        let resilience = Self::server_resilience_config();
         let builder = tonic::transport::Server::builder()
             .tls_config(tls)
-            .map_err(|e| format!("FAIL_CLOSED: invalid gateway quarantine mTLS config: {e}"))?;
+            .map_err(|e| format!("FAIL_CLOSED: invalid gateway quarantine mTLS config: {e}"))?
+            .concurrency_limit_per_connection(resilience.concurrency_limit_per_connection)
+            .http2_keepalive_interval(Some(resilience.http2_keepalive_interval))
+            .http2_keepalive_timeout(Some(resilience.http2_keepalive_timeout));
         let listener = tokio::net::TcpListener::bind(listen_addr)
             .await
             .map_err(|e| {
@@ -981,31 +1009,89 @@ impl HeartbeatRelayer {
         order: NetworkQuarantineOrder,
         rpc_timeout: Duration,
     ) -> Result<QuarantineAck, String> {
+        if pool.is_circuit_open(&peer).await {
+            return Err(format!(
+                "FAIL_CLOSED: peer {} circuit breaker open",
+                peer.hub_id
+            ));
+        }
+
+        let resilience = pool.resilience_config();
+        let deadline = Instant::now() + rpc_timeout;
         let rpc_result = tokio::time::timeout(rpc_timeout, async {
-            let ch = pool.get_or_connect(&peer).await?;
-            let mut client = FederationQuarantineServiceClient::new(ch);
-            let mut req = tonic::Request::new(order);
-            req.set_timeout(rpc_timeout);
-            match client.propagate_quarantine(req).await {
-                Ok(resp) => Ok(resp.into_inner()),
-                Err(status) => {
-                    if Self::is_transport_error(&status) {
-                        pool.invalidate(&peer).await;
+            let mut last_err = String::new();
+            for attempt in 0..=resilience.max_retries {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let ch = match pool.get_or_connect(&peer).await {
+                    Ok(ch) => ch,
+                    Err(err) => {
+                        last_err = err;
+                        if attempt < resilience.max_retries {
+                            let backoff = resilience.retry_base_backoff.saturating_mul(
+                                1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX),
+                            );
+                            let remaining_after =
+                                deadline.saturating_duration_since(Instant::now());
+                            if remaining_after.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(backoff.min(remaining_after)).await;
+                            continue;
+                        }
+                        return Err(last_err);
                     }
-                    Err(format!(
-                        "peer {} propagate_quarantine failed: {status}",
-                        peer.hub_id
-                    ))
+                };
+                let mut client = FederationQuarantineServiceClient::new(ch);
+                let mut req = tonic::Request::new(order.clone());
+                req.set_timeout(remaining);
+                match client.propagate_quarantine(req).await {
+                    Ok(resp) => return Ok(resp.into_inner()),
+                    Err(status) => {
+                        let transient = Self::is_transport_error(&status);
+                        if transient {
+                            pool.invalidate(&peer).await;
+                        }
+                        last_err =
+                            format!("peer {} propagate_quarantine failed: {status}", peer.hub_id);
+                        if transient && attempt < resilience.max_retries {
+                            let backoff = resilience.retry_base_backoff.saturating_mul(
+                                1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX),
+                            );
+                            let remaining_after =
+                                deadline.saturating_duration_since(Instant::now());
+                            if remaining_after.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(backoff.min(remaining_after)).await;
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
                 }
             }
+            Err(if last_err.is_empty() {
+                format!(
+                    "peer {} propagate_quarantine timed out after {:?}",
+                    peer.hub_id, rpc_timeout
+                )
+            } else {
+                last_err
+            })
         })
         .await;
 
         let ack = match rpc_result {
             Ok(Ok(ack)) => ack,
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => {
+                pool.record_failure(&peer).await;
+                return Err(err);
+            }
             Err(_) => {
                 pool.invalidate(&peer).await;
+                pool.record_failure(&peer).await;
                 return Err(format!(
                     "peer {} propagate_quarantine timed out after {:?}",
                     peer.hub_id, rpc_timeout
@@ -1013,8 +1099,11 @@ impl HeartbeatRelayer {
             }
         };
 
-        verify_quarantine_ack(&ack, &peer.verifying_key)
-            .map_err(|err| format!("peer {} invalid QuarantineAck: {err}", peer.hub_id))?;
+        if let Err(err) = verify_quarantine_ack(&ack, &peer.verifying_key) {
+            pool.record_failure(&peer).await;
+            return Err(format!("peer {} invalid QuarantineAck: {err}", peer.hub_id));
+        }
+        pool.record_success(&peer).await;
         Ok(ack)
     }
 
@@ -1648,12 +1737,7 @@ mod tests {
                     }
                     if self
                         .remaining_failures
-                        .compare_exchange(
-                            current,
-                            current - 1,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        )
+                        .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
                         return Err(Status::unavailable("transient peer overload"));

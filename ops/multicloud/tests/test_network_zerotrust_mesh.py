@@ -966,7 +966,7 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
         )
         overlay_expr = dynamic_entries[0]
         self.assertIn(
-            'arkhe.io/environment',
+            "arkhe.io/environment",
             overlay_expr,
             "data-plane.yaml deve inspecionar o label arkhe.io/environment em valueFiles.",
         )
@@ -996,7 +996,9 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
         caddy = caddy_raw.decode("utf-8")
         self.assertRegex(
             caddy,
-            re.compile(r"tls\s+\{\$ARKHE_TLS_EMAIL\}\s*\{[^}]*protocols\s+tls1\.3[^}]*\}", re.DOTALL),
+            re.compile(
+                r"tls\s+\{\$ARKHE_TLS_EMAIL\}\s*\{[^}]*protocols\s+tls1\.3[^}]*\}", re.DOTALL
+            ),
             "ops/enterprise/Caddyfile deve restringir tls {$ARKHE_TLS_EMAIL} a protocols tls1.3.",
         )
         self.assertIn(
