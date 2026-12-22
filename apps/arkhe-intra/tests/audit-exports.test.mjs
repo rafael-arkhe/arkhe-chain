@@ -518,11 +518,18 @@ test('offline_verifier_returns_inconclusive_for_unsigned_or_untrusted_audit_bund
   assert.equal(revokedKeyResult.verdict, 'INCONCLUSIVE');
   assert.equal(revokedKeyResult.details[0]?.keyStatus, 'revoked');
 
-  // Offline UI guidance explains Ed25519 signature and independent trust.json for INCONCLUSIVE
+  // Offline UI delegates parsing and verdict status to pure helpers, guards #download, and provides #clear-trust
   const offlineAppSrc = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8');
-  assert.ok(offlineAppSrc.includes('INCONCLUSIVE'));
-  assert.ok(offlineAppSrc.includes('Ed25519'));
-  assert.ok(offlineAppSrc.includes('trust.json'));
+  const offlineHtmlSrc = readFileSync(resolve(cwd, 'public/offline/index.html'), 'utf8');
+  const offlineCssSrc = readFileSync(resolve(cwd, 'public/offline/style.css'), 'utf8');
+  assert.ok(offlineAppSrc.includes('parseOfflineJsonFile('), 'app.mjs must delegate JSON parsing to parseOfflineJsonFile');
+  assert.equal(offlineAppSrc.includes('JSON.parse('), false, 'app.mjs must not keep inline JSON.parse calls');
+  assert.ok(offlineAppSrc.includes('describeOfflineVerdictStatus('), 'app.mjs must delegate verdict status/guidance to describeOfflineVerdictStatus');
+  assert.match(offlineAppSrc, /#download['"]\)\.onclick[\s\S]*?if\s*\(!result\)\s*return;/, 'app.mjs must guard #download with if (!result) return;');
+  assert.ok(offlineAppSrc.includes('#clear-trust'), 'app.mjs must wire #clear-trust to clear optional #trust file');
+  assert.ok(offlineAppSrc.includes("trustInput.value = ''"), 'app.mjs must clear #trust input value on #clear-trust click');
+  assert.match(offlineHtmlSrc, /<button[^>]*id="clear-trust"[^>]*hidden[^>]*>Remover raiz<\/button>/, 'index.html must include hidden #clear-trust button "Remover raiz"');
+  assert.ok(offlineCssSrc.includes('button[hidden]{display:none}'), 'style.css must keep hidden buttons unrendered');
 
   // Contract tests for parseOfflineJsonFile (missing, empty, oversized, invalid JSON per label, valid)
   const makeMockFile = (content, sizeOverride) => ({
