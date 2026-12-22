@@ -5,8 +5,21 @@
 //! Mantém `#![deny(unsafe_code)]` e garante semântica fail-closed quando o backlog
 //! de replicação excede o limite configurado ou quando o worker de checkpoint falha.
 
+use crate::authorized_action_executor::{
+    write_exact_at, JOURNAL_ENTRY_BYTES, JOURNAL_HEADER_BYTES,
+};
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Intervalo máximo de coalescência em lote do worker de checkpoint em disco.
+const CHECKPOINT_COALESCE_INTERVAL: Duration = Duration::from_millis(10);
+/// Limiar padrão de entradas acumuladas para acordar antecipadamente o worker de checkpoint.
+const DEFAULT_CHECKPOINT_NOTIFY_THRESHOLD: usize = 1_024;
 
 /// Variável de ambiente opcional para configurar um diretório SHM/tmpfs ou DAX dedicado.
 pub const JOURNAL_SHM_DIR_ENV: &str = "ARKHE_JOURNAL_SHM_DIR";
@@ -117,6 +130,10 @@ pub trait JournalSink: Send + Sync {
 
     /// Interrompe o sink em modo abort sem aguardar drenagem de checkpoint pendente.
     fn abort(&self);
+
+    /// Pausa ou retoma o worker de checkpoint em testes determinísticos.
+    #[cfg(test)]
+    fn set_checkpoint_paused_for_test(&self, _paused: bool) {}
 }
 
 /// Deriva deterministicamente o caminho do arquivo SHM/DAX correspondente a `disk_path`.
@@ -140,6 +157,671 @@ pub fn shm_journal_path_for_disk(disk_path: &Path, shm_dir_override: Option<&Pat
     }
 
     PathBuf::from(format!("{}.rt-shm", disk_path.display()))
+}
+
+type OpReply = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
+
+enum CheckpointOp {
+    Expand {
+        new_len: u64,
+        header: Vec<u8>,
+        reply: OpReply,
+    },
+    Flush {
+        reply: OpReply,
+    },
+    Shutdown {
+        flush: bool,
+    },
+}
+
+struct PendingDiskWrites {
+    buf: Vec<u8>,
+    segments: VecDeque<(u64, usize, usize)>,
+    control_ops: VecDeque<CheckpointOp>,
+}
+
+impl PendingDiskWrites {
+    fn with_capacity(buf_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(buf_bytes),
+            segments: VecDeque::with_capacity(16),
+            control_ops: VecDeque::with_capacity(8),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.control_ops.is_empty()
+    }
+
+    fn push_write(&mut self, offset: u64, data: &[u8], entry_count: usize) {
+        self.buf.extend_from_slice(data);
+        if let Some((last_off, last_len, last_entries)) = self.segments.back_mut() {
+            if last_off.saturating_add(*last_len as u64) == offset {
+                *last_len = last_len.saturating_add(data.len());
+                *last_entries = last_entries.saturating_add(entry_count);
+                return;
+            }
+        }
+        self.segments.push_back((offset, data.len(), entry_count));
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.segments.clear();
+        self.control_ops.clear();
+    }
+}
+
+struct CheckpointSharedState {
+    queue: Mutex<PendingDiskWrites>,
+    queue_cv: Condvar,
+    pending_entries: AtomicUsize,
+    urgent_ops: AtomicUsize,
+    notify_threshold: usize,
+    healthy: AtomicBool,
+    aborted: AtomicBool,
+    last_error: RwLock<Option<String>>,
+    telemetry: Arc<JournalSinkTelemetry>,
+    #[cfg(test)]
+    pause_gate: (Mutex<bool>, Condvar),
+}
+
+impl CheckpointSharedState {
+    fn record_error(&self, err: &str) {
+        self.healthy.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.last_error.write() {
+            if guard.is_none() {
+                *guard = Some(err.to_owned());
+            }
+        }
+    }
+
+    fn current_error(&self) -> Option<String> {
+        self.last_error.read().ok().and_then(|g| g.clone())
+    }
+}
+
+fn reply_op(reply: &OpReply, result: Result<(), String>) {
+    if let Ok(mut guard) = reply.0.lock() {
+        *guard = Some(result);
+        reply.1.notify_all();
+    }
+}
+
+fn wait_op_reply(reply: &OpReply) -> Result<(), String> {
+    let mut guard = reply
+        .0
+        .lock()
+        .map_err(|_| "lock de resposta do checkpoint em disco envenenado".to_owned())?;
+    while guard.is_none() {
+        guard = reply
+            .1
+            .wait(guard)
+            .map_err(|_| "condvar de resposta do checkpoint em disco envenenada".to_owned())?;
+    }
+    guard
+        .take()
+        .unwrap_or_else(|| Err("resposta ausente do worker de checkpoint em disco".into()))
+}
+
+fn open_fresh_shm_file(
+    shm_path: &Path,
+    total_bytes: u64,
+    encoded_header: &[u8],
+) -> Result<File, String> {
+    if let Some(parent) = shm_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("falha ao criar diretório SHM {}: {e}", parent.display()))?;
+        }
+    }
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true).write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let file = open_opts.open(shm_path).map_err(|e| {
+        format!(
+            "falha ao abrir journal RT em SHM {}: {e}",
+            shm_path.display()
+        )
+    })?;
+    file.set_len(total_bytes)
+        .map_err(|e| format!("falha ao pré-alocar journal RT em SHM: {e}"))?;
+    // Pré-falha páginas físicas de 4 KiB no tmpfs/SHM durante a abertura (cold path)
+    // para eliminar minor page faults e jitter de alocação de página no hot path RT.
+    let prefault_limit = total_bytes.min(8 * 1024 * 1024);
+    let zero_chunk = [0u8; 64 * 1024];
+    let mut offset = 0u64;
+    while offset < prefault_limit {
+        let len = ((prefault_limit - offset) as usize).min(zero_chunk.len());
+        write_exact_at(&file, &zero_chunk[..len], offset)
+            .map_err(|e| format!("falha ao pré-falhar páginas do journal RT em SHM: {e}"))?;
+        offset += len as u64;
+    }
+    write_exact_at(&file, encoded_header, 0)
+        .map_err(|e| format!("falha ao gravar cabeçalho do journal RT em SHM: {e}"))?;
+    Ok(file)
+}
+
+fn run_checkpoint_worker(disk_file: File, shared: Arc<CheckpointSharedState>) {
+    let mut local_batch = PendingDiskWrites::with_capacity(JOURNAL_ENTRY_BYTES * 2_048);
+    loop {
+        #[cfg(test)]
+        {
+            if let Ok(mut paused) = shared.pause_gate.0.lock() {
+                while *paused {
+                    if shared.aborted.load(Ordering::Acquire) {
+                        break;
+                    }
+                    paused = match shared.pause_gate.1.wait(paused) {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                }
+            }
+        }
+
+        local_batch.clear();
+        {
+            let mut guard = match shared.queue.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    shared.record_error("fila do worker de checkpoint em disco envenenada");
+                    return;
+                }
+            };
+            loop {
+                let has_urgent = shared.urgent_ops.load(Ordering::Acquire) > 0;
+                let pending = shared.pending_entries.load(Ordering::Acquire);
+                if has_urgent || pending >= shared.notify_threshold {
+                    break;
+                }
+                if guard.is_empty() {
+                    guard = match shared.queue_cv.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => {
+                            shared.record_error(
+                                "condvar do worker de checkpoint em disco envenenada",
+                            );
+                            return;
+                        }
+                    };
+                } else {
+                    let (next_guard, timeout) = match shared
+                        .queue_cv
+                        .wait_timeout(guard, CHECKPOINT_COALESCE_INTERVAL)
+                    {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            shared.record_error(
+                                "condvar do worker de checkpoint em disco envenenada",
+                            );
+                            return;
+                        }
+                    };
+                    guard = next_guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+            }
+            std::mem::swap(&mut *guard, &mut local_batch);
+        }
+
+        let mut pending_written_entries = 0usize;
+        let mut wrote_any = false;
+        let mut should_exit = false;
+
+        // 1. Grava todos os segmentos contíguos pendentes em disco antes de ops de controle.
+        if shared.healthy.load(Ordering::Acquire) && !local_batch.segments.is_empty() {
+            let mut cursor = 0usize;
+            while let Some((offset, len, entry_count)) = local_batch.segments.pop_front() {
+                let slice = &local_batch.buf[cursor..cursor + len];
+                cursor += len;
+                if let Err(e) = write_exact_at(&disk_file, slice, offset) {
+                    let msg = format!(
+                        "falha ao replicar lote coalescido no journal em disco (offset {offset}): {e}"
+                    );
+                    shared.record_error(&msg);
+                    break;
+                }
+                pending_written_entries = pending_written_entries.saturating_add(entry_count);
+                wrote_any = true;
+            }
+        }
+
+        let flush_pending_writes = |disk_file: &File,
+                                    shared: &CheckpointSharedState,
+                                    wrote_any: &mut bool,
+                                    pending_written_entries: &mut usize,
+                                    forced: bool|
+         -> Result<(), String> {
+            if !*wrote_any && !forced {
+                return Ok(());
+            }
+            disk_file.sync_data().map_err(|e| {
+                let msg = format!("falha no fdatasync em lote do checkpoint em disco: {e}");
+                shared.record_error(&msg);
+                msg
+            })?;
+            shared
+                .telemetry
+                .steady_state_sync_data_calls
+                .fetch_add(1, Ordering::Relaxed);
+            if forced {
+                shared
+                    .telemetry
+                    .forced_sync_data_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if *pending_written_entries > 0 {
+                shared
+                    .pending_entries
+                    .fetch_sub(*pending_written_entries, Ordering::AcqRel);
+                *pending_written_entries = 0;
+            }
+            *wrote_any = false;
+            Ok(())
+        };
+
+        while let Some(op) = local_batch.control_ops.pop_front() {
+            match op {
+                CheckpointOp::Expand {
+                    new_len,
+                    header,
+                    reply,
+                } => {
+                    shared.urgent_ops.fetch_sub(1, Ordering::AcqRel);
+                    if !shared.healthy.load(Ordering::Acquire) {
+                        let err = shared
+                            .current_error()
+                            .unwrap_or_else(|| "worker de checkpoint em disco indisponível".into());
+                        reply_op(&reply, Err(err));
+                        continue;
+                    }
+                    let res = (|| -> Result<(), String> {
+                        flush_pending_writes(
+                            &disk_file,
+                            &shared,
+                            &mut wrote_any,
+                            &mut pending_written_entries,
+                            false,
+                        )?;
+                        disk_file.set_len(new_len).map_err(|e| {
+                            let msg = format!("falha ao expandir journal mmap em disco: {e}");
+                            shared.record_error(&msg);
+                            msg
+                        })?;
+                        disk_file.sync_all().map_err(|e| {
+                            let msg = format!(
+                                "falha no fsync de expansão de tamanho do journal mmap: {e}"
+                            );
+                            shared.record_error(&msg);
+                            msg
+                        })?;
+                        shared
+                            .telemetry
+                            .expansion_sync_all_barriers
+                            .fetch_add(1, Ordering::Relaxed);
+                        write_exact_at(&disk_file, &header, 0).map_err(|e| {
+                            let msg = format!("falha ao atualizar cabeçalho do journal mmap: {e}");
+                            shared.record_error(&msg);
+                            msg
+                        })?;
+                        disk_file.sync_all().map_err(|e| {
+                            let msg = format!(
+                                "falha no fsync de cabeçalho após expansão do journal mmap: {e}"
+                            );
+                            shared.record_error(&msg);
+                            msg
+                        })?;
+                        shared
+                            .telemetry
+                            .expansion_sync_all_barriers
+                            .fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })();
+                    reply_op(&reply, res);
+                }
+                CheckpointOp::Flush { reply } => {
+                    shared.urgent_ops.fetch_sub(1, Ordering::AcqRel);
+                    if !shared.healthy.load(Ordering::Acquire) {
+                        let err = shared
+                            .current_error()
+                            .unwrap_or_else(|| "worker de checkpoint em disco indisponível".into());
+                        reply_op(&reply, Err(err));
+                        continue;
+                    }
+                    let res = flush_pending_writes(
+                        &disk_file,
+                        &shared,
+                        &mut wrote_any,
+                        &mut pending_written_entries,
+                        true,
+                    );
+                    reply_op(&reply, res);
+                }
+                CheckpointOp::Shutdown { flush } => {
+                    shared.urgent_ops.fetch_sub(1, Ordering::AcqRel);
+                    if flush && shared.healthy.load(Ordering::Acquire) {
+                        let _ = flush_pending_writes(
+                            &disk_file,
+                            &shared,
+                            &mut wrote_any,
+                            &mut pending_written_entries,
+                            false,
+                        );
+                    }
+                    should_exit = true;
+                    break;
+                }
+            }
+        }
+
+        if !should_exit && wrote_any && shared.healthy.load(Ordering::Acquire) {
+            let _ = flush_pending_writes(
+                &disk_file,
+                &shared,
+                &mut wrote_any,
+                &mut pending_written_entries,
+                false,
+            );
+        }
+
+        if should_exit {
+            while let Some(remaining) = local_batch.control_ops.pop_front() {
+                match remaining {
+                    CheckpointOp::Expand { reply, .. } | CheckpointOp::Flush { reply } => {
+                        reply_op(
+                            &reply,
+                            Err(shared
+                                .current_error()
+                                .unwrap_or_else(|| "worker de checkpoint encerrado".into())),
+                        );
+                    }
+                    CheckpointOp::Shutdown { .. } => {}
+                }
+            }
+            return;
+        }
+    }
+}
+
+/// Implementação concreta de [`JournalSink`]: escrita síncrona em SHM/tmpfs (ou DAX)
+/// no hot path de 1 kHz e replicação assíncrona em lote para o journal em disco via
+/// thread dedicada `arkhe-journal-ckpt`.
+pub struct ShmDiskCheckpointSink {
+    shm_path: PathBuf,
+    shm_file: File,
+    max_pending_entries: usize,
+    shared: Arc<CheckpointSharedState>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ShmDiskCheckpointSink {
+    /// Inicializa o arquivo SHM persistente e inicia a thread dedicada de checkpoint em disco,
+    /// assumindo posse exclusiva do descritor `disk_file` (já bloqueado via `try_lock`).
+    pub fn start(
+        disk_file: File,
+        disk_path: &Path,
+        capacity_entries: u64,
+        encoded_header: &[u8],
+        config: &JournalSinkConfig,
+        telemetry: Arc<JournalSinkTelemetry>,
+    ) -> Result<Self, String> {
+        let shm_path = shm_journal_path_for_disk(disk_path, config.shm_dir.as_deref());
+        let total_bytes =
+            (JOURNAL_HEADER_BYTES as u64) + capacity_entries * (JOURNAL_ENTRY_BYTES as u64);
+        let shm_file = open_fresh_shm_file(&shm_path, total_bytes, encoded_header)?;
+
+        let max_pending_entries = config.max_pending_entries.max(1);
+        let notify_threshold = DEFAULT_CHECKPOINT_NOTIFY_THRESHOLD
+            .min(max_pending_entries / 2)
+            .max(1);
+
+        let shared = Arc::new(CheckpointSharedState {
+            queue: Mutex::new(PendingDiskWrites::with_capacity(
+                JOURNAL_ENTRY_BYTES * 2_048,
+            )),
+            queue_cv: Condvar::new(),
+            pending_entries: AtomicUsize::new(0),
+            urgent_ops: AtomicUsize::new(0),
+            notify_threshold,
+            healthy: AtomicBool::new(true),
+            aborted: AtomicBool::new(false),
+            last_error: RwLock::new(None),
+            telemetry,
+            #[cfg(test)]
+            pause_gate: (Mutex::new(false), Condvar::new()),
+        });
+
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("arkhe-journal-ckpt".to_owned())
+            .spawn(move || run_checkpoint_worker(disk_file, worker_shared))
+            .map_err(|e| format!("falha ao iniciar thread de checkpoint em disco: {e}"))?;
+
+        Ok(Self {
+            shm_path,
+            shm_file,
+            max_pending_entries,
+            shared,
+            worker: Mutex::new(Some(worker)),
+        })
+    }
+
+    /// Retorna o caminho do arquivo SHM/DAX ativo no hot path.
+    pub fn shm_path(&self) -> &Path {
+        &self.shm_path
+    }
+}
+
+impl JournalSink for ShmDiskCheckpointSink {
+    fn write_rt_batch(
+        &self,
+        start_sequence: u64,
+        encoded_batch: &[u8],
+        entry_count: usize,
+        _requires_sync: bool,
+    ) -> Result<(), String> {
+        self.health_check()?;
+        if entry_count == 0 {
+            return Ok(());
+        }
+        let expected_bytes = entry_count.saturating_mul(JOURNAL_ENTRY_BYTES);
+        if encoded_batch.len() != expected_bytes {
+            let msg = format!(
+                "tamanho inválido de lote RT: esperado {expected_bytes} bytes para {entry_count} entradas, obtido {}",
+                encoded_batch.len()
+            );
+            self.shared.record_error(&msg);
+            return Err(msg);
+        }
+
+        // Reserva atômica do orçamento de backlog (fail-closed se exceder o limite configurado).
+        let prev_pending = self
+            .shared
+            .pending_entries
+            .fetch_add(entry_count, Ordering::AcqRel);
+        let new_pending = prev_pending.saturating_add(entry_count);
+        if new_pending > self.max_pending_entries {
+            self.shared
+                .pending_entries
+                .fetch_sub(entry_count, Ordering::AcqRel);
+            let msg = format!(
+                "{CHECKPOINT_QUEUE_OVERFLOW_ERROR} ({new_pending} > {})",
+                self.max_pending_entries
+            );
+            self.shared.record_error(&msg);
+            return Err(msg);
+        }
+
+        let start_offset =
+            (JOURNAL_HEADER_BYTES as u64) + start_sequence * (JOURNAL_ENTRY_BYTES as u64);
+        if let Err(e) = write_exact_at(&self.shm_file, encoded_batch, start_offset) {
+            self.shared
+                .pending_entries
+                .fetch_sub(entry_count, Ordering::AcqRel);
+            let msg = format!("falha ao gravar lote RT no SHM (entrada {start_sequence}): {e}");
+            self.shared.record_error(&msg);
+            return Err(msg);
+        }
+        self.shared
+            .telemetry
+            .rt_shm_writes
+            .fetch_add(entry_count as u64, Ordering::Relaxed);
+
+        let mut queue = self.shared.queue.lock().map_err(|_| {
+            self.shared
+                .pending_entries
+                .fetch_sub(entry_count, Ordering::AcqRel);
+            let msg = "lock da fila de checkpoint em disco envenenado".to_owned();
+            self.shared.record_error(&msg);
+            msg
+        })?;
+        let was_empty = queue.is_empty();
+        queue.push_write(start_offset, encoded_batch, entry_count);
+        drop(queue);
+        if was_empty || new_pending >= self.shared.notify_threshold {
+            self.shared.queue_cv.notify_one();
+        }
+        Ok(())
+    }
+
+    fn expand_capacity(
+        &self,
+        new_capacity_entries: u64,
+        encoded_header: &[u8],
+    ) -> Result<(), String> {
+        self.health_check()?;
+        let new_len =
+            (JOURNAL_HEADER_BYTES as u64) + new_capacity_entries * (JOURNAL_ENTRY_BYTES as u64);
+
+        let reply: OpReply = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let mut queue = self.shared.queue.lock().map_err(|_| {
+                let msg = "lock da fila de checkpoint em disco envenenado".to_owned();
+                self.shared.record_error(&msg);
+                msg
+            })?;
+            self.shared.urgent_ops.fetch_add(1, Ordering::AcqRel);
+            queue.control_ops.push_back(CheckpointOp::Expand {
+                new_len,
+                header: encoded_header.to_vec(),
+                reply: Arc::clone(&reply),
+            });
+        }
+        self.shared.queue_cv.notify_one();
+        wait_op_reply(&reply)?;
+
+        self.shm_file.set_len(new_len).map_err(|e| {
+            let msg = format!("falha ao expandir journal RT em SHM: {e}");
+            self.shared.record_error(&msg);
+            msg
+        })?;
+        write_exact_at(&self.shm_file, encoded_header, 0).map_err(|e| {
+            let msg = format!("falha ao atualizar cabeçalho do journal RT em SHM: {e}");
+            self.shared.record_error(&msg);
+            msg
+        })?;
+        Ok(())
+    }
+
+    fn flush_disk_checkpoint(&self) -> Result<(), String> {
+        self.health_check()?;
+        let reply: OpReply = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let mut queue = self.shared.queue.lock().map_err(|_| {
+                let msg = "lock da fila de checkpoint em disco envenenado".to_owned();
+                self.shared.record_error(&msg);
+                msg
+            })?;
+            self.shared.urgent_ops.fetch_add(1, Ordering::AcqRel);
+            queue.control_ops.push_back(CheckpointOp::Flush {
+                reply: Arc::clone(&reply),
+            });
+        }
+        self.shared.queue_cv.notify_one();
+        wait_op_reply(&reply)
+    }
+
+    fn health_check(&self) -> Result<(), String> {
+        if !self.shared.healthy.load(Ordering::Acquire) {
+            return Err(self
+                .shared
+                .current_error()
+                .unwrap_or_else(|| "sink de checkpoint em disco indisponível".into()));
+        }
+        Ok(())
+    }
+
+    fn pending_checkpoint_entries(&self) -> usize {
+        self.shared.pending_entries.load(Ordering::Acquire)
+    }
+
+    fn abort(&self) {
+        self.shared.aborted.store(true, Ordering::Release);
+        self.shared.healthy.store(false, Ordering::Release);
+        #[cfg(test)]
+        {
+            if let Ok(mut paused) = self.shared.pause_gate.0.lock() {
+                *paused = false;
+                self.shared.pause_gate.1.notify_all();
+            }
+        }
+        if let Ok(mut queue) = self.shared.queue.lock() {
+            self.shared.urgent_ops.fetch_add(1, Ordering::AcqRel);
+            queue
+                .control_ops
+                .push_back(CheckpointOp::Shutdown { flush: false });
+        }
+        self.shared.queue_cv.notify_one();
+    }
+
+    #[cfg(test)]
+    fn set_checkpoint_paused_for_test(&self, paused: bool) {
+        if let Ok(mut guard) = self.shared.pause_gate.0.lock() {
+            *guard = paused;
+            if !paused {
+                self.shared.pause_gate.1.notify_all();
+            }
+        }
+    }
+}
+
+impl Drop for ShmDiskCheckpointSink {
+    fn drop(&mut self) {
+        let should_flush = self.shared.healthy.load(Ordering::Acquire)
+            && !self.shared.aborted.load(Ordering::Acquire);
+        #[cfg(test)]
+        {
+            if let Ok(mut paused) = self.shared.pause_gate.0.lock() {
+                *paused = false;
+                self.shared.pause_gate.1.notify_all();
+            }
+        }
+        if let Ok(mut queue) = self.shared.queue.lock() {
+            self.shared.urgent_ops.fetch_add(1, Ordering::AcqRel);
+            queue.control_ops.push_back(CheckpointOp::Shutdown {
+                flush: should_flush,
+            });
+        }
+        self.shared.queue_cv.notify_one();
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
+        // Somente remove o arquivo SHM se todos os lotes foram checkpointados com sucesso no disco.
+        // Em abort/crash, o arquivo SHM permanece disponível para reidratação na próxima abertura.
+        if should_flush && self.shared.healthy.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(&self.shm_path);
+        }
+    }
 }
 
 #[cfg(test)]
