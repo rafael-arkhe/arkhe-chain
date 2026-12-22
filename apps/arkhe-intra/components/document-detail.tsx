@@ -31,60 +31,9 @@ import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/li
 import { stateNames } from '@/lib/types';
 import { PageTitle, Badge, Digest, Notice, LoadingCards } from './ui';
 import { RevisionComparator } from './revision-comparator';
+import { JsonReceiptFileInput } from './json-receipt-file-input';
 
 type DecisionTab = 'approve' | 'request_changes';
-
-export const MAX_RECEIPT_JSON_BYTES = 256 * 1024;
-
-export type ReceiptJsonValidationErrorCode = 'missing' | 'oversized' | 'invalid_json';
-
-export type ReceiptJsonValidationResult =
-  | { ok: true; payload: Record<string, unknown> }
-  | { ok: false; code: ReceiptJsonValidationErrorCode; error: string };
-
-export interface ReceiptJsonFileLike {
-  readonly size: number;
-  text(): Promise<string>;
-}
-
-export async function parseReceiptJsonFile(
-  file: ReceiptJsonFileLike | null | undefined,
-  maxBytes: number = MAX_RECEIPT_JSON_BYTES,
-): Promise<ReceiptJsonValidationResult> {
-  if (!file) {
-    return {
-      ok: false,
-      code: 'missing',
-      error: 'Selecione um arquivo JSON de recibo para reconciliar.',
-    };
-  }
-  if (file.size > maxBytes) {
-    return {
-      ok: false,
-      code: 'oversized',
-      error: 'O arquivo de recibo excede o limite máximo de 256 KiB.',
-    };
-  }
-  const raw = await file.text();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return {
-      ok: false,
-      code: 'invalid_json',
-      error: 'O arquivo selecionado não contém um JSON válido de recibo.',
-    };
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return {
-      ok: false,
-      code: 'invalid_json',
-      error: 'O arquivo selecionado não contém um JSON válido de recibo.',
-    };
-  }
-  return { ok: true, payload: parsed as Record<string, unknown> };
-}
 
 export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: boolean }) {
   const client = useQueryClient();
@@ -812,43 +761,20 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
           ) : null}
 
           {d.state === 'anchoring' && u?.role === 'owner' ? (
-            <form
-              className="panel"
-              aria-busy={busy}
-              onSubmit={event => {
-                event.preventDefault();
-                const form = event.currentTarget;
-                const fileInput = form.elements.namedItem('receipt') as HTMLInputElement | null;
-                const file = fileInput?.files?.[0] ?? (new FormData(form).get('receipt') as File | null);
-                void operation(async () => {
-                  try {
-                    const validation = await parseReceiptJsonFile(file);
-                    if (!validation.ok) {
-                      throw new Error(validation.error);
-                    }
-                    await api(`documents/${id}/reconcile`, validation.payload);
-                    setSuccess('Recibo reconciliado. Documento publicado.');
-                  } finally {
-                    if (fileInput) {
-                      fileInput.value = '';
-                    }
-                  }
-                });
-              }}
-            >
-              <h2>Reconciliar ancoragem</h2>
-              <p>
-                A tentativa anterior pode ter sido recebida. Importe o recibo completo; uma nova escrita não será
-                repetida automaticamente.
-              </p>
-              <label>
-                Recibo Rekor JSON
-                <input type="file" accept=".json" name="receipt" required disabled={busy} />
-              </label>
-              <button className="button full" disabled={busy}>
-                {busy ? 'Validando recibo...' : 'Validar recibo'}
-              </button>
-            </form>
+            <JsonReceiptFileInput
+              title="Reconciliar ancoragem"
+              description="A tentativa anterior pode ter sido recebida. Importe o recibo completo; uma nova escrita não será repetida automaticamente."
+              label="Recibo Rekor JSON"
+              submitLabel="Validar recibo"
+              busyLabel="Validando recibo..."
+              busy={busy}
+              onSubmitReceipt={receiptPayload =>
+                operation(async () => {
+                  await api(`documents/${id}/reconcile`, receiptPayload);
+                  setSuccess('Recibo reconciliado. Documento publicado.');
+                })
+              }
+            />
           ) : null}
 
           {entry ? (
