@@ -17,12 +17,14 @@ MULTICLOUD_WORKFLOW = ROOT / ".github/workflows/multicloud-validate.yml"
 ENVOY_CONFIG = ROOT / "ops/otel/envoy.yaml"
 ENVOY_MTLS_CONFIG = ROOT / "ops/otel/envoy-mtls.yaml"
 GLOBAL_LB_TF = ROOT / "ops/multicloud/infra/modules/global-lb/main.tf"
-ROUTING_ENV_TF = ROOT / "ops/multicloud/infra/environments/routing/main.tf"
-INFRACOST_CONFIG = ROOT / "ops/multicloud/infra/infracost.yml"
-INFRA_ENVIRONMENTS_DIR = ROOT / "ops/multicloud/infra/environments"
 AWS_EKS_TF = ROOT / "ops/multicloud/infra/modules/aws-eks/main.tf"
 AZURE_AKS_TF = ROOT / "ops/multicloud/infra/modules/azure-aks/main.tf"
 EVIDENCE_STORAGE_TF = ROOT / "ops/multicloud/infra/modules/evidence-storage/main.tf"
+DEV_ENV_TF = ROOT / "ops/multicloud/infra/environments/dev/main.tf"
+ROUTING_ENV_TF = ROOT / "ops/multicloud/infra/environments/routing/main.tf"
+INFRACOST_CONFIG = ROOT / "ops/multicloud/infra/infracost.yml"
+INFRA_ENVIRONMENTS_DIR = ROOT / "ops/multicloud/infra/environments"
+INFRACOST_USAGE = ROOT / "ops/multicloud/infra/infracost-usage.yml"
 MULTICLOUD_ARCH_DOC = ROOT / "ops/multicloud/docs/ARCHITECTURE.md"
 CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
 CONSISTENT_HASH_SCRIPT = ROOT / "ops/multicloud/scripts/consistent_hash.py"
@@ -83,6 +85,8 @@ INFRACOST_BUDGET_SCHEMA = {
                     "name": {"type": "string", "minLength": 1},
                     "path": {"type": "string", "pattern": r"^environments/[a-z0-9-]+$"},
                     "terraform_workspace": {"type": "string", "minLength": 1},
+                    "usage_file": {"type": "string", "minLength": 1},
+                    "terraform_vars": {"type": "object", "minProperties": 1},
                     "finops": {
                         "type": "object",
                         "required": [
@@ -1228,6 +1232,223 @@ class InfraManifestTests(unittest.TestCase):
             "test_infracost_config_covers_dev_and_routing",
             multicloud_wf,
             "multicloud-validate.yml deve executar test_infracost_config_covers_dev_and_routing",
+        )
+
+    def test_multicloud_finops_infracost_and_budget_contracts(self):
+        # 1. Manifestos Infracost presentes, sem CRLF e com esquema determinístico
+        for path in (INFRACOST_CONFIG, INFRACOST_USAGE):
+            self.assertTrue(
+                path.is_file(),
+                f"Manifesto FinOps/Infracost ausente: {path.relative_to(ROOT)}",
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Manifesto FinOps/Infracost contém CRLF: {path.relative_to(ROOT)}",
+            )
+
+        infracost_cfg = yaml.safe_load(INFRACOST_CONFIG.read_text(encoding="utf-8"))
+        self.assertIsInstance(infracost_cfg, dict)
+        self.assertEqual(str(infracost_cfg.get("version")), "0.1")
+
+        projects = infracost_cfg.get("projects")
+        self.assertIsInstance(projects, list)
+        projects_by_path = {
+            str(project.get("path", "")): project
+            for project in projects
+            if isinstance(project, dict)
+        }
+        for expected_path in ("environments/dev", "environments/routing"):
+            self.assertIn(
+                expected_path,
+                projects_by_path,
+                f"ops/multicloud/infra/infracost.yml deve declarar projeto {expected_path}",
+            )
+            project = projects_by_path[expected_path]
+            self.assertEqual(
+                project.get("usage_file"),
+                "infracost-usage.yml",
+                f"Projeto {expected_path} em infracost.yml deve referenciar infracost-usage.yml",
+            )
+            tf_vars = project.get("terraform_vars")
+            self.assertIsInstance(
+                tf_vars,
+                dict,
+                f"Projeto {expected_path} em infracost.yml deve fornecer terraform_vars determinísticas",
+            )
+            self.assertGreater(len(tf_vars), 0)
+
+        usage_cfg = yaml.safe_load(INFRACOST_USAGE.read_text(encoding="utf-8"))
+        self.assertIsInstance(usage_cfg, dict)
+        self.assertEqual(str(usage_cfg.get("version")), "0.1")
+        resource_usage = usage_cfg.get("resource_usage")
+        self.assertIsInstance(resource_usage, dict)
+        self.assertGreater(
+            len(resource_usage),
+            0,
+            "ops/multicloud/infra/infracost-usage.yml deve declarar resource_usage base",
+        )
+
+        # 2. Contrato de variáveis, validação fail-closed e output finops_budget nos 4 módulos IaC
+        modules = {
+            "aws-eks": AWS_EKS_TF,
+            "azure-aks": AZURE_AKS_TF,
+            "evidence-storage": EVIDENCE_STORAGE_TF,
+            "global-lb": GLOBAL_LB_TF,
+        }
+        required_vars = (
+            "environment",
+            "cost_center",
+            "monthly_budget_usd",
+            "budget_alert_thresholds_pct",
+            "cost_tags",
+        )
+        module_texts: dict[str, str] = {}
+        for mod_name, tf_path in modules.items():
+            with self.subTest(module=mod_name):
+                self.assertTrue(tf_path.is_file(), f"Módulo ausente: {tf_path}")
+                raw = tf_path.read_bytes()
+                self.assertNotIn(b"\r\n", raw, f"{tf_path.relative_to(ROOT)} não pode conter CRLF")
+                tf_text = raw.decode("utf-8")
+                module_texts[mod_name] = tf_text
+
+                for var_name in required_vars:
+                    self.assertRegex(
+                        tf_text,
+                        rf'variable\s+"{var_name}"',
+                        f"Módulo {mod_name} deve declarar variable {var_name}",
+                    )
+
+                budget_var = re.search(
+                    r'variable\s+"monthly_budget_usd"\s*\{(?P<body>.*?)\n\}',
+                    tf_text,
+                    flags=re.DOTALL,
+                )
+                self.assertIsNotNone(budget_var, f"{mod_name} deve declarar monthly_budget_usd")
+                self.assertIn(
+                    "validation {",
+                    budget_var.group("body"),
+                    f"{mod_name}.monthly_budget_usd deve ter bloco validation fail-closed",
+                )
+                self.assertRegex(
+                    budget_var.group("body"),
+                    r"var\.monthly_budget_usd\s*>\s*0",
+                    f"{mod_name}.monthly_budget_usd deve validar var.monthly_budget_usd > 0",
+                )
+
+                thresholds_var = re.search(
+                    r'variable\s+"budget_alert_thresholds_pct"\s*\{(?P<body>.*?)\n\}',
+                    tf_text,
+                    flags=re.DOTALL,
+                )
+                self.assertIsNotNone(
+                    thresholds_var, f"{mod_name} deve declarar budget_alert_thresholds_pct"
+                )
+                self.assertIn(
+                    "validation {",
+                    thresholds_var.group("body"),
+                    f"{mod_name}.budget_alert_thresholds_pct deve ter bloco validation",
+                )
+
+                output_match = re.search(
+                    r'output\s+"finops_budget"\s*\{(?P<body>.*?)\n\}',
+                    tf_text,
+                    flags=re.DOTALL,
+                )
+                self.assertIsNotNone(
+                    output_match,
+                    f'Módulo {mod_name} deve expor output "finops_budget"',
+                )
+                output_body = output_match.group("body")
+                for field in (
+                    "environment",
+                    "cost_center",
+                    "monthly_budget_usd",
+                    "alert_thresholds_pct",
+                ):
+                    self.assertIn(
+                        field,
+                        output_body,
+                        f'output "finops_budget" em {mod_name} deve incluir {field}',
+                    )
+
+        # 3. Recursos declarativos de orçamento/alerta por provedor
+        for aws_mod in ("aws-eks", "evidence-storage"):
+            aws_budget = re.search(
+                r'resource\s+"aws_budgets_budget"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
+                module_texts[aws_mod],
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                aws_budget,
+                f'Módulo {aws_mod} deve declarar resource "aws_budgets_budget" "monthly"',
+            )
+            aws_budget_body = aws_budget.group("body")
+            self.assertIn("var.monthly_budget_usd", aws_budget_body)
+            self.assertRegex(aws_budget_body, r'limit_unit\s*=\s*"USD"')
+            self.assertRegex(aws_budget_body, r'time_unit\s*=\s*"MONTHLY"')
+            self.assertIn("var.budget_alert_thresholds_pct", aws_budget_body)
+            self.assertIn("aws_budgets_budget.monthly.id", module_texts[aws_mod])
+
+        azure_budget = re.search(
+            r'resource\s+"azurerm_consumption_budget_resource_group"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
+            module_texts["azure-aks"],
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            azure_budget,
+            'Módulo azure-aks deve declarar resource "azurerm_consumption_budget_resource_group" "monthly"',
+        )
+        azure_budget_body = azure_budget.group("body")
+        self.assertRegex(azure_budget_body, r"amount\s*=\s*var\.monthly_budget_usd")
+        self.assertRegex(azure_budget_body, r'time_grain\s*=\s*"Monthly"')
+        self.assertIn("var.budget_alert_thresholds_pct", azure_budget_body)
+        self.assertIn(
+            "azurerm_consumption_budget_resource_group.monthly.id",
+            module_texts["azure-aks"],
+        )
+
+        # 4. Propagação nos ambientes dev e routing
+        dev_env = DEV_ENV_TF.read_text(encoding="utf-8")
+        self.assertNotIn(b"\r\n", DEV_ENV_TF.read_bytes())
+        for dev_var in (
+            "environment",
+            "cost_center",
+            "cost_tags",
+            "budget_alert_thresholds_pct",
+            "eks_monthly_budget_usd",
+            "aks_monthly_budget_usd",
+            "evidence_monthly_budget_usd",
+        ):
+            self.assertRegex(dev_env, rf'variable\s+"{dev_var}"')
+        for dev_prop in (
+            r"monthly_budget_usd\s*=\s*var\.eks_monthly_budget_usd",
+            r"monthly_budget_usd\s*=\s*var\.aks_monthly_budget_usd",
+            r"monthly_budget_usd\s*=\s*var\.evidence_monthly_budget_usd",
+            r"module\.eks\.finops_budget",
+            r"module\.aks\.finops_budget",
+            r"module\.evidence\.finops_budget",
+        ):
+            self.assertRegex(dev_env, dev_prop)
+
+        routing_env = ROUTING_ENV_TF.read_text(encoding="utf-8")
+        for routing_var in required_vars:
+            self.assertRegex(routing_env, rf'variable\s+"{routing_var}"')
+            self.assertRegex(routing_env, rf"{routing_var}\s*=\s*var\.{routing_var}")
+        self.assertRegex(routing_env, r'output\s+"finops_budget"')
+        self.assertIn("module.routing.finops_budget", routing_env)
+
+        # 5. Validação conectada ao workflow multicloud-validate.yml
+        multicloud_wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "test_multicloud_finops_infracost_and_budget_contracts",
+            multicloud_wf,
+            "multicloud-validate.yml deve executar test_multicloud_finops_infracost_and_budget_contracts",
+        )
+        self.assertIn(
+            "infracost breakdown --config-file ops/multicloud/infra/infracost.yml",
+            multicloud_wf,
+            "multicloud-validate.yml deve incluir passo opcional/local de infracost breakdown",
         )
 
 
