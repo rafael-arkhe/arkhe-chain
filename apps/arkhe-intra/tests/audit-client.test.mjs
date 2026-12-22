@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   AUDIT_ACTION_NAMES,
   AUDIT_DATE_PRESETS,
+  AUDIT_MAX_PEM_BYTES,
   DEFAULT_AUDIT_QUERY_STATE,
   buildAuditCsv,
   buildAuditJson,
@@ -15,8 +17,10 @@ import {
   isDocumentResourceId,
   paginateRows,
   parseAuditQueryParams,
+  readAuditGovernancePemFile,
   resolveAuditDatePreset,
   triggerBlobDownload,
+  validateAuditGovernancePemFile,
 } from '../lib/audit-client.mjs';
 
 function makeEvent(seq, overrides = {}) {
@@ -313,4 +317,97 @@ test('resolveAuditDatePreset deterministically computes 24h, 7d, and 30d ranges 
 
   assert.throws(() => resolveAuditDatePreset('90d', base), RangeError);
   assert.throws(() => resolveAuditDatePreset('7d', 'not-a-date'), RangeError);
+});
+
+test('validateAuditGovernancePemFile enforces 2 KiB limit and auditoria page resets PEM inputs inside try/catch', async () => {
+  assert.equal(AUDIT_MAX_PEM_BYTES, 2048);
+
+  const validFile = {
+    size: 2048,
+    text: async () => '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n',
+  };
+  const validResult = validateAuditGovernancePemFile(validFile);
+  assert.equal(validResult.ok, true);
+  assert.equal(validResult.file, validFile);
+
+  const oversized = validateAuditGovernancePemFile({ size: 2049, text: async () => 'x' });
+  assert.equal(oversized.ok, false);
+  assert.match(oversized.error, /2 KiB|2048/);
+
+  const missing = validateAuditGovernancePemFile(null);
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /\.pem/);
+
+  const invalidSize = validateAuditGovernancePemFile({ size: -1 });
+  assert.equal(invalidSize.ok, false);
+  assert.match(invalidSize.error, /2 KiB|2048/);
+
+  // Captura falha de leitura de file.text() sem rejeição não tratada
+  const readError = await readAuditGovernancePemFile({
+    size: 128,
+    text: async () => {
+      throw new Error('EIO');
+    },
+  });
+  assert.equal(readError.ok, false);
+  assert.match(readError.error, /Não foi possível ler o arquivo \.pem/);
+
+  const readOk = await readAuditGovernancePemFile(validFile);
+  assert.equal(readOk.ok, true);
+  assert.match(readOk.pem, /BEGIN PRIVATE KEY/);
+
+  // Verificação no consumidor app/auditoria/page.tsx
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bvalidateAuditGovernancePemFile\b[^}]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    'app/auditoria/page.tsx deve importar validateAuditGovernancePemFile de @/lib/audit-client',
+  );
+
+  const createExportMatch = pageSource.match(
+    /async function handleCreateExport\s*\(\)\s*\{[\s\S]*?(?=\n  async function handleRetryJob\b)/,
+  );
+  assert.ok(createExportMatch, 'handleCreateExport deve existir em app/auditoria/page.tsx');
+  const createExportBody = createExportMatch[0];
+  const tryIdx = createExportBody.indexOf('try {');
+  const catchIdx = createExportBody.indexOf('} catch');
+  const readIdx = createExportBody.indexOf('governancePemFile.text()');
+  assert.ok(tryIdx !== -1 && catchIdx !== -1, 'handleCreateExport deve possuir bloco try/catch');
+  assert.ok(
+    readIdx > tryIdx && readIdx < catchIdx,
+    'governancePemFile.text() em handleCreateExport deve estar dentro de try/catch',
+  );
+
+  // Ambos os inputs .pem devem usar handler que reseta event.target.value = '' e limpa exportError
+  const pemInputMatches = [...pageSource.matchAll(/<input\b(?:(?!\/>)[\s\S])*?accept="\.pem"(?:(?!\/>)[\s\S])*?\/>/g)];
+  assert.equal(pemInputMatches.length, 2, 'app/auditoria/page.tsx deve conter exatamente 2 inputs accept=".pem"');
+
+  const handlerMatch = pageSource.match(
+    /function handlePemFileSelection\s*\([\s\S]*?\n  \}/,
+  );
+  assert.ok(handlerMatch, 'app/auditoria/page.tsx deve definir handlePemFileSelection');
+  const handlerBody = handlerMatch[0];
+  assert.match(
+    handlerBody,
+    /event\.target\.value\s*=\s*['"]['"]\s*;/,
+    "handlePemFileSelection deve resetar event.target.value = ''",
+  );
+  assert.match(
+    handlerBody,
+    /setExportError\(['"]['"]\)/,
+    "handlePemFileSelection deve limpar exportError com setExportError('')",
+  );
+  assert.match(
+    handlerBody,
+    /\bvalidateAuditGovernancePemFile\s*\(/,
+    'handlePemFileSelection deve validar o arquivo com validateAuditGovernancePemFile',
+  );
+
+  for (const match of pemInputMatches) {
+    assert.match(
+      match[0],
+      /handlePemFileSelection\s*\(\s*event\s*,/,
+      'cada input .pem deve delegar onChange para handlePemFileSelection(event, ...)',
+    );
+  }
 });

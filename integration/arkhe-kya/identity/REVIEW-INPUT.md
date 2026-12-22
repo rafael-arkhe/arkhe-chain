@@ -8,7 +8,7 @@ checkRevocation recebe um objeto {crlDer,serial,issuerCertificate,now}, não arg
 
 ## Fixture existente
 
-fixture.mjs gera CA descartável, certificado CNPJ, CMS detached e cinco CRLs. generate-fixtures.mjs exporta somente artefactos públicos. Não é necessário cert-panel nem guardar chave PEM. Raízes ITI reais não autenticam a CA sintética. O sucesso não promove identidade jurídica ou autorização; require_icp_brasil continua a rejeitar. O advisory alto transitivo de node-forge permanece bloqueador de produção (README.md).
+fixture.mjs gera CA descartável, certificado CNPJ, CMS detached e cinco CRLs. generate-fixtures.mjs exporta somente artefatos públicos. Não é necessário cert-panel nem guardar chave PEM. Raízes ITI reais não autenticam a CA sintética. O sucesso não promove identidade jurídica ou autorização; require_icp_brasil continua a rejeitar. O advisory alto transitivo de node-forge permanece bloqueador de produção (README.md).
 
 ## Cache e validade
 

@@ -40,6 +40,49 @@ export const AUDIT_ACTION_NAMES = Object.freeze({
 
 export const AUDIT_PAGE_SIZE_OPTIONS = Object.freeze([25, 50, 100]);
 
+export const AUDIT_MAX_PEM_BYTES = 2048;
+
+export function validateAuditGovernancePemFile(file) {
+  if (!file) {
+    return {
+      ok: false,
+      error: 'Selecione o arquivo .pem da sua chave Ed25519 para assinar o manifesto.',
+    };
+  }
+  if (
+    typeof file.size !== 'number' ||
+    !Number.isFinite(file.size) ||
+    file.size < 0 ||
+    file.size > AUDIT_MAX_PEM_BYTES
+  ) {
+    return {
+      ok: false,
+      error: 'O arquivo .pem excede o limite de 2 KiB (2048 bytes). Selecione uma chave privada Ed25519 válida.',
+    };
+  }
+  return { ok: true, file };
+}
+
+export async function readAuditGovernancePemFile(file) {
+  const validation = validateAuditGovernancePemFile(file);
+  if (!validation.ok) return validation;
+  if (typeof file.text !== 'function') {
+    return {
+      ok: false,
+      error: 'Não foi possível ler o arquivo .pem selecionado.',
+    };
+  }
+  try {
+    const pem = await file.text();
+    return { ok: true, pem };
+  } catch {
+    return {
+      ok: false,
+      error: 'Não foi possível ler o arquivo .pem selecionado.',
+    };
+  }
+}
+
 export const DEFAULT_AUDIT_QUERY_STATE = Object.freeze({
   q: '',
   actor: '',

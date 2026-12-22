@@ -1,0 +1,16 @@
+version: 0.1
+resource_usage:
+  module.eks.aws_cloudwatch_log_group.vpc_flow_logs[0]:
+    storage_gb: 50
+    monthly_data_ingested_gb: 100
+    monthly_data_scanned_gb: 20
+  module.evidence.aws_s3_bucket.evidence:
+    standard:
+      storage_gb: 250
+      monthly_tier_1_requests: 50000
+      monthly_tier_2_requests: 250000
+  module.evidence.azurerm_storage_account.replica:
+    storage_gb: 250
+    monthly_write_operations: 50000
+    monthly_read_operations: 250000
+    monthly_data_retrieval_gb: 25

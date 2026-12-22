@@ -33,25 +33,28 @@ impl ReqwestCrossEncoderTransport {
         endpoint: impl Into<String>,
         timeout: Duration,
         bearer_token: Option<String>,
-    ) -> Self {
-        Self {
-            endpoint: endpoint.into(),
+    ) -> Result<Self, String> {
+        let endpoint = endpoint.into().trim().to_string();
+        crate::validate_outbound_url(&endpoint, crate::allow_loopback_upstreams_from_env())
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        Ok(Self {
+            endpoint,
             timeout,
             bearer_token,
-        }
+        })
     }
 }
 
 impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
         let endpoint = self.endpoint.clone();
+        crate::validate_outbound_url(&endpoint, crate::allow_loopback_upstreams_from_env())
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
         let timeout = self.timeout;
         let bearer_token = self.bearer_token.clone();
         let payload = request.clone();
         std::thread::spawn(move || {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(timeout)
-                .build()
+            let client = crate::build_blocking_egress_client(timeout)
                 .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
             let mut req = client.post(&endpoint).json(&payload);
             if let Some(token) = bearer_token {
@@ -91,6 +94,8 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
                 .ok_or_else(|| {
                     format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado")
                 })?;
+            crate::validate_outbound_url(&endpoint, crate::allow_loopback_upstreams_from_env())
+                .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
             let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -110,7 +115,7 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
                 endpoint.clone(),
                 timeout,
                 bearer_token.clone(),
-            ));
+            )?);
             let mut reranker =
                 CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
             if let Some(token) = bearer_token {

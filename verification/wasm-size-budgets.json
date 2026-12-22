@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "profile": "wasm-release",
+  "target": "wasm32-unknown-unknown",
+  "crates": [
+    {
+      "id": "arkhe-policy-verify-wasm",
+      "package": "arkhe-policy-verify-wasm",
+      "manifest_path": "verification/crates/arkhe-policy-verify-wasm/Cargo.toml",
+      "artifact": "arkhe_policy_verify_wasm.wasm",
+      "baseline_raw_bytes": 445154,
+      "max_raw_bytes": 600000,
+      "max_opt_bytes": 600000
+    },
+    {
+      "id": "arkhe-verify-wasm",
+      "package": "arkhe-verify-wasm",
+      "manifest_path": "verification/crates/arkhe-verify-wasm/Cargo.toml",
+      "artifact": "arkhe_verify_wasm.wasm",
+      "baseline_raw_bytes": 1547603,
+      "max_raw_bytes": 1700000
+    },
+    {
+      "id": "arkhe-pix-wasm",
+      "package": "arkhe-pix-wasm",
+      "manifest_path": "integration/arkhe-pix/crates/arkhe-pix-wasm/Cargo.toml",
+      "artifact": "arkhe_pix_wasm.wasm",
+      "baseline_raw_bytes": 291598,
+      "max_raw_bytes": 350000
+    },
+    {
+      "id": "arkhe-kya",
+      "package": "arkhe-kya-experimental",
+      "manifest_path": "integration/arkhe-kya/Cargo.toml",
+      "artifact": "arkhe_kya_experimental.wasm",
+      "baseline_raw_bytes": 417697,
+      "max_raw_bytes": 500000
+    }
+  ]
+}

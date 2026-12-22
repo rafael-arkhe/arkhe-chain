@@ -140,7 +140,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               type="button"
               appControlButton
               (click)="setBpm(targetA().bpm || 120)"
-              class="px-2 py-0.5 rounded border hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
+              class="px-2 py-1 rounded border hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
               [class]="playbackBpm() === targetA().bpm ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/60' : 'text-slate-300'"
               [title]="targetA().bpm + ' BPM (' + targetA().title + ')'"
             >
@@ -150,7 +150,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               type="button"
               appControlButton
               (click)="setBpm(targetB().bpm || 116)"
-              class="px-2 py-0.5 rounded border hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
+              class="px-2 py-1 rounded border hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
               [class]="playbackBpm() === targetB().bpm ? 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/60' : 'text-slate-300'"
               [title]="targetB().bpm + ' BPM (' + targetB().title + ')'"
             >

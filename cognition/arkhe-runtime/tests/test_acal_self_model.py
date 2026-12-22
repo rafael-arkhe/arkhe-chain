@@ -26,6 +26,7 @@ from arkhe_runtime.self_model import (
     TAU_STATUS_VALUES,
     AblatableAcalSelfModel,
     SelfModel,
+    SelfModelHistoryEntry,
 )
 
 
@@ -1087,3 +1088,169 @@ def test_self_model_consumes_task_representation_contract() -> None:
 
     with pytest.raises(ValueError, match="finitos"):
         self_model.observe_task_embedding(_NanEmbedding())
+
+
+def test_self_model_longitudinal_history_persists_across_wal_restore(tmp_path: Path) -> None:
+    """Valida persistência longitudinal imutável e limitada do SelfModel entre runs via RollbackManager WAL."""
+    from dataclasses import FrozenInstanceError
+
+    from arkhe_runtime.metacognition import (
+        AuthorityKeyRegistry,
+        AuthorityToken,
+        GraduatedStage,
+        generate_authority_keypair,
+    )
+    from arkhe_runtime.wormgraph_client import LocalActionGateClient
+
+    priv_hex, pub_hex = generate_authority_keypair()
+
+    def _make_token(token_id: str) -> AuthorityToken:
+        return AuthorityToken.sign(
+            token_id=token_id,
+            subject_did="did:arkhe:agent:self-model-longitudinal",
+            capability_scope="actuate:runtime",
+            epoch_id=0,
+            issued_at_unix_secs=time.time() - 1.0,
+            ttl_secs=300.0,
+            stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+            private_key_hex=priv_hex,
+        )
+
+    nominal = {
+        "cpu_usage": 36.0,
+        "network_latency": 28.0,
+        "active_connections": 140,
+        "memory_usage": 44.0,
+    }
+    db_path = tmp_path / "self_model_longitudinal.wal.db"
+
+    # Run 1: executa dois passos no AgenticCognitiveCycle e grava checkpoint durável no WAL.
+    cycle1 = AgenticCognitiveCycle(
+        identity="arkhe-longitudinal-node",
+        body=SimulatedBody(),
+        checkpoint_db_path=db_path,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=AuthorityKeyRegistry(trusted_pubkeys=[pub_hex]),
+    )
+    for idx in range(2):
+        rep = cycle1.step(
+            nominal,
+            peers=[{"id": f"p{idx}", "load": 0.35 + 0.05 * idx, "action": "STEADY"}],
+            authority_token=_make_token(f"tok-run1-{idx}"),
+        )
+        assert rep["halted"] is False
+
+    history_run1 = cycle1.self_model.longitudinal_history
+    assert isinstance(history_run1, tuple)
+    assert len(history_run1) == 2
+    assert all(isinstance(entry, SelfModelHistoryEntry) for entry in history_run1)
+    assert [e.run_index for e in history_run1] == [0, 0]
+    assert [e.step_index for e in history_run1] == [0, 1]
+    assert all(e.modeling_scope == "ProcessDynamics" for e in history_run1)
+    assert all(
+        isinstance(e.calibration_confidence_bps, int)
+        and 0 <= e.calibration_confidence_bps <= 10_000
+        for e in history_run1
+    )
+    assert all(e.observed_domain_count >= 0 for e in history_run1)
+    assert len({e.state_digest for e in history_run1}) == 2
+    assert all(len(e.state_digest) == 64 for e in history_run1)
+
+    # Imutabilidade estrita de SelfModelHistoryEntry
+    with pytest.raises(FrozenInstanceError):
+        history_run1[0].run_index = 99  # type: ignore[misc]
+
+    expected_state_run1 = cycle1.self_model.capture_state()
+    assert len(expected_state_run1["longitudinal_history"]) == 2
+    committed_run1 = cycle1.commit_run_checkpoint("cp-longitudinal-run1")
+    del cycle1
+
+    # Run 2: nova instância restaura do WAL e continua acumulando trilha longitudinal com run_index=1.
+    cycle2 = AgenticCognitiveCycle(
+        identity="arkhe-longitudinal-node",
+        body=SimulatedBody(),
+        checkpoint_db_path=db_path,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=AuthorityKeyRegistry(trusted_pubkeys=[pub_hex]),
+    )
+    resumed_run2 = cycle2.resume_from_checkpoint(db_path)
+    assert resumed_run2.state_id == committed_run1.state_id
+    assert cycle2.self_model.longitudinal_history == history_run1
+    assert cycle2.self_model.capture_state() == expected_state_run1
+
+    rep_run2 = cycle2.step(
+        nominal,
+        peers=[{"id": "p2", "load": 0.5, "action": "STEADY"}],
+        authority_token=_make_token("tok-run2-0"),
+    )
+    assert rep_run2["halted"] is False
+
+    history_run2 = cycle2.self_model.longitudinal_history
+    assert len(history_run2) == 3
+    assert history_run2[:2] == history_run1
+    assert history_run2[2].run_index == 1
+    assert history_run2[2].step_index == 2
+    assert history_run2[2].state_digest != history_run1[-1].state_digest
+
+    committed_run2 = cycle2.commit_run_checkpoint("cp-longitudinal-run2")
+    del cycle2
+
+    # Run 3: confirma continuidade multi-run (run_index=0 -> 1 -> 2).
+    cycle3 = AgenticCognitiveCycle(
+        identity="arkhe-longitudinal-node",
+        body=SimulatedBody(),
+        checkpoint_db_path=db_path,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=AuthorityKeyRegistry(trusted_pubkeys=[pub_hex]),
+    )
+    resumed_run3 = cycle3.resume_from_checkpoint(db_path)
+    assert resumed_run3.state_id == committed_run2.state_id
+    assert cycle3.self_model.longitudinal_history == history_run2
+    rep_run3 = cycle3.step(
+        nominal,
+        authority_token=_make_token("tok-run3-0"),
+    )
+    assert rep_run3["halted"] is False
+    history_run3 = cycle3.self_model.longitudinal_history
+    assert [e.run_index for e in history_run3] == [0, 0, 1, 2]
+    assert [e.step_index for e in history_run3] == [0, 1, 2, 3]
+    assert len({e.state_digest for e in history_run3}) == 4
+
+    # Limite estrito da trilha longitudinal sobrevive a capture_state/restore_state.
+    bounded = SelfModel(identity="bounded-node", max_history_entries=4)
+    for step_idx in range(7):
+        bounded.broadcast(
+            [
+                {
+                    "kind": f"sig-{step_idx}",
+                    "value": f"v-{step_idx}",
+                    "salience": 0.8,
+                    "noise_level": 0.08,
+                }
+            ]
+        )
+    assert len(bounded.longitudinal_history) == 4
+    assert [e.step_index for e in bounded.longitudinal_history] == [3, 4, 5, 6]
+    bounded_snap = bounded.capture_state()
+    restored_bounded = SelfModel(identity="bounded-node")
+    restored_bounded.restore_state(bounded_snap)
+    assert restored_bounded.longitudinal_history == bounded.longitudinal_history
+    assert restored_bounded.max_history_entries == 4
+
+    # Controle negativo fail-closed: histórico adulterado na restauração é rejeitado.
+    tampered_snap = dict(bounded_snap)
+    tampered_snap["longitudinal_history"] = [
+        {
+            "run_index": 0,
+            "step_index": 0,
+            "modeling_scope": "ProcessDynamics",
+            "calibration_confidence_bps": 5000,
+            "observed_domain_count": 0,
+            "state_digest": "not-a-valid-sha256",
+        }
+    ]
+    with pytest.raises(ValueError, match="state_digest"):
+        restored_bounded.restore_state(tampered_snap)

@@ -211,7 +211,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                   (click)="clearMedia()"
                   [attr.aria-label]="'Remover arquivo do Alvo ' + side()"
                   [title]="'Remover arquivo do Alvo ' + side()"
-                  class="inline-flex items-center justify-center p-1 rounded border text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                  class="inline-flex items-center justify-center p-1.5 rounded border text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
                 >
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
                 </button>
@@ -377,7 +377,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                 (click)="clearMedia()"
                 [attr.aria-label]="'Remover arquivo MIDI do Alvo ' + side()"
                 [title]="'Remover arquivo MIDI do Alvo ' + side()"
-                class="inline-flex items-center justify-center p-1 rounded border text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                class="inline-flex items-center justify-center p-1.5 rounded border text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
               >
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
               </button>
