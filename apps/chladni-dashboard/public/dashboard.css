@@ -1108,8 +1108,8 @@ body.light .replication-seed-table tr.divergence-exceeded {
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  padding: 4px 6px;
-  margin: 1px 0;
+  padding: 4px 8px;
+  margin: 0;
   min-height: 24px;
   font-family: inherit;
   font-size: inherit;
@@ -1156,7 +1156,7 @@ dialog.arkhe-modal:not([open]) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
+  padding: 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-header-start);
 }
@@ -1173,7 +1173,7 @@ dialog.arkhe-modal:not([open]) {
   border-radius: var(--radius-sm);
   min-width: 28px;
   min-height: 28px;
-  padding: 2px 8px;
+  padding: 4px 8px;
   font-family: inherit;
   font-size: 0.85rem;
   cursor: pointer;
@@ -1199,7 +1199,7 @@ dialog.arkhe-modal:not([open]) {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   background: var(--bg-deep);
   border: 1px solid var(--border-hi);
   border-radius: var(--radius-sm);
@@ -1232,7 +1232,7 @@ dialog.arkhe-modal:not([open]) {
 .shortcuts-table th,
 .shortcuts-table td {
   text-align: left;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
@@ -1244,7 +1244,7 @@ dialog.arkhe-modal:not([open]) {
 }
 .shortcuts-table kbd {
   display: inline-block;
-  padding: 2px 6px;
+  padding: 4px 8px;
   border-radius: var(--radius-sm);
   background: var(--surface-kbd);
   color: var(--fg-kbd);
@@ -1262,14 +1262,14 @@ dialog.arkhe-modal:not([open]) {
   background: var(--bg-deep);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: 8px 12px;
 }
 .event-meta-item dt {
   color: var(--text-dim);
   font-size: 0.72rem;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  margin-bottom: 3px;
+  margin-bottom: 4px;
 }
 .event-meta-item dd {
   color: var(--text);
@@ -1288,7 +1288,7 @@ dialog.arkhe-modal:not([open]) {
   background: var(--bg-deep);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: 8px 12px;
   color: var(--text);
   overflow-wrap: anywhere;
 }
@@ -1296,7 +1296,7 @@ dialog.arkhe-modal:not([open]) {
   background: var(--bg-deep);
   border: 1px solid var(--border-hi);
   border-radius: var(--radius-sm);
-  padding: 10px;
+  padding: 12px;
   color: var(--success);
   font-family: monospace;
   font-size: 0.78rem;
