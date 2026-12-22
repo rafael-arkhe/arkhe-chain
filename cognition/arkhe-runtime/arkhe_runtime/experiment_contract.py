@@ -69,7 +69,9 @@ from arkhe_runtime.eval_receipt import (
     EvaluationReceipt,
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    normalize_canonical_float,
     sha256_canonical,
+    verify_exact_digest,
 )
 from arkhe_runtime.eval_receipt import (
     ExactDigestVerificationResult as ExactDigestVerificationResult,
@@ -88,6 +90,18 @@ from arkhe_runtime.eval_receipt import (
 )
 from arkhe_runtime.eval_receipt import (
     VerificationMode as VerificationMode,
+)
+from arkhe_runtime.eval_receipt import (
+    float64_ulp_distance as float64_ulp_distance,
+)
+from arkhe_runtime.eval_receipt import (
+    normalize_canonical_payload as normalize_canonical_payload,
+)
+from arkhe_runtime.eval_receipt import (
+    verify_numeric_mapping_within_tolerance as verify_numeric_mapping_within_tolerance,
+)
+from arkhe_runtime.eval_receipt import (
+    verify_numeric_within_tolerance as verify_numeric_within_tolerance,
 )
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
@@ -500,7 +514,7 @@ def _require_finite_number(
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    return fval
+    return normalize_canonical_float(fval, field_name=field_name)
 
 
 def _require_strict_non_neg_int(value: Any, field_name: str) -> int:
@@ -1654,7 +1668,8 @@ class TokenizerFertilityReport:
         payload = self.canonical_payload()
         report_digest = _require_hex(self.report_digest, 64, "report_digest")
         expected = sha256_canonical(payload)
-        if report_digest != expected:
+        digest_check = verify_exact_digest(expected, report_digest, field_name="report_digest")
+        if not digest_check.passed:
             raise ExperimentContractError(
                 "report_digest do TokenizerFertilityReport diverge do conteúdo canônico medido.",
                 reason="fertility_report_digest_mismatch",

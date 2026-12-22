@@ -1004,3 +1004,145 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
     resolved = registry.resolve(model_id, weights_bytes=artifact_1b.weights_bytes)
     assert resolved.verified is True
     assert resolved.manifest.tokenizer_digest == TOKENIZER_DIGEST
+
+
+def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_exact_signature_vs_numeric_tolerance() -> (
+    None
+):
+    """Valida normalização `-0.0 -> +0.0` em pesos, rejeição `NaN`/`Inf` e separação 1-ULP vs assinatura/digest exato."""
+    import math
+
+    import numpy as np
+    from arkhe_runtime.eval_receipt import (
+        CROSS_CPU_STRICT_1ULP_POLICY,
+        REASON_NUMERIC_NON_FINITE,
+        REASON_NUMERIC_TOLERANCE_EXCEEDED,
+    )
+    from arkhe_runtime.pretraining_pipeline import serialize_weights_deterministic
+
+    # 1. Normalização canônica de -0.0 -> +0.0 na serialização de pesos evita divergência espúria de weights_sha256
+    w_neg_zero = {"w_q": np.array([[-0.0, 1.0], [0.25, -0.0]], dtype=np.float32)}
+    w_pos_zero = {"w_q": np.array([[0.0, 1.0], [0.25, 0.0]], dtype=np.float32)}
+    assert serialize_weights_deterministic(w_neg_zero) == serialize_weights_deterministic(
+        w_pos_zero
+    )
+
+    # 2. NaN e ±Inf em pesos falham fechado na serialização
+    for bad_val in (np.float32("nan"), np.float32("inf"), np.float32("-inf")):
+        with pytest.raises(ModelArtifactManifestError) as exc_nf:
+            serialize_weights_deterministic({"w_q": np.array([[bad_val]], dtype=np.float32)})
+        assert exc_nf.value.reason == REASON_NUMERIC_NON_FINITE
+
+    # 3. Fluxo completo pin -> PretrainingPromotionGate -> promote -> resolve com política estrita 1-ULP
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-cross-cpu",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-01",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.stage_by_tier("1B")
+    f1_manifest = _make_f1_pretraining_manifest(
+        artifact_1b, tokenizer_frozen_sha256=TOKENIZER_DIGEST
+    )
+
+    strict_gate = PretrainingPromotionGate(
+        min_external_replications=1,
+        numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY,
+    )
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=strict_gate,
+    )
+    model_id = artifact_1b.manifest.model_id
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="pinner-cross-cpu",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    ref_metrics = {"ood_score": 0.84, "retention_score": 0.97, "ece": 0.0}
+    bundle_1ulp = PretrainingPromotionBundle(
+        f1_experiment_hash=f1_manifest.artifact_digest(),
+        isoflop_forecast_id="isoflop-w3-1b-cross-cpu",
+        f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=artifact_1b.weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={
+            "ood_score": math.nextafter(0.84, math.inf),
+            "retention_score": 0.97,
+            "ece": -0.0,
+        },
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        global_agi_validated=False,
+    )
+    bundle_pos_zero = replace(
+        bundle_1ulp,
+        evidence_metrics={
+            "ood_score": math.nextafter(0.84, math.inf),
+            "retention_score": 0.97,
+            "ece": 0.0,
+        },
+    )
+    assert bundle_1ulp.compute_digest() == bundle_pos_zero.compute_digest()
+
+    # (b) Divergência numérica acima de 1-ULP bloqueia promote em modo fail-closed
+    bundle_drift = replace(
+        bundle_1ulp,
+        evidence_metrics={"ood_score": 0.84 + 1e-3, "retention_score": 0.97, "ece": 0.0},
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_drift:
+        registry.promote(
+            model_id,
+            promotion_bundle=bundle_drift,
+            actor_id="promoter-cross-cpu",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_manifest,
+            gate_kwargs={"reference_metrics": ref_metrics},
+            now=FIXED_NOW + 5,
+        )
+    assert REASON_NUMERIC_TOLERANCE_EXCEEDED in exc_drift.value.reasons
+    assert registry.active_model_id is None
+
+    # (c) Adulteração de digest estrutural (mesmo com métricas dentro de 1-ULP) bloqueia promote
+    bundle_tampered_digest = replace(
+        bundle_1ulp,
+        mup_evidence_digest=_flip_hex_char(artifact_1b.manifest.mup_coordinate_digest),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_digest:
+        registry.promote(
+            model_id,
+            promotion_bundle=bundle_tampered_digest,
+            actor_id="promoter-cross-cpu",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_manifest,
+            gate_kwargs={"reference_metrics": ref_metrics},
+            now=FIXED_NOW + 6,
+        )
+    assert exc_digest.value.reason == REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH
+    assert registry.active_model_id is None
+
+    # (a) Variação controlada (1-ULP / -0.0) com digests e assinatura exatos -> promovido e resolvido
+    promo = registry.promote(
+        model_id,
+        promotion_bundle=bundle_1ulp,
+        actor_id="promoter-cross-cpu",
+        weights_bytes=artifact_1b.weights_bytes,
+        f1_manifest=f1_manifest,
+        gate_kwargs={"reference_metrics": ref_metrics},
+        now=FIXED_NOW + 7,
+    )
+    assert promo.model_id == model_id
+    assert promo.global_agi_validated is False
+    resolved_ok = registry.resolve(model_id, weights_bytes=artifact_1b.weights_bytes)
+    assert resolved_ok.verified is True

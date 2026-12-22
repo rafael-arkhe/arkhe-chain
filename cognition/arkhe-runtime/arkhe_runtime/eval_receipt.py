@@ -8,8 +8,10 @@ dinâmico de chaves com suporte a rotação e revogação sem recompilação dos
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import struct
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -250,10 +252,218 @@ def quantize_signed_e6(value: float) -> int:
     return int(round(fval * METRIC_SCALE_E6))
 
 
+def normalize_canonical_float(value: Any, *, field_name: str = "value") -> float:
+    """Normaliza float finito convertendo `-0.0 -> 0.0` e rejeitando `NaN`/`±Inf` fail-closed."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvaluationReceiptError(
+            f"Valor numérico inválido em '{field_name}': {value!r}.",
+            reason=REASON_NUMERIC_NON_FINITE,
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise EvaluationReceiptError(
+            f"Valor não finito (NaN/Inf) proibido em '{field_name}': {value!r}.",
+            reason=REASON_NUMERIC_NON_FINITE,
+        )
+    return 0.0 if fval == 0.0 else fval
+
+
+def normalize_canonical_payload(payload: Any) -> Any:
+    """Normaliza recursivamente `-0.0 -> 0.0` e rejeita `NaN`/`±Inf` antes de serialização/hashing."""
+    if isinstance(payload, bool) or payload is None or isinstance(payload, (str, int)):
+        return payload
+    if isinstance(payload, float):
+        return normalize_canonical_float(payload)
+    if isinstance(payload, Mapping):
+        return {key: normalize_canonical_payload(val) for key, val in payload.items()}
+    if isinstance(payload, list):
+        return [normalize_canonical_payload(item) for item in payload]
+    if isinstance(payload, tuple):
+        return [normalize_canonical_payload(item) for item in payload]
+    return payload
+
+
+def _float64_ordered_int(value: float) -> int:
+    normalized = normalize_canonical_float(value)
+    bits = struct.unpack(">Q", struct.pack(">d", normalized))[0]
+    if bits & (1 << 63):
+        return -(bits & ((1 << 63) - 1))
+    return bits
+
+
+def float64_ulp_distance(a: float, b: float) -> int:
+    """Calcula a distância exata em ULPs IEEE-754 float64 após normalizar `-0.0 -> 0.0`."""
+    return abs(_float64_ordered_int(a) - _float64_ordered_int(b))
+
+
+def verify_numeric_within_tolerance(
+    expected: float,
+    observed: float,
+    *,
+    policy: NumericTolerancePolicy,
+) -> NumericComparisonResult:
+    """Valida comparação de ponto flutuante sob política explícita (`rtol`/`atol`/`max_ulp`).
+
+    Rejeita `NaN`/`±Inf` e booleanos em modo fail-closed. Normaliza `-0.0 -> 0.0` quando
+    `policy.normalize_negative_zero` está ativo (padrão).
+    """
+    if not isinstance(policy, NumericTolerancePolicy):
+        raise EvaluationReceiptError(
+            "verify_numeric_within_tolerance exige instância válida de NumericTolerancePolicy.",
+            reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+        )
+    if policy.mode is not VerificationMode.NUMERIC_TOLERANCE:
+        raise EvaluationReceiptError(
+            "Política de tolerância numérica exige VerificationMode.NUMERIC_TOLERANCE.",
+            reason=REASON_VERIFICATION_MODE_MISMATCH,
+        )
+
+    if (
+        isinstance(expected, bool)
+        or not isinstance(expected, (int, float))
+        or isinstance(observed, bool)
+        or not isinstance(observed, (int, float))
+    ):
+        return NumericComparisonResult(
+            passed=False,
+            mode=VerificationMode.NUMERIC_TOLERANCE,
+            policy_id=policy.policy_id,
+            expected=float("nan"),
+            observed=float("nan"),
+            abs_diff=float("inf"),
+            rel_diff=float("inf"),
+            ulp_diff=-1,
+            reason=REASON_NUMERIC_NON_FINITE,
+        )
+
+    exp_f = float(expected)
+    obs_f = float(observed)
+    if not math.isfinite(exp_f) or not math.isfinite(obs_f):
+        return NumericComparisonResult(
+            passed=False,
+            mode=VerificationMode.NUMERIC_TOLERANCE,
+            policy_id=policy.policy_id,
+            expected=exp_f,
+            observed=obs_f,
+            abs_diff=float("inf"),
+            rel_diff=float("inf"),
+            ulp_diff=-1,
+            reason=REASON_NUMERIC_NON_FINITE,
+        )
+
+    if policy.normalize_negative_zero:
+        exp_f = 0.0 if exp_f == 0.0 else exp_f
+        obs_f = 0.0 if obs_f == 0.0 else obs_f
+
+    abs_diff = abs(obs_f - exp_f)
+    scale = max(abs(exp_f), abs(obs_f))
+    rel_diff = (abs_diff / scale) if scale > 0.0 else 0.0
+    ulp_diff = float64_ulp_distance(exp_f, obs_f)
+
+    within_ulp = ulp_diff <= policy.max_ulp
+    within_tol = abs_diff <= max(policy.atol, policy.rtol * scale)
+    passed = within_ulp or within_tol
+    return NumericComparisonResult(
+        passed=passed,
+        mode=VerificationMode.NUMERIC_TOLERANCE,
+        policy_id=policy.policy_id,
+        expected=exp_f,
+        observed=obs_f,
+        abs_diff=abs_diff,
+        rel_diff=rel_diff,
+        ulp_diff=ulp_diff,
+        reason="ok" if passed else REASON_NUMERIC_TOLERANCE_EXCEEDED,
+    )
+
+
+def verify_numeric_mapping_within_tolerance(
+    expected: Mapping[str, float],
+    observed: Mapping[str, float],
+    *,
+    policy: NumericTolerancePolicy,
+    keys: Iterable[str] | None = None,
+) -> tuple[bool, dict[str, NumericComparisonResult]]:
+    """Valida um mapa de métricas numéricas sob `NumericTolerancePolicy` explícita."""
+    if not isinstance(policy, NumericTolerancePolicy):
+        raise EvaluationReceiptError(
+            "verify_numeric_mapping_within_tolerance exige NumericTolerancePolicy válida.",
+            reason=REASON_INVALID_NUMERIC_TOLERANCE_POLICY,
+        )
+    target_keys = sorted(expected.keys()) if keys is None else sorted(set(keys))
+    results: dict[str, NumericComparisonResult] = {}
+    all_passed = True
+    for key in target_keys:
+        if key not in expected or key not in observed:
+            results[key] = NumericComparisonResult(
+                passed=False,
+                mode=VerificationMode.NUMERIC_TOLERANCE,
+                policy_id=policy.policy_id,
+                expected=float("nan"),
+                observed=float("nan"),
+                abs_diff=float("inf"),
+                rel_diff=float("inf"),
+                ulp_diff=-1,
+                reason=REASON_NUMERIC_TOLERANCE_EXCEEDED,
+            )
+            all_passed = False
+            continue
+        res = verify_numeric_within_tolerance(expected[key], observed[key], policy=policy)
+        results[key] = res
+        if not res.passed:
+            all_passed = False
+    return all_passed, results
+
+
+def _normalize_exact_digest_hex(value: Any, *, length: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x") and length == 64:
+        cleaned = cleaned[2:]
+    if not _is_hex_len(cleaned, length) or cleaned == "0" * length:
+        return None
+    return cleaned
+
+
+def verify_exact_digest(
+    expected: Any,
+    observed: Any,
+    *,
+    field_name: str,
+    length: int = 64,
+) -> ExactDigestVerificationResult:
+    """Verifica digest/fingerprint estrutural em modo estritamente exato (`EXACT_DIGEST`).
+
+    Usa comparação em tempo constante (`hmac.compare_digest`), rejeita zero-hash e hex
+    malformado, e nunca admite tolerância numérica ou fallback permissivo.
+    """
+    norm_expected = _normalize_exact_digest_hex(expected, length=length)
+    norm_observed = _normalize_exact_digest_hex(observed, length=length)
+    if norm_expected is None or norm_observed is None:
+        return ExactDigestVerificationResult(
+            passed=False,
+            mode=VerificationMode.EXACT_DIGEST,
+            field_name=field_name,
+            expected_digest=norm_expected or "",
+            observed_digest=norm_observed or "",
+            reason=REASON_INVALID_EXACT_DIGEST,
+        )
+    matched = hmac.compare_digest(norm_expected, norm_observed)
+    return ExactDigestVerificationResult(
+        passed=matched,
+        mode=VerificationMode.EXACT_DIGEST,
+        field_name=field_name,
+        expected_digest=norm_expected,
+        observed_digest=norm_observed,
+        reason="ok" if matched else REASON_EXACT_DIGEST_MISMATCH,
+    )
+
+
 def canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa payload em JSON canônico UTF-8 determinístico sem NaN/Inf."""
+    """Serializa payload em JSON canônico UTF-8 determinístico (`-0.0 -> 0.0`, sem `NaN`/`Inf`)."""
+    normalized = normalize_canonical_payload(payload)
     return json.dumps(
-        payload,
+        normalized,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
