@@ -20,9 +20,7 @@ const INSTANCE_VM_GAS_LIMIT: u64 = 50_000_000_000;
 fn workspace_root_from_manifest(manifest_dir: &std::path::Path) -> PathBuf {
     manifest_dir
         .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .expect("contracts/cosmwasm/xclock-heartbeat-supervisor deve estar sob a raiz do workspace")
+        .expect("contracts/cosmwasm/xclock-heartbeat-supervisor deve estar sob contracts/cosmwasm")
         .to_path_buf()
 }
 

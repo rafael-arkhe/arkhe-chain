@@ -376,6 +376,11 @@ path = "rattle-agi-m1a"
 reason = "Workspace Cargo isolado da homologação Rattle-AGI M1-A (DAG fechado de 9 crates, ARC-02)"
 ci_workflow = ".github/workflows/rattle-agi-m1a.yml"
 
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/cosmwasm"
+reason = "Workspace Cargo isolado para os 7 contratos CosmWasm (Juno) mantendo dependências transitivas cosmwasm-crypto (crypto-bigint 0.5.5) fora do Cargo.lock raiz"
+ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
+
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
 ci_workflows = [
@@ -830,6 +835,18 @@ ci_workflows = [
     ".github/workflows/rattle-agi-m1a.yml",
 ]
 
+[tcb_graph.workspaces.arkhe-chain-cosmwasm]
+repo = "rafael-arkhe/arkhe-chain"
+manifest_path = "contracts/cosmwasm/Cargo.toml"
+role = "isolated-cosmwasm-workspace"
+license_boundary = "Apache-2.0 OR MIT"
+isolated = true
+ci_workflows = [
+    ".github/workflows/cosmwasm-contracts.yml",
+    ".github/workflows/agievm-contracts.yml",
+    ".github/workflows/ci.yml",
+]
+
 [tcb_graph.workspaces.arkhe-root]
 repo = "rafael-arkhe/arkhe"
 manifest_path = "Cargo.toml"
@@ -924,7 +941,7 @@ trust_tier = "core-tcb"
 
 [tcb_graph.verifiers.bn254-groth16-verifier]
 repo = "rafael-arkhe/arkhe-chain"
-workspace = "arkhe-chain-root"
+workspace = "arkhe-chain-cosmwasm"
 crate = "bn254-groth16-verifier"
 canonical_path = "contracts/cosmwasm/bn254-groth16-verifier"
 trust_tier = "onchain-verifier"

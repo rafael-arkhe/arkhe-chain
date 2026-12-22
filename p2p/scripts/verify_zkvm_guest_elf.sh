@@ -44,6 +44,7 @@ build_once() {
       --docker \
       --tag "${SP1_TOOLCHAIN_TAG}" \
       --locked \
+      --features sp1-guest \
       --output-directory "${out_dir}" >&2
   )
   local elf_path="${out_dir}/arkhe-zkvm-guest"

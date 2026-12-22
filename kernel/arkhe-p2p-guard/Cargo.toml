@@ -15,8 +15,8 @@ arc-swap = { version = "1.9", optional = true }
 blake3.workspace = true
 libp2p-connection-limits = { version = "0.6", optional = true }
 libp2p-identity = { version = "0.2", features = ["ed25519", "rand"], optional = true }
-# Justificativa: evicção LRU estrita em O(1) nos shards de TokenBucketRateLimiter (já presente no Cargo.lock).
-lru = "0.12"
+# Justificativa: evicção LRU estrita em O(1) nos shards de TokenBucketRateLimiter (versão >= 0.18.2 sem RUSTSEC-2026-0002/0253).
+lru = "0.19"
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }

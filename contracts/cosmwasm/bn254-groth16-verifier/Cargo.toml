@@ -28,4 +28,4 @@ thiserror = "2.0"
 [dev-dependencies]
 cw-multi-test = "2.2"
 hex = "0.4"
-k256 = { workspace = true, features = ["ecdsa"] }
+k256 = { version = "0.14", features = ["ecdsa", "schnorr"] }

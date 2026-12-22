@@ -18,6 +18,8 @@ CARGO_TOML = REPO_ROOT / "Cargo.toml"
 COGNITION_CONFORMANCE = REPO_ROOT / "scripts" / "cognition_conformance.py"
 
 MIN_HICKORY_VERSION = (0, 26, 2)
+MIN_LRU_VERSION = (0, 18, 2)
+MIN_CRYPTO_BIGINT_VERSION = (0, 7, 6)
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.+)?$")
 
 
@@ -33,7 +35,7 @@ def _is_version_below(version: str, minimum: tuple[int, int, int]) -> bool:
 
 
 def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
-    """Return human-readable errors for forbidden libp2p umbrella, vulnerable hickory, or LGPL malachite entries."""
+    """Return human-readable errors for forbidden libp2p umbrella, vulnerable hickory/lru/crypto-bigint, or LGPL malachite entries."""
     errors: list[str] = []
     for pkg in lockfile_data.get("package", []):
         name = pkg.get("name", "")
@@ -49,6 +51,18 @@ def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
             min_str = ".".join(str(part) for part in MIN_HICKORY_VERSION)
             errors.append(
                 f"vulnerable {name} {version} (< {min_str}) is forbidden in root Cargo.lock"
+            )
+        elif name == "lru" and _is_version_below(version, MIN_LRU_VERSION):
+            min_str = ".".join(str(part) for part in MIN_LRU_VERSION)
+            errors.append(
+                f"vulnerable {name} {version} (< {min_str}) is forbidden in root Cargo.lock "
+                "(RUSTSEC-2026-0002 / RUSTSEC-2026-0253)"
+            )
+        elif name == "crypto-bigint" and _is_version_below(version, MIN_CRYPTO_BIGINT_VERSION):
+            min_str = ".".join(str(part) for part in MIN_CRYPTO_BIGINT_VERSION)
+            errors.append(
+                f"vulnerable {name} {version} (< {min_str}) is forbidden in root Cargo.lock "
+                "(RUSTSEC-2026-0387)"
             )
         elif name == "malachite" or name.startswith("malachite-"):
             errors.append(
@@ -128,6 +142,50 @@ class CargoLockIntegrityTests(unittest.TestCase):
             [],
             "Found forbidden Cargo.lock package entries:\n" + "\n".join(errors),
         )
+
+    def test_repository_cargo_lock_excludes_vulnerable_crates(self):
+        lockfile_data = tomllib.loads(CARGO_LOCK.read_text(encoding="utf-8"))
+        self.assertGreater(len(lockfile_data.get("package", [])), 0)
+        errors = find_forbidden_lockfile_packages(lockfile_data)
+        self.assertEqual(
+            errors,
+            [],
+            "Found vulnerable Cargo.lock package entries:\n" + "\n".join(errors),
+        )
+
+    def test_rejects_vulnerable_lru_and_crypto_bigint_versions(self):
+        vulnerable_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "lru"
+            version = "0.12.5"
+
+            [[package]]
+            name = "crypto-bigint"
+            version = "0.5.5"
+            """
+        )
+        errors = find_forbidden_lockfile_packages(vulnerable_sample)
+        self.assertEqual(len(errors), 2)
+        self.assertIn("lru 0.12.5", errors[0])
+        self.assertIn("crypto-bigint 0.5.5", errors[1])
+
+        clean_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "lru"
+            version = "0.19.2"
+
+            [[package]]
+            name = "crypto-bigint"
+            version = "0.7.12"
+            """
+        )
+        self.assertEqual(find_forbidden_lockfile_packages(clean_sample), [])
 
     def test_rejects_libp2p_umbrella_and_old_hickory_versions(self):
         vulnerable_sample = tomllib.loads(
