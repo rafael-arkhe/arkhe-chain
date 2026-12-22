@@ -507,6 +507,21 @@ modules = [
 ]
 description = "Camada canônica de avaliação empírica F1–F6 em cognition/arkhe-runtime/arkhe_runtime/ (experiment_contract, agi_eval_protocol, cognitive_candidate_pipeline, isoflop_scaling_fitter, independent_assurance e pretraining_arch_contract)"
 
+# --- Regra fechada do harness canônico único (SingleHarnessRule, fail-closed) ---
+
+[single_harness]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_harness_root = "cognition/arkhe-runtime/arkhe_runtime"
+allowed_paths = [
+    "cognition/arkhe-runtime/arkhe_runtime/eval_harness/__init__.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_harness/decomposition.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_harness/harness_ratio.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_harness/instrument.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_receipt.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_runner.py",
+]
+description = "Lista fechada de módulos eval_* do harness canônico único; rejeita scaffolding ad-hoc específico por benchmark fora desta lista"
+
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---
 
 [reserved_solidity_subtrees.agievm]

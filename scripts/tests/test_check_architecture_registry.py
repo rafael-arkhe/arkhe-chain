@@ -1538,6 +1538,153 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             + "\n".join(f"- {item}" for item in duplicates),
         )
 
+    def test_rejects_bespoke_benchmark_scaffolding_outside_harness(self) -> None:
+        """Rejeita fail-closed módulos eval_* e scaffolding ad-hoc fora do harness canônico único."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        rule = check_architecture_registry.SingleHarnessRule.from_registry(registry)
+        self.assertEqual(rule.owner_repo, "rafael-arkhe/arkhe-chain")
+        self.assertEqual(rule.canonical_harness_root, "cognition/arkhe-runtime/arkhe_runtime")
+
+        # 1. Lista fechada canônica no proprietário deve ser aceita com zero erros.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            for rel_path in sorted(rule.allowed_paths):
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("# canonical single harness\n", encoding="utf-8")
+            errors = check_architecture_registry.validate_single_harness_rule(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(errors, [], msg=errors)
+
+        # 2. Módulo eval_* ad-hoc fora do harness (scripts/eval_gpqa_custom.py) deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            rogue = root / "scripts/eval_gpqa_custom.py"
+            rogue.parent.mkdir(parents=True, exist_ok=True)
+            rogue.write_text("# bespoke benchmark eval\n", encoding="utf-8")
+            errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any(
+                    "SINGLE_HARNESS_BESPOKE_MODULE" in err and "scripts/eval_gpqa_custom.py" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
+        # 3. Módulo eval_* novo mesmo dentro de arkhe_runtime ou eval_harness fora da lista fechada falha fechado.
+        bespoke_inside_runtime = (
+            "cognition/arkhe-runtime/arkhe_runtime/eval_swe_bench.py",
+            "cognition/arkhe-runtime/arkhe_runtime/eval_harness/swe_bench_adapter.py",
+        )
+        for rel_path in bespoke_inside_runtime:
+            with self.subTest(bespoke_path=rel_path):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    self._create_minimal_arkhe_chain(root)
+                    target = root / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("# bespoke inside runtime\n", encoding="utf-8")
+                    errors = check_architecture_registry.validate_repository(
+                        root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
+                    )
+                    self.assertTrue(
+                        any(
+                            "SINGLE_HARNESS_BESPOKE_MODULE" in err and rel_path in err
+                            for err in errors
+                        ),
+                        msg=errors,
+                    )
+
+        # 4. Pacote eval_* fora do harness (python/packages/eval_mmlu/__init__.py) deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            rogue_pkg = root / "python/packages/eval_mmlu/__init__.py"
+            rogue_pkg.parent.mkdir(parents=True, exist_ok=True)
+            rogue_pkg.write_text("# bespoke eval package\n", encoding="utf-8")
+            errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any(
+                    "SINGLE_HARNESS_BESPOKE_PACKAGE" in err
+                    and "python/packages/eval_mmlu/__init__.py" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
+        # 5. Scaffolding ad-hoc específico por benchmark fora do harness deve falhar fechado.
+        scaffolding_paths = (
+            "scripts/arc_benchmark_scaffolding.py",
+            "scripts/gpqa_eval_harness.py",
+        )
+        for rel_path in scaffolding_paths:
+            with self.subTest(scaffolding_path=rel_path):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    self._create_minimal_arkhe_chain(root)
+                    target = root / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("# bespoke benchmark scaffolding\n", encoding="utf-8")
+                    errors = check_architecture_registry.validate_repository(
+                        root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
+                    )
+                    self.assertTrue(
+                        any(
+                            "SINGLE_HARNESS_BESPOKE_MODULE" in err and rel_path in err
+                            for err in errors
+                        ),
+                        msg=errors,
+                    )
+
+        # 6. Módulo eval_* em repositório satélite deve ser rejeitado fail-closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sat_eval = root / "packages/agi-core/src/agi_core/eval_custom_bench.py"
+            sat_eval.parent.mkdir(parents=True, exist_ok=True)
+            sat_eval.write_text("# foreign eval module\n", encoding="utf-8")
+            errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/quadratic-agi", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any(
+                    "SINGLE_HARNESS_FOREIGN_REPO" in err
+                    and "eval_custom_bench.py" in err
+                    and "rafael-arkhe/arkhe-chain" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
+        # 7. Regra permissiva com curinga eval_* em [single_harness] deve falhar fechado no load_registry.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_reg = Path(tmp) / "bad-single-harness.toml"
+            base_text = REGISTRY_PATH.read_text(encoding="utf-8")
+            if "[single_harness]" in base_text:
+                bad_text = base_text.replace(
+                    '"cognition/arkhe-runtime/arkhe_runtime/eval_runner.py"',
+                    '"cognition/arkhe-runtime/arkhe_runtime/eval_*.py"',
+                    1,
+                )
+            else:
+                bad_text = (
+                    base_text
+                    + "\n[single_harness]\n"
+                    + 'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                    + 'canonical_harness_root = "cognition/arkhe-runtime/arkhe_runtime"\n'
+                    + 'allowed_paths = ["cognition/arkhe-runtime/arkhe_runtime/eval_*.py"]\n'
+                )
+            bad_reg.write_text(bad_text, encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                check_architecture_registry.load_registry(bad_reg)
+            self.assertIn("SINGLE_HARNESS_PERMISSIVE_RULE_FORBIDDEN", str(ctx.exception))
+
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
     """Ponto de entrada pytest para validação canônica dos módulos F1–F6."""
@@ -1556,6 +1703,13 @@ def test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha() -> 
     CheckArchitectureRegistryTests(
         "test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha"
     ).test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha()
+
+
+def test_rejects_bespoke_benchmark_scaffolding_outside_harness() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_rejects_bespoke_benchmark_scaffolding_outside_harness"
+    ).test_rejects_bespoke_benchmark_scaffolding_outside_harness()
 
 
 if __name__ == "__main__":

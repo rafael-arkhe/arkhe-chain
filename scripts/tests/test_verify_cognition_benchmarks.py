@@ -480,6 +480,251 @@ class VerifyCognitionBenchmarksTests(unittest.TestCase):
         self.assertTrue(any("false statistical separation" in e for e in errors))
         self.assertTrue(any("false separation" in e for e in errors))
 
+    def test_ci_blocks_per_category_jagged_frontier_drop(self):
+        test_ci_blocks_per_category_jagged_frontier_drop()
+
+    def test_fails_when_ood_long_horizon_partition_missing(self):
+        test_fails_when_ood_long_horizon_partition_missing()
+
+
+def _multi_category_jsonl(
+    domain_scores: dict[str, int],
+    *,
+    overall_score_bps: int,
+    ood_partition: dict | None = None,
+    ood_cases: list[dict] | None = None,
+) -> str:
+    digest = "d" * 64
+    cases = [
+        {
+            "record_type": "case",
+            "suite_version": "cognition-bench/v2",
+            "case_id": f"{dom}-01",
+            "domain": dom,
+            "engine_id": f"arkhe-agent/{dom}/v1",
+            "capability_tier": "baseline-deterministic",
+            "passed": score >= 8000,
+            "score_bps": score,
+            "output_digest": digest,
+            "worker_record_digest": digest,
+            "details": {},
+        }
+        for dom, score in domain_scores.items()
+    ]
+    if ood_cases:
+        cases.extend(ood_cases)
+    summary: dict = {
+        "record_type": "summary",
+        "suite_version": "cognition-bench/v2",
+        "capability_tier": "baseline-deterministic",
+        "claim_boundary": "baseline deterministic suite only; does not demonstrate causal validity or AGI capability",
+        "total_cases": len(cases),
+        "passed_cases": sum(1 for c in cases if c.get("passed", False)),
+        "overall_score_bps": overall_score_bps,
+        "domains": {
+            dom: {"total": 1, "passed": 1 if score >= 8000 else 0, "mean_score_bps": score}
+            for dom, score in domain_scores.items()
+        },
+        "calibration_metrics": {
+            "calibrated_cases": 2,
+            "insufficient_history_cases": 1,
+            "max_brier_score_ppm": 250000,
+            "max_expected_calibration_error_bps": 0,
+        },
+        "suite_digest": digest,
+    }
+    if ood_partition is not None:
+        summary["ood_long_horizon"] = ood_partition
+    return "\n".join(json.dumps(r, ensure_ascii=False) for r in [*cases, summary]) + "\n"
+
+
+def _multi_category_baseline(
+    domain_floors: dict[str, int],
+    *,
+    min_overall_score_bps: int = 8500,
+    frontier_parity: dict | None = None,
+    ood_benchmark_gate: dict | None = None,
+) -> dict:
+    baseline: dict = {
+        "suite_version": "cognition-bench/v2",
+        "expected_capability_tier": "baseline-deterministic",
+        "min_total_cases": len(domain_floors),
+        "min_overall_score_bps": min_overall_score_bps,
+        "expected_suite_digest": "d" * 64,
+        "domains": {
+            dom: {"min_cases": 1, "min_mean_score_bps": floor}
+            for dom, floor in domain_floors.items()
+        },
+        "calibration_bounds": {
+            "min_calibrated_cases": 2,
+            "min_insufficient_history_cases": 1,
+            "max_brier_score_ppm": 250000,
+            "max_expected_calibration_error_bps": 0,
+        },
+    }
+    if frontier_parity is not None:
+        baseline["frontier_parity"] = frontier_parity
+    if ood_benchmark_gate is not None:
+        baseline["ood_benchmark_gate"] = ood_benchmark_gate
+    return baseline
+
+
+def test_ci_blocks_per_category_jagged_frontier_drop() -> None:
+    """CI deve bloquear queda pontual por categoria mesmo quando a média agregada sobe."""
+    baseline = _multi_category_baseline(
+        {
+            "reasoning": 8000,
+            "planning": 8200,
+            "learning": 8000,
+            "elementary_counting": 8000,
+        },
+        min_overall_score_bps=8500,
+        frontier_parity={
+            "human_parity_floor_bps": 8000,
+            "max_category_drop_bps": 0,
+            "category_floors_bps": {
+                "reasoning": 8000,
+                "planning": 8200,
+                "learning": 8000,
+                "elementary_counting": 9000,
+            },
+        },
+    )
+
+    # 1. Média agregada sobe para 8875 (>= 8500), mas `elementary_counting` colapsa para 5500.
+    jagged_out = _multi_category_jsonl(
+        {
+            "reasoning": 10000,
+            "planning": 10000,
+            "learning": 10000,
+            "elementary_counting": 5500,
+        },
+        overall_score_bps=8875,
+    )
+    gate = bench.FrontierParityDiffGate.from_baseline(baseline)
+    cases, summary = bench.parse_jsonl(jagged_out)
+    gate_errors = gate.evaluate(summary, cases)
+    assert gate_errors, "FrontierParityDiffGate deve bloquear colapso pontual de categoria"
+    assert any("elementary_counting" in e and "jagged frontier" in e.lower() for e in gate_errors)
+
+    ci_errors = bench.verify_against_baseline(jagged_out, jagged_out, baseline)
+    assert ci_errors, "verify_against_baseline deve falhar em queda por categoria"
+    assert any("elementary_counting" in e for e in ci_errors)
+
+    # 2. Categoria adicional abaixo do piso de paridade humana também é bloqueada.
+    extra_cat_out = _multi_category_jsonl(
+        {
+            "reasoning": 9800,
+            "planning": 9800,
+            "learning": 9800,
+            "elementary_counting": 9800,
+            "tool_recovery": 6200,
+        },
+        overall_score_bps=9080,
+    )
+    extra_errors = bench.verify_against_baseline(extra_cat_out, extra_cat_out, baseline)
+    assert any("tool_recovery" in e for e in extra_errors)
+
+    # 3. Quando todas as categorias atendem ao piso de paridade humana, o gate aprova.
+    passing_out = _multi_category_jsonl(
+        {
+            "reasoning": 9000,
+            "planning": 9000,
+            "learning": 9000,
+            "elementary_counting": 9200,
+        },
+        overall_score_bps=9050,
+    )
+    assert bench.verify_against_baseline(passing_out, passing_out, baseline) == []
+
+
+def test_fails_when_ood_long_horizon_partition_missing() -> None:
+    """Gate OOD deve falhar fechado sem partição OOD transversal de longo horizonte (sem warning)."""
+    domain_scores = {"causal": 9500, "planning": 9500}
+    no_ood_out = _multi_category_jsonl(domain_scores, overall_score_bps=9500)
+    baseline = _multi_category_baseline(
+        {"causal": 9000, "planning": 9000},
+        min_overall_score_bps=9000,
+        ood_benchmark_gate={
+            "partition_name": "ood_long_horizon",
+            "min_ood_episodes": 2,
+            "min_cross_domain_categories": 2,
+            "min_horizon_steps": 6,
+            "min_ood_score_bps": 8500,
+            "required_domains": ["causal", "planning"],
+        },
+    )
+
+    # 1. Sem partição OOD -> falha fechada (nunca warning permissivo).
+    missing_errors = bench.verify_against_baseline(no_ood_out, no_ood_out, baseline)
+    assert missing_errors, "Partição OOD ausente deve falhar fechado"
+    assert any("ood" in e.lower() and "missing" in e.lower() for e in missing_errors)
+
+    # 2. Chamada explícita com require_ood_partition=True também falha fechado mesmo sem chave no baseline.
+    plain_baseline = _multi_category_baseline(
+        {"causal": 9000, "planning": 9000}, min_overall_score_bps=9000
+    )
+    req_errors = bench.verify_against_baseline(
+        no_ood_out, no_ood_out, plain_baseline, require_ood_partition=True
+    )
+    assert any("ood" in e.lower() and "missing" in e.lower() for e in req_errors)
+
+    # 3. Tentativa de reativar fallback de warning permissivo é bloqueada fail-closed.
+    warn_baseline = copy.deepcopy(baseline)
+    warn_baseline["ood_benchmark_gate"]["warn_only"] = True
+    warn_errors = bench.verify_against_baseline(no_ood_out, no_ood_out, warn_baseline)
+    assert any("warning" in e.lower() and "forbidden" in e.lower() for e in warn_errors)
+
+    warn_status_out = _multi_category_jsonl(
+        domain_scores,
+        overall_score_bps=9500,
+        ood_partition={
+            "schema_version": bench.OOD_BENCHMARK_GATE_SCHEMA_VERSION,
+            "partition": "ood_long_horizon",
+            "episode_count": 0,
+            "domains": [],
+            "min_horizon_steps": 0,
+            "mean_score_bps": 0,
+            "status": "warning",
+        },
+    )
+    warn_status_errors = bench.verify_against_baseline(warn_status_out, warn_status_out, baseline)
+    assert any("warning" in e.lower() and "forbidden" in e.lower() for e in warn_status_errors)
+
+    # 4. Partição OOD com horizonte curto ou domínio único (não transversal) falha fechado.
+    shallow_ood_out = _multi_category_jsonl(
+        domain_scores,
+        overall_score_bps=9500,
+        ood_partition={
+            "schema_version": bench.OOD_BENCHMARK_GATE_SCHEMA_VERSION,
+            "partition": "ood_long_horizon",
+            "episode_count": 2,
+            "domains": ["causal"],
+            "min_horizon_steps": 3,
+            "mean_score_bps": 9200,
+            "status": "passed",
+        },
+    )
+    shallow_errors = bench.verify_against_baseline(shallow_ood_out, shallow_ood_out, baseline)
+    assert any("cross-domain" in e.lower() for e in shallow_errors)
+    assert any("horizon" in e.lower() for e in shallow_errors)
+
+    # 5. Partição OOD transversal de longo horizonte válida passa.
+    valid_ood_out = _multi_category_jsonl(
+        domain_scores,
+        overall_score_bps=9500,
+        ood_partition={
+            "schema_version": bench.OOD_BENCHMARK_GATE_SCHEMA_VERSION,
+            "partition": "ood_long_horizon",
+            "episode_count": 4,
+            "domains": ["causal", "planning"],
+            "min_horizon_steps": 8,
+            "mean_score_bps": 9100,
+            "status": "passed",
+        },
+    )
+    assert bench.verify_against_baseline(valid_ood_out, valid_ood_out, baseline) == []
+
 
 if __name__ == "__main__":
     unittest.main()
