@@ -808,6 +808,29 @@ impl FilesystemCheckpointStore {
             return Err(err);
         }
 
+        if staged.target_path.is_file() {
+            if let Some(active) = self.load_verified(&staged.target_path)? {
+                let selection_verdict = HarnessSelectionVerdict::evaluate(&active, &loaded);
+                if !selection_verdict.is_promoted() {
+                    let _rollback = self.rollback_staged(
+                        &staged.target_path,
+                        &staged.stage_path,
+                        previous_digest,
+                        &selection_verdict.reason,
+                    )?;
+                    return Err(CheckpointCommitError::HarnessSelectionRegression {
+                        baseline_convergence_score_bps: selection_verdict
+                            .baseline_convergence_score_bps,
+                        candidate_convergence_score_bps: selection_verdict
+                            .candidate_convergence_score_bps,
+                        baseline_brier_score_ppm: selection_verdict.baseline_brier_score_ppm,
+                        candidate_brier_score_ppm: selection_verdict.candidate_brier_score_ppm,
+                        verdict: Box::new(selection_verdict),
+                    });
+                }
+            }
+        }
+
         self.promote_staged(staged, previous_digest)
     }
 
@@ -1207,6 +1230,18 @@ fn validate_lineage(
                 return Err(CheckpointCommitError::ParentDigestMismatch {
                     expected: Some(current.payload_digest),
                     actual: candidate.parent_digest,
+                });
+            }
+            let selection_verdict = HarnessSelectionVerdict::evaluate(current, candidate);
+            if !selection_verdict.is_promoted() {
+                return Err(CheckpointCommitError::HarnessSelectionRegression {
+                    baseline_convergence_score_bps: selection_verdict
+                        .baseline_convergence_score_bps,
+                    candidate_convergence_score_bps: selection_verdict
+                        .candidate_convergence_score_bps,
+                    baseline_brier_score_ppm: selection_verdict.baseline_brier_score_ppm,
+                    candidate_brier_score_ppm: selection_verdict.candidate_brier_score_ppm,
+                    verdict: Box::new(selection_verdict),
                 });
             }
             Ok(Some(current.payload_digest))
