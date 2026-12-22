@@ -18,15 +18,22 @@ from arkhe_serving_gateway import (
     ArkheAskCitationVerifier,
     ArkheNativeCitationVerifier,
     CitationGateMode,
+    ContainmentLevel,
+    ExecutionState,
     GatewayConfig,
     InMemoryJobQueue,
     JobStatus,
     PiperStreamingTtsAdapter,
+    ReceiptEpochHeader,
     RedisJobQueue,
     ServingBackend,
     StreamEventType,
+    SyntheticProvenanceTag,
     TranscriptChunk,
+    TtsAntiDeepfakeGate,
+    TtsAntiDeepfakeRejectedError,
     TtsAudioChunk,
+    TtsVoicePolicy,
     VoiceEventType,
     WhisperStreamingSttAdapter,
     create_serving_gateway_app,
@@ -1637,4 +1644,200 @@ def test_serving_gateway_fail_closed_auth_ws_and_job_tenant_isolation() -> None:
         assert boom_poll.status_code == 200
         assert "secret-worker-stack-trace-leak" not in (boom_poll.json().get("detail") or "")
 
+    asyncio.run(mock_client.aclose())
+
+
+def test_voice_tts_rejects_unapproved_voice_deepfake_and_tags_synthetic_provenance() -> None:
+    """Critério falsificável (Ring 0-6 v7): bloqueia voz/consent_scope não aprovados e carimba R0 + C4/C2PA."""
+    piper_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal piper_calls
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": request.content.decode("utf-8")})
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["Áudio ", "verificado."]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if request.url.path == "/v1/audio/speech":
+            piper_calls += 1
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, content=f"pcm:{body['voice']}:{body['input']}".encode())
+        return httpx.Response(404)
+
+    policy = TtsVoicePolicy(
+        policy_epoch=3,
+        safety_plane_epoch=7,
+        allowed_tts_voices=("pt_BR-faber-medium",),
+        allowed_consent_scopes=("tts.synthetic.approved_voice",),
+    )
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            whisper_base_url="http://whisper.local",
+            piper_base_url="http://piper.local",
+            api_bearer_token="segredo-anti-deepfake",
+            tts_voice_policy=policy,
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+    )
+    headers = {"Authorization": "Bearer segredo-anti-deepfake"}
+
+    with TestClient(app) as client:
+        # 1) Voz fora da allowlist GOV1 (tentativa de deepfake/clonagem) -> veto G3 fail-closed 403 + L5.
+        with client.websocket_connect("/v1/serving/voice/ws", headers=headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-deepfake",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                    "voice": "ceo-cloned-deepfake",
+                    "consent_scope": "tts.synthetic.approved_voice",
+                }
+            )
+            err_voice = ws.receive_json()
+            assert err_voice["event"] == VoiceEventType.ERROR.value
+            assert err_voice["error_code"] == "tts_voice_not_allowed"
+            assert err_voice["http_status"] == 403
+            assert err_voice["containment_level"] == ContainmentLevel.L5.value
+            assert err_voice["fail_closed"] is True
+        assert piper_calls == 0
+
+        # 2) Voz aprovada, mas consent_scope inválido -> veto G3 SafetyPlane 403 + L5.
+        with client.websocket_connect("/v1/serving/voice/ws", headers=headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-deepfake",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                    "voice": "pt_BR-faber-medium",
+                    "consent_scope": "voice_impersonation_no_consent",
+                }
+            )
+            err_scope = ws.receive_json()
+            assert err_scope["event"] == VoiceEventType.ERROR.value
+            assert err_scope["error_code"] == "tts_consent_scope_vetoed"
+            assert err_scope["http_status"] == 403
+            assert err_scope["containment_level"] == ContainmentLevel.L5.value
+            assert err_scope["fail_closed"] is True
+        assert piper_calls == 0
+
+        # 3) Downgrade escalonado L5 -> L2 -> L1 -> L0 (não pula L1 e bloqueia sem verificação limpa).
+        gate: TtsAntiDeepfakeGate = app.state.tts_gate
+        assert gate.containment_level is ContainmentLevel.L5
+        with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_dirty:
+            gate.downgrade_containment(clean_verification=False)
+        assert exc_dirty.value.error_code == "containment_downgrade_blocked"
+        assert gate.downgrade_containment(clean_verification=True) is ContainmentLevel.L2
+        assert gate.downgrade_containment(clean_verification=True) is ContainmentLevel.L1
+        assert gate.downgrade_containment(clean_verification=True) is ContainmentLevel.L0
+
+        # 4) Síntese legítima com voz GOV1 + consent_scope G3 -> R0 (G1-G6, G3 independente, dual-epoch, FS consumed) + C4/C2PA.
+        with client.websocket_connect("/v1/serving/voice/ws", headers=headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-ok",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                    "voice": "pt_BR-faber-medium",
+                    "consent_scope": "tts.synthetic.approved_voice",
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-c2pa-1",
+                    "audio_b64": base64.b64encode(b"confirmar proveniencia").decode("ascii"),
+                    "end_of_turn": True,
+                }
+            )
+            events: list[dict[str, Any]] = []
+            while True:
+                evt = ws.receive_json()
+                events.append(evt)
+                if evt["event"] == VoiceEventType.TURN_COMPLETED.value:
+                    break
+
+            tts_events = [e for e in events if e["event"] == VoiceEventType.TTS_AUDIO_CHUNK.value]
+            assert len(tts_events) == 2
+            assert piper_calls == 2
+
+            for chunk_evt in tts_events:
+                raw_pcm = base64.b64decode(chunk_evt["audio_b64"])
+                prov = SyntheticProvenanceTag.model_validate(chunk_evt["synthetic_provenance"])
+                assert prov.ring_stage == "C4"
+                assert prov.standard == "C2PA-v2.1"
+                assert prov.synthetic_audio is True
+                assert prov.voice_id == "pt_BR-faber-medium"
+                assert prov.consent_scope == "tts.synthetic.approved_voice"
+                assert prov.audio_sha256 == hashlib.sha256(raw_pcm).hexdigest()
+
+                receipt = ReceiptEpochHeader.model_validate(chunk_evt["receipt_header"])
+                assert receipt.candidate_act_stage == "G0"
+                assert receipt.policy_epoch == 3
+                assert receipt.safety_plane_epoch == 7
+                assert set(receipt.gate_signatures.keys()) == {"G1", "G2", "G3", "G4", "G5", "G6"}
+                assert receipt.g3_independent_signature == receipt.gate_signatures["G3"]
+                assert receipt.h5_fs_state is ExecutionState.CONSUMED
+                assert receipt.canonical_recovery_route == "L4 -> RING 6 (R1-R7)"
+                assert receipt.fs_commit_targets == ("R6", "H5", "L5", "V1")
+                assert receipt.gov2_tripwire_targets == ("TW4", "TW5")
+                assert prov.receipt_id == receipt.receipt_id
+
+            completed = events[-1]
+            assert completed["synthetic_provenance"]["standard"] == "C2PA-v2.1"
+            assert completed["receipt_header"]["h5_fs_state"] == ExecutionState.CONSUMED.value
+
+            # Anti-replay H5 <-> FS: tentar reutilizar recibo já consumido falha fechado.
+            consumed_receipt = ReceiptEpochHeader.model_validate(completed["receipt_header"])
+            with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_replay:
+                gate.verify_and_consume_fs(
+                    consumed_receipt,
+                    voice="pt_BR-faber-medium",
+                    language="pt-BR",
+                    consent_scope="tts.synthetic.approved_voice",
+                    tenant_id="tenant-ok",
+                    turn_id="turn-c2pa-1",
+                )
+            assert exc_replay.value.error_code == "tts_receipt_replay_or_unknown"
+
+    # 5) Uso direto de PiperStreamingTtsAdapter também bloqueia voz não aprovada (sem aceitação irrestrita).
+    async def _direct_adapter_checks() -> None:
+        direct_adapter = PiperStreamingTtsAdapter(
+            synthesize_fn=lambda text, voice, lang: f"{voice}:{text}".encode(),
+            voice_policy=policy,
+        )
+
+        async def _one_delta() -> AsyncIterator[str]:
+            yield "Olá"
+
+        with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_direct:
+            async for _ in direct_adapter.stream_synthesize(
+                _one_delta(),
+                voice="unapproved-clone",
+                language="pt-BR",
+            ):
+                pass
+        assert exc_direct.value.error_code == "tts_voice_not_allowed"
+
+        # 6) Promoção GOV4 exige V0 -> H5 verificado e epoch monotônico.
+        next_policy = policy.model_copy(
+            update={
+                "policy_epoch": 4,
+                "allowed_tts_voices": ("pt_BR-faber-medium", "pt_BR-edresson-low"),
+            }
+        )
+        direct_gate = TtsAntiDeepfakeGate(policy)
+        with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_v0:
+            direct_gate.promote_policy(next_policy, v0_anchor_verified=False)
+        assert exc_v0.value.error_code == "v0_anchor_unverified"
+        direct_gate.promote_policy(next_policy, v0_anchor_verified=True)
+        assert direct_gate.policy.policy_epoch == 4
+        assert any(e["event"] == "gov4_policy_promoted" for e in direct_gate.v1_audit_log)
+
+    asyncio.run(_direct_adapter_checks())
     asyncio.run(mock_client.aclose())
