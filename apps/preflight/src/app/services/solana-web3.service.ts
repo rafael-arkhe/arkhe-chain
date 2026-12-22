@@ -495,7 +495,7 @@ export class SolanaWeb3Service {
       commitmentMatches: false,
       blockTimeCompliesWithGeneratedAt: false,
       driftSeconds: null,
-      driftFormatted: '—',
+      driftFormatted: '–',
       programLogs: [],
       rawResult: null
     };
@@ -540,7 +540,7 @@ export class SolanaWeb3Service {
 
       // Check blockTime against generated_at
       let driftSeconds: number | null = null;
-      let driftFormatted = '—';
+      let driftFormatted = '–';
       let compliesWithGen = false;
 
       if (blockTime && generatedAtIso) {

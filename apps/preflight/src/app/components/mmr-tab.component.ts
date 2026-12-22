@@ -15,7 +15,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
         <div class="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 class="text-base font-semibold text-white flex items-center gap-2">
-              <mat-icon class="text-indigo-400" svgIcon="terrain"></mat-icon>
+              <mat-icon class="text-sky-400" svgIcon="terrain"></mat-icon>
               <span>Explorador Visual e Simulador de Merkle Mountain Range (MMR)</span>
             </h2>
             <p class="text-xs text-slate-400 mt-1">
@@ -55,7 +55,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-5 text-xs font-mono">
               <div class="bg-slate-950/60 p-3 rounded-xl border border-slate-800">
                 <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Pico Responsável</span>
-                <span class="text-lg font-bold text-indigo-400">Pico {{ res.peakIndex }}</span>
+                <span class="text-lg font-bold text-sky-400">Pico {{ res.peakIndex }}</span>
               </div>
               <div class="bg-slate-950/60 p-3 rounded-xl border border-slate-800">
                 <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Altura do Pico (Height)</span>
@@ -80,7 +80,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
           <span class="font-semibold text-white">Cordilheira de Árvores Binárias Perfeitas</span>
           <div class="flex items-center gap-3 text-[11px] font-mono text-slate-400">
             <span class="flex items-center gap-1"><span class="w-3 h-3 rounded-full bg-cyan-400"></span> Folha Alvo</span>
-            <span class="flex items-center gap-1"><span class="w-3 h-3 rounded-full bg-indigo-500"></span> Pico (Peak)</span>
+            <span class="flex items-center gap-1"><span class="w-3 h-3 rounded-full bg-sky-500"></span> Pico (Peak)</span>
           </div>
         </div>
 

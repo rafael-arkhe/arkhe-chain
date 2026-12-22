@@ -162,14 +162,14 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                       class="text-[10px] font-mono px-2 py-0.5 rounded"
                       [class.bg-rose-950/60]="c.severity === 'hard'"
                       [class.text-rose-300]="c.severity === 'hard'"
-                      [class.bg-indigo-950/60]="c.severity === 'external'"
-                      [class.text-indigo-300]="c.severity === 'external'"
+                      [class.bg-sky-950/60]="c.severity === 'external'"
+                      [class.text-sky-300]="c.severity === 'external'"
                       [class.bg-slate-800]="c.severity === 'heuristic'"
                       [class.text-slate-400]="c.severity === 'heuristic'">
                       {{ c.severity }}
                     </span>
                   </td>
-                  <td class="py-3 px-4 text-slate-400 capitalize">{{ c.category || '—' }}</td>
+                  <td class="py-3 px-4 text-slate-400 capitalize">{{ c.category || '–' }}</td>
                   <td class="py-3 px-4 font-mono text-[11px] text-slate-300 max-w-xs truncate" [attr.title]="c.detail">
                     {{ c.detail }}
                   </td>

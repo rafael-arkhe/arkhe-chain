@@ -481,21 +481,21 @@ function mapEncypherReport(
         ? raw['hard_binding_sha256']
         : ctx.sha256,
     certificate: {
-      subject: typeof certObj['subject'] === 'string' ? certObj['subject'] : '—',
+      subject: typeof certObj['subject'] === 'string' ? certObj['subject'] : '–',
       issuer:
         typeof certObj['issuer'] === 'string'
           ? certObj['issuer']
           : typeof trustObj['issuer'] === 'string'
             ? trustObj['issuer']
-            : '—',
+            : '–',
       serialNumber: typeof certObj['serial_number'] === 'string'
         ? certObj['serial_number']
         : typeof certObj['serialNumber'] === 'string'
           ? certObj['serialNumber']
-          : '—',
-      validFrom: typeof certObj['valid_from'] === 'string' ? certObj['valid_from'] : '—',
-      validTo: typeof certObj['valid_to'] === 'string' ? certObj['valid_to'] : '—',
-      fingerprintSha256: typeof certObj['fingerprint_sha256'] === 'string' ? certObj['fingerprint_sha256'] : '—',
+          : '–',
+      validFrom: typeof certObj['valid_from'] === 'string' ? certObj['valid_from'] : '–',
+      validTo: typeof certObj['valid_to'] === 'string' ? certObj['valid_to'] : '–',
+      fingerprintSha256: typeof certObj['fingerprint_sha256'] === 'string' ? certObj['fingerprint_sha256'] : '–',
       status: normalizeCertificateStatus(trustStatus),
     },
     assertions,
@@ -562,12 +562,12 @@ function mapC2paToolOutput(
       format: typeof active['format'] === 'string' ? active['format'] : ctx.mimeType,
       hardBindingSha256: ctx.sha256,
       certificate: {
-        subject: typeof sigInfo['common_name'] === 'string' ? sigInfo['common_name'] : '—',
-        issuer: typeof sigInfo['issuer'] === 'string' ? sigInfo['issuer'] : '—',
-        serialNumber: typeof sigInfo['cert_serial_number'] === 'string' ? sigInfo['cert_serial_number'] : '—',
-        validFrom: typeof sigInfo['time'] === 'string' ? sigInfo['time'] : '—',
-        validTo: '—',
-        fingerprintSha256: '—',
+        subject: typeof sigInfo['common_name'] === 'string' ? sigInfo['common_name'] : '–',
+        issuer: typeof sigInfo['issuer'] === 'string' ? sigInfo['issuer'] : '–',
+        serialNumber: typeof sigInfo['cert_serial_number'] === 'string' ? sigInfo['cert_serial_number'] : '–',
+        validFrom: typeof sigInfo['time'] === 'string' ? sigInfo['time'] : '–',
+        validTo: '–',
+        fingerprintSha256: '–',
         status: normalizeCertificateStatus(trust),
       },
       assertions,

@@ -152,7 +152,7 @@ describe('AudioTabComponent', () => {
     fixture.componentRef.setInput('audioMetrics', {
       source: 'browser_dsp',
       badgeLabel: 'DSP Local (Navegador)',
-      methodNote: 'Aproximação PCM local calculada no Web Worker (16 kHz mono) — não equivale a embeddings neurais CLAP de servidor.',
+      methodNote: 'Aproximação PCM local calculada no Web Worker (16 kHz mono) – não equivale a embeddings neurais CLAP de servidor.',
       cards: [
         {id: 'rms_energy_distance', label: 'Distância de Energia RMS', value: '0.0150', detail: 'PCM local', tone: 'neutral'},
         {id: 'zero_crossing_delta', label: 'Delta de Cruzamento por Zero', value: '0.0080', detail: 'ZCR local', tone: 'cyan'},

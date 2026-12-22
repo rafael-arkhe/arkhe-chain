@@ -223,7 +223,7 @@ describe('SolanaTabComponent', () => {
       commitmentMatches: false,
       blockTimeCompliesWithGeneratedAt: false,
       driftSeconds: null,
-      driftFormatted: '—',
+      driftFormatted: '–',
       programLogs: [],
       rawResult: null,
     });
