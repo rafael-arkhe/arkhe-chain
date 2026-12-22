@@ -46,15 +46,21 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
   try {
     const response = await fetch(`http://127.0.0.1:${port}/health-check`);
     assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
     const cspHeader = response.headers.get('content-security-policy');
     assert.ok(cspHeader, 'Expected Content-Security-Policy header on HTTP response');
-    assert.equal(cspHeader, OFFLINE_CSP);
     assert.doesNotMatch(cspHeader, /fonts\.googleapis\.com|fonts\.gstatic\.com/i);
 
     const directives = parseCsp(cspHeader);
+    const scriptSrc = directives.get('script-src') ?? [];
+    assert.equal(scriptSrc.length, 2);
+    assert.equal(scriptSrc[0], "'self'");
+    assert.match(scriptSrc[1], /^'nonce-[0-9a-f]{32}'$/);
+    assert.ok(!scriptSrc.includes("'unsafe-inline'"), 'script-src must not permit unsafe-inline');
     assert.deepEqual(directives.get('font-src'), ["'self'"]);
     assert.deepEqual(directives.get('style-src'), ["'self'", "'unsafe-inline'"]);
     assert.deepEqual(directives.get('connect-src'), ["'self'"]);
+    assert.doesNotMatch(OFFLINE_CSP, /script-src[^;]*'unsafe-inline'/);
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
