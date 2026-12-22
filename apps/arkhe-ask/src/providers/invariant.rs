@@ -33,12 +33,15 @@ impl ReqwestCrossEncoderTransport {
         endpoint: impl Into<String>,
         timeout: Duration,
         bearer_token: Option<String>,
-    ) -> Self {
-        Self {
-            endpoint: endpoint.into(),
+    ) -> Result<Self, String> {
+        let endpoint = endpoint.into().trim().to_string();
+        crate::validate_outbound_url(&endpoint, crate::allow_loopback_upstreams_from_env())
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        Ok(Self {
+            endpoint,
             timeout,
             bearer_token,
-        }
+        })
     }
 }
 
@@ -110,7 +113,7 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
                 endpoint.clone(),
                 timeout,
                 bearer_token.clone(),
-            ));
+            )?);
             let mut reranker =
                 CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
             if let Some(token) = bearer_token {

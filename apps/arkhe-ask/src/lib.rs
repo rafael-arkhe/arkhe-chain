@@ -62,6 +62,7 @@ pub fn allow_loopback_upstreams_from_env() -> bool {
 ///
 /// Rejeita sempre:
 /// - esquemas diferentes de `http` e `https` (`file://`, `gopher://`, `ftp://`, `data:`, etc.);
+/// - `http://` em texto claro para hosts não-loopback;
 /// - credenciais embutidas na URL (`user:pass@host`);
 /// - endereços de metadata de nuvem (`169.254.169.254`, `169.254.0.0/16`, `metadata.google.internal`, `fd00:ec2::254`, `fe80::/10`);
 /// - endereços não especificados (`0.0.0.0`, `::`).
@@ -98,16 +99,59 @@ pub fn validate_outbound_url(raw: &str, allow_loopback: bool) -> Result<reqwest:
     {
         return Err(format!("host de metadata bloqueado por SSRF: {host_lower}"));
     }
-    if !allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost")) {
+    let is_loopback_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if !allow_loopback && is_loopback_name {
         return Err(format!("host loopback bloqueado por SSRF: {host_lower}"));
     }
 
     let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+    let parsed_ip = ip_candidate.parse::<IpAddr>().ok();
+    if let Some(ip) = parsed_ip {
         validate_outbound_ip(ip, allow_loopback)?;
     }
 
+    let is_loopback = is_loopback_name || parsed_ip.is_some_and(is_loopback_ip);
+    if parsed.scheme() == "http" && !is_loopback {
+        return Err(format!(
+            "HTTP em texto claro não é permitido para host não-loopback: {host_lower}"
+        ));
+    }
+
     Ok(parsed)
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
+}
+
+/// Constrói cliente HTTP assíncrono canônico de saída com redirecionamentos desabilitados
+/// (`reqwest::redirect::Policy::none()`) para impedir SSRF via respostas 3xx.
+pub fn build_egress_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("falha ao construir cliente HTTP de saída: {e}"))
+}
+
+/// Constrói cliente HTTP bloqueante canônico de saída com redirecionamentos desabilitados
+/// (`reqwest::redirect::Policy::none()`) para impedir SSRF via respostas 3xx.
+pub fn build_blocking_egress_client(
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("falha ao construir cliente HTTP bloqueante de saída: {e}"))
 }
 
 fn validate_outbound_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
