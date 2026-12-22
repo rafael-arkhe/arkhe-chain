@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
 ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v2"
@@ -42,6 +43,75 @@ ACAL_LESION_MODES = (
 PROVISIONAL_SCHEMA_TRACKING_ALPHA = 0.75
 # Limiar de ruído derivado em simulação (τ: DERIVADO), alinhado a `gwt_hot.rs`.
 DERIVED_NOISE_THRESHOLD = 0.177479194022
+# Limite padrão da trilha longitudinal imutável de snapshots/deriva no SelfModel.
+DEFAULT_SELF_MODEL_HISTORY_LIMIT = 128
+SELF_MODEL_HISTORY_DOMAIN = b"ARKHE:SELF_MODEL:HISTORY_ENTRY:v1\x00"
+SELF_MODEL_HISTORY_GENESIS_DIGEST = "0" * 64
+
+
+@dataclass(frozen=True)
+class SelfModelHistoryEntry:
+    """Entrada imutável da trilha longitudinal de snapshots/deriva do SelfModel."""
+
+    run_index: int
+    step_index: int
+    modeling_scope: str
+    calibration_confidence_bps: int | None
+    observed_domain_count: int
+    state_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "calibration_confidence_bps": self.calibration_confidence_bps,
+            "modeling_scope": self.modeling_scope,
+            "observed_domain_count": self.observed_domain_count,
+            "run_index": self.run_index,
+            "state_digest": self.state_digest,
+            "step_index": self.step_index,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SelfModelHistoryEntry:
+        if not isinstance(data, dict):
+            raise ValueError("SelfModelHistoryEntry requer dicionário JSON válido")
+        raw_run = data.get("run_index")
+        raw_step = data.get("step_index")
+        raw_scope = data.get("modeling_scope")
+        raw_conf = data.get("calibration_confidence_bps")
+        raw_domains = data.get("observed_domain_count")
+        raw_digest = data.get("state_digest")
+
+        if isinstance(raw_run, bool) or not isinstance(raw_run, int) or raw_run < 0:
+            raise ValueError("SelfModelHistoryEntry.run_index deve ser inteiro >= 0")
+        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
+            raise ValueError("SelfModelHistoryEntry.step_index deve ser inteiro >= 0")
+        if not isinstance(raw_scope, str) or raw_scope not in ACAL_MODELING_SCOPES:
+            raise ValueError(f"SelfModelHistoryEntry.modeling_scope inválido: {raw_scope!r}")
+        if raw_conf is not None and (
+            isinstance(raw_conf, bool)
+            or not isinstance(raw_conf, int)
+            or not (0 <= raw_conf <= 10_000)
+        ):
+            raise ValueError(
+                "SelfModelHistoryEntry.calibration_confidence_bps deve ser None ou inteiro em [0, 10000]"
+            )
+        if isinstance(raw_domains, bool) or not isinstance(raw_domains, int) or raw_domains < 0:
+            raise ValueError("SelfModelHistoryEntry.observed_domain_count deve ser inteiro >= 0")
+        if (
+            not isinstance(raw_digest, str)
+            or len(raw_digest) != 64
+            or not all(c in "0123456789abcdef" for c in raw_digest)
+        ):
+            raise ValueError("SelfModelHistoryEntry.state_digest deve ter 64 hex minúsculos")
+
+        return cls(
+            run_index=raw_run,
+            step_index=raw_step,
+            modeling_scope=raw_scope,
+            calibration_confidence_bps=raw_conf,
+            observed_domain_count=raw_domains,
+            state_digest=raw_digest,
+        )
 
 
 class AcalCompetingSignalPayload(TypedDict):

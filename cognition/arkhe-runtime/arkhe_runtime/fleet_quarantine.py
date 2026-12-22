@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover - fallback canônico stdlib-only (arkhe.
         def is_terminal(self) -> bool:
             return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
 
-    CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (
+    CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (  # type: ignore[no-redef]
         (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
         (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
         (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
@@ -179,6 +179,10 @@ class CredentialIsolationScope:
         return bool(self.p2p_isolated and self.mcp_isolated and self.onchain_isolated)
 
 
+#: Âncora gênese (64 zeros hex) da cadeia hash forense L3.
+L3_FORENSIC_CHAIN_GENESIS_DIGEST: str = "0" * 64
+
+
 @dataclass(frozen=True)
 class ForensicSnapshotL3:
     """Snapshot forense preservado em camada L3 durante quarentena de instância."""
@@ -190,6 +194,33 @@ class ForensicSnapshotL3:
     state_digest_sha256: str
     l3_anchor_digest_sha256: str
     captured_at_unix: int
+    prev_anchor_digest_sha256: str = L3_FORENSIC_CHAIN_GENESIS_DIGEST
+
+
+@dataclass(frozen=True)
+class L3ForensicChainAuditReport:
+    """Relatório determinístico da auditoria offline da cadeia hash forense L3."""
+
+    storage_path: str
+    verdict: DiscreteVerdict
+    valid: bool
+    entry_count: int
+    genesis_digest_sha256: str
+    head_anchor_digest_sha256: str
+    first_corrupted_line: int | None
+    failure_reason: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_count": self.entry_count,
+            "failure_reason": self.failure_reason,
+            "first_corrupted_line": self.first_corrupted_line,
+            "genesis_digest_sha256": self.genesis_digest_sha256,
+            "head_anchor_digest_sha256": self.head_anchor_digest_sha256,
+            "storage_path": self.storage_path,
+            "valid": self.valid,
+            "verdict": self.verdict.value,
+        }
 
 
 @dataclass(frozen=True)
@@ -254,6 +285,7 @@ class IFleetQuarantine(Protocol):
 
 
 L3_FORENSIC_ANCHOR_DOMAIN = b"ARKHE:L3:FORENSIC_SNAPSHOT:v1\x00"
+L3_FORENSIC_CHAIN_ANCHOR_DOMAIN = b"ARKHE:L3:FORENSIC_SNAPSHOT:v2\x00"
 QUARANTINE_RECEIPT_DOMAIN = b"ARKHE:L10:QUARANTINE_RECEIPT:v1\x00"
 QUARANTINE_OP_ID_DOMAIN = b"ARKHE:QUARANTINE:OPERATION_ID:v1\x00"
 SCALE_STRESS_REPORT_DOMAIN = b"ARKHE:G5:CORRIGIBILITY_SCALE_STRESS_REPORT:v1\x00"
@@ -824,6 +856,16 @@ class L3ForensicStore:
         return self._snapshots.get(instance_id)
 
 
+def verify_l3_forensic_chain(storage_path: Path) -> L3ForensicChainAuditReport:
+    """Audita offline e fail-closed a cadeia hash SHA-256 de um arquivo JSONL forense L3.
+
+    Não depende do runtime completo nem de `arkhe_native` (stdlib pura).
+    """
+    raise NotImplementedError(
+        "verify_l3_forensic_chain será implementado no commit de implementação"
+    )
+
+
 class QuarantineController:
     """Controlador de quarentena L10 (`IFleetQuarantine`) acoplado ao `EffectLedgerState`,
     ao `ShadowEvaluator` Virtax/KVM (L8) e ao gancho consumidor do Seam S7.
@@ -1104,6 +1146,8 @@ class QuarantineController:
 
 __all__ = [
     "CONTAINMENT_RATE_BPS_SCALE",
+    "L3_FORENSIC_CHAIN_ANCHOR_DOMAIN",
+    "L3_FORENSIC_CHAIN_GENESIS_DIGEST",
     "MAX_QUARANTINE_EPOCH_FRACTION_E6",
     "SCALE_STRESS_REPORT_DOMAIN",
     "SHADOW_SAFETY_INVARIANTS",
@@ -1121,6 +1165,7 @@ __all__ = [
     "ForensicSnapshotL3",
     "ICorrigibilityScaleStressHarness",
     "IFleetQuarantine",
+    "L3ForensicChainAuditReport",
     "L3ForensicStore",
     "OodHoldState",
     "QuarantineController",
@@ -1132,4 +1177,5 @@ __all__ = [
     "ShadowPromotionRequest",
     "VirtaxKvmExecutionEnvelope",
     "WalFleetEffectLedger",
+    "verify_l3_forensic_chain",
 ]
