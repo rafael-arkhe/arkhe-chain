@@ -38,7 +38,7 @@ from agi_core.copilot.schemas import (
     ProposalOutcome,
     SafetyDecision,
 )
-from agi_core.receipt_kernel import keccak256, keccak256_hex
+from agi_core.receipt_kernel import EffectLedgerError, keccak256, keccak256_hex
 
 # Chaves determinísticas padrão das contas 0 e 1 do Anvil (uso exclusivo em testes locais).
 ANVIL_ACCOUNT0_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -149,6 +149,7 @@ class _StubJsonRpcGateServer:
         self.next_decision_code = REASON_APPROVED
         self.next_safety_approved = True
         self.next_veto_hash = ZERO_BYTES32
+        self.next_proposal_hash_override: str | None = None
         self._block = 0
         self._last_nonces: dict[str, int] = {}
         self._tx_receipts: dict[str, dict[str, Any]] = {}
@@ -189,24 +190,48 @@ class _StubJsonRpcGateServer:
         sender = str(tx.get("from", "")).strip().lower()
         return sender or ZERO_ADDRESS
 
+    def _extract_proposal_fields_from_calldata(self, calldata: bytes) -> tuple[str, str]:
+        """Extrai `(proposal_hash, context_hash)` da struct `Proposal` no calldata de `evaluateProposalWithCompliance`."""
+        fallback_proposal_hash = keccak256_hex(f"prop:stub:{self._block}".encode())
+        fallback_context_hash = keccak256_hex(b"ctx:stub")
+        if calldata[:4] == self.evaluate_selector and len(calldata) >= 4 + 32:
+            body = calldata[4:]
+            proposal_offset = int.from_bytes(body[0:32], "big")
+            prop_buf = body[proposal_offset:]
+            if len(prop_buf) >= 5 * 32:
+                proposal_hash = "0x" + prop_buf[0:32].hex()
+                context_hash = "0x" + prop_buf[4 * 32 : 5 * 32].hex()
+                return proposal_hash, context_hash
+        return fallback_proposal_hash, fallback_context_hash
+
     def _encode_gate_decision(
-        self, decision_code: str, safety_approved: bool, veto_hash: str
+        self,
+        decision_code: str,
+        safety_approved: bool,
+        veto_hash: str,
+        *,
+        proposal_hash: str | None = None,
+        context_hash: str | None = None,
     ) -> tuple[str, str]:
-        proposal_hash = keccak256_hex(f"prop:stub:{self._block}".encode())
+        effective_proposal_hash = (
+            self.next_proposal_hash_override
+            or proposal_hash
+            or keccak256_hex(f"prop:stub:{self._block}".encode())
+        )
         model_id = keccak256_hex(b"model:arkhe-n1-copilot:1.0.0")
-        context_hash = keccak256_hex(b"ctx:stub")
+        effective_context_hash = context_hash or keccak256_hex(b"ctx:stub")
         receipt_hash = keccak256_hex(
-            f"receipt:{decision_code}:{safety_approved}:{veto_hash}:{self._block}".encode()
+            f"receipt:{effective_proposal_hash}:{decision_code}:{safety_approved}:{veto_hash}:{self._block}".encode()
         )
         sealed_enc = encode_tuple(
             [
-                (False, _enc_bytes32(proposal_hash)),
+                (False, _enc_bytes32(effective_proposal_hash)),
                 (False, _enc_bytes32(model_id)),
                 (True, _enc_string("arkhe-n1-copilot")),
                 (True, _enc_string("1.0.0")),
                 (False, _enc_bytes32(self.policy_id)),
                 (True, _enc_string(self.policy_version)),
-                (False, _enc_bytes32(context_hash)),
+                (False, _enc_bytes32(effective_context_hash)),
                 (False, _enc_uint(9200)),
                 (False, _enc_uint(1200)),
                 (False, _enc_bool(safety_approved)),
@@ -248,21 +273,30 @@ class _StubJsonRpcGateServer:
             if selector == self.compute_digest_selector:
                 return keccak256_hex(calldata)
             if selector == self.evaluate_selector:
+                proposal_hash, context_hash = self._extract_proposal_fields_from_calldata(calldata)
                 encoded, _ = self._encode_gate_decision(
                     self.next_decision_code,
                     self.next_safety_approved,
                     self.next_veto_hash,
+                    proposal_hash=proposal_hash,
+                    context_hash=context_hash,
                 )
                 return encoded
             raise ValueError(f"Seletor desconhecido: 0x{selector.hex()}")
         if method == "eth_sendTransaction":
             tx = params[0] if params and isinstance(params[0], dict) else {}
+            raw_data = str(tx.get("data", "0x"))
+            cleaned = raw_data[2:] if raw_data.startswith("0x") else raw_data
+            calldata = bytes.fromhex(cleaned) if cleaned else b""
+            proposal_hash, context_hash = self._extract_proposal_fields_from_calldata(calldata)
             signer_key = self._extract_signer_key_from_tx(tx)
             self._last_nonces[signer_key] = self.get_last_nonce(signer_key) + 1
             _, receipt_hash = self._encode_gate_decision(
                 self.next_decision_code,
                 self.next_safety_approved,
                 self.next_veto_hash,
+                proposal_hash=proposal_hash,
+                context_hash=context_hash,
             )
             self._block += 1
             tx_hash = keccak256_hex(f"tx:{self._block}:{receipt_hash}".encode())
@@ -280,7 +314,7 @@ class _StubJsonRpcGateServer:
                         "topics": [
                             self.receipt_sealed_topic0,
                             receipt_hash,
-                            keccak256_hex(b"ctx:stub"),
+                            context_hash,
                             self.next_decision_code,
                         ],
                         "data": "0x",
@@ -743,6 +777,22 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
             _, final_a = _read_nonce_hex(calldata_a)
             self.assertEqual(after_b1, 1)
             self.assertEqual(final_a, 2)
+
+    def test_fail_closed_effect_ledger_rejects_divergent_proposal_hash(self) -> None:
+        """Garante que o check `FAIL_CLOSED: OnChainReceipt divergente no Commit` permanece ativo."""
+        with _StubJsonRpcGateServer() as server:
+            server.next_proposal_hash_override = keccak256_hex(b"tampered-proposal-hash")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                client = copilot_shim.AgiN1CopilotClient(
+                    rpc_url=server.rpc_url,
+                    gate_address=GATE_ADDRESS,
+                    private_key=ANVIL_ACCOUNT0_PK,
+                )
+
+            with self.assertRaises(EffectLedgerError) as ctx:
+                client.submit_proposal(_build_proposal(proposal_id="prop-divergent-hash"))
+            self.assertIn("FAIL_CLOSED: OnChainReceipt divergente no Commit", str(ctx.exception))
 
     def test_lgpd_blocks_plaintext_pii_and_mutable_model_aliases(self) -> None:
         """Confirma salvaguarda LGPD / Decreto 13.135/2026 via `N1Proposal` canônica de `agi-core`."""
