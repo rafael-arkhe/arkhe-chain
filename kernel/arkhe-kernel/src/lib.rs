@@ -4,6 +4,7 @@ pub mod attestation;
 pub mod constitutional;
 pub mod domain_evidence;
 pub mod mcu_bridge;
+pub mod motion_control;
 pub mod semantic_evidence;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
@@ -49,6 +50,10 @@ pub use domain_evidence::{
 pub use host_telemetry::{
     HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
     TelemetryAttestationError, VerifiedHostTelemetry, HOST_TELEMETRY_ATTESTATION_DOMAIN,
+};
+pub use motion_control::{
+    MotionControlCommand, MotionControlError, MotionControlKind, MotionController,
+    VerifiedMotionOutput,
 };
 pub use safety_client::{
     from_protocol_estop_state, to_protocol_estop_state, PreDispatchActuatorCommand,
