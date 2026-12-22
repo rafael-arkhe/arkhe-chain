@@ -404,5 +404,109 @@ groups:
           description: "A latência p95 até o primeiro frame SSE (arkhe_ask_stream_ttft_ms_bucket) excedeu 2000ms por >10m para provider={{ $labels.provider }}."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheaskstreamttftslow"
 
+      # Backlog de quarentena Kafka no arkhe-ask (aviso: > 0 por 15m)
+      - alert: ArkheAskKafkaQuarantineBacklog
+        expr: max(arkhe_kafka_quarantine_rows) > 0
+        for: 15m
+        labels:
+          severity: warning
+          slo: kafka-quarantine
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog de quarentena Kafka no arkhe-ask (> 0 por 15m)"
+          description: "O gauge arkhe_kafka_quarantine_rows permaneceu acima de 0 por >15m, indicando registros isolados em quarentena/poison-pill aguardando triagem no arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaquarantinebacklog"
+
+      # Backlog crítico de quarentena Kafka no arkhe-ask (crítico: > 50 por 5m)
+      - alert: ArkheAskKafkaQuarantineBacklog
+        expr: max(arkhe_kafka_quarantine_rows) > 50
+        for: 5m
+        labels:
+          severity: critical
+          slo: kafka-quarantine
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog crítico de quarentena Kafka no arkhe-ask (> 50 por 5m)"
+          description: "O gauge arkhe_kafka_quarantine_rows superou 50 registros em quarentena por >5m, indicando acúmulo crítico de mensagens isoladas no consumidor Kafka do arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaquarantinebacklog"
+
+  - name: arkhe_serving_gateway_slo_rules
+    interval: 30s
+    rules:
+      # Razão de erros HTTP 5xx/503 do arkhe-serving-gateway nas janelas de burn-rate (5m e 1h)
+      - record: arkhe:serving_gateway_error_ratio:rate5m
+        expr: |
+          (
+            sum (rate(arkhe_serving_requests_total{status_code=~"5.."}[5m]))
+            or
+            sum (rate(arkhe_serving_requests_total[5m])) * 0
+          )
+          /
+          clamp_min(sum (rate(arkhe_serving_requests_total[5m])), 1e-9)
+
+      - record: arkhe:serving_gateway_error_ratio:rate1h
+        expr: |
+          (
+            sum (rate(arkhe_serving_requests_total{status_code=~"5.."}[1h]))
+            or
+            sum (rate(arkhe_serving_requests_total[1h])) * 0
+          )
+          /
+          clamp_min(sum (rate(arkhe_serving_requests_total[1h])), 1e-9)
+
+      # SLO de disponibilidade 99.9% (orçamento = 0.001): burn-rate 14.4x multi-janela (5m e 1h)
+      - alert: ArkheServingGatewayAvailabilityFastBurn
+        expr: |
+          arkhe:serving_gateway_error_ratio:rate5m > (14.4 * 0.001)
+          and
+          arkhe:serving_gateway_error_ratio:rate1h > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          slo: availability
+          burn_rate: "14.4x"
+          service: arkhe-serving-gateway
+          service_name: arkhe-serving-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Queima rápida do SLO de disponibilidade (14.4x) no arkhe-serving-gateway"
+          description: "O arkhe-serving-gateway está consumindo o orçamento de erro de disponibilidade 99.9% (HTTP 5xx/503) acima de 14.4x nas janelas de 5m e 1h. Inspecione arkhe_serving_requests_total e logs JSON correlacionados por trace_id."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheservinggatewayavailabilityfastburn"
+
+      # Latência p95 do arkhe-serving-gateway acima de 2.5s por rota
+      - alert: ArkheServingGatewayLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le, route) (rate(arkhe_serving_request_duration_seconds_bucket[5m]))) > 2.5
+        for: 5m
+        labels:
+          severity: warning
+          slo: latency
+          service: arkhe-serving-gateway
+          service_name: arkhe-serving-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Latência p95 elevada no arkhe-serving-gateway (route={{ $labels.route }})"
+          description: "A latência p95 de arkhe_serving_request_duration_seconds_bucket excedeu 2.5s por >5m na rota {{ $labels.route }}. Verifique saturação de backends upstream (vLLM, Ollama, arkhe-ask) e filas assíncronas."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheservinggatewaylatencyhigh"
+
+      # Pico de falhas em backends upstream no arkhe-serving-gateway (>= 5 erros em 5m)
+      - alert: ArkheServingGatewayUpstreamErrorsSpike
+        expr: sum by (backend, error_code) (increase(arkhe_serving_upstream_errors_total[5m])) >= 5
+        for: 1m
+        labels:
+          severity: warning
+          slo: upstream-reliability
+          service: arkhe-serving-gateway
+          service_name: arkhe-serving-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Pico de erros de upstream no arkhe-serving-gateway (backend={{ $labels.backend }}, error_code={{ $labels.error_code }})"
+          description: "O arkhe-serving-gateway registrou >=5 falhas em arkhe_serving_upstream_errors_total nos últimos 5m para backend={{ $labels.backend }} (error_code={{ $labels.error_code }}). Inspecione saúde do upstream e circuit breakers."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheservinggatewayupstreamerrorsspike"
+
+
 
 
