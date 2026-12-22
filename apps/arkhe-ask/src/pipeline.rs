@@ -68,6 +68,19 @@ pub struct GeneratedAnswer {
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String>;
+
+    /// Gera a resposta emitindo chunks textuais incrementais via `delta_tx` antes de
+    /// retornar o [`GeneratedAnswer`] consolidado para verificação *fail-closed* no
+    /// `CitationVerifier`. Provedores sem streaming nativo herdam o fallback para `answer`.
+    async fn stream_answer(
+        &self,
+        query: &str,
+        chunks: &[StoredChunk],
+        delta_tx: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<GeneratedAnswer, String> {
+        let _ = delta_tx;
+        self.answer(query, chunks).await
+    }
 }
 
 /// Embeds text into the vector space the chunk store indexes. Implemented
@@ -101,6 +114,15 @@ impl<T: ChunkStore + ?Sized> ChunkStore for Box<T> {
 impl<T: LlmProvider + ?Sized> LlmProvider for Box<T> {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String> {
         (**self).answer(query, chunks).await
+    }
+
+    async fn stream_answer(
+        &self,
+        query: &str,
+        chunks: &[StoredChunk],
+        delta_tx: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<GeneratedAnswer, String> {
+        (**self).stream_answer(query, chunks, delta_tx).await
     }
 }
 
@@ -456,7 +478,11 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
         self
     }
 
-    pub async fn ask(&self, tenant: &str, query: &str) -> Result<AskResponse, AskError> {
+    async fn retrieve_and_validate(
+        &self,
+        tenant: &str,
+        query: &str,
+    ) -> Result<RetrievalBatch, AskError> {
         if tenant.trim().is_empty() {
             return Err(AskError::Unauthorized);
         }
@@ -469,14 +495,14 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             .instrument(tracing::info_span!("arkhe.ask.rag.retrieve"))
             .await
             .map_err(AskError::Store)?;
-        let chunks = retrieved.chunks;
+        let chunks = &retrieved.chunks;
         if !retrieved.evidence.is_empty() {
             if retrieved.evidence.len() != chunks.len() {
                 return Err(AskError::Store(
                     "invalid retrieval inclusion evidence".into(),
                 ));
             }
-            for (e, c) in retrieved.evidence.iter().zip(&chunks) {
+            for (e, c) in retrieved.evidence.iter().zip(chunks) {
                 if e.id != c.id || e.text != c.text {
                     return Err(AskError::Store(
                         "invalid retrieval inclusion evidence".into(),
@@ -500,12 +526,16 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
         if chunks.is_empty() {
             return Err(AskError::Store("no evidence retrieved".into()));
         }
-        let generated = self
-            .llm
-            .answer(query, &chunks)
-            .instrument(tracing::info_span!("arkhe.ask.rag.generate"))
-            .await
-            .map_err(AskError::Llm)?;
+        Ok(retrieved)
+    }
+
+    fn verify_and_seal(
+        &self,
+        tenant: &str,
+        retrieved: RetrievalBatch,
+        generated: GeneratedAnswer,
+    ) -> Result<AskResponse, AskError> {
+        let chunks = retrieved.chunks;
 
         // The layer that makes this more than a RAG tutorial.
         let evidence: Vec<Evidence<'_>> = chunks
@@ -579,5 +609,35 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             custody_proof: None,
             custody_receipt_id: None,
         })
+    }
+
+    pub async fn ask(&self, tenant: &str, query: &str) -> Result<AskResponse, AskError> {
+        let retrieved = self.retrieve_and_validate(tenant, query).await?;
+        let generated = self
+            .llm
+            .answer(query, &retrieved.chunks)
+            .instrument(tracing::info_span!("arkhe.ask.rag.generate"))
+            .await
+            .map_err(AskError::Llm)?;
+        self.verify_and_seal(tenant, retrieved, generated)
+    }
+
+    /// Executa o pipeline `/v1/ask/stream` emitindo chunks incrementais via `delta_tx`
+    /// e preservando a verificação *fail-closed* no `CitationVerifier` antes de retornar
+    /// [`AskResponse`] (ou [`AskError::UnsupportedClaim`]).
+    pub async fn ask_stream(
+        &self,
+        tenant: &str,
+        query: &str,
+        delta_tx: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<AskResponse, AskError> {
+        let retrieved = self.retrieve_and_validate(tenant, query).await?;
+        let generated = self
+            .llm
+            .stream_answer(query, &retrieved.chunks, delta_tx)
+            .instrument(tracing::info_span!("arkhe.ask.rag.generate"))
+            .await
+            .map_err(AskError::Llm)?;
+        self.verify_and_seal(tenant, retrieved, generated)
     }
 }
