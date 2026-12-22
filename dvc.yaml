@@ -34,6 +34,22 @@ stages:
       manifest = compute_dvc_manifest_sha256('.dvc/config', artifacts);
       print(json.dumps({'stage': 'verify_arkhe_ask_rag_fixtures', 'files': len(artifacts), 'dvc_manifest_sha256': manifest}, sort_keys=True))"
 
+  verify_f1_finetuning_dataset:
+    desc: >-
+      Versiona e valida a integridade determinística SHA-256 do dataset F1 de fine-tuning
+      (`SFT/QLoRA/DPO`) vinculado ao remote DVC configurado em `.dvc/config`.
+    deps:
+      - .dvc/config
+      - cognition/benchmarks/v2/ptbr_tech_code_fertility.jsonl
+      - cognition/arkhe-runtime/arkhe_runtime/finetuning_pipeline.py
+    cmd: >-
+      python3 -c "import hashlib, json, pathlib;
+      from arkhe_runtime.mlops_tracking import compute_dvc_manifest_sha256;
+      p = pathlib.Path('cognition/benchmarks/v2/ptbr_tech_code_fertility.jsonl');
+      digest = hashlib.sha256(p.read_bytes()).hexdigest();
+      manifest = compute_dvc_manifest_sha256('.dvc/config', {p.as_posix(): digest});
+      print(json.dumps({'stage': 'verify_f1_finetuning_dataset', 'f1_dataset_sha256': digest, 'dvc_manifest_sha256': manifest}, sort_keys=True))"
+
   record_mlops_eval:
     desc: >-
       Ingere o EvaluationReceipt JSON produzido pelo eval_runner no

@@ -1446,3 +1446,221 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
             adapter_bytes=run_1.adapter_bytes,
         )
         assert resolved_adapter == promoted
+
+
+def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """Teste consumidor obrigatório: pipeline Ray (`SFT/QLoRA/DPO`) + MLflow/DVC + gate `PretrainingModelRegistry`."""
+    import hashlib
+    from pathlib import Path
+
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningJobSpec,
+        FineTuningMethod,
+        FineTuningPipelineAdapter,
+        FineTuningPipelineError,
+        OodF6EvaluationEvidence,
+        RayFineTuningPipeline,
+        sign_finetuning_promotion_bundle,
+    )
+    from arkhe_runtime.mlops_tracking import MlflowOrLocalTracker
+    from arkhe_runtime.ray_executor import RayExecutorAdapter
+
+    repo_root = Path(__file__).resolve().parents[2]
+    dvc_config_path = repo_root / ".dvc" / "config"
+    dvc_yaml_path = repo_root / "dvc.yaml"
+    f1_corpus_path = (
+        repo_root / "cognition" / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+    )
+    assert dvc_yaml_path.is_file()
+    assert "verify_f1_finetuning_dataset:" in dvc_yaml_path.read_text(encoding="utf-8")
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-ft-base",
+        model_version="2.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-ft",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    base_1b = ladder.target_1b_artifact
+
+    f1_corpus_sha256 = hashlib.sha256(f1_corpus_path.read_bytes()).hexdigest()
+    tracker = MlflowOrLocalTracker(Path(str(tmp_path)) / "ft_ledger.jsonl")
+
+    with RayExecutorAdapter(allow_local_fallback=True, ray_module=None) as ray_exec:
+        pipeline = RayFineTuningPipeline(
+            ray_executor=ray_exec,
+            tracker=tracker,
+            dvc_config_path=dvc_config_path,
+        )
+        assert isinstance(pipeline, FineTuningPipelineAdapter)
+        dvc_manifest_sha256 = pipeline.compute_f1_dvc_manifest_sha256(
+            {f1_corpus_path.relative_to(repo_root).as_posix(): f1_corpus_sha256}
+        )
+
+        # 1. Sem avaliação OOD F6 aprovada -> pipeline registra no ledger mas bloqueia emissão do bundle
+        qlora_spec = FineTuningJobSpec(
+            job_id="ft-qlora-2026-001",
+            method=FineTuningMethod.QLORA,
+            base_model_id=base_1b.manifest.model_id,
+            target_model_id="arkhe-w3-ft-qlora-1b",
+            target_model_version="2.1.0-qlora",
+            base_weights_sha256=base_1b.weights_sha256,
+            f1_dataset_manifest_blake3=f1_corpus_sha256,
+            f1_experiment_hash=F1_EXPERIMENT_HASH,
+            dvc_manifest_sha256=dvc_manifest_sha256,
+            commit_sha="a" * 40,
+            experiment_name="arkhe-ray-finetuning",
+            learning_rate=2e-4,
+            num_epochs=3,
+            batch_size=4,
+            lora_r=8,
+            lora_alpha=16,
+            num_shards=2,
+            min_ood_f6_score=0.75,
+        )
+
+        with pytest.raises(FineTuningPipelineError) as exc_missing_ood:
+            pipeline.run(
+                qlora_spec,
+                base_manifest=base_1b.manifest,
+                ood_evidence=None,
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                recorded_at=FIXED_NOW + 10,
+            )
+        assert exc_missing_ood.value.reason == "missing_ood_f6_evidence"
+
+        low_ood = OodF6EvaluationEvidence(
+            f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+            f6_assurance_verdict=AssuranceGateStatus.NOT_DEMONSTRATED,
+            f6_decision_digest="f" * 64,
+            ood_score=0.62,
+            retention_score=0.96,
+            ece=0.04,
+            external_replication_count=1,
+            global_agi_validated=False,
+        )
+        with pytest.raises(FineTuningPipelineError) as exc_unapproved_ood:
+            pipeline.run(
+                qlora_spec,
+                base_manifest=base_1b.manifest,
+                ood_evidence=low_ood,
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                recorded_at=FIXED_NOW + 11,
+            )
+        assert exc_unapproved_ood.value.reason == "ood_f6_evaluation_not_approved"
+
+        # 2. Com avaliação OOD F6 aprovada -> emite FineTuningPromotionBundle assinado para SFT, QLoRA e DPO
+        approved_ood = OodF6EvaluationEvidence(
+            f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+            f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            f6_decision_digest="f" * 64,
+            ood_score=0.86,
+            retention_score=0.97,
+            ece=0.03,
+            external_replication_count=1,
+            global_agi_validated=False,
+        )
+
+        for method in (FineTuningMethod.SFT, FineTuningMethod.QLORA, FineTuningMethod.DPO):
+            spec = replace(
+                qlora_spec,
+                job_id=f"ft-{method.value}-2026-ok",
+                method=method,
+                target_model_id=f"arkhe-w3-ft-{method.value}-1b",
+                target_model_version=f"2.1.0-{method.value}",
+            )
+            result = pipeline.run(
+                spec,
+                base_manifest=base_1b.manifest,
+                ood_evidence=approved_ood,
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                recorded_at=FIXED_NOW + 20,
+            )
+            assert result.promotion_bundle.signature is not None
+            assert result.promotion_bundle.f1_dataset_manifest_blake3 == f1_corpus_sha256
+            assert result.promotion_bundle.dvc_manifest_sha256 == dvc_manifest_sha256
+            assert result.promotion_bundle.global_agi_validated is False
+            assert len(result.shard_losses) == 2
+
+            registry.pin(
+                result.manifest,
+                actor_id="ft-pinner-01",
+                weights_bytes=result.weights_bytes,
+                now=FIXED_NOW + 25,
+            )
+
+            # 3. Controles negativos fail-closed no PretrainingModelRegistry:
+            # 3a. Bundle sem assinatura -> bloqueado
+            unsigned_bundle = replace(result.promotion_bundle, signature=None)
+            with pytest.raises(ModelRegistryLifecycleError) as exc_unsigned:
+                registry.promote(
+                    result.manifest.model_id,
+                    promotion_bundle=unsigned_bundle,
+                    actor_id="ft-promoter-01",
+                    weights_bytes=result.weights_bytes,
+                    expected_dvc_manifest_sha256=dvc_manifest_sha256,
+                    now=FIXED_NOW + 26,
+                )
+            assert exc_unsigned.value.reason == "missing_finetuning_bundle_signature"
+
+            # 3b. Vínculo F1 adulterado (reassinado com dataset F1 diferente) -> bloqueado
+            mismatched_f1_bundle = sign_finetuning_promotion_bundle(
+                replace(
+                    result.promotion_bundle,
+                    f1_dataset_manifest_blake3=_flip_hex_char(f1_corpus_sha256),
+                    signature=None,
+                ),
+                private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                signed_at=FIXED_NOW + 27,
+            )
+            with pytest.raises(ModelRegistryLifecycleError) as exc_f1:
+                registry.promote(
+                    result.manifest.model_id,
+                    promotion_bundle=mismatched_f1_bundle,
+                    actor_id="ft-promoter-01",
+                    weights_bytes=result.weights_bytes,
+                    expected_dvc_manifest_sha256=dvc_manifest_sha256,
+                    now=FIXED_NOW + 27,
+                )
+            assert exc_f1.value.reason == "f1_dataset_manifest_mismatch"
+
+            # 3c. Promoção válida com bundle assinado e evidência OOD F6 aprovada -> promovido e resolvido
+            promo = registry.promote(
+                result.manifest.model_id,
+                promotion_bundle=result.promotion_bundle,
+                actor_id="ft-promoter-01",
+                weights_bytes=result.weights_bytes,
+                expected_dvc_manifest_sha256=dvc_manifest_sha256,
+                now=FIXED_NOW + 30,
+            )
+            assert promo.model_id == result.manifest.model_id
+            assert promo.weights_sha256 == result.weights_sha256
+            assert promo.global_agi_validated is False
+            resolved = registry.resolve(
+                result.manifest.model_id,
+                weights_bytes=result.weights_bytes,
+            )
+            assert resolved.verified is True
+            assert resolved.manifest.dataset_manifest_blake3 == f1_corpus_sha256
+
+    persisted_runs = tracker.read_records()
+    assert len(persisted_runs) == 5
+    assert persisted_runs[-1].artifact_digests["dvc_manifest_sha256"] == dvc_manifest_sha256
+    assert persisted_runs[-1].tags["arkhe.eval_gate_status"] == "independent_pass"

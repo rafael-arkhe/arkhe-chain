@@ -15,6 +15,12 @@ export type SlideOverDialogProps = {
   closeLabel?: string;
   id?: string;
   className?: string;
+  /**
+   * Quando verdadeiro, bloqueia o fechamento do painel (tecla Escape, clique no
+   * backdrop, `onOpenChange(false)` e botão `<Dialog.Close>`) enquanto uma
+   * mutação está em andamento, replicando o contrato de `ConfirmDialog`.
+   */
+  busy?: boolean;
   error?: ReactNode;
   success?: ReactNode;
   returnFocusTo?: RefObject<HTMLElement | null>;
@@ -32,20 +38,32 @@ export function SlideOverDialog({
   closeLabel = 'Fechar painel',
   id,
   className,
+  busy = false,
   error,
   success,
   returnFocusTo,
   onCloseAutoFocus,
   children,
 }: SlideOverDialogProps) {
+  function handleOpenChange(nextOpen: boolean) {
+    if (!nextOpen && busy) return;
+    onOpenChange(nextOpen);
+  }
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="slide-over-backdrop" />
         <Dialog.Content
           id={id}
           className={className ? `slide-over-content ${className}` : 'slide-over-content'}
           {...(description ? {} : { 'aria-describedby': undefined })}
+          onEscapeKeyDown={event => {
+            if (busy) event.preventDefault();
+          }}
+          onPointerDownOutside={event => {
+            if (busy) event.preventDefault();
+          }}
           onCloseAutoFocus={event => {
             if (onCloseAutoFocus) {
               onCloseAutoFocus(event);
@@ -81,6 +99,7 @@ export function SlideOverDialog({
                 type="button"
                 className="equipe-icon-btn slide-over-close"
                 aria-label={closeLabel}
+                disabled={busy}
               >
                 <X size={18} aria-hidden="true" />
               </button>

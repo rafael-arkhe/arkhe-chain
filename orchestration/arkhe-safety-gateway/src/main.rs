@@ -309,8 +309,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .clone()
                 .unwrap_or_else(|| "0x0000000000000000000000000000000000000000".into());
             (
-                Arc::new(CosmWasmXClockObserver::new(lcd, xclock_addr)),
-                Arc::new(EvmJsonRpcSafetyPlaneClient::new(rpc, sp_addr, from)),
+                Arc::new(
+                    CosmWasmXClockObserver::new(lcd, xclock_addr)
+                        .map_err(|e| format!("FAIL_CLOSED: {e}"))?,
+                ),
+                Arc::new(
+                    EvmJsonRpcSafetyPlaneClient::new(rpc, sp_addr, from)
+                        .map_err(|e| format!("FAIL_CLOSED: {e}"))?,
+                ),
             )
         } else {
             (
