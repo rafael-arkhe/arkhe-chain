@@ -26,6 +26,7 @@ pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
     bearer_token: Option<String>,
+    allow_loopback: bool,
 }
 
 impl ReqwestCrossEncoderTransport {
@@ -33,25 +34,52 @@ impl ReqwestCrossEncoderTransport {
         endpoint: impl Into<String>,
         timeout: Duration,
         bearer_token: Option<String>,
-    ) -> Self {
-        Self {
-            endpoint: endpoint.into(),
+    ) -> Result<Self, String> {
+        Self::new_with_policy(
+            endpoint,
             timeout,
             bearer_token,
-        }
+            crate::allow_loopback_upstreams_from_env(),
+        )
+    }
+
+    /// Constrói transporte HTTP do cross-encoder com política explícita de egress
+    /// (`SafeEgressResolver` + `Policy::none()`).
+    pub fn new_with_policy(
+        endpoint: impl Into<String>,
+        timeout: Duration,
+        bearer_token: Option<String>,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
+        let endpoint = endpoint.into().trim().to_string();
+        crate::validate_outbound_url(&endpoint, allow_loopback)
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        Ok(Self {
+            endpoint,
+            timeout,
+            bearer_token,
+            allow_loopback,
+        })
+    }
+
+    /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste).
+    pub fn with_allow_loopback(mut self, allow_loopback: bool) -> Self {
+        self.allow_loopback = allow_loopback;
+        self
     }
 }
 
 impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
-        let endpoint = self.endpoint.clone();
+        let allow_loopback = self.allow_loopback;
+        let validated = crate::validate_outbound_url(&self.endpoint, allow_loopback)
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        let endpoint = validated.to_string();
         let timeout = self.timeout;
         let bearer_token = self.bearer_token.clone();
         let payload = request.clone();
         std::thread::spawn(move || {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(timeout)
-                .build()
+            let client = crate::build_blocking_egress_client(timeout, allow_loopback, None)
                 .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
             let mut req = client.post(&endpoint).json(&payload);
             if let Some(token) = bearer_token {
@@ -91,6 +119,9 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
                 .ok_or_else(|| {
                     format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado")
                 })?;
+            let allow_loopback = crate::allow_loopback_upstreams_from_env();
+            crate::validate_outbound_url(&endpoint, allow_loopback)
+                .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
             let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -106,11 +137,12 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
-            let transport = Arc::new(ReqwestCrossEncoderTransport::new(
+            let transport = Arc::new(ReqwestCrossEncoderTransport::new_with_policy(
                 endpoint.clone(),
                 timeout,
                 bearer_token.clone(),
-            ));
+                allow_loopback,
+            )?);
             let mut reranker =
                 CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
             if let Some(token) = bearer_token {

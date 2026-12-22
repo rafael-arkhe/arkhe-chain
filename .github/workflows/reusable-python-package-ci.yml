@@ -30,13 +30,13 @@ on:
     outputs:
       package_dir:
         description: "Diretório do pacote Python validado"
-        value: ${{ jobs.python-package-ci.outputs.package_dir }}
+        value: ${{ jobs.verify.outputs.package_dir }}
       tests_path:
         description: "Caminho resolvido de testes executado pelo pytest"
-        value: ${{ jobs.python-package-ci.outputs.tests_path }}
+        value: ${{ jobs.verify.outputs.tests_path }}
       python_version:
         description: "Versão do Python utilizada no job"
-        value: ${{ jobs.python-package-ci.outputs.python_version }}
+        value: ${{ jobs.verify.outputs.python_version }}
 
 concurrency:
   group: reusable-python-package-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.package_dir }}
@@ -46,8 +46,8 @@ permissions:
   contents: read
 
 jobs:
-  python-package-ci:
-    name: Python Package (${{ inputs.package_dir }})
+  validate:
+    name: "1. validate — Python (${{ inputs.package_dir }})"
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
@@ -131,11 +131,177 @@ jobs:
           set -euo pipefail
           uv run --frozen --no-sync ruff check "${PACKAGE_DIR}"
 
+  compile:
+    name: "2. compile — Python (${{ inputs.package_dir }})"
+    needs: [validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package_dir: ${{ needs.validate.outputs.package_dir }}
+      tests_path: ${{ needs.validate.outputs.tests_path }}
+      python_version: ${{ needs.validate.outputs.python_version }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python (${{ inputs.python_version }})
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Compilar bytecode Python (compileall)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE_DIR: ${{ needs.validate.outputs.package_dir }}
+        run: |
+          set -euo pipefail
+          python -m compileall -q "${PACKAGE_DIR}"
+
+  test:
+    name: "3. test — Python (${{ inputs.package_dir }})"
+    needs: [compile]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package_dir: ${{ needs.compile.outputs.package_dir }}
+      tests_path: ${{ needs.compile.outputs.tests_path }}
+      python_version: ${{ needs.compile.outputs.python_version }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python (${{ inputs.python_version }})
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restaurar cache do uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py${{ inputs.python_version }}-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py${{ inputs.python_version }}-
+            ${{ runner.os }}-uv-
+
+      - name: Instalar uv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Sincronizar dependências congeladas (uv sync --frozen)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          UV_SYNC_ARGS: ${{ inputs.uv_sync_args }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${UV_SYNC_ARGS}" ]]; then
+            read -r -a sync_args <<< "${UV_SYNC_ARGS}"
+            uv sync --frozen "${sync_args[@]}"
+          else
+            uv sync --frozen
+          fi
+
       - name: Executar testes isolados (pytest)
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
-          TESTS_PATH: ${{ steps.resolve.outputs.tests_path }}
+          TESTS_PATH: ${{ needs.compile.outputs.tests_path }}
         run: |
           set -euo pipefail
           uv run --frozen --no-sync pytest "${TESTS_PATH}" --import-mode=importlib -v
+
+  package:
+    name: "4. package — Python (${{ inputs.package_dir }})"
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package_dir: ${{ needs.test.outputs.package_dir }}
+      tests_path: ${{ needs.test.outputs.tests_path }}
+      python_version: ${{ needs.test.outputs.python_version }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python (${{ inputs.python_version }})
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restaurar cache do uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py${{ inputs.python_version }}-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py${{ inputs.python_version }}-
+            ${{ runner.os }}-uv-
+
+      - name: Instalar uv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Empacotar distribuição reproduzível em diretório temporário (uv build --no-sources)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE_DIR: ${{ needs.test.outputs.package_dir }}
+        run: |
+          set -euo pipefail
+          tmp_dist="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dist}"' EXIT
+          uv build --no-sources --out-dir "${tmp_dist}" "${PACKAGE_DIR}"
+          ls -la "${tmp_dist}"
+
+  verify:
+    name: "5. verify — Python (${{ inputs.package_dir }})"
+    needs: [package]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package_dir: ${{ needs.package.outputs.package_dir }}
+      tests_path: ${{ needs.package.outputs.tests_path }}
+      python_version: ${{ needs.package.outputs.python_version }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar manifesto e contrato do pacote Python
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE_DIR: ${{ needs.package.outputs.package_dir }}
+          TESTS_PATH: ${{ needs.package.outputs.tests_path }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "${PACKAGE_DIR}/pyproject.toml" ]]; then
+            echo "FAIL_CLOSED: pyproject.toml ausente em ${PACKAGE_DIR}" >&2
+            exit 1
+          fi
+          if [[ ! -e "${TESTS_PATH}" ]]; then
+            echo "FAIL_CLOSED: caminho de testes ausente: ${TESTS_PATH}" >&2
+            exit 1
+          fi
+          echo "PASS: estágios validate->compile->test->package->verify concluídos para ${PACKAGE_DIR}"

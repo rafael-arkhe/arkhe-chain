@@ -23,12 +23,13 @@ impl PgOperations {
         if tenant.trim().is_empty() {
             return Err(Error::Journal("tenant required".into()));
         }
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(url)
-            .await
-            .map_err(db)?;
+        let pool = arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(
+            5,
+            std::time::Duration::from_secs(5),
+        )
+        .connect(url)
+        .await
+        .map_err(db)?;
         let privileged:bool=sqlx::query_scalar("SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb FROM pg_roles WHERE rolname=current_user").fetch_one(&pool).await.map_err(db)?;
         if privileged {
             return Err(Error::Journal("runtime role must not bypass RLS".into()));
@@ -274,5 +275,28 @@ impl PgOperations {
             .replace('"', r#"\""#)
             .replace('\n', r"\n");
         Ok(format!("# TYPE arkhe_bugbounty_manual_reconciliation_required gauge\narkhe_bugbounty_manual_reconciliation_required{{tenant=\"{label}\"}} {count}\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn pg_operations_pool_config_disables_statement_cache_by_default() {
+        let cfg = arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(5, Duration::from_secs(5));
+        assert_eq!(cfg.max_connections, 5);
+        assert_eq!(cfg.acquire_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(
+            cfg.statement_cache_capacity, 0,
+            "PgPoolConfig deve desabilitar statement_cache_capacity por padrão para PgBouncer transaction pooling"
+        );
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+            .expect("PgConnectOptions válido");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgConnectOptions deve aplicar statement_cache_capacity: 0, obtido: {opts:?}"
+        );
     }
 }

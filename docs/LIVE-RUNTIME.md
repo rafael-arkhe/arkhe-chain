@@ -163,18 +163,10 @@ Esta matriz resume onde cada componente executa localmente e em CI para manter p
 ### Reproduzindo o ambiente de CI localmente
 
 ```bash
-# 1. Diagnóstico fail-closed de toolchain e bootstrap travado
-make doctor
-make bootstrap
+# 1. Pipeline local canônico fail-closed (estágios 1–6: validate -> compile -> test -> package -> verify -> install)
+make pipeline-local
 
-# 2. Portões estáticos, contratos, Rust e testes Python do workspace
-make verify-static
-make check-contracts
-make fmt
-make test
-python3 -m unittest discover -s scripts/tests -v
-
-# 3. Runtime persistente em contêiner (Linux/Docker)
+# 2. Runtime persistente em contêiner (Linux/Docker)
 make up RUNTIME_ARGS="--engine docker"
 make live-verify RUNTIME_ARGS="--engine docker"
 ```

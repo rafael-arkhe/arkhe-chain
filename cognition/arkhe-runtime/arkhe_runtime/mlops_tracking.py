@@ -34,7 +34,9 @@ from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
 from arkhe_runtime.model_artifact_manifest import (
+    HarnessArtifactBlock,
     ModelArtifactManifest,
+    ModelArtifactManifestError,
     is_mutable_model_alias,
 )
 
@@ -364,6 +366,7 @@ class EvalRunRecord:
     metrics: Mapping[str, float]
     recorded_at: int
     manifest_digest: str | None = None
+    harness_digest_sha256: str | None = None
     artifact_digests: Mapping[str, str] = field(default_factory=dict)
     tags: Mapping[str, str] = field(default_factory=dict)
     schema_version: str = MLOPS_TRACKING_SCHEMA_VERSION
@@ -381,6 +384,8 @@ class EvalRunRecord:
         recorded_at: int,
         artifact_digests: Mapping[str, str] | None = None,
         tags: Mapping[str, str] | None = None,
+        require_harness: bool = False,
+        expected_harness_digest: str | None = None,
     ) -> EvalRunRecord:
         """Constrói `EvalRunRecord` consumindo digests de um `ModelArtifactManifest` existente."""
         if not isinstance(manifest, ModelArtifactManifest):
@@ -388,11 +393,76 @@ class EvalRunRecord:
                 "manifest deve ser instância válida de ModelArtifactManifest.",
                 reason="invalid_model_artifact_manifest",
             )
-        manifest_digest = manifest.compute_manifest_digest()
+        try:
+            manifest_digest = manifest.compute_manifest_digest()
+        except ModelArtifactManifestError as exc:
+            raise MlopsTrackingError(str(exc), reason=exc.reason) from exc
+
+        if (
+            manifest.provenance is not None
+            and manifest.provenance.manifest_digest != manifest_digest
+        ):
+            raise MlopsTrackingError(
+                "Adulteração detectada: manifest_digest assinado diverge do conteúdo atual do "
+                "ModelArtifactManifest (incluindo HarnessArtifactBlock).",
+                reason="tampered_manifest_harness_digest",
+            )
+
         merged_digests = dict(artifact_digests or {})
         merged_digests.setdefault("model_artifact_manifest_sha256", manifest_digest)
         merged_tags = dict(tags or {})
         merged_tags.setdefault("scale_tier", str(manifest.scale_tier))
+
+        harness_digest_sha256: str | None = None
+        if manifest.harness is None:
+            if require_harness or expected_harness_digest is not None:
+                raise MlopsTrackingError(
+                    "ModelArtifactManifest sem HarnessArtifactBlock pinado (prompts/skills/tool_policy).",
+                    reason="unpinned_harness_artifact",
+                )
+        else:
+            if not isinstance(manifest.harness, HarnessArtifactBlock):
+                raise MlopsTrackingError(
+                    "manifest.harness deve ser instância válida de HarnessArtifactBlock.",
+                    reason="invalid_harness_artifact_block",
+                )
+            try:
+                canonical_harness = manifest.harness.to_canonical_dict()
+                harness_digest_sha256 = manifest.harness.compute_harness_digest()
+            except ModelArtifactManifestError as exc:
+                raise MlopsTrackingError(str(exc), reason=exc.reason) from exc
+
+            if expected_harness_digest is not None:
+                normalized_expected = _require_non_zero_hex(
+                    expected_harness_digest, "expected_harness_digest"
+                )
+                if harness_digest_sha256 != normalized_expected:
+                    raise MlopsTrackingError(
+                        f"harness_digest_sha256 do manifesto ({harness_digest_sha256}) diverge "
+                        f"do esperado ({normalized_expected}).",
+                        reason="tampered_harness_digest",
+                    )
+
+            expected_harness_fields = {
+                "harness_digest_sha256": harness_digest_sha256,
+                "prompt_bundle_sha256": canonical_harness["prompt_bundle_sha256"],
+                "skills_digest_sha256": canonical_harness["skills_digest_sha256"],
+                "tool_policy_sha256": canonical_harness["tool_policy_sha256"],
+            }
+            for field_name, expected_value in expected_harness_fields.items():
+                if field_name in merged_digests:
+                    provided = _require_non_zero_hex(
+                        merged_digests[field_name], f"artifact_digests.{field_name}"
+                    )
+                    if provided != expected_value:
+                        raise MlopsTrackingError(
+                            f"Adulteração detectada em artifact_digests[{field_name!r}]: "
+                            f"recebido {provided}, esperado {expected_value}.",
+                            reason="tampered_harness_digest",
+                        )
+                merged_digests[field_name] = expected_value
+                merged_tags[f"arkhe.{field_name}"] = expected_value
+
         return cls(
             run_id=run_id,
             experiment_name=experiment_name,
@@ -402,6 +472,7 @@ class EvalRunRecord:
             dataset_manifest_blake3=manifest.dataset_manifest_blake3,
             weights_sha256=manifest.weights_sha256,
             manifest_digest=manifest_digest,
+            harness_digest_sha256=harness_digest_sha256,
             params=dict(params),
             metrics=dict(metrics),
             recorded_at=recorded_at,
@@ -432,8 +503,13 @@ class EvalRunRecord:
             if self.manifest_digest is None
             else _require_non_zero_hex(self.manifest_digest, "manifest_digest")
         )
+        harness_digest_sha256 = (
+            None
+            if self.harness_digest_sha256 is None
+            else _require_non_zero_hex(self.harness_digest_sha256, "harness_digest_sha256")
+        )
         recorded_at = _require_strict_pos_int(self.recorded_at, "recorded_at")
-        return {
+        canonical: dict[str, Any] = {
             "artifact_digests": _normalize_artifact_digests(self.artifact_digests),
             "commit_sha": commit_sha,
             "dataset_manifest_blake3": dataset_manifest_blake3,
@@ -449,6 +525,9 @@ class EvalRunRecord:
             "tags": _normalize_tags(self.tags),
             "weights_sha256": weights_sha256,
         }
+        if harness_digest_sha256 is not None:
+            canonical["harness_digest_sha256"] = harness_digest_sha256
+        return canonical
 
     def compute_record_digest(self) -> str:
         """Calcula o digest SHA-256 canônico do `EvalRunRecord`."""
@@ -749,6 +828,9 @@ class MlflowOrLocalTracker:
         }
         if canonical_record["manifest_digest"] is not None:
             mlflow_tags["arkhe.manifest_digest"] = canonical_record["manifest_digest"]
+        if canonical_record.get("harness_digest_sha256") is not None:
+            mlflow_params["harness_digest_sha256"] = canonical_record["harness_digest_sha256"]
+            mlflow_tags["arkhe.harness_digest_sha256"] = canonical_record["harness_digest_sha256"]
         for key, value in canonical_record["tags"].items():
             mlflow_tags[key] = value
 
@@ -851,6 +933,7 @@ class MlflowOrLocalTracker:
                 dataset_manifest_blake3=payload["dataset_manifest_blake3"],
                 weights_sha256=payload["weights_sha256"],
                 manifest_digest=payload.get("manifest_digest"),
+                harness_digest_sha256=payload.get("harness_digest_sha256"),
                 params=dict(payload["params"]),
                 metrics=dict(payload["metrics"]),
                 recorded_at=payload["recorded_at"],
@@ -1053,6 +1136,10 @@ class MlflowTagSchema:
     model_version: str | None = None
     run_profile: str = "mlops"
     tau_label: str | None = None
+    harness_digest_sha256: str | None = None
+    prompt_bundle_sha256: str | None = None
+    skills_digest_sha256: str | None = None
+    tool_policy_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.repo, str) or not self.repo.strip():
@@ -1074,6 +1161,50 @@ class MlflowTagSchema:
                 f"Status de portão de avaliação inválido: {self.eval_gate_status!r}. "
                 f"Permitidos: {sorted(ALLOWED_EVAL_GATE_STATUSES)}."
             )
+        normalized_harness_digest = (
+            None
+            if self.harness_digest_sha256 is None
+            else _validate_hex_digest(
+                self.harness_digest_sha256, length=64, field_name="harness_digest_sha256"
+            )
+        )
+        normalized_prompt = (
+            None
+            if self.prompt_bundle_sha256 is None
+            else _validate_hex_digest(
+                self.prompt_bundle_sha256, length=64, field_name="prompt_bundle_sha256"
+            )
+        )
+        normalized_skills = (
+            None
+            if self.skills_digest_sha256 is None
+            else _validate_hex_digest(
+                self.skills_digest_sha256, length=64, field_name="skills_digest_sha256"
+            )
+        )
+        normalized_tool_policy = (
+            None
+            if self.tool_policy_sha256 is None
+            else _validate_hex_digest(
+                self.tool_policy_sha256, length=64, field_name="tool_policy_sha256"
+            )
+        )
+        if (
+            normalized_harness_digest is not None
+            and normalized_prompt is not None
+            and normalized_skills is not None
+            and normalized_tool_policy is not None
+        ):
+            expected_harness_digest = HarnessArtifactBlock(
+                prompt_bundle_sha256=normalized_prompt,
+                skills_digest_sha256=normalized_skills,
+                tool_policy_sha256=normalized_tool_policy,
+            ).compute_harness_digest()
+            if normalized_harness_digest != expected_harness_digest:
+                raise MlopsConfigError(
+                    "harness_digest_sha256 diverge do digest canônico de "
+                    "prompt_bundle_sha256/skills_digest_sha256/tool_policy_sha256."
+                )
 
     def can_promote_to_registry(self) -> bool:
         """Retorna True somente após aprovação em avaliação independente (`independent_pass`)."""
@@ -1097,6 +1228,14 @@ class MlflowTagSchema:
             tags["arkhe.model_version"] = self.model_version.strip()
         if self.tau_label:
             tags["arkhe.tau_label"] = self.tau_label.strip()
+        if self.harness_digest_sha256:
+            tags["arkhe.harness_digest_sha256"] = self.harness_digest_sha256.strip().lower()
+        if self.prompt_bundle_sha256:
+            tags["arkhe.prompt_bundle_sha256"] = self.prompt_bundle_sha256.strip().lower()
+        if self.skills_digest_sha256:
+            tags["arkhe.skills_digest_sha256"] = self.skills_digest_sha256.strip().lower()
+        if self.tool_policy_sha256:
+            tags["arkhe.tool_policy_sha256"] = self.tool_policy_sha256.strip().lower()
         return tags
 
 

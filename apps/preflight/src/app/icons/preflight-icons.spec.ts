@@ -61,4 +61,23 @@ describe('Preflight SVG icon registry', () => {
       firstValueFrom(registry.getNamedSvgIcon('icone_inexistente_preflight')),
     ).rejects.toThrow();
   });
+
+  it('keeps all static SVG literals free of executable or interpolated constructs', () => {
+    const forbiddenPatterns = [
+      /<script\b/i,
+      /\bon[a-z]+\s*=/i,
+      /javascript:/i,
+      /<foreignobject\b/i,
+      /\$\{/,
+    ];
+
+    for (const name of PREFLIGHT_ICON_NAMES) {
+      const markup = PREFLIGHT_ICONS[name];
+      expect(markup.startsWith('<svg ')).toBe(true);
+      expect(markup.endsWith('</svg>')).toBe(true);
+      for (const pattern of forbiddenPatterns) {
+        expect(markup).not.toMatch(pattern);
+      }
+    }
+  });
 });

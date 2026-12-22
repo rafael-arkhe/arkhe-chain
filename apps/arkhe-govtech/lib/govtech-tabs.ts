@@ -215,3 +215,40 @@ export function buildGovTechQueryUrl(
   const query = params.toString();
   return query ? `/?${query}` : '/';
 }
+
+export const GOV_MAX_SOURCE_BYTES = 16777216;
+export const GOV_MAX_PEM_BYTES = 16384;
+
+export type GovSourceFileInput = {
+  size: number;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+};
+
+export type GovPemFileInput = {
+  size: number;
+  text: () => Promise<string>;
+};
+
+async function defaultSha256Hex(bytes: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function readGovSourceDigest(
+  file: GovSourceFileInput,
+  hashBytes: (bytes: ArrayBuffer) => Promise<string> = defaultSha256Hex,
+): Promise<string> {
+  if (file.size > GOV_MAX_SOURCE_BYTES) {
+    throw new Error('Fonte maior que 16 MiB.');
+  }
+  return hashBytes(await file.arrayBuffer());
+}
+
+export async function readGovSigningPem(file: GovPemFileInput): Promise<string> {
+  if (file.size > GOV_MAX_PEM_BYTES) {
+    throw new Error('Arquivo de chave muito grande.');
+  }
+  return file.text();
+}

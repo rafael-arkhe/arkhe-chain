@@ -32,13 +32,66 @@ pub struct KeycloakAuth {
 
 impl KeycloakAuth {
     pub async fn connect(server: &str, realm: &str, audience: &str) -> Result<Self, String> {
+        Self::connect_with_policy(server, realm, audience, true).await
+    }
+
+    /// Conecta ao servidor Keycloak validando a URL de saída e realizando preflight
+    /// da descoberta OIDC/JWKS com [`crate::build_egress_client`] (`SafeEgressResolver` + `Policy::none()`).
+    pub async fn connect_with_policy(
+        server: &str,
+        realm: &str,
+        audience: &str,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
         if realm.trim().is_empty() || audience.trim().is_empty() {
             return Err("Keycloak realm and audience are required".into());
         }
-        let validated = crate::validate_outbound_url(server, true)
+        let validated = crate::validate_outbound_url(server, allow_loopback)
             .map_err(|e| format!("invalid KEYCLOAK_URL: {e}"))?;
         let server = Url::parse(validated.as_str()).map_err(|_| "invalid KEYCLOAK_URL")?;
         let issuer = format!("{}/realms/{realm}", server.as_str().trim_end_matches('/'));
+
+        // Preflight fail-closed com SafeEgressResolver e Policy::none() antes de iniciar
+        // o cliente interno do `axum-keycloak-auth`, mitigando DNS rebinding e redirects.
+        let egress = crate::build_egress_client(Duration::from_secs(10), allow_loopback, None)?;
+        let discovery_url = format!("{issuer}/.well-known/openid-configuration");
+        let discovery_resp = egress
+            .get(&discovery_url)
+            .send()
+            .await
+            .map_err(|e| format!("falha na descoberta OIDC segura do Keycloak: {e}"))?;
+        if discovery_resp.status().is_redirection() {
+            return Err("Keycloak OIDC discovery redirecionou (bloqueado por Policy::none)".into());
+        }
+        if !discovery_resp.status().is_success() {
+            return Err(format!(
+                "Keycloak OIDC discovery retornou status {}",
+                discovery_resp.status()
+            ));
+        }
+        let discovery_json: serde_json::Value = discovery_resp
+            .json()
+            .await
+            .map_err(|e| format!("JSON inválido na descoberta OIDC do Keycloak: {e}"))?;
+        if let Some(jwks_uri) = discovery_json.get("jwks_uri").and_then(|v| v.as_str()) {
+            crate::validate_outbound_url(jwks_uri, allow_loopback)
+                .map_err(|e| format!("jwks_uri do Keycloak rejeitada: {e}"))?;
+            let jwks_resp = egress
+                .get(jwks_uri)
+                .send()
+                .await
+                .map_err(|e| format!("falha ao validar jwks_uri do Keycloak: {e}"))?;
+            if jwks_resp.status().is_redirection() {
+                return Err("Keycloak jwks_uri redirecionou (bloqueado por Policy::none)".into());
+            }
+            if !jwks_resp.status().is_success() {
+                return Err(format!(
+                    "Keycloak jwks_uri retornou status {}",
+                    jwks_resp.status()
+                ));
+            }
+        }
+
         let instance = Arc::new(KeycloakAuthInstance::new(
             KeycloakConfig::builder()
                 .server(server)
@@ -73,12 +126,12 @@ impl KeycloakAuth {
                 .ok_or_else(|| format!("{name} is required"))
         };
         let url = required("KEYCLOAK_URL")?;
-        crate::validate_outbound_url(&url, crate::allow_loopback_upstreams_from_env())
-            .map_err(|e| format!("invalid KEYCLOAK_URL: {e}"))?;
-        Self::connect(
+        let allow_loopback = crate::allow_loopback_upstreams_from_env();
+        Self::connect_with_policy(
             &url,
             &required("KEYCLOAK_REALM")?,
             &required("KEYCLOAK_AUDIENCE")?,
+            allow_loopback,
         )
         .await
     }

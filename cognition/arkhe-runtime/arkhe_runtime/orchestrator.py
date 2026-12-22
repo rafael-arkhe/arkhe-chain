@@ -91,6 +91,9 @@ from arkhe_runtime.shadow_evaluator import (
     canonical_effect_digest,
 )
 from arkhe_runtime.social import (
+    TOPOLOGY_ACTIONS,
+    EmergentSignalBudget,
+    EmergentSignalProposal,
     TheoryOfMind,
     TopologySelectionDecision,
     verify_topology_receipt,
@@ -437,6 +440,7 @@ class AgenticCognitiveCycle:
         active_epoch_id: int = 0,
         require_authority_token: bool = True,
         task_encoder: TaskStateEncoder | None = None,
+        signal_budget: EmergentSignalBudget | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -453,7 +457,7 @@ class AgenticCognitiveCycle:
             chain_guard if chain_guard is not None else UnauthorizedChainGuard(ethics=self.ethics)
         )
         self.planner = HierarchicalPlanner(htn_registry=htn_registry)
-        self.social = TheoryOfMind()
+        self.social = TheoryOfMind(signal_budget=signal_budget)
         self.meta = MetaController()
         self.body = (
             body
@@ -1137,6 +1141,9 @@ class AgenticCognitiveCycle:
         external_goal: str | None = None,
         peers: list[dict] | None = None,
         peer_outcomes: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
+        signal_feedback: Sequence[Mapping[str, Any]]
+        | Mapping[str, Mapping[str, Any]]
+        | None = None,
         mutate: bool = False,
         task_encoder: TaskStateEncoder | None = None,
         task_embedding: CanonicalTaskEmbedding | None = None,
@@ -1239,13 +1246,16 @@ class AgenticCognitiveCycle:
         social_view = self.social if mutate else self.social.clone()
         peer_beliefs: list[dict[str, Any]] = []
         inline_outcomes: list[dict[str, Any]] = []
+        inline_signal_feedback: list[dict[str, Any]] = []
         for peer in peers or []:
             peer_id = str(peer.get("id", "peer"))
+            raw_signal = peer.get("signal", peer.get("symbol"))
             peer_beliefs.append(
                 social_view.observe(
                     peer_id,
                     float(peer.get("load", 0.0)),
                     str(peer.get("action", "")),
+                    signal=None if raw_signal is None else str(raw_signal),
                 )
             )
             if any(
@@ -1253,6 +1263,19 @@ class AgenticCognitiveCycle:
                 for key in ("outcome", "success", "failed", "failure", "successes", "failures")
             ):
                 inline_outcomes.append(dict(peer, peer_id=peer_id))
+            if raw_signal is not None and (
+                "target_action" in peer or "signal_target_action" in peer
+            ):
+                inline_signal_feedback.append(
+                    {
+                        **peer,
+                        "peer_id": peer_id,
+                        "symbol": str(raw_signal),
+                        "target_action": peer.get(
+                            "target_action", peer.get("signal_target_action")
+                        ),
+                    }
+                )
 
         merged_outcomes: Any = peer_outcomes
         if inline_outcomes:
@@ -1266,8 +1289,24 @@ class AgenticCognitiveCycle:
             else:
                 merged_outcomes = [*inline_outcomes, *list(peer_outcomes)]
 
+        merged_signal_feedback: Any = signal_feedback
+        if inline_signal_feedback:
+            if signal_feedback is None:
+                merged_signal_feedback = inline_signal_feedback
+            elif isinstance(signal_feedback, Mapping):
+                merged_signal_feedback = [
+                    *inline_signal_feedback,
+                    *[dict(v, peer_id=k) for k, v in signal_feedback.items()],
+                ]
+            else:
+                merged_signal_feedback = [*inline_signal_feedback, *list(signal_feedback)]
+
         topology_proposal = social_view.propose_topology_update(
             merged_outcomes,
+            own_anchor=anchor,
+        )
+        signal_proposal = social_view.propose_signal_update(
+            merged_signal_feedback,
             own_anchor=anchor,
         )
         social_context = social_view.social_planning_context(
@@ -1337,6 +1376,7 @@ class AgenticCognitiveCycle:
             "social_act": social_context["act"],
             "social_context": social_context,
             "topology_proposal": topology_proposal,
+            "signal_proposal": signal_proposal,
         }
 
     def _build_halt_payload(
@@ -1439,6 +1479,9 @@ class AgenticCognitiveCycle:
         metacognitive_profile: MetacognitiveProfile | None = None,
         *,
         peer_outcomes: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
+        signal_feedback: Sequence[Mapping[str, Any]]
+        | Mapping[str, Mapping[str, Any]]
+        | None = None,
         requested_stage: Any | None = None,
         authority_token: Any | None = None,
         revoked_token_ids: Any | None = None,
@@ -1489,6 +1532,7 @@ class AgenticCognitiveCycle:
                 external_goal=external_goal,
                 peers=peers,
                 peer_outcomes=peer_outcomes,
+                signal_feedback=signal_feedback,
                 mutate=True,
                 task_encoder=task_encoder,
                 task_embedding=task_embedding,
@@ -1511,6 +1555,7 @@ class AgenticCognitiveCycle:
             social_act = decision["social_act"]
             social_context = decision["social_context"]
             topology_proposal: TopologySelectionDecision = decision["topology_proposal"]
+            signal_proposal: EmergentSignalProposal = decision["signal_proposal"]
 
             affect = self.affect.update(
                 anchor=anchor,
@@ -1911,6 +1956,16 @@ class AgenticCognitiveCycle:
                         "topology_applied": False,
                         "topology_action_gate": None,
                         "topology_receipt": None,
+                        "signal_codebook_hash": self.social.signal_codebook.canonical_hash(),
+                        "signal_decision": self.social.apply_signal_update(
+                            signal_proposal,
+                            gate_approved=False,
+                            receipt_hash=None,
+                        ).to_dict(),
+                        "signal_applied": False,
+                        "signal_action_gate": None,
+                        "signal_receipt": None,
+                        "emitted_signal": None,
                     },
                     "cycle_reward": rejection_reward,
                     "lifelong": {
@@ -2012,6 +2067,90 @@ class AgenticCognitiveCycle:
             else:
                 topology_decision = self.social.apply_topology_update(
                     topology_proposal,
+                    gate_approved=False,
+                    receipt_hash=None,
+                )
+
+            # Validação obrigatória e fail-closed de atualizações do codebook emergente sob ActionGate.
+            sig_ag_payload: dict[str, Any] | None = None
+            sig_ag_receipt_dict: dict[str, Any] | None = None
+            signal_applied = False
+            if (
+                signal_proposal.budget_violation is None
+                and signal_proposal.requires_action_gate
+                and signal_proposal.action is not None
+            ):
+                sig_telemetry = {
+                    **telemetry,
+                    "signal_proposal_digest": signal_proposal.proposal_digest,
+                    "signal_symbol": signal_proposal.symbol,
+                    "signal_target_action": signal_proposal.target_action,
+                    "signal_delta_bps": signal_proposal.delta_bps,
+                    "codebook_hash_before": signal_proposal.codebook_hash_before,
+                    "codebook_hash_after": signal_proposal.codebook_hash_after,
+                }
+                if self.action_gate_client is None:
+                    sig_ag_payload = build_g_fail_payload(
+                        REASON_REJECTED_SEAM_S7_MISSING_HEX,
+                        reason="action_gate_client ausente para atualização de codebook emergente (fail-closed)",
+                        s3_approved=False,
+                        seam_s7_approved=False,
+                    )
+                    sig_ag_receipt_dict = dict(sig_ag_payload)
+                    signal_decision = self.social.apply_signal_update(
+                        signal_proposal,
+                        gate_approved=False,
+                        receipt_hash=None,
+                    )
+                else:
+                    try:
+                        (
+                            sig_allowed,
+                            sig_ag_payload,
+                            sig_ag_receipt_dict,
+                            _sig_res,
+                            _sig_grant,
+                        ) = _dispatch_action_gate(
+                            self.action_gate_client,
+                            action=signal_proposal.action,
+                            goal=drive["goal"],
+                            anchor=anchor,
+                            telemetry=sig_telemetry,
+                            step_index=self.step_index,
+                            causal_parents=causal_parents,
+                            strict_onchain_finality=self.strict_onchain_finality,
+                        )
+                    except Exception as sig_exc:
+                        sig_allowed = False
+                        sig_ag_payload = build_g_fail_payload(
+                            REASON_G_FAIL_HEX,
+                            reason=f"falha fail-closed no ActionGate para codebook emergente: {sig_exc}",
+                            s3_approved=False,
+                            seam_s7_approved=False,
+                        )
+                        sig_ag_receipt_dict = dict(sig_ag_payload)
+
+                    if (
+                        sig_allowed
+                        and sig_ag_payload is not None
+                        and verify_topology_receipt(signal_proposal, sig_ag_payload)
+                    ):
+                        signal_decision = self.social.apply_signal_update(
+                            signal_proposal,
+                            gate_approved=True,
+                            receipt_hash=sig_ag_payload["receipt_hash"],
+                        )
+                        signal_applied = signal_decision.gate_approved
+                    else:
+                        signal_decision = self.social.apply_signal_update(
+                            signal_proposal,
+                            gate_approved=False,
+                            receipt_hash=None,
+                        )
+                        signal_applied = False
+            else:
+                signal_decision = self.social.apply_signal_update(
+                    signal_proposal,
                     gate_approved=False,
                     receipt_hash=None,
                 )
@@ -2169,6 +2308,16 @@ class AgenticCognitiveCycle:
                     "topology_applied": topology_applied,
                     "topology_action_gate": topo_ag_payload,
                     "topology_receipt": topo_ag_receipt_dict,
+                    "signal_codebook_hash": self.social.signal_codebook.canonical_hash(),
+                    "signal_decision": signal_decision.to_dict(),
+                    "signal_applied": signal_applied,
+                    "signal_action_gate": sig_ag_payload,
+                    "signal_receipt": sig_ag_receipt_dict,
+                    "emitted_signal": (
+                        self.social.signal_codebook.encode_signal(social_act)
+                        if (anchor != "CRITICAL_STRESS" and social_act in TOPOLOGY_ACTIONS)
+                        else None
+                    ),
                 },
                 "cycle_reward": cycle_reward,
                 "lifelong": {**lifelong, "consolidated": consolidated},

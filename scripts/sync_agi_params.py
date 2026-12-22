@@ -12,8 +12,9 @@ BLAKE3 canônico sobre as 26 chaves de ``agi_params.json`` e gera ou verifica:
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
   - ``kernel/arkhe-core/src/agi_params_digest.rs``
   - ``python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py``
-  - paridade de ``bundle_sha256`` e ``sha256`` em
-    ``verification/artifacts/arkhe_verify_invariants.sha256.json``
+  - paridade de ``bundle_sha256``, ``trusted_base_sha256`` e ``sha256`` em
+    ``verification/artifacts/arkhe_verify_invariants.sha256.json`` e
+    ``formal/lean-llm-agi/build-manifest.json``
 
 Uso (a partir da raiz do repositório):
     python3 scripts/sync_agi_params.py --generate
@@ -27,6 +28,7 @@ import difflib
 import hashlib
 import io
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -62,7 +64,23 @@ C_TYPE_MAP = {
     "u64": "uint64_t",
 }
 
-LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
+LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v2"
+TRUSTED_BASE_MANIFEST_SCHEMA_VERSION = "arkhe-trusted-base-manifest-v1"
+REQUIRED_TRUSTED_BASE_MANIFEST_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "source_hash",
+    "binary_hash",
+    "proof_hash",
+    "compiler_version",
+    "axioms_manifest_hash",
+    "declared_scope",
+    "residual_risks",
+)
+DISALLOWED_COMPILER_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"unknown", "unpinned", "latest", "dev", "tbd", "none", "n/a"}
+)
+FORBIDDEN_LEAN_KEYWORDS: tuple[str, ...] = ("admit", "axiom", "sorry")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SCHEMA_VERSION = 1
 ABI_VERSION = 2
 FIXED_POINT_SCALE = 1_000_000
@@ -407,6 +425,169 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _sha256_canonical_json(payload: Any) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _sha256_bytes(canonical.encode("utf-8"))
+
+
+def _require_nonzero_sha256(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(
+            f"FAIL_CLOSED: campo {field_name} deve ser digest SHA-256 hex de 64 chars: {value!r}"
+        )
+    cleaned = value.strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(cleaned) or all(ch == "0" for ch in cleaned):
+        raise ValueError(
+            f"FAIL_CLOSED: campo {field_name} deve ser SHA-256 hex minúsculo não-nulo: {value!r}"
+        )
+    return cleaned
+
+
+def validate_trusted_base_manifest(raw: Any) -> dict[str, Any]:
+    """Valida estruturalmente o bloco `trusted_base_manifest` em modo fail-closed."""
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "FAIL_CLOSED: bloco obrigatório 'trusted_base_manifest' ausente ou inválido no lockfile"
+        )
+    missing = [f for f in REQUIRED_TRUSTED_BASE_MANIFEST_FIELDS if f not in raw]
+    if missing:
+        raise ValueError(
+            f"FAIL_CLOSED: campos obrigatórios ausentes em trusted_base_manifest: {missing}"
+        )
+    unknown = sorted(set(raw.keys()) - set(REQUIRED_TRUSTED_BASE_MANIFEST_FIELDS))
+    if unknown:
+        raise ValueError(f"FAIL_CLOSED: campos não declarados em trusted_base_manifest: {unknown}")
+    if raw["schema_version"] != TRUSTED_BASE_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"FAIL_CLOSED: schema_version inválido em trusted_base_manifest: "
+            f"{raw['schema_version']!r} (esperado {TRUSTED_BASE_MANIFEST_SCHEMA_VERSION!r})"
+        )
+    compiler_version = raw["compiler_version"]
+    if (
+        not isinstance(compiler_version, str)
+        or not compiler_version.strip()
+        or compiler_version.strip().lower() in DISALLOWED_COMPILER_PLACEHOLDERS
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: compiler_version inválido em trusted_base_manifest: {compiler_version!r}"
+        )
+    declared_scope = raw["declared_scope"]
+    if not isinstance(declared_scope, str) or not declared_scope.strip():
+        raise ValueError(
+            f"FAIL_CLOSED: declared_scope inválido em trusted_base_manifest: {declared_scope!r}"
+        )
+    residual_risks = raw["residual_risks"]
+    if (
+        not isinstance(residual_risks, list)
+        or not residual_risks
+        or any(not isinstance(item, str) or not item.strip() for item in residual_risks)
+    ):
+        raise ValueError(
+            "FAIL_CLOSED: residual_risks deve ser lista não-vazia de strings em trusted_base_manifest"
+        )
+    return {
+        "axioms_manifest_hash": _require_nonzero_sha256(
+            raw["axioms_manifest_hash"], "trusted_base_manifest.axioms_manifest_hash"
+        ),
+        "binary_hash": _require_nonzero_sha256(
+            raw["binary_hash"], "trusted_base_manifest.binary_hash"
+        ),
+        "compiler_version": compiler_version.strip(),
+        "declared_scope": declared_scope.strip(),
+        "proof_hash": _require_nonzero_sha256(
+            raw["proof_hash"], "trusted_base_manifest.proof_hash"
+        ),
+        "residual_risks": [item.strip() for item in residual_risks],
+        "schema_version": TRUSTED_BASE_MANIFEST_SCHEMA_VERSION,
+        "source_hash": _require_nonzero_sha256(
+            raw["source_hash"], "trusted_base_manifest.source_hash"
+        ),
+    }
+
+
+def compute_trusted_base_sha256(manifest: dict[str, Any]) -> str:
+    """Calcula o SHA-256 canônico do `trusted_base_manifest` validado."""
+    normalized = validate_trusted_base_manifest(manifest)
+    return _sha256_canonical_json(normalized)
+
+
+def derive_trusted_base_manifest_digests(
+    lock: dict[str, Any],
+    bundle_files: dict[str, bytes],
+    *,
+    bundle_sha256: str,
+) -> dict[str, str]:
+    """Deriva `source_hash`, `binary_hash`, `proof_hash` e `axioms_manifest_hash` do bundle."""
+    required_members = (
+        "manifest.json",
+        "agi_kernel_abi.json",
+        "agi_kernel_vectors.json",
+        "agi_params.json",
+    )
+    for member in required_members:
+        if member not in bundle_files:
+            raise ValueError(
+                f"FAIL_CLOSED: artefato obrigatório {member!r} ausente para compor trusted_base_manifest"
+            )
+    bundle_manifest = json.loads(bundle_files["manifest.json"].decode("utf-8"))
+    source_repo = str(bundle_manifest.get("source_repo") or lock.get("source_repo") or "")
+    source_rev = str(bundle_manifest.get("source_rev") or lock.get("source_rev") or "")
+    source_files = {
+        name: _sha256_bytes(bundle_files[name])
+        for name in sorted(bundle_files)
+        if name != "manifest.json"
+    }
+    source_hash = _sha256_canonical_json(
+        {
+            "files": source_files,
+            "source_repo": source_repo,
+            "source_rev": source_rev,
+        }
+    )
+    proof_payload: dict[str, Any] = {
+        "agi_kernel_vectors_sha256": _sha256_bytes(bundle_files["agi_kernel_vectors.json"]),
+        "agi_params_sha256": _sha256_bytes(bundle_files["agi_params.json"]),
+    }
+    if "AcalTau.lean" in bundle_files:
+        proof_payload["acal_tau_sha256"] = _sha256_bytes(bundle_files["AcalTau.lean"])
+    proof_hash = _sha256_canonical_json(proof_payload)
+    axioms_manifest_hash = _sha256_canonical_json(
+        {
+            "agi_kernel_abi_sha256": _sha256_bytes(bundle_files["agi_kernel_abi.json"]),
+            "forbidden_lean_keywords": list(FORBIDDEN_LEAN_KEYWORDS),
+            "manifest_sha256": _sha256_bytes(bundle_files["manifest.json"]),
+        }
+    )
+    return {
+        "source_hash": source_hash,
+        "binary_hash": bundle_sha256.lower(),
+        "proof_hash": proof_hash,
+        "axioms_manifest_hash": axioms_manifest_hash,
+    }
+
+
+def verify_trusted_base_manifest(
+    lock: dict[str, Any],
+    bundle_files: dict[str, bytes],
+    *,
+    bundle_sha256: str,
+) -> str:
+    """Valida fail-closed o `trusted_base_manifest` contra o bundle extraído e retorna `trusted_base_sha256`."""
+    declared = validate_trusted_base_manifest(lock.get("trusted_base_manifest"))
+    derived = derive_trusted_base_manifest_digests(
+        lock,
+        bundle_files,
+        bundle_sha256=bundle_sha256,
+    )
+    for field in ("source_hash", "binary_hash", "proof_hash", "axioms_manifest_hash"):
+        if declared[field] != derived[field]:
+            raise ValueError(
+                f"FAIL_CLOSED: divergência em trusted_base_manifest.{field}: "
+                f"declarado {declared[field]}, calculado {derived[field]}"
+            )
+    return compute_trusted_base_sha256(declared)
+
+
 def _format_decimal(value: Decimal) -> str:
     """Formata Decimal sem notação científica preservando valor exato."""
     text = format(value, "f")
@@ -443,6 +624,7 @@ def load_lockfile(lock_path: Path) -> dict[str, Any]:
     files = data.get("files")
     if not isinstance(files, dict) or "agi_params.json" not in files:
         raise ValueError(f"FAIL_CLOSED: mapa 'files' inválido em {lock_path}")
+    validate_trusted_base_manifest(data.get("trusted_base_manifest"))
     return data
 
 
@@ -538,6 +720,7 @@ def load_verified_bundle_files(
                 f"FAIL_CLOSED: SHA-256 de {filename!r} em manifest.json diverge do lockfile"
             )
 
+    verify_trusted_base_manifest(lock, extracted, bundle_sha256=actual_bundle_sha)
     return extracted
 
 
@@ -1234,9 +1417,37 @@ def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
             f"FAIL_CLOSED: SHA-256 de {WASM_ARTIFACT_REL} ({actual_wasm_sha}) "
             f"diverge de {WASM_MANIFEST_REL} ({manifest.get('sha256')!r})"
         )
+    expected_trusted_base_sha = compute_trusted_base_sha256(lock["trusted_base_manifest"])
+    actual_trusted_base_sha = manifest.get("trusted_base_sha256")
+    if actual_trusted_base_sha != expected_trusted_base_sha:
+        raise ValueError(
+            f"FAIL_CLOSED: {WASM_MANIFEST_REL} trusted_base_sha256 ({actual_trusted_base_sha!r}) "
+            f"diverge de {LOCKFILE_REL} ({expected_trusted_base_sha!r}). "
+            "Execute: python3 scripts/sync_agi_params.py --generate"
+        )
 
 
-def verify_build_manifest_parity(root: Path, abi: dict[str, Any] | None = None) -> None:
+def update_wasm_manifest_trusted_base(root: Path, lock: dict[str, Any]) -> bool:
+    """Atualiza `trusted_base_sha256` em `verification/artifacts/arkhe_verify_invariants.sha256.json`."""
+    manifest_path = root / WASM_MANIFEST_REL
+    if not manifest_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: manifesto WASM ausente: {WASM_MANIFEST_REL}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"FAIL_CLOSED: raiz JSON inválida em {WASM_MANIFEST_REL}")
+    expected_trusted_base_sha = compute_trusted_base_sha256(lock["trusted_base_manifest"])
+    if manifest.get("trusted_base_sha256") == expected_trusted_base_sha:
+        return False
+    manifest["trusted_base_sha256"] = expected_trusted_base_sha
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def verify_build_manifest_parity(
+    root: Path,
+    abi: dict[str, Any] | None = None,
+    lock: dict[str, Any] | None = None,
+) -> None:
     """Valida em modo fail-closed todos os 5 hashes SHA-256 e símbolos de `build-manifest.json`."""
     manifest_path = root / BUILD_MANIFEST_REL
     if not manifest_path.is_file():
@@ -1291,8 +1502,30 @@ def verify_build_manifest_parity(root: Path, abi: dict[str, Any] | None = None) 
                 "diverge de agi_kernel_abi.json do bundle formal."
             )
 
+    if lock is not None:
+        tbm = validate_trusted_base_manifest(lock.get("trusted_base_manifest"))
+        expected_trusted_base_sha = compute_trusted_base_sha256(tbm)
+        actual_trusted_base_sha = manifest.get("trusted_base_sha256")
+        if actual_trusted_base_sha != expected_trusted_base_sha:
+            raise ValueError(
+                f"FAIL_CLOSED: {BUILD_MANIFEST_REL} trusted_base_sha256 "
+                f"({actual_trusted_base_sha!r}) diverge de {LOCKFILE_REL} "
+                f"({expected_trusted_base_sha!r}). "
+                "Execute: python3 scripts/sync_agi_params.py --generate"
+            )
+        if manifest.get("lean_toolchain") != tbm["compiler_version"]:
+            raise ValueError(
+                f"FAIL_CLOSED: {BUILD_MANIFEST_REL} lean_toolchain "
+                f"({manifest.get('lean_toolchain')!r}) diverge de "
+                f"trusted_base_manifest.compiler_version ({tbm['compiler_version']!r})"
+            )
 
-def update_build_manifest_hashes(root: Path, abi: dict[str, Any] | None = None) -> bool:
+
+def update_build_manifest_hashes(
+    root: Path,
+    abi: dict[str, Any] | None = None,
+    lock: dict[str, Any] | None = None,
+) -> bool:
     """Atualiza os hashes SHA-256 e `exported_symbols` em `formal/lean-llm-agi/build-manifest.json`."""
     manifest_path = root / BUILD_MANIFEST_REL
     if not manifest_path.is_file():
@@ -1340,6 +1573,12 @@ def update_build_manifest_hashes(root: Path, abi: dict[str, Any] | None = None) 
         expected_exports = [str(exp["symbol"]) for exp in abi["exports"]]
         if manifest.get("exported_symbols") != expected_exports:
             manifest["exported_symbols"] = expected_exports
+            changed = True
+
+    if lock is not None:
+        expected_trusted_base_sha = compute_trusted_base_sha256(lock["trusted_base_manifest"])
+        if manifest.get("trusted_base_sha256") != expected_trusted_base_sha:
+            manifest["trusted_base_sha256"] = expected_trusted_base_sha
             changed = True
 
     if changed:
@@ -1529,15 +1768,17 @@ def main(argv: list[str] | None = None) -> int:
                     continue
             if has_error:
                 return 1
-            verify_build_manifest_parity(root, abi)
+            verify_build_manifest_parity(root, abi, lock=lock)
             verify_wasm_manifest_parity(root, lock)
             if args.upstream_arkhe_dir is not None:
                 verify_upstream_arkhe_parity(args.upstream_arkhe_dir, lock)
+            trusted_base_sha = compute_trusted_base_sha256(lock["trusted_base_manifest"])
             print(
                 f"ok: {LEAN_PARAMS_REL}, {LEAN_KERNEL_PARAMS_REL}, {C_HEADER_REL}, "
                 f"{BUILD_MANIFEST_REL}, {RUST_MODULE_REL}, {CORE_DIGEST_MODULE_REL}, "
                 f"{PYTHON_MODULE_REL} e {WASM_MANIFEST_REL} correspondem ao bundle {lock['version']} "
-                f"({lock['bundle_sha256'][:12]}..., params_digest={digest.hex()})"
+                f"({lock['bundle_sha256'][:12]}..., trusted_base_sha256={trusted_base_sha[:12]}..., "
+                f"params_digest={digest.hex()})"
             )
             return 0
 
@@ -1546,8 +1787,10 @@ def main(argv: list[str] | None = None) -> int:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(expected, encoding="utf-8")
             print(f"Generated: {rel_path}")
-        if update_build_manifest_hashes(root, abi):
+        if update_build_manifest_hashes(root, abi, lock=lock):
             print(f"Updated: {BUILD_MANIFEST_REL}")
+        if update_wasm_manifest_trusted_base(root, lock):
+            print(f"Updated: {WASM_MANIFEST_REL}")
         print(f"Canonical BLAKE3 params_digest: {digest.hex()}")
         return 0
     except (OSError, ValueError, json.JSONDecodeError, tarfile.TarError) as exc:

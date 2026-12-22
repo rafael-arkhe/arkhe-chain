@@ -299,6 +299,39 @@ def test_load_locked_max_weight_norm_fp_fails_closed_on_bundle_hash_mismatch(
         load_locked_max_weight_norm_fp(tampered_lock)
 
 
+def test_load_locked_max_weight_norm_fp_fails_closed_on_v1_or_tampered_trusted_base(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[4]
+    lock_src = repo_root / "formal" / "bundle.lock.json"
+    lock_data = json.loads(lock_src.read_text(encoding="utf-8"))
+
+    vendor_dst = tmp_path / lock_data["cache_path"]
+    vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+    vendor_dst.write_bytes((repo_root / lock_data["cache_path"]).read_bytes())
+
+    tampered_lock = tmp_path / "formal" / "bundle.lock.json"
+    tampered_lock.parent.mkdir(parents=True, exist_ok=True)
+
+    v1_lock = dict(lock_data, schema_version="arkhe-formal-bundle-lock-v1")
+    tampered_lock.write_text(json.dumps(v1_lock, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED: schema_version"):
+        load_locked_max_weight_norm_fp(tampered_lock)
+
+    no_tbm = dict(lock_data, schema_version="arkhe-formal-bundle-lock-v2")
+    no_tbm.pop("trusted_base_manifest", None)
+    tampered_lock.write_text(json.dumps(no_tbm, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED: .*trusted_base_manifest"):
+        load_locked_max_weight_norm_fp(tampered_lock)
+
+    if isinstance(lock_data.get("trusted_base_manifest"), dict):
+        bad_proof = json.loads(json.dumps(lock_data))
+        bad_proof["trusted_base_manifest"]["proof_hash"] = "c" * 64
+        tampered_lock.write_text(json.dumps(bad_proof, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="FAIL_CLOSED: .*proof_hash"):
+            load_locked_max_weight_norm_fp(tampered_lock)
+
+
 def test_default_convergence_bounds_match_canonical_agi_params() -> None:
     assert CANONICAL_MAX_WEIGHT_NORM_FP == 25_000_000
     assert DEFAULT_CONVERGENCE_BOUNDS["max_weight_norm_fp"] == 25_000_000

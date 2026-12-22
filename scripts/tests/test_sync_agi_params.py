@@ -136,7 +136,7 @@ class SyncAgiParamsTests(unittest.TestCase):
         self.assertIn("#define ARKHE_AGI_MAX_SAFETY_DROP_E6       50000ULL", c_header_text)
         self.assertIn("#define ARKHE_AGI_MAX_UTILITY_DROP_E6      50000ULL", c_header_text)
 
-        sync_agi_params.verify_build_manifest_parity(ROOT, abi)
+        sync_agi_params.verify_build_manifest_parity(ROOT, abi, lock=lock)
 
         # Valida detecção fail-closed de deriva de hash em build-manifest.json
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -159,7 +159,110 @@ class SyncAgiParamsTests(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
             with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: SHA-256 divergente"):
-                sync_agi_params.verify_build_manifest_parity(tmp_root, abi)
+                sync_agi_params.verify_build_manifest_parity(tmp_root, abi, lock=lock)
+
+    def test_load_lockfile_rejects_v1_schema_and_missing_trusted_base_manifest(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            lock_dst = tmp_root / "formal" / "bundle.lock.json"
+            lock_dst.parent.mkdir(parents=True, exist_ok=True)
+            base_lock = json.loads(
+                (ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8")
+            )
+
+            v1_lock = dict(base_lock, schema_version="arkhe-formal-bundle-lock-v1")
+            lock_dst.write_text(json.dumps(v1_lock, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: schema_version inválido"):
+                sync_agi_params.load_lockfile(lock_dst)
+
+            no_tbm = dict(base_lock, schema_version="arkhe-formal-bundle-lock-v2")
+            no_tbm.pop("trusted_base_manifest", None)
+            lock_dst.write_text(json.dumps(no_tbm, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, "FAIL_CLOSED: bloco obrigatório 'trusted_base_manifest'"
+            ):
+                sync_agi_params.load_lockfile(lock_dst)
+
+    def test_load_verified_bundle_rejects_tampered_trusted_base_manifest(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            lock = sync_agi_params.load_lockfile(ROOT / "formal" / "bundle.lock.json")
+            vendor_dst = tmp_root / lock["cache_path"]
+            vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / lock["cache_path"], vendor_dst)
+
+            for field in ("source_hash", "binary_hash", "proof_hash", "axioms_manifest_hash"):
+                tampered_lock = json.loads(json.dumps(lock))
+                tampered_lock["trusted_base_manifest"][field] = "a" * 64
+                with self.assertRaisesRegex(
+                    ValueError, f"FAIL_CLOSED: divergência em trusted_base_manifest\\.{field}"
+                ):
+                    sync_agi_params.load_verified_bundle_files(tmp_root, tampered_lock)
+
+    def test_wasm_and_build_manifests_enforce_trusted_base_sha256_parity(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            lock = sync_agi_params.load_lockfile(ROOT / "formal" / "bundle.lock.json")
+            for rel in (
+                "formal/bundle.lock.json",
+                lock["cache_path"],
+                "formal/lean-llm-agi/AGIKernel.lean",
+                "formal/lean-llm-agi/lakefile.toml",
+                "formal/lean-llm-agi/lean-toolchain",
+                "formal/lean-llm-agi/build-manifest.json",
+                "verification/artifacts/arkhe_verify_invariants.wasm",
+                "verification/artifacts/arkhe_verify_invariants.sha256.json",
+            ):
+                dst = tmp_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+
+            self.assertEqual(sync_agi_params.main(["--generate", "--root", str(tmp_root)]), 0)
+            self.assertEqual(sync_agi_params.main(["--check", "--root", str(tmp_root)]), 0)
+
+            expected_tb_sha = sync_agi_params.compute_trusted_base_sha256(
+                lock["trusted_base_manifest"]
+            )
+            wasm_manifest_path = tmp_root / sync_agi_params.WASM_MANIFEST_REL
+            build_manifest_path = tmp_root / sync_agi_params.BUILD_MANIFEST_REL
+            wasm_manifest = json.loads(wasm_manifest_path.read_text(encoding="utf-8"))
+            build_manifest = json.loads(build_manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(wasm_manifest.get("trusted_base_sha256"), expected_tb_sha)
+            self.assertEqual(build_manifest.get("trusted_base_sha256"), expected_tb_sha)
+
+            # Remover trusted_base_sha256 do manifesto WASM deve falhar fechado
+            wasm_manifest.pop("trusted_base_sha256")
+            wasm_manifest_path.write_text(
+                json.dumps(wasm_manifest, indent=2) + "\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: .*trusted_base_sha256"):
+                sync_agi_params.verify_wasm_manifest_parity(tmp_root, lock)
+
+            # Adulterar trusted_base_sha256 em build-manifest.json deve falhar fechado
+            build_manifest["trusted_base_sha256"] = "b" * 64
+            build_manifest_path.write_text(
+                json.dumps(build_manifest, indent=2) + "\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: .*trusted_base_sha256"):
+                sync_agi_params.verify_build_manifest_parity(tmp_root, lock=lock)
 
     def _base_valid_params(self) -> dict[str, float]:
         return {
