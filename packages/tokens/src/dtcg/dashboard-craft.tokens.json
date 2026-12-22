@@ -85,7 +85,7 @@
       "gridline": { "$type": "color", "$value": "#5c738f" },
       "axis": { "$type": "color", "$value": "#94a3b8" },
       "seriesPrimary": { "$type": "color", "$value": "#38bdf8" },
-      "seriesSecondary": { "$type": "color", "$value": "#c084fc" },
+      "seriesSecondary": { "$type": "color", "$value": "#2dd4bf" },
       "seriesSuccess": { "$type": "color", "$value": "#34d399" },
       "seriesWarning": { "$type": "color", "$value": "#fbbf24" },
       "seriesDanger": { "$type": "color", "$value": "#f87171" }
@@ -96,7 +96,7 @@
       "gridline": { "$type": "color", "$value": "#64748b" },
       "axis": { "$type": "color", "$value": "#475569" },
       "seriesPrimary": { "$type": "color", "$value": "#0369a1" },
-      "seriesSecondary": { "$type": "color", "$value": "#6d28d9" },
+      "seriesSecondary": { "$type": "color", "$value": "#0f766e" },
       "seriesSuccess": { "$type": "color", "$value": "#047857" },
       "seriesWarning": { "$type": "color", "$value": "#b45309" },
       "seriesDanger": { "$type": "color", "$value": "#b91c1c" }
