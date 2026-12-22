@@ -634,7 +634,6 @@ fn write_atomic_bytes(path: &Path, encoded: &[u8]) -> Result<(), DispatchOutboxE
     Ok(())
 }
 
-#[allow(dead_code)]
 async fn persist_entries_blocking(
     path: PathBuf,
     bytes: Vec<u8>,
@@ -695,14 +694,14 @@ impl FileDurableDispatchOutbox {
         self.entries.lock().await
     }
 
-    fn persist_atomic(
+    async fn persist_atomic(
         &self,
         entries: &BTreeMap<String, DispatchOutboxEntry>,
     ) -> Result<(), DispatchOutboxError> {
-        let encoded = serde_json::to_vec_pretty(entries).map_err(|e| {
+        let encoded = serde_json::to_vec(entries).map_err(|e| {
             DispatchOutboxError::Storage(format!("falha ao serializar outbox durável: {e}"))
         })?;
-        write_atomic_bytes(&self.path, &encoded)
+        persist_entries_blocking(self.path.clone(), encoded).await
     }
 }
 
@@ -717,7 +716,7 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         let mut staged = guard.clone();
         let outcome = apply_begin_execute(&mut staged, idempotency_key, request)?;
         if matches!(outcome, OutboxReserveOutcome::ExecuteAcquired(_)) {
-            self.persist_atomic(&staged)?;
+            self.persist_atomic(&staged).await?;
             *guard = staged;
         }
         Ok(outcome)
@@ -731,7 +730,7 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         let mut guard = self.lock_entries().await;
         let mut staged = guard.clone();
         let entry = apply_mark_committed(&mut staged, idempotency_key, receipt)?;
-        self.persist_atomic(&staged)?;
+        self.persist_atomic(&staged).await?;
         *guard = staged;
         Ok(entry)
     }
@@ -744,7 +743,7 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         let mut guard = self.lock_entries().await;
         let mut staged = guard.clone();
         let entry = apply_mark_reconciliation_required(&mut staged, idempotency_key, reason)?;
-        self.persist_atomic(&staged)?;
+        self.persist_atomic(&staged).await?;
         *guard = staged;
         Ok(entry)
     }
@@ -757,7 +756,7 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         let mut guard = self.lock_entries().await;
         let mut staged = guard.clone();
         let entry = apply_mark_compensated(&mut staged, idempotency_key, reason)?;
-        self.persist_atomic(&staged)?;
+        self.persist_atomic(&staged).await?;
         *guard = staged;
         Ok(entry)
     }
