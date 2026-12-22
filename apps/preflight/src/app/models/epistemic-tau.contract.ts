@@ -95,35 +95,36 @@ export const EPISTEMIC_TAU_STATES: readonly EpistemicTauState[] = [
   'NAO_DEMONSTRADO',
 ] as const;
 
-export const PREFLIGHT_PAGE_BACKGROUND_HEX = '#0d1322';
+export const PREFLIGHT_PAGE_BACKGROUND_HEX = '#09090b';
 
 /**
- * Paleta WCAG 2.2 AA para os 4 estados epistêmicos `τ`:
+ * Paleta WCAG 2.2 AA para os 4 estados epistêmicos `τ` alinhada a `@arkhe/tokens`:
+ * - Superfícies e bordas correspondem a `var(--status-*)` e `var(--surface)` (`#09090b`)
  * - Contraste texto/superfície >= 4.5:1 (SC 1.4.3)
- * - Contraste borda/fundo de página (#0d1322) >= 3:1 (SC 1.4.11)
+ * - Contraste borda/fundo de página >= 3:1 (SC 1.4.11)
  */
 export const EPISTEMIC_TAU_WCAG_PALETTE: Readonly<Record<EpistemicTauState, EpistemicTauWcagColors>> = {
   VERIFICADO: {
-    surfaceHex: '#062c22',
+    surfaceHex: '#0d2b28',
     textHex: '#a7f3d0',
-    borderHex: '#10b981',
+    borderHex: '#2dd4bf',
     pageBackgroundHex: PREFLIGHT_PAGE_BACKGROUND_HEX,
   },
   HOLD: {
-    surfaceHex: '#350d16',
-    textHex: '#fecdd3',
-    borderHex: '#f43f5e',
+    surfaceHex: '#2c1419',
+    textHex: '#fda4af',
+    borderHex: '#fb7185',
     pageBackgroundHex: PREFLIGHT_PAGE_BACKGROUND_HEX,
   },
   INDETERMINATE: {
-    surfaceHex: '#332105',
-    textHex: '#fde68a',
-    borderHex: '#f59e0b',
+    surfaceHex: '#2a2110',
+    textHex: '#fbbf24',
+    borderHex: '#fbbf24',
     pageBackgroundHex: PREFLIGHT_PAGE_BACKGROUND_HEX,
   },
   NAO_DEMONSTRADO: {
-    surfaceHex: '#1e293b',
-    textHex: '#e2e8f0',
+    surfaceHex: '#232327',
+    textHex: '#e4e4e7',
     borderHex: '#94a3b8',
     pageBackgroundHex: PREFLIGHT_PAGE_BACKGROUND_HEX,
   },
