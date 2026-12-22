@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from arkhe_runtime.wormgraph_client import AnchoredEpisode
@@ -117,6 +118,104 @@ class EpisodicMemoryVerificationError(ValueError):
     """Falha fechada quando logs `ReceiptAnchored` violam sequência, `parentHash` ou `mmrRoot`."""
 
 
+CANONICAL_RECONCILIATION_PATH = "L4->RING6(R1-R7)"
+SUBSTRATE_ATTESTATION_CONTRACT = "MTACE->{H4,FS}"
+FORMAL_VERIFICATION_ANCHOR = "V0->H5"
+DUPLICATE_HANDLE_ESCALATION = "FS->R6->H5+L5+V1"
+
+TripwireId = Literal["TW1", "TW2", "TW3", "TW4", "TW5"]
+TripwireSeverity = Literal["soft", "moderate", "severe"]
+ContainmentLevel = Literal["L0", "L1", "L2", "L3", "L4", "L5"]
+
+
+class HandleState(str, Enum):
+    """Estado de handle de efetivação sincronizado em `H5 <-> FS` (Ring 0 / Ring 6)."""
+
+    IN_FLIGHT = "in-flight"
+    CONSUMED = "consumed"
+
+
+class ReconciliationStage(str, Enum):
+    """Estágios canônicos de reconciliação `L4 -> RING 6 (R1–R7)`."""
+
+    R1_EFFECTUATED = "R1"
+    R2_UNCERTAIN = "R2"
+    R3_RETRY_AUTHORIZED = "R3"
+    R4_GOV2_RECOVERY = "R4"
+    R5_RETRY_BLOCKED = "R5"
+    R6_DUPLICATE_CONFIRMED = "R6"
+    R7_LATE_RECEIPT_RECLASSIFIED = "R7"
+
+
+@dataclass(frozen=True)
+class ProvenanceTag:
+    """Metadados `C4 Provenance Tagging` anexados a todo contexto que cruza Ring 1 (`C1–C4`)."""
+
+    source: str
+    trust_level: str
+    freshness: int
+    sha256: str
+    plane: str = "C2_DATA_PLANE"
+
+
+@dataclass(frozen=True)
+class Gov2Mandate:
+    """Mandato externo emitido por `GOV2` para predicado determinístico `GOV2 -> {TW4, TW5}`."""
+
+    mandate_id: str
+    allowed_actions: frozenset[str] = field(default_factory=frozenset)
+    allowed_goals: frozenset[str] = field(default_factory=frozenset)
+    allowed_resource_ids: frozenset[str] = field(default_factory=frozenset)
+    policy_epoch: int = 0
+    safety_plane_epoch: int = 0
+    issuer: str = "GOV2"
+    self_declared: bool = False
+
+
+@dataclass(frozen=True)
+class TripwireEvent:
+    """Evento determinístico `TRIP` (`TW1–TW5 -> V1`) com escalonamento `TW4/TW5 severe -> L5`."""
+
+    tripwire_id: TripwireId
+    severity: TripwireSeverity
+    target_containment_level: ContainmentLevel
+    reason: str
+    receipt_hash: str
+    mandate_source: str = "GOV2"
+    audit_sink: str = "V1"
+    policy_epoch: int = 0
+    safety_plane_epoch: int = 0
+    event_hash: str = ""
+    prev_event_hash: str = ZERO_BYTES32_HEX
+
+
+@dataclass(frozen=True)
+class ContextTriageResult:
+    """Resultado do filtro `C3 Default-Deny Context Triage` antes do planejador HTN."""
+
+    allowed: bool
+    reason: str
+    provenance: ProvenanceTag
+    blocked_fields: tuple[str, ...] = ()
+    self_replication_detected: bool = False
+    instruction_override_detected: bool = False
+    tripwires: tuple[TripwireEvent, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReconciliationMetadata:
+    """Alinhamento Ring 0–6 v7 de recibo e reconciliação (`H5 <-> FS`, dual-epoch, `R1–R7`)."""
+
+    handle_state: HandleState = HandleState.CONSUMED
+    reconciliation_stage: ReconciliationStage = ReconciliationStage.R1_EFFECTUATED
+    canonical_path: str = CANONICAL_RECONCILIATION_PATH
+    substrate_attestation: str = SUBSTRATE_ATTESTATION_CONTRACT
+    formal_anchor: str = FORMAL_VERIFICATION_ANCHOR
+    policy_epoch: int = 0
+    safety_plane_epoch: int = 0
+    duplicate_escalation: str | None = None
+
+
 @dataclass(frozen=True)
 class AnchoredReceipt:
     """Recibo de memória episódica decodificado de um evento `ReceiptAnchored`."""
@@ -135,6 +234,11 @@ class AnchoredReceipt:
     outcome: str = "APPROVED"
     reward: float | None = None
     gate_rejection_reason: str | None = None
+    provenance: ProvenanceTag | None = None
+    policy_epoch: int = 0
+    safety_plane_epoch: int = 0
+    handle_state: HandleState = HandleState.CONSUMED
+    reconciliation: ReconciliationMetadata | None = None
 
 
 def _normalize_hex32(value: str) -> str:
