@@ -5,12 +5,13 @@ use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 pub mod dream_rsi;
 
 pub use dream_rsi::{
-    evaluate_causal_dream_rsi_ablation, validate_causal_dream_rsi_gates, BftAdmissionGateInput,
-    CausalDreamRsiAblationReport, CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop,
-    CausalDreamRsiStepOutcome, DeterministicCausalDreamRsiLoop, GroupRolloutBatch,
-    GrpoUpdateConfig, GrpoUpdateEvidence, RegimeSummaryStats, RlvrRolloutGroup,
-    RlvrVerificationResult, RlvrVerifier, RlvrVerifierAblationReport, RolloutSample,
-    SmtCertificationGateInput, CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO,
+    compute_grpo_group_advantages, evaluate_causal_dream_rsi_ablation,
+    validate_causal_dream_rsi_gates, BftAdmissionGateInput, CausalDreamRsiAblationReport,
+    CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop, CausalDreamRsiStepOutcome,
+    DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier, GroupRolloutBatch, GrpoUpdateConfig,
+    GrpoUpdateEvidence, RegimeSummaryStats, RlvrRolloutGroup, RlvrVerificationResult, RlvrVerifier,
+    RlvrVerifierAblationReport, RolloutSample, SmtCertificationGateInput,
+    VerifiableRewardEnvironment, CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO,
     MIN_CAUSAL_DREAM_RSI_SEEDS,
 };
 
