@@ -23,6 +23,14 @@
 {{- if or (not .Values.workerGroupSpecs) (eq (len .Values.workerGroupSpecs) 0) }}
   {{- fail "workerGroupSpecs must contain at least one worker group" }}
 {{- end }}
+{{- $headServiceType := .Values.headGroupSpec.serviceType | default "ClusterIP" -}}
+{{- $allowUnsafeExternalExposure := false -}}
+{{- if hasKey .Values.headGroupSpec "allowUnsafeExternalExposure" -}}
+  {{- $allowUnsafeExternalExposure = .Values.headGroupSpec.allowUnsafeExternalExposure -}}
+{{- end -}}
+{{- if and (ne $headServiceType "ClusterIP") (not $allowUnsafeExternalExposure) -}}
+  {{- fail (printf "headGroupSpec.serviceType=%s requires explicit headGroupSpec.allowUnsafeExternalExposure=true" $headServiceType) -}}
+{{- end -}}
 {{- if .Values.serviceAccount.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -49,7 +57,7 @@ spec:
   rayVersion: {{ $rayVersion | quote }}
   enableInTreeAutoscaling: {{ .Values.enableInTreeAutoscaling | default false }}
   headGroupSpec:
-    serviceType: {{ .Values.headGroupSpec.serviceType | default "ClusterIP" }}
+    serviceType: {{ $headServiceType }}
     {{- if .Values.headGroupSpec.rayStartParams }}
     rayStartParams:
       {{- toYaml .Values.headGroupSpec.rayStartParams | nindent 6 }}
@@ -106,6 +114,7 @@ spec:
               {{- toYaml .Values.headGroupSpec.resources | nindent 14 }}
             securityContext:
               allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
               capabilities:
                 drop:
                   - ALL
@@ -214,6 +223,7 @@ spec:
                   {{- toYaml $limits | nindent 18 }}
               securityContext:
                 allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
                 capabilities:
                   drop:
                     - ALL

@@ -55,8 +55,8 @@ async function request(config, path, payload) {
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
+    demand(false, 503, 'Runtime nativo recusou o registro ou está indisponível. O pedido foi preservado.');
   }
-  demand(response.ok, 503, 'Runtime nativo recusou o registro ou está indisponível. O pedido foi preservado.');
   const chunks = []; let length = 0;
   for await (const chunk of response.body) {
     length += chunk.length;
@@ -105,14 +105,18 @@ export function createNativeDraftBridge({ config = configuration, build = prepar
       const receipt = JSON.parse(await send(cfg, '/work', prepared.proposal));
       demand(receipt.intent_digest === prepared.intent_digest && receipt.worker_digest === prepared.worker_digest &&
         /^[a-f0-9]{64}$/.test(receipt.record_hash), 503, 'Recibo nativo não corresponde ao pedido.');
-      const [storedIntent, storedWorker, rawEnvelope] = await Promise.all([
+      const [intentStored, workerStored, envelopeRaw] = await Promise.all([
         send(cfg, `/objects/WorkIntent/${prepared.intent_digest}`),
         send(cfg, `/objects/WorkerExecutionRecord/${prepared.worker_digest}`),
         send(cfg, `/evidence/${receipt.record_hash}`)
       ]);
-      demand(storedIntent.toString('hex') === prepared.intent_cbor &&
-        storedWorker.toString('hex') === prepared.worker_cbor, 503, 'Bytes canônicos persistidos divergem do pedido.');
-      const envelope = JSON.parse(rawEnvelope);
+      demand(
+        intentStored.toString('hex') === prepared.intent_cbor &&
+          workerStored.toString('hex') === prepared.worker_cbor,
+        503,
+        'Bytes canônicos persistidos divergem do pedido.'
+      );
+      const envelope = JSON.parse(envelopeRaw);
       demand(Buffer.from(envelope.record_hash || []).toString('hex') === receipt.record_hash &&
         Buffer.from(envelope.subject || []).toString('hex') === prepared.intent_digest &&
         Buffer.from(envelope.payload_digest || []).toString('hex') === prepared.worker_digest, 503, 'Envelope nativo divergente.');

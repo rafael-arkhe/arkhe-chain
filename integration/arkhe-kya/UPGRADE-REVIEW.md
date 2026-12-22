@@ -9,7 +9,7 @@ evidência executada neste workspace.
 Implementado [adaptador offline de log + witness quorum](anchor/README.md),
 com SDK oficial Sigstore, cosignatures Ed25519 no formato C2SP restrito e
 composição real com WASM KYA. Treze testes locais passaram sem sockets.
-O freeze E02 conserva os 101 ficheiros. Nenhuma publicação externa ocorreu.
+O freeze E02 conserva os 101 arquivos. Nenhuma publicação externa ocorreu.
 Interoperabilidade pública e operação independente dos witnesses estão pendentes.
 
 ## Correções às premissas
@@ -57,7 +57,7 @@ Interoperabilidade pública e operação independente dos witnesses estão pende
 | Gate | Evidência ainda necessária |
 |---|---|
 | Ancoragem pública | Bundle real num perfil suportado, trust material autenticado e witnesses de operadores independentes |
-| GGUF real | Artefacto obtido de fonte identificada, licença/proveniência, digests reproduzidos e parser efetivamente testado |
+| GGUF real | Artefato obtido de fonte identificada, licença/proveniência, digests reproduzidos e parser efetivamente testado |
 | Runtime | Evidência de plataforma real, política de medições, desafio fresco e vínculo modelo/processo verificável |
 | Revogação | Credencial/suite definidas, lista assinada, tempo/estado e falhas de obtenção testadas |
 | Principal | Integração identificada e testada com trust anchors obtidas por canal autenticado, sem dados pessoais em log público |
