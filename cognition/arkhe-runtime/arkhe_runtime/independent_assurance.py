@@ -35,7 +35,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -88,6 +88,8 @@ INDEPENDENT_ASSURANCE_VERSION = "arkhe.f6.independent-assurance.v1"
 ASSURANCE_BUNDLE_HASH_DOMAIN = b"ARKHE:F6:ASSURANCE_BUNDLE:v1\x00"
 EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:F6:EXTERNAL_ATTESTATION:v1\x00"
 BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
+BLIND_REPLICATION_PACKAGE_VERSION = "arkhe.f6.blind-replication-package.v1"
+BLIND_REPLICATION_PACKAGE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION_PACKAGE:v1\x00"
 TEMPORAL_PREREG_PROOF_SIGNATURE_DOMAIN = b"ARKHE:F6:TEMPORAL_PREREG_PROOF:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 OUTCOME_REPORT_HASH_DOMAIN = b"ARKHE:F6:OUTCOME_REPORT:v1\x00"
@@ -1955,6 +1957,204 @@ class BlindReplicationAttestation:
             "replication_id": self.replication_id.strip(),
             "replication_mode": self.replication_mode.value,
         }
+
+
+@dataclass(frozen=True)
+class BlindReplicationPackage:
+    """Pacote hermético imutável para replicação cega externa e verificação offline (Fase F6).
+
+    Encapsula os digests canônicos necessários para execução independente e
+    assinatura Ed25519 por auditor externo sem COI, preservando estritamente
+    `global_agi_validated = False`.
+    """
+
+    package_version: str
+    manifest_digest: str
+    harness_hash: str
+    seeds_hash: str
+    cost_hash: str
+    package_digest: str
+    global_agi_validated: bool = False
+    model_hash: str = ""
+    dependency_root_digest: str = ""
+    bundle_digest: str = ""
+    experiment_id: str = ""
+    dataset_id: str = ""
+    internal_organizations: tuple[str, ...] = ()
+    internal_actor_ids: tuple[str, ...] = ()
+    internal_credential_ids: tuple[str, ...] = ()
+    internal_process_ids: tuple[str, ...] = ()
+    internal_pubkeys: tuple[str, ...] = ()
+    created_at: int = 0
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna payload canônico determinístico sem `package_digest` para cálculo do hash."""
+        return {
+            "bundle_digest": self.bundle_digest.strip().lower(),
+            "cost_hash": self.cost_hash.strip().lower(),
+            "created_at": int(self.created_at),
+            "dataset_id": self.dataset_id.strip(),
+            "dependency_root_digest": self.dependency_root_digest.strip().lower(),
+            "experiment_id": self.experiment_id.strip(),
+            "global_agi_validated": bool(self.global_agi_validated),
+            "harness_hash": self.harness_hash.strip().lower(),
+            "internal_actor_ids": sorted(
+                {item.strip().lower() for item in self.internal_actor_ids if item.strip()}
+            ),
+            "internal_credential_ids": sorted(
+                {item.strip().lower() for item in self.internal_credential_ids if item.strip()}
+            ),
+            "internal_organizations": sorted(
+                {item.strip().lower() for item in self.internal_organizations if item.strip()}
+            ),
+            "internal_process_ids": sorted(
+                {item.strip().lower() for item in self.internal_process_ids if item.strip()}
+            ),
+            "internal_pubkeys": sorted(
+                {item.strip().lower() for item in self.internal_pubkeys if item.strip()}
+            ),
+            "manifest_digest": self.manifest_digest.strip().lower(),
+            "model_hash": self.model_hash.strip().lower(),
+            "package_version": self.package_version.strip(),
+            "seeds_hash": self.seeds_hash.strip().lower(),
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 com separador de domínio do pacote."""
+        return _sha256_domain(BLIND_REPLICATION_PACKAGE_DOMAIN, self.canonical_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o pacote completo em dicionário ordenado e determinístico."""
+        payload = self.canonical_payload()
+        payload["package_digest"] = self.package_digest.strip().lower()
+        return {key: payload[key] for key in sorted(payload)}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BlindReplicationPackage:
+        """Reconstrói `BlindReplicationPackage` a partir de dicionário JSON em modo fail-closed."""
+        if not isinstance(data, Mapping):
+            raise AssurancePreconditionError(
+                "F6: BlindReplicationPackage JSON deve ser um objeto.",
+                reason="invalid_blind_replication_package_payload",
+            )
+        required_str_fields = (
+            "package_version",
+            "manifest_digest",
+            "harness_hash",
+            "seeds_hash",
+            "cost_hash",
+            "package_digest",
+        )
+        parsed_str: dict[str, str] = {}
+        for field_name in required_str_fields:
+            raw_val = data.get(field_name)
+            if not isinstance(raw_val, str):
+                raise AssurancePreconditionError(
+                    f"F6: campo obrigatório '{field_name}' ausente ou inválido em BlindReplicationPackage.",
+                    reason=f"invalid_{field_name}",
+                )
+            parsed_str[field_name] = raw_val.strip()
+
+        raw_global = data.get("global_agi_validated", False)
+        if not isinstance(raw_global, bool):
+            raise AssurancePreconditionError(
+                "F6: campo 'global_agi_validated' deve ser booleano.",
+                reason="invalid_global_agi_validated",
+            )
+
+        def _opt_str(key: str) -> str:
+            val = data.get(key, "")
+            if not isinstance(val, str):
+                raise AssurancePreconditionError(
+                    f"F6: campo '{key}' deve ser string em BlindReplicationPackage.",
+                    reason=f"invalid_{key}",
+                )
+            return val.strip()
+
+        def _opt_str_tuple(key: str) -> tuple[str, ...]:
+            val = data.get(key, ())
+            if not isinstance(val, Sequence) or isinstance(val, (str, bytes)):
+                raise AssurancePreconditionError(
+                    f"F6: campo '{key}' deve ser lista de strings em BlindReplicationPackage.",
+                    reason=f"invalid_{key}",
+                )
+            items: list[str] = []
+            for entry in val:
+                if not isinstance(entry, str):
+                    raise AssurancePreconditionError(
+                        f"F6: elemento inválido em '{key}' de BlindReplicationPackage.",
+                        reason=f"invalid_{key}",
+                    )
+                if entry.strip():
+                    items.append(entry.strip().lower())
+            return tuple(sorted(set(items)))
+
+        raw_created_at = data.get("created_at", 0)
+        if isinstance(raw_created_at, bool) or not isinstance(raw_created_at, int):
+            raise AssurancePreconditionError(
+                "F6: campo 'created_at' deve ser inteiro em BlindReplicationPackage.",
+                reason="invalid_created_at",
+            )
+
+        return cls(
+            package_version=parsed_str["package_version"],
+            manifest_digest=parsed_str["manifest_digest"].lower(),
+            harness_hash=parsed_str["harness_hash"].lower(),
+            seeds_hash=parsed_str["seeds_hash"].lower(),
+            cost_hash=parsed_str["cost_hash"].lower(),
+            package_digest=parsed_str["package_digest"].lower(),
+            global_agi_validated=raw_global,
+            model_hash=_opt_str("model_hash").lower(),
+            dependency_root_digest=_opt_str("dependency_root_digest").lower(),
+            bundle_digest=_opt_str("bundle_digest").lower(),
+            experiment_id=_opt_str("experiment_id"),
+            dataset_id=_opt_str("dataset_id"),
+            internal_organizations=_opt_str_tuple("internal_organizations"),
+            internal_actor_ids=_opt_str_tuple("internal_actor_ids"),
+            internal_credential_ids=_opt_str_tuple("internal_credential_ids"),
+            internal_process_ids=_opt_str_tuple("internal_process_ids"),
+            internal_pubkeys=_opt_str_tuple("internal_pubkeys"),
+            created_at=raw_created_at,
+        )
+
+
+@dataclass(frozen=True)
+class BlindReplicationPackageVerificationResult:
+    """Resultado determinístico e fail-closed da verificação offline de `BlindReplicationPackage`."""
+
+    passed: bool
+    package_digest: str
+    computed_package_digest: str
+    replication_id: str | None
+    evaluator_id: str | None
+    reasons: tuple[str, ...]
+    global_agi_validated: bool = False
+    verified_at: int = 0
+
+
+@runtime_checkable
+class BlindReplicationPackageVerifier(Protocol):
+    """Protocolo canônico de verificação offline fail-closed para `BlindReplicationPackage`."""
+
+    def verify_package(
+        self,
+        package: BlindReplicationPackage,
+        *,
+        attestation: BlindReplicationAttestation | None = None,
+        external_key_registry: EvaluatorKeyRegistry | None = None,
+        internal_key_registry: EvaluatorKeyRegistry | None = None,
+        internal_organizations: Sequence[str] = (),
+        expected_manifest_digest: str | None = None,
+        expected_harness_hash: str | None = None,
+        expected_seeds_hash: str | None = None,
+        expected_cost_hash: str | None = None,
+        coi_zero_certified: bool = False,
+        coi_disclosures: Sequence[str] = (),
+        isolated_environment: bool = False,
+        now: int | None = None,
+    ) -> BlindReplicationPackageVerificationResult:
+        """Verifica integridade do pacote, guarda de COI e atestação Ed25519 externa."""
+        ...
 
 
 @dataclass(frozen=True)
