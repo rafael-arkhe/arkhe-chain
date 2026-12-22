@@ -648,6 +648,7 @@ function EquipeContent() {
       <SlideOverDialog
         id="equipe-batch-dialog"
         open={showBatchForm}
+        busy={busy}
         onOpenChange={open => {
           setShowBatchForm(open);
           if (!open) {
@@ -1213,6 +1214,7 @@ function EquipeContent() {
           <SlideOverDialog
             id="equipe-member-dialog"
             open={Boolean(selectedMember)}
+            busy={busy}
             onOpenChange={open => {
               if (!open) {
                 setSelectedMemberId(null);

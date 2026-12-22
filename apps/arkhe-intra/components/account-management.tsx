@@ -300,6 +300,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
       <SlideOverDialog
         id="directory-action-dialog"
         open={Boolean(target)}
+        busy={busy}
         onOpenChange={open => {
           if (!open) closeActionDrawer();
         }}

@@ -673,8 +673,9 @@ export function ApiKeysTab() {
       <SlideOverDialog
         id="api-key-action-dialog"
         open={Boolean(pendingAction)}
+        busy={busy}
         onOpenChange={open => {
-          if (!open && !busy) {
+          if (!open) {
             closeActionDialog();
           }
         }}

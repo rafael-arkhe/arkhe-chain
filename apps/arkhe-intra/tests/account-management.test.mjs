@@ -65,3 +65,34 @@ test('accountOverview exposes BLAKE3 key fingerprints for all accounts and requi
  assert.equal(overview.accounts.find(a=>a.id==='reviewer').status,'revoked');
  assert.equal(overview.accounts.find(a=>a.id==='owner').status,'active');
 });
+
+test('AccountManagement keeps action drawer open while mutation is in flight',()=>{
+ const intraRoot=fileURLToPath(new URL('..',import.meta.url));
+ const accountMgmt=readFileSync(join(intraRoot,'components/account-management.tsx'),'utf8');
+ const slideOver=readFileSync(join(intraRoot,'components/slide-over-dialog.tsx'),'utf8');
+ assert.match(
+  accountMgmt,
+  /<SlideOverDialog[\s\S]*?id="directory-action-dialog"[\s\S]*?busy=\{busy\}[\s\S]*?onOpenChange=\{open => \{\s*if \(!open\) closeActionDrawer\(\);\s*\}\}/,
+  'AccountManagement must pass busy={busy} to SlideOverDialog so in-flight mutations cannot dismiss the drawer',
+ );
+ assert.match(
+  slideOver,
+  /if\s*\(!nextOpen && busy\)\s*return;/,
+  'SlideOverDialog must ignore onOpenChange(false) while busy',
+ );
+ assert.match(
+  slideOver,
+  /onEscapeKeyDown=\{event => \{\s*if \(busy\) event\.preventDefault\(\);\s*\}\}/,
+  'SlideOverDialog must prevent Escape dismissal while busy',
+ );
+ assert.match(
+  slideOver,
+  /onPointerDownOutside=\{event => \{\s*if \(busy\) event\.preventDefault\(\);\s*\}\}/,
+  'SlideOverDialog must prevent backdrop click dismissal while busy',
+ );
+ assert.match(
+  slideOver,
+  /<Dialog\.Close asChild>[\s\S]*?disabled=\{busy\}[\s\S]*?<\/Dialog\.Close>/,
+  'SlideOverDialog must disable close button while busy',
+ );
+});
