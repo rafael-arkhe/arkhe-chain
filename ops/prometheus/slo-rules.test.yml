@@ -266,3 +266,136 @@ tests:
         alertname: ArkheAskChunksPartitionThresholdExceeded
         exp_alerts: []
 
+  - interval: 1m
+    input_series:
+      # Backlog Saga moderado (> 0 e <= 10) sustentado por > 10m dispara warning, não critical
+      - series: 'arkhe_ask_saga_compensation_pending{service="arkhe-ask"}'
+        values: '3x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskSagaCompensationBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: saga-compensation
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Backlog de compensação Saga pendente no arkhe-ask (> 0 por 10m)"
+              description: "O gauge arkhe_ask_saga_compensation_pending permaneceu acima de 0 por >10m, indicando linhas em saga_state='compensation_required' sem drenagem pelo reconciliador."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheasksagacompensationbacklog"
+
+  - interval: 1m
+    input_series:
+      # Backlog Saga crítico (> 10) sustentado por > 5m dispara critical (antes dos 10m de warning)
+      - series: 'arkhe_ask_saga_compensation_pending{service="arkhe-ask"}'
+        values: '15x10'
+
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ArkheAskSagaCompensationBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: saga-compensation
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Backlog crítico de compensação Saga no arkhe-ask (> 10 por 5m)"
+              description: "O gauge arkhe_ask_saga_compensation_pending superou 10 linhas pendentes por >5m, indicando acúmulo crítico de compensações Saga não concluídas em arkhe-ask."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheasksagacompensationbacklog"
+
+  - interval: 1m
+    input_series:
+      # Backlog Saga zerado: não deve disparar
+      - series: 'arkhe_ask_saga_compensation_pending{service="arkhe-ask"}'
+        values: '0x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskSagaCompensationBacklog
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Erro de persistência na máquina de estados Saga nos últimos 5m dispara critical
+      - series: 'arkhe_ask_saga_persistence_errors_total{stage="custody_commit",target_state="custody_committed"}'
+        values: '0 1x5'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheAskSagaPersistenceErrors
+        exp_alerts:
+          - exp_labels:
+              stage: custody_commit
+              target_state: custody_committed
+              severity: critical
+              slo: saga-persistence
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Erros de persistência da máquina de estados Saga no arkhe-ask (custody_commit -> custody_committed)"
+              description: "Foram registrados erros em arkhe_ask_saga_persistence_errors_total nos últimos 5m (stage=custody_commit, target_state=custody_committed). Inspecione disponibilidade do PostgreSQL e integridade do outbox."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheasksagapersistenceerrors"
+
+  - interval: 1m
+    input_series:
+      # Contador de erros de persistência Saga sem novos incrementos: não deve disparar
+      - series: 'arkhe_ask_saga_persistence_errors_total{stage="custody_commit",target_state="custody_committed"}'
+        values: '0x10'
+      - series: 'arkhe_ask_saga_persistence_errors_total{stage="compensation",target_state="compensated"}'
+        values: '4x10'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheAskSagaPersistenceErrors
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # TTFT p95 > 2000ms sustentado por > 10m para provider=vllm dispara warning
+      - series: 'arkhe_ask_stream_ttft_ms_bucket{provider="vllm",le="1000"}'
+        values: '0+50x20'
+      - series: 'arkhe_ask_stream_ttft_ms_bucket{provider="vllm",le="2000"}'
+        values: '0+80x20'
+      - series: 'arkhe_ask_stream_ttft_ms_bucket{provider="vllm",le="5000"}'
+        values: '0+100x20'
+      - series: 'arkhe_ask_stream_ttft_ms_bucket{provider="vllm",le="+Inf"}'
+        values: '0+100x20'
+
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: ArkheAskStreamTtftSlow
+        exp_alerts:
+          - exp_labels:
+              provider: vllm
+              severity: warning
+              slo: stream-ttft
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "TTFT p95 lento no streaming SSE do arkhe-ask (provider=vllm)"
+              description: "A latência p95 até o primeiro frame SSE (arkhe_ask_stream_ttft_ms_bucket) excedeu 2000ms por >10m para provider=vllm."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskstreamttftslow"
+
+  - interval: 1m
+    input_series:
+      # TTFT p95 <= 2000ms (todas as amostras <= 1000ms): não deve disparar
+      - series: 'arkhe_ask_stream_ttft_ms_bucket{provider="vllm",le="1000"}'
+        values: '0+100x20'
+      - series: 'arkhe_ask_stream_ttft_ms_bucket{provider="vllm",le="2000"}'
+        values: '0+100x20'
+      - series: 'arkhe_ask_stream_ttft_ms_bucket{provider="vllm",le="+Inf"}'
+        values: '0+100x20'
+
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: ArkheAskStreamTtftSlow
+        exp_alerts: []
+
+

@@ -205,3 +205,42 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **Coleta Prometheus em Loopback CG-7 (`ops/prometheus/prometheus.yml`):**
   - `ops/prometheus/prometheus.yml` declara jobs de scrape dedicados em *loopback* para `arkhe-jules-daemon` (`127.0.0.1:9100`, métrica `arkhe_jules_daemon_l10_quarantine_active`) e `arkhe-jules-safety-sidecar` (`127.0.0.1:9101`, métricas `arkhe_safety_sidecar_health_ready` e `arkhe_safety_sidecar_decisions_total`), preservando o invariante de isolamento **CG-7** (`serve_loopback_metrics` em `quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs`, sem abertura de sockets externos).
   - Durante a triagem e contenção de incidentes baseados em `instance`, acione `ir_quarantine_forensics.py` em `--mode runtime` (com `--runtime-state-dir`) ou `--mode dry-run` e valide o pacote forense com `--verify-bundle`.
+
+---
+
+## ArkheSocAiCostHarvestingSpike
+
+- **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
+- **Metas:** `MTTD <= 15m` | `MTTR <= 2h`
+- **Regra Prometheus:** `increase(arkhe_gateway_tenant_tokens_total[5m]) >= 100000`, `for: 1m`
+- **Categoria:** `ai-cost-harvesting` (MITRE ATLAS: `AML.T0029` / Cost Harvesting)
+- **1. Triagem:** Confirmar `tenant_id`, volume de tokens reservados vs liquidados (`H5 <-> FS` `in-flight`/`consumed`) e época dual (`policy_epoch` + `safety_plane_epoch`).
+- **2. Contenção:** Validar escalonamento `L1 -> L2` (corte de `max_tokens` e HTTP 429) e, em abuso persistente, confirmar acionamento do caminho canônico `L4 -> RING 6 (R1–R9)`.
+- **3. Coleta Forense:** Preservar trilha imutável `FS -> H5 + V1` e métricas `/metrics` do gateway.
+- **4. Recuperação:** Após janela limpa e reconciliação validada (`R8` fresh + `R9` valid), executar downgrade explícito `L2 -> L1 -> L0`.
+
+---
+
+## ArkheSocAiDenialOfServiceSaturation
+
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
+- **Regra Prometheus:** `increase(arkhe_gateway_quota_rejections_total[5m]) >= 20`, `for: 1m`
+- **Categoria:** `ai-dos-saturation` (MITRE ATLAS: `AML.T0029` / Denial of AI Service)
+- **1. Triagem:** Identificar `tenant_id`, `reason` (`tenant_concurrency_limit_exceeded`, `tenant_async_job_limit_exceeded`, `tenant_token_budget_exceeded`) e `trace_level` (`L2`/`L4`/`L5`).
+- **2. Contenção:** Confirmar semáforos por tenant ativos em SSE, WebSocket e `/v1/serving/jobs`, bloqueando abuso persistente via `L4 -> RING 6 (R1–R9)` e, sob `TW4/TW5 severe`, `FS -> R6 -> H5 + L5 + V1`.
+- **3. Coleta Forense:** Preservar recibos `V1`, eventos `GOV2 -> {TW4, TW5}` e registros de jobs interrompidos.
+- **4. Recuperação:** Reentrada obrigatória `R3/R4 -> G0` somente após `R8` (`fresh`) e `R9` (`valid`), com downgrade progressivo `L2 -> L1 -> L0`.
+
+---
+
+## ArkheSocRagChaffPoisoningSpike
+
+- **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
+- **Metas:** `MTTD <= 15m` | `MTTR <= 2h`
+- **Regra Prometheus:** `increase(arkhe_rag_chaff_rejections_total[5m]) >= 10`, `for: 1m`
+- **Categoria:** `rag-chaff-poisoning` (MITRE ATLAS: `AML.T0043` / Spamming AI System with Chaff Data & RAG Poisoning)
+- **1. Triagem:** Inspecionar `tenant_id`, hashes de conteúdo duplicados/quase-duplicados e métricas de entropia/densidade rejeitadas pelo `TenantChaffGuard` em `arkhe-rag`.
+- **2. Contenção:** Confirmar rejeição *fail-closed* dos lotes de spam sem mutação do índice `Bm25Index` e preservar âncora `FS -> H5 + V1`.
+- **3. Coleta Forense:** Preservar digests BLAKE3 dos lotes bloqueados e logs de ingestão do tenant.
+- **4. Recuperação:** Auditar origem da ingestão, rotacionar credenciais comprometidas do tenant e validar retomada limpa da janela de ingestão.

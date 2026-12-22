@@ -71,7 +71,7 @@ jobs:
       package_manager: pnpm
       node_version: "24"
       install_command: pnpm install --frozen-lockfile --filter @arkhe/enterprise...
-      typecheck_command: pnpm --filter @arkhe/enterprise typecheck
+      typecheck_command: pnpm --filter @arkhe/enterprise typecheck && pnpm --filter @arkhe/enterprise test
 
   enterprise-a11y:
     name: Accessibility Axe WCAG 2.2 AA (apps/arkhe-enterprise)
@@ -108,7 +108,7 @@ jobs:
       package_manager: pnpm
       node_version: "24"
       install_command: pnpm install --frozen-lockfile --filter @arkhe/govtech...
-      typecheck_command: pnpm --filter @arkhe/govtech typecheck
+      typecheck_command: pnpm --filter @arkhe/govtech typecheck && pnpm --filter @arkhe/govtech test
 
   intra-typecheck:
     name: TypeScript Typecheck & XSS-Gate (apps/arkhe-intra)

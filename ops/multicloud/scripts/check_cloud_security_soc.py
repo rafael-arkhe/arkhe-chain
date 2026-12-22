@@ -101,6 +101,12 @@ REQUIRED_PB_IR_05_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocSafetySidecarDown", 'up{job="arkhe-jules-safety-sidecar"} == 0'),
 )
 
+REQUIRED_AI_COST_DOS_RAG_ALERTS: tuple[tuple[str, str], ...] = (
+    ("ArkheSocAiCostHarvestingSpike", "arkhe_gateway_tenant_tokens_total"),
+    ("ArkheSocAiDenialOfServiceSaturation", "arkhe_gateway_quota_rejections_total"),
+    ("ArkheSocRagChaffPoisoningSpike", "arkhe_rag_chaff_rejections_total"),
+)
+
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
@@ -1238,6 +1244,21 @@ def audit_falco_and_prometheus_soc(
                             (
                                 f"Alerta de ponto cego PB-IR-05 `{req_alert}` "
                                 f"(`{req_expr}`) ausente em soc-security-rules.yml."
+                            ),
+                        )
+                    )
+            for req_alert, req_metric in REQUIRED_AI_COST_DOS_RAG_ALERTS:
+                if (
+                    req_alert not in found_alerts_by_name
+                    or req_metric not in found_alerts_by_name[req_alert]
+                ):
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_AI_SECURITY_ALERT_MISSING",
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Alerta obrigatório MITRE ATLAS SOC `{req_alert}` "
+                                f"(métrica `{req_metric}`) ausente em soc-security-rules.yml."
                             ),
                         )
                     )

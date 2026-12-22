@@ -35,6 +35,13 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
+fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    for (name, value) in arkhe_telemetry::current_w3c_headers() {
+        req = req.header(name, value);
+    }
+    req
+}
+
 /// Remote KMS/HSM signer for custody commitment checkpoints.
 #[async_trait]
 pub trait KmsCheckpointSigner: Send + Sync {
@@ -96,17 +103,18 @@ impl KmsCheckpointSigner for HttpKmsCheckpointSigner {
             key_id: Option<String>,
         }
 
-        let resp = self
-            .client
-            .post(&self.endpoint)
-            .bearer_auth(&self.bearer_token)
-            .json(&Req {
-                key_id: &self.key_id,
-                digest_b64: STANDARD.encode(commitment),
-            })
-            .send()
-            .await
-            .map_err(|e| CustodyError::Kms(format!("KMS request failed: {e}")))?;
+        let resp = apply_w3c_headers(
+            self.client
+                .post(&self.endpoint)
+                .bearer_auth(&self.bearer_token)
+                .json(&Req {
+                    key_id: &self.key_id,
+                    digest_b64: STANDARD.encode(commitment),
+                }),
+        )
+        .send()
+        .await
+        .map_err(|e| CustodyError::Kms(format!("KMS request failed: {e}")))?;
         if !resp.status().is_success() {
             return Err(CustodyError::Kms(format!(
                 "KMS returned HTTP {}",
@@ -187,7 +195,7 @@ impl TsaClient for HttpTsaClient {
         if let Some(ref token) = self.bearer_token {
             req = req.bearer_auth(token);
         }
-        let resp = req
+        let resp = apply_w3c_headers(req)
             .send()
             .await
             .map_err(|e| CustodyError::Tsa(format!("TSA request failed: {e}")))?;
@@ -250,10 +258,14 @@ impl RekorRail for LiveRekorRail {
         let submitter = self.submitter.clone();
         let signer = Arc::clone(&self.signer);
         let digest = *commitment;
-        tokio::task::spawn_blocking(move || submitter.submit_hashedrekord(&digest, signer.as_ref()))
-            .await
-            .map_err(|e| CustodyError::Rekor(format!("Rekor task join failed: {e}")))?
-            .map_err(|e| CustodyError::Rekor(e.to_string()))
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
+            submitter.submit_hashedrekord(&digest, signer.as_ref())
+        })
+        .await
+        .map_err(|e| CustodyError::Rekor(format!("Rekor task join failed: {e}")))?
+        .map_err(|e| CustodyError::Rekor(e.to_string()))
     }
 }
 
@@ -1138,5 +1150,145 @@ async fn compensate_proof_handler(
     {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => error_response(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::{global, trace::TracerProvider as _};
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[tokio::test]
+    async fn http_kms_and_tsa_clients_propagate_w3c_trace_headers() {
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("custody-http-test")));
+
+        let expected_trace_id = "11223344556677889900aabbccddeeff";
+        let expected_tracestate = "arkhe=custody-http";
+
+        type CapturedW3cHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+        let kms_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+        let kms_headers_state = Arc::clone(&kms_headers);
+        let tsa_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+        let tsa_headers_state = Arc::clone(&tsa_headers);
+
+        let mock_app = Router::new()
+            .route(
+                "/v1/sign",
+                post(move |headers: HeaderMap| {
+                    let captured = Arc::clone(&kms_headers_state);
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let ts = headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        captured.lock().await.push((tp, ts));
+                        Json(serde_json::json!({
+                            "signature_b64": "AAAA",
+                            "key_id": "kms-test-key"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/tsa",
+                post(move |headers: HeaderMap| {
+                    let captured = Arc::clone(&tsa_headers_state);
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let ts = headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        captured.lock().await.push((tp, ts));
+                        (StatusCode::OK, vec![0x30, 0x00])
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let kms = HttpKmsCheckpointSigner::new(
+            format!("http://{addr}/v1/sign"),
+            "kms-token",
+            "kms-test-key",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let tsa =
+            HttpTsaClient::new(format!("http://{addr}/tsa"), None, Duration::from_secs(5)).unwrap();
+
+        async {
+            let mut incoming = HashMap::new();
+            incoming.insert(
+                "traceparent".to_string(),
+                format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+            );
+            incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+            let span = tracing::info_span!("custody.outbound");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+
+            async {
+                let (sig, key_id) = kms.sign_commitment(&[0xAB; 32]).await.unwrap();
+                assert_eq!(sig, "AAAA");
+                assert_eq!(key_id, "kms-test-key");
+
+                // Response body is intentionally minimal DER; we only care that the request
+                // reached the TSA mock with W3C headers attached.
+                let _ = tsa.timestamp_digest(&[0xCD; 32]).await;
+            }
+            .instrument(span)
+            .await;
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let kms_seen = kms_headers.lock().await.clone();
+        assert_eq!(kms_seen.len(), 1);
+        assert!(
+            kms_seen[0]
+                .0
+                .as_deref()
+                .is_some_and(|tp| tp.starts_with(&format!("00-{expected_trace_id}-"))),
+            "HttpKmsCheckpointSigner must propagate W3C trace_id, got {:?}",
+            kms_seen[0].0
+        );
+        assert_eq!(kms_seen[0].1.as_deref(), Some(expected_tracestate));
+
+        let tsa_seen = tsa_headers.lock().await.clone();
+        assert_eq!(tsa_seen.len(), 1);
+        assert!(
+            tsa_seen[0]
+                .0
+                .as_deref()
+                .is_some_and(|tp| tp.starts_with(&format!("00-{expected_trace_id}-"))),
+            "HttpTsaClient must propagate W3C trace_id, got {:?}",
+            tsa_seen[0].0
+        );
+        assert_eq!(tsa_seen[0].1.as_deref(), Some(expected_tracestate));
+
+        handle.abort();
+        provider.shutdown().unwrap();
     }
 }

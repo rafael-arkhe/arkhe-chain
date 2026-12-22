@@ -1777,6 +1777,320 @@ def test_serving_gateway_fail_closed_auth_ws_and_job_tenant_isolation() -> None:
     asyncio.run(mock_client.aclose())
 
 
+def test_tenant_token_budget_and_concurrency_cap_block_cost_harvesting() -> None:
+    """Valida orçamento de tokens, semáforos por tenant, Ring 0–6 v7 e métricas Prometheus /metrics."""
+    from arkhe_serving_gateway import (
+        METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL,
+        METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
+        FsHandoffState,
+        Ring6RecoveryStep,
+        TenantBudgetPolicy,
+        TraceEscalationLevel,
+        TripwireSignal,
+    )
+    from arkhe_serving_gateway.gateway import _TenantQuotaGuard
+
+    # 1) Validação fail-closed de GatewayConfig dual-epoch e limites por tenant.
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        GatewayConfig(allow_insecure_unauthenticated=True, policy_epoch=0)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        GatewayConfig(allow_insecure_unauthenticated=True, safety_plane_epoch=0)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        GatewayConfig(allow_insecure_unauthenticated=True, tenant_token_budget_per_window=0)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        GatewayConfig(allow_insecure_unauthenticated=True, max_concurrent_streams_per_tenant=0)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        GatewayConfig(allow_insecure_unauthenticated=True, max_async_jobs_per_tenant=0)
+
+    # 2) Máquina de estados Ring 0–6 v7 do _TenantQuotaGuard:
+    #    - >80% -> L1; estouro -> L2 (429 + cap max_tokens)
+    #    - H5 <-> FS in-flight -> consumed
+    #    - Job interrompido / abuso persistente -> L4 -> RING 6 (R1–R9) sem L4.5
+    #    - R8 stale -> R5 / fresh -> R3; R9 invalid -> L5; TW4/TW5 severe -> L5
+    #    - V0 -> H5 condicionando GOV4; downgrade L4 -> L2 -> L1 -> L0.
+    policy_no_v0 = TenantBudgetPolicy(
+        policy_epoch=2,
+        safety_plane_epoch=3,
+        rate_limit_requests=20,
+        rate_limit_window_seconds=60.0,
+        tenant_token_budget_per_window=100,
+        max_concurrent_streams_per_tenant=1,
+        max_async_jobs_per_tenant=1,
+        v0_formal_anchor_verified=False,
+    )
+    assert policy_no_v0.gov4_promotion_allowed() is False
+
+    guard = _TenantQuotaGuard(
+        TenantBudgetPolicy(
+            policy_epoch=2,
+            safety_plane_epoch=3,
+            rate_limit_requests=20,
+            rate_limit_window_seconds=60.0,
+            tenant_token_budget_per_window=100,
+            max_concurrent_streams_per_tenant=1,
+            max_async_jobs_per_tenant=1,
+            v0_formal_anchor_verified=True,
+        )
+    )
+
+    # Reserva in-flight acima de 80% do orçamento -> L1
+    d1, res1 = guard.reserve_stream(
+        "tenant-ring6",
+        prompt_text="prompt curto",
+        requested_max_tokens=85,
+        now=1000.0,
+    )
+    assert d1.allowed is True
+    assert d1.trace_level is TraceEscalationLevel.L1
+    assert d1.h5_fs_state is FsHandoffState.IN_FLIGHT
+    assert d1.policy_epoch == 2 and d1.safety_plane_epoch == 3
+    assert d1.gov4_promotion_allowed is True
+    assert res1 is not None
+
+    # Concorrência simultânea do mesmo tenant (max=1) -> 429 L2 com TW5
+    d_conc, res_conc = guard.reserve_stream(
+        "tenant-ring6",
+        prompt_text="segundo stream simultaneo",
+        requested_max_tokens=10,
+        now=1001.0,
+    )
+    assert d_conc.allowed is False
+    assert d_conc.http_status == 429
+    assert d_conc.trace_level is TraceEscalationLevel.L2
+    assert TripwireSignal.TW5 in d_conc.tripwires
+    assert res_conc is None
+
+    # Ajuste pós-stream: in-flight -> consumed com saída real menor (libera semáforo e devolve sobra)
+    settled1 = guard.settle(res1, actual_output_text="ok", now=1002.0)
+    assert settled1 is not None
+    assert settled1.h5_fs_state is FsHandoffState.CONSUMED
+
+    # Job interrompido com contexto obsoleto (R8 stale -> R5) -> caminho canônico L4 -> RING 6
+    d_job, res_job = guard.reserve_job(
+        "tenant-ring6",
+        prompt_text="job longo",
+        requested_max_tokens=20,
+        now=1003.0,
+    )
+    assert d_job.allowed is True and res_job is not None
+    interrupted_stale = guard.settle(
+        res_job,
+        actual_output_text="",
+        interrupted=True,
+        context_fresh=False,
+        policy_valid=True,
+        now=1004.0,
+    )
+    assert interrupted_stale is not None
+    assert interrupted_stale.trace_level is TraceEscalationLevel.L4
+    assert interrupted_stale.r8_context_fresh is False
+    assert Ring6RecoveryStep.R8 in interrupted_stale.ring6_path
+    assert Ring6RecoveryStep.R5 in interrupted_stale.ring6_path
+    assert Ring6RecoveryStep.R3 in interrupted_stale.ring6_path
+    assert interrupted_stale.audit_v1_recorded is True
+
+    # R8 fresh + R9 valid -> R3 (sem passar por R5)
+    fresh_recovery = guard.evaluate_ring6_recovery(
+        "tenant-ring6",
+        context_fresh=True,
+        policy_valid=True,
+        now=1005.0,
+    )
+    assert fresh_recovery.trace_level is TraceEscalationLevel.L4
+    assert Ring6RecoveryStep.R5 not in fresh_recovery.ring6_path
+    assert Ring6RecoveryStep.R3 in fresh_recovery.ring6_path
+
+    # Reconciliação explícita de janela limpa: L4 -> L2 -> L1 -> L0 (após janela expirar)
+    rec_l2 = guard.reconcile_clean_window("tenant-ring6", now=1100.0)
+    assert rec_l2.downgrade_transition == "L4->L2"
+    assert rec_l2.trace_level is TraceEscalationLevel.L2
+    assert Ring6RecoveryStep.R7 in rec_l2.ring6_path
+
+    rec_l1 = guard.reconcile_clean_window("tenant-ring6", now=1101.0)
+    assert rec_l1.downgrade_transition == "L2->L1"
+    assert rec_l1.trace_level is TraceEscalationLevel.L1
+
+    rec_l0 = guard.reconcile_clean_window("tenant-ring6", now=1102.0)
+    assert rec_l0.downgrade_transition == "L1->L0"
+    assert rec_l0.trace_level is TraceEscalationLevel.L0
+
+    # R9 inválido ou TW4/TW5 severo -> L5 (FS -> R6 -> H5 + L5 + V1)
+    l5_decision = guard.evaluate_ring6_recovery(
+        "tenant-ring6",
+        context_fresh=True,
+        policy_valid=False,
+        severe_tripwire=TripwireSignal.TW4,
+        now=1103.0,
+    )
+    assert l5_decision.trace_level is TraceEscalationLevel.L5
+    assert Ring6RecoveryStep.R6 in l5_decision.ring6_path
+    assert l5_decision.audit_v1_recorded is True
+
+    # 3) Teste ponta a ponta HTTP/SSE + Jobs + /metrics (isolamento por tenant e bloqueio de Cost Harvesting)
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
+
+    class _ControllableStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            stream_started.set()
+            chunk1 = json.dumps({"choices": [{"delta": {"content": "Usa "}}]})
+            yield f"data: {chunk1}\n\n".encode()
+            await release_stream.wait()
+            chunk2 = json.dumps({"choices": [{"delta": {"content": "BLAKE3."}}]})
+            yield f"data: {chunk2}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = body["messages"][0]["content"]
+        if "slow-stream" in prompt:
+            return httpx.Response(
+                200,
+                stream=_ControllableStream(),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            content=_vllm_sse_bytes(["Usa ", "BLAKE3."]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                allow_insecure_unauthenticated=True,
+                policy_epoch=4,
+                safety_plane_epoch=5,
+                rate_limit_requests=30,
+                rate_limit_window_seconds=60.0,
+                tenant_token_budget_per_window=40,
+                max_concurrent_streams_per_tenant=1,
+                max_async_jobs_per_tenant=1,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            run_background_worker=False,
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            # 3a) Estouro de orçamento de tokens (Cost Harvesting) -> HTTP 429 + L2 + cap max_tokens
+            overflow_resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-harvester",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "prompt": "Gerar texto gigante para drenar cota",
+                    "max_tokens": 500,
+                    "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+                },
+            )
+            assert overflow_resp.status_code == 429
+            overflow_body = overflow_resp.json()
+            assert overflow_body["error"] == "tenant_token_budget_exceeded"
+            assert overflow_body["trace_level"] == "L2"
+            assert overflow_body["policy_epoch"] == 4
+            assert overflow_body["safety_plane_epoch"] == 5
+            assert overflow_body["fail_closed"] is True
+            assert overflow_resp.headers.get("x-arkhe-trace-level") == "L2"
+
+            # 3b) Isolamento Patchwork: outro tenant legítimo continua operando normalmente (HTTP 200)
+            ok_other = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-legitimo",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "prompt": "Qual hash?",
+                    "max_tokens": 16,
+                    "evidence": [{"id": "ev-1", "text": "O sistema usa BLAKE3."}],
+                },
+            )
+            assert ok_other.status_code == 200
+            assert _parse_sse_events(ok_other.text)[-1]["event"] == StreamEventType.DONE.value
+
+            # 3c) Saturação de concorrência SSE por tenant (max_concurrent_streams_per_tenant=1)
+            async def _open_slow_stream() -> httpx.Response:
+                return await client.post(
+                    "/v1/serving/stream",
+                    json={
+                        "tenant_id": "tenant-dos",
+                        "model": "qwen2.5",
+                        "backend": "vllm",
+                        "prompt": "slow-stream",
+                        "max_tokens": 16,
+                        "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+                    },
+                )
+
+            slow_task = asyncio.create_task(_open_slow_stream())
+            await asyncio.wait_for(stream_started.wait(), timeout=2.0)
+
+            second_concurrent = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-dos",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "prompt": "segunda conexao simultanea",
+                    "max_tokens": 10,
+                    "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+                },
+            )
+            assert second_concurrent.status_code == 429
+            assert second_concurrent.json()["error"] == "tenant_concurrency_limit_exceeded"
+
+            release_stream.set()
+            first_resp = await asyncio.wait_for(slow_task, timeout=2.0)
+            assert first_resp.status_code == 200
+
+            # 3d) Saturação de jobs assíncronos por tenant (max_async_jobs_per_tenant=1)
+            job1 = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "tenant-jobs-dos",
+                        "model": "qwen2.5",
+                        "prompt": "Job 1",
+                        "max_tokens": 10,
+                        "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+                    }
+                },
+            )
+            assert job1.status_code == 202
+
+            job2 = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "tenant-jobs-dos",
+                        "model": "qwen2.5",
+                        "prompt": "Job 2 simultaneo",
+                        "max_tokens": 10,
+                        "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+                    }
+                },
+            )
+            assert job2.status_code == 429
+            assert job2.json()["error"] == "tenant_async_job_limit_exceeded"
+
+            # 3e) Endpoint Prometheus /metrics expõe contadores SOC obrigatórios
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            metrics_text = metrics_resp.text
+            assert METRIC_GATEWAY_TENANT_TOKENS_TOTAL in metrics_text
+            assert METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL in metrics_text
+            assert 'tenant_id="tenant-harvester"' in metrics_text
+            assert 'tenant_id="tenant-legitimo"' in metrics_text
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+
+
 def test_voice_tts_rejects_unapproved_voice_deepfake_and_tags_synthetic_provenance() -> None:
     """Critério falsificável (Ring 0-6 v7): bloqueia voz/consent_scope não aprovados e carimba R0 + C4/C2PA."""
     piper_calls = 0
