@@ -1373,3 +1373,133 @@ test('parseApiResponsePayload and pt-BR HTTP status fallback contract', () => {
   assert.match(formatApiStatusFallbackMessage(599), /HTTP 599/);
 });
 
+test('api() throws actionable pt-BR ApiError on non-JSON 502/504 HTML and handles empty 204 responses', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. HTML 502 Bad Gateway -> ApiError(502, mensagem pt-BR), nunca SyntaxError
+    globalThis.fetch = async () =>
+      new Response('<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>', {
+        status: 502,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    await assert.rejects(
+      () => api('documents'),
+      (err) => {
+        assert.ok(err instanceof ApiError, `expected ApiError, got ${err?.name}: ${err?.message}`);
+        assert.equal(err.status, 502);
+        assert.match(err.message, /502/);
+        assert.equal(err.message.includes('<html>'), false);
+        return true;
+      },
+    );
+
+    // 2. HTML 504 Gateway Timeout -> ApiError(504, mensagem pt-BR)
+    globalThis.fetch = async () =>
+      new Response('<html><body>504 Gateway Timeout</body></html>', {
+        status: 504,
+        headers: { 'content-type': 'text/html' },
+      });
+    await assert.rejects(
+      () => api('documents'),
+      (err) => {
+        assert.ok(err instanceof ApiError, `expected ApiError, got ${err?.name}`);
+        assert.equal(err.status, 504);
+        assert.match(err.message, /504/);
+        return true;
+      },
+    );
+
+    // 3. 413 Payload Too Large não-JSON -> ApiError(413, mensagem pt-BR)
+    globalThis.fetch = async () =>
+      new Response('<html><body>413 Request Entity Too Large</body></html>', {
+        status: 413,
+        headers: { 'content-type': 'text/html' },
+      });
+    await assert.rejects(
+      () => api('documents', { body: 'x' }),
+      (err) => {
+        assert.ok(err instanceof ApiError, `expected ApiError, got ${err?.name}`);
+        assert.equal(err.status, 413);
+        assert.match(err.message, /tamanho máximo/i);
+        return true;
+      },
+    );
+
+    // 4. Texto plano 500 -> ApiError(500, mensagem pt-BR)
+    globalThis.fetch = async () =>
+      new Response('Internal Server Error', {
+        status: 500,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
+    await assert.rejects(
+      () => api('documents'),
+      (err) => {
+        assert.ok(err instanceof ApiError, `expected ApiError, got ${err?.name}`);
+        assert.equal(err.status, 500);
+        assert.match(err.message, /HTTP 500/);
+        return true;
+      },
+    );
+
+    // 5. Resposta vazia com status 500 -> ApiError(500, mensagem pt-BR)
+    globalThis.fetch = async () => new Response('', { status: 500 });
+    await assert.rejects(
+      () => api('documents'),
+      (err) => {
+        assert.ok(err instanceof ApiError, `expected ApiError, got ${err?.name}`);
+        assert.equal(err.status, 500);
+        assert.match(err.message, /HTTP 500/);
+        return true;
+      },
+    );
+
+    // 6. Erro JSON com { error } preserva a mensagem e o status HTTP
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: 'Cota mensal excedida.' }), {
+        status: 402,
+        headers: { 'content-type': 'application/json' },
+      });
+    await assert.rejects(
+      () => api('billing'),
+      (err) => {
+        assert.ok(err instanceof ApiError, `expected ApiError, got ${err?.name}`);
+        assert.equal(err.status, 402);
+        assert.equal(err.message, 'Cota mensal excedida.');
+        return true;
+      },
+    );
+
+    // 7. Resposta 204 vazia com response.ok -> retorna undefined sem erro
+    globalThis.fetch = async () => new Response(null, { status: 204 });
+    const noContent = await api('sessions/current', undefined, 'DELETE');
+    assert.equal(noContent, undefined);
+
+    // 8. Resposta 200 ok mas com HTML inválido (ex.: proxy interceptou) -> ApiError(200, mensagem pt-BR)
+    globalThis.fetch = async () =>
+      new Response('<html><body>Portal de login</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    await assert.rejects(
+      () => api('documents'),
+      (err) => {
+        assert.ok(err instanceof ApiError, `expected ApiError, got ${err?.name}`);
+        assert.equal(err.status, 200);
+        assert.match(err.message, /resposta inválida/i);
+        return true;
+      },
+    );
+
+    // 9. Resposta 200 JSON válida -> retorna payload parseado
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: true, id: 'doc-1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    const okPayload = await api('documents');
+    assert.deepEqual(okPayload, { ok: true, id: 'doc-1' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

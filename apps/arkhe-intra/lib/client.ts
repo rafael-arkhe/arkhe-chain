@@ -86,14 +86,47 @@ export function resolveApiErrorMessage(status: number, parsed: ParsedApiBody): s
   return formatApiStatusFallbackMessage(status);
 }
 
+export type ApiResponseLike = {
+  ok: boolean;
+  status: number;
+  headers?: { get(name: string): string | null } | null;
+  text(): Promise<string>;
+};
+
+export async function readApiResponseBody<T>(response: ApiResponseLike): Promise<T> {
+  const contentType = response.headers?.get('content-type') ?? null;
+  let rawText = '';
+  if (response.status !== 204 && response.status !== 205) {
+    try {
+      rawText = await response.text();
+    } catch {
+      throw new ApiError(response.status, formatApiStatusFallbackMessage(response.status));
+    }
+  }
+
+  const parsed = parseApiResponsePayload(rawText, contentType);
+
+  if (!response.ok) {
+    throw new ApiError(response.status, resolveApiErrorMessage(response.status, parsed));
+  }
+
+  if (parsed.kind === 'empty') {
+    return undefined as T;
+  }
+
+  if (parsed.kind === 'non-json') {
+    throw new ApiError(response.status, API_INVALID_JSON_RESPONSE_MESSAGE);
+  }
+
+  return parsed.value as T;
+}
+
 export async function api<T = any>(path: string, data?: unknown, method = 'POST', headers: Record<string, string> = {}): Promise<T> {
   const init = data === undefined
     ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
     : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
   const response = await fetch('/api/' + path, init);
-  const value = await response.json();
-  if (!response.ok) throw new ApiError(response.status, value.error || 'Não foi possível concluir a operação.');
-  return value;
+  return readApiResponseBody<T>(response);
 }
 export function base64(bytes: ArrayBuffer) { return btoa(String.fromCharCode(...new Uint8Array(bytes))); }
 export function unbase64(value: string) { return Uint8Array.from(atob(value), char => char.charCodeAt(0)); }
