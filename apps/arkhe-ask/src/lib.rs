@@ -47,6 +47,20 @@ pub const MAX_ASK_QUERY_BYTES: usize = 16 * 1024;
 /// Limite máximo de comprimento para `receipt_id` em rotas `/v1/ask/receipts/{receipt_id}` e `/v1/proofs/{receipt_id}`.
 pub const MAX_RECEIPT_ID_LEN: usize = 128;
 
+/// Nome canônico da métrica de TTFT (Time To First Token, em milissegundos) do endpoint
+/// pós-verificação `POST /v1/ask/stream` (`verified-only`).
+pub const ASK_STREAM_TTFT_MS_METRIC: &str = "arkhe_ask_stream_ttft_ms";
+
+/// Header HTTP que explicita o modo de streaming de `POST /v1/ask/stream`.
+pub const ASK_STREAM_MODE_HEADER: &str = "x-arkhe-stream-mode";
+
+/// Valor do modo `verified-only` mantido em `POST /v1/ask/stream` (streaming pós-verificação).
+pub const ASK_STREAM_MODE_VERIFIED_ONLY: &str = "verified-only";
+
+/// Gateway canônico recomendado para clientes interativos com TTFT baixo.
+pub const INTERACTIVE_SERVING_GATEWAY_REF: &str =
+    "integrations/arkhe-python-runtime (arkhe_serving_gateway: POST /v1/serving/stream)";
+
 /// Retorna se `ARKHE_ALLOW_LOOPBACK_UPSTREAMS=1` está explicitamente habilitado (apenas dev/teste).
 pub fn allow_loopback_upstreams_from_env() -> bool {
     matches!(

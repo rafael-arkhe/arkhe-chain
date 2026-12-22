@@ -71,6 +71,10 @@ fn describe_ask_metrics() {
             "arkhe_ask_chunks_table_rows",
             "Estimated live row count in chunks table (partitioning trigger at 5,000,000 rows)"
         );
+        metrics::describe_histogram!(
+            crate::ASK_STREAM_TTFT_MS_METRIC,
+            "Time to first SSE frame in milliseconds for POST /v1/ask/stream (verified-only post-verification streaming)"
+        );
         metrics::gauge!("arkhe_kafka_consumer_halted").set(0.0);
     });
 }
@@ -164,6 +168,25 @@ pub fn record_chunks_table_rows(rows: u64) {
         )
         .build()
         .record(rows, &[]);
+}
+
+/// Registra a latência até o primeiro evento SSE (`arkhe_ask_stream_ttft_ms`)
+/// emitido por `POST /v1/ask/stream` (modo `verified-only`).
+pub fn record_ask_stream_ttft_ms(ttft_ms: f64, outcome: &'static str) {
+    describe_ask_metrics();
+    let clamped = if ttft_ms.is_finite() && ttft_ms >= 0.0 {
+        ttft_ms
+    } else {
+        0.0
+    };
+    metrics::histogram!(crate::ASK_STREAM_TTFT_MS_METRIC, "outcome" => outcome).record(clamped);
+    arkhe_telemetry::meter("arkhe-ask")
+        .f64_histogram("arkhe.ask.stream.ttft_ms")
+        .with_description(
+            "Time to first SSE frame in milliseconds for POST /v1/ask/stream (verified-only)",
+        )
+        .build()
+        .record(clamped, &[KeyValue::new("outcome", outcome)]);
 }
 
 pub fn instrument(app: Router) -> Router {
