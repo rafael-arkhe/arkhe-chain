@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import ipaddress
 import json
 import re
 import shutil
@@ -857,6 +858,38 @@ def _normalize_matcher(matcher: Any) -> str:
     return re.sub(r"\s+", "", str(matcher).strip())
 
 
+def _is_loopback_target(target: Any) -> bool:
+    """Valida fail-closed se um target Prometheus ``host:port`` é estritamente loopback (CG-7)."""
+    if not isinstance(target, str):
+        return False
+    cleaned = target.strip()
+    if not cleaned or "://" in cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+
+    if cleaned.startswith("["):
+        close_idx = cleaned.find("]")
+        if close_idx == -1 or close_idx + 2 > len(cleaned) or cleaned[close_idx + 1] != ":":
+            return False
+        host = cleaned[1:close_idx]
+        port_raw = cleaned[close_idx + 2 :]
+    else:
+        if cleaned.count(":") != 1:
+            return False
+        host, port_raw = cleaned.split(":", 1)
+
+    if not port_raw.isdigit():
+        return False
+    port = int(port_raw)
+    if not (1 <= port <= 65535):
+        return False
+
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback
+
+
 def _collect_route_receivers(route_obj: dict[str, Any]) -> list[str]:
     receivers: list[str] = []
     rec = route_obj.get("receiver")
@@ -1168,6 +1201,21 @@ def audit_falco_and_prometheus_soc(
                             ),
                         )
                     )
+            for req_alert, req_expr in REQUIRED_PB_IR_05_BLINDSPOT_ALERTS:
+                if (
+                    req_alert not in found_alerts_by_name
+                    or req_expr not in found_alerts_by_name[req_alert]
+                ):
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_PB_IR_05_BLINDSPOT_ALERT_MISSING",
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Alerta de ponto cego PB-IR-05 `{req_alert}` "
+                                f"(`{req_expr}`) ausente em soc-security-rules.yml."
+                            ),
+                        )
+                    )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():
@@ -1231,6 +1279,73 @@ def audit_falco_and_prometheus_soc(
                             "Job `falco-exporter` em prometheus.yml deve declarar targets válidos.",
                         )
                     )
+
+            for pb_job_name in REQUIRED_PB_IR_05_LOOPBACK_JOBS:
+                matching_jobs = [
+                    job
+                    for job in scrape_configs
+                    if isinstance(job, dict) and job.get("job_name") == pb_job_name
+                ]
+                if not matching_jobs:
+                    findings.append(
+                        Finding(
+                            "PROM_PB_IR_05_SCRAPE_MISSING",
+                            _rel(prom_path, base),
+                            (
+                                f"ops/prometheus/prometheus.yml deve declarar job de scrape "
+                                f"loopback `{pb_job_name}` (PB-IR-05 / CG-7)."
+                            ),
+                        )
+                    )
+                    continue
+                for job in matching_jobs:
+                    dynamic_sd_keys = [
+                        key for key in job if isinstance(key, str) and key.endswith("_sd_configs")
+                    ]
+                    if dynamic_sd_keys:
+                        findings.append(
+                            Finding(
+                                "PROM_PB_IR_05_NON_LOOPBACK_TARGET",
+                                _rel(prom_path, base),
+                                (
+                                    f"Job `{pb_job_name}` não pode usar service discovery dinâmico "
+                                    f"({', '.join(sorted(dynamic_sd_keys))}) sob confinamento CG-7 "
+                                    "(LoopbackMetricsBind)."
+                                ),
+                            )
+                        )
+                    static_cfgs = job.get("static_configs") or []
+                    pb_targets = [
+                        t
+                        for cfg in static_cfgs
+                        if isinstance(cfg, dict)
+                        for t in (cfg.get("targets") or [])
+                    ]
+                    if not pb_targets:
+                        findings.append(
+                            Finding(
+                                "PROM_PB_IR_05_SCRAPE_NO_TARGETS",
+                                _rel(prom_path, base),
+                                (
+                                    f"Job `{pb_job_name}` em prometheus.yml deve declarar targets "
+                                    "loopback (127.0.0.1 / [::1]) válidos."
+                                ),
+                            )
+                        )
+                        continue
+                    for target in pb_targets:
+                        if not _is_loopback_target(target):
+                            findings.append(
+                                Finding(
+                                    "PROM_PB_IR_05_NON_LOOPBACK_TARGET",
+                                    _rel(prom_path, base),
+                                    (
+                                        f"Job `{pb_job_name}` declara target não-loopback "
+                                        f"`{target}` violando o confinamento CG-7 "
+                                        "(LoopbackMetricsBind exige 127.0.0.1 ou [::1])."
+                                    ),
+                                )
+                            )
 
     # 4. Rota dedicada SOC e receivers no alertmanager.yml
     if not am_path.is_file():
