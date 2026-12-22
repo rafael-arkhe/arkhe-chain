@@ -136,14 +136,26 @@ def test_summarize_paired_bonferroni_adjustment():
     assert unadj["alpha"] == pytest.approx(0.05)
     assert unadj["alpha_adjusted"] == pytest.approx(0.05)
     assert unadj["n_comparisons"] == 1
+    assert unadj["ci_adjusted_level"] == pytest.approx(0.95)
+    assert unadj["ci_adjusted_low"] == pytest.approx(unadj["ci_95_low"])
+    assert unadj["ci_adjusted_high"] == pytest.approx(unadj["ci_95_high"])
     assert unadj["separated"] is True
     assert unadj["verdict"] == "interference BETTER"
 
     adj = it.summarize_paired(base, interf, alpha=0.05, n_comparisons=8)
+    expected_nom_lo, expected_nom_hi = it.bootstrap_ci(deltas, alpha=0.05)
+    expected_adj_lo, expected_adj_hi = it.bootstrap_ci(deltas, alpha=0.05 / 8)
     assert adj["alpha"] == pytest.approx(0.05)
     assert adj["alpha_adjusted"] == pytest.approx(0.05 / 8)
     assert adj["n_comparisons"] == 8
     assert adj["p_value_adjusted"] == pytest.approx(min(1.0, unadj["p_value"] * 8))
+    assert adj["ci_95_low"] == pytest.approx(expected_nom_lo)
+    assert adj["ci_95_high"] == pytest.approx(expected_nom_hi)
+    assert adj["ci_adjusted_low"] == pytest.approx(expected_adj_lo)
+    assert adj["ci_adjusted_high"] == pytest.approx(expected_adj_hi)
+    assert adj["ci_adjusted_level"] == pytest.approx(1.0 - 0.05 / 8)
+    assert adj["ci_adjusted_low"] <= adj["ci_95_low"]
+    assert adj["ci_adjusted_high"] >= adj["ci_95_high"]
     assert adj["separated"] is False
     assert adj["verdict"] == "TIE (not significant)"
 
@@ -368,6 +380,9 @@ def test_cli_all_suite_json_and_text_outputs(tmp_path):
     assert "R0_ADD" in text_out
     assert "2-way" in text_out and "3-way" in text_out and "4-way" in text_out
     assert "paired delta" in text_out
+    assert "99.38% Bonf CI" in text_out
+    assert "98.33% Bonf CI" in text_out
+    assert "95% CI" not in text_out
     assert text_out.strip() == proc.stdout.strip()
 
     report = json.loads(json_path.read_text(encoding="utf-8"))
@@ -379,8 +394,8 @@ def test_cli_all_suite_json_and_text_outputs(tmp_path):
     assert report["seeds"] == [0, 1]
     assert report["non_finite_count"] == 0
     assert report["hyperparams"]["max_grad_norm"] == 0.5
-    assert report["hyperparams"]["n_comparisons"] == 11
-    assert report["hyperparams"]["alpha_adjusted"] == pytest.approx(it.DEFAULT_ALPHA / 11)
+    assert report["hyperparams"]["family_scope"] == "per_suite"
+    assert report["hyperparams"]["suite_comparisons"] == {"order-trend": 3, "stress": 8}
     assert isinstance(report["git_commit"], str) and len(report["git_commit"]) > 0
     assert report["timestamp_utc"].endswith("Z")
     assert {"python", "jax", "jaxlib", "numpy"}.issubset(report["versions"].keys())
@@ -392,21 +407,29 @@ def test_cli_all_suite_json_and_text_outputs(tmp_path):
     assert len(report["suites"]["stress"]) == 8
     assert len(report["suites"]["order-trend"]) == 3
 
-    for reg in report["regimes"]:
-        assert len(reg["baseline"]["mse_per_seed"]) == 2
-        assert len(reg["interference"]["mse_per_seed"]) == 2
-        assert len(reg["baseline"]["r2_per_seed"]) == 2
-        assert len(reg["interference"]["r2_per_seed"]) == 2
-        assert reg["baseline"]["max_clipped_grad_norm"] <= 0.5 + 1e-4
-        assert reg["interference"]["max_clipped_grad_norm"] <= 0.5 + 1e-4
-        p = reg["paired"]
-        assert len(p["deltas"]) == 2
-        assert "p_value" in p and "ci_95_low" in p and "ci_95_high" in p
-        assert p["p_value_adjusted"] == pytest.approx(p["p_value_holm"])
-        assert p["n_comparisons"] == 11
-        assert p["alpha_adjusted"] == pytest.approx(it.DEFAULT_ALPHA / 11)
-        assert "interference_wins" in p and "verdict" in p
-        assert reg["non_finite_count"] == 0
+    expected_family_sizes = {"stress": 8, "order-trend": 3}
+    for suite_name, expected_m in expected_family_sizes.items():
+        for reg in report["suites"][suite_name]:
+            assert len(reg["baseline"]["mse_per_seed"]) == 2
+            assert len(reg["interference"]["mse_per_seed"]) == 2
+            assert len(reg["baseline"]["r2_per_seed"]) == 2
+            assert len(reg["interference"]["r2_per_seed"]) == 2
+            assert reg["baseline"]["max_clipped_grad_norm"] <= 0.5 + 1e-4
+            assert reg["interference"]["max_clipped_grad_norm"] <= 0.5 + 1e-4
+            p = reg["paired"]
+            assert len(p["deltas"]) == 2
+            assert "p_value" in p and "ci_95_low" in p and "ci_95_high" in p
+            assert "ci_adjusted_low" in p and "ci_adjusted_high" in p and "ci_adjusted_level" in p
+            assert p["p_value_adjusted"] == pytest.approx(p["p_value_holm"])
+            assert p["n_comparisons"] == expected_m
+            assert p["n_tests"] == expected_m
+            assert p["family_scope"] == "per_suite"
+            assert p["alpha_adjusted"] == pytest.approx(it.DEFAULT_ALPHA / expected_m)
+            assert p["ci_adjusted_level"] == pytest.approx(1.0 - it.DEFAULT_ALPHA / expected_m)
+            assert p["ci_adjusted_low"] <= p["ci_95_low"] + 1e-12
+            assert p["ci_adjusted_high"] >= p["ci_95_high"] - 1e-12
+            assert "interference_wins" in p and "verdict" in p
+            assert reg["non_finite_count"] == 0
 
 
 @pytest.mark.slow

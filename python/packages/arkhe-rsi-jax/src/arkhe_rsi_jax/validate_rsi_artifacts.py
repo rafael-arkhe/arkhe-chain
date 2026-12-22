@@ -37,6 +37,7 @@ from arkhe_rsi_jax import (
     interference_transformer,
     neural_certificate,
     rsi_evidence,
+    rsi_provenance,
 )
 
 EXPECTED_NPZ_KEYS = frozenset({"B", "W1", "b1", "W2", "b2", "Lambda", "I", "J", "dim"})
@@ -732,6 +733,28 @@ def validate_ablation_outputs(
             f"{json_path}: suite 'stress' deve conter regimes 'mul' e controles pareados 'add' "
             f"(encontrado: {sorted(str(t) for t in stress_tasks)})"
         )
+
+    for suite_name in ("stress", "order-trend"):
+        suite_regimes = suites[suite_name]
+        if not isinstance(suite_regimes, list):
+            raise ArtifactValidationError(
+                f"{json_path}: suite '{suite_name}' deve ser uma lista de regimes"
+            )
+        expected_n_tests = len(suite_regimes)
+        for idx, reg in enumerate(suite_regimes):
+            if not isinstance(reg, Mapping):
+                raise ArtifactValidationError(
+                    f"{json_path}: suites[{suite_name!r}][{idx}] deve ser um objeto JSON"
+                )
+            reg_id = reg.get("id", f"#{idx}")
+            try:
+                rsi_provenance.validate_paired_summary_contract(
+                    reg.get("paired"),
+                    expected_n_tests=expected_n_tests,
+                    source=f"{json_path}:suites[{suite_name!r}][{reg_id!r}].paired",
+                )
+            except ValueError as exc:
+                raise ArtifactValidationError(str(exc)) from exc
 
     return {
         "json_report": str(json_path),
