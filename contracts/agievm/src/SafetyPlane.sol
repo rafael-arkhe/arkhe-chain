@@ -117,6 +117,14 @@ contract SafetyPlane is ISafetyPlaneV3 {
     bytes32 public constant RECOVERY_SET_HEARTBEAT_RELAYER = keccak256("SET_HEARTBEAT_RELAYER");
     bytes32 public constant RECOVERY_SET_AUTHORIZED_ATTENDANT = keccak256("SET_AUTHORIZED_ATTENDANT");
     bytes32 public constant RECOVERY_SET_MODEL_ALLOWED = keccak256("SET_MODEL_ALLOWED");
+    bytes32 public constant RECOVERY_SET_WINDOW_CONFIG = keccak256("SET_WINDOW_CONFIG");
+    bytes32 public constant RECOVERY_SET_MODEL_WINDOW_BUDGET = keccak256("SET_MODEL_WINDOW_BUDGET");
+    bytes32 public constant RECOVERY_SET_DEFAULT_MAX_GAS = keccak256("SET_DEFAULT_MAX_GAS");
+    bytes32 public constant RECOVERY_SET_MODEL_MAX_GAS = keccak256("SET_MODEL_MAX_GAS");
+    bytes32 public constant RECOVERY_SET_STRICT_CONSENT_REGISTRY = keccak256("SET_STRICT_CONSENT_REGISTRY");
+    bytes32 public constant RECOVERY_SET_PROHIBITED_PII_SCOPE = keccak256("SET_PROHIBITED_PII_SCOPE");
+    bytes32 public constant RECOVERY_REGISTER_CONSENT_SCOPE = keccak256("REGISTER_CONSENT_SCOPE");
+    bytes32 public constant RECOVERY_SET_CONSENT_SCOPE = keccak256("SET_CONSENT_SCOPE");
 
     struct RecoveryApprovalState {
         uint64 round;
