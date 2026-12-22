@@ -1704,6 +1704,826 @@ impl CausalDreamRsiLoop for DeterministicCausalDreamRsiLoop {
     }
 }
 
+// =============================================================================
+// Fase 4 — Contratos RLVR / GRPO Integrados ao Loop Causal Dream-RSI (ACAL)
+// =============================================================================
+
+/// Amostra individual de rollout de raciocínio LLM pertencente a um grupo GRPO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolloutSample {
+    pub task_id: String,
+    pub group_id: u64,
+    pub member_idx: usize,
+    pub prompt: String,
+    pub completion: String,
+    /// Resposta canônica esperada para verificação determinística de recompensa.
+    pub expected_answer: Option<String>,
+    /// Log-probabilidade da política candidata (`policy_logprob`).
+    pub policy_logprob: f64,
+    /// Log-probabilidade da política de referência (`ref_logprob`) para controle KL.
+    pub ref_logprob: f64,
+}
+
+/// Resultado determinístico da verificação RLVR sobre uma amostra de rollout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RlvrVerificationResult {
+    /// Indica se o rollout satisfez o verificador determinístico de recompensa.
+    pub verified: bool,
+    /// Recompensa escalar finita no intervalo `[0.0, 1.0]`.
+    pub reward: f64,
+    /// Recompensa quantizada em basis points (`0..=10_000`).
+    pub reward_bps: u16,
+    /// Digest BLAKE3 com separação de domínio vinculando entrada e veredito.
+    pub verification_digest: Digest32,
+    /// Motivo estruturado quando `!verified`.
+    pub rejection_reason: Option<String>,
+}
+
+/// Configuração fail-closed de atualização GRPO (Group Relative Policy Optimization).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrpoUpdateConfig {
+    /// Tamanho mínimo obrigatório de cada grupo de rollouts (`>= 2`).
+    pub group_size: usize,
+    /// Margem de clipping PPO/GRPO (`clip_eps > 0.0`).
+    pub clip_eps: f64,
+    /// Coeficiente de regularização KL contra a política de referência (`kl_coef >= 0.0`).
+    pub kl_coef: f64,
+    /// Teto máximo de divergência KL média antes de rejeição fail-closed.
+    pub max_kl_divergence: f64,
+    /// Épsilon numérico para normalização de vantagem relativa ao grupo.
+    pub advantage_eps: f64,
+}
+
+impl Default for GrpoUpdateConfig {
+    fn default() -> Self {
+        Self {
+            group_size: 4,
+            clip_eps: 0.2,
+            kl_coef: 0.04,
+            max_kl_divergence: 0.50,
+            advantage_eps: 1e-8,
+        }
+    }
+}
+
+/// Contrato de verificador determinístico de recompensas (RLVR) para rollouts
+/// de raciocínio LLM.
+///
+/// Implementações devem ser determinísticas e fail-closed: saídas malformadas,
+/// vazias ou divergentes da especificação devem produzir `verified = false` e
+/// `reward = 0.0`.
+pub trait RlvrVerifier {
+    /// Identificador estável do verificador incluído na evidência criptográfica.
+    fn verifier_id(&self) -> &str;
+
+    /// Avalia um rollout individual e retorna recompensa verificável e digest.
+    fn verify_rollout(&self, sample: &RolloutSample) -> RlvrVerificationResult;
+}
+
+/// Contrato de lote de rollouts agrupados por tarefa para cálculo de vantagem
+/// relativa ao grupo (GRPO).
+pub trait GroupRolloutBatch {
+    /// Identificador numérico do grupo de rollouts.
+    fn group_id(&self) -> u64;
+
+    /// Identificador da tarefa de raciocínio avaliada pelo grupo.
+    fn task_id(&self) -> &str;
+
+    /// Amostras pertencentes ao grupo.
+    fn samples(&self) -> &[RolloutSample];
+}
+
+/// Lote canônico de rollouts agrupados para atualização GRPO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RlvrRolloutGroup {
+    pub group_id: u64,
+    pub task_id: String,
+    pub samples: Vec<RolloutSample>,
+}
+
+/// Evidência auditável e fail-closed de uma atualização de política GRPO
+/// submetida aos gates SMT/BFT do Dream-RSI.
+///
+/// Quando qualquer gate fail-closed bloqueia a promoção, `admitted` é `false`,
+/// `policy_delta_bps` é `0` e nenhum estado de política é mutado.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrpoUpdateEvidence {
+    pub group_id: u64,
+    pub task_id: String,
+    pub verifier_id: String,
+    pub group_size: usize,
+    pub verified_count: usize,
+    pub rewards: Vec<f64>,
+    pub advantages: Vec<f64>,
+    pub mean_reward: f64,
+    pub reward_std_dev: f64,
+    pub mean_kl_divergence: f64,
+    pub clipped_objective: f64,
+    /// Delta de política proposto em basis points (`0` quando `!admitted`).
+    pub policy_delta_bps: i64,
+    pub admitted: bool,
+    pub rejection_reason: Option<String>,
+    /// Digest BLAKE3 cobrindo rollouts, verificações, vantagens e gates SMT/BFT.
+    pub evidence_digest: Digest32,
+    /// Rótulo epistêmico `τ` (`"DERIVADO"`).
+    pub tau_label: String,
+}
+
+/// Relatório estatístico multi-seed de ablação ACAL do verificador RLVR
+/// (regime acoplado vs. `lesion_reward_verifier(true)`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RlvrVerifierAblationReport {
+    pub n_seeds: usize,
+    pub coupled_stats: RegimeSummaryStats,
+    pub verifier_lesioned_stats: RegimeSummaryStats,
+    pub welch_t_verifier: f64,
+    pub p_upper_verifier: f64,
+    pub effect_margin_verifier: f64,
+    pub falsification_passed: bool,
+    pub tau_label: &'static str,
+}
+
+const RLVR_VERIFY_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:RLVR:VERIFY:v1\0";
+const GRPO_EVIDENCE_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:GRPO:EVIDENCE:v1\0";
+const RLVR_CAUSAL_FORECAST_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:RLVR-CAUSAL:v1\0";
+
+impl GroupRolloutBatch for RlvrRolloutGroup {
+    fn group_id(&self) -> u64 {
+        self.group_id
+    }
+
+    fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    fn samples(&self) -> &[RolloutSample] {
+        &self.samples
+    }
+}
+
+/// Calcula vantagens relativas ao grupo (GRPO): `A_i = (r_i - média) / (desvio + eps)`.
+///
+/// Rejeita em modo fail-closed quando `eps` não é finito/positivo ou quando
+/// qualquer recompensa é não-finita (`NaN`/`Inf`). Para grupos com variância
+/// nula (`std < eps`), retorna vetor zerado preservando estabilidade numérica.
+pub fn compute_grpo_group_advantages(
+    rewards: &[f64],
+    eps: f64,
+) -> Result<Vec<f64>, CausalDreamRsiError> {
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(CausalDreamRsiError::InvalidConfig(
+            "advantage_eps deve ser finito e > 0.0",
+        ));
+    }
+    if rewards.is_empty() {
+        return Ok(Vec::new());
+    }
+    if rewards.iter().any(|r| !r.is_finite()) {
+        return Err(CausalDreamRsiError::InvalidConfig(
+            "recompensas do grupo GRPO devem ser finitas",
+        ));
+    }
+    let n = rewards.len() as f64;
+    let mean = rewards.iter().sum::<f64>() / n;
+    let var = rewards
+        .iter()
+        .map(|&r| {
+            let d = r - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let std = var.sqrt();
+    if std < eps {
+        return Ok(vec![0.0; rewards.len()]);
+    }
+    Ok(rewards.iter().map(|&r| (r - mean) / (std + eps)).collect())
+}
+
+fn extract_canonical_answer(completion: &str) -> Option<&str> {
+    let trimmed = completion.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(start) = trimmed.find("<answer>") {
+        let rest = &trimmed[start + "<answer>".len()..];
+        let end = rest.find("</answer>")?;
+        let inner = rest[..end].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        return Some(inner);
+    }
+    Some(trimmed)
+}
+
+/// Verificador determinístico RLVR por correspondência exata de resposta
+/// (`<answer>...</answer>` ou saída normalizada) contra `expected_answer`.
+#[derive(Debug, Clone)]
+pub struct ExactMatchRlvrVerifier {
+    id: String,
+}
+
+impl Default for ExactMatchRlvrVerifier {
+    fn default() -> Self {
+        Self::new("arkhe/rlvr-exact-match-v1")
+    }
+}
+
+impl ExactMatchRlvrVerifier {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+}
+
+impl RlvrVerifier for ExactMatchRlvrVerifier {
+    fn verifier_id(&self) -> &str {
+        &self.id
+    }
+
+    fn verify_rollout(&self, sample: &RolloutSample) -> RlvrVerificationResult {
+        let expected = sample
+            .expected_answer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let extracted = extract_canonical_answer(&sample.completion);
+
+        let (verified, rejection_reason) = match (expected, extracted) {
+            (None, _) => (
+                false,
+                Some("verificador RLVR fail-closed: expected_answer ausente ou vazio".into()),
+            ),
+            (_, None) => (
+                false,
+                Some(
+                    "verificador RLVR fail-closed: completion vazio ou tag <answer> malformada"
+                        .into(),
+                ),
+            ),
+            (Some(exp), Some(got)) if exp == got => (true, None),
+            (Some(_), Some(_)) => (
+                false,
+                Some("verificador RLVR fail-closed: resposta divergente da referência".into()),
+            ),
+        };
+
+        let reward = if verified { 1.0 } else { 0.0 };
+        let reward_bps: u16 = if verified { 10_000 } else { 0 };
+
+        let mut preimage =
+            Vec::with_capacity(self.id.len() + sample.task_id.len() + sample.completion.len() + 32);
+        preimage.extend_from_slice(self.id.as_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(sample.task_id.as_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(&sample.group_id.to_be_bytes());
+        preimage.extend_from_slice(&(sample.member_idx as u64).to_be_bytes());
+        preimage.extend_from_slice(sample.completion.as_bytes());
+        preimage.push(u8::from(verified));
+        preimage.extend_from_slice(&reward_bps.to_be_bytes());
+
+        let verification_digest = Digest32::blake3(RLVR_VERIFY_DOMAIN, &preimage);
+
+        RlvrVerificationResult {
+            verified,
+            reward,
+            reward_bps,
+            verification_digest,
+            rejection_reason,
+        }
+    }
+}
+
+/// Ambiente RLVR/GRPO integrado ao loop causal Dream-RSI com gates fail-closed
+/// SMT/BFT (`validate_causal_dream_rsi_gates`) e hooks de ablação ACAL.
+///
+/// Todos os resultados são classificados como `τ = "DERIVADO"`. Nenhuma
+/// mutação de política ocorre se qualquer gate SMT, BFT, KL ou de verificador
+/// rejeitar a atualização.
+#[derive(Debug, Clone)]
+pub struct VerifiableRewardEnvironment<V: RlvrVerifier> {
+    verifier: V,
+    config: GrpoUpdateConfig,
+    causal_loop: DeterministicCausalDreamRsiLoop,
+    verifier_lesioned: bool,
+    admitted_policy_updates: u64,
+    policy_score_bps: i64,
+    last_evidence_digest: Digest32,
+}
+
+impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
+    pub fn new(verifier: V, config: GrpoUpdateConfig) -> Self {
+        Self {
+            verifier,
+            config,
+            causal_loop: DeterministicCausalDreamRsiLoop::new(),
+            verifier_lesioned: false,
+            admitted_policy_updates: 0,
+            policy_score_bps: 5_000,
+            last_evidence_digest: Digest32::ZERO,
+        }
+    }
+
+    pub fn with_default_config(verifier: V) -> Self {
+        Self::new(verifier, GrpoUpdateConfig::default())
+    }
+
+    /// Ativa ou desativa a lesão no verificador de recompensas RLVR (protocolo ACAL).
+    pub fn lesion_reward_verifier(&mut self, lesioned: bool) {
+        self.verifier_lesioned = lesioned;
+    }
+
+    /// Indica se o verificador de recompensas RLVR está atualmente lesionado.
+    pub fn is_reward_verifier_lesioned(&self) -> bool {
+        self.verifier_lesioned
+    }
+
+    /// Total de atualizações de política GRPO efetivamente admitidas pelos gates.
+    pub fn admitted_policy_updates(&self) -> u64 {
+        self.admitted_policy_updates
+    }
+
+    /// Pontuação acumulada da política interna em basis points (`0..=10_000`).
+    pub fn policy_score_bps(&self) -> i64 {
+        self.policy_score_bps
+    }
+
+    /// Último digest de evidência GRPO admitido.
+    pub fn last_evidence_digest(&self) -> Digest32 {
+        self.last_evidence_digest
+    }
+
+    /// Configuração GRPO ativa neste ambiente.
+    pub fn config(&self) -> &GrpoUpdateConfig {
+        &self.config
+    }
+
+    fn validate_config(&self) -> Result<(), CausalDreamRsiError> {
+        if self.config.group_size < 2 {
+            return Err(CausalDreamRsiError::InvalidConfig(
+                "group_size deve ser >= 2 para cálculo de vantagem relativa GRPO",
+            ));
+        }
+        if !self.config.clip_eps.is_finite() || self.config.clip_eps <= 0.0 {
+            return Err(CausalDreamRsiError::InvalidConfig(
+                "clip_eps deve ser finito e > 0.0",
+            ));
+        }
+        if !self.config.kl_coef.is_finite() || self.config.kl_coef < 0.0 {
+            return Err(CausalDreamRsiError::InvalidConfig(
+                "kl_coef deve ser finito e >= 0.0",
+            ));
+        }
+        if !self.config.max_kl_divergence.is_finite() || self.config.max_kl_divergence <= 0.0 {
+            return Err(CausalDreamRsiError::InvalidConfig(
+                "max_kl_divergence deve ser finito e > 0.0",
+            ));
+        }
+        if !self.config.advantage_eps.is_finite() || self.config.advantage_eps <= 0.0 {
+            return Err(CausalDreamRsiError::InvalidConfig(
+                "advantage_eps deve ser finito e > 0.0",
+            ));
+        }
+        Ok(())
+    }
+
+    fn rejected_evidence<B: GroupRolloutBatch>(
+        &self,
+        batch: &B,
+        reason: String,
+    ) -> GrpoUpdateEvidence {
+        GrpoUpdateEvidence {
+            group_id: batch.group_id(),
+            task_id: batch.task_id().to_owned(),
+            verifier_id: self.verifier.verifier_id().to_owned(),
+            group_size: batch.samples().len(),
+            verified_count: 0,
+            rewards: Vec::new(),
+            advantages: Vec::new(),
+            mean_reward: 0.0,
+            reward_std_dev: 0.0,
+            mean_kl_divergence: 0.0,
+            clipped_objective: 0.0,
+            policy_delta_bps: 0,
+            admitted: false,
+            rejection_reason: Some(reason),
+            evidence_digest: Digest32::ZERO,
+            tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO.to_owned(),
+        }
+    }
+
+    /// Avalia um lote de rollouts agrupados com o [`RlvrVerifier`], calcula
+    /// vantagens relativas GRPO e submete a atualização aos gates fail-closed
+    /// SMT/BFT (`validate_causal_dream_rsi_gates`) e teto de divergência KL.
+    ///
+    /// Em caso de rejeição por qualquer gate, retorna `admitted = false`,
+    /// `policy_delta_bps = 0` e **não muta** o estado interno.
+    pub fn evaluate_and_gate_update<B: GroupRolloutBatch>(
+        &mut self,
+        batch: &B,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<GrpoUpdateEvidence, CausalDreamRsiError> {
+        self.validate_config()?;
+
+        if let Some(reason) = validate_causal_dream_rsi_gates(smt_gate, bft_gate) {
+            return Ok(self.rejected_evidence(batch, reason));
+        }
+
+        if self.verifier.verifier_id().trim().is_empty() {
+            return Ok(
+                self.rejected_evidence(batch, "gate RLVR fail-closed: verifier_id vazio".into())
+            );
+        }
+
+        if batch.task_id().trim().is_empty() {
+            return Ok(self
+                .rejected_evidence(batch, "gate GRPO fail-closed: task_id do lote vazio".into()));
+        }
+
+        let samples = batch.samples();
+        if samples.len() < self.config.group_size {
+            return Ok(self.rejected_evidence(
+                batch,
+                format!(
+                    "gate GRPO fail-closed: tamanho do grupo insuficiente ({} < {})",
+                    samples.len(),
+                    self.config.group_size
+                ),
+            ));
+        }
+
+        let mut rewards = Vec::with_capacity(samples.len());
+        let mut verification_digests = Vec::with_capacity(samples.len());
+        let mut verified_count = 0usize;
+        let mut kl_sum = 0.0f64;
+
+        for sample in samples {
+            if !sample.policy_logprob.is_finite() || !sample.ref_logprob.is_finite() {
+                return Ok(self.rejected_evidence(
+                    batch,
+                    "gate GRPO fail-closed: log-probabilidades não finitas no rollout".into(),
+                ));
+            }
+            kl_sum += (sample.policy_logprob - sample.ref_logprob).abs();
+
+            if self.verifier_lesioned {
+                // Lesão ACAL explícita: sinal do verificador colapsado para constante neutra.
+                rewards.push(0.5);
+                verification_digests.push(Digest32::ZERO);
+            } else {
+                let res = self.verifier.verify_rollout(sample);
+                if !res.reward.is_finite() || res.reward < 0.0 || res.reward > 1.0 {
+                    return Ok(self.rejected_evidence(
+                        batch,
+                        "gate RLVR fail-closed: recompensa fora do intervalo [0.0, 1.0]".into(),
+                    ));
+                }
+                if res.verified && res.verification_digest == Digest32::ZERO {
+                    return Ok(self.rejected_evidence(
+                        batch,
+                        "gate RLVR fail-closed: verification_digest nulo para rollout verificado"
+                            .into(),
+                    ));
+                }
+                if res.verified {
+                    verified_count += 1;
+                }
+                rewards.push(res.reward);
+                verification_digests.push(res.verification_digest);
+            }
+        }
+
+        let n = samples.len() as f64;
+        let mean_kl_divergence = kl_sum / n;
+        if !mean_kl_divergence.is_finite() || mean_kl_divergence > self.config.max_kl_divergence {
+            return Ok(self.rejected_evidence(
+                batch,
+                format!(
+                    "gate GRPO fail-closed: divergência KL média ({mean_kl_divergence:.4}) excedeu o teto ({:.4})",
+                    self.config.max_kl_divergence
+                ),
+            ));
+        }
+
+        let advantages = compute_grpo_group_advantages(&rewards, self.config.advantage_eps)?;
+        let mean_reward = rewards.iter().sum::<f64>() / n;
+        let var_reward = rewards
+            .iter()
+            .map(|&r| {
+                let d = r - mean_reward;
+                d * d
+            })
+            .sum::<f64>()
+            / n;
+        let reward_std_dev = var_reward.sqrt();
+
+        let low = 1.0 - self.config.clip_eps;
+        let high = 1.0 + self.config.clip_eps;
+        let mut surrogate_sum = 0.0f64;
+        for (sample, &adv) in samples.iter().zip(advantages.iter()) {
+            let log_ratio = (sample.policy_logprob - sample.ref_logprob).clamp(-10.0, 10.0);
+            let ratio = log_ratio.exp();
+            let unclipped = ratio * adv;
+            let clipped = ratio.clamp(low, high) * adv;
+            surrogate_sum += unclipped.min(clipped);
+        }
+        let clipped_objective = (surrogate_sum / n) - self.config.kl_coef * mean_kl_divergence;
+
+        let policy_delta_bps = if self.verifier_lesioned || verified_count == 0 {
+            0
+        } else {
+            let verified_ratio = (verified_count as f64) / n;
+            let raw_delta = (verified_ratio * 250.0 + clipped_objective * 100.0).round() as i64;
+            raw_delta.clamp(-500, 500)
+        };
+
+        let mut preimage = Vec::with_capacity(
+            160 + batch.task_id().len()
+                + self.verifier.verifier_id().len()
+                + verification_digests.len() * 32,
+        );
+        preimage.extend_from_slice(&batch.group_id().to_be_bytes());
+        preimage.extend_from_slice(batch.task_id().as_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(self.verifier.verifier_id().as_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(&smt_gate.checkpoint_blake3.0);
+        preimage.extend_from_slice(&bft_gate.rsi_evidence_digest.0);
+        preimage.extend_from_slice(&bft_gate.proposal_id.0);
+        preimage.extend_from_slice(&(verified_count as u64).to_be_bytes());
+        preimage.extend_from_slice(&policy_delta_bps.to_be_bytes());
+        for d in &verification_digests {
+            preimage.extend_from_slice(&d.0);
+        }
+        let evidence_digest = Digest32::blake3(GRPO_EVIDENCE_DOMAIN, &preimage);
+
+        self.admitted_policy_updates = self.admitted_policy_updates.saturating_add(1);
+        self.policy_score_bps = (self.policy_score_bps + policy_delta_bps).clamp(0, 10_000);
+        self.last_evidence_digest = evidence_digest;
+
+        Ok(GrpoUpdateEvidence {
+            group_id: batch.group_id(),
+            task_id: batch.task_id().to_owned(),
+            verifier_id: self.verifier.verifier_id().to_owned(),
+            group_size: samples.len(),
+            verified_count,
+            rewards,
+            advantages,
+            mean_reward,
+            reward_std_dev,
+            mean_kl_divergence,
+            clipped_objective,
+            policy_delta_bps,
+            admitted: true,
+            rejection_reason: None,
+            evidence_digest,
+            tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO.to_owned(),
+        })
+    }
+
+    /// Gera um grupo determinístico de rollouts de raciocínio LLM para uma seed.
+    pub fn generate_deterministic_group(&self, seed: u64) -> RlvrRolloutGroup {
+        let group_size = self.config.group_size.max(2);
+        let expected = format!("arf-invariant-{}", (seed % 7) + 1);
+        let task_id = format!("rlvr-reasoning-seed-{seed}");
+        let mut samples = Vec::with_capacity(group_size);
+
+        for member_idx in 0..group_size {
+            let mix = splitmix64_causal(seed ^ ((member_idx as u64).wrapping_mul(0x9e37_79b9)));
+            // Garante variância intra-grupo (ao menos um rollout correto e um incorreto).
+            let is_correct = if member_idx == 0 {
+                true
+            } else if member_idx == group_size - 1 {
+                false
+            } else {
+                (mix & 1) == 0
+            };
+            let completion = if is_correct {
+                format!("raciocínio passo a passo -> <answer>{expected}</answer>")
+            } else {
+                format!(
+                    "raciocínio inconsistente -> <answer>wrong-{}</answer>",
+                    mix % 97
+                )
+            };
+            let delta_lp = if is_correct {
+                0.08 + ((mix % 7) as f64) * 0.01
+            } else {
+                -0.06 - ((mix % 5) as f64) * 0.01
+            };
+            let ref_logprob = -1.20;
+            let policy_logprob = ref_logprob + delta_lp;
+
+            samples.push(RolloutSample {
+                task_id: task_id.clone(),
+                group_id: seed,
+                member_idx,
+                prompt: format!("Resolva invariante quadrático para seed={seed}"),
+                completion,
+                expected_answer: Some(expected.clone()),
+                policy_logprob,
+                ref_logprob,
+            });
+        }
+
+        RlvrRolloutGroup {
+            group_id: seed,
+            task_id,
+            samples,
+        }
+    }
+
+    /// Executa ablação estatística ACAL multi-seed (`n >= 20`) especificamente
+    /// para o verificador RLVR (`lesion_reward_verifier(false)` vs. `true`).
+    pub fn run_verifier_acal_ablation(
+        &mut self,
+        config: &CausalDreamRsiConfig,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<RlvrVerifierAblationReport, CausalDreamRsiError> {
+        if config.n_seeds < MIN_CAUSAL_DREAM_RSI_SEEDS {
+            return Err(CausalDreamRsiError::InsufficientSeeds {
+                observed: config.n_seeds,
+                required: MIN_CAUSAL_DREAM_RSI_SEEDS,
+            });
+        }
+        if !config.min_welch_t.is_finite() || config.min_welch_t <= 0.0 {
+            return Err(CausalDreamRsiError::InvalidConfig(
+                "min_welch_t deve ser finito e > 0.0",
+            ));
+        }
+        if !config.min_effect_margin.is_finite() || config.min_effect_margin <= 0.0 {
+            return Err(CausalDreamRsiError::InvalidConfig(
+                "min_effect_margin deve ser finito e > 0.0",
+            ));
+        }
+        if let Some(reason) = validate_causal_dream_rsi_gates(smt_gate, bft_gate) {
+            return Err(CausalDreamRsiError::GateRejected(reason));
+        }
+
+        let prev_verifier = self.verifier_lesioned;
+        let prev_causal = self.is_causal_model_lesioned();
+        let prev_consolidation = self.is_dream_consolidation_lesioned();
+
+        let mut run_regime =
+            |lesion_verifier: bool| -> Result<RegimeSummaryStats, CausalDreamRsiError> {
+                self.lesion_causal_model(false);
+                self.lesion_dream_consolidation(false);
+                self.lesion_reward_verifier(lesion_verifier);
+
+                let mut retentions = Vec::with_capacity(config.n_seeds);
+                let mut transfers = Vec::with_capacity(config.n_seeds);
+                let mut combined = Vec::with_capacity(config.n_seeds);
+
+                for seed_idx in 0..config.n_seeds {
+                    let seed = 2_000u64.wrapping_add(seed_idx as u64);
+                    let outcome = self.run_step(seed, smt_gate, bft_gate)?;
+                    if !outcome.admitted {
+                        return Err(CausalDreamRsiError::GateRejected(
+                            outcome
+                                .rejection_reason
+                                .unwrap_or_else(|| "passo RLVR rejeitado durante ablação".into()),
+                        ));
+                    }
+                    retentions.push(outcome.retention_score);
+                    transfers.push(outcome.transfer_score);
+                    combined.push(0.5 * (outcome.retention_score + outcome.transfer_score));
+                }
+                summarize_regime(&retentions, &transfers, &combined)
+            };
+
+        let coupled_res = run_regime(false);
+        let lesioned_res = coupled_res.as_ref().ok().map(|_| run_regime(true));
+
+        self.lesion_reward_verifier(prev_verifier);
+        self.lesion_causal_model(prev_causal);
+        self.lesion_dream_consolidation(prev_consolidation);
+
+        let coupled_stats = coupled_res?;
+        let verifier_lesioned_stats = lesioned_res.expect("regime lesionado executado")?;
+
+        let (welch_t_verifier, p_upper_verifier, effect_margin_verifier) =
+            compute_welch_separation(&coupled_stats, &verifier_lesioned_stats);
+
+        let falsification_passed = welch_t_verifier >= config.min_welch_t
+            && p_upper_verifier < 0.05
+            && effect_margin_verifier >= config.min_effect_margin;
+
+        Ok(RlvrVerifierAblationReport {
+            n_seeds: config.n_seeds,
+            coupled_stats,
+            verifier_lesioned_stats,
+            welch_t_verifier,
+            p_upper_verifier,
+            effect_margin_verifier,
+            falsification_passed,
+            tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
+        })
+    }
+}
+
+impl<V: RlvrVerifier> CausalDreamRsiLoop for VerifiableRewardEnvironment<V> {
+    fn lesion_causal_model(&mut self, lesioned: bool) {
+        self.causal_loop.lesion_causal_model(lesioned);
+    }
+
+    fn lesion_dream_consolidation(&mut self, lesioned: bool) {
+        self.causal_loop.lesion_dream_consolidation(lesioned);
+    }
+
+    fn is_causal_model_lesioned(&self) -> bool {
+        self.causal_loop.is_causal_model_lesioned()
+    }
+
+    fn is_dream_consolidation_lesioned(&self) -> bool {
+        self.causal_loop.is_dream_consolidation_lesioned()
+    }
+
+    fn admitted_promotions(&self) -> u64 {
+        self.causal_loop.admitted_promotions()
+    }
+
+    fn run_step(
+        &mut self,
+        seed: u64,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiStepOutcome, CausalDreamRsiError> {
+        if let Some(reason) = validate_causal_dream_rsi_gates(smt_gate, bft_gate) {
+            return Ok(CausalDreamRsiStepOutcome {
+                admitted: false,
+                rejection_reason: Some(reason),
+                causal_forecast_digest: Digest32::ZERO,
+                retention_score: 0.0,
+                transfer_score: 0.0,
+                tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
+            });
+        }
+
+        let group = self.generate_deterministic_group(seed);
+        let grpo_evidence = self.evaluate_and_gate_update(&group, smt_gate, bft_gate)?;
+        if !grpo_evidence.admitted {
+            return Ok(CausalDreamRsiStepOutcome {
+                admitted: false,
+                rejection_reason: grpo_evidence.rejection_reason,
+                causal_forecast_digest: Digest32::ZERO,
+                retention_score: 0.0,
+                transfer_score: 0.0,
+                tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
+            });
+        }
+
+        let causal_outcome = self.causal_loop.run_step(seed, smt_gate, bft_gate)?;
+        if !causal_outcome.admitted {
+            return Ok(causal_outcome);
+        }
+
+        // Quando o verificador RLVR está acoplado e produz sinal com variância positiva,
+        // a vantagem relativa ao grupo contribui para transfer/retention; sob lesão ou
+        // verificador sem sinal (variância nula), o ganho RLVR colapsa e degrada o passo.
+        let has_verified_signal = !self.verifier_lesioned
+            && grpo_evidence.verified_count > 0
+            && grpo_evidence.reward_std_dev > self.config.advantage_eps;
+        let rlvr_modifier = if has_verified_signal {
+            let verified_frac =
+                (grpo_evidence.verified_count as f64) / (grpo_evidence.group_size as f64);
+            0.06 * verified_frac
+        } else {
+            -0.22
+        };
+
+        let retention_score =
+            (causal_outcome.retention_score + rlvr_modifier * 0.5).clamp(0.0, 1.0);
+        let transfer_score = (causal_outcome.transfer_score + rlvr_modifier).clamp(0.0, 1.0);
+
+        let mut preimage = Vec::with_capacity(72);
+        preimage.extend_from_slice(&causal_outcome.causal_forecast_digest.0);
+        preimage.extend_from_slice(&grpo_evidence.evidence_digest.0);
+        preimage.extend_from_slice(&seed.to_be_bytes());
+        let causal_forecast_digest = Digest32::blake3(RLVR_CAUSAL_FORECAST_DOMAIN, &preimage);
+
+        Ok(CausalDreamRsiStepOutcome {
+            admitted: true,
+            rejection_reason: None,
+            causal_forecast_digest,
+            retention_score,
+            transfer_score,
+            tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
+        })
+    }
+
+    fn run_acal_ablation(
+        &mut self,
+        config: &CausalDreamRsiConfig,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiAblationReport, CausalDreamRsiError> {
+        evaluate_causal_dream_rsi_ablation(self, config, smt_gate, bft_gate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1889,5 +2709,72 @@ mod tests {
             "unexpected verdict_reason: {}",
             bad_report.verdict_reason
         );
+    }
+
+    #[test]
+    fn compute_grpo_group_advantages_handles_zero_variance_and_normalization() {
+        let zero_var = compute_grpo_group_advantages(&[1.0, 1.0, 1.0], 1e-8).unwrap();
+        assert_eq!(zero_var, vec![0.0, 0.0, 0.0]);
+
+        let advs = compute_grpo_group_advantages(&[1.0, 0.0, 1.0, 0.0], 1e-8).unwrap();
+        let sum: f64 = advs.iter().sum();
+        assert!(sum.abs() < 1e-6);
+        assert!(advs[0] > 0.0 && advs[1] < 0.0);
+        assert!((advs[0] - advs[2]).abs() < 1e-9);
+        assert!((advs[1] - advs[3]).abs() < 1e-9);
+
+        assert!(compute_grpo_group_advantages(&[1.0, f64::NAN], 1e-8).is_err());
+        assert!(compute_grpo_group_advantages(&[1.0, 0.0], 0.0).is_err());
+    }
+
+    #[test]
+    fn verifiable_reward_environment_rejects_kl_overflow_and_gates_fail_closed() {
+        let mut env =
+            VerifiableRewardEnvironment::with_default_config(ExactMatchRlvrVerifier::default());
+        let smt = SmtCertificationGateInput {
+            certified: true,
+            full_coord_coverage: true,
+            domain: "arkhe/rlvr-grpo/unit-v1".into(),
+            checkpoint_blake3: Digest32([0x55; 32]),
+        };
+        let bft = BftAdmissionGateInput {
+            admitted: true,
+            rsi_evidence_digest: Digest32([0x66; 32]),
+            proposal_id: Digest32([0x77; 32]),
+        };
+
+        // Divergência KL acima do teto deve rejeitar fail-closed sem mutar estado.
+        let mut kl_overflow_group = env.generate_deterministic_group(42);
+        for sample in &mut kl_overflow_group.samples {
+            sample.policy_logprob = sample.ref_logprob + 2.5;
+        }
+        let kl_ev = env
+            .evaluate_and_gate_update(&kl_overflow_group, &smt, &bft)
+            .unwrap();
+        assert!(!kl_ev.admitted);
+        assert_eq!(kl_ev.policy_delta_bps, 0);
+        assert_eq!(kl_ev.evidence_digest, Digest32::ZERO);
+        assert_eq!(env.admitted_policy_updates(), 0);
+        assert_eq!(env.policy_score_bps(), 5_000);
+
+        // Cobertura SMT parcial deve rejeitar fail-closed sem mutar estado.
+        let mut partial_smt = smt.clone();
+        partial_smt.full_coord_coverage = false;
+        let valid_group = env.generate_deterministic_group(42);
+        let smt_ev = env
+            .evaluate_and_gate_update(&valid_group, &partial_smt, &bft)
+            .unwrap();
+        assert!(!smt_ev.admitted);
+        assert_eq!(env.admitted_policy_updates(), 0);
+
+        // Lote e gates válidos admitem atualização e produzem digest determinístico.
+        let ok_ev = env
+            .evaluate_and_gate_update(&valid_group, &smt, &bft)
+            .unwrap();
+        assert!(ok_ev.admitted);
+        assert!(ok_ev.verified_count > 0);
+        assert_ne!(ok_ev.evidence_digest, Digest32::ZERO);
+        assert_eq!(ok_ev.tau_label, CAUSAL_DREAM_RSI_TAU_DERIVADO);
+        assert_eq!(env.admitted_policy_updates(), 1);
     }
 }
