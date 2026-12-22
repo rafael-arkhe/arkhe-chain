@@ -1110,3 +1110,108 @@ async fn test_kafka_quarantine_redacts_sensitive_headers_and_purges_expired() {
 
     support::cleanup(&journal, admin, schema).await;
 }
+
+#[tokio::test]
+#[ignore = "requires live pgvector PostgreSQL with arkhe_ask_app non-superuser role"]
+async fn test_quarantine_purge_worker_executes_scheduled_sweep_and_respects_shutdown() {
+    use arkhe_ask::events::{run_quarantine_purge_loop, QuarantinePurgeConfig};
+    use arkhe_supervisor::WorkerSupervisor;
+    use std::time::Duration;
+
+    let (journal, admin, schema) = support::fixture().await;
+    let journal = Arc::new(journal);
+
+    // 1. Inserir três registros na quarentena:
+    //    - offset 100: já expirado antes do início do worker (varredura inicial)
+    //    - offset 101: expira após o início do worker (varredura periódica subsequente)
+    //    - offset 102: ativo (TTL de 30 dias, não deve ser expurgado)
+    let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
+    for (offset, detail) in [
+        (100i64, "initial-expired-row"),
+        (101i64, "later-expired-row"),
+        (102i64, "active-row"),
+    ] {
+        sqlx::query(
+            "SELECT ask_quarantine_record('rls-purger-worker-topic', 0, $1, $2, $3, '{}'::jsonb, 'invalid_json', $4)",
+        )
+        .bind(offset)
+        .bind(b"key".as_slice())
+        .bind(b"{bad".as_slice())
+        .bind(detail)
+        .execute(qtx.conn())
+        .await
+        .expect("arkhe_ask_quarantine_worker deve gravar registros em quarentena");
+    }
+    qtx.commit().await.unwrap();
+    assert_eq!(journal.quarantine_row_count().await.unwrap(), 3);
+
+    // Retroagir expires_at do offset 100 para o passado.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.ask_kafka_quarantine \
+         SET expires_at = to_timestamp(1_000_000) \
+         WHERE topic = 'rls-purger-worker-topic' AND kafka_offset = 100"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // 2. Registrar o worker `kafka_quarantine_purger` no WorkerSupervisor com intervalo curto.
+    let cfg = QuarantinePurgeConfig::new(Duration::from_millis(50))
+        .expect("intervalo de 50ms deve ser válido");
+    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(5));
+    let worker_journal = Arc::clone(&journal);
+    supervisor.spawn("kafka_quarantine_purger", move |shutdown| async move {
+        run_quarantine_purge_loop(worker_journal, cfg, shutdown).await;
+    });
+
+    // Aguardar varredura inicial expurgar o offset 100.
+    let mut initial_swept = false;
+    for _ in 0..40 {
+        if journal.quarantine_row_count().await.unwrap() == 2 {
+            initial_swept = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        initial_swept,
+        "worker kafka_quarantine_purger deve expurgar o registro expirado na varredura agendada"
+    );
+
+    // 3. Expirar o offset 101 após o início e validar que o tick periódico subsequente o expurga.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.ask_kafka_quarantine \
+         SET expires_at = to_timestamp(1_000_000) \
+         WHERE topic = 'rls-purger-worker-topic' AND kafka_offset = 101"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let mut periodic_swept = false;
+    for _ in 0..40 {
+        if journal.quarantine_row_count().await.unwrap() == 1 {
+            periodic_swept = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        periodic_swept,
+        "worker kafka_quarantine_purger deve continuar executando varreduras periódicas para registros que expiram em runtime"
+    );
+
+    // 4. Encerramento limpo via sinal de shutdown do supervisor.
+    let report = supervisor.drain().await;
+    assert!(
+        report.is_clean(),
+        "worker kafka_quarantine_purger deve encerrar de forma limpa no shutdown (timed_out={:?}, panicked={:?})",
+        report.timed_out,
+        report.panicked
+    );
+
+    // O registro ativo (offset 102) permanece preservado.
+    assert_eq!(journal.quarantine_row_count().await.unwrap(), 1);
+
+    support::cleanup(&journal, admin, schema).await;
+}
