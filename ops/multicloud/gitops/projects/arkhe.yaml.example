@@ -11,15 +11,19 @@ spec:
     - { server: https://AKS_API, namespace: arkhe-system }
   clusterResourceWhitelist:
     - { group: "", kind: Namespace }
+    - { group: policy.sigstore.dev, kind: ClusterImagePolicy }
   namespaceResourceWhitelist:
     - { group: "", kind: ServiceAccount }
     - { group: "", kind: Service }
     - { group: "", kind: ConfigMap }
     - { group: apps, kind: Deployment }
+    - { group: autoscaling, kind: HorizontalPodAutoscaler }
     - { group: argoproj.io, kind: Rollout }
     - { group: argoproj.io, kind: AnalysisTemplate }
+    - { group: external-secrets.io, kind: ExternalSecret }
     - { group: policy, kind: PodDisruptionBudget }
     - { group: networking.k8s.io, kind: Ingress }
+    - { group: networking.k8s.io, kind: NetworkPolicy }
     - { group: cilium.io, kind: CiliumNetworkPolicy }
     - { group: postgresql.cnpg.io, kind: Cluster }
     - { group: postgresql.cnpg.io, kind: Pooler }
