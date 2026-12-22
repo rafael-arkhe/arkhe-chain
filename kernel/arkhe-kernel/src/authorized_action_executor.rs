@@ -2129,11 +2129,30 @@ struct MmapJournalSyncTelemetry {
     steady_state_sync_data_calls: AtomicU64,
 }
 
+/// Política explícita de durabilidade em disco do [`MmapNonceJournal`].
+///
+/// Separa o perfil conservador fail-closed (`StrictSyncPerBatch`, padrão de
+/// `MmapNonceJournal::open` e `open_with_capacity`) do perfil de tempo real de 1 kHz
+/// (`RealtimeShmAsyncFlush`), no qual a visibilidade inter-processo ocorre via
+/// `RtFrameShm` + `write_exact_at` em page cache e o `fdatasync` é desacoplado do hot path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JournalDurabilityPolicy {
+    /// Barreira síncrona `fdatasync` (`sync_data`) por lote contendo `NonceReserveSync`
+    /// (padrão conservador fail-closed).
+    #[default]
+    StrictSyncPerBatch,
+    /// Escrita síncrona em page cache (`write_exact_at`) com visibilidade imediata via
+    /// `RtFrameShm`, delegando `fdatasync` para worker assíncrono dedicado (fail-closed
+    /// em erro de E/S) e mantendo `sync_data()` síncrono em `drain_pending(true)` / `Drop`.
+    RealtimeShmAsyncFlush,
+}
+
 /// Journal binário append-only pré-alocado com CRC32C e group commit adaptativo
-/// lock-free sobre ring-buffer [`RtFrameShm`] (`fdatasync` síncrono pré-despacho
-/// preservando `AAE-2`, `AAE-3` e orçamento RT `AAE-6`).
+/// lock-free sobre ring-buffer [`RtFrameShm`] com política explícita de durabilidade
+/// [`JournalDurabilityPolicy`] (preservando `AAE-2`, `AAE-3` e orçamento RT `AAE-6`).
 pub struct MmapNonceJournal {
     path: PathBuf,
+    durability_policy: JournalDurabilityPolicy,
     inner: Mutex<MmapJournalInner>,
     ring: RtFrameShm,
     leader_active: AtomicBool,
@@ -2144,14 +2163,31 @@ pub struct MmapNonceJournal {
 }
 
 impl MmapNonceJournal {
-    /// Abre ou inicializa o journal binário pré-alocado, validando todos os checksums CRC32C fail-closed.
+    /// Abre ou inicializa o journal binário pré-alocado com política padrão fail-closed
+    /// ([`JournalDurabilityPolicy::StrictSyncPerBatch`]), validando todos os checksums CRC32C.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
         Self::open_with_capacity(path, DEFAULT_JOURNAL_CAPACITY_ENTRIES)
     }
 
+    /// Abre ou inicializa o journal binário pré-alocado com capacidade inicial explícita
+    /// e política padrão fail-closed ([`JournalDurabilityPolicy::StrictSyncPerBatch`]).
     pub fn open_with_capacity(
         path: impl Into<PathBuf>,
         initial_capacity: u64,
+    ) -> Result<Self, String> {
+        Self::open_with_policy(
+            path,
+            initial_capacity,
+            JournalDurabilityPolicy::StrictSyncPerBatch,
+        )
+    }
+
+    /// Abre ou inicializa o journal binário pré-alocado com capacidade e política de
+    /// durabilidade [`JournalDurabilityPolicy`] explícitas, validando todos os checksums CRC32C.
+    pub fn open_with_policy(
+        path: impl Into<PathBuf>,
+        initial_capacity: u64,
+        durability_policy: JournalDurabilityPolicy,
     ) -> Result<Self, String> {
         let path = path.into();
         if path.as_os_str().is_empty() {
@@ -2259,6 +2295,7 @@ impl MmapNonceJournal {
 
         Ok(Self {
             path,
+            durability_policy,
             inner: Mutex::new(MmapJournalInner {
                 file,
                 capacity_entries,
@@ -2275,6 +2312,11 @@ impl MmapNonceJournal {
             #[cfg(test)]
             sync_telemetry,
         })
+    }
+
+    /// Retorna a política de durabilidade configurada para este journal.
+    pub fn durability_policy(&self) -> JournalDurabilityPolicy {
+        self.durability_policy
     }
 
     #[cfg(test)]
@@ -4518,8 +4560,30 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
+        Self::open_with_durability_policy(
+            config,
+            JournalDurabilityPolicy::StrictSyncPerBatch,
+            safety_plane,
+            authorization_store,
+            dispatcher,
+        )
+    }
+
+    /// Abre o executor com uma política explícita de durabilidade [`JournalDurabilityPolicy`]
+    /// para o [`MmapNonceJournal`].
+    pub fn open_with_durability_policy(
+        config: HybridNonceWalConfig,
+        durability_policy: JournalDurabilityPolicy,
+        safety_plane: S,
+        authorization_store: A,
+        dispatcher: D,
+    ) -> Result<Self, String> {
         let journal_path = journal_path_for_db(&config.nonce_db_path);
-        let journal = MmapNonceJournal::open(&journal_path)?;
+        let journal = MmapNonceJournal::open_with_policy(
+            &journal_path,
+            DEFAULT_JOURNAL_CAPACITY_ENTRIES,
+            durability_policy,
+        )?;
         Self::open_with_journal(
             config,
             journal_path,
