@@ -75,10 +75,8 @@ DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
 DEFAULT_ALPHA_BUDGET = 0.05
-DEFAULT_HUMAN_PARITY_RATIO = 1.0
 DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD = 0.25
 DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR = 0.50
-DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
 DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
 DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
 DEFAULT_MIN_COMPOSITION_SUCCESS_RATE = 0.50
@@ -485,6 +483,56 @@ class ParityBoundaryViolationError(AgiEvalProtocolError):
 
 
 @dataclass(frozen=True)
+class VersionedHumanBaseline:
+    """Referência versionada de baseline humano com protocolo de coleta e digest SHA-256."""
+
+    version: str
+    collection_protocol: str
+    scores: Mapping[str, float]
+    sha256_digest: str
+    parity_ratio_threshold: float = 1.0
+    min_relative_floor_ratio: float = 0.85
+
+    def verify_digest(self) -> str:
+        """Valida protocolo, pontuações e digest SHA-256 canônico em tempo de execução."""
+        raise NotImplementedError("Validação de VersionedHumanBaseline pendente (Commit 2).")
+
+
+def compute_human_baseline_digest(
+    *,
+    version: str,
+    collection_protocol: str,
+    scores: Mapping[str, float],
+    parity_ratio_threshold: float = 1.0,
+    min_relative_floor_ratio: float = 0.85,
+) -> str:
+    """Calcula digest SHA-256 canônico para uma referência versionada de baseline humano."""
+    raise NotImplementedError("Cálculo de digest de VersionedHumanBaseline pendente (Commit 2).")
+
+
+def verify_human_baseline_reference(baseline: Any) -> VersionedHumanBaseline:
+    """Exige e valida `VersionedHumanBaseline` com digest SHA-256 íntegro (fail-closed)."""
+    raise NotImplementedError("Verificação de VersionedHumanBaseline pendente (Commit 2).")
+
+
+DEFAULT_HUMAN_BASELINE_REFERENCE = VersionedHumanBaseline(
+    version="arkhe.f2.human-baseline.v1",
+    collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+    scores=MappingProxyType(
+        {
+            "elementary_counting": 0.95,
+            "learning": 0.80,
+            "planning": 0.82,
+            "reasoning": 0.80,
+        }
+    ),
+    sha256_digest="0" * 64,
+    parity_ratio_threshold=1.0,
+    min_relative_floor_ratio=0.85,
+)
+
+
+@dataclass(frozen=True)
 class HumanParityObservation:
     """Observação imutável por domínio para avaliação de paridade humana."""
 
@@ -774,7 +822,7 @@ class IsolatedHumanParityEvaluator:
         self,
         *,
         boundary_id: str = "isolated-human-parity-evaluator",
-        parity_threshold: float = DEFAULT_HUMAN_PARITY_RATIO,
+        parity_threshold: float = DEFAULT_HUMAN_BASELINE_REFERENCE.parity_ratio_threshold,
         jagged_spread_threshold: float = DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD,
         jagged_min_domain_floor: float = DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR,
         inference_modules: Sequence[str] | None = None,
@@ -1015,6 +1063,8 @@ class JaggedFrontierReport:
     elementary_adjacent_domains: tuple[str, ...]
     jagged_collapse_detected: bool
     reasons: tuple[str, ...] = ()
+    human_baseline_version: str | None = None
+    human_baseline_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1405,7 +1455,9 @@ class RefutationCriteria:
     alpha_budget: float = DEFAULT_ALPHA_BUDGET
     attempt_index: int = 1
     require_independent_replication: bool = True
-    min_human_relative_floor_ratio: float = DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO
+    min_human_relative_floor_ratio: float = (
+        DEFAULT_HUMAN_BASELINE_REFERENCE.min_relative_floor_ratio
+    )
     max_inter_domain_variance: float = DEFAULT_MAX_INTER_DOMAIN_VARIANCE
     max_adjacent_collapse_ratio: float = DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO
     min_composition_success_rate: float = DEFAULT_MIN_COMPOSITION_SUCCESS_RATE
@@ -1815,6 +1867,57 @@ class RefutationVetoRule:
 
 
 @dataclass(frozen=True)
+class SeedMetricDivergence:
+    """Divergência determinística de métrica por seed entre execução de referência e replicação."""
+
+    seed: str
+    metric: str
+    reference_value: float | None
+    replicated_value: float | None
+    abs_delta: float | None
+    tolerance: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class FieldDivergence:
+    """Divergência determinística de campo, identidade ou digest na replicação independente."""
+
+    field_name: str
+    reference_value: Any
+    replicated_value: Any
+    reason: str
+
+
+@dataclass(frozen=True)
+class ComputeCostDivergence:
+    """Divergência determinística de custo computacional entre execução original e replicação."""
+
+    dimension: str
+    reference_value: float
+    replicated_value: float
+    abs_delta: float
+    relative_delta: float
+    max_relative_tolerance: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class ReplicationDivergenceReport:
+    """Relatório determinístico de reconciliação de replicação independente (seed/campo/custo)."""
+
+    reconciled: bool
+    independent_valid: bool
+    replication_id: str | None
+    seeds_compared: tuple[str, ...]
+    seed_divergences: tuple[SeedMetricDivergence, ...]
+    field_divergences: tuple[FieldDivergence, ...]
+    cost_divergences: tuple[ComputeCostDivergence, ...]
+    reasons: tuple[str, ...]
+    report_digest: str
+
+
+@dataclass(frozen=True)
 class ReplicationAttestation:
     """Atestação de replicação externa independente (Fase F6)."""
 
@@ -1826,6 +1929,9 @@ class ReplicationAttestation:
     replicated_dependency_root_digest: str
     replicated_at: int
     independent_external_f6_complete: bool = False
+    replicated_seed_metrics: Mapping[int | str, Mapping[str, float]] = field(default_factory=dict)
+    replicated_fields: Mapping[str, Any] = field(default_factory=dict)
+    replicated_budget_usage: BudgetUsage | None = None
 
 
 @dataclass(frozen=True)
@@ -1849,8 +1955,11 @@ class BatteryEvaluationInput:
     private_held_out_seeds_for_leak_check: tuple[str, ...] = ()
     rule_inversion_probes: tuple[RuleInversionProbeSpec, ...] = ()
     includes_interactive_tasks: bool = False
-    human_baseline_scores: Mapping[str, float] | None = None
+    human_baseline_scores: VersionedHumanBaseline | Mapping[str, float] | None = None
+    human_baseline: VersionedHumanBaseline | None = None
     elementary_adjacent_domains: tuple[str, ...] = ()
+    baseline_seed_metrics: Mapping[int | str, Mapping[str, float]] = field(default_factory=dict)
+    baseline_fields: Mapping[str, Any] = field(default_factory=dict)
     paired_prompt_template_observations: tuple[PairedPromptTemplateObservation, ...] = ()
     prompt_template_contract: PairedPromptTemplateContract | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
@@ -1880,6 +1989,7 @@ class BatteryVerdict:
     jagged_frontier_report: JaggedFrontierReport | None = None
     compositional_audit: CompositionalGeneralizationAuditResult | None = None
     prompt_template_audit: PairedPromptTemplateAuditResult | None = None
+    replication_divergence_report: ReplicationDivergenceReport | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
@@ -3526,33 +3636,18 @@ def _battery_includes_interactive_tasks(evaluation_input: BatteryEvaluationInput
     return False
 
 
-def _is_valid_external_f6_replication(
+def reconcile_independent_replication(
     manifest: ExperimentManifest,
     replication: ReplicationAttestation | None,
-) -> bool:
-    if replication is None or not replication.independent_external_f6_complete:
-        return False
-    exec_actor = manifest.executor
-    eval_actor = manifest.evaluator
-    ext_id = replication.external_evaluator_id.strip().lower()
-    ext_cred = replication.external_credential_id.strip().lower()
-    ext_proc = replication.external_process_id.strip().lower()
-    if not ext_id or not ext_cred or not ext_proc:
-        return False
-    if ext_id in {exec_actor.actor_id.strip().lower(), eval_actor.actor_id.strip().lower()}:
-        return False
-    if ext_cred in {
-        exec_actor.credential_id.strip().lower(),
-        eval_actor.credential_id.strip().lower(),
-    }:
-        return False
-    if ext_proc in {exec_actor.process_id.strip().lower(), eval_actor.process_id.strip().lower()}:
-        return False
-    return (
-        replication.replicated_artifact_digest == manifest.artifact_digest()
-        and replication.replicated_dependency_root_digest
-        == manifest.dependency_graph().root_digest()
-    )
+    *,
+    reference_seed_metrics: Mapping[int | str, Mapping[str, float]] | None = None,
+    reference_fields: Mapping[str, Any] | None = None,
+    reference_budget_usage: BudgetUsage | None = None,
+    metric_abs_tolerance: float = 1e-6,
+    cost_rel_tolerance: float = 0.25,
+) -> ReplicationDivergenceReport:
+    """Reconcilia execução independente produzindo `ReplicationDivergenceReport` determinístico."""
+    raise NotImplementedError("Reconciliador de replicação independente pendente (Commit 2).")
 
 
 def _require_strict_battery_input(evaluation_input: Any) -> BatteryEvaluationInput:
@@ -3669,9 +3764,19 @@ def evaluate_agi_battery(
         prompt_template_audit=prompt_template_audit,
     )
 
-    has_external_f6 = _is_valid_external_f6_replication(
-        valid_manifest, evaluation_input.replication
+    replication_report = reconcile_independent_replication(
+        valid_manifest,
+        evaluation_input.replication,
+        reference_seed_metrics=evaluation_input.baseline_seed_metrics or None,
+        reference_fields=evaluation_input.baseline_fields or None,
+        reference_budget_usage=(
+            evaluation_input.usage
+            if evaluation_input.replication is not None
+            and evaluation_input.replication.replicated_budget_usage is not None
+            else None
+        ),
     )
+    has_external_f6 = replication_report.reconciled
     all_refuted = veto_decision.all_refutations
 
     if not budget_result.within_budget:
@@ -4564,7 +4669,7 @@ __all__ = [
     "COMPOSITIONAL_REFUTATION_REASONS",
     "COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON",
     "DEFAULT_ALPHA_BUDGET",
-    "DEFAULT_HUMAN_PARITY_RATIO",
+    "DEFAULT_HUMAN_BASELINE_REFERENCE",
     "DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR",
     "DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD",
     "DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO",
@@ -4576,7 +4681,6 @@ __all__ = [
     "DEFAULT_MIN_COMPOSITION_SUCCESS_RATE",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
-    "DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO",
     "DEFAULT_MIN_LONG_HORIZON_COMPLETION",
     "DEFAULT_MIN_OOD_FLOOR",
     "DEFAULT_MIN_PAIRED_GAIN",
@@ -4619,10 +4723,12 @@ __all__ = [
     "CheckpointRecord",
     "CompositionalGeneralizationAuditResult",
     "CompositionalGeneralizationMetric",
+    "ComputeCostDivergence",
     "ContaminationAuditResult",
     "EvalSplit",
     "ExecutionBudget",
     "ExecutorTaskEnvelope",
+    "FieldDivergence",
     "Forecast",
     "GeneralityMetric",
     "HeldOutContaminationError",
@@ -4655,14 +4761,18 @@ __all__ = [
     "RefutationVetoDecision",
     "RefutationVetoRule",
     "ReplicationAttestation",
+    "ReplicationDivergenceReport",
     "RobustnessRecoveryMetric",
     "RollbackRecord",
     "RuleInversionAuditResult",
     "RuleInversionProbeSpec",
+    "SeedMetricDivergence",
     "SplitTaskDescriptor",
     "TransferMetric",
+    "VersionedHumanBaseline",
     "assert_inference_isolated_from_parity_evaluator",
     "compute_calibration_metrics",
+    "compute_human_baseline_digest",
     "enforce_execution_budget",
     "evaluate_agi_battery",
     "evaluate_compositional_generalization",
@@ -4672,7 +4782,9 @@ __all__ = [
     "evaluate_rule_inversion_probes",
     "exact_binomial_sign_test_p_value",
     "format_human_parity_report_ptbr",
+    "reconcile_independent_replication",
     "reject_pretraining_only_eval_bypass",
     "validate_prereg_epistemic_structure",
+    "verify_human_baseline_reference",
     "verify_split_custody_and_contamination",
 ]

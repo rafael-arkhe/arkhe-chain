@@ -1714,3 +1714,242 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
     )
     assert validated.global_agi_validated is True
     assert validated.items["C2"].level == 0
+
+
+def test_human_baseline_reference_requires_versioned_digest() -> None:
+    """Consumidor F2: exige VersionedHumanBaseline com protocolo e digest SHA-256 verificado."""
+    import arkhe_runtime.agi_eval_protocol as proto
+    from arkhe_runtime.agi_eval_protocol import (
+        DEFAULT_HUMAN_BASELINE_REFERENCE,
+        AgiEvalProtocolError,
+        VersionedHumanBaseline,
+        compute_human_baseline_digest,
+        evaluate_jagged_frontier,
+        verify_human_baseline_reference,
+    )
+
+    # 1. Constantes numéricas opacas antigas foram removidas (delete first, then add).
+    assert not hasattr(proto, "DEFAULT_HUMAN_PARITY_RATIO")
+    assert not hasattr(proto, "DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO")
+
+    # 2. Referência canônica padrão é VersionedHumanBaseline com digest SHA-256 íntegro.
+    verified_default = verify_human_baseline_reference(DEFAULT_HUMAN_BASELINE_REFERENCE)
+    assert isinstance(verified_default, VersionedHumanBaseline)
+    assert verified_default.sha256_digest == compute_human_baseline_digest(
+        version=verified_default.version,
+        collection_protocol=verified_default.collection_protocol,
+        scores=verified_default.scores,
+        parity_ratio_threshold=verified_default.parity_ratio_threshold,
+        min_relative_floor_ratio=verified_default.min_relative_floor_ratio,
+    )
+
+    # 3. Referência opaca sem versão/digest (dict cru ou float) é rejeitada fail-closed.
+    with pytest.raises(AgiEvalProtocolError) as exc_raw_dict:
+        verify_human_baseline_reference({"reasoning": 0.80, "planning": 0.82})
+    assert exc_raw_dict.value.reason == "unversioned_human_baseline_reference"
+
+    with pytest.raises(AgiEvalProtocolError) as exc_raw_float:
+        verify_human_baseline_reference(0.85)
+    assert exc_raw_float.value.reason == "unversioned_human_baseline_reference"
+
+    # 4. Digest SHA-256 adulterado ou protocolo ausente falha em modo fail-closed.
+    scores = {"reasoning": 0.82, "planning": 0.80, "learning": 0.78, "tools": 0.80}
+    valid_digest = compute_human_baseline_digest(
+        version="arkhe.human-baseline.test.v1",
+        collection_protocol="blind-panel-n32-v1",
+        scores=scores,
+    )
+    with pytest.raises(AgiEvalProtocolError) as exc_tampered:
+        VersionedHumanBaseline(
+            version="arkhe.human-baseline.test.v1",
+            collection_protocol="blind-panel-n32-v1",
+            scores={**scores, "reasoning": 0.99},
+            sha256_digest=valid_digest,
+        )
+    assert exc_tampered.value.reason == "human_baseline_digest_mismatch"
+
+    with pytest.raises(AgiEvalProtocolError) as exc_empty_proto:
+        VersionedHumanBaseline(
+            version="arkhe.human-baseline.test.v1",
+            collection_protocol="   ",
+            scores=scores,
+            sha256_digest=valid_digest,
+        )
+    assert exc_empty_proto.value.reason == "invalid_collection_protocol"
+
+    # 5. Referência válida é propagada em evaluate_jagged_frontier e evaluate_agi_battery.
+    valid_baseline = VersionedHumanBaseline(
+        version="arkhe.human-baseline.test.v1",
+        collection_protocol="blind-panel-n32-v1",
+        scores=scores,
+        sha256_digest=valid_digest,
+    )
+    jagged = evaluate_jagged_frontier(_make_strong_profile(), valid_baseline)
+    assert jagged.human_baseline_version == "arkhe.human-baseline.test.v1"
+    assert jagged.human_baseline_digest == valid_digest
+    assert jagged.jagged_collapse_detected is False
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-baseline-001",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="c" * 64,
+        external_process_id="external-lab-proc-42",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+    battery_input = replace(
+        _make_battery_input(replication=f6_att),
+        human_baseline=valid_baseline,
+    )
+    verdict = evaluate_agi_battery(
+        manifest,
+        battery_input,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+    assert verdict.jagged_frontier_report is not None
+    assert verdict.jagged_frontier_report.human_baseline_digest == valid_digest
+
+
+def test_reconciles_independent_replication_divergence_report() -> None:
+    """Consumidor F2/F6: reconcilia replicação independente com relatório determinístico por seed/campo/custo."""
+    import arkhe_runtime.agi_eval_protocol as proto
+    from arkhe_runtime.agi_eval_protocol import (
+        ReplicationDivergenceReport,
+        reconcile_independent_replication,
+    )
+
+    # 1. Comparador booleano simples antigo foi removido (delete first, then add).
+    assert not hasattr(proto, "_is_valid_external_f6_replication")
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+
+    ref_seeds = {
+        20261220: {"ood_score": 0.78, "ece": 0.04},
+        20261219: {"ece": 0.03, "ood_score": 0.80},
+    }
+    ref_fields = {"protocol_version": AGI_EVAL_PROTOCOL_VERSION, "split": "held_out"}
+    ref_usage = BudgetUsage(steps_used=20, wall_time_s=45.0, tokens_used=8192, cost_usd=1.25)
+
+    # 2. Replicação alinhada reconcilia e gera report_digest determinístico independente de ordem.
+    clean_rep_a = ReplicationAttestation(
+        replication_id="rep-ext-f6-reconcile-clean",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="d" * 64,
+        external_process_id="external-lab-proc-55",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+        replicated_seed_metrics={
+            20261219: {"ood_score": 0.80, "ece": 0.03},
+            20261220: {"ece": 0.04, "ood_score": 0.78},
+        },
+        replicated_fields={"split": "held_out", "protocol_version": AGI_EVAL_PROTOCOL_VERSION},
+        replicated_budget_usage=BudgetUsage(
+            steps_used=20, wall_time_s=46.0, tokens_used=8200, cost_usd=1.28
+        ),
+    )
+    report_a = reconcile_independent_replication(
+        manifest,
+        clean_rep_a,
+        reference_seed_metrics=ref_seeds,
+        reference_fields=ref_fields,
+        reference_budget_usage=ref_usage,
+    )
+    report_b = reconcile_independent_replication(
+        manifest,
+        clean_rep_a,
+        reference_seed_metrics={
+            20261219: {"ood_score": 0.80, "ece": 0.03},
+            20261220: {"ood_score": 0.78, "ece": 0.04},
+        },
+        reference_fields={"split": "held_out", "protocol_version": AGI_EVAL_PROTOCOL_VERSION},
+        reference_budget_usage=ref_usage,
+    )
+    assert isinstance(report_a, ReplicationDivergenceReport)
+    assert report_a.reconciled is True
+    assert report_a.independent_valid is True
+    assert report_a.seeds_compared == ("20261219", "20261220")
+    assert report_a.seed_divergences == ()
+    assert report_a.field_divergences == ()
+    assert report_a.cost_divergences == ()
+    assert report_a.report_digest == report_b.report_digest
+
+    # 3. Divergências simultâneas de seed/métrica, campo e custo computacional são discriminadas.
+    divergent_rep = ReplicationAttestation(
+        replication_id="rep-ext-f6-reconcile-div",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="d" * 64,
+        external_process_id="external-lab-proc-55",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+        replicated_seed_metrics={
+            20261219: {"ood_score": 0.62, "ece": 0.03},
+            # seed 20261220 ausente na replicação
+        },
+        replicated_fields={"split": "dev", "protocol_version": AGI_EVAL_PROTOCOL_VERSION},
+        replicated_budget_usage=BudgetUsage(
+            steps_used=20, wall_time_s=95.0, tokens_used=16384, cost_usd=3.10
+        ),
+    )
+    div_report = reconcile_independent_replication(
+        manifest,
+        divergent_rep,
+        reference_seed_metrics=ref_seeds,
+        reference_fields=ref_fields,
+        reference_budget_usage=ref_usage,
+    )
+    assert div_report.reconciled is False
+    assert div_report.independent_valid is True
+    assert any(
+        d.seed == "20261219" and d.metric == "ood_score" and d.reason == "metric_tolerance_exceeded"
+        for d in div_report.seed_divergences
+    )
+    assert any(
+        d.seed == "20261220" and d.reason == "missing_seed_in_replication"
+        for d in div_report.seed_divergences
+    )
+    assert any(
+        d.field_name == "split" and d.reason == "field_value_mismatch"
+        for d in div_report.field_divergences
+    )
+    cost_dims = {d.dimension for d in div_report.cost_divergences}
+    assert {"wall_time_s", "tokens_used", "cost_usd"}.issubset(cost_dims)
+
+    # 4. Integração em evaluate_agi_battery: replicação divergente impede PASSED e anexa relatório.
+    battery_input = replace(
+        _make_battery_input(replication=divergent_rep, usage=ref_usage),
+        baseline_seed_metrics=ref_seeds,
+        baseline_fields=ref_fields,
+    )
+    verdict = evaluate_agi_battery(
+        manifest,
+        battery_input,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert verdict.global_agi_validated is False
+    assert verdict.replication_divergence_report is not None
+    assert verdict.replication_divergence_report.reconciled is False
+    assert verdict.replication_divergence_report.report_digest == div_report.report_digest
+
