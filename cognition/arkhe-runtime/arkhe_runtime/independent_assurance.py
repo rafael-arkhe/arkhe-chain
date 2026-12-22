@@ -4873,7 +4873,7 @@ class PretrainingPromotionBundle:
     f6_decision_digest: str | None = None
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
-    tokenizer_digest: str | None = None
+    tokenizer_digest: str = ""
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -4910,7 +4910,7 @@ class PretrainingPromotionBundle:
             "tokenizer_digest": (
                 self.tokenizer_digest.strip().lower()
                 if isinstance(self.tokenizer_digest, str)
-                else None
+                else ""
             ),
             "weights_sha256": str(self.weights_sha256).strip().lower(),
         }
@@ -5063,9 +5063,14 @@ def verify_pretraining_promotion_eligibility(
     if mup_digest is None:
         reasons.append("missing_mup_evidence_digest")
 
-    tokenizer_digest: str | None = None
-    if bundle.tokenizer_digest is not None:
-        tokenizer_digest = _normalize_sha256_hex(bundle.tokenizer_digest)
+    raw_tokenizer_digest = bundle.tokenizer_digest
+    if raw_tokenizer_digest is None or (
+        isinstance(raw_tokenizer_digest, str) and not raw_tokenizer_digest.strip()
+    ):
+        tokenizer_digest = None
+        reasons.append("missing_tokenizer_digest")
+    else:
+        tokenizer_digest = _normalize_sha256_hex(raw_tokenizer_digest)
         if tokenizer_digest is None:
             reasons.append("invalid_tokenizer_digest")
 
