@@ -43,7 +43,22 @@ def _stage_security_architecture_tree(tmp_root: Path) -> Path:
     return tmp_root
 
 
-def _build_synthetic_repo(base: Path) -> None:
+def _write_synthetic_anchor(root: Path, ref: str) -> None:
+    """Cria arquivo sintético mínimo contendo o símbolo exigido por uma âncora `caminho::simbolo`."""
+    if "::" in ref:
+        file_part, symbol = ref.split("::", 1)
+    else:
+        file_part, symbol = ref, ""
+    target = root / file_part
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+    if symbol and symbol not in existing:
+        target.write_text(f"{existing}# synthetic anchor\n{symbol} = True\n", encoding="utf-8")
+    elif not target.is_file():
+        target.write_text("# synthetic anchor\n", encoding="utf-8")
+
+
+def _build_synthetic_repo(base: Path, *, quadratic_agi_root: Path | None = None) -> None:
     """Cria um repositório sintético mínimo válido com os 2 threat models STRIDE."""
     src_file = base / "src/control.py"
     src_file.parent.mkdir(parents=True, exist_ok=True)
@@ -56,26 +71,43 @@ def _build_synthetic_repo(base: Path) -> None:
     )
 
     for idx, rel_doc in enumerate(stride.REQUIRED_THREAT_MODELS, start=1):
+        required_local = list(stride.REQUIRED_SURFACE_ANCHORS.get(rel_doc, ()))
+        for anchor in required_local:
+            _write_synthetic_anchor(base, anchor)
+
+        required_external = list(stride.REQUIRED_EXTERNAL_SURFACE_ANCHORS.get(rel_doc, ()))
+        if quadratic_agi_root is not None:
+            for ext_anchor in required_external:
+                if ext_anchor.startswith("quadratic-agi/"):
+                    _write_synthetic_anchor(quadratic_agi_root, ext_anchor[len("quadratic-agi/") :])
+
         doc_path = base / rel_doc
         doc_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        threats = [
+            {
+                "id": f"SYN-{idx}-{c_idx:02d}",
+                "stride_category": category,
+                "entry_point": "POST /synthetic",
+                "mitigation_ref": (
+                    ["src/control.py::enforce", *required_local]
+                    if c_idx == 1
+                    else ["src/control.py::enforce"]
+                ),
+                "verification_test": ["tests/test_control.py::test_enforce"],
+                "residual_risk": "Risco residual sintético documentado.",
+                "owner_role": "Engenharia de Segurança",
+            }
+            for c_idx, category in enumerate(stride.REQUIRED_STRIDE_CATEGORIES, start=1)
+        ]
+        payload: dict[str, object] = {
             "schema_version": stride.SCHEMA_VERSION,
             "surface": f"Superfície sintética {idx}",
             "assets": ["Ativo sintético A"],
             "trust_boundaries": ["Fronteira cliente -> serviço"],
-            "threats": [
-                {
-                    "id": f"SYN-{idx}-{c_idx:02d}",
-                    "stride_category": category,
-                    "entry_point": "POST /synthetic",
-                    "mitigation_ref": ["src/control.py::enforce"],
-                    "verification_test": ["tests/test_control.py::test_enforce"],
-                    "residual_risk": "Risco residual sintético documentado.",
-                    "owner_role": "Engenharia de Segurança",
-                }
-                for c_idx, category in enumerate(stride.REQUIRED_STRIDE_CATEGORIES, start=1)
-            ],
+            "threats": threats,
         }
+        if required_external:
+            payload["external_refs"] = required_external
         doc_path.write_text(
             f"# Threat Model Sintético {idx}\n\n"
             "```json stride-threat-model\n"
@@ -224,7 +256,7 @@ def test_stride_audit_validates_external_refs_when_root_provided() -> None:
         root_tmp = Path(tmp)
         repo = root_tmp / "arkhe-chain"
         qagi_root = root_tmp / "quadratic-agi"
-        _build_synthetic_repo(repo)
+        _build_synthetic_repo(repo, quadratic_agi_root=qagi_root)
 
         sidecar_ipc = qagi_root / "arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs"
         sidecar_ipc.parent.mkdir(parents=True, exist_ok=True)
@@ -235,8 +267,10 @@ def test_stride_audit_validates_external_refs_when_root_provided() -> None:
         match = stride.STRIDE_FENCE_RE.search(text)
         assert match is not None
         payload = json.loads(match.group(1))
+        base_ext_refs = list(payload.get("external_refs", []))
         payload["external_refs"] = [
-            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::validate_loopback_otlp_endpoint"
+            *base_ext_refs,
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::validate_loopback_otlp_endpoint",
         ]
         target_doc.write_text(
             text[: match.start(1)]
@@ -251,7 +285,8 @@ def test_stride_audit_validates_external_refs_when_root_provided() -> None:
 
         # Caso 2: símbolo inexistente em external_ref falha com STRIDE_SYMBOL_NOT_FOUND
         payload["external_refs"] = [
-            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::simbolo_inexistente"
+            *base_ext_refs,
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::simbolo_inexistente",
         ]
         target_doc.write_text(
             text[: match.start(1)]
@@ -259,7 +294,7 @@ def test_stride_audit_validates_external_refs_when_root_provided() -> None:
             + text[match.end(1) :],
             encoding="utf-8",
         )
-        # Sem --quadratic-agi-root, external_refs permanece opcional
+        # Sem --quadratic-agi-root, validação física de external_refs no checkout externo permanece opcional
         assert stride.audit_stride_threat_models(repo) == []
 
         findings_symbol = stride.audit_stride_threat_models(repo, quadratic_agi_root=qagi_root)
@@ -271,7 +306,8 @@ def test_stride_audit_validates_external_refs_when_root_provided() -> None:
 
         # Caso 3: arquivo inexistente em external_ref falha com STRIDE_EXTERNAL_REF_NOT_FOUND
         payload["external_refs"] = [
-            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/inexistente.rs"
+            *base_ext_refs,
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/inexistente.rs",
         ]
         target_doc.write_text(
             text[: match.start(1)]
@@ -285,6 +321,112 @@ def test_stride_audit_validates_external_refs_when_root_provided() -> None:
             f"Esperado {stride.STRIDE_EXTERNAL_REF_NOT_FOUND} em external_refs, obtido: {findings_missing}"
         )
         assert stride.main(["--root", str(repo), "--quadratic-agi-root", str(qagi_root)]) == 1
+
+
+def test_stride_auditor_enforces_ring0_6_and_agentic_surfaces() -> None:
+    """Regressão fail-closed: remover qualquer superfície Ring 0–6 ou agêntica faz o auditor retornar saída não-zero."""
+    expected_local = {
+        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::EgressDlpScanner",
+        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::_TenantQuotaGuard",
+        "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
+        "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
+        "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
+        "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
+        "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
+        "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
+        "ops/multicloud/policies/terraform.rego::has_forbidden_cidr",
+    }
+    registered_local = {
+        anchor for anchors in stride.REQUIRED_SURFACE_ANCHORS.values() for anchor in anchors
+    }
+    assert expected_local.issubset(registered_local), (
+        f"Auditor STRIDE omitiu superfícies locais obrigatórias: {expected_local - registered_local}"
+    )
+
+    expected_external = {
+        "quadratic-agi/packages/agi-core/src/agi_core/browser_dom.py::BrowserDomTool",
+        "quadratic-agi/packages/agi-core/src/agi_core/code_interpreter.py::LandlockCodeInterpreter",
+        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::CodeInterpreterLimits",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop.rs::DesktopAction",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop_mcp.rs::DesktopSandboxPolicy",
+        "quadratic-agi/packages/agi-core/src/agi_core/runtime_client.py::VisionGatewayClient",
+        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::GovernanceMandate",
+    }
+    registered_external = {
+        anchor
+        for anchors in stride.REQUIRED_EXTERNAL_SURFACE_ANCHORS.values()
+        for anchor in anchors
+    }
+    assert expected_external.issubset(registered_external), (
+        "Auditor STRIDE omitiu superfícies cross-repo obrigatórias: "
+        f"{expected_external - registered_external}"
+    )
+
+    # 1. Remoção de cada âncora local obrigatória em `threats[*].mitigation_ref` deve falhar fechado.
+    for rel_doc, anchors in stride.REQUIRED_SURFACE_ANCHORS.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                for threat in payload["threats"]:
+                    refs = threat.get("mitigation_ref")
+                    if isinstance(refs, list):
+                        remaining = [r for r in refs if r != anchor]
+                        threat["mitigation_ref"] = (
+                            remaining
+                            if remaining
+                            else ["ops/multicloud/scripts/check_stride_threat_models.py"]
+                        )
+                    elif refs == anchor:
+                        threat["mitigation_ref"] = [
+                            "ops/multicloud/scripts/check_stride_threat_models.py"
+                        ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+
+                findings = stride.run_stride_audit(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_REQUIRED_SURFACE_MISSING in codes, (
+                    f"Remover `{anchor}` de `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_SURFACE_MISSING}, obtido: {findings}"
+                )
+                assert stride.main(["--root", str(repo)]) == 1
+
+    # 2. Remoção de cada âncora cross-repo obrigatória em `external_refs` deve falhar fechado.
+    for rel_doc, anchors in stride.REQUIRED_EXTERNAL_SURFACE_ANCHORS.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                payload["external_refs"] = [
+                    r for r in payload.get("external_refs", []) if r != anchor
+                ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+
+                findings = stride.run_stride_audit(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING in codes, (
+                    f"Remover `{anchor}` de `external_refs` em `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING}, obtido: {findings}"
+                )
+                assert stride.main(["--root", str(repo)]) == 1
 
 
 def test_pr_template_and_matrix_link_ir_playbooks() -> None:
@@ -466,6 +608,9 @@ class SecurityArchitectureTests(unittest.TestCase):
 
     def test_stride_audit_validates_external_refs_when_root_provided(self) -> None:
         test_stride_audit_validates_external_refs_when_root_provided()
+
+    def test_stride_auditor_enforces_ring0_6_and_agentic_surfaces(self) -> None:
+        test_stride_auditor_enforces_ring0_6_and_agentic_surfaces()
 
     def test_missing_mitigation_or_verification_path_fails_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
