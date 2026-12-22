@@ -52,3 +52,23 @@ scrape_configs:
           service: falco-exporter
           component: soc-siem
 
+  - job_name: arkhe-jules-daemon
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+        labels:
+          service: arkhe-jules-daemon
+          component: pb-ir-05
+          confinement: cg-7-loopback
+
+  - job_name: arkhe-jules-safety-sidecar
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["127.0.0.1:9101"]
+        labels:
+          service: arkhe-jules-safety-sidecar
+          component: pb-ir-05
+          confinement: cg-7-loopback
+
