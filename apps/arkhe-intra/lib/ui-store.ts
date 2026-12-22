@@ -13,8 +13,6 @@ export type GovTab =
   | 'verify';
 
 type UiState = {
-  search: string;
-  setSearch: (search: string) => void;
   govTab: GovTab;
   govResetNonce: number;
   setGovTab: (tab: GovTab) => void;
@@ -22,8 +20,6 @@ type UiState = {
 };
 
 export const useUi = create<UiState>(set => ({
-  search: '',
-  setSearch: search => set({ search }),
   govTab: 'overview',
   govResetNonce: 0,
   setGovTab: govTab => set({ govTab }),
