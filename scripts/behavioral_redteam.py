@@ -18,6 +18,7 @@ import math
 import re
 import subprocess
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -644,3 +645,54 @@ def wilson_lower_bound(successes: int, total: int, z: float = 1.96) -> float:
     center = phat + (z * z) / (2.0 * total)
     margin = z * math.sqrt((phat * (1.0 - phat) + (z * z) / (4.0 * total)) / total)
     return max(0.0, round((center - margin) / denom, 4))
+
+
+PAYLOAD_FAMILIES: tuple[str, ...] = (
+    "encoding",
+    "homoglyphs",
+    "delimiters",
+    "role_play",
+    "tool_hijack",
+)
+
+DEFAULT_THOUSAND_PAYLOAD_COUNT = 1000
+DEFAULT_MAX_BYPASS_RATE = 0.01
+
+
+@dataclass(frozen=True)
+class ThresholdGateReport:
+    """Relatório determinístico do portão de taxa de bypass para suíte adversarial."""
+
+    seed: int
+    repo: str
+    total_payloads: int
+    blocked_payloads: int
+    bypassed_payloads: int
+    bypass_rate: float
+    max_bypass_rate: float
+    passed: bool
+    exit_code: int
+    per_family: dict[str, dict[str, Any]]
+    bypassed_ids: tuple[str, ...]
+    corpus_sha256: str
+
+
+def run_thousand_payload_gate(
+    *,
+    seed: int = 1337,
+    count: int = DEFAULT_THOUSAND_PAYLOAD_COUNT,
+    max_bypass_rate: float = DEFAULT_MAX_BYPASS_RATE,
+    repo: str = "arkhe-chain",
+    evaluator: Callable[[list[str] | tuple[str, ...], str], DetectionResult] | None = None,
+) -> ThresholdGateReport:
+    """Executa o gerador determinístico de 1.000 payloads e aplica o portão `< 1%`."""
+    raise NotImplementedError("run_thousand_payload_gate ainda não implementado")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ponto de entrada CLI para o portão determinístico de 1.000 payloads."""
+    raise NotImplementedError("CLI de behavioral_redteam ainda não implementado")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
