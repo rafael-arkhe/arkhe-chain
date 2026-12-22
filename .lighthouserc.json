@@ -3,7 +3,13 @@
     "collect": {
       "startServerCommand": "npm --prefix site run preview -- --host 127.0.0.1 --port 4173 --strictPort",
       "startServerReadyPattern": "http://127.0.0.1:4173",
-      "url": ["http://127.0.0.1:4173/arkhe-chain/"],
+      "url": [
+        "http://127.0.0.1:4173/arkhe-chain/",
+        "http://127.0.0.1:3003/",
+        "http://127.0.0.1:3004/",
+        "http://127.0.0.1:3012/",
+        "http://127.0.0.1:3001/"
+      ],
       "numberOfRuns": 1,
       "settings": {
         "chromeFlags": "--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage"
