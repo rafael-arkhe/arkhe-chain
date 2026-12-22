@@ -15,6 +15,12 @@ export type SlideOverDialogProps = {
   closeLabel?: string;
   id?: string;
   className?: string;
+  /**
+   * When `true`, blocks dialog dismissal while an async mutation is in flight
+   * (ignores `onOpenChange(false)`, prevents Escape and backdrop pointer-down,
+   * and disables the close button), matching `ConfirmDialog`.
+   */
+  busy?: boolean;
   error?: ReactNode;
   success?: ReactNode;
   returnFocusTo?: RefObject<HTMLElement | null>;
