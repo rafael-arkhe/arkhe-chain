@@ -35,9 +35,12 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), ChainError> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
+        arkhe_ask::validate_outbound_url(
+            &self.endpoint,
+            arkhe_ask::allow_loopback_upstreams_from_env(),
+        )
+        .map_err(|_| ChainError::RpcUnavailable)?;
+        let client = arkhe_ask::build_blocking_egress_client(Duration::from_secs(10))
             .map_err(|_| ChainError::RpcUnavailable)?;
         let resp = client
             .post(&self.endpoint)
@@ -616,7 +619,7 @@ mod tests {
             .expect("dev-header mode allows omitting external arkhe-custody");
         assert!(dev_ok.is_none());
 
-        std::env::set_var("ARKHE_CUSTODY_URL", "http://127.0.0.1:8090");
+        std::env::set_var("ARKHE_CUSTODY_URL", "https://custody.arkhe.example");
         std::env::set_var("ARKHE_CUSTODY_TOKEN", "prod-bearer-token");
         let prod_ok = load_custody_client("keycloak")
             .expect("production mode succeeds when ARKHE_CUSTODY_URL and TOKEN are set");

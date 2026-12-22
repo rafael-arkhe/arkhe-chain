@@ -1,7 +1,7 @@
 # Threat Model STRIDE — APIs, RAG, Runtime Cognitivo e Superfícies HTTP/IPC
 
 **Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py`).  
-**Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `cognition/arkhe-runtime`, `cognition/arkhe-rag`, `packaging/core/crates/arkhe-provenance-mcp` e superfícies consumidoras HTTP/IPC em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar` e `ContainmentGate`).  
+**Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `cognition/arkhe-runtime`, `cognition/arkhe-metacognition`, `cognition/arkhe-rag`, `p2p/services/governance-sidecar`, `packaging/core/crates/arkhe-provenance-mcp` e superfícies consumidoras HTTP/IPC em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar` e `ContainmentGate`).  
 **Referências relacionadas:** [`docs/AI-SECURITY-CONTROLS.md`](../AI-SECURITY-CONTROLS.md) | [`docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](THREAT-MODEL-P2P-ONCHAIN-SIGNER.md)
 
 ## 1. Superfície, Ativos e Fronteiras de Confiança
@@ -12,13 +12,13 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
   - Sessões autenticadas, cookies `HttpOnly`/`SameSite`, chaves de API (`api_keys`) e segredos HMAC-SHA256 delegados.
   - Documentos internos, rascunhos privados e trilhas append-only de auditoria no `arkhe-intra` e `arkhe-ask` (isolamento RLS por tenant).
   - Corpus de recuperação RAG, metadados de ACL/readers e citações ancoradas (`authorized_retrieval`).
-  - Decisões determinísticas de portões cognitivos (`ContainmentGate`, `broker_service` e `gate.py`) e recibos verificáveis do `arkhe-provenance-mcp`.
+  - Decisões determinísticas de portões cognitivos (`ContainmentGate`, `broker_service`, `gate.py` e paridade off-chain MG-6 em `GatePolicy` de `arkhe-metacognition` e `governance-sidecar`) e recibos verificáveis do `arkhe-provenance-mcp`.
   - Integridade do processo local de inferência (`askOllama`) e do canal IPC entre `arkhe-jules-daemon` e `arkhe-jules-safety-sidecar`.
 - **Fronteiras de confiança:**
   1. Navegador / cliente externo -> `apps/arkhe-intra` (sessão HTTP, CSP e `POST /api/csp-report`).
   2. Cliente HTTP / gateway -> `apps/arkhe-ask` e `packaging/core/crates/arkhe-provenance-mcp` (autenticação, RLS e envelopes de recibo).
   3. Identidade autenticada -> `cognition/arkhe-rag` (`authorized_retrieval`) -> montagem de prompt e inferência local (`askOllama`).
-  4. Cliente / agente autônomo -> `cognition/arkhe-runtime` (`broker_service` HMAC-SHA256 delegado e `gate.py`) -> portão `ContainmentGate`.
+  4. Cliente / agente autônomo -> `cognition/arkhe-runtime` (`broker_service` HMAC-SHA256 delegado e `gate.py`), `cognition/arkhe-metacognition` (`gate.rs::GatePolicy`) e `p2p/services/governance-sidecar` (`policy.rs::GatePolicy`) -> portão `ContainmentGate` e invariante MG-6.
   5. Consumidores IPC/HTTP em `quadratic-agi` (`arkhe-jules-daemon` <-> `arkhe-jules-safety-sidecar`) -> política fail-closed, quarentena de rede L10 (`L10QuarantineGuard`) e fronteira loopback CG-7 para OTLP/`/metrics` (`LoopbackOtlpEndpoint`, `LoopbackMetricsBind`, `serve_loopback_metrics`).
 
 ## 2. Matriz STRIDE Verificável
@@ -31,7 +31,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
 | `API-R-01` | `Repudiation` | Exportação de auditoria (`arkhe-intra`), eventos de inferência (`askOllama`) e recibos HTTP (`arkhe-provenance-mcp`) | Trilha append-only de auditoria por documento autorizado, envelope criptográfico de recibos HTTP e telemetria `ai.inference` sem dados sensíveis | `apps/arkhe-intra/tests/audit-api.test.mjs`, `apps/arkhe-intra/tests/audit-exports.test.mjs`, `packaging/core/crates/arkhe-provenance-mcp/tests/verify_http_receipt_envelope.rs` | Segurança / Plataforma |
 | `API-I-01` | `Information Disclosure` | Consultas RAG multi-tenant (`apps/arkhe-ask`, `cognition/arkhe-rag`) e leitura de rascunhos (`apps/arkhe-intra`) | `authorized_retrieval` filtrando `subject`/`tenant`/`readers` antes da montagem de prompt, `FORCE RLS` no `arkhe-ask` e política explícita de leitura de rascunhos | `cognition/arkhe-rag/tests/adversarial.rs`, `apps/arkhe-ask/tests/rls_isolation.rs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia de Dados / Web |
 | `API-D-01` | `Denial of Service` | Endpoint `POST /api/csp-report` (`apps/arkhe-intra`), saturação de rotas HTTP/IPC e endpoint `/metrics` loopback do `arkhe-jules-safety-sidecar` (CG-7) | Limite estrito de payload (`MAX_CSP_REPORT_BYTES`, retorno `413`), teto de lote (`MAX_REPORTS_PER_BATCH`), rate-limit, limites de saída/timeout em `askOllama`, bind loopback obrigatório (`LoopbackMetricsBind`) e limite de concorrência em `serve_loopback_metrics` | `apps/arkhe-intra/tests/csp-report.test.mjs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs`, `quadratic-agi/.../arkhe-jules-safety-sidecar/tests/observability.rs` | Engenharia Web / SRE |
-| `API-E-01` | `Elevation of Privilege` | Propostas de ação cognitiva, overrides de objetivo (`cognition/arkhe-runtime`), bypass de `ContainmentGate`/quarentena L10 e exfiltração OTLP (CG-7) em `arkhe-jules-daemon` / `arkhe-jules-safety-sidecar` | Portões determinísticos fail-closed (`gate.py`, atestado HMAC-SHA256 de esquecimento, `ContainmentGate`, `L10QuarantineGuard` e `LoopbackOtlpEndpoint`/`validate_loopback_otlp_endpoint` no `quadratic-agi`) | `cognition/arkhe-runtime/tests/test_gate_invariants.py`, `cognition/arkhe-runtime/tests/test_broker_service.py`, `quadratic-agi/.../arkhe-jules-daemon/tests/l10_quarantine_e2e.rs` | Segurança de IA / Kernel |
+| `API-E-01` | `Elevation of Privilege` | Propostas de ação cognitiva, overrides de objetivo (`cognition/arkhe-runtime`, `cognition/arkhe-metacognition`, `governance-sidecar`), bypass de `ContainmentGate`/quarentena L10 e exfiltração OTLP (CG-7) em `arkhe-jules-daemon` / `arkhe-jules-safety-sidecar` | Portões determinísticos fail-closed (`gate.py`, paridade off-chain MG-6 em `GatePolicy` via `arkhe-metacognition/src/gate.rs` e `governance-sidecar/src/policy.rs`, atestado HMAC-SHA256 de esquecimento, `ContainmentGate`, `L10QuarantineGuard` e `LoopbackOtlpEndpoint`/`validate_loopback_otlp_endpoint` no `quadratic-agi`) | `cognition/arkhe-runtime/tests/test_gate_invariants.py`, `cognition/arkhe-runtime/tests/test_gate_consumer_contracts.py`, `cognition/arkhe-runtime/tests/test_broker_service.py`, `quadratic-agi/.../arkhe-jules-daemon/tests/l10_quarantine_e2e.rs` | Segurança de IA / Kernel |
 
 ## 3. Contrato Estruturado (Auditado em CI)
 
@@ -50,7 +50,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     "Navegador / cliente externo -> apps/arkhe-intra (sessões, CSP e POST /api/csp-report)",
     "Cliente HTTP -> apps/arkhe-ask e packaging/core/crates/arkhe-provenance-mcp (auth, RLS e recibos)",
     "Identidade autenticada -> cognition/arkhe-rag (authorized_retrieval) -> prompt -> askOllama",
-    "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado e gate.py) -> ContainmentGate",
+    "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado e gate.py), cognition/arkhe-metacognition (GatePolicy MG-6) e p2p/services/governance-sidecar (GatePolicy MG-6) -> ContainmentGate",
     "Consumidores IPC/HTTP em quadratic-agi (arkhe-jules-daemon <-> arkhe-jules-safety-sidecar) -> política fail-closed, quarentena L10 e fronteira loopback CG-7 (OTLP e /metrics)"
   ],
   "external_refs": [
@@ -167,13 +167,16 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     {
       "id": "API-E-01",
       "stride_category": "Elevation of Privilege",
-      "entry_point": "Tentativa de escalada de autoridade via proposta cognitiva em cognition/arkhe-runtime ou bypass de ContainmentGate via arkhe-jules-daemon / arkhe-jules-safety-sidecar",
+      "entry_point": "Tentativa de escalada de autoridade via proposta cognitiva em cognition/arkhe-runtime, violação da paridade off-chain MG-6 em GatePolicy (cognition/arkhe-metacognition / governance-sidecar) ou bypass de ContainmentGate via arkhe-jules-daemon / arkhe-jules-safety-sidecar",
       "mitigation_ref": [
         "cognition/arkhe-runtime/arkhe_runtime/gate.py",
-        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py"
+        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py",
+        "cognition/arkhe-metacognition/src/gate.rs::GatePolicy",
+        "p2p/services/governance-sidecar/src/policy.rs::GatePolicy"
       ],
       "verification_test": [
         "cognition/arkhe-runtime/tests/test_gate_invariants.py",
+        "cognition/arkhe-runtime/tests/test_gate_consumer_contracts.py",
         "cognition/arkhe-runtime/tests/test_broker_service.py"
       ],
       "residual_risk": "Permissões operacionais do host e isolamento de processo (seccomp/Landlock/Firecracker) precisam permanecer ativos em produção para impedir evasão fora do runtime.",

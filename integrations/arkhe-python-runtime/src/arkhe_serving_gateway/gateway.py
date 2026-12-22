@@ -857,6 +857,7 @@ def create_serving_gateway_app(
         _enforce_auth(authorization)
         client_host = request.client.host if request.client else "local"
         _enforce_rate_limit(f"{payload.tenant_id}:{client_host}")
+        request_started = time.perf_counter()
 
         if payload.buffer_until_verified:
             try:
@@ -892,11 +893,18 @@ def create_serving_gateway_app(
                     },
                 )
 
+            verified_ttft_ms = round((time.perf_counter() - request_started) * 1000.0, 3)
+
             async def _buffered_sse() -> AsyncIterator[str]:
                 seq = 0
                 for tok in tokens:
                     yield _format_sse(
-                        StreamEvent(event=StreamEventType.TOKEN, sequence=seq, delta=tok)
+                        StreamEvent(
+                            event=StreamEventType.TOKEN,
+                            sequence=seq,
+                            delta=tok,
+                            ttft_ms=verified_ttft_ms if seq == 0 else None,
+                        )
                     )
                     seq += 1
                 yield _format_sse(
@@ -916,10 +924,15 @@ def create_serving_gateway_app(
                         answer=answer,
                         citation_proof=verification.citation_proof,
                         http_status=200,
+                        ttft_ms=verified_ttft_ms,
                     )
                 )
 
-            return StreamingResponse(_buffered_sse(), media_type="text/event-stream")
+            return StreamingResponse(
+                _buffered_sse(),
+                media_type="text/event-stream",
+                headers={"X-Arkhe-Stream-Mode": "verified-only"},
+            )
 
         # Modo SSE em tempo real: abre o upstream antes de enviar HTTP 200 para retornar 503 limpo.
         stack = AsyncExitStack()
@@ -939,15 +952,31 @@ def create_serving_gateway_app(
         async def _live_sse() -> AsyncIterator[str]:
             seq = 0
             collected: list[str] = []
+            first_token_ttft_ms: float | None = None
             try:
                 async for token in upstream_tokens:
                     if await request.is_disconnected():
                         return
                     collected.append(token)
+                    if first_token_ttft_ms is None:
+                        first_token_ttft_ms = round(
+                            (time.perf_counter() - request_started) * 1000.0, 3
+                        )
+                        token_ttft = first_token_ttft_ms
+                    else:
+                        token_ttft = None
                     yield _format_sse(
-                        StreamEvent(event=StreamEventType.TOKEN, sequence=seq, delta=token)
+                        StreamEvent(
+                            event=StreamEventType.TOKEN,
+                            sequence=seq,
+                            delta=token,
+                            ttft_ms=token_ttft,
+                        )
                     )
                     seq += 1
+
+                if await request.is_disconnected():
+                    return
 
                 answer = "".join(collected)
                 verification = await active_verifier.verify(
@@ -975,6 +1004,7 @@ def create_serving_gateway_app(
                             answer=answer,
                             citation_proof=verification.citation_proof,
                             http_status=200,
+                            ttft_ms=first_token_ttft_ms,
                         )
                     )
                 else:
@@ -1004,7 +1034,11 @@ def create_serving_gateway_app(
             finally:
                 await stack.aclose()
 
-        return StreamingResponse(_live_sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            _live_sse(),
+            media_type="text/event-stream",
+            headers={"X-Arkhe-Stream-Mode": "low-ttft-live"},
+        )
 
     @app.websocket("/v1/serving/ws")
     async def stream_websocket(websocket: WebSocket) -> None:

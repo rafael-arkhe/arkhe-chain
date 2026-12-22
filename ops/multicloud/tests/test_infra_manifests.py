@@ -45,6 +45,7 @@ ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql/src/pool.rs"
 CUSTODY_MAIN_RS = ROOT / "apps/arkhe-custody/src/main.rs"
+BUGBOUNTY_POSTGRES_RS = ROOT / "integration/arkhe-bugbounty/src/postgres.rs"
 
 COMPOSE_FILES = (
     ROOT / "docker-compose.yml",
@@ -689,7 +690,7 @@ class InfraManifestTests(unittest.TestCase):
         jobplan_services = set(jobplan_compose.get("services", {}).keys())
         self.assertNotIn("wal-g", jobplan_services)
 
-        # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody) aplicam statement_cache_capacity(0)
+        # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody, arkhe-bugbounty) aplicam statement_cache_capacity(0)
         events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
         main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
         pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
@@ -711,6 +712,14 @@ class InfraManifestTests(unittest.TestCase):
             "PgPoolOptions::new()",
             custody_main_src,
             "apps/arkhe-custody/src/main.rs não deve duplicar PgPoolOptions::new(); usar arkhe_sql::pool::connect",
+        )
+
+        bugbounty_pg_src = BUGBOUNTY_POSTGRES_RS.read_text(encoding="utf-8")
+        self.assertIn("arkhe_sql::pool::PgPoolConfig", bugbounty_pg_src)
+        self.assertNotIn(
+            "PgPoolOptions::new()",
+            bugbounty_pg_src,
+            "integration/arkhe-bugbounty/src/postgres.rs não deve usar PgPoolOptions::new() diretamente; usar arkhe_sql::pool::PgPoolConfig",
         )
 
     def test_global_lb_cdn_cache_rules_and_purge_contract(self):
