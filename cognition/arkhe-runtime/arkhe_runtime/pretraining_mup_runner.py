@@ -21,7 +21,7 @@ import json
 import math
 import sys
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -403,7 +403,66 @@ class MuPCoordinateCheckResult:
     optimizer_partition: OptimizerPartitionSpec
     numeric_precision: NumericPrecisionSpec
     qat_export: QatBitllmExportReport
-    evidence: CoordinateCheckEvidence
+    evidence: CoordinateCheckEvidence | None = None
+    evidence_payload: dict[str, Any] = field(default_factory=dict)
+
+    def to_coordinate_check_evidence(self) -> CoordinateCheckEvidence:
+        """Converte o resultado medido em `CoordinateCheckEvidence` canônico preservando `evidence_payload`."""
+        if self.spec.evidence is not None:
+            return self.spec.evidence
+        if self.evidence is not None:
+            return self.evidence
+
+        widths = tuple(int(m.width) for m in self.measurements)
+        raw_lr_grid = self.evidence_payload.get("lr_grid")
+        if isinstance(raw_lr_grid, (list, tuple)) and raw_lr_grid:
+            lr_grid = tuple(float(lr) for lr in raw_lr_grid)
+        else:
+            lr_grid = tuple(
+                sorted({float(lr_key) for m in self.measurements for lr_key in m.lr_final_losses})
+            )
+
+        raw_rms_ratio = self.evidence_payload.get("rms_ratio")
+        if isinstance(raw_rms_ratio, (int, float)) and not isinstance(raw_rms_ratio, bool):
+            max_act_norm_ratio = max(1.0, float(raw_rms_ratio))
+        elif self.measurements:
+            rms_values = [float(m.mean_activation_rms) for m in self.measurements]
+            min_rms = max(min(rms_values), 1e-6)
+            max_act_norm_ratio = max(1.0, max(rms_values) / min_rms)
+        else:
+            max_act_norm_ratio = 1.0
+
+        raw_seed = self.evidence_payload.get("seed", 0)
+        seed = raw_seed if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) else -1
+
+        steps_per_trial = (
+            self.optimizer_partition.warmup_steps
+            + self.optimizer_partition.stable_steps
+            + self.optimizer_partition.decay_steps
+        )
+        evidence = CoordinateCheckEvidence(
+            parameterization="mup" if self.spec.mup_enabled else "sp",
+            widths=widths,
+            lr_grid=lr_grid,
+            optimal_lrs_by_width=tuple(
+                (int(m.width), round(float(m.best_lr), 9)) for m in self.measurements
+            ),
+            act_norm_rms_by_width=tuple(
+                (int(m.width), round(float(m.mean_activation_rms), 9)) for m in self.measurements
+            ),
+            optimal_lr_drift=round(float(self.spec.optimal_lr_drift), 9),
+            max_act_norm_ratio=round(max_act_norm_ratio, 9),
+            coordinate_check_passed=bool(self.spec.coordinate_check_passed),
+            seed=seed,
+            steps_per_trial=steps_per_trial,
+            z_loss_coeff=float(self.numeric_precision.z_loss_coeff),
+            muon_param_groups=self.optimizer_partition.muon_param_groups,
+            adamw_param_groups=self.optimizer_partition.adamw_param_groups,
+            lr_schedule=self.optimizer_partition.lr_schedule,
+            master_accumulator_dtype=self.numeric_precision.master_accumulator_dtype,
+        )
+        evidence.to_canonical_dict()
+        return evidence
 
 
 def _newton_schulz_orthogonalize(grad: Any, *, steps: int = 5, eps: float = 1e-7) -> Any:
@@ -1058,8 +1117,10 @@ def run_mup_coordinate_check(
         parameterization="mup" if base_config.mup_enabled else "sp",
         widths=widths_tuple,
         lr_grid=lr_grid_tuple,
-        optimal_lrs_by_width=tuple((m.width, m.best_lr) for m in measurements),
-        act_norm_rms_by_width=tuple((m.width, m.mean_activation_rms) for m in measurements),
+        optimal_lrs_by_width=tuple((m.width, round(m.best_lr, 9)) for m in measurements),
+        act_norm_rms_by_width=tuple(
+            (m.width, round(m.mean_activation_rms, 9)) for m in measurements
+        ),
         optimal_lr_drift=round(optimal_lr_drift, 9),
         max_act_norm_ratio=round(rms_ratio, 9),
         coordinate_check_passed=passed,
@@ -1071,20 +1132,39 @@ def run_mup_coordinate_check(
         lr_schedule=last_summary.optimizer_partition.lr_schedule,
         master_accumulator_dtype=last_summary.numeric_precision.master_accumulator_dtype,
     )
-    evidence_digest = evidence.canonical_digest()
-
-    spec = MuPCoordinateCheckSpec(
-        mup_enabled=base_config.mup_enabled,
-        coordinate_check_passed=passed,
+    spec = MuPCoordinateCheckSpec.from_measured_evidence(
+        evidence,
         transfer_ladder_scales_m=transfer_ladder_scales_m,
-        transfer_ladder_widths=transfer_ladder_widths,
-        optimal_lr_drift=round(optimal_lr_drift, 9),
         max_optimal_lr_drift=max_optimal_lr_drift,
         hyperparams_exported=passed,
-        evidence=evidence,
-        evidence_digest=evidence_digest,
-        measured_widths=widths_tuple,
     )
+    if transfer_ladder_widths:
+        spec = replace(spec, transfer_ladder_widths=transfer_ladder_widths)
+
+    evidence_payload: dict[str, Any] = {
+        "compute_dtype": base_config.compute_dtype,
+        "device": device,
+        "evidence_digest": spec.evidence_digest,
+        "lr_grid": [round(lr, 9) for lr in lr_grid_tuple],
+        "measured_widths": list(widths_tuple),
+        "measurements": [
+            {
+                "best_lr": round(m.best_lr, 9),
+                "final_loss": round(m.final_loss, 6),
+                "initial_loss": round(m.initial_loss, 6),
+                "lr_final_losses": m.lr_final_losses,
+                "mean_activation_rms": round(m.mean_activation_rms, 6),
+                "total_params": m.total_params,
+                "width": m.width,
+            }
+            for m in measurements
+        ],
+        "mup_enabled": base_config.mup_enabled,
+        "optimal_lr_drift": round(optimal_lr_drift, 9),
+        "rms_ratio": round(rms_ratio, 6),
+        "runner_version": PRETRAINING_MUP_RUNNER_VERSION,
+        "seed": seed,
+    }
 
     return MuPCoordinateCheckResult(
         spec=spec,
@@ -1093,6 +1173,7 @@ def run_mup_coordinate_check(
         numeric_precision=last_summary.numeric_precision,
         qat_export=last_summary.qat_export,
         evidence=evidence,
+        evidence_payload=evidence_payload,
     )
 
 
@@ -1108,6 +1189,24 @@ def build_verified_pretraining_contract(
 ) -> PretrainingArchitectureOptimizerContract:
     """Constrói e valida fail-closed um `PretrainingArchitectureOptimizerContract` a partir de evidência real."""
     active_params = target_total_params if target_active_params is None else target_active_params
+    mup_spec = coord_result.spec
+    if (
+        mup_spec.evidence is None
+        and coord_result.evidence is None
+        and coord_result.evidence_payload
+    ):
+        evidence = coord_result.to_coordinate_check_evidence()
+        mup_spec = MuPCoordinateCheckSpec.from_measured_evidence(
+            evidence,
+            transfer_ladder_scales_m=coord_result.spec.transfer_ladder_scales_m,
+            max_optimal_lr_drift=coord_result.spec.max_optimal_lr_drift,
+            hyperparams_exported=coord_result.spec.hyperparams_exported,
+        )
+        if coord_result.spec.transfer_ladder_widths:
+            mup_spec = replace(
+                mup_spec,
+                transfer_ladder_widths=coord_result.spec.transfer_ladder_widths,
+            )
     contract = PretrainingArchitectureOptimizerContract(
         architecture=ArchitectureSpec(
             scale_tier=scale_tier,
@@ -1117,10 +1216,10 @@ def build_verified_pretraining_contract(
             attention_type="GQA",
             qk_norm=True,
             qat_or_bitllm_compatible=coord_result.qat_export.quantized_layer_count > 0,
-            mup_enabled=coord_result.spec.mup_enabled,
+            mup_enabled=mup_spec.mup_enabled,
             router_z_loss_coeff=router_z_loss_coeff,
         ),
-        mup_coordinate_check=coord_result.spec,
+        mup_coordinate_check=mup_spec,
         optimizer_partition=coord_result.optimizer_partition,
         numeric_precision=coord_result.numeric_precision,
     )
