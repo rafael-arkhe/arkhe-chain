@@ -1753,8 +1753,9 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
         ),
         qat_export=QatBitllmExportReport(
             quantized_layer_count=4,
-            ternary_weight_count=1024,
-            mean_abs_scale=0.1,
+            total_params=600_000,
+            quantized_params=400_000,
+            layer_scales={"block0.proj": 0.1},
             export_digest="b" * 64,
         ),
         evidence_payload=legacy_payload,
