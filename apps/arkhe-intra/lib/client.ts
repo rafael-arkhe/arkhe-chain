@@ -7,6 +7,85 @@ export class ApiError extends Error {
   }
 }
 
+export type ParsedApiBody =
+  | { kind: 'empty'; rawText: string }
+  | { kind: 'json'; value: unknown; rawText: string }
+  | { kind: 'non-json'; rawText: string };
+
+export const API_INVALID_JSON_RESPONSE_MESSAGE =
+  'O servidor retornou uma resposta inválida em formato diferente de JSON. Tente novamente.';
+
+const API_STATUS_MESSAGES: Readonly<Record<number, string>> = {
+  400: 'Requisição inválida. Verifique os dados informados e tente novamente.',
+  401: 'Sessão expirada ou não autenticada. Faça login novamente.',
+  403: 'Você não tem permissão para executar esta operação.',
+  404: 'Recurso não encontrado.',
+  408: 'A requisição expirou antes de receber resposta do servidor. Tente novamente.',
+  409: 'Conflito ao processar a operação. Atualize os dados e tente novamente.',
+  413: 'O conteúdo enviado excede o tamanho máximo permitido pelo servidor.',
+  429: 'Muitas requisições em sequência. Aguarde alguns instantes e tente novamente.',
+  502: 'Serviço temporariamente indisponível no gateway (HTTP 502). Tente novamente em instantes.',
+  503: 'Serviço temporariamente indisponível (HTTP 503). Tente novamente em instantes.',
+  504: 'Tempo limite esgotado ao aguardar o servidor (HTTP 504). Tente novamente em instantes.',
+};
+
+export function formatApiStatusFallbackMessage(status: number): string {
+  const mapped = API_STATUS_MESSAGES[status];
+  if (mapped) return mapped;
+  if (status >= 500 && status <= 599) {
+    return `Erro interno do servidor (HTTP ${status}). Tente novamente em instantes.`;
+  }
+  if (status >= 400 && status <= 499) {
+    return `Não foi possível concluir a operação (HTTP ${status}).`;
+  }
+  return 'Não foi possível concluir a operação.';
+}
+
+export function parseApiResponsePayload(
+  rawText: string,
+  contentType?: string | null,
+): ParsedApiBody {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { kind: 'empty', rawText };
+  }
+
+  const mediaType = typeof contentType === 'string'
+    ? contentType.split(';')[0].trim().toLowerCase()
+    : '';
+  const isJsonContentType =
+    mediaType === 'application/json' ||
+    mediaType === 'text/json' ||
+    mediaType.endsWith('+json');
+
+  if (mediaType && !isJsonContentType) {
+    return { kind: 'non-json', rawText };
+  }
+
+  if (!mediaType && trimmed.startsWith('<')) {
+    return { kind: 'non-json', rawText };
+  }
+
+  try {
+    return { kind: 'json', value: JSON.parse(trimmed), rawText };
+  } catch {
+    return { kind: 'non-json', rawText };
+  }
+}
+
+export function resolveApiErrorMessage(status: number, parsed: ParsedApiBody): string {
+  if (parsed.kind === 'json' && parsed.value !== null && typeof parsed.value === 'object') {
+    const record = parsed.value as Record<string, unknown>;
+    if (typeof record.error === 'string' && record.error.trim()) {
+      return record.error.trim();
+    }
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message.trim();
+    }
+  }
+  return formatApiStatusFallbackMessage(status);
+}
+
 export async function api<T = any>(path: string, data?: unknown, method = 'POST', headers: Record<string, string> = {}): Promise<T> {
   const init = data === undefined
     ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })

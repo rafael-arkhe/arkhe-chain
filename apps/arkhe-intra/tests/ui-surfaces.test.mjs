@@ -5,7 +5,12 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ApiError,
+  api,
   buildInviteRegistrationLink,
+  formatApiStatusFallbackMessage,
+  parseApiResponsePayload,
+  resolveApiErrorMessage,
   resolveCredentialsTab,
   shouldSubmitAssistantShortcut,
   validateRecoveryPasswordPair,
@@ -1331,3 +1336,40 @@ test('assistente copy response and keyboard submit', () => {
     '/assistente deve exibir dica discreta de atalho Ctrl+Enter / Cmd+Enter junto ao botão de envio',
   );
 });
+
+test('parseApiResponsePayload and pt-BR HTTP status fallback contract', () => {
+  assert.deepEqual(parseApiResponsePayload('', 'application/json'), { kind: 'empty', rawText: '' });
+  assert.deepEqual(parseApiResponsePayload('   \n\t  ', null), { kind: 'empty', rawText: '   \n\t  ' });
+
+  const jsonParsed = parseApiResponsePayload('{"error":"Token expirado."}', 'application/json; charset=utf-8');
+  assert.deepEqual(jsonParsed, {
+    kind: 'json',
+    value: { error: 'Token expirado.' },
+    rawText: '{"error":"Token expirado."}',
+  });
+  assert.equal(resolveApiErrorMessage(401, jsonParsed), 'Token expirado.');
+
+  const problemJsonParsed = parseApiResponsePayload('{"ok":true}', 'application/problem+json');
+  assert.equal(problemJsonParsed.kind, 'json');
+
+  const htmlParsed = parseApiResponsePayload('<html><body>502 Bad Gateway</body></html>', 'text/html; charset=utf-8');
+  assert.equal(htmlParsed.kind, 'non-json');
+  assert.match(resolveApiErrorMessage(502, htmlParsed), /502/);
+  assert.equal(resolveApiErrorMessage(502, htmlParsed).includes('<html>'), false);
+
+  const htmlWithoutHeader = parseApiResponsePayload('<!doctype html><html>504 Gateway Timeout</html>', null);
+  assert.equal(htmlWithoutHeader.kind, 'non-json');
+  assert.match(resolveApiErrorMessage(504, htmlWithoutHeader), /504/);
+
+  const plainTextParsed = parseApiResponsePayload('Internal Server Error', 'text/plain');
+  assert.equal(plainTextParsed.kind, 'non-json');
+  assert.match(resolveApiErrorMessage(500, plainTextParsed), /HTTP 500/);
+
+  const malformedJson = parseApiResponsePayload('{"broken":', 'application/json');
+  assert.equal(malformedJson.kind, 'non-json');
+
+  assert.match(formatApiStatusFallbackMessage(413), /tamanho máximo/i);
+  assert.match(formatApiStatusFallbackMessage(418), /HTTP 418/);
+  assert.match(formatApiStatusFallbackMessage(599), /HTTP 599/);
+});
+
