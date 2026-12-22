@@ -24,6 +24,10 @@ DEV_ENV_TF = ROOT / "ops/multicloud/infra/environments/dev/main.tf"
 ROUTING_ENV_TF = ROOT / "ops/multicloud/infra/environments/routing/main.tf"
 INFRACOST_CONFIG = ROOT / "ops/multicloud/infra/infracost.yml"
 INFRA_ENVIRONMENTS_DIR = ROOT / "ops/multicloud/infra/environments"
+INFRA_MODULES_DIR = ROOT / "ops/multicloud/infra/modules"
+MULTICLOUD_POLICIES_DIR = ROOT / "ops/multicloud/policies"
+TERRAFORM_REGO = MULTICLOUD_POLICIES_DIR / "terraform.rego"
+KUBERNETES_REGO = MULTICLOUD_POLICIES_DIR / "kubernetes.rego"
 INFRACOST_USAGE = ROOT / "ops/multicloud/infra/infracost-usage.yml"
 MULTICLOUD_ARCH_DOC = ROOT / "ops/multicloud/docs/ARCHITECTURE.md"
 CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
@@ -1664,6 +1668,277 @@ class InfraManifestTests(unittest.TestCase):
             r"value\s*=\s*module\.routing\.dnssec_enabled\b",
             'output "dnssec_enabled" em environments/routing/main.tf deve referenciar module.routing.dnssec_enabled',
         )
+
+    def test_policy_as_code_rego_rules_and_ci_wiring(self):
+        # 1. Políticas OPA/Rego presentes, sem CRLF e com pacotes distintos
+        for policy_path, expected_pkg in (
+            (TERRAFORM_REGO, "package terraform"),
+            (KUBERNETES_REGO, "package kubernetes"),
+        ):
+            self.assertTrue(
+                policy_path.is_file(),
+                f"Política OPA/Rego ausente: {policy_path.relative_to(ROOT)}",
+            )
+            raw_policy = policy_path.read_bytes()
+            self.assertNotIn(
+                b"\r\n",
+                raw_policy,
+                f"Política OPA/Rego contém CRLF: {policy_path.relative_to(ROOT)}",
+            )
+            policy_text = raw_policy.decode("utf-8")
+            self.assertIn(
+                expected_pkg,
+                policy_text,
+                f"{policy_path.relative_to(ROOT)} deve declarar {expected_pkg}",
+            )
+            self.assertRegex(
+                policy_text,
+                r"\bdeny\s+contains\s+\w+\s+if\s*\{",
+                f"{policy_path.relative_to(ROOT)} deve declarar regras explícitas 'deny contains ... if'",
+            )
+
+        tf_rego = TERRAFORM_REGO.read_text(encoding="utf-8")
+        for required_tf_token in (
+            "object_lock_enabled",
+            "aws_s3_bucket_server_side_encryption_configuration",
+            "aws_s3_bucket_object_lock_configuration",
+            "azurerm_storage_container_immutability_policy",
+            "min_tls_version",
+            "0.0.0.0/0",
+            "aws_security_group",
+            "azurerm_network_security_group",
+            "cost_center",
+            "environment",
+        ):
+            self.assertIn(
+                required_tf_token,
+                tf_rego,
+                f"ops/multicloud/policies/terraform.rego deve validar {required_tf_token}",
+            )
+
+        k8s_rego = KUBERNETES_REGO.read_text(encoding="utf-8")
+        for required_k8s_token in (
+            "runAsNonRoot",
+            "readOnlyRootFilesystem",
+            "allowPrivilegeEscalation",
+            "capabilities",
+            "@sha256:",
+        ):
+            self.assertIn(
+                required_k8s_token,
+                k8s_rego,
+                f"ops/multicloud/policies/kubernetes.rego deve validar {required_k8s_token}",
+            )
+
+        # 2. Wiring fail-closed no workflow multicloud-validate.yml
+        multicloud_wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "conftest test",
+            multicloud_wf,
+            "multicloud-validate.yml deve executar 'conftest test' em modo fail-closed",
+        )
+        self.assertIn(
+            "ops/multicloud/policies",
+            multicloud_wf,
+            "multicloud-validate.yml deve apontar para ops/multicloud/policies",
+        )
+        self.assertIn(
+            "--namespace terraform",
+            multicloud_wf,
+            "multicloud-validate.yml deve validar módulos/ambientes Terraform com --namespace terraform",
+        )
+        self.assertIn(
+            "--namespace kubernetes",
+            multicloud_wf,
+            "multicloud-validate.yml deve validar templates Helm renderizados com --namespace kubernetes",
+        )
+        self.assertIn(
+            "sha256sum -c",
+            multicloud_wf,
+            "multicloud-validate.yml deve verificar o digest SHA-256 da instalação do Conftest",
+        )
+        for line in multicloud_wf.splitlines():
+            if "conftest test" in line:
+                self.assertNotIn(
+                    "|| true",
+                    line,
+                    "Execução de 'conftest test' no CI não pode mascarar falhas com '|| true'",
+                )
+
+        # 3. Execução real de conftest test quando o binário estiver disponível localmente
+        conftest_bin = shutil.which("conftest")
+        if not conftest_bin:
+            return
+
+        tf_targets = sorted(
+            [
+                str(p)
+                for p in (
+                    *INFRA_MODULES_DIR.glob("*/main.tf"),
+                    *INFRA_ENVIRONMENTS_DIR.glob("*/main.tf"),
+                )
+            ]
+        )
+        self.assertGreater(
+            len(tf_targets), 0, "Nenhum arquivo main.tf encontrado em ops/multicloud/infra"
+        )
+        tf_res = subprocess.run(
+            [
+                conftest_bin,
+                "test",
+                "-p",
+                str(MULTICLOUD_POLICIES_DIR),
+                "--namespace",
+                "terraform",
+                *tf_targets,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            tf_res.returncode,
+            0,
+            f"conftest test (terraform) falhou nos módulos válidos:\n{tf_res.stdout}\n{tf_res.stderr}",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            # Caso positivo Kubernetes (Deployment conforme)
+            valid_k8s = tmp_path / "valid-deployment.yaml"
+            valid_k8s.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: apps/v1",
+                        "kind: Deployment",
+                        "metadata:",
+                        "  name: arkhe-ask",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            k8s_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_k8s),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                k8s_ok.returncode,
+                0,
+                f"conftest test (kubernetes) rejeitou Deployment conforme:\n{k8s_ok.stdout}\n{k8s_ok.stderr}",
+            )
+
+            # Caso negativo Terraform: ingress 0.0.0.0/0, S3 sem WORM/SSE e sem tags FinOps
+            bad_tf = tmp_path / "bad.tf"
+            bad_tf.write_text(
+                "\n".join(
+                    [
+                        'resource "aws_s3_bucket" "insecure" {',
+                        '  bucket = "arkhe-insecure"',
+                        "}",
+                        'resource "aws_security_group" "data_plane" {',
+                        '  name = "bad-data-sg"',
+                        "  ingress {",
+                        "    from_port   = 5432",
+                        "    to_port     = 5432",
+                        '    protocol    = "tcp"',
+                        '    cidr_blocks = ["0.0.0.0/0"]',
+                        "  }",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            tf_bad = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "terraform",
+                    str(bad_tf),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                tf_bad.returncode,
+                0,
+                "conftest test (terraform) deve rejeitar S3 sem WORM/criptografia/tags e ingress 0.0.0.0/0",
+            )
+
+            # Caso negativo Kubernetes: sem runAsNonRoot, sem readOnlyRootFilesystem e imagem sem @sha256:
+            bad_k8s = tmp_path / "bad-deployment.yaml"
+            bad_k8s.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: apps/v1",
+                        "kind: Deployment",
+                        "metadata:",
+                        "  name: arkhe-insecure",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask:latest",
+                        "          securityContext:",
+                        "            readOnlyRootFilesystem: false",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            k8s_bad = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_k8s),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                k8s_bad.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Deployment sem runAsNonRoot, readOnlyRootFilesystem ou digest @sha256:",
+            )
 
 
 if __name__ == "__main__":
