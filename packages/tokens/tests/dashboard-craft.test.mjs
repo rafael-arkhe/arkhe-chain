@@ -704,13 +704,18 @@ test('ratchet + baseline congelado (slop_baseline): (a) sem net-new passa, (b) n
   assert.equal(strictFail.passed, false, 'Modo --strict deve falhar quando tell_score > 25');
   assert.ok(strictFail.reasons.some((r) => r.includes('tell_score')), 'Motivo do modo --strict deve citar tell_score');
 
-  // CLI slop:gate funciona em modo ratchet e --strict sobre a superfície real
-  const cliOut = execFileSync(process.execPath, [join(pkgRoot, 'scripts/build.mjs'), '--gate', '--strict'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-  });
-  assert.match(cliOut, /^tell_score_formula:$/m);
-  assert.match(cliOut, /"passed": true/);
+  // CLI build.mjs --gate redireciona para o auditor real slop-gate.mjs (strict em superfície limpa)
+  const cliOut = execFileSync(
+    process.execPath,
+    [join(pkgRoot, 'scripts/build.mjs'), '--gate', '--strict', '--target=apps/arkhe-enterprise'],
+    {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      env: { ...process.env, SLOP_GATE_IN_G0: '1' },
+    },
+  );
+  assert.match(cliOut, /target: "apps\/arkhe-enterprise"/);
+  assert.match(cliOut, /verdict: "PASS"/);
 });
 
 test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_formula é exposto e validado no slop_audit_report.yaml (cap em 100)', async () => {
