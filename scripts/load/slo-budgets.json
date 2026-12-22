@@ -138,7 +138,8 @@
     "smoke": {
       "vus": 1,
       "duration": "10s",
-      "sleep_s": 0.2
+      "sleep_s": 0.2,
+      "fail_on_missing_auth": false
     },
     "load": {
       "stages": [
@@ -146,7 +147,8 @@
         { "duration": "1m", "target": 10 },
         { "duration": "15s", "target": 0 }
       ],
-      "sleep_s": 0.2
+      "sleep_s": 0.2,
+      "fail_on_missing_auth": true
     },
     "stress": {
       "stages": [
@@ -154,7 +156,8 @@
         { "duration": "1m", "target": 50 },
         { "duration": "30s", "target": 0 }
       ],
-      "sleep_s": 0.1
+      "sleep_s": 0.1,
+      "fail_on_missing_auth": true
     }
   }
 }
