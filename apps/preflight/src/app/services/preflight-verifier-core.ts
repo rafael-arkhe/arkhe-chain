@@ -25,6 +25,11 @@ import {
   sha256Sync
 } from './crypto-utils';
 import {tPreflight} from './preflight-i18n';
+import {
+  parseSolanaRpcJsonResponse,
+  sanitizeErrorSummary,
+  SolanaProxyError
+} from './solana-rpc-response';
 
 export const SCHEMA_VERSION = '1.1';
 export const MMR_VERSION = 'aegis-mmr-inclusion-v1';
@@ -954,16 +959,21 @@ export async function fetchSolanaTx(rpcUrl: string, signature: string): Promise<
     ]
   };
 
-  const parseRpcResponse = async (res: Response): Promise<SolanaTxResult | null> => {
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+  const unwrapTxResponse = async (res: Response): Promise<SolanaTxResult | null> => {
+    const json = await parseSolanaRpcJsonResponse<SolanaTxResult | null>(res);
+    if (json.error) {
+      const msg = typeof json.error === 'string'
+        ? sanitizeErrorSummary(json.error)
+        : sanitizeErrorSummary(json.error.message || JSON.stringify(json.error));
+      throw new SolanaProxyError(`Erro RPC Solana: ${msg}`, {
+        code: 'RPC_ERROR',
+        status: res.status,
+        statusText: res.statusText,
+        contentType: res.headers?.get('content-type') ?? null,
+        summary: msg
+      });
     }
-    const json = (await res.json()) as { result?: SolanaTxResult | null; error?: { message?: string } | string };
-    if (json?.error) {
-      const msg = typeof json.error === 'string' ? json.error : json.error.message || JSON.stringify(json.error);
-      throw new Error(`Erro RPC Solana: ${msg}`);
-    }
-    return json?.result ?? null;
+    return json.result ?? null;
   };
 
   try {
@@ -972,7 +982,7 @@ export async function fetchSolanaTx(rpcUrl: string, signature: string): Promise<
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
     });
-    return await parseRpcResponse(res);
+    return await unwrapTxResponse(res);
   } catch (directError: unknown) {
     const hasHttpOrigin =
       typeof window !== 'undefined' ||
@@ -988,7 +998,7 @@ export async function fetchSolanaTx(rpcUrl: string, signature: string): Promise<
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({rpcUrl, body: payload})
     });
-    return await parseRpcResponse(proxyRes);
+    return await unwrapTxResponse(proxyRes);
   }
 }
 
@@ -1370,7 +1380,7 @@ export async function runPreflightVerificationCore(
         id: 'I5',
         name: 'getTransaction',
         result: 'FAIL',
-        detail: String(err),
+        detail: err instanceof Error ? err.message : String(err),
         severity: 'external',
         category: 'solana'
       });

@@ -832,6 +832,109 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
                 f"terraform validate falhou:\n{val_res.stdout}\n{val_res.stderr}",
             )
 
+    def test_staging_overlays_enable_cilium_mtls_and_l7(self) -> None:
+        helm = shutil.which("helm")
+        for cloud in ("aws", "azure"):
+            overlay_path = CHART / f"values-{cloud}-staging.yaml"
+            with self.subTest(overlay=overlay_path.name):
+                self.assertTrue(overlay_path.is_file(), f"Overlay ausente: {overlay_path}")
+                raw = overlay_path.read_bytes()
+                self.assertNotIn(b"\r\n", raw, f"{overlay_path.name} não deve conter CRLF")
+
+                overlay = yaml.safe_load(raw.decode("utf-8"))
+                sm = overlay.get("serviceMesh")
+                self.assertIsInstance(
+                    sm,
+                    dict,
+                    f"{overlay_path.name} deve declarar bloco serviceMesh em paridade com produção.",
+                )
+                self.assertIs(
+                    sm.get("enabled"),
+                    True,
+                    f"{overlay_path.name} deve ativar serviceMesh.enabled: true.",
+                )
+                self.assertEqual(
+                    sm.get("provider"),
+                    "cilium",
+                    f"{overlay_path.name} deve definir serviceMesh.provider: cilium.",
+                )
+                self.assertEqual(
+                    sm.get("mtlsMode"),
+                    "STRICT",
+                    f"{overlay_path.name} deve exigir serviceMesh.mtlsMode: STRICT.",
+                )
+                principals = sm.get("allowedPrincipals")
+                self.assertIsInstance(
+                    principals,
+                    list,
+                    f"{overlay_path.name} deve declarar serviceMesh.allowedPrincipals como lista.",
+                )
+                self.assertGreaterEqual(
+                    len(principals),
+                    1,
+                    f"{overlay_path.name} deve declarar ao menos 1 principal SPIFFE concreto.",
+                )
+                for principal in principals:
+                    self.assertTrue(
+                        isinstance(principal, str) and SPIFFE_PRINCIPAL_RE.match(principal),
+                        f"{overlay_path.name} contém principal SPIFFE inválido em serviceMesh.allowedPrincipals: {principal!r}",
+                    )
+
+                cilium = overlay.get("ciliumL7")
+                self.assertIsInstance(
+                    cilium,
+                    dict,
+                    f"{overlay_path.name} deve declarar bloco ciliumL7 em paridade com produção.",
+                )
+                self.assertIs(
+                    cilium.get("enabled"),
+                    True,
+                    f"{overlay_path.name} deve ativar ciliumL7.enabled: true.",
+                )
+
+                if helm:
+                    tpl_res = subprocess.run(
+                        [
+                            helm,
+                            "template",
+                            "arkhe-ask",
+                            str(CHART),
+                            "-f",
+                            str(overlay_path),
+                            "--set",
+                            "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+                            "--set",
+                            f"image.digest={DUMMY_DIGEST}",
+                            "--set",
+                            "configSecret=arkhe-runtime",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(tpl_res.returncode, 0, tpl_res.stderr)
+                    docs = [d for d in yaml.safe_load_all(tpl_res.stdout) if isinstance(d, dict)]
+                    cilium_docs = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy"]
+                    mesh_cnps = [
+                        d
+                        for d in cilium_docs
+                        if d.get("metadata", {})
+                        .get("labels", {})
+                        .get("security.arkhe.io/mesh-provider")
+                        == "cilium"
+                    ]
+                    l7_cnps = [d for d in cilium_docs if d not in mesh_cnps]
+                    self.assertEqual(len(mesh_cnps), 1)
+                    self.assertEqual(
+                        mesh_cnps[0]["metadata"]["labels"].get("security.arkhe.io/mtls-mode"),
+                        "strict",
+                    )
+                    self.assertEqual(
+                        mesh_cnps[0]["spec"]["ingress"][0]["authentication"]["mode"],
+                        "required",
+                    )
+                    self.assertEqual(len(l7_cnps), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

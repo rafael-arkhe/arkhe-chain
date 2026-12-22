@@ -28,8 +28,9 @@ test("buildOfflineCsp gera CSP offline estrita com font-src 'self' e reproduz Pr
   assert.deepEqual(defaultDirectives.get("object-src"), ["'none'"]);
   assert.deepEqual(defaultDirectives.get("base-uri"), ["'none'"]);
 
+  const sampleNonce = "0123456789abcdef0123456789abcdef";
   const preflightCsp = buildOfflineCsp({
-    allowInlineScript: true,
+    scriptNonce: sampleNonce,
     allowInlineStyle: true,
     allowLocalhostConnect: true,
   });
@@ -37,7 +38,7 @@ test("buildOfflineCsp gera CSP offline estrita com font-src 'self' e reproduz Pr
     preflightCsp,
     [
       "default-src 'self'",
-      "script-src 'self' 'unsafe-inline'",
+      `script-src 'self' 'nonce-${sampleNonce}'`,
       "script-src-attr 'none'",
       "style-src 'self' 'unsafe-inline'",
       "font-src 'self'",
@@ -50,6 +51,11 @@ test("buildOfflineCsp gera CSP offline estrita com font-src 'self' e reproduz Pr
       "object-src 'none'",
       "form-action 'self'",
     ].join("; "),
+  );
+
+  assert.throws(
+    () => buildOfflineCsp({ scriptNonce: "nonce-invalido" }),
+    /scriptNonce/,
   );
 });
 

@@ -252,3 +252,87 @@ export async function readGovSigningPem(file: GovPemFileInput): Promise<string> 
   }
   return file.text();
 }
+
+export type GovEvidenceEventLike = {
+  seq: number;
+  hash: string;
+  event: {
+    at: string;
+    action: string;
+    actor: string;
+    caseId?: string | null;
+    status?: string;
+  };
+};
+
+export type GovEvidenceFilterState = {
+  q: string;
+  action: string;
+};
+
+export const GOV_EVIDENCE_ACTION_LABELS: Readonly<Record<string, string>> = {
+  created: 'Proposta registrada',
+  submit: 'Enviada para revisão',
+  approve: 'Autorização assinada',
+  execute: 'Execução local concluída',
+  reject: 'Proposta rejeitada',
+  'policy-updated': 'Política atualizada',
+  'emergency-stop': 'Parada atualizada',
+  'authorization-invalidated': 'Autorização invalidada por política',
+  resubmit: 'Nova revisão solicitada',
+  'pilot-updated': 'Plano de piloto atualizado',
+};
+
+export function filterGovEvidenceEvents<T extends GovEvidenceEventLike>(
+  events: readonly T[],
+  filter?: Partial<GovEvidenceFilterState>,
+): T[] {
+  const query = typeof filter?.q === 'string' ? filter.q.trim().toLowerCase() : '';
+  const rawAction = typeof filter?.action === 'string' ? filter.action.trim() : DEFAULT_GOVTECH_FILTER_ALL;
+  const action = rawAction.length > 0 ? rawAction : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return events.filter(item => {
+    if (action !== DEFAULT_GOVTECH_FILTER_ALL && item.event.action !== action) {
+      return false;
+    }
+    if (!query) return true;
+    const haystack = [
+      item.event.actor,
+      item.event.action,
+      item.hash,
+      item.event.caseId ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+const CSV_FORMULA_PREFIX_RE = /^(?:[\t\r]|[\s\t\r]*[=+\-@])/;
+
+function sanitizeGovCsvCell(value: unknown): string {
+  const raw = value == null ? '' : String(value);
+  const safe = CSV_FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replaceAll('"', '""')}"`;
+  }
+  return safe;
+}
+
+export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): string {
+  const header = ['seq', 'at', 'action', 'actor', 'caseId', 'status', 'hash'].join(',');
+  const rows = events.map(item =>
+    [
+      item.seq,
+      item.event.at,
+      item.event.action,
+      item.event.actor,
+      item.event.caseId ?? '',
+      item.event.status ?? '',
+      item.hash,
+    ]
+      .map(sanitizeGovCsvCell)
+      .join(','),
+  );
+  return [header, ...rows].join('\n');
+}

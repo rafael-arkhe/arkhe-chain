@@ -1,13 +1,13 @@
 
 :root {
-  /* Alinhado à paleta contratada de @arkhe/tokens (dark-first) */
+  /* Alinhado à paleta contratada de @arkhe/tokens (dark-first, WCAG 2.2 SC 1.4.11 >= 3:1) */
   --bg: #09090b;
   --bg-card: #131b2e;
   --bg-deep: #09090b;
   --bg-header-start: #131b2e;
   --bg-header-end: #18181b;
   --border: #27272a;
-  --border-hi: #3f465c;
+  --border-hi: #71717a;
   --text: #fafafa;
   --text-dim: #bec6e0;
   --text-faint: #94a3b8;
@@ -25,7 +25,7 @@
   --surface-header-ctrl: #232c42;
   --surface-header-ctrl-hover: #2f3954;
   --fg-header-ctrl: #67e8f9;
-  --border-header-ctrl: #3f465c;
+  --border-header-ctrl: #71717a;
   --surface-header-ctrl-active: #162442;
   --fg-header-ctrl-active: #67e8f9;
   --border-header-ctrl-active: #22d3ee;
@@ -34,7 +34,7 @@
   --surface-btn: #232c42;
   --surface-btn-hover: #2f3954;
   --fg-btn: #67e8f9;
-  --border-btn: #3f465c;
+  --border-btn: #8898ae;
   --surface-btn-success: #0d2b28;
   --surface-btn-success-hover: #003824;
   --fg-btn-success: #4edea3;
@@ -42,11 +42,11 @@
   --surface-btn-danger: #2c1419;
   --surface-btn-danger-hover: #2c1419;
   --fg-btn-danger: #fda4af;
-  --border-btn-danger: #9f1239;
+  --border-btn-danger: #fb7185;
   --surface-btn-evidence: #162442;
   --surface-btn-evidence-hover: #232c42;
   --fg-btn-evidence: #67e8f9;
-  --border-btn-evidence: #2e4a80;
+  --border-btn-evidence: #0e7490;
 
   /* Semantic kbd hints */
   --surface-kbd: #09090b;
