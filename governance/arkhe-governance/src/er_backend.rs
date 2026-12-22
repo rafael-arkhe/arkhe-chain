@@ -37,6 +37,36 @@ impl ComparisonVector {
     }
 }
 
+/// Typed error returned by entity-resolution backend operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErBackendError {
+    /// Failed to acquire the backend connection lock (e.g. poisoned mutex).
+    LockPoisoned(String),
+    /// Underlying storage or query engine error.
+    Storage(String),
+    /// Invalid row data or index conversion failure.
+    InvalidData(String),
+}
+
+impl std::fmt::Display for ErBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LockPoisoned(msg) => write!(f, "backend lock poisoned: {msg}"),
+            Self::Storage(msg) => write!(f, "backend storage error: {msg}"),
+            Self::InvalidData(msg) => write!(f, "backend invalid data: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ErBackendError {}
+
+#[cfg(feature = "duckdb-backend")]
+impl From<duckdb::Error> for ErBackendError {
+    fn from(err: duckdb::Error) -> Self {
+        Self::Storage(err.to_string())
+    }
+}
+
 pub trait ErBackend: Send + Sync {
     /// Unknown by default: audit resolution fails closed unless a backend
     /// explicitly declares its supported blocking/comparison semantics.
@@ -44,7 +74,10 @@ pub trait ErBackend: Send + Sync {
         None
     }
     /// Blocking: valid, unique index pairs. Output is quadratic within a block.
-    fn candidate_pairs(&self, invariants: &[Invariant]) -> Vec<(usize, usize)>;
+    fn candidate_pairs(
+        &self,
+        invariants: &[Invariant],
+    ) -> Result<Vec<(usize, usize)>, ErBackendError>;
 
     /// Comparison: per-attribute agreement for a pair.
     fn comparison_vector(&self, a: &Invariant, b: &Invariant) -> ComparisonVector;
@@ -58,7 +91,10 @@ impl ErBackend for InMemoryBackend {
     fn comparison_version(&self) -> Option<crate::resolution_binding::ComparisonVersion> {
         Some(crate::resolution_binding::ComparisonVersion::AsciiExactV1)
     }
-    fn candidate_pairs(&self, invariants: &[Invariant]) -> Vec<(usize, usize)> {
+    fn candidate_pairs(
+        &self,
+        invariants: &[Invariant],
+    ) -> Result<Vec<(usize, usize)>, ErBackendError> {
         let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, inv) in invariants.iter().enumerate() {
             groups
@@ -75,7 +111,7 @@ impl ErBackend for InMemoryBackend {
             }
         }
         pairs.sort_unstable();
-        pairs
+        Ok(pairs)
     }
 
     fn comparison_vector(&self, a: &Invariant, b: &Invariant) -> ComparisonVector {
@@ -95,10 +131,17 @@ pub struct DuckDbBackend {
 
 #[cfg(feature = "duckdb-backend")]
 impl DuckDbBackend {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, ErBackendError> {
         let conn = duckdb::Connection::open_in_memory().expect("in-memory DuckDB");
         conn.execute_batch("CREATE TABLE invariants (idx INTEGER, action TEXT);")
             .expect("create table");
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+        })
+    }
+
+    /// Construct a backend from an existing DuckDB connection (e.g. for custom setup or error tests).
+    pub fn from_connection(conn: duckdb::Connection) -> Self {
         Self {
             conn: std::sync::Mutex::new(conn),
         }
@@ -110,7 +153,10 @@ impl ErBackend for DuckDbBackend {
     fn comparison_version(&self) -> Option<crate::resolution_binding::ComparisonVersion> {
         InMemoryBackend.comparison_version()
     }
-    fn candidate_pairs(&self, invariants: &[Invariant]) -> Vec<(usize, usize)> {
+    fn candidate_pairs(
+        &self,
+        invariants: &[Invariant],
+    ) -> Result<Vec<(usize, usize)>, ErBackendError> {
         let conn = self.conn.lock().expect("DuckDB lock poisoned");
         conn.execute_batch("DELETE FROM invariants;")
             .expect("clear table");
@@ -137,17 +183,10 @@ impl ErBackend for DuckDbBackend {
                 ))
             })
             .expect("query");
-        rows.map(|r| r.expect("row")).collect()
+        Ok(rows.map(|r| r.expect("row")).collect())
     }
 
     fn comparison_vector(&self, a: &Invariant, b: &Invariant) -> ComparisonVector {
         InMemoryBackend.comparison_vector(a, b)
-    }
-}
-
-#[cfg(feature = "duckdb-backend")]
-impl Default for DuckDbBackend {
-    fn default() -> Self {
-        Self::new()
     }
 }

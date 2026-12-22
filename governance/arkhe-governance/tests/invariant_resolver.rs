@@ -248,7 +248,7 @@ fn cold_start_does_not_score_even_at_zero_thresholds() {
 
 #[test]
 fn cold_start_and_conflict_never_invoke_comparisons() {
-    use arkhe_governance::er_backend::{ComparisonVector, ErBackend};
+    use arkhe_governance::er_backend::{ComparisonVector, ErBackend, ErBackendError};
     struct NoScoring;
     impl ErBackend for NoScoring {
         fn comparison_version(
@@ -256,9 +256,12 @@ fn cold_start_and_conflict_never_invoke_comparisons() {
         ) -> Option<arkhe_governance::resolution_binding::ComparisonVersion> {
             InMemoryBackend.comparison_version()
         }
-        fn candidate_pairs(&self, corpus: &[Invariant]) -> Vec<(usize, usize)> {
+        fn candidate_pairs(
+            &self,
+            corpus: &[Invariant],
+        ) -> Result<Vec<(usize, usize)>, ErBackendError> {
             assert_eq!(corpus.len(), 1);
-            Vec::new()
+            Ok(Vec::new())
         }
         fn comparison_vector(&self, _: &Invariant, _: &Invariant) -> ComparisonVector {
             panic!("comparison/scoring must not run without training evidence")
@@ -295,7 +298,7 @@ fn cold_start_and_conflict_never_invoke_comparisons() {
 
 #[test]
 fn candidate_and_other_actions_never_enter_training() {
-    use arkhe_governance::er_backend::{ComparisonVector, ErBackend};
+    use arkhe_governance::er_backend::{ComparisonVector, ErBackend, ErBackendError};
     struct Guard;
     impl ErBackend for Guard {
         fn comparison_version(
@@ -303,7 +306,10 @@ fn candidate_and_other_actions_never_enter_training() {
         ) -> Option<arkhe_governance::resolution_binding::ComparisonVersion> {
             InMemoryBackend.comparison_version()
         }
-        fn candidate_pairs(&self, corpus: &[Invariant]) -> Vec<(usize, usize)> {
+        fn candidate_pairs(
+            &self,
+            corpus: &[Invariant],
+        ) -> Result<Vec<(usize, usize)>, ErBackendError> {
             assert_eq!(corpus.len(), 2);
             assert!(corpus.iter().all(|v| v.id != id(1) && v.action == "pay"));
             InMemoryBackend.candidate_pairs(corpus)
@@ -329,7 +335,7 @@ fn candidate_and_other_actions_never_enter_training() {
 
 #[test]
 fn blocking_cache_survives_reorder_and_invalidates_on_membership_change() {
-    use arkhe_governance::er_backend::{ComparisonVector, ErBackend};
+    use arkhe_governance::er_backend::{ComparisonVector, ErBackend, ErBackendError};
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Counting(Arc<AtomicUsize>);
     impl ErBackend for Counting {
@@ -338,7 +344,10 @@ fn blocking_cache_survives_reorder_and_invalidates_on_membership_change() {
         ) -> Option<arkhe_governance::resolution_binding::ComparisonVersion> {
             InMemoryBackend.comparison_version()
         }
-        fn candidate_pairs(&self, corpus: &[Invariant]) -> Vec<(usize, usize)> {
+        fn candidate_pairs(
+            &self,
+            corpus: &[Invariant],
+        ) -> Result<Vec<(usize, usize)>, ErBackendError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             InMemoryBackend.candidate_pairs(corpus)
         }
@@ -454,15 +463,15 @@ fn no_cross_action_matches_even_for_homogeneous_corpus() {
 #[test]
 fn duckdb_backend_parity_and_concurrent_use() {
     use arkhe_governance::er_backend::{DuckDbBackend, ErBackend};
-    let backend = Arc::new(DuckDbBackend::new());
+    let backend = Arc::new(DuckDbBackend::new().expect("init DuckDB backend"));
     let mut corpus = evidence_corpus(5);
     corpus.push(inv(20, "PAY", "amount>1000", Modality::Obligatory, 5));
     corpus.push(inv(21, "refund", "c", Modality::Optional, 5));
-    let expected = InMemoryBackend.candidate_pairs(&corpus);
+    let expected = InMemoryBackend.candidate_pairs(&corpus).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| {
-                assert_eq!(backend.candidate_pairs(&corpus), expected);
+                assert_eq!(backend.candidate_pairs(&corpus).unwrap(), expected);
             });
         }
     });
@@ -472,15 +481,97 @@ fn duckdb_backend_parity_and_concurrent_use() {
             InMemoryBackend.comparison_vector(&corpus[i], &corpus[j])
         );
     }
-    assert!(backend.candidate_pairs(&[]).is_empty());
+    assert!(backend.candidate_pairs(&[]).unwrap().is_empty());
     let log = Arc::new(MockResolutionLog::new());
     let candidate = inv(1, "pay", "amount>1000", Modality::Obligatory, 5);
     let expected = resolver_with(log).resolve(&candidate, &corpus).unwrap();
     let resolver = InvariantResolver::new(
-        Box::new(DuckDbBackend::new()),
+        Box::new(DuckDbBackend::new().expect("init DuckDB backend")),
         Box::new(MockResolutionLog::new()),
     );
     assert_eq!(resolver.resolve(&candidate, &corpus).unwrap(), expected);
+}
+
+#[cfg(feature = "duckdb-backend")]
+#[test]
+fn test_duckdb_backend_appender_parity_and_error_handling() {
+    use arkhe_governance::er_backend::{DuckDbBackend, ErBackend, ErBackendError};
+    use arkhe_governance::invariant_resolver::ResolverError;
+
+    // 1. Parity on a multi-action, mixed-case batch corpus and empty corpus.
+    let backend = DuckDbBackend::new().expect("DuckDbBackend::new should succeed");
+    let mut corpus = Vec::new();
+    let actions = ["pay", "PAY", "Pay", "refund", "REFUND", "audit", "mint"];
+    for i in 0u8..42 {
+        let action = actions[(i as usize) % actions.len()];
+        let cond = if i % 2 == 0 {
+            "amount>1000"
+        } else {
+            "kyc=true"
+        };
+        corpus.push(inv(i + 1, action, cond, Modality::Obligatory, 5));
+    }
+
+    let expected = InMemoryBackend.candidate_pairs(&corpus).unwrap();
+    let actual = backend
+        .candidate_pairs(&corpus)
+        .expect("bulk appender candidate_pairs should succeed");
+    assert_eq!(actual, expected);
+    assert!(
+        !actual.is_empty(),
+        "parity corpus must produce non-empty candidate pairs"
+    );
+
+    // Calling again on the same backend must cleanly replace prior table rows.
+    let subset = &corpus[..7];
+    assert_eq!(
+        backend.candidate_pairs(subset).unwrap(),
+        InMemoryBackend.candidate_pairs(subset).unwrap()
+    );
+    assert!(backend.candidate_pairs(&[]).unwrap().is_empty());
+
+    // 2. Controlled Err(...) without panic when the backing table is missing.
+    let missing_table_conn = duckdb::Connection::open_in_memory().unwrap();
+    let missing_table_backend = DuckDbBackend::from_connection(missing_table_conn);
+    let err = missing_table_backend
+        .candidate_pairs(&corpus)
+        .expect_err("missing invariants table must return Err instead of panicking");
+    assert!(
+        matches!(err, ErBackendError::Storage(_)),
+        "expected ErBackendError::Storage, got {err:?}"
+    );
+
+    // 3. Controlled Err(...) without panic when Appender hits a schema mismatch.
+    let mismatch_conn = duckdb::Connection::open_in_memory().unwrap();
+    mismatch_conn
+        .execute_batch("CREATE TABLE invariants (idx BIGINT, action TEXT, extra INTEGER NOT NULL);")
+        .unwrap();
+    let mismatch_backend = DuckDbBackend::from_connection(mismatch_conn);
+    let appender_err = mismatch_backend
+        .candidate_pairs(&corpus)
+        .expect_err("schema mismatch during Appender load must return Err instead of panicking");
+    assert!(
+        matches!(appender_err, ErBackendError::Storage(_)),
+        "expected ErBackendError::Storage, got {appender_err:?}"
+    );
+
+    // 4. InvariantResolver propagates backend failure as ResolverError::BackendFailure.
+    let broken_conn = duckdb::Connection::open_in_memory().unwrap();
+    let resolver = InvariantResolver::new(
+        Box::new(DuckDbBackend::from_connection(broken_conn)),
+        Box::new(MockResolutionLog::new()),
+    );
+    let candidate = inv(200, "pay", "amount>1000", Modality::Obligatory, 5);
+    let resolve_err = resolver
+        .resolve(&candidate, &evidence_corpus(5))
+        .expect_err("resolver must propagate backend storage failure");
+    assert!(
+        matches!(
+            resolve_err,
+            ResolverError::BackendFailure(ErBackendError::Storage(_))
+        ),
+        "expected ResolverError::BackendFailure(Storage), got {resolve_err:?}"
+    );
 }
 
 #[test]
