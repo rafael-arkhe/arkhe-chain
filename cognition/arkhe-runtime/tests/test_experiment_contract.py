@@ -2176,3 +2176,71 @@ def test_mup_and_isoflop_contracts_separate_numeric_tolerance_from_exact_digest(
             iso_tampered, numeric_tolerance=CROSS_CPU_STRICT_1ULP_POLICY
         )
     assert exc_iso_digest.value.reason == "isoflop_empirical_report_digest_mismatch"
+
+
+def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> None:
+    """Valida invariantes fail-closed de FineTuningDatasetManifestF1 e FineTuningAdapterArtifact."""
+    from arkhe_runtime.experiment_contract import (
+        FineTuningAdapterArtifact,
+        FineTuningDatasetManifestF1,
+        FineTuningMethod,
+    )
+
+    valid_filter = ContaminationFilterSpec(
+        eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+        ngram_size=5,
+        blocked_ngrams_index_sha256="1" * 64,
+        max_overlap_ratio=0.0,
+    )
+    valid_manifest = FineTuningDatasetManifestF1(
+        dataset_id="arkhe-ft-f1-unit-v1",
+        method=FineTuningMethod.QLORA,
+        dataset_sha256="a" * 64,
+        tokenizer_digest="b" * 64,
+        sample_count=16,
+        contamination_filter=valid_filter,
+        eval_contamination_rate_pct=0.0,
+        contaminated_eval_items=0,
+        eval_suites_checked=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+    )
+    digest = valid_manifest.canonical_digest()
+    assert len(digest) == 64
+
+    # Contaminação > 0% falha fechado
+    with pytest.raises(ExperimentContractError) as exc_contam:
+        replace(valid_manifest, eval_contamination_rate_pct=0.01).to_canonical_dict()
+    assert exc_contam.value.reason == "finetuning_eval_contamination_detected"
+
+    # Ausência de cobertura F6 falha fechado
+    with pytest.raises(ExperimentContractError) as exc_suites:
+        replace(valid_manifest, eval_suites_checked=("f2-agi-eval-battery-v1",)).to_canonical_dict()
+    assert exc_suites.value.reason == "missing_required_eval_contamination_suites"
+
+    valid_artifact = FineTuningAdapterArtifact(
+        adapter_id="arkhe-qlora-adapter-unit-v1",
+        method=FineTuningMethod.QLORA,
+        base_model_id="arkhe-base-1b",
+        base_model_digest="c" * 64,
+        tokenizer_digest="b" * 64,
+        f1_dataset_digest=digest,
+        adapter_sha256="d" * 64,
+        lora_rank=8,
+        quantization_bits=4,
+        lora_alpha=16.0,
+        seed=42,
+        backend="numpy_deterministic",
+        train_steps=10,
+        initial_loss=2.1,
+        final_loss=1.2,
+    )
+    assert valid_artifact.adapter_weights_sha256 == "d" * 64
+    assert len(valid_artifact.artifact_digest()) == 64
+
+    # QLoRA com 16-bit ou backend "simulated" falha fechado
+    with pytest.raises(ExperimentContractError) as exc_qbits:
+        replace(valid_artifact, quantization_bits=16).to_canonical_dict()
+    assert exc_qbits.value.reason == "invalid_qlora_quantization_bits"
+
+    with pytest.raises(ExperimentContractError) as exc_sim:
+        replace(valid_artifact, backend="simulated").to_canonical_dict()
+    assert exc_sim.value.reason == "invalid_finetuning_backend"

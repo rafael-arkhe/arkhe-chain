@@ -26,8 +26,14 @@ from typing import Any
 import numpy as np
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
-from arkhe_runtime.experiment_contract import ExperimentManifest
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    ExperimentManifest,
+    FineTuningAdapterArtifact,
+    FineTuningDatasetManifestF1,
+)
 from arkhe_runtime.independent_assurance import (
+    FineTuningPromotionBundle,
     PretrainingPromotionBundle,
     PretrainingPromotionError,
     PretrainingPromotionGate,
@@ -79,6 +85,10 @@ REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH = "shard_report_digest_manifest_mis
 REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH = "mup_evidence_digest_manifest_mismatch"
 REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH = "tokenizer_digest_manifest_mismatch"
 REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH = "tokenizer_digest_bundle_mismatch"
+REASON_BASE_MODEL_DIGEST_MISMATCH = "base_model_digest_mismatch"
+REASON_F1_DATASET_DIGEST_MISMATCH = "f1_dataset_digest_mismatch"
+REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH = "adapter_weights_sha256_mismatch"
+REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED = "finetuning_eval_contamination_detected"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
@@ -909,6 +919,9 @@ class PretrainingModelRegistry:
         self._weights: dict[str, bytes] = {}
         self._promotions: dict[str, ModelPromotionRecord] = {}
         self._active_model_id: str | None = None
+        self._adapter_artifacts: dict[str, FineTuningAdapterArtifact] = {}
+        self._adapter_weights: dict[str, bytes] = {}
+        self._adapter_promotions: dict[str, FineTunedAdapterPromotionRecord] = {}
 
     @property
     def active_model_id(self) -> str | None:
@@ -1256,6 +1269,275 @@ class PretrainingModelRegistry:
             verified=True,
         )
 
+    def promote_finetuned_adapter(
+        self,
+        base_model_id: str,
+        *,
+        adapter_artifact: FineTuningAdapterArtifact,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1,
+        promotion_bundle: FineTuningPromotionBundle,
+        actor_id: str,
+        adapter_bytes: bytes | None = None,
+        gate_kwargs: Mapping[str, Any] | None = None,
+        now: int | None = None,
+    ) -> FineTunedAdapterPromotionRecord:
+        """Promove adaptador SFT/QLoRA/DPO fail-closed vinculado a um modelo base pinado."""
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise ModelRegistryLifecycleError(
+                "actor_id obrigatório para promoção de adaptador no ModelRegistry.",
+                reason="invalid_actor_id",
+            )
+        if is_mutable_model_alias(base_model_id):
+            raise ModelRegistryLifecycleError(
+                f"Alias mutável proibido em promote_finetuned_adapter: {base_model_id!r}.",
+                reason="mutable_alias_forbidden",
+            )
+        clean_base_id = base_model_id.strip()
+        if clean_base_id not in self._pins:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: modelo base '{clean_base_id}' não está pinado; promoção de adaptador bloqueada.",
+                reason="model_not_pinned",
+            )
+
+        pinned_manifest = self._manifests[clean_base_id]
+        pin_record = self._pins[clean_base_id]
+        try:
+            verify_model_artifact_manifest(
+                pinned_manifest,
+                key_registry=self._key_registry,
+                expected_weights_sha256=pin_record.weights_sha256,
+                weights_bytes=self._weights.get(clean_base_id),
+                require_signature=True,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: modelo base pinado falhou na revalidação de assinatura/pesos — {exc}",
+                reason=exc.reason,
+            ) from exc
+
+        if not isinstance(adapter_artifact, FineTuningAdapterArtifact):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: adapter_artifact deve ser instância válida de FineTuningAdapterArtifact.",
+                reason="invalid_finetuning_adapter_artifact",
+            )
+        try:
+            adapter_artifact.to_canonical_dict()
+        except ExperimentContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: adapter_artifact inválido — {exc}",
+                reason=exc.reason,
+            ) from exc
+
+        if is_mutable_model_alias(adapter_artifact.adapter_id):
+            raise ModelRegistryLifecycleError(
+                f"Alias mutável proibido para adapter_id: {adapter_artifact.adapter_id!r}.",
+                reason="mutable_alias_forbidden",
+            )
+
+        if not isinstance(f1_finetune_dataset_manifest, FineTuningDatasetManifestF1):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: f1_finetune_dataset_manifest obrigatório para promoção de adaptador.",
+                reason="invalid_f1_finetune_dataset_manifest",
+            )
+        try:
+            f1_dataset_digest = f1_finetune_dataset_manifest.canonical_digest()
+        except ExperimentContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: f1_finetune_dataset_manifest rejeitado — {exc}",
+                reason=exc.reason,
+            ) from exc
+
+        if not isinstance(promotion_bundle, FineTuningPromotionBundle):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote_finetuned_adapter exige FineTuningPromotionBundle válido.",
+                reason="missing_promotion_bundle",
+            )
+
+        if self._require_weights_bytes_on_pin and adapter_bytes is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote_finetuned_adapter exige adapter_bytes para validar adapter_sha256.",
+                reason="missing_adapter_bytes",
+            )
+        if adapter_bytes is not None:
+            try:
+                actual_adapter_sha = compute_weights_sha256(adapter_bytes)
+            except ModelArtifactManifestError as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09: adapter_bytes inválidos — {exc}",
+                    reason=exc.reason,
+                ) from exc
+            if not hmac.compare_digest(
+                actual_adapter_sha, adapter_artifact.adapter_sha256.strip().lower()
+            ):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: SHA-256 de adapter_bytes diverge de adapter_artifact.adapter_sha256.",
+                    reason=REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH,
+                )
+
+        # Cruzamento fail-closed em tempo constante contra o pin base e manifesto F1
+        pinned_base_digest = _normalize_digest_hex(pin_record.weights_sha256)
+        pinned_tokenizer_digest = _normalize_digest_hex(pinned_manifest.tokenizer_digest)
+        art_base_digest = _normalize_digest_hex(adapter_artifact.base_model_digest)
+        bundle_base_digest = _normalize_digest_hex(promotion_bundle.base_model_digest)
+        art_tok_digest = _normalize_digest_hex(adapter_artifact.tokenizer_digest)
+        f1_tok_digest = _normalize_digest_hex(f1_finetune_dataset_manifest.tokenizer_digest)
+        bundle_tok_digest = _normalize_digest_hex(promotion_bundle.tokenizer_digest)
+        art_f1_digest = _normalize_digest_hex(adapter_artifact.f1_dataset_digest)
+        bundle_f1_digest = _normalize_digest_hex(promotion_bundle.f1_dataset_digest)
+        art_adapter_sha = _normalize_digest_hex(adapter_artifact.adapter_sha256)
+        bundle_adapter_sha = _normalize_digest_hex(promotion_bundle.adapter_sha256)
+
+        mismatch_reasons: list[str] = []
+        if (
+            pinned_base_digest is None
+            or art_base_digest is None
+            or bundle_base_digest is None
+            or not hmac.compare_digest(art_base_digest, pinned_base_digest)
+            or not hmac.compare_digest(bundle_base_digest, pinned_base_digest)
+        ):
+            mismatch_reasons.append(REASON_BASE_MODEL_DIGEST_MISMATCH)
+
+        if (
+            pinned_tokenizer_digest is None
+            or art_tok_digest is None
+            or f1_tok_digest is None
+            or bundle_tok_digest is None
+            or not hmac.compare_digest(art_tok_digest, pinned_tokenizer_digest)
+            or not hmac.compare_digest(f1_tok_digest, pinned_tokenizer_digest)
+            or not hmac.compare_digest(bundle_tok_digest, pinned_tokenizer_digest)
+        ):
+            mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
+
+        if (
+            art_f1_digest is None
+            or bundle_f1_digest is None
+            or not hmac.compare_digest(art_f1_digest, f1_dataset_digest)
+            or not hmac.compare_digest(bundle_f1_digest, f1_dataset_digest)
+        ):
+            mismatch_reasons.append(REASON_F1_DATASET_DIGEST_MISMATCH)
+
+        if (
+            art_adapter_sha is None
+            or bundle_adapter_sha is None
+            or not hmac.compare_digest(bundle_adapter_sha, art_adapter_sha)
+        ):
+            mismatch_reasons.append(REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH)
+
+        if mismatch_reasons:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: divergência de digests de fine-tuning contra o pin base/F1: "
+                f"{', '.join(mismatch_reasons)}.",
+                reason=mismatch_reasons[0],
+                reasons=tuple(mismatch_reasons),
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        effective_now = int(time.time()) if now is None else int(now)
+        extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
+        for reserved in (
+            "expected_base_model_digest",
+            "expected_tokenizer_digest",
+            "expected_adapter_sha256",
+            "f1_finetune_dataset_manifest",
+            "adapter_artifact",
+            "now",
+        ):
+            extra_kwargs.pop(reserved, None)
+
+        try:
+            decision = self._promotion_gate.assert_finetuning_eligible(
+                promotion_bundle,
+                expected_base_model_digest=pin_record.weights_sha256,
+                expected_tokenizer_digest=pinned_manifest.tokenizer_digest,
+                expected_adapter_sha256=adapter_artifact.adapter_sha256,
+                f1_finetune_dataset_manifest=f1_finetune_dataset_manifest,
+                adapter_artifact=adapter_artifact,
+                now=effective_now,
+                **extra_kwargs,
+            )
+        except PretrainingPromotionError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promoção de adaptador bloqueada pelo PretrainingPromotionGate — {exc}",
+                reason=exc.reason,
+                reasons=exc.reasons,
+            ) from exc
+
+        clean_adapter_id = adapter_artifact.adapter_id.strip()
+        record = FineTunedAdapterPromotionRecord(
+            adapter_id=clean_adapter_id,
+            method=adapter_artifact.method.value,
+            base_model_id=clean_base_id,
+            base_model_digest=pin_record.weights_sha256,
+            tokenizer_digest=pinned_manifest.tokenizer_digest.strip().lower(),
+            f1_dataset_digest=f1_dataset_digest,
+            adapter_sha256=adapter_artifact.adapter_sha256.strip().lower(),
+            promotion_decision_digest=decision.decision_digest,
+            promoted_at=effective_now,
+            promoted_by=actor_id.strip(),
+            global_agi_validated=False,
+        )
+        self._adapter_artifacts[clean_adapter_id] = adapter_artifact
+        if adapter_bytes is not None:
+            self._adapter_weights[clean_adapter_id] = bytes(adapter_bytes)
+        self._adapter_promotions[clean_adapter_id] = record
+        return record
+
+    def resolve_finetuned_adapter(
+        self,
+        adapter_id: str,
+        *,
+        expected_adapter_sha256: str | None = None,
+        adapter_bytes: bytes | None = None,
+    ) -> FineTunedAdapterPromotionRecord:
+        """Resolve exclusivamente adaptador fine-tuned promovido com integridade SHA-256 verificada."""
+        if is_mutable_model_alias(adapter_id):
+            raise ModelRegistryLifecycleError(
+                f"Alias mutável proibido em resolve_finetuned_adapter: {adapter_id!r}.",
+                reason="mutable_alias_forbidden",
+            )
+        clean_id = adapter_id.strip()
+        if clean_id not in self._adapter_promotions:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: adaptador '{clean_id}' não promovido no ModelRegistry.",
+                reason="adapter_not_promoted",
+            )
+        record = self._adapter_promotions[clean_id]
+        if expected_adapter_sha256 is not None:
+            norm_exp = _normalize_digest_hex(expected_adapter_sha256)
+            if norm_exp is None or not hmac.compare_digest(norm_exp, record.adapter_sha256):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: expected_adapter_sha256 diverge do adaptador promovido.",
+                    reason=REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH,
+                )
+        effective_bytes = (
+            adapter_bytes if adapter_bytes is not None else self._adapter_weights.get(clean_id)
+        )
+        if effective_bytes is not None:
+            actual_sha = compute_weights_sha256(effective_bytes)
+            if not hmac.compare_digest(actual_sha, record.adapter_sha256):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: integridade dos bytes do adaptador adulterada.",
+                    reason=REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH,
+                )
+        return record
+
+
+@dataclass(frozen=True)
+class FineTunedAdapterPromotionRecord:
+    """Registro auditável e fail-closed de promoção de adaptador SFT/QLoRA/DPO no `ModelRegistry`."""
+
+    adapter_id: str
+    method: str
+    base_model_id: str
+    base_model_digest: str
+    tokenizer_digest: str
+    f1_dataset_digest: str
+    adapter_sha256: str
+    promotion_decision_digest: str
+    promoted_at: int
+    promoted_by: str
+    global_agi_validated: bool = False
+
 
 __all__ = [
     "CANONICAL_SCALE_LADDER",
@@ -1263,10 +1545,16 @@ __all__ = [
     "PRETRAINING_PIPELINE_VERSION",
     "QAT_SCHEME_LABEL",
     "QAT_WEIGHT_BITS",
+    "REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH",
+    "REASON_BASE_MODEL_DIGEST_MISMATCH",
+    "REASON_F1_DATASET_DIGEST_MISMATCH",
+    "REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED",
     "REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH",
     "REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH",
+    "REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH",
     "REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH",
     "SCALE_TIER_BLUEPRINTS",
+    "FineTunedAdapterPromotionRecord",
     "PretrainingLadderResult",
     "PretrainingModelRegistry",
     "PretrainingStageArtifact",

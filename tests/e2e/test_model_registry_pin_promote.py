@@ -1146,3 +1146,303 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
     assert promo.global_agi_validated is False
     resolved_ok = registry.resolve(model_id, weights_bytes=artifact_1b.weights_bytes)
     assert resolved_ok.verified is True
+
+
+def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() -> None:
+    """Teste consumidor fail-closed: SFT/QLoRA/DPO só promove com F1 limpo, OOD F6, tokenizer e base_model_digest."""
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        FineTuningMethod,
+    )
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningConfig,
+        FineTuningSample,
+        build_f1_finetuning_dataset_manifest,
+        build_finetuning_promotion_bundle,
+        run_finetuning_pipeline,
+    )
+    from arkhe_runtime.pretraining_pipeline import (
+        REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH,
+        REASON_BASE_MODEL_DIGEST_MISMATCH,
+        REASON_F1_DATASET_DIGEST_MISMATCH,
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-ft-base",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-ft",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    base_1b = ladder.target_1b_artifact
+    base_model_id = base_1b.manifest.model_id
+
+    registry.pin(
+        base_1b.manifest,
+        actor_id="governance-pinner-ft",
+        weights_bytes=base_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    eval_suites = {
+        "f2-agi-eval-battery-v1": (
+            "questao reservada de calibracao epistemica f2 numero noventa e nove",
+            "avaliacao independente de retencao fora de distribuicao f2 beta",
+        ),
+        "f6-independent-assurance-v1": (
+            "replicacao cega externa de assurance independente f6 gamma",
+            "verificacao criptografica de envelope operacional f6 delta",
+        ),
+    }
+
+    sft_samples = (
+        FineTuningSample(
+            prompt="Explique o invariante deterministico de auditoria do livro de efeitos.",
+            response="O livro de efeitos exige hash canonico e verificacao fail-closed.",
+        ),
+        FineTuningSample(
+            prompt="Como validar uma assinatura Ed25519 com separador de dominio?",
+            response="Concatene o dominio explicito aos bytes canonicos antes da verificacao.",
+        ),
+        FineTuningSample(
+            prompt="Qual o papel do tokenizer congelado na fase F1?",
+            response="Garantir paridade de digest entre pre-treino, fine-tuning e inferencia.",
+        ),
+    )
+    dpo_samples = (
+        FineTuningSample(
+            prompt="Como reagir quando evidencias OOD F6 estao ausentes?",
+            chosen="Bloquear a promocao em modo fail-closed e registrar motivo explicito.",
+            rejected="Promover o modelo usando apenas a cross-entropy loss de treino.",
+        ),
+        FineTuningSample(
+            prompt="O que fazer ao detectar contaminacao contra suítes F2 ou F6?",
+            chosen="Rejeitar o manifesto F1 imediatamente com erro de contaminacao.",
+            rejected="Ignorar amostras sobrepostas para acelerar o fine-tuning.",
+        ),
+    )
+
+    # 1. Contaminação > 0% contra F2/F6 bloqueia na construção do manifesto F1
+    contaminated_samples = sft_samples + (
+        FineTuningSample(
+            prompt="replicacao cega externa de assurance independente f6 gamma",
+            response="vazamento direto da suite reservada f6.",
+        ),
+    )
+    with pytest.raises(ExperimentContractError) as exc_contam:
+        build_f1_finetuning_dataset_manifest(
+            dataset_id="ft-contaminated-sft-v1",
+            method=FineTuningMethod.SFT,
+            samples=contaminated_samples,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            eval_texts_by_suite=eval_suites,
+        )
+    assert exc_contam.value.reason == "finetuning_eval_contamination_detected"
+    assert (exc_contam.value.eval_contamination_rate_pct or 0.0) > 0.0
+
+    # 2. Execução determinística SFT, QLoRA (4-bit) e DPO
+    method_cases = (
+        (
+            FineTuningMethod.SFT,
+            sft_samples,
+            FineTuningConfig(
+                method=FineTuningMethod.SFT,
+                lora_rank=4,
+                lora_alpha=8.0,
+                quantization_bits=16,
+                steps=10,
+                seed=20260419,
+            ),
+        ),
+        (
+            FineTuningMethod.QLORA,
+            sft_samples,
+            FineTuningConfig(
+                method=FineTuningMethod.QLORA,
+                lora_rank=4,
+                lora_alpha=8.0,
+                quantization_bits=4,
+                steps=10,
+                seed=20260419,
+            ),
+        ),
+        (
+            FineTuningMethod.DPO,
+            dpo_samples,
+            FineTuningConfig(
+                method=FineTuningMethod.DPO,
+                lora_rank=4,
+                lora_alpha=8.0,
+                quantization_bits=8,
+                steps=10,
+                dpo_beta=0.3,
+                seed=20260419,
+            ),
+        ),
+    )
+
+    for idx, (method, samples, cfg) in enumerate(method_cases):
+        f1_ft_manifest = build_f1_finetuning_dataset_manifest(
+            dataset_id=f"arkhe-ft-{method.value.lower()}-v1",
+            method=method,
+            samples=samples,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            eval_texts_by_suite=eval_suites,
+        )
+        run_1 = run_finetuning_pipeline(
+            adapter_id=f"arkhe-adapter-{method.value.lower()}-v1",
+            base_model_id=base_model_id,
+            base_model_digest=base_1b.weights_sha256,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            f1_dataset_manifest=f1_ft_manifest,
+            samples=samples,
+            config=cfg,
+            eval_texts_by_suite=eval_suites,
+        )
+        run_2 = run_finetuning_pipeline(
+            adapter_id=f"arkhe-adapter-{method.value.lower()}-v1",
+            base_model_id=base_model_id,
+            base_model_digest=base_1b.weights_sha256,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            f1_dataset_manifest=f1_ft_manifest,
+            samples=samples,
+            config=cfg,
+            eval_texts_by_suite=eval_suites,
+        )
+        assert run_1.adapter_sha256 == run_2.adapter_sha256
+        assert run_1.adapter_bytes == run_2.adapter_bytes
+        assert run_1.backend != "simulated"
+        assert run_1.final_loss < run_1.initial_loss
+
+        valid_bundle = build_finetuning_promotion_bundle(
+            run_1,
+            f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+            f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            external_replication_count=1,
+            ood_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.025},
+        )
+
+        # (a) Bloqueio fail-closed sem evidência OOD F6 (apenas cross_entropy_loss ou veredito NOT_DEMONSTRATED)
+        bundle_no_ood = replace(
+            valid_bundle,
+            f6_assurance_verdict=AssuranceGateStatus.NOT_DEMONSTRATED,
+            ood_metrics={"cross_entropy_loss": 0.42},
+        )
+        with pytest.raises(ModelRegistryLifecycleError) as exc_no_ood:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=run_1.artifact,
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=bundle_no_ood,
+                actor_id="governance-promoter-ft",
+                adapter_bytes=run_1.adapter_bytes,
+                now=FIXED_NOW + 10 + idx,
+            )
+        assert "missing_ood_f6_evidence" in exc_no_ood.value.reasons
+
+        # (b) Bloqueio fail-closed se contaminação > 0% no bundle ou manifesto
+        bundle_contaminated = replace(valid_bundle, eval_contamination_rate_pct=0.25)
+        with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_contam:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=run_1.artifact,
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=bundle_contaminated,
+                actor_id="governance-promoter-ft",
+                adapter_bytes=run_1.adapter_bytes,
+                now=FIXED_NOW + 20 + idx,
+            )
+        assert "finetuning_eval_contamination_detected" in exc_bundle_contam.value.reasons
+
+        # (c) Bloqueio fail-closed se base_model_digest divergir do pin base
+        wrong_base_digest = _flip_hex_char(base_1b.weights_sha256)
+        with pytest.raises(ModelRegistryLifecycleError) as exc_base_mismatch:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=replace(run_1.artifact, base_model_digest=wrong_base_digest),
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=replace(valid_bundle, base_model_digest=wrong_base_digest),
+                actor_id="governance-promoter-ft",
+                adapter_bytes=run_1.adapter_bytes,
+                now=FIXED_NOW + 30 + idx,
+            )
+        assert exc_base_mismatch.value.reason == REASON_BASE_MODEL_DIGEST_MISMATCH
+
+        # (d) Bloqueio fail-closed se tokenizer_digest divergir do pin base
+        wrong_tok_digest = _flip_hex_char(TOKENIZER_DIGEST)
+        with pytest.raises(ModelRegistryLifecycleError) as exc_tok_mismatch:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=replace(run_1.artifact, tokenizer_digest=wrong_tok_digest),
+                f1_finetune_dataset_manifest=replace(
+                    f1_ft_manifest, tokenizer_digest=wrong_tok_digest
+                ),
+                promotion_bundle=replace(valid_bundle, tokenizer_digest=wrong_tok_digest),
+                actor_id="governance-promoter-ft",
+                adapter_bytes=run_1.adapter_bytes,
+                now=FIXED_NOW + 40 + idx,
+            )
+        assert exc_tok_mismatch.value.reason == REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH
+
+        # (e) Bloqueio fail-closed se f1_dataset_digest divergir do manifesto F1
+        wrong_f1_digest = _flip_hex_char(f1_ft_manifest.canonical_digest())
+        with pytest.raises(ModelRegistryLifecycleError) as exc_f1_mismatch:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=replace(run_1.artifact, f1_dataset_digest=wrong_f1_digest),
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=replace(valid_bundle, f1_dataset_digest=wrong_f1_digest),
+                actor_id="governance-promoter-ft",
+                adapter_bytes=run_1.adapter_bytes,
+                now=FIXED_NOW + 50 + idx,
+            )
+        assert exc_f1_mismatch.value.reason == REASON_F1_DATASET_DIGEST_MISMATCH
+
+        # (f) Bloqueio fail-closed se adapter_bytes estiverem corrompidos
+        with pytest.raises(ModelRegistryLifecycleError) as exc_corrupt_adapter:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=run_1.artifact,
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=valid_bundle,
+                actor_id="governance-promoter-ft",
+                adapter_bytes=_flip_first_byte(run_1.adapter_bytes),
+                now=FIXED_NOW + 60 + idx,
+            )
+        assert exc_corrupt_adapter.value.reason == REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH
+
+        # (g) Controle positivo: F1 limpo + OOD F6 + base_model_digest + tokenizer_digest + adapter íntegro -> promovido
+        promoted = registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_1.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=valid_bundle,
+            actor_id="governance-promoter-ft",
+            adapter_bytes=run_1.adapter_bytes,
+            now=FIXED_NOW + 70 + idx,
+        )
+        assert promoted.adapter_id == run_1.artifact.adapter_id
+        assert promoted.method == method.value
+        assert promoted.base_model_digest == base_1b.weights_sha256
+        assert promoted.tokenizer_digest == TOKENIZER_DIGEST
+        assert promoted.f1_dataset_digest == f1_ft_manifest.canonical_digest()
+        assert promoted.adapter_sha256 == run_1.adapter_sha256
+        assert promoted.global_agi_validated is False
+
+        resolved_adapter = registry.resolve_finetuned_adapter(
+            run_1.artifact.adapter_id,
+            expected_adapter_sha256=run_1.adapter_sha256,
+            adapter_bytes=run_1.adapter_bytes,
+        )
+        assert resolved_adapter == promoted
