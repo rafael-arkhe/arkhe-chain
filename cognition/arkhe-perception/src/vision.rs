@@ -9,6 +9,7 @@ use crate::clock::{CaptureTiming, MonotonicClock};
 use crate::lockfree::FixedWords;
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,10 @@ pub const IPC_RESP_HEADER_BYTES: usize = 24;
 pub const IPC_OBSTACLE_BYTES: usize = 24;
 /// Timeout padrão determinístico de leitura IPC do worker GPU (ms).
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 100;
+/// Caminho canônico único de escalonamento Ring 0–6 v7 para falhas de cadeia de suprimentos de IA.
+/// Inclui `R8` (RFC 3161 Freshness) e `R9` (Policy Validation) antes do fechamento `R3/R4 -> G0`.
+pub const RING6_CANONICAL_ESCALATION_PATH: &str =
+    "L4 -> RING 6 (R1-R9) [R5->R3/R4, V1/H5->R8, GOV1->R9, R3/R4->G0]";
 
 /// Cabeçalho binário fixo (64 bytes, little-endian) escrito em cada slot do anel duplo `shm`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -607,10 +612,105 @@ pub trait VisionBackend: Send + Sync {
     fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError>;
 }
 
+/// Contrato de pinagem imutável de artefato de IA (`A1/A2/GOV1/GOV3`, Ring 0–6 v7).
+///
+/// Vincula o artefato carregado a uma revisão imutável de 40 dígitos hexadecimais (`hf_commit_sha`),
+/// digest `SHA-256` de 64 dígitos hexadecimais, dual-epoch (`policy_epoch` + `safety_plane_epoch`)
+/// e referência de assinatura verificável offline (`H5 -> V2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiArtifactPin {
+    pub model_id: String,
+    pub hf_commit_sha: String,
+    pub expected_sha256: String,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub signature_ref: String,
+}
+
+impl AiArtifactPin {
+    /// Valida em modo fail-closed todos os invariantes estruturais do pin de artefato de IA.
+    pub fn validate(&self) -> Result<String, VisionBackendError> {
+        let model_id = self.model_id.trim();
+        if model_id.is_empty() {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: AiArtifactPin sem model_id válido ({RING6_CANONICAL_ESCALATION_PATH})"
+            )));
+        }
+        let commit_sha = self.hf_commit_sha.trim().to_ascii_lowercase();
+        if commit_sha.len() != 40
+            || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || commit_sha.bytes().all(|b| b == b'0')
+        {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: hf_commit_sha deve ser revisão imutável de 40 caracteres hexadecimais não nulos; recebido '{}' ({RING6_CANONICAL_ESCALATION_PATH})",
+                self.hf_commit_sha
+            )));
+        }
+        let normalized_sha256 = normalize_sha256_hex(&self.expected_sha256)?;
+        if self.policy_epoch == 0 || self.safety_plane_epoch == 0 {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: dual-epoch obrigatório (policy_epoch={} e safety_plane_epoch={} devem ser >= 1) ({RING6_CANONICAL_ESCALATION_PATH})",
+                self.policy_epoch, self.safety_plane_epoch
+            )));
+        }
+        if self.signature_ref.trim().is_empty() {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: AiArtifactPin exige signature_ref verificável offline em H5 -> V2 ({RING6_CANONICAL_ESCALATION_PATH})"
+            )));
+        }
+        Ok(normalized_sha256)
+    }
+}
+
+/// Valida e normaliza um digest SHA-256 hexadecimal de 64 caracteres (minúsculo e não nulo).
+pub fn normalize_sha256_hex(expected_sha256: &str) -> Result<String, VisionBackendError> {
+    let trimmed = expected_sha256.trim().to_ascii_lowercase();
+    let normalized = trimmed.strip_prefix("0x").unwrap_or(&trimmed);
+    if normalized.len() != 64
+        || !normalized.bytes().all(|b| b.is_ascii_hexdigit())
+        || normalized.bytes().all(|b| b == b'0')
+    {
+        return Err(VisionBackendError::HardwareUnavailable(format!(
+            "FAIL_CLOSED: expected_engine_sha256 inválido (esperados 64 hex não nulos): '{expected_sha256}' ({RING6_CANONICAL_ESCALATION_PATH})"
+        )));
+    }
+    Ok(normalized.to_string())
+}
+
+/// Calcula o digest SHA-256 hexadecimal minúsculo de um slice de bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Lê um arquivo local e calcula seu digest SHA-256 hexadecimal minúsculo.
+pub fn compute_file_sha256_hex(path: &Path) -> Result<String, VisionBackendError> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        VisionBackendError::HardwareUnavailable(format!(
+            "FAIL_CLOSED: falha ao ler artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+            path.display()
+        ))
+    })?;
+    Ok(sha256_hex(&bytes))
+}
+
 /// Configuração do backend TensorRT YOLOv8 + GPU stereo para Jetson Orin HIL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorRtYoloV8Config {
     pub engine_path: PathBuf,
+    /// Digest SHA-256 hexadecimal (64 chars) obrigatório do arquivo `.engine` (A2/A4 fail-closed).
+    #[serde(default)]
+    pub expected_engine_sha256: Option<String>,
+    /// Pin completo de cadeia de suprimentos de IA (A1/A2/GOV1/GOV3), opcional quando `expected_engine_sha256` é fornecido.
+    #[serde(default)]
+    pub artifact_pin: Option<AiArtifactPin>,
     pub worker_command: PathBuf,
     pub confidence_threshold: f32,
     pub max_disparity_px: u16,
@@ -633,6 +733,8 @@ impl Default for TensorRtYoloV8Config {
     fn default() -> Self {
         Self {
             engine_path: PathBuf::from("/opt/arkhe/models/yolov8n_640x480_fp16.engine"),
+            expected_engine_sha256: None,
+            artifact_pin: None,
             worker_command: PathBuf::from("scripts/orin_trt_vision_worker.py"),
             confidence_threshold: 0.45,
             max_disparity_px: 64,
@@ -672,32 +774,67 @@ struct WorkerProcessHandle;
 /// isolando completamente GPU / CUDA do loop proprioceptivo de 1 kHz (`PC-3`, `PC-4`).
 pub struct TensorRtYoloV8GpuStereoBackend {
     config: TensorRtYoloV8Config,
+    verified_engine_sha256: String,
     worker: Mutex<Option<WorkerProcessHandle>>,
 }
 
 impl TensorRtYoloV8GpuStereoBackend {
-    /// Cria e valida a configuração do backend TensorRT YOLOv8 + GPU stereo (fail-closed se engine ausente).
+    /// Cria e valida a configuração do backend TensorRT YOLOv8 + GPU stereo (fail-closed A2/A4).
+    ///
+    /// Exige `expected_engine_sha256` (ou `artifact_pin.expected_sha256`) de 64 dígitos hexadecimais
+    /// não nulos e valida o digest SHA-256 real do arquivo `.engine` antes de inicializar o worker.
     pub fn new(config: TensorRtYoloV8Config) -> Result<Self, VisionBackendError> {
-        if !config.engine_path.is_file() {
+        let pin_sha256 = match config.artifact_pin.as_ref() {
+            Some(pin) => Some(pin.validate()?),
+            None => None,
+        };
+        let explicit_sha256 = match config.expected_engine_sha256.as_deref() {
+            Some(raw) => Some(normalize_sha256_hex(raw)?),
+            None => None,
+        };
+        let expected_sha256 = match (explicit_sha256, pin_sha256) {
+            (Some(explicit), Some(pinned)) if explicit != pinned => {
+                return Err(VisionBackendError::HardwareUnavailable(format!(
+                    "FAIL_CLOSED: expected_engine_sha256 ({explicit}) diverge de artifact_pin.expected_sha256 ({pinned}) ({RING6_CANONICAL_ESCALATION_PATH})"
+                )));
+            }
+            (Some(explicit), _) => explicit,
+            (None, Some(pinned)) => pinned,
+            (None, None) => {
+                return Err(VisionBackendError::HardwareUnavailable(format!(
+                    "FAIL_CLOSED: expected_engine_sha256 obrigatório para carregar engine TensorRT '{}' ({RING6_CANONICAL_ESCALATION_PATH})",
+                    config.engine_path.display()
+                )));
+            }
+        };
+
+        let actual_sha256 = compute_file_sha256_hex(&config.engine_path)?;
+        if actual_sha256 != expected_sha256 {
             return Err(VisionBackendError::HardwareUnavailable(format!(
-                "arquivo de engine TensorRT ausente: {}",
+                "FAIL_CLOSED: divergência de SHA-256 no engine TensorRT '{}': esperado {expected_sha256}, obtido {actual_sha256} ({RING6_CANONICAL_ESCALATION_PATH})",
                 config.engine_path.display()
             )));
         }
         if !config.worker_command.is_file() {
             return Err(VisionBackendError::HardwareUnavailable(format!(
-                "worker TensorRT/GPU ausente: {}",
+                "FAIL_CLOSED: worker TensorRT/GPU ausente: {} ({RING6_CANONICAL_ESCALATION_PATH})",
                 config.worker_command.display()
             )));
         }
         Ok(Self {
             config,
+            verified_engine_sha256: actual_sha256,
             worker: Mutex::new(None),
         })
     }
 
     pub fn config(&self) -> &TensorRtYoloV8Config {
         &self.config
+    }
+
+    /// Retorna o digest SHA-256 hexadecimal verificado do arquivo `.engine` TensorRT.
+    pub fn verified_engine_sha256(&self) -> &str {
+        &self.verified_engine_sha256
     }
 
     #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
@@ -1779,5 +1916,145 @@ pub fn camera_fault_worker_record(
         uncertainty_note: Some(note),
         execution_id: format!("perception:vision-fault:{}", output_digest.to_hex()),
         formal_invariant_proof: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_vision_dir(prefix: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste");
+        dir
+    }
+
+    #[test]
+    fn tensorrt_backend_rejects_missing_or_mismatched_engine_sha256() {
+        let dir = temp_vision_dir("arkhe-vision-sha256");
+        let engine_path = dir.join("yolov8n_test.engine");
+        let worker_path = dir.join("dummy_worker.py");
+        let engine_bytes = b"arkhe-tensorrt-engine-v1-payload";
+        std::fs::write(&engine_path, engine_bytes).expect("gravar engine de teste");
+        std::fs::write(&worker_path, b"#!/usr/bin/env python3\n").expect("gravar worker de teste");
+
+        let valid_sha256 = sha256_hex(engine_bytes);
+        let wrong_sha256 = "f".repeat(64);
+        assert_ne!(valid_sha256, wrong_sha256);
+
+        // 1. Fail-closed quando expected_engine_sha256 está ausente.
+        let missing_cfg = TensorRtYoloV8Config {
+            engine_path: engine_path.clone(),
+            expected_engine_sha256: None,
+            artifact_pin: None,
+            worker_command: worker_path.clone(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let err_missing = match TensorRtYoloV8GpuStereoBackend::new(missing_cfg) {
+            Ok(_) => panic!("backend TensorRT deve falhar fechado sem expected_engine_sha256"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err_missing, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED") && msg.contains("expected_engine_sha256") && msg.contains("L4 -> RING 6 (R1-R9)")),
+            "erro inesperado para digest ausente: {err_missing:?}"
+        );
+
+        // 2. Fail-closed quando expected_engine_sha256 tem formato inválido ou all-zeros.
+        for bad_digest in ["main", "1234", &"0".repeat(64)] {
+            let invalid_cfg = TensorRtYoloV8Config {
+                engine_path: engine_path.clone(),
+                expected_engine_sha256: Some(bad_digest.to_string()),
+                worker_command: worker_path.clone(),
+                ..TensorRtYoloV8Config::default()
+            };
+            let err_invalid = match TensorRtYoloV8GpuStereoBackend::new(invalid_cfg) {
+                Ok(_) => panic!("backend TensorRT deve rejeitar digest inválido '{bad_digest}'"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err_invalid, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED")),
+                "erro inesperado para digest inválido '{bad_digest}': {err_invalid:?}"
+            );
+        }
+
+        // 3. Fail-closed quando o digest do arquivo diverge do expected_engine_sha256.
+        let mismatch_cfg = TensorRtYoloV8Config {
+            engine_path: engine_path.clone(),
+            expected_engine_sha256: Some(wrong_sha256),
+            worker_command: worker_path.clone(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let err_mismatch = match TensorRtYoloV8GpuStereoBackend::new(mismatch_cfg) {
+            Ok(_) => panic!("backend TensorRT deve falhar fechado quando SHA-256 diverge"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err_mismatch, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED") && msg.contains("divergência de SHA-256") && msg.contains("L4 -> RING 6 (R1-R9)")),
+            "erro inesperado para divergência de SHA-256: {err_mismatch:?}"
+        );
+
+        // 4. Fail-closed quando AiArtifactPin possui revisão mutável ou dual-epoch zerado.
+        let bad_pin_cfg = TensorRtYoloV8Config {
+            engine_path: engine_path.clone(),
+            expected_engine_sha256: Some(valid_sha256.clone()),
+            artifact_pin: Some(AiArtifactPin {
+                model_id: "arkhe-yolov8n-fp16".into(),
+                hf_commit_sha: "main".into(),
+                expected_sha256: valid_sha256.clone(),
+                policy_epoch: 1,
+                safety_plane_epoch: 1,
+                signature_ref: "sig:ed25519:h5-v2-test".into(),
+            }),
+            worker_command: worker_path.clone(),
+            ..TensorRtYoloV8Config::default()
+        };
+        assert!(
+            TensorRtYoloV8GpuStereoBackend::new(bad_pin_cfg).is_err(),
+            "AiArtifactPin com hf_commit_sha mutável deve falhar fechado"
+        );
+
+        let zero_epoch_cfg = TensorRtYoloV8Config {
+            engine_path: engine_path.clone(),
+            expected_engine_sha256: Some(valid_sha256.clone()),
+            artifact_pin: Some(AiArtifactPin {
+                model_id: "arkhe-yolov8n-fp16".into(),
+                hf_commit_sha: "a".repeat(40),
+                expected_sha256: valid_sha256.clone(),
+                policy_epoch: 0,
+                safety_plane_epoch: 2,
+                signature_ref: "sig:ed25519:h5-v2-test".into(),
+            }),
+            worker_command: worker_path.clone(),
+            ..TensorRtYoloV8Config::default()
+        };
+        assert!(
+            TensorRtYoloV8GpuStereoBackend::new(zero_epoch_cfg).is_err(),
+            "AiArtifactPin com policy_epoch=0 deve falhar fechado"
+        );
+
+        // 5. Digest exato + AiArtifactPin imutável válido é aceito.
+        let ok_cfg = TensorRtYoloV8Config {
+            engine_path,
+            expected_engine_sha256: Some(valid_sha256.clone()),
+            artifact_pin: Some(AiArtifactPin {
+                model_id: "arkhe-yolov8n-fp16".into(),
+                hf_commit_sha: "a".repeat(40),
+                expected_sha256: valid_sha256.clone(),
+                policy_epoch: 3,
+                safety_plane_epoch: 5,
+                signature_ref: "sig:ed25519:h5-v2-verified".into(),
+            }),
+            worker_command: worker_path,
+            ..TensorRtYoloV8Config::default()
+        };
+        let backend =
+            TensorRtYoloV8GpuStereoBackend::new(ok_cfg).expect("digest SHA-256 exato deve passar");
+        assert_eq!(backend.verified_engine_sha256(), valid_sha256);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

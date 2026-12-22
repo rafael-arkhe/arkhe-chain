@@ -18,6 +18,7 @@ arkhe-perception-posix = { path = "../arkhe-perception-posix", optional = true }
 
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 llguidance = "1.2"
 tract-onnx = { version = "0.21", optional = true }
 
