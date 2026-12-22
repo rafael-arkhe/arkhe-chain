@@ -4,6 +4,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import * as Tabs from '@radix-ui/react-tabs';
 import { AccountManagement, type RoleChangePrefill } from '@/components/account-management';
 import { ApiKeysTab } from '@/components/api-keys-tab';
+import { ApiTokensPanel } from '@/components/api-tokens-panel';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -242,10 +243,17 @@ function CredentialsContent() {
           <Tabs.Trigger value="api-keys" className="credential-tab">
             Chaves de API
           </Tabs.Trigger>
+          <Tabs.Trigger value="tokens" className="credential-tab">
+            Tokens de chamada (CallerToken)
+          </Tabs.Trigger>
         </Tabs.List>
 
         <Tabs.Content value="api-keys">
           <ApiKeysTab />
+        </Tabs.Content>
+
+        <Tabs.Content value="tokens">
+          <ApiTokensPanel />
         </Tabs.Content>
 
         <Tabs.Content value="human">

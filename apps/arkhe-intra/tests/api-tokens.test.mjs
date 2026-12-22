@@ -506,3 +506,33 @@ test('test_api_tokens_panel_escapes_curl_payload_and_announces_copy_status', () 
   assert.match(panelSource, /clearTimeout\(/);
   assert.match(panelSource, /copyTimerRef/);
 });
+
+test('test_api_tokens_panel_guards_revoke_with_confirm_dialog', () => {
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+
+  assert.equal(
+    panelSource.includes('window.confirm'),
+    false,
+    'api-tokens-panel.tsx não deve usar window.confirm',
+  );
+  assert.match(
+    panelSource,
+    /import\s*\{[^}]*\bConfirmDialog\b[^}]*\}\s*from\s*['"]@\/components\/confirm-dialog['"]/,
+    'api-tokens-panel.tsx deve importar ConfirmDialog de @/components/confirm-dialog',
+  );
+  assert.equal(
+    /onClick=\{\(\)\s*=>\s*void handleRevoke\(entry\)\}/.test(panelSource),
+    false,
+    'Botão Revogar não deve chamar handleRevoke(entry) diretamente sem ConfirmDialog',
+  );
+  assert.match(
+    panelSource,
+    /className="revoke-action"[\s\S]*?aria-haspopup="dialog"[\s\S]*?setPendingRevokeToken\(/,
+    'Botão Revogar deve abrir ConfirmDialog via setPendingRevokeToken()',
+  );
+  assert.match(
+    panelSource,
+    /<ConfirmDialog[\s\S]*?id="api-tokens-revoke-confirm-dialog"[\s\S]*?Token ID[\s\S]*?Identificador \/ Seat[\s\S]*?Escopos[\s\S]*?error=\{revokeConfirmError\}[\s\S]*?returnFocusTo=\{revokeTriggerRef\}[\s\S]*?fallbackFocusRef=\{tokensHeadingRef\}[\s\S]*?onConfirm=\{executeConfirmRevoke\}/,
+    'api-tokens-panel.tsx deve montar ConfirmDialog com identificador, escopos, retorno de foco e executeConfirmRevoke',
+  );
+});

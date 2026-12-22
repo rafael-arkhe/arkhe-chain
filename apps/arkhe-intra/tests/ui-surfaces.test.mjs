@@ -1181,6 +1181,8 @@ test('credenciais tab URL sync and invite link copy', () => {
   assert.equal(resolveCredentialsTab('human'), 'human');
   assert.equal(resolveCredentialsTab('api-keys'), 'api-keys');
   assert.equal(resolveCredentialsTab('  API-KEYS  '), 'api-keys');
+  assert.equal(resolveCredentialsTab('tokens'), 'tokens');
+  assert.equal(resolveCredentialsTab('  TOKENS  '), 'tokens');
   assert.equal(resolveCredentialsTab(null), 'human');
   assert.equal(resolveCredentialsTab(undefined), 'human');
   assert.equal(resolveCredentialsTab(''), 'human');
@@ -1501,5 +1503,98 @@ test('api() throws actionable pt-BR ApiError on non-JSON 502/504 HTML and handle
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('credenciais_mounts_tokens_tab_with_api_tokens_panel', () => {
+  assert.equal(resolveCredentialsTab('tokens'), 'tokens');
+  assert.equal(resolveCredentialsTab('  TOKENS  '), 'tokens');
+
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assert.match(
+    credenciaisSrc,
+    /import\s*\{[^}]*\bApiTokensPanel\b[^}]*\}\s*from\s*['"]@\/components\/api-tokens-panel['"]/,
+    '/credenciais deve importar ApiTokensPanel de @/components/api-tokens-panel',
+  );
+  assert.match(
+    credenciaisSrc,
+    /<Tabs\.Trigger\s+value="tokens"\s+className="credential-tab">\s*Tokens de chamada \(CallerToken\)\s*<\/Tabs\.Trigger>/,
+    '/credenciais deve expor a 3ª aba value="tokens" com rótulo pt-BR "Tokens de chamada (CallerToken)"',
+  );
+  assert.match(
+    credenciaisSrc,
+    /<Tabs\.Content\s+value="tokens">\s*<ApiTokensPanel\s*\/>\s*<\/Tabs\.Content>/,
+    '/credenciais deve renderizar <ApiTokensPanel /> dentro de <Tabs.Content value="tokens">',
+  );
+  const activeTabDecls = credenciaisSrc.match(/const\s+\[activeTab\s*,\s*setActiveTab\]/g) ?? [];
+  assert.equal(
+    activeTabDecls.length,
+    1,
+    '/credenciais deve preservar exatamente uma declaração de [activeTab, setActiveTab]',
+  );
+});
+
+test('avaliacoes_guards_promote_and_rollback_with_confirm_dialog', () => {
+  const avaliacoesSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+
+  assert.equal(
+    avaliacoesSrc.includes('window.confirm'),
+    false,
+    '/avaliacoes não deve usar window.confirm',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /import\s*\{[^}]*\bConfirmDialog\b[^}]*\}\s*from\s*['"]@\/components\/confirm-dialog['"]/,
+    '/avaliacoes deve importar ConfirmDialog de @/components/confirm-dialog',
+  );
+  assert.equal(
+    /onClick=\{\(\)\s*=>\s*void operation\(\(\)\s*=>\s*decide\(/.test(avaliacoesSrc),
+    false,
+    '/avaliacoes não deve acionar decide() diretamente no onClick sem ConfirmDialog',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /aria-haspopup="dialog"[\s\S]*?setConfirmDecision\(\{kind:'promote'[\s\S]*?>Assinar promoção do candidato<\/button>/,
+    'Botão "Assinar promoção do candidato" deve abrir ConfirmDialog via setConfirmDecision(promote)',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /aria-haspopup="dialog"[\s\S]*?setConfirmDecision\(\{kind:'rollback'[\s\S]*?>Assinar rollback do estudo<\/button>/,
+    'Botão "Assinar rollback do estudo" deve abrir ConfirmDialog via setConfirmDecision(rollback)',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /<ConfirmDialog[\s\S]*?id="avaliacoes-decision-confirm-dialog"[\s\S]*?Promoção do candidato[\s\S]*?Rollback do estudo[\s\S]*?error=\{confirmError\}[\s\S]*?returnFocusTo=\{confirmTriggerRef\}[\s\S]*?fallbackFocusRef=\{decisionsHeadingRef\}[\s\S]*?onConfirm=\{executeConfirmDecision\}/,
+    '/avaliacoes deve montar ConfirmDialog resumindo estudo, ação e ciclo/alvo com foco acessível e executeConfirmDecision',
+  );
+});
+
+test('assistente_guards_clear_conversation_with_confirm_dialog', () => {
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+
+  assert.equal(
+    assistenteSrc.includes('window.confirm'),
+    false,
+    '/assistente não deve usar window.confirm',
+  );
+  assert.match(
+    assistenteSrc,
+    /import\s*\{[^}]*\bConfirmDialog\b[^}]*\}\s*from\s*['"]@\/components\/confirm-dialog['"]/,
+    '/assistente deve importar ConfirmDialog de @/components/confirm-dialog',
+  );
+  assert.equal(
+    /onClick=\{\(\)\s*=>\s*\{\s*setMessages\(\[\]\);/.test(assistenteSrc),
+    false,
+    'Botão "Limpar conversa" não deve limpar mensagens diretamente sem ConfirmDialog',
+  );
+  assert.match(
+    assistenteSrc,
+    /ref=\{clearButtonRef\}[\s\S]*?aria-haspopup="dialog"[\s\S]*?onClick=\{\(\)\s*=>\s*setConfirmClearOpen\(true\)\}[\s\S]*?Limpar conversa<\/button>/,
+    'Botão "Limpar conversa" deve abrir ConfirmDialog via setConfirmClearOpen(true)',
+  );
+  assert.match(
+    assistenteSrc,
+    /<ConfirmDialog[\s\S]*?id="assistente-clear-confirm-dialog"[\s\S]*?open=\{confirmClearOpen\}[\s\S]*?histórico local[\s\S]*?returnFocusTo=\{clearButtonRef\}[\s\S]*?fallbackFocusRef=\{promptInput\}[\s\S]*?onConfirm=\{[\s\S]*?setMessages\(\[\]\)/,
+    '/assistente deve montar ConfirmDialog avisando sobre remoção do histórico local e restaurando foco ao fechar',
+  );
 });
 

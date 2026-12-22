@@ -9,10 +9,11 @@ import {
   applyOptimisticTokenRevoke,
   buildCallerTokenCurlSnippet,
   resolveCallerTokensViewState,
-  type CallerTokenMetadata,
   type CallerTokensListResult,
 } from '@/lib/api-tokens.mjs';
 import { CopyButton, Notice } from '@/components/ui';
+import { ConfirmDialog } from '@/components/confirm-dialog';
+import type { CallerTokenRevokeConfirmTarget } from '@/lib/types';
 
 type ApiTokensConfig = {
   seats: string[];
@@ -90,6 +91,9 @@ export function ApiTokensPanel() {
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
   const [busy, setBusy] = useState(false);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const [pendingRevokeToken, setPendingRevokeToken] =
+    useState<CallerTokenRevokeConfirmTarget | null>(null);
+  const [revokeConfirmError, setRevokeConfirmError] = useState('');
   const [error, setError] = useState('');
   const [issued, setIssued] = useState<MintedToken | null>(null);
   const [showToken, setShowToken] = useState(false);
@@ -97,6 +101,8 @@ export function ApiTokensPanel() {
   const [copyAnnouncement, setCopyAnnouncement] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revokeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   useEffect(() => {
     if (seats.length > 0 && !seats.includes(seat)) {
@@ -189,8 +195,9 @@ export function ApiTokensPanel() {
     }
   }
 
-  async function handleRevoke(entry: CallerTokenMetadata) {
+  async function handleRevoke(entry: CallerTokenRevokeConfirmTarget): Promise<boolean> {
     setRevokingTokenId(entry.token_id);
+    setRevokeConfirmError('');
     setError('');
     try {
       await api('credentials/tokens/revoke', {
@@ -202,10 +209,23 @@ export function ApiTokensPanel() {
         applyOptimisticTokenRevoke(current, entry.token_id, revokedAt),
       );
       await queryClient.invalidateQueries({ queryKey: TOKENS_LIST_QUERY_KEY });
+      return true;
     } catch (cause) {
-      setError((cause as Error).message);
+      const message = (cause as Error).message;
+      setRevokeConfirmError(message);
+      setError(message);
+      return false;
     } finally {
       setRevokingTokenId(null);
+    }
+  }
+
+  async function executeConfirmRevoke() {
+    if (!pendingRevokeToken) return;
+    const ok = await handleRevoke(pendingRevokeToken);
+    if (ok) {
+      setPendingRevokeToken(null);
+      setRevokeConfirmError('');
     }
   }
 
@@ -397,7 +417,9 @@ export function ApiTokensPanel() {
 
           <section className="panel api-tokens-card">
             <div className="api-tokens-card-header">
-              <h2 className="api-tokens-title">Tokens emitidos</h2>
+              <h2 ref={tokensHeadingRef} tabIndex={-1} className="api-tokens-title">
+                Tokens emitidos
+              </h2>
               <span className="api-tokens-count">
                 {listState.kind === 'error'
                   ? 'Indisponível'
@@ -467,8 +489,19 @@ export function ApiTokensPanel() {
                             <button
                               type="button"
                               className="revoke-action"
+                              aria-haspopup="dialog"
                               disabled={revoked || revokingTokenId === entry.token_id}
-                              onClick={() => void handleRevoke(entry)}
+                              onClick={event => {
+                                revokeTriggerRef.current = event.currentTarget;
+                                setRevokeConfirmError('');
+                                setPendingRevokeToken({
+                                  token_id: entry.token_id,
+                                  label: entry.label,
+                                  seat: entry.seat,
+                                  scopes: entry.scopes,
+                                  expires_at: entry.expires_at,
+                                });
+                              }}
                             >
                               {revoked
                                 ? 'Revogado'
@@ -487,6 +520,52 @@ export function ApiTokensPanel() {
           </section>
         </div>
       </div>
+
+      <ConfirmDialog
+        id="api-tokens-revoke-confirm-dialog"
+        open={Boolean(pendingRevokeToken)}
+        onOpenChange={open => {
+          if (!open && revokingTokenId === null) {
+            setPendingRevokeToken(null);
+            setRevokeConfirmError('');
+          }
+        }}
+        eyebrow="CONFIRMAÇÃO DE REVOGAÇÃO"
+        title="Revogar CallerToken"
+        description="Confirme os metadados do token antes de revogá-lo."
+        details={
+          pendingRevokeToken
+            ? [
+                { label: 'Token ID', value: pendingRevokeToken.token_id, mono: true },
+                {
+                  label: 'Identificador / Seat',
+                  value:
+                    pendingRevokeToken.seat && pendingRevokeToken.seat !== pendingRevokeToken.label
+                      ? `${pendingRevokeToken.label} · ${pendingRevokeToken.seat}`
+                      : pendingRevokeToken.label,
+                  mono: true,
+                },
+                {
+                  label: 'Escopos',
+                  value:
+                    pendingRevokeToken.scopes.length > 0
+                      ? pendingRevokeToken.scopes.join(', ')
+                      : 'Nenhum escopo',
+                  mono: true,
+                },
+              ]
+            : undefined
+        }
+        warning="Esta ação é irreversível. O token será revogado imediatamente via POST /v1/auth/revoke e deixará de autenticar novas chamadas."
+        confirmLabel="Confirmar revogação"
+        pendingLabel="Revogando…"
+        tone="danger"
+        busy={revokingTokenId !== null}
+        error={revokeConfirmError}
+        returnFocusTo={revokeTriggerRef}
+        fallbackFocusRef={tokensHeadingRef}
+        onConfirm={executeConfirmRevoke}
+      />
     </div>
   );
 }
