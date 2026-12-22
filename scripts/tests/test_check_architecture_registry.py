@@ -1446,6 +1446,173 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("min_guard_workflow_rev", str(ctx.exception))
 
+    def test_consumer_git_pin_below_reserved_min_rev_fails_closed(self) -> None:
+        """Garante falha fail-closed (EXIT=1) quando consumidor fixa crate reservado abaixo de min_rev."""
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@arkhe.local",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@arkhe.local",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            eco_dir = Path(tmp)
+            registry_path = self._write_synthetic_ecosystem(eco_dir)
+            chain_dir = eco_dir / "arkhe-chain"
+            arkhe_dir = eco_dir / "arkhe"
+            consumer_dir = eco_dir / "arkhe-os"
+
+            # Inicializa histórico Git em arkhe com 3 commits: old_rev < min_rev < new_rev.
+            subprocess.run(
+                ["git", "-C", str(arkhe_dir), "init", "-b", "main"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_dir), "add", "."],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_dir), "commit", "-m", "old arkhe-mmr"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            old_rev = subprocess.check_output(
+                ["git", "-C", str(arkhe_dir), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            (arkhe_dir / "safe-core-monorepo/crates/arkhe-mmr/v2.txt").write_text(
+                "min_rev\n", encoding="utf-8"
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_dir), "add", "."],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_dir), "commit", "-m", "min_rev arkhe-mmr"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            min_rev = subprocess.check_output(
+                ["git", "-C", str(arkhe_dir), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            (arkhe_dir / "safe-core-monorepo/crates/arkhe-mmr/v3.txt").write_text(
+                "new_rev\n", encoding="utf-8"
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_dir), "add", "."],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_dir), "commit", "-m", "new_rev arkhe-mmr"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            new_rev = subprocess.check_output(
+                ["git", "-C", str(arkhe_dir), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Cria repositório consumidor rafael-arkhe/arkhe-os fixando arkhe-mmr em old_rev (< min_rev).
+            (consumer_dir / "crates/arkhe-os-verify").mkdir(parents=True)
+            (consumer_dir / ".github/workflows").mkdir(parents=True)
+            (consumer_dir / ".github/workflows/ci.yml").write_text("name: CI\n", encoding="utf-8")
+            (consumer_dir / "crates/arkhe-os-verify/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-os-verify"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            consumer_manifest = consumer_dir / "Cargo.toml"
+            consumer_manifest.write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/arkhe-os-verify"]\n\n'
+                "[workspace.dependencies]\n"
+                f'arkhe-mmr = {{ git = "https://github.com/rafael-arkhe/arkhe", rev = "{old_rev}" }}\n',
+                encoding="utf-8",
+            )
+
+            # Atualiza o registro sintético com min_rev real de arkhe-mmr e o repositório consumidor.
+            reg_text = registry_path.read_text(encoding="utf-8")
+            reg_text = reg_text.replace(
+                'min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"',
+                f'min_rev = "{min_rev}"',
+                1,
+            )
+            reg_text += (
+                "\n[repositories.arkhe-os]\n"
+                'repo = "rafael-arkhe/arkhe-os"\n\n'
+                '[workspaces."rafael-arkhe/arkhe-os"]\n'
+                'root = "."\n'
+                'ci_workflows = [".github/workflows/ci.yml"]\n'
+                "exceptions = []\n\n"
+                "[tcb_graph.workspaces.arkhe-os-root]\n"
+                'repo = "rafael-arkhe/arkhe-os"\n'
+                'manifest_path = "Cargo.toml"\n'
+                'role = "consumer-workspace"\n'
+                'license_boundary = "AGPL-3.0-only"\n'
+                "isolated = false\n"
+                'ci_workflows = [".github/workflows/ci.yml"]\n\n'
+                "[tcb_graph.verifiers.arkhe-os-verify]\n"
+                'repo = "rafael-arkhe/arkhe-os"\n'
+                'workspace = "arkhe-os-root"\n'
+                'crate = "arkhe-os-verify"\n'
+                'canonical_path = "crates/arkhe-os-verify"\n'
+                'trust_tier = "consumer"\n\n'
+                "[canonical_verifiers.arkhe-os-verify]\n"
+                'owner_repo = "rafael-arkhe/arkhe-os"\n'
+                'canonical_path = "crates/arkhe-os-verify"\n'
+            )
+            registry_path.write_text(reg_text, encoding="utf-8")
+
+            cmd = [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--registry",
+                str(registry_path),
+                "--repo-root",
+                str(chain_dir),
+                "--repo",
+                "rafael-arkhe/arkhe-chain",
+                "--compare-repo",
+                f"rafael-arkhe/arkhe={arkhe_dir}",
+                "--compare-repo",
+                f"rafael-arkhe/arkhe-os={consumer_dir}",
+            ]
+
+            # 1. Pino abaixo de min_rev deve falhar fechado (EXIT=1).
+            proc_fail = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc_fail.returncode, 1, msg=proc_fail.stdout + proc_fail.stderr)
+            self.assertIn("pino Git obsoleto de crate reservado 'arkhe-mmr'", proc_fail.stderr)
+            self.assertIn(f"rev={old_rev} < min_rev={min_rev}", proc_fail.stderr)
+
+            # 2. Pino em [patch.*] abaixo de min_rev também deve falhar fechado (EXIT=1).
+            consumer_manifest.write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/arkhe-os-verify"]\n\n'
+                "[workspace.dependencies]\n"
+                f'arkhe-mmr = {{ git = "https://github.com/rafael-arkhe/arkhe", rev = "{new_rev}" }}\n\n'
+                '[patch."https://github.com/rafael-arkhe/arkhe-chain.git"]\n'
+                f'arkhe-mmr = {{ git = "https://github.com/rafael-arkhe/arkhe", rev = "{old_rev}" }}\n',
+                encoding="utf-8",
+            )
+            proc_patch_fail = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(
+                proc_patch_fail.returncode, 1, msg=proc_patch_fail.stdout + proc_patch_fail.stderr
+            )
+            self.assertIn("patch.https://github.com/rafael-arkhe/arkhe-chain.git", proc_patch_fail.stderr)
+
+            # 3. Pino >= min_rev deve passar (EXIT=0).
+            consumer_manifest.write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/arkhe-os-verify"]\n\n'
+                "[workspace.dependencies]\n"
+                f'arkhe-mmr = {{ git = "https://github.com/rafael-arkhe/arkhe", rev = "{new_rev}" }}\n',
+                encoding="utf-8",
+            )
+            proc_ok = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stdout + proc_ok.stderr)
+
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
     """Ponto de entrada pytest para validação canônica dos módulos F1–F6."""
