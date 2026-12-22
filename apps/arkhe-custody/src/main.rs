@@ -274,7 +274,8 @@ async fn main() {
         (Some(url), Some(pub_pem_b64)) if !url.trim().is_empty() => {
             let origin = std::env::var("ARKHE_REKOR_ORIGIN")
                 .unwrap_or_else(|_| "rekor.sigstore.dev - 1193050959916656506".into());
-            let mut submitter = HttpRekorSubmitter::new(url, origin);
+            let mut submitter =
+                HttpRekorSubmitter::new(url, origin).expect("rekor submitter init");
             if let Ok(root_json) = std::env::var("ARKHE_REKOR_TRUSTED_ROOT_JSON") {
                 if !root_json.trim().is_empty() {
                     submitter = submitter.with_trusted_root_json(root_json);

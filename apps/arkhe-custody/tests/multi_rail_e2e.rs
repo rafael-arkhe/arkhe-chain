@@ -485,6 +485,7 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
         Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
         Some(Arc::new(LiveRekorRail::new(
             HttpRekorSubmitter::new(&rekor_base, rekor_origin)
+                .unwrap()
                 .with_trusted_root_json(trusted_root_json.clone()),
             Arc::new(MockRekorSigner),
         ))),

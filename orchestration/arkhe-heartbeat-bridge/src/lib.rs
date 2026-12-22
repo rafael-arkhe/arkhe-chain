@@ -27,6 +27,12 @@ use thiserror::Error;
 
 /// Separador de domínio BLAKE3 para derivação determinística do `proofHash` enviado a `SafetyPlane.sol`.
 pub const XCLOCK_PROOF_HASH_DOMAIN: &[u8] = b"ARKHE:XCLOCK:HEARTBEAT_PROOF:v1\0";
+/// Timeout padrão de conexão TCP/TLS para os clientes HTTP/JSON-RPC da ponte de heartbeat.
+pub const DEFAULT_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout padrão total de requisição HTTP/JSON-RPC da ponte de heartbeat.
+pub const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tamanho máximo aceito para respostas HTTP/JSON-RPC da ponte de heartbeat (1 MiB).
+pub const MAX_BRIDGE_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Erros fail-closed da ponte de heartbeat.
 #[derive(Debug, Error)]
@@ -43,6 +49,12 @@ pub enum BridgeError {
     DaemonRejected(String),
     #[error("erro de protocolo: {0}")]
     Protocol(#[from] arkhe_safety_protocol::ProtocolError),
+    #[error("URL de endpoint HTTP inválida: {0}")]
+    InvalidEndpointUrl(String),
+    #[error("redirecionamento HTTP rejeitado (status {0})")]
+    RedirectRejected(u16),
+    #[error("resposta HTTP excede o limite de {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
 }
 
 /// Espelho do `HeartbeatStateResponse` emitido por `xclock-heartbeat-supervisor`.
@@ -132,12 +144,15 @@ pub struct CosmWasmRpcXClockSource {
 }
 
 impl CosmWasmRpcXClockSource {
-    pub fn new(lcd_url: impl Into<String>, contract_address: impl Into<String>) -> Self {
-        Self {
+    pub fn new(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+    ) -> Result<Self, BridgeError> {
+        Ok(Self {
             client: reqwest::Client::new(),
             lcd_url: lcd_url.into().trim_end_matches('/').to_string(),
             contract_address: contract_address.into(),
-        }
+        })
     }
 }
 
@@ -244,13 +259,13 @@ impl EvmRpcSafetyPlaneSink {
         rpc_url: impl Into<String>,
         contract_address: impl Into<String>,
         relayer_address: impl Into<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, BridgeError> {
+        Ok(Self {
             client: reqwest::Client::new(),
             rpc_url: rpc_url.into(),
             contract_address: contract_address.into(),
             relayer_address: relayer_address.into(),
-        }
+        })
     }
 }
 
@@ -655,6 +670,155 @@ mod tests {
             1_700_000_000
         );
         assert_eq!(&data[68..100], &proof);
+    }
+
+    #[tokio::test]
+    async fn rpc_clients_reject_invalid_url_redirects_and_oversized_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Rejeita URLs inseguras (plain HTTP externo, userinfo, link-local/metadata).
+        for bad_url in [
+            "http://lcd.juno.example",
+            "https://user:pass@lcd.juno.example",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:1317",
+            "http://[::ffff:169.254.169.254]:8545",
+        ] {
+            assert!(
+                matches!(
+                    CosmWasmRpcXClockSource::new(bad_url, "juno1contract"),
+                    Err(BridgeError::InvalidEndpointUrl(_))
+                ),
+                "CosmWasmRpcXClockSource deve rejeitar URL insegura: {bad_url}"
+            );
+            assert!(
+                matches!(
+                    EvmRpcSafetyPlaneSink::new(bad_url, "0x1111", "0x2222"),
+                    Err(BridgeError::InvalidEndpointUrl(_))
+                ),
+                "EvmRpcSafetyPlaneSink deve rejeitar URL insegura: {bad_url}"
+            );
+        }
+
+        // 2. Rejeita redirect HTTP 302 em ambos clientes sem seguir.
+        let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let evil_hit = Arc::new(AtomicBool::new(false));
+        let evil_hit_flag = Arc::clone(&evil_hit);
+        let evil_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = evil_listener.accept().await {
+                evil_hit_flag.store(true, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = redirect_listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let xclock =
+            CosmWasmRpcXClockSource::new(format!("http://{redirect_addr}"), "juno1contract")
+                .unwrap();
+        let xclock_err = xclock
+            .fetch_heartbeat_state()
+            .await
+            .expect_err("CosmWasmRpcXClockSource deve rejeitar 302");
+        assert!(
+            matches!(xclock_err, BridgeError::RedirectRejected(302)),
+            "esperado RedirectRejected(302) em xclock, obtido: {xclock_err:?}"
+        );
+
+        let sink =
+            EvmRpcSafetyPlaneSink::new(format!("http://{redirect_addr}"), "0x1111", "0x2222")
+                .unwrap();
+        let sink_err = sink
+            .record_heartbeat(10, 1_700_000_000, [0xAAu8; 32])
+            .await
+            .expect_err("EvmRpcSafetyPlaneSink deve rejeitar 302");
+        assert!(
+            matches!(sink_err, BridgeError::RedirectRejected(302)),
+            "esperado RedirectRejected(302) em sink, obtido: {sink_err:?}"
+        );
+        redirect_task.await.unwrap();
+        evil_task.abort();
+        assert!(
+            !evil_hit.load(Ordering::SeqCst),
+            "Policy::none() não pode seguir redirect"
+        );
+
+        // 3. Rejeita resposta acima de MAX_BRIDGE_RESPONSE_BYTES em ambos clientes.
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = big_listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let oversized_len = MAX_BRIDGE_RESPONSE_BYTES + 64;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let chunk = vec![b' '; 64 * 1024];
+                let mut remaining = oversized_len;
+                while remaining > 0 {
+                    let to_write = remaining.min(chunk.len());
+                    if sock.write_all(&chunk[..to_write]).await.is_err() {
+                        break;
+                    }
+                    remaining -= to_write;
+                }
+            }
+        });
+
+        let xclock_big =
+            CosmWasmRpcXClockSource::new(format!("http://{big_addr}"), "juno1contract").unwrap();
+        let xclock_big_err = xclock_big
+            .fetch_heartbeat_state()
+            .await
+            .expect_err("CosmWasmRpcXClockSource deve rejeitar corpo oversized");
+        assert!(
+            matches!(
+                xclock_big_err,
+                BridgeError::ResponseTooLarge {
+                    max_bytes: MAX_BRIDGE_RESPONSE_BYTES
+                }
+            ),
+            "esperado ResponseTooLarge em xclock, obtido: {xclock_big_err:?}"
+        );
+
+        let sink_big =
+            EvmRpcSafetyPlaneSink::new(format!("http://{big_addr}"), "0x1111", "0x2222").unwrap();
+        let sink_big_err = sink_big
+            .record_heartbeat(11, 1_700_000_001, [0xBBu8; 32])
+            .await
+            .expect_err("EvmRpcSafetyPlaneSink deve rejeitar corpo oversized");
+        assert!(
+            matches!(
+                sink_big_err,
+                BridgeError::ResponseTooLarge {
+                    max_bytes: MAX_BRIDGE_RESPONSE_BYTES
+                }
+            ),
+            "esperado ResponseTooLarge em sink, obtido: {sink_big_err:?}"
+        );
+        let _ = big_task.await;
     }
 
     struct ToggleableXClockSource {

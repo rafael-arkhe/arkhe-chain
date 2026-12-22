@@ -405,7 +405,8 @@ async fn main() {
                 );
                 let origin = std::env::var("ARKHE_ASK_REKOR_ORIGIN")
                     .unwrap_or_else(|_| arkhe_chain::DEFAULT_REKOR_ORIGIN.into());
-                let mut http_submitter = HttpRekorSubmitter::new(rekor_url, origin);
+                let mut http_submitter = HttpRekorSubmitter::new(rekor_url, origin)
+                    .expect("falha ao inicializar cliente HTTP Rekor (URL inválida)");
                 if let Ok(root_json) = std::env::var("ARKHE_ASK_REKOR_TRUSTED_ROOT_JSON") {
                     if !root_json.trim().is_empty() {
                         http_submitter = http_submitter.with_trusted_root_json(root_json);

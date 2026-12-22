@@ -21,6 +21,20 @@ use std::time::Duration;
 /// Default public Rekor instance (`rekor.sigstore.dev` shard 0).
 pub const DEFAULT_REKOR_ORIGIN: &str = "rekor.sigstore.dev - 1193050959916656506";
 pub const DEFAULT_REKOR_BASE_URL: &str = "https://rekor.sigstore.dev";
+/// Default TCP/TLS connect timeout for Rekor HTTP requests.
+pub const DEFAULT_REKOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default overall request timeout for Rekor HTTP requests.
+pub const DEFAULT_REKOR_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum accepted HTTP response body size from Rekor (2 MiB).
+pub const MAX_REKOR_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Stable error code for rejected Rekor endpoint URLs.
+pub const REKOR_ERR_INVALID_ENDPOINT_URL: &str = "invalid-endpoint-url";
+/// Stable error code for rejected HTTP 3xx redirects from Rekor.
+pub const REKOR_ERR_REDIRECT_REJECTED: &str = "redirect-rejected";
+/// Stable error code for cross-origin `Location` headers on `409 Conflict`.
+pub const REKOR_ERR_CROSS_ORIGIN_LOCATION: &str = "cross-origin-location";
+/// Stable error code for Rekor responses exceeding [`MAX_REKOR_RESPONSE_BYTES`].
+pub const REKOR_ERR_RESPONSE_TOO_LARGE: &str = "response-too-large";
 
 /// Inclusion material captured from Rekor `inclusionProof` plus the signed entry body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,12 +387,15 @@ pub struct HttpRekorSubmitter {
 }
 
 impl HttpRekorSubmitter {
-    pub fn new(base_url: impl Into<String>, log_origin: impl Into<String>) -> Self {
+    pub fn new(
+        base_url: impl Into<String>,
+        log_origin: impl Into<String>,
+    ) -> Result<Self, ChainError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+        Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             log_origin: log_origin.into(),
             auth: None,
@@ -387,7 +404,7 @@ impl HttpRekorSubmitter {
             signing_key: None,
             client,
             store: None,
-        }
+        })
     }
 
     /// Construct a submitter with an in-memory P-256 signing key.
@@ -946,6 +963,7 @@ mod tests {
         });
 
         let submitter = HttpRekorSubmitter::new(&base_url, origin)
+            .unwrap()
             .with_trusted_root_json(trusted_root_json.clone());
         let witness = submitter
             .submit_hashedrekord(&digest, &MockRekorSigner)
@@ -954,5 +972,171 @@ mod tests {
         assert_eq!(witness.log_index, 0);
         assert_eq!(witness.tree_size, 2);
         assert!(witness.signed_entry_timestamp.is_some());
+    }
+
+    #[tokio::test]
+    async fn http_rekor_submitter_rejects_cross_origin_conflict_location_and_redirects() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Rejeita URLs inseguras (plain HTTP externo, userinfo, link-local/metadata).
+        for bad_url in [
+            "http://rekor.sigstore.dev",
+            "https://user:pass@rekor.sigstore.dev",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:8080",
+            "http://[::ffff:169.254.169.254]:8080",
+        ] {
+            assert_eq!(
+                HttpRekorSubmitter::new(bad_url, DEFAULT_REKOR_ORIGIN).err(),
+                Some(ChainError::ExternalAnchorRekor(
+                    REKOR_ERR_INVALID_ENDPOINT_URL
+                )),
+                "deve rejeitar base_url insegura: {bad_url}"
+            );
+            assert_eq!(
+                HttpRekorSubmitter::from_secret_bytes(bad_url, DEFAULT_REKOR_ORIGIN, &[0x11u8; 32])
+                    .err(),
+                Some(ChainError::ExternalAnchorRekor(
+                    REKOR_ERR_INVALID_ENDPOINT_URL
+                )),
+                "from_secret_bytes deve rejeitar base_url insegura: {bad_url}"
+            );
+        }
+
+        // 2. Rejeita redirect HTTP 302 sem seguir para outro host/endpoint.
+        let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let evil_hit = Arc::new(AtomicBool::new(false));
+        let evil_hit_flag = Arc::clone(&evil_hit);
+        let evil_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = evil_listener.accept().await {
+                evil_hit_flag.store(true, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            let (mut sock, _) = redirect_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let submitter = HttpRekorSubmitter::from_secret_bytes(
+            format!("http://{redirect_addr}"),
+            DEFAULT_REKOR_ORIGIN,
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        let err = submitter
+            .submit_checkpoint_digest(&[0xAAu8; 32])
+            .await
+            .expect_err("redirect 302 deve falhar fechado");
+        redirect_task.await.unwrap();
+        evil_task.abort();
+        assert_eq!(
+            err,
+            ChainError::ExternalAnchorRekor(REKOR_ERR_REDIRECT_REJECTED)
+        );
+        assert!(
+            !evil_hit.load(Ordering::SeqCst),
+            "Policy::none() não pode seguir redirect para servidor externo"
+        );
+
+        // 3. Rejeita Location cross-origin em 409 Conflict antes de emitir GET.
+        let cross_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cross_addr = cross_listener.local_addr().unwrap();
+        let cross_hit = Arc::new(AtomicBool::new(false));
+        let cross_hit_flag = Arc::clone(&cross_hit);
+        let cross_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = cross_listener.accept().await {
+                cross_hit_flag.store(true, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let conflict_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let conflict_addr = conflict_listener.local_addr().unwrap();
+        let conflict_task = tokio::spawn(async move {
+            let (mut sock, _) = conflict_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 409 Conflict\r\nLocation: http://{cross_addr}/api/v1/log/entries/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let conflict_submitter = HttpRekorSubmitter::from_secret_bytes(
+            format!("http://{conflict_addr}"),
+            DEFAULT_REKOR_ORIGIN,
+            &[0x33u8; 32],
+        )
+        .unwrap();
+        let conflict_err = conflict_submitter
+            .submit_checkpoint_digest(&[0xBBu8; 32])
+            .await
+            .expect_err("Location cross-origin em 409 Conflict deve falhar fechado");
+        conflict_task.await.unwrap();
+        cross_task.abort();
+        assert_eq!(
+            conflict_err,
+            ChainError::ExternalAnchorRekor(REKOR_ERR_CROSS_ORIGIN_LOCATION)
+        );
+        assert!(
+            !cross_hit.load(Ordering::SeqCst),
+            "409 Conflict cross-origin não pode disparar GET externo"
+        );
+
+        // 4. Rejeita resposta acima de MAX_REKOR_RESPONSE_BYTES.
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_task = tokio::spawn(async move {
+            let (mut sock, _) = big_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let oversized_len = MAX_REKOR_RESPONSE_BYTES + 64;
+            let head = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = vec![b' '; 64 * 1024];
+            let mut remaining = oversized_len;
+            while remaining > 0 {
+                let to_write = remaining.min(chunk.len());
+                if sock.write_all(&chunk[..to_write]).await.is_err() {
+                    break;
+                }
+                remaining -= to_write;
+            }
+        });
+
+        let big_submitter = HttpRekorSubmitter::from_secret_bytes(
+            format!("http://{big_addr}"),
+            DEFAULT_REKOR_ORIGIN,
+            &[0x44u8; 32],
+        )
+        .unwrap();
+        let big_err = big_submitter
+            .submit_checkpoint_digest(&[0xCCu8; 32])
+            .await
+            .expect_err("resposta acima de MAX_REKOR_RESPONSE_BYTES deve falhar fechado");
+        let _ = big_task.await;
+        assert_eq!(
+            big_err,
+            ChainError::ExternalAnchorRekor(REKOR_ERR_RESPONSE_TOO_LARGE)
+        );
     }
 }

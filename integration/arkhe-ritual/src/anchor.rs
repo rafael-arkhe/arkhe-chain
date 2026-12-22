@@ -28,7 +28,15 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
+use std::time::Duration;
 use uuid::Uuid;
+
+/// Timeout padrão de conexão TCP/TLS ao `arkhe-anchor-gateway`.
+pub const DEFAULT_GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout padrão total de requisição ao `arkhe-anchor-gateway`.
+pub const DEFAULT_GATEWAY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tamanho máximo aceito para o corpo JSON retornado pelo `arkhe-anchor-gateway` (1 MiB).
+pub const MAX_GATEWAY_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Resultado de uma inserção incremental O(log N) de folha no MMR de um tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1056,6 +1064,122 @@ mod tests {
         assert!(HttpRitualAnchorGateway::new("http://gw.example:8080", "tok").is_err());
         assert!(HttpRitualAnchorGateway::new("https://gw.example", "tok").is_ok());
         assert!(HttpRitualAnchorGateway::new("http://127.0.0.1:8080", "tok").is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_ritual_anchor_gateway_rejects_redirect_and_oversized_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        // 1. Rejeita URLs com userinfo ou endereços link-local/metadata.
+        for bad_url in [
+            "https://user:pass@gw.example",
+            "https://169.254.169.254",
+            "http://169.254.169.254:8080",
+            "http://[fe80::1]:8080",
+            "http://[::ffff:169.254.169.254]:8080",
+        ] {
+            assert!(
+                matches!(
+                    HttpRitualAnchorGateway::new(bad_url, "tok"),
+                    Err(Error::InvalidEndpointUrl(_))
+                ),
+                "deve rejeitar URL de gateway insegura: {bad_url}"
+            );
+        }
+
+        // 2. Rejeita redirect HTTP 302 sem seguir para servidor externo.
+        let evil_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        evil_listener.set_nonblocking(true).unwrap();
+        let evil_hit = Arc::new(AtomicBool::new(false));
+        let evil_hit_flag = Arc::clone(&evil_hit);
+        let evil_done = Arc::new(AtomicBool::new(false));
+        let evil_done_flag = Arc::clone(&evil_done);
+        let evil_thread = std::thread::spawn(move || {
+            while !evil_done_flag.load(Ordering::SeqCst) {
+                if let Ok((mut sock, _)) = evil_listener.accept() {
+                    evil_hit_flag.store(true, Ordering::SeqCst);
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut sock, _) = redirect_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let gw = HttpRitualAnchorGateway::new(format!("http://{redirect_addr}"), "tok").unwrap();
+        let redirect_err = gw
+            .timestamp_and_cosign([0x11u8; 32], [0x22u8; 32], WITNESS_SIG_DOMAIN)
+            .await
+            .expect_err("redirect 302 deve falhar fechado");
+        redirect_thread.join().unwrap();
+        evil_done.store(true, Ordering::SeqCst);
+        evil_thread.join().unwrap();
+        assert!(
+            matches!(redirect_err, Error::RedirectRejected(302)),
+            "esperado RedirectRejected(302), obtido: {redirect_err:?}"
+        );
+        assert!(
+            !evil_hit.load(Ordering::SeqCst),
+            "Policy::none() não pode seguir redirect"
+        );
+
+        // 3. Rejeita corpo acima de MAX_GATEWAY_RESPONSE_BYTES.
+        let big_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_thread = std::thread::spawn(move || {
+            let (mut sock, _) = big_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let oversized_len = MAX_GATEWAY_RESPONSE_BYTES + 64;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let chunk = vec![b' '; 64 * 1024];
+            let mut remaining = oversized_len;
+            while remaining > 0 {
+                let to_write = remaining.min(chunk.len());
+                if sock.write_all(&chunk[..to_write]).is_err() {
+                    break;
+                }
+                remaining -= to_write;
+            }
+        });
+
+        let big_gw = HttpRitualAnchorGateway::new(format!("http://{big_addr}"), "tok").unwrap();
+        let big_err = big_gw
+            .timestamp_and_cosign([0x33u8; 32], [0x44u8; 32], WITNESS_SIG_DOMAIN)
+            .await
+            .expect_err("resposta acima de MAX_GATEWAY_RESPONSE_BYTES deve falhar fechado");
+        let _ = big_thread.join();
+        assert!(
+            matches!(
+                big_err,
+                Error::ResponseTooLarge {
+                    max_bytes: MAX_GATEWAY_RESPONSE_BYTES
+                }
+            ),
+            "esperado ResponseTooLarge, obtido: {big_err:?}"
+        );
     }
 
     #[test]

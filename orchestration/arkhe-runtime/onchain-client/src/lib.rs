@@ -5,6 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+/// Timeout padrão de conexão TCP/TLS para chamadas JSON-RPC EVM/Solana.
+pub const DEFAULT_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout padrão total para chamadas JSON-RPC EVM/Solana.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tamanho máximo aceito para o corpo JSON-RPC (1 MiB).
+pub const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// ID canônico do programa Anchor `arkhe-verify` na Solana (`arkhe-solana/programs/arkhe-verify/src/lib.rs`).
 pub const ARKHE_VERIFY_PROGRAM_ID: &str = "85bCURXZaXqGuFG6iwAUVnjexm5FwNZwUj9odzUAJwaY";
@@ -112,6 +120,12 @@ pub enum OnchainClientError {
     TransactionReverted(String),
     #[error("validação de ancoragem MMR Solana rejeitada: {0}")]
     MmrAnchor(#[from] MmrAnchorError),
+    #[error("URL de endpoint RPC inválida: {0}")]
+    InvalidEndpointUrl(String),
+    #[error("redirecionamento HTTP rejeitado (status {0})")]
+    RedirectRejected(u16),
+    #[error("resposta HTTP excede o limite de {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
 }
 
 /// Erros fail-closed de validação para atualização de raiz MMR no `arkhe-verify` (Solana),
@@ -170,12 +184,15 @@ struct JsonRpcResponse {
 
 impl AgievmOnchainClient {
     /// Cria um cliente apontando para um endpoint JSON-RPC EVM (ex.: Anvil ou Arbitrum).
-    pub fn new(rpc_url: impl Into<String>, addresses: AgievmContractAddresses) -> Self {
-        Self {
+    pub fn new(
+        rpc_url: impl Into<String>,
+        addresses: AgievmContractAddresses,
+    ) -> Result<Self, OnchainClientError> {
+        Ok(Self {
             rpc_url: rpc_url.into(),
             http: reqwest::Client::new(),
             addresses,
-        }
+        })
     }
 
     /// Retorna os endereços dos contratos AGIEVM configurados.
@@ -671,17 +688,21 @@ pub struct SolanaMmrAnchorClient {
 impl Default for SolanaMmrAnchorClient {
     fn default() -> Self {
         Self::new(ARKHE_VERIFY_PROGRAM_ID, None)
+            .expect("SolanaMmrAnchorClient padrão sem rpc_url deve inicializar")
     }
 }
 
 impl SolanaMmrAnchorClient {
     /// Cria um cliente de ancoragem MMR para `arkhe-verify`.
-    pub fn new(program_id: impl Into<String>, rpc_url: Option<String>) -> Self {
-        Self {
+    pub fn new(
+        program_id: impl Into<String>,
+        rpc_url: Option<String>,
+    ) -> Result<Self, OnchainClientError> {
+        Ok(Self {
             program_id: program_id.into(),
             rpc_url,
             http: reqwest::Client::new(),
-        }
+        })
     }
 
     /// Calcula o discriminador Anchor de 8 bytes `sha256("global:update_mmr_root")[..8]`.

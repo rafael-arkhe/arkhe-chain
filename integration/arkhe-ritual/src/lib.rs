@@ -17,6 +17,12 @@ pub enum Error {
     Encoding(#[from] serde_json::Error),
     #[error("migration: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
+    #[error("invalid endpoint url: {0}")]
+    InvalidEndpointUrl(String),
+    #[error("http redirect rejected (status {0})")]
+    RedirectRejected(u16),
+    #[error("http response exceeds limit of {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
 }
 pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) fn require(ok: bool, reason: &'static str) -> Result<()> {
