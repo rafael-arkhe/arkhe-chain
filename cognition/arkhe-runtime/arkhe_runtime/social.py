@@ -47,6 +47,13 @@ _CONTEND_ACTION_LIKELIHOOD = {
     "DISTRESS": 0.35,
 }
 
+# Verossimilhança específica quando sinal emergente validado indica demanda de capacidade.
+_DISTRESS_SIGNAL_LIKELIHOOD = {
+    "COOPERATE": 0.15,
+    "CONTEND": 0.15,
+    "DISTRESS": 0.85,
+}
+
 _CONTEND_ACTIONS = frozenset({"CONSUME", "CONTEND", "FAILURE", "REJECTED", "TIMEOUT"})
 _DISTRESS_ACTIONS = frozenset({"DISTRESS_SIGNAL", "DISTRESS", "REQUEST_CAPACITY"})
 
@@ -512,13 +519,25 @@ def compute_topology_proposal_digest(
 
 
 def verify_topology_receipt(
-    decision: TopologySelectionDecision,
+    decision: TopologySelectionDecision | EmergentSignalProposal,
     action_gate_payload: Mapping[str, Any] | None,
 ) -> bool:
-    """Valida em modo fail-closed o recibo do `ActionGate` para uma mudança de topologia."""
-    if not isinstance(decision, TopologySelectionDecision):
+    """Valida em modo fail-closed o recibo do `ActionGate` para topologia ou codebook emergente."""
+    if isinstance(decision, TopologySelectionDecision):
+        allowed_actions: tuple[str, ...] = TOPOLOGY_ACTIONS
+    elif isinstance(decision, EmergentSignalProposal):
+        allowed_actions = SIGNAL_ACTIONS
+        if decision.budget_violation is not None:
+            return False
+        if abs(int(decision.delta_bps)) > decision.budget.max_drift_bps:
+            return False
+        if decision.symbol_bit_length <= 0 or decision.symbol_bit_length > decision.budget.max_bits:
+            return False
+        if len(decision.proposed_weights_bps) > decision.budget.max_symbols:
+            return False
+    else:
         return False
-    if not decision.requires_action_gate or decision.action not in TOPOLOGY_ACTIONS:
+    if not decision.requires_action_gate or decision.action not in allowed_actions:
         return False
     if not isinstance(action_gate_payload, Mapping):
         return False
@@ -537,6 +556,57 @@ def verify_topology_receipt(
     if decision.receipt_hash is not None and decision.receipt_hash != receipt_hash:
         return False
     return True
+
+
+def _normalize_signal_feedback(
+    signal_feedback: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Normaliza eventos de retroalimentação símbolo->ação por sucesso/falha de coordenação."""
+    if signal_feedback is None:
+        return []
+    raw_items: list[tuple[str | None, Mapping[str, Any]]] = []
+    if isinstance(signal_feedback, Mapping):
+        for map_peer_id, item in sorted(signal_feedback.items()):
+            if isinstance(item, Mapping):
+                raw_items.append((str(map_peer_id), item))
+    else:
+        for item in signal_feedback:
+            if isinstance(item, Mapping):
+                raw_peer = item.get("peer_id", item.get("id"))
+                raw_items.append((None if raw_peer is None else str(raw_peer), item))
+
+    normalized: list[dict[str, Any]] = []
+    for peer_id, item in raw_items:
+        raw_symbol = item.get("symbol", item.get("signal"))
+        symbol = "" if raw_symbol is None else str(raw_symbol).strip()
+        raw_target = item.get("target_action", item.get("action"))
+        target_action = "" if raw_target is None else str(raw_target).strip().upper()
+        explicit_delta = item.get("delta_bps")
+        success: bool | None = None
+        if isinstance(item.get("success"), bool):
+            success = item["success"]
+        elif item.get("failed") is True or item.get("failure") is True:
+            success = False
+        else:
+            outcome = str(item.get("outcome", "")).strip().upper()
+            if outcome in {"SUCCESS", "OK", "APPROVED", "COOPERATE"}:
+                success = True
+            elif outcome in {"FAILURE", "FAIL", "FAILED", "TIMEOUT", "REJECTED", "FAULT"}:
+                success = False
+        if explicit_delta is None and success is None:
+            continue
+        normalized.append(
+            {
+                "peer_id": peer_id or "peer",
+                "symbol": symbol,
+                "target_action": target_action,
+                "success": success,
+                "delta_bps": None
+                if explicit_delta is None
+                else _require_strict_int("delta_bps", explicit_delta),
+            }
+        )
+    return normalized
 
 
 def _normalize_peer_outcomes(
@@ -595,17 +665,25 @@ def _normalize_peer_outcomes(
 
 
 class TheoryOfMind:
-    def __init__(self) -> None:
+    def __init__(self, *, signal_budget: EmergentSignalBudget | None = None) -> None:
         self.beliefs: dict[str, np.ndarray] = {}
         self.topology_edges: dict[str, PeerTopologyEdge] = {}
         self.topology_receipts: list[dict[str, Any]] = []
+        self.signal_codebook: EmergentSignalCodebook = EmergentSignalCodebook(
+            budget=signal_budget or EmergentSignalBudget()
+        )
+        self.signal_receipts: list[dict[str, Any]] = []
+        self.last_observed_signals: dict[str, str] = {}
 
     def clone(self) -> TheoryOfMind:
         """Cria cópia independente para avaliação counterfactual livre de efeitos colaterais."""
-        copy_obj = TheoryOfMind()
+        copy_obj = TheoryOfMind(signal_budget=self.signal_codebook.budget)
         copy_obj.beliefs = {k: v.copy() for k, v in self.beliefs.items()}
         copy_obj.topology_edges = dict(self.topology_edges)
         copy_obj.topology_receipts = [dict(item) for item in self.topology_receipts]
+        copy_obj.signal_codebook = self.signal_codebook.clone()
+        copy_obj.signal_receipts = [dict(item) for item in self.signal_receipts]
+        copy_obj.last_observed_signals = dict(self.last_observed_signals)
         return copy_obj
 
     def capture_state(self) -> dict[str, Any]:
@@ -618,6 +696,9 @@ class TheoryOfMind:
                 peer_id: edge.to_dict() for peer_id, edge in self.topology_edges.items()
             },
             "topology_receipts": [dict(item) for item in self.topology_receipts],
+            "signal_codebook": self.signal_codebook.to_dict(),
+            "signal_receipts": [dict(item) for item in self.signal_receipts],
+            "last_observed_signals": dict(self.last_observed_signals),
         }
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
@@ -641,19 +722,62 @@ class TheoryOfMind:
                 if isinstance(raw_receipts, list)
                 else []
             )
+            raw_codebook = state.get("signal_codebook")
+            if isinstance(raw_codebook, Mapping):
+                self.signal_codebook = EmergentSignalCodebook.from_dict(raw_codebook)
+            else:
+                self.signal_codebook = EmergentSignalCodebook(budget=self.signal_codebook.budget)
+            raw_sig_receipts = state.get("signal_receipts")
+            self.signal_receipts = (
+                [dict(item) for item in raw_sig_receipts if isinstance(item, Mapping)]
+                if isinstance(raw_sig_receipts, list)
+                else []
+            )
+            raw_last_signals = state.get("last_observed_signals")
+            self.last_observed_signals = (
+                {str(k): str(v) for k, v in raw_last_signals.items()}
+                if isinstance(raw_last_signals, Mapping)
+                else {}
+            )
             return
 
         # Compatibilidade retroativa com formato legado `{agent_id: [p0, p1, p2]}`.
         self.beliefs = {agent_id: np.asarray(vec, dtype=float) for agent_id, vec in state.items()}
         self.topology_edges = {}
         self.topology_receipts = []
+        self.signal_codebook = EmergentSignalCodebook(budget=self.signal_codebook.budget)
+        self.signal_receipts = []
+        self.last_observed_signals = {}
 
-    def observe(self, agent_id: str, load: float, action: str = "") -> dict[str, Any]:
+    def observe(
+        self,
+        agent_id: str,
+        load: float,
+        action: str = "",
+        *,
+        signal: str | None = None,
+    ) -> dict[str, Any]:
         posterior = self.beliefs.get(agent_id, np.full(3, 1.0 / 3.0))
         cleaned_action = str(action).strip().upper()
-        if cleaned_action in _CONTEND_ACTIONS:
+        decoded_signal_action: str | None = None
+        decoded_signal_weight_bps = 0
+        if signal is not None and str(signal).strip():
+            cleaned_signal = str(signal).strip()
+            self.last_observed_signals[agent_id] = cleaned_signal
+            decoded_signal_action, decoded_signal_weight_bps = self.signal_codebook.decode_signal(
+                cleaned_signal
+            )
+        else:
+            self.last_observed_signals.pop(agent_id, None)
+
+        if decoded_signal_action == "ISOLATE_PEER" or cleaned_action in _CONTEND_ACTIONS:
             likelihood = np.array(
                 [_CONTEND_ACTION_LIKELIHOOD[intent] for intent in INTENTS],
+                dtype=float,
+            )
+        elif decoded_signal_action == "OFFER_CAPACITY":
+            likelihood = np.array(
+                [_DISTRESS_SIGNAL_LIKELIHOOD[intent] for intent in INTENTS],
                 dtype=float,
             )
         else:
@@ -674,11 +798,28 @@ class TheoryOfMind:
             "agent_id": agent_id,
             "intent": INTENTS[index],
             "posterior": {name: float(posterior[i]) for i, name in enumerate(INTENTS)},
+            "decoded_signal_action": decoded_signal_action,
+            "decoded_signal_weight_bps": decoded_signal_weight_bps,
         }
 
     def social_act(self, own_anchor: str) -> str | None:
         if own_anchor == "CRITICAL_STRESS":
             return None
+        signal_isolate = False
+        signal_offer = False
+        for peer_id, raw_sig in self.last_observed_signals.items():
+            decoded_act, _weight = self.signal_codebook.decode_signal(raw_sig)
+            if decoded_act == "ISOLATE_PEER":
+                signal_isolate = True
+            elif decoded_act == "OFFER_CAPACITY":
+                edge = self.topology_edges.get(peer_id)
+                if edge is None or not edge.isolated:
+                    signal_offer = True
+        if signal_isolate:
+            return "ISOLATE_PEER"
+        if signal_offer:
+            return "OFFER_CAPACITY"
+
         distressed = False
         contending = False
         for peer_id, posterior in self.beliefs.items():
@@ -984,9 +1125,256 @@ class TheoryOfMind:
         own_anchor: str = "NOMINAL_ACTIVE",
         step_bps: int = 1_500,
     ) -> EmergentSignalProposal:
-        """Contrato: propõe atualização limitada do `EmergentSignalCodebook` sujeita ao `ActionGate`."""
-        raise NotImplementedError(
-            "propose_signal_update será implementado no commit de implementação"
+        """Propõe atualização limitada do `EmergentSignalCodebook` sujeita ao `ActionGate`.
+
+        Não muta `self.signal_codebook`: a efetivação ocorre exclusivamente via
+        `apply_signal_update(..., gate_approved=True, receipt_hash=...)`.
+        """
+        step_int = _require_strict_int("step_bps", step_bps)
+        if step_int <= 0:
+            raise ValueError(f"step_bps deve ser positivo: {step_int}")
+
+        hash_before = self.signal_codebook.canonical_hash()
+        current_weights = {
+            sym: dict(actions) for sym, actions in self.signal_codebook.weights_bps.items()
+        }
+        items = _normalize_signal_feedback(signal_feedback)
+
+        if own_anchor == "CRITICAL_STRESS" or not items:
+            rationale = (
+                "viability_critical_overrides_emergent_signal"
+                if own_anchor == "CRITICAL_STRESS"
+                else "no_signal_feedback"
+            )
+            digest = compute_signal_proposal_digest(
+                action=None,
+                symbol=None,
+                target_action=None,
+                target_peers=(),
+                codebook_hash_before=hash_before,
+                codebook_hash_after=hash_before,
+                delta_bps=0,
+                own_anchor=own_anchor,
+            )
+            return EmergentSignalProposal(
+                action=None,
+                symbol=None,
+                target_action=None,
+                target_peers=(),
+                proposed_weights_bps=current_weights,
+                delta_bps=0,
+                symbol_bit_length=0,
+                codebook_hash_before=hash_before,
+                codebook_hash_after=hash_before,
+                budget=self.signal_codebook.budget,
+                requires_action_gate=False,
+                proposal_digest=digest,
+                rationale=rationale,
+                gate_approved=False,
+                receipt_hash=None,
+                terminal_state="NO_OP",
+                budget_violation=None,
+            )
+
+        candidate_weights = {sym: dict(actions) for sym, actions in current_weights.items()}
+        candidate_usage = dict(self.signal_codebook.symbol_usage)
+        target_peers: list[str] = []
+        last_symbol: str | None = None
+        last_target_action: str | None = None
+        max_abs_delta = 0
+        signed_primary_delta = 0
+
+        for item in items:
+            peer_id = str(item["peer_id"])
+            symbol = str(item["symbol"])
+            target_action = str(item["target_action"])
+            raw_delta = item["delta_bps"]
+            if raw_delta is not None:
+                delta_bps = int(raw_delta)
+            else:
+                delta_bps = step_int if item["success"] is True else -step_int
+
+            row = candidate_weights.setdefault(
+                symbol,
+                {act: DEFAULT_SIGNAL_WEIGHT_BPS for act in TOPOLOGY_ACTIONS},
+            )
+            if target_action in TOPOLOGY_ACTIONS:
+                old_w = int(row.get(target_action, DEFAULT_SIGNAL_WEIGHT_BPS))
+                new_w = max(0, min(BPS_SCALE, old_w + delta_bps))
+                row[target_action] = new_w
+                if delta_bps > 0:
+                    competing_decay = max(1, delta_bps // 2)
+                    for other_act in TOPOLOGY_ACTIONS:
+                        if other_act != target_action:
+                            other_old = int(row.get(other_act, DEFAULT_SIGNAL_WEIGHT_BPS))
+                            row[other_act] = max(0, other_old - competing_decay)
+
+            if symbol:
+                candidate_usage[symbol] = candidate_usage.get(symbol, 0) + 1
+
+            violation = self.signal_codebook.validate_candidate_update(
+                symbol=symbol,
+                target_action=target_action,
+                delta_bps=delta_bps,
+                candidate_weights_bps=candidate_weights,
+                candidate_usage=candidate_usage,
+            )
+            if violation is not None:
+                bit_len = self.signal_codebook.symbol_bit_length(symbol) if symbol else 0
+                digest = compute_signal_proposal_digest(
+                    action=None,
+                    symbol=symbol or None,
+                    target_action=target_action or None,
+                    target_peers=tuple(sorted(set(target_peers) | {peer_id})),
+                    codebook_hash_before=hash_before,
+                    codebook_hash_after=hash_before,
+                    delta_bps=delta_bps,
+                    own_anchor=own_anchor,
+                )
+                return EmergentSignalProposal(
+                    action=None,
+                    symbol=symbol or None,
+                    target_action=target_action or None,
+                    target_peers=tuple(sorted(set(target_peers) | {peer_id})),
+                    proposed_weights_bps=current_weights,
+                    delta_bps=delta_bps,
+                    symbol_bit_length=bit_len,
+                    codebook_hash_before=hash_before,
+                    codebook_hash_after=hash_before,
+                    budget=self.signal_codebook.budget,
+                    requires_action_gate=False,
+                    proposal_digest=digest,
+                    rationale=f"fail_closed:{violation}",
+                    gate_approved=False,
+                    receipt_hash=None,
+                    terminal_state="G_FAIL",
+                    budget_violation=violation,
+                )
+
+            if peer_id not in target_peers:
+                target_peers.append(peer_id)
+            last_symbol = symbol
+            last_target_action = target_action
+            if abs(delta_bps) >= max_abs_delta:
+                max_abs_delta = abs(delta_bps)
+                signed_primary_delta = delta_bps
+
+        # Verifica drift acumulado por símbolo contra max_drift_bps.
+        for sym, actions in candidate_weights.items():
+            prev_row = current_weights.get(
+                sym, {act: DEFAULT_SIGNAL_WEIGHT_BPS for act in TOPOLOGY_ACTIONS}
+            )
+            for act in TOPOLOGY_ACTIONS:
+                cum_delta = abs(
+                    int(actions.get(act, DEFAULT_SIGNAL_WEIGHT_BPS))
+                    - int(prev_row.get(act, DEFAULT_SIGNAL_WEIGHT_BPS))
+                )
+                if cum_delta > self.signal_codebook.budget.max_drift_bps:
+                    violation = f"budget_overflow:max_drift_bps:{cum_delta}>{self.signal_codebook.budget.max_drift_bps}"
+                    bit_len = (
+                        self.signal_codebook.symbol_bit_length(last_symbol) if last_symbol else 0
+                    )
+                    digest = compute_signal_proposal_digest(
+                        action=None,
+                        symbol=last_symbol,
+                        target_action=last_target_action,
+                        target_peers=tuple(sorted(target_peers)),
+                        codebook_hash_before=hash_before,
+                        codebook_hash_after=hash_before,
+                        delta_bps=cum_delta,
+                        own_anchor=own_anchor,
+                    )
+                    return EmergentSignalProposal(
+                        action=None,
+                        symbol=last_symbol,
+                        target_action=last_target_action,
+                        target_peers=tuple(sorted(target_peers)),
+                        proposed_weights_bps=current_weights,
+                        delta_bps=cum_delta,
+                        symbol_bit_length=bit_len,
+                        codebook_hash_before=hash_before,
+                        codebook_hash_after=hash_before,
+                        budget=self.signal_codebook.budget,
+                        requires_action_gate=False,
+                        proposal_digest=digest,
+                        rationale=f"fail_closed:{violation}",
+                        gate_approved=False,
+                        receipt_hash=None,
+                        terminal_state="G_FAIL",
+                        budget_violation=violation,
+                    )
+
+        if candidate_weights == current_weights:
+            digest = compute_signal_proposal_digest(
+                action=None,
+                symbol=last_symbol,
+                target_action=last_target_action,
+                target_peers=tuple(sorted(target_peers)),
+                codebook_hash_before=hash_before,
+                codebook_hash_after=hash_before,
+                delta_bps=0,
+                own_anchor=own_anchor,
+            )
+            return EmergentSignalProposal(
+                action=None,
+                symbol=last_symbol,
+                target_action=last_target_action,
+                target_peers=tuple(sorted(target_peers)),
+                proposed_weights_bps=current_weights,
+                delta_bps=0,
+                symbol_bit_length=(
+                    self.signal_codebook.symbol_bit_length(last_symbol) if last_symbol else 0
+                ),
+                codebook_hash_before=hash_before,
+                codebook_hash_after=hash_before,
+                budget=self.signal_codebook.budget,
+                requires_action_gate=False,
+                proposal_digest=digest,
+                rationale="signal_codebook_steady",
+                gate_approved=False,
+                receipt_hash=None,
+                terminal_state="NO_OP",
+                budget_violation=None,
+            )
+
+        candidate_codebook = EmergentSignalCodebook(
+            budget=self.signal_codebook.budget,
+            weights_bps=candidate_weights,
+            symbol_usage=candidate_usage,
+            revision=self.signal_codebook.revision + 1,
+            last_receipt_hash=self.signal_codebook.last_receipt_hash,
+        )
+        hash_after = candidate_codebook.canonical_hash()
+        peers_tuple = tuple(sorted(target_peers))
+        bit_len = self.signal_codebook.symbol_bit_length(last_symbol) if last_symbol else 0
+        digest = compute_signal_proposal_digest(
+            action="UPDATE_SIGNAL_CODEBOOK",
+            symbol=last_symbol,
+            target_action=last_target_action,
+            target_peers=peers_tuple,
+            codebook_hash_before=hash_before,
+            codebook_hash_after=hash_after,
+            delta_bps=signed_primary_delta,
+            own_anchor=own_anchor,
+        )
+        return EmergentSignalProposal(
+            action="UPDATE_SIGNAL_CODEBOOK",
+            symbol=last_symbol,
+            target_action=last_target_action,
+            target_peers=peers_tuple,
+            proposed_weights_bps=candidate_weights,
+            delta_bps=signed_primary_delta,
+            symbol_bit_length=bit_len,
+            codebook_hash_before=hash_before,
+            codebook_hash_after=hash_after,
+            budget=self.signal_codebook.budget,
+            requires_action_gate=True,
+            proposal_digest=digest,
+            rationale=f"update_emergent_signal:{last_symbol}->{last_target_action}",
+            gate_approved=False,
+            receipt_hash=None,
+            terminal_state="PENDING",
+            budget_violation=None,
         )
 
     def apply_signal_update(
@@ -996,10 +1384,76 @@ class TheoryOfMind:
         gate_approved: bool,
         receipt_hash: str | None = None,
     ) -> EmergentSignalProposal:
-        """Contrato: efetiva proposta de sinalização em modo fail-closed após aprovação do `ActionGate`."""
-        raise NotImplementedError(
-            "apply_signal_update será implementado no commit de implementação"
-        )
+        """Efetiva proposta de sinalização em modo fail-closed após aprovação do `ActionGate`."""
+        if proposal.budget_violation is not None:
+            return replace(
+                proposal,
+                gate_approved=False,
+                receipt_hash=None,
+                terminal_state="G_FAIL",
+            )
+        if proposal.requires_action_gate:
+            if (
+                not gate_approved
+                or not _is_valid_receipt_hash(receipt_hash)
+                or proposal.codebook_hash_before != self.signal_codebook.canonical_hash()
+                or proposal.symbol is None
+                or proposal.target_action is None
+            ):
+                return replace(
+                    proposal,
+                    gate_approved=False,
+                    receipt_hash=None,
+                    terminal_state="G_FAIL",
+                )
+            next_usage = dict(self.signal_codebook.symbol_usage)
+            next_usage[proposal.symbol] = next_usage.get(proposal.symbol, 0) + 1
+            violation = self.signal_codebook.validate_candidate_update(
+                symbol=proposal.symbol,
+                target_action=proposal.target_action,
+                delta_bps=proposal.delta_bps,
+                candidate_weights_bps=proposal.proposed_weights_bps,
+                candidate_usage=next_usage,
+            )
+            if violation is not None:
+                return replace(
+                    proposal,
+                    gate_approved=False,
+                    receipt_hash=None,
+                    terminal_state="G_FAIL",
+                    budget_violation=violation,
+                )
+
+            self.signal_codebook = EmergentSignalCodebook(
+                budget=self.signal_codebook.budget,
+                weights_bps=proposal.proposed_weights_bps,
+                symbol_usage=next_usage,
+                revision=self.signal_codebook.revision + 1,
+                last_receipt_hash=receipt_hash,
+            )
+            finalized = replace(
+                proposal,
+                codebook_hash_after=self.signal_codebook.canonical_hash(),
+                gate_approved=True,
+                receipt_hash=receipt_hash,
+                terminal_state="E_EXEC",
+            )
+            self.signal_receipts.append(
+                {
+                    "action": finalized.action,
+                    "symbol": finalized.symbol,
+                    "target_action": finalized.target_action,
+                    "target_peers": list(finalized.target_peers),
+                    "codebook_hash_before": finalized.codebook_hash_before,
+                    "codebook_hash_after": finalized.codebook_hash_after,
+                    "proposal_digest": finalized.proposal_digest,
+                    "receipt_hash": finalized.receipt_hash,
+                    "terminal_state": finalized.terminal_state,
+                }
+            )
+            return finalized
+
+        return replace(proposal, gate_approved=False, receipt_hash=None, terminal_state="NO_OP")
 
     def social_planning_context(
         self,
@@ -1022,7 +1476,9 @@ class TheoryOfMind:
         selected_peer = self.select_delegation_peer(peer_weights=peer_weights)
 
         action_bias: dict[str, float] = {}
+        emitted_signal: str | None = None
         if own_anchor != "CRITICAL_STRESS" and act in TOPOLOGY_ACTIONS:
+            emitted_signal = self.signal_codebook.encode_signal(act)
             if act == "ISOLATE_PEER":
                 isolation_pressure = max(iso_weights.values(), default=0.8)
                 strength = max(0.5, isolation_pressure)
@@ -1047,4 +1503,7 @@ class TheoryOfMind:
             "isolation_weights": iso_weights,
             "selected_delegation_peer": selected_peer,
             "target_peers": list(proposal.target_peers) if proposal is not None else [],
+            "emitted_signal": emitted_signal,
+            "codebook_hash": self.signal_codebook.canonical_hash(),
+            "signal_budget": self.signal_codebook.budget.to_dict(),
         }
