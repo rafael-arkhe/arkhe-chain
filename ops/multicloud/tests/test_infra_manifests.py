@@ -1665,6 +1665,189 @@ class InfraManifestTests(unittest.TestCase):
             'output "dnssec_enabled" em environments/routing/main.tf deve referenciar module.routing.dnssec_enabled',
         )
 
+    def test_argocd_appproject_whitelists_all_arkhe_service_kinds(self):
+        self.assertTrue(
+            CNPG_APP_PROJECT.is_file(),
+            f"Manifesto AppProject ausente: {CNPG_APP_PROJECT.relative_to(ROOT)}",
+        )
+        self.assertNotIn(
+            b"\r\n",
+            CNPG_APP_PROJECT.read_bytes(),
+            f"Manifesto AppProject contém CRLF: {CNPG_APP_PROJECT.relative_to(ROOT)}",
+        )
+
+        app_project = yaml.safe_load(CNPG_APP_PROJECT.read_text(encoding="utf-8"))
+        self.assertEqual(app_project.get("apiVersion"), "argoproj.io/v1alpha1")
+        self.assertEqual(app_project.get("kind"), "AppProject")
+
+        spec = app_project.get("spec", {})
+        cluster_entries = spec.get("clusterResourceWhitelist", [])
+        namespace_entries = spec.get("namespaceResourceWhitelist", [])
+        self.assertIsInstance(cluster_entries, list)
+        self.assertIsInstance(namespace_entries, list)
+
+        # Fail-closed: nenhum curinga '*' permitido nas whitelists do AppProject.
+        for list_name, entries in (
+            ("spec.clusterResourceWhitelist", cluster_entries),
+            ("spec.namespaceResourceWhitelist", namespace_entries),
+        ):
+            for entry in entries:
+                self.assertIsInstance(entry, dict, f"Entrada inválida em {list_name}: {entry!r}")
+                group = entry.get("group")
+                kind = entry.get("kind")
+                self.assertIsInstance(group, str, f"group inválido em {list_name}: {entry!r}")
+                self.assertIsInstance(kind, str, f"kind inválido em {list_name}: {entry!r}")
+                self.assertNotIn(
+                    "*",
+                    group,
+                    f"Curinga '*' proibido em {list_name}.group: {entry!r}",
+                )
+                self.assertNotIn(
+                    "*",
+                    kind,
+                    f"Curinga '*' proibido em {list_name}.kind: {entry!r}",
+                )
+
+        cluster_whitelist = {(e["group"], e["kind"]) for e in cluster_entries}
+        namespace_whitelist = {(e["group"], e["kind"]) for e in namespace_entries}
+
+        chart_dir = ROOT / "ops/multicloud/charts/arkhe-service"
+        templates_dir = chart_dir / "templates"
+        template_files = sorted(templates_dir.glob("*.yaml"))
+        self.assertGreater(
+            len(template_files),
+            0,
+            "Esperados templates YAML em ops/multicloud/charts/arkhe-service/templates/",
+        )
+
+        # Perfis ativos de nuvem (AWS e Azure) usados pelo ApplicationSet data-plane.yaml.
+        active_mesh_providers: set[str] = set()
+        for profile_name in ("values-aws.yaml", "values-azure.yaml"):
+            profile = yaml.safe_load((chart_dir / profile_name).read_text(encoding="utf-8"))
+            self.assertTrue(
+                profile.get("admissionPolicy", {}).get("enabled"),
+                f"{profile_name} deve manter admissionPolicy.enabled=true",
+            )
+            mesh_cfg = profile.get("serviceMesh", {})
+            if mesh_cfg.get("enabled"):
+                provider = mesh_cfg.get("provider")
+                self.assertIsInstance(provider, str)
+                active_mesh_providers.add(provider)
+        self.assertGreater(
+            len(active_mesh_providers),
+            0,
+            "Perfis ativos AWS/Azure devem declarar ao menos um provider em serviceMesh",
+        )
+
+        resource_pair_re = re.compile(
+            r"^apiVersion:\s*([^\s#]+)\s*\nkind:\s*([^\s#]+)",
+            flags=re.MULTILINE,
+        )
+        mesh_provider_re = re.compile(r'\{\{-?\s*(?:else\s+)?if eq \$provider "([^"]+)"\s*-?\}\}')
+
+        def _api_group(api_version: str) -> str:
+            return api_version.split("/", 1)[0] if "/" in api_version else ""
+
+        emitted_pairs: set[tuple[str, str]] = set()
+        for tpl_path in template_files:
+            text = tpl_path.read_text(encoding="utf-8")
+            if tpl_path.name == "service-mesh-mtls.yaml":
+                parts = mesh_provider_re.split(text)
+                # parts = [prefix, provider_1, body_1, provider_2, body_2, ...]
+                for idx in range(1, len(parts), 2):
+                    provider_name = parts[idx]
+                    provider_body = parts[idx + 1]
+                    if provider_name in active_mesh_providers:
+                        for api_version, kind in resource_pair_re.findall(provider_body):
+                            emitted_pairs.add((_api_group(api_version), kind))
+            else:
+                for api_version, kind in resource_pair_re.findall(text):
+                    emitted_pairs.add((_api_group(api_version), kind))
+
+        cluster_scoped_kinds = {("policy.sigstore.dev", "ClusterImagePolicy")}
+        expected_cluster = emitted_pairs & cluster_scoped_kinds
+        expected_namespaced = emitted_pairs - cluster_scoped_kinds
+
+        # Garante que os recursos críticos (ClusterImagePolicy, NetworkPolicy, HPA, ExternalSecret)
+        # foram efetivamente extraídos dos templates.
+        self.assertIn(("policy.sigstore.dev", "ClusterImagePolicy"), expected_cluster)
+        for required_ns_pair in (
+            ("networking.k8s.io", "NetworkPolicy"),
+            ("autoscaling", "HorizontalPodAutoscaler"),
+            ("external-secrets.io", "ExternalSecret"),
+        ):
+            self.assertIn(required_ns_pair, expected_namespaced)
+
+        missing_cluster = sorted(expected_cluster - cluster_whitelist)
+        self.assertEqual(
+            missing_cluster,
+            [],
+            "ops/multicloud/gitops/projects/arkhe.yaml.example está faltando recursos "
+            f"cluster-scoped em spec.clusterResourceWhitelist: {missing_cluster}",
+        )
+
+        missing_namespaced = sorted(expected_namespaced - namespace_whitelist)
+        self.assertEqual(
+            missing_namespaced,
+            [],
+            "ops/multicloud/gitops/projects/arkhe.yaml.example está faltando recursos "
+            f"namespaced em spec.namespaceResourceWhitelist: {missing_namespaced}",
+        )
+
+        # Validação adicional via helm template quando o binário helm está disponível.
+        helm = shutil.which("helm")
+        if helm:
+            dummy_digest = "sha256:" + ("a" * 64)
+            for cloud in ("aws", "azure"):
+                res = subprocess.run(
+                    [
+                        helm,
+                        "template",
+                        "arkhe-parity",
+                        str(chart_dir),
+                        "-f",
+                        str(chart_dir / f"values-{cloud}.yaml"),
+                        "--set",
+                        "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+                        "--set",
+                        f"image.digest={dummy_digest}",
+                        "--set",
+                        "configSecret=arkhe-runtime",
+                        "--set",
+                        "autoscaling.enabled=true",
+                        "--set",
+                        "externalSecrets.enabled=true",
+                        "--set",
+                        "externalSecrets.secretStoreRef.name=arkhe-store",
+                        "--set",
+                        "externalSecrets.targetSecretName=arkhe-runtime",
+                        "--set",
+                        "externalSecrets.data[0].secretKey=ARKHE_API_TOKEN",
+                        "--set",
+                        "externalSecrets.data[0].remoteRef.key=arkhe/runtime/api-token",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for doc in yaml.safe_load_all(res.stdout):
+                    if not isinstance(doc, dict) or not doc.get("kind"):
+                        continue
+                    pair = (_api_group(str(doc.get("apiVersion", ""))), str(doc["kind"]))
+                    if pair in cluster_scoped_kinds:
+                        self.assertIn(
+                            pair,
+                            cluster_whitelist,
+                            f"Recurso renderizado ({cloud}) ausente em clusterResourceWhitelist: {pair}",
+                        )
+                    else:
+                        self.assertIn(
+                            pair,
+                            namespace_whitelist,
+                            f"Recurso renderizado ({cloud}) ausente em namespaceResourceWhitelist: {pair}",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()
