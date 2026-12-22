@@ -134,6 +134,10 @@ pub trait JournalSink: Send + Sync {
     /// Pausa ou retoma o worker de checkpoint em testes determinísticos.
     #[cfg(test)]
     fn set_checkpoint_paused_for_test(&self, _paused: bool) {}
+
+    /// Injeta falha de E/S no `fdatasync` do worker de checkpoint em testes determinísticos.
+    #[cfg(test)]
+    fn inject_io_error_for_test(&self) {}
 }
 
 /// Deriva deterministicamente o caminho do arquivo SHM/DAX correspondente a `disk_path`.
@@ -225,6 +229,8 @@ struct CheckpointSharedState {
     telemetry: Arc<JournalSinkTelemetry>,
     #[cfg(test)]
     pause_gate: (Mutex<bool>, Condvar),
+    #[cfg(test)]
+    inject_io_error: AtomicBool,
 }
 
 impl CheckpointSharedState {
@@ -403,7 +409,17 @@ fn run_checkpoint_worker(disk_file: File, shared: Arc<CheckpointSharedState>) {
             if !*wrote_any && !forced {
                 return Ok(());
             }
-            disk_file.sync_data().map_err(|e| {
+            #[cfg(test)]
+            let sync_res = if shared.inject_io_error.load(Ordering::Acquire) {
+                Err(std::io::Error::other(
+                    "erro de E/S injetado no worker assíncrono de fdatasync",
+                ))
+            } else {
+                disk_file.sync_data()
+            };
+            #[cfg(not(test))]
+            let sync_res = disk_file.sync_data();
+            sync_res.map_err(|e| {
                 let msg = format!("falha no fdatasync em lote do checkpoint em disco: {e}");
                 shared.record_error(&msg);
                 msg
@@ -597,6 +613,8 @@ impl ShmDiskCheckpointSink {
             telemetry,
             #[cfg(test)]
             pause_gate: (Mutex::new(false), Condvar::new()),
+            #[cfg(test)]
+            inject_io_error: AtomicBool::new(false),
         });
 
         let worker_shared = Arc::clone(&shared);
@@ -790,6 +808,11 @@ impl JournalSink for ShmDiskCheckpointSink {
                 self.shared.pause_gate.1.notify_all();
             }
         }
+    }
+
+    #[cfg(test)]
+    fn inject_io_error_for_test(&self) {
+        self.shared.inject_io_error.store(true, Ordering::Release);
     }
 }
 

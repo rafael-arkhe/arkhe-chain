@@ -2123,11 +2123,33 @@ struct MmapJournalInner {
     decoded_entries: Vec<DurableNonceEntry>,
 }
 
+/// Política explícita de durabilidade em disco do [`MmapNonceJournal`].
+///
+/// Separa o perfil conservador fail-closed (`StrictSyncPerBatch`, que força
+/// `fdatasync` síncrono no checkpoint em disco a cada lote contendo `NonceReserveSync`)
+/// do perfil de tempo real de 1 kHz (`RealtimeShmAsyncFlush`), no qual a escrita no hot path
+/// ocorre sincronamente em SHM persistente via [`JournalSink`] e o `fdatasync` em disco é
+/// desacoplado para o worker assíncrono de checkpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JournalDurabilityPolicy {
+    /// Barreira síncrona `fdatasync` (`flush_disk_checkpoint`) por lote contendo `NonceReserveSync`
+    /// (perfil conservador fail-closed).
+    #[default]
+    StrictSyncPerBatch,
+    /// Escrita síncrona em SHM persistente (`/dev/shm` ou backend DAX) via [`JournalSink`],
+    /// delegando `fdatasync` em disco para o worker assíncrono de checkpoint (fail-closed
+    /// em erro de E/S ou saturação de fila) e mantendo `flush_disk_checkpoint()` síncrono em
+    /// `drain_pending(true)` / `sync_all()` / `Drop`.
+    RealtimeShmAsyncFlush,
+}
+
 /// Journal binário append-only pré-alocado com CRC32C, escrita síncrona em memória
 /// compartilhada persistente (`/dev/shm` ou backend DAX) no hot path de 1 kHz e
-/// checkpointing assíncrono em lote para o disco via [`JournalSink`] (`AAE-2`, `AAE-3`, `AAE-6`).
+/// checkpointing assíncrono em lote para o disco via [`JournalSink`] e
+/// [`JournalDurabilityPolicy`] (`AAE-2`, `AAE-3`, `AAE-6`).
 pub struct MmapNonceJournal {
     path: PathBuf,
+    durability_policy: JournalDurabilityPolicy,
     inner: Mutex<MmapJournalInner>,
     sink: Box<dyn JournalSink>,
     ring: RtFrameShm,
@@ -2138,16 +2160,32 @@ pub struct MmapNonceJournal {
 }
 
 impl MmapNonceJournal {
-    /// Abre ou inicializa o journal binário pré-alocado, validando todos os checksums CRC32C fail-closed.
+    /// Abre ou inicializa o journal binário pré-alocado, validando todos os checksums CRC32C.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
         Self::open_with_capacity(path, DEFAULT_JOURNAL_CAPACITY_ENTRIES)
     }
 
+    /// Abre ou inicializa o journal binário pré-alocado com capacidade inicial explícita.
     pub fn open_with_capacity(
         path: impl Into<PathBuf>,
         initial_capacity: u64,
     ) -> Result<Self, String> {
         Self::open_with_config(path, initial_capacity, JournalSinkConfig::default())
+    }
+
+    /// Abre ou inicializa o journal com capacidade e política de durabilidade
+    /// [`JournalDurabilityPolicy`] explícitas, validando todos os checksums CRC32C.
+    pub fn open_with_policy(
+        path: impl Into<PathBuf>,
+        initial_capacity: u64,
+        durability_policy: JournalDurabilityPolicy,
+    ) -> Result<Self, String> {
+        Self::open_with_config_and_policy(
+            path,
+            initial_capacity,
+            JournalSinkConfig::default(),
+            durability_policy,
+        )
     }
 
     /// Abre ou inicializa o journal com configuração explícita de SHM/DAX e limite de fila
@@ -2156,6 +2194,22 @@ impl MmapNonceJournal {
         path: impl Into<PathBuf>,
         initial_capacity: u64,
         sink_config: JournalSinkConfig,
+    ) -> Result<Self, String> {
+        Self::open_with_config_and_policy(
+            path,
+            initial_capacity,
+            sink_config,
+            JournalDurabilityPolicy::RealtimeShmAsyncFlush,
+        )
+    }
+
+    /// Abre ou inicializa o journal com configuração explícita de SHM/DAX e política de
+    /// durabilidade [`JournalDurabilityPolicy`].
+    pub fn open_with_config_and_policy(
+        path: impl Into<PathBuf>,
+        initial_capacity: u64,
+        sink_config: JournalSinkConfig,
+        durability_policy: JournalDurabilityPolicy,
     ) -> Result<Self, String> {
         let path = path.into();
         if path.as_os_str().is_empty() {
@@ -2349,6 +2403,7 @@ impl MmapNonceJournal {
 
         Ok(Self {
             path,
+            durability_policy,
             inner: Mutex::new(MmapJournalInner {
                 capacity_entries,
                 next_sequence,
@@ -2366,9 +2421,19 @@ impl MmapNonceJournal {
         })
     }
 
+    /// Retorna a política de durabilidade configurada para este journal.
+    pub fn durability_policy(&self) -> JournalDurabilityPolicy {
+        self.durability_policy
+    }
+
     /// Retorna a telemetria atômica de sincronização e checkpoint do journal.
     pub fn telemetry(&self) -> Arc<JournalSinkTelemetry> {
         Arc::clone(&self.telemetry)
+    }
+
+    #[cfg(test)]
+    fn inject_async_flush_io_error_for_test(&self) {
+        self.sink.inject_io_error_for_test();
     }
 
     #[cfg(test)]
@@ -2384,7 +2449,6 @@ impl MmapNonceJournal {
     pub fn pending_checkpoint_entries(&self) -> usize {
         self.sink.pending_checkpoint_entries()
     }
-
     fn record_error(&self, err: &str) {
         self.healthy.store(false, Ordering::Release);
         if let Ok(mut guard) = self.last_error.write() {
@@ -2451,7 +2515,14 @@ impl MmapNonceJournal {
                 })?;
         }
 
-        if force_sync {
+        let has_reserve_sync = guard
+            .drain_buf
+            .iter()
+            .any(|item| item.kind == RtFrameKind::NonceReserveSync);
+        let needs_sync_here = force_sync
+            || (self.durability_policy == JournalDurabilityPolicy::StrictSyncPerBatch
+                && has_reserve_sync);
+        if needs_sync_here {
             self.sink.flush_disk_checkpoint().inspect_err(|msg| {
                 self.record_error(msg);
             })?;
@@ -2546,6 +2617,9 @@ impl MmapNonceJournal {
                 .current_error()
                 .unwrap_or_else(|| "journal mmap indisponível".into()));
         }
+        self.sink.health_check().inspect_err(|err| {
+            self.record_error(err);
+        })?;
         let payload = pack_rt_nonce_entry(entry);
         let kind = if sync_data {
             RtFrameKind::NonceReserveSync
@@ -2596,7 +2670,6 @@ impl MmapNonceJournal {
         }
         Ok(())
     }
-
     fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(self
@@ -2656,7 +2729,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
         let mut completed = *entry;
         completed.state = NonceRecordState::Completed;
-        // UNCERTAIN já foi sincronizado via fdatasync antes do despacho; em crash
+        // UNCERTAIN já foi registrado no SHM RT antes do despacho; em crash
         // antes do flush de COMPLETED, a recuperação preserva UNCERTAIN fail-closed.
         self.append_entry(&completed, false)
     }
@@ -2664,7 +2737,11 @@ impl DurableNonceJournal for MmapNonceJournal {
     fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String> {
         let mut reconciled = *entry;
         reconciled.state = NonceRecordState::ReconciledSafeStop;
-        self.append_entry(&reconciled, true)
+        self.append_entry(&reconciled, true)?;
+        if self.durability_policy == JournalDurabilityPolicy::RealtimeShmAsyncFlush {
+            self.drain_pending(true)?;
+        }
+        Ok(())
     }
 
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
@@ -4572,14 +4649,40 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
     }
 
     /// Abre o executor reproduzindo o [`MmapNonceJournal`] e projetando entradas no SQLite de auditoria.
+    ///
+    /// Utiliza [`JournalDurabilityPolicy::RealtimeShmAsyncFlush`] no hot path de 1 kHz para desacoplar
+    /// `fdatasync` da janela `<= 100 µs` (`AAE-6`), mantendo visibilidade imediata via `RtFrameShm` +
+    /// `write_exact_at` e sincronização síncrona em `sync_all()` / `shutdown()` / `Drop`.
     pub fn open(
         config: HybridNonceWalConfig,
         safety_plane: S,
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
+        Self::open_with_durability_policy(
+            config,
+            JournalDurabilityPolicy::RealtimeShmAsyncFlush,
+            safety_plane,
+            authorization_store,
+            dispatcher,
+        )
+    }
+
+    /// Abre o executor com uma política explícita de durabilidade [`JournalDurabilityPolicy`]
+    /// para o [`MmapNonceJournal`].
+    pub fn open_with_durability_policy(
+        config: HybridNonceWalConfig,
+        durability_policy: JournalDurabilityPolicy,
+        safety_plane: S,
+        authorization_store: A,
+        dispatcher: D,
+    ) -> Result<Self, String> {
         let journal_path = journal_path_for_db(&config.nonce_db_path);
-        let journal = MmapNonceJournal::open(&journal_path)?;
+        let journal = MmapNonceJournal::open_with_policy(
+            &journal_path,
+            DEFAULT_JOURNAL_CAPACITY_ENTRIES,
+            durability_policy,
+        )?;
         Self::open_with_journal(
             config,
             journal_path,
@@ -6253,6 +6356,154 @@ mod contract_tests {
             err.contains("reversibilidade inválida"),
             "mensagem de erro inesperada: {err}"
         );
+    }
+
+    #[test]
+    fn mmap_nonce_journal_realtime_async_flush_decouples_hot_path_and_flushes_in_background() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-rt-async-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        let entry_uncertain = DurableNonceEntry {
+            nonce: Digest32([0x31; 32]),
+            proposal_hash: Digest32([0x32; 32]),
+            state_hash: Digest32([0x33; 32]),
+            context_id: Digest32([0x34; 32]),
+            consumed_at_ns: 100_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+        let entry_completed = DurableNonceEntry {
+            nonce: Digest32([0x41; 32]),
+            proposal_hash: Digest32([0x42; 32]),
+            state_hash: Digest32([0x43; 32]),
+            context_id: Digest32([0x44; 32]),
+            consumed_at_ns: 200_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+
+        let telemetry;
+        {
+            let journal = MmapNonceJournal::open_with_policy(
+                &path,
+                64,
+                JournalDurabilityPolicy::RealtimeShmAsyncFlush,
+            )
+            .unwrap();
+            assert_eq!(
+                journal.durability_policy(),
+                JournalDurabilityPolicy::RealtimeShmAsyncFlush
+            );
+            telemetry = journal.sync_telemetry();
+
+            journal.reserve_uncertain(&entry_uncertain).unwrap();
+            journal.reserve_uncertain(&entry_completed).unwrap();
+            journal.mark_completed(&entry_completed).unwrap();
+
+            assert_eq!(
+                telemetry.forced_sync_data_calls.load(Ordering::Acquire),
+                0,
+                "política RealtimeShmAsyncFlush não deve forçar fdatasync síncrono no hot path"
+            );
+
+            // Aguarda o worker assíncrono de checkpoint executar pelo menos um flush em background.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while telemetry
+                .steady_state_sync_data_calls
+                .load(Ordering::Acquire)
+                == 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker assíncrono não executou fdatasync em background dentro do prazo"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                telemetry.forced_sync_data_calls.load(Ordering::Acquire),
+                0,
+                "flush em background não deve contar como sync forçado no hot path"
+            );
+        }
+
+        assert_eq!(
+            telemetry.forced_sync_data_calls.load(Ordering::Acquire),
+            1,
+            "Drop de MmapNonceJournal em modo RealtimeShmAsyncFlush deve executar sync_data síncrono"
+        );
+
+        let reopened = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+        let uncertain = reopened.list_uncertain().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].nonce, entry_uncertain.nonce);
+        let all = reopened.replay_entries().unwrap();
+        assert_eq!(all.len(), 2);
+        drop(reopened);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(shm_journal_path_for_disk(&path, None));
+        let _ = std::fs::remove_file(rt_frame_shm_path_for_journal(&path));
+    }
+
+    #[test]
+    fn mmap_nonce_journal_realtime_async_flush_fails_closed_on_worker_io_error() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-rt-async-err-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0x51; 32]),
+            proposal_hash: Digest32([0x52; 32]),
+            state_hash: Digest32([0x53; 32]),
+            context_id: Digest32([0x54; 32]),
+            consumed_at_ns: 300_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+
+        let journal = MmapNonceJournal::open_with_policy(
+            &path,
+            64,
+            JournalDurabilityPolicy::RealtimeShmAsyncFlush,
+        )
+        .unwrap();
+        journal.inject_async_flush_io_error_for_test();
+        journal.reserve_uncertain(&entry).unwrap();
+
+        // Aguarda o worker processar o lote e marcar healthy=false (fail-closed).
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while journal.health_check().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "erro de E/S no worker assíncrono deve propagar healthy=false (fail-closed)"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let health_err = journal.health_check().unwrap_err();
+        assert_eq!(health_err.0, BlockedCode::BlockedDependencyUnavailable);
+
+        let next_entry = DurableNonceEntry {
+            nonce: Digest32([0x61; 32]),
+            ..entry
+        };
+        let append_err = journal
+            .reserve_uncertain(&next_entry)
+            .expect_err("journal não saudável após falha assíncrona deve recusar novas reservas");
+        assert!(
+            append_err.contains("fdatasync"),
+            "mensagem de erro inesperada: {append_err}"
+        );
+
+        drop(journal);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(shm_journal_path_for_disk(&path, None));
+        let _ = std::fs::remove_file(rt_frame_shm_path_for_journal(&path));
     }
 }
 
