@@ -602,8 +602,12 @@ function EquipeContent() {
   }
 
   const handleBatchDrawerOpenChange: BusyGuardedDrawerOpenChange = open => {
-    setShowBatchForm(open);
-    if (!open) {
+    if (open) {
+      setShowBatchForm(true);
+      return;
+    }
+    if (!open && !busy) {
+      setShowBatchForm(false);
       setBatchDrawerError('');
       setBatchDrawerSuccess('');
       setBulkImportStatus('');
@@ -611,7 +615,7 @@ function EquipeContent() {
   };
 
   const handleMemberDrawerOpenChange: BusyGuardedDrawerOpenChange = open => {
-    if (!open) {
+    if (!open && !busy) {
       setSelectedMemberId(null);
       setMemberDrawerError('');
       setMemberDrawerSuccess('');

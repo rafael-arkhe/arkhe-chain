@@ -597,3 +597,127 @@ test('formatTeamMembersCsv outputs expected columns, pt-BR labels, and neutraliz
   // Empty directory still emits the header row
   assert.equal(formatTeamMembersCsv([]), 'Nome,E-mail,Papel,Status,Impressão digital BLAKE3');
 });
+
+test('EquipePage ignores drawer close while invite submission is busy', () => {
+  const pageSrc = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+  const slideOverSrc = readFileSync(join(cwd, 'components/slide-over-dialog.tsx'), 'utf8');
+
+  assert.equal(/\bbusy\??\s*:/.test(slideOverSrc), false);
+  assert.match(
+    pageSrc,
+    /<SlideOverDialog[\s\S]*?id="equipe-batch-dialog"[\s\S]*?onOpenChange=\{handleBatchDrawerOpenChange\}/,
+  );
+  assert.match(
+    pageSrc,
+    /<SlideOverDialog[\s\S]*?id="equipe-member-dialog"[\s\S]*?onOpenChange=\{handleMemberDrawerOpenChange\}/,
+  );
+
+  const batchMatch = pageSrc.match(
+    /const handleBatchDrawerOpenChange:\s*BusyGuardedDrawerOpenChange\s*=\s*open\s*=>\s*\{([\s\S]*?)\r?\n  \};/,
+  );
+  assert.ok(batchMatch, 'EquipePage must define handleBatchDrawerOpenChange');
+
+  const invokeBatch = new Function(
+    'open',
+    'busy',
+    'setShowBatchForm',
+    'setBatchDrawerError',
+    'setBatchDrawerSuccess',
+    'setBulkImportStatus',
+    batchMatch[1],
+  );
+
+  const batchState = {
+    show: true,
+    error: 'erro ativo',
+    success: 'sucesso ativo',
+    bulkStatus: 'importado',
+  };
+  const setShowBatchForm = value => {
+    batchState.show = value;
+  };
+  const setBatchDrawerError = value => {
+    batchState.error = value;
+  };
+  const setBatchDrawerSuccess = value => {
+    batchState.success = value;
+  };
+  const setBulkImportStatus = value => {
+    batchState.bulkStatus = value;
+  };
+
+  invokeBatch(
+    false,
+    true,
+    setShowBatchForm,
+    setBatchDrawerError,
+    setBatchDrawerSuccess,
+    setBulkImportStatus,
+  );
+  assert.equal(batchState.show, true, 'batch drawer must remain open while busy');
+  assert.equal(batchState.error, 'erro ativo');
+  assert.equal(batchState.success, 'sucesso ativo');
+  assert.equal(batchState.bulkStatus, 'importado');
+
+  invokeBatch(
+    false,
+    false,
+    setShowBatchForm,
+    setBatchDrawerError,
+    setBatchDrawerSuccess,
+    setBulkImportStatus,
+  );
+  assert.equal(batchState.show, false);
+  assert.equal(batchState.error, '');
+  assert.equal(batchState.success, '');
+  assert.equal(batchState.bulkStatus, '');
+
+  invokeBatch(
+    true,
+    false,
+    setShowBatchForm,
+    setBatchDrawerError,
+    setBatchDrawerSuccess,
+    setBulkImportStatus,
+  );
+  assert.equal(batchState.show, true);
+
+  const memberMatch = pageSrc.match(
+    /const handleMemberDrawerOpenChange:\s*BusyGuardedDrawerOpenChange\s*=\s*open\s*=>\s*\{([\s\S]*?)\r?\n  \};/,
+  );
+  assert.ok(memberMatch, 'EquipePage must define handleMemberDrawerOpenChange');
+
+  const invokeMember = new Function(
+    'open',
+    'busy',
+    'setSelectedMemberId',
+    'setMemberDrawerError',
+    'setMemberDrawerSuccess',
+    memberMatch[1],
+  );
+
+  const memberState = {
+    selectedId: 'author',
+    error: 'erro membro',
+    success: 'sucesso membro',
+  };
+  const setSelectedMemberId = value => {
+    memberState.selectedId = value;
+  };
+  const setMemberDrawerError = value => {
+    memberState.error = value;
+  };
+  const setMemberDrawerSuccess = value => {
+    memberState.success = value;
+  };
+
+  invokeMember(false, true, setSelectedMemberId, setMemberDrawerError, setMemberDrawerSuccess);
+  assert.equal(memberState.selectedId, 'author', 'member drawer must remain open while busy');
+  assert.equal(memberState.error, 'erro membro');
+  assert.equal(memberState.success, 'sucesso membro');
+
+  invokeMember(false, false, setSelectedMemberId, setMemberDrawerError, setMemberDrawerSuccess);
+  assert.equal(memberState.selectedId, null);
+  assert.equal(memberState.error, '');
+  assert.equal(memberState.success, '');
+});
