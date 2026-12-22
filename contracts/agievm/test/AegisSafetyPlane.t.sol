@@ -265,6 +265,16 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.approveRecoveryAction(hbHash);
         vm.prank(warden2);
         safetyPlane.setHeartbeatConfig(true, 30);
+        bytes32 relayerHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_HEARTBEAT_RELAYER(),
+            keccak256(abi.encode(GUARDIAN_ALPHA)),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(relayerHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(relayerHash);
+        vm.prank(warden2);
         safetyPlane.setHeartbeatRelayer(GUARDIAN_ALPHA);
         vm.prank(GUARDIAN_ALPHA);
         safetyPlane.recordHeartbeat(1, uint64(block.timestamp), keccak256("hb-1"));
@@ -869,6 +879,16 @@ contract AegisSafetyPlaneTest is Test {
         bytes32 evidenceDigest = keccak256("recovery-evidence-digest-001");
         uint64 nowTs = uint64(block.timestamp);
 
+        bytes32 envelopeActionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_ACTIVE_ENVELOPE_DIGEST(),
+            keccak256(abi.encode(expectedEnvelope)),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(envelopeActionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(envelopeActionHash);
+        vm.prank(warden2);
         safetyPlane.setActiveEnvelopeDigest(expectedEnvelope);
 
         // 1. Escala HOLD (BETA), circuitBreaker e pauseModel (ALPHA) — contenção fail-closed por domínio.
@@ -1046,6 +1066,16 @@ contract AegisSafetyPlaneTest is Test {
         bytes32 proposalBeta = keccak256("proposal-l7-beta-hold");
         bytes32 proposalWarden = keccak256("proposal-l7-warden-hold");
 
+        bytes32 attendantActionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_AUTHORIZED_ATTENDANT(),
+            keccak256(abi.encode(attendant, true)),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(attendantActionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(attendantActionHash);
+        vm.prank(warden2);
         safetyPlane.setAuthorizedAttendant(attendant, true);
         safetyPlane.registerConsentScope(consentScope, true, uint64(block.timestamp + 3600), actionType);
 
@@ -1135,8 +1165,7 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(GUARDIAN_BETA);
         safetyPlane.placeProposalHold(proposalBeta, ReasonCodes.SAFETY_HOLD);
         assertEq(
-            uint256(safetyPlane.getProposalHoldState(proposalBeta)),
-            uint256(IGuardianHierarchy.ProposalHoldState.HELD)
+            uint256(safetyPlane.getProposalHoldState(proposalBeta)), uint256(IGuardianHierarchy.ProposalHoldState.HELD)
         );
 
         vm.prank(GUARDIAN_BETA);
@@ -1213,7 +1242,9 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden1);
         freshPlane.approveRecoveryAction(setGuardianHash);
         vm.prank(warden1);
-        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, setGuardianHash, uint8(1), uint8(2)));
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, setGuardianHash, uint8(1), uint8(2))
+        );
         freshPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newAlpha);
 
         vm.prank(warden2);
@@ -1227,9 +1258,7 @@ contract AegisSafetyPlaneTest is Test {
         freshPlane.setAuthorizedGate(newGate);
 
         bytes32 setGateHash = freshPlane.computeRecoveryActionHash(
-            freshPlane.RECOVERY_SET_AUTHORIZED_GATE(),
-            keccak256(abi.encode(newGate)),
-            freshPlane.recoveryNonce()
+            freshPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(newGate)), freshPlane.recoveryNonce()
         );
         vm.prank(warden1);
         freshPlane.approveRecoveryAction(setGateHash);
@@ -1255,7 +1284,9 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden2);
         freshPlane.approveRecoveryAction(setVerifierHash);
         vm.prank(warden2);
-        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, setVerifierHash, uint8(1), uint8(2)));
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, setVerifierHash, uint8(1), uint8(2))
+        );
         freshPlane.setSignatureVerifier(verifierV2);
 
         vm.prank(warden3);
@@ -1300,14 +1331,14 @@ contract AegisSafetyPlaneTest is Test {
         freshPlane.commitAtomicPolicyEpoch(epoch2);
 
         bytes32 setPolicyHash = freshPlane.computeRecoveryActionHash(
-            freshPlane.RECOVERY_SET_ACTIVE_POLICY(),
-            keccak256(abi.encode(epoch2)),
-            freshPlane.recoveryNonce()
+            freshPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(epoch2)), freshPlane.recoveryNonce()
         );
         vm.prank(warden1);
         freshPlane.approveRecoveryAction(setPolicyHash);
         vm.prank(warden1);
-        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, setPolicyHash, uint8(1), uint8(2)));
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, setPolicyHash, uint8(1), uint8(2))
+        );
         freshPlane.commitAtomicPolicyEpoch(epoch2);
 
         vm.prank(warden3);
@@ -1316,5 +1347,164 @@ contract AegisSafetyPlaneTest is Test {
         freshPlane.commitAtomicPolicyEpoch(epoch2);
         assertEq(freshPlane.activeEpochId(), 2);
         assertTrue(freshPlane.requireRegisteredClaim());
+    }
+
+    /// @notice Garante que após `configureWardenTriumvirate`, o `admin` unilateral não consegue contornar o
+    ///         quórum 2-de-3 via `stagePolicyEpoch`, `activatePolicyEpoch`, `setActiveEnvelopeDigest`,
+    ///         `setHeartbeatRelayer`, `setAuthorizedAttendant` ou `setModelAllowed`.
+    function testAdminCannotBypassTriumvirateViaStageActivateOrEnvelopeOrRelayer() public {
+        SafetyPlane freshPlane = new SafetyPlane(policyRegistry);
+        bytes32 envelopeV1 = keccak256("operational-envelope-bootstrap-v1");
+        bytes32 envelopeV2 = keccak256("operational-envelope-post-bootstrap-v2");
+        address relayerV1 = address(0x2E1A1E21);
+        address relayerV2 = address(0x2E1A1E22);
+        address attendantV1 = address(0xA77E0001);
+        address attendantV2 = address(0xA77E0002);
+        bytes32 modelV2 = keccak256("chatevm-stage3-v2-post-bootstrap");
+
+        // 1. Pré-bootstrap (!triumvirateConfigured): admin executa unilateralmente todas as 6 funções.
+        uint256 epoch1 = freshPlane.stagePolicyEpoch(POLICY_ID, 1, false, false);
+        assertEq(epoch1, 1);
+        freshPlane.activatePolicyEpoch(epoch1);
+        assertEq(freshPlane.activeEpochId(), epoch1);
+
+        freshPlane.setActiveEnvelopeDigest(envelopeV1);
+        assertEq(freshPlane.activeEnvelopeDigest(), envelopeV1);
+
+        freshPlane.setHeartbeatRelayer(relayerV1);
+        assertEq(freshPlane.heartbeatRelayer(), relayerV1);
+
+        freshPlane.setAuthorizedAttendant(attendantV1, true);
+        assertTrue(freshPlane.isAuthorizedAttendant(attendantV1));
+
+        freshPlane.setModelAllowed(MODEL_ID, true);
+        assertTrue(freshPlane.allowedModels(MODEL_ID));
+
+        // 2. Configura o Warden Triumvirate: encerra administração unilateral.
+        freshPlane.configureWardenTriumvirate(warden1, warden2, warden3);
+        assertTrue(freshPlane.triumvirateConfigured());
+
+        // 3a. stagePolicyEpoch: admin reverte Unauthorized, 1 Warden reverte QuorumNotReached, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.stagePolicyEpoch(POLICY_ID, 1, true, false);
+
+        bytes32 stageHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_STAGE_POLICY_EPOCH(),
+            keccak256(abi.encode(POLICY_ID, uint256(1), true, false)),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        freshPlane.approveRecoveryAction(stageHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, stageHash, uint8(1), uint8(2)));
+        freshPlane.stagePolicyEpoch(POLICY_ID, 1, true, false);
+
+        vm.prank(warden2);
+        freshPlane.approveRecoveryAction(stageHash);
+        vm.prank(warden2);
+        uint256 epoch2 = freshPlane.stagePolicyEpoch(POLICY_ID, 1, true, false);
+        assertEq(epoch2, 2);
+
+        // 3b. activatePolicyEpoch: admin reverte Unauthorized, 1 Warden reverte QuorumNotReached, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.activatePolicyEpoch(epoch2);
+
+        bytes32 activateHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_ACTIVATE_POLICY_EPOCH(), keccak256(abi.encode(epoch2)), freshPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        freshPlane.approveRecoveryAction(activateHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, activateHash, uint8(1), uint8(2)));
+        freshPlane.activatePolicyEpoch(epoch2);
+
+        vm.prank(warden3);
+        freshPlane.approveRecoveryAction(activateHash);
+        vm.prank(warden3);
+        freshPlane.activatePolicyEpoch(epoch2);
+        assertEq(freshPlane.activeEpochId(), epoch2);
+        assertTrue(freshPlane.requireRegisteredClaim());
+
+        // 3c. setActiveEnvelopeDigest: admin reverte Unauthorized, 1 Warden reverte QuorumNotReached, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setActiveEnvelopeDigest(envelopeV2);
+
+        bytes32 envelopeHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_ACTIVE_ENVELOPE_DIGEST(),
+            keccak256(abi.encode(envelopeV2)),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden2);
+        freshPlane.approveRecoveryAction(envelopeHash);
+        vm.prank(warden2);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, envelopeHash, uint8(1), uint8(2)));
+        freshPlane.setActiveEnvelopeDigest(envelopeV2);
+
+        vm.prank(warden3);
+        freshPlane.approveRecoveryAction(envelopeHash);
+        vm.prank(warden3);
+        freshPlane.setActiveEnvelopeDigest(envelopeV2);
+        assertEq(freshPlane.activeEnvelopeDigest(), envelopeV2);
+
+        // 3d. setHeartbeatRelayer: admin reverte Unauthorized, 1 Warden reverte QuorumNotReached, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setHeartbeatRelayer(relayerV2);
+
+        bytes32 relayerHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_HEARTBEAT_RELAYER(), keccak256(abi.encode(relayerV2)), freshPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        freshPlane.approveRecoveryAction(relayerHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, relayerHash, uint8(1), uint8(2)));
+        freshPlane.setHeartbeatRelayer(relayerV2);
+
+        vm.prank(warden2);
+        freshPlane.approveRecoveryAction(relayerHash);
+        vm.prank(warden2);
+        freshPlane.setHeartbeatRelayer(relayerV2);
+        assertEq(freshPlane.heartbeatRelayer(), relayerV2);
+
+        // 3e. setAuthorizedAttendant: admin reverte Unauthorized, 1 Warden reverte QuorumNotReached, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setAuthorizedAttendant(attendantV2, true);
+
+        bytes32 attendantHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_AUTHORIZED_ATTENDANT(),
+            keccak256(abi.encode(attendantV2, true)),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden2);
+        freshPlane.approveRecoveryAction(attendantHash);
+        vm.prank(warden2);
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, attendantHash, uint8(1), uint8(2))
+        );
+        freshPlane.setAuthorizedAttendant(attendantV2, true);
+
+        vm.prank(warden3);
+        freshPlane.approveRecoveryAction(attendantHash);
+        vm.prank(warden3);
+        freshPlane.setAuthorizedAttendant(attendantV2, true);
+        assertTrue(freshPlane.isAuthorizedAttendant(attendantV2));
+
+        // 3f. setModelAllowed: admin reverte Unauthorized, 1 Warden reverte QuorumNotReached, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setModelAllowed(modelV2, true);
+
+        bytes32 modelHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_MODEL_ALLOWED(), keccak256(abi.encode(modelV2, true)), freshPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        freshPlane.approveRecoveryAction(modelHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, modelHash, uint8(1), uint8(2)));
+        freshPlane.setModelAllowed(modelV2, true);
+
+        vm.prank(warden3);
+        freshPlane.approveRecoveryAction(modelHash);
+        vm.prank(warden3);
+        freshPlane.setModelAllowed(modelV2, true);
+        assertTrue(freshPlane.allowedModels(modelV2));
     }
 }
