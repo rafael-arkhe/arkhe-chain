@@ -150,7 +150,8 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
             wavs_sgx_tee_verifier: String::new(),
             receipt_anchor: String::new(),
         },
-    );
+    )
+    .expect("bootstrap_client HTTP endurecido deve inicializar");
     let mut ready = false;
     for _ in 0..40 {
         if bootstrap_client.chain_id().await.is_ok() {
@@ -220,7 +221,8 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
             wavs_sgx_tee_verifier: ANVIL_ACCOUNT_0.to_string(),
             receipt_anchor: receipt_anchor_addr,
         },
-    );
+    )
+    .expect("hub_client HTTP endurecido deve inicializar");
 
     // 3. Verifica ciclo de vida de skill no AegisPolicyRegistry consolidado (pin -> ativo -> revoke -> bloqueado).
     let skill_id = [0x11u8; 32];
@@ -262,7 +264,8 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
         let _ = axum::serve(solana_listener, app).await;
     });
 
-    let mut relayer = SolanaMmrRelayer::new(&solana_url, "ArkheRelayerAuthority1111111111111111");
+    let mut relayer = SolanaMmrRelayer::new(&solana_url, "ArkheRelayerAuthority1111111111111111")
+        .expect("SolanaMmrRelayer HTTP endurecido deve inicializar");
 
     // Sem recibos ancorados, sync_once não submete nada.
     assert!(relayer.sync_once(&hub_client).await.unwrap().is_none());
@@ -358,6 +361,7 @@ fn build_test_federation_config(
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     }
 }
 
@@ -386,7 +390,8 @@ async fn test_fleet_ood_shift_triggers_graduated_demotion_on_aegis_policy_regist
             wavs_sgx_tee_verifier: String::new(),
             receipt_anchor: String::new(),
         },
-    );
+    )
+    .expect("bootstrap_client HTTP endurecido deve inicializar");
     let mut ready = false;
     for _ in 0..40 {
         if bootstrap_client.chain_id().await.is_ok() {
@@ -441,6 +446,7 @@ async fn test_fleet_ood_shift_triggers_graduated_demotion_on_aegis_policy_regist
                 receipt_anchor: String::new(),
             },
         )
+        .expect("hub_client HTTP endurecido deve inicializar")
         .with_ood_reporter_sender(ANVIL_ACCOUNT_0),
     );
 
