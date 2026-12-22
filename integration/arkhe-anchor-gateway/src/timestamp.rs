@@ -51,15 +51,17 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
             .timeout(Duration::from_millis(self.timeout_ms.max(500)))
             .build()
             .map_err(|e| GatewayError::TimestampProof(format!("erro cliente HTTP: {e}")))?;
-        let resp = client
-            .post(&self.endpoint)
-            .header("content-type", "application/timestamp-query")
-            .body(req_der)
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::TimestampProof(format!("falha TSA {}: {e}", self.endpoint))
-            })?;
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            client
+                .post(&self.endpoint)
+                .header("content-type", "application/timestamp-query")
+                .body(req_der),
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
+        let resp = req.send().await.map_err(|e| {
+            GatewayError::TimestampProof(format!("falha TSA {}: {e}", self.endpoint))
+        })?;
         if !resp.status().is_success() {
             return Err(GatewayError::TimestampProof(format!(
                 "TSA retornou HTTP {}",

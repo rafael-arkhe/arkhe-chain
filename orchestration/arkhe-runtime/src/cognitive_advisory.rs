@@ -379,6 +379,11 @@ impl CognitiveAdvisoryClient {
                 .header(ADVISORY_HMAC_HEADER, signature);
         }
 
+        let request = arkhe_telemetry::apply_w3c_trace_headers(
+            request,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
         let response = match request.send().await {
             Ok(resp) => resp,
             Err(err) => {

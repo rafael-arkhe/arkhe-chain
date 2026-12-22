@@ -400,7 +400,7 @@ async fn ephemeral_agent_token_rejects_expired_replayed_or_out_of_scope_tool() {
     let now = 1_700_000_500i64;
     let kms_key = SigningKey::from_bytes(&[0x92u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
-    let (endpoint_url, sign_calls, corrupt_signature, server_task) =
+    let (endpoint_url, sign_calls, corrupt_signature, _kms_traceparents, server_task) =
         spawn_mock_kms_server(kms_key).await;
 
     let kms_cfg = KmsSignerConfig {

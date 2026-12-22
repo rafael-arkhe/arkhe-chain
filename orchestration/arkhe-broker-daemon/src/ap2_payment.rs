@@ -368,12 +368,17 @@ impl Ap2PaymentExecutor {
             "caller": caller,
             "operation_id": op_hex,
         });
-        let resp = channel
-            .client
-            .post(&channel.status_url)
-            .bearer_auth(&channel.credential_secret)
-            .header("Idempotency-Key", &op_hex)
-            .json(&body)
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            channel
+                .client
+                .post(&channel.status_url)
+                .bearer_auth(&channel.credential_secret)
+                .header("Idempotency-Key", &op_hex)
+                .json(&body),
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("settlement rail status probe transport error: {e}"))?;
@@ -488,13 +493,18 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             checkout_sha256: hex::encode(execution.checkout_sha256),
         };
 
-        let resp = channel
-            .client
-            .post(&channel.settlement_rail)
-            .bearer_auth(&channel.credential_secret)
-            .header("Idempotency-Key", &op_hex)
-            .header("X-Arkhe-Fence", job.fence.to_string())
-            .json(&rail_req)
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            channel
+                .client
+                .post(&channel.settlement_rail)
+                .bearer_auth(&channel.credential_secret)
+                .header("Idempotency-Key", &op_hex)
+                .header("X-Arkhe-Fence", job.fence.to_string())
+                .json(&rail_req),
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("settlement rail transport error: {e}"))?;

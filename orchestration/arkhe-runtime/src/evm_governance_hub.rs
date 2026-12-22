@@ -197,15 +197,12 @@ impl EvmGovernanceHubClient {
             "method": method,
             "params": params,
         });
-        let resp: Value = self
-            .http
-            .post(&self.rpc_url)
-            .json(&payload)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            self.http.post(&self.rpc_url).json(&payload),
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
+        let resp: Value = req.send().await?.error_for_status()?.json().await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
@@ -649,15 +646,12 @@ impl SolanaMmrRelayer {
             }]
         });
 
-        let resp: Value = self
-            .http
-            .post(&self.solana_rpc_url)
-            .json(&rpc_body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            self.http.post(&self.solana_rpc_url).json(&rpc_body),
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
+        let resp: Value = req.send().await?.error_for_status()?.json().await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
