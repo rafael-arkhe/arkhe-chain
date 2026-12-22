@@ -295,6 +295,7 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
 
         // 3. GET /v1/proofs/{receipt_id} -> fetches full custody bundle through arkhe-ask.
         let proof_resp = ask_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -311,8 +312,61 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
             .await
             .unwrap();
         assert_eq!(proof_resp.status(), StatusCode::OK);
+        let proof_etag = proof_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+            .expect("GET /v1/proofs/{receipt_id} deve emitir header ETag forte");
+        assert!(
+            proof_etag.starts_with('"') && proof_etag.ends_with('"') && proof_etag.len() == 66,
+            "ETag deve ser SHA-256 hexadecimal entre aspas, obtido: {proof_etag}"
+        );
+        assert_eq!(
+            proof_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=31536000, immutable")
+        );
         let proof_bytes = proof_resp.into_body().collect().await.unwrap().to_bytes();
         let bundle: MultiRailCustodyBundle = serde_json::from_slice(&proof_bytes).unwrap();
+
+        // 3b. Revalidação condicional com If-None-Match -> 304 Not Modified sem corpo.
+        let proof_304 = ask_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/proofs/{}", receipt.receipt_id))
+                    .header("x-tenant-id", "tenant-alpha")
+                    .header(header::IF_NONE_MATCH, &proof_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proof_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            proof_304
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(proof_etag.as_str())
+        );
+        assert_eq!(
+            proof_304
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=31536000, immutable")
+        );
+        assert!(proof_304
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
         (receipt, bundle)
     }
     .with_subscriber(subscriber)

@@ -102,15 +102,55 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "Conditional strong ETag (RFC 9110) returning 304 Not Modified when unchanged",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Self-contained offline-verifiable multi-rail custody bundle",
+            "headers": {
+              "ETag": {
+                "description": "Strong SHA-256 ETag of the custody proof bundle",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Private immutable cache policy for digest-bound proof bundle",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MultiRailCustodyBundle"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified — custody proof bundle unchanged for If-None-Match ETag",
+            "headers": {
+              "ETag": {
+                "description": "Strong SHA-256 ETag of the custody proof bundle",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Private immutable cache policy for digest-bound proof bundle",
+                "schema": {
+                  "type": "string"
                 }
               }
             }

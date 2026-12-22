@@ -20,6 +20,9 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 ASK_SPEC_REL = "apps/arkhe-ask/openapi.json"
 CUSTODY_SPEC_REL = "apps/arkhe-custody/openapi.json"
+RUNTIME_SPEC_REL = "orchestration/arkhe-runtime/openapi.json"
+SOLANA_SWAP_SPEC_REL = "orchestration/arkhe-runtime/config/solana-swap-openapi.json"
+RUNTIME_HTTP_ROUTES_PATH = REPO_ROOT / "orchestration/arkhe-runtime/src/http_routes.rs"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -52,7 +55,7 @@ def _load_real_spec(relpath: str) -> dict[str, Any]:
 def _init_openapi_git_fixture(tmp_root: Path) -> tuple[Path, str]:
     """Cria um repositório git temporário com as especificações OpenAPI reais como baseline."""
     repo_dir = tmp_root / "arkhe-chain"
-    for rel in (ASK_SPEC_REL, CUSTODY_SPEC_REL):
+    for rel in (ASK_SPEC_REL, CUSTODY_SPEC_REL, RUNTIME_SPEC_REL, SOLANA_SWAP_SPEC_REL):
         dst = repo_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dst)
@@ -96,7 +99,7 @@ def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
         payload_ok = json.loads(stdout_ok)
         assert payload_ok["schema_version"] == "arkhe-openapi-breaking-v1"
         assert payload_ok["status"] == "ok"
-        assert payload_ok["specs_checked"] == 2
+        assert payload_ok["specs_checked"] == 4
         assert payload_ok["breaking_changes"] == []
 
         # 3. Remover rota em `arkhe-ask` + adicionar campo obrigatório em request de `arkhe-custody`
@@ -131,8 +134,54 @@ def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
         )
 
 
+def test_default_specs_include_runtime_and_solana_swap() -> None:
+    """Falha se `arkhe-runtime/openapi.json` ou `solana-swap-openapi.json` sair do gate padrão."""
+    assert RUNTIME_SPEC_REL in openapi_gate.DEFAULT_OPENAPI_SPECS, (
+        f"{RUNTIME_SPEC_REL} deve estar registrado em DEFAULT_OPENAPI_SPECS"
+    )
+    assert SOLANA_SWAP_SPEC_REL in openapi_gate.DEFAULT_OPENAPI_SPECS, (
+        f"{SOLANA_SWAP_SPEC_REL} deve estar registrado em DEFAULT_OPENAPI_SPECS"
+    )
+
+    runtime_doc = _load_real_spec(RUNTIME_SPEC_REL)
+    assert runtime_doc["openapi"] == "3.1.0"
+    routes_src = RUNTIME_HTTP_ROUTES_PATH.read_text(encoding="utf-8")
+    declared_routes = re.findall(r'\.route\("([^"]+)"', routes_src)
+    assert len(declared_routes) == 20, (
+        f"esperadas 20 rotas core em http_routes.rs, encontradas {len(declared_routes)}"
+    )
+    missing_routes = [route for route in declared_routes if route not in runtime_doc["paths"]]
+    assert not missing_routes, (
+        f"rotas de http_routes.rs ausentes em {RUNTIME_SPEC_REL}: {missing_routes}"
+    )
+
+    for immutable_route in (
+        "/evidence/{digest}",
+        "/v1/evidence/{digest}",
+        "/objects/{kind}/{digest}",
+        "/v1/objects/{kind}/{digest}",
+    ):
+        get_op = runtime_doc["paths"][immutable_route]["get"]
+        resp_200 = get_op["responses"]["200"]
+        assert "ETag" in resp_200.get("headers", {}), (
+            f"{immutable_route} deve documentar header ETag na resposta 200"
+        )
+        assert "Cache-Control" in resp_200.get("headers", {}), (
+            f"{immutable_route} deve documentar header Cache-Control na resposta 200"
+        )
+        assert "304" in get_op["responses"], (
+            f"{immutable_route} deve documentar resposta 304 Not Modified"
+        )
+
+    solana_doc = _load_real_spec(SOLANA_SWAP_SPEC_REL)
+    assert solana_doc["openapi"] == "3.1.0"
+
+
 class CheckOpenApiBreakingTest(unittest.TestCase):
     """Testes unitários e de integração do verificador de compatibilidade OpenAPI 3.1."""
+
+    def test_default_specs_include_runtime_and_solana_swap(self) -> None:
+        test_default_specs_include_runtime_and_solana_swap()
 
     def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field(self) -> None:
         test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
@@ -298,7 +347,7 @@ class CheckOpenApiBreakingTest(unittest.TestCase):
         payload = json.loads(stdout)
         self.assertEqual(payload["schema_version"], openapi_gate.OPENAPI_BREAKING_SCHEMA_VERSION)
         self.assertEqual(payload["status"], "ok")
-        self.assertEqual(payload["specs_checked"], 2)
+        self.assertEqual(payload["specs_checked"], 4)
         self.assertEqual(payload["breaking_changes"], [])
 
 

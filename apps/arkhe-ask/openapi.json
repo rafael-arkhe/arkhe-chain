@@ -161,15 +161,55 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "Conditional strong ETag (RFC 9110) returning 304 Not Modified when unchanged",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Custody receipt status, evidence envelope, and optional sealed/anchored bundle",
+            "headers": {
+              "ETag": {
+                "description": "Strong SHA-256 ETag of the serialized custody receipt",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Cache policy (private immutable once sealed/anchored; private revalidated while pending)",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CustodyReceiptResponse"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified — custody receipt unchanged for If-None-Match ETag",
+            "headers": {
+              "ETag": {
+                "description": "Strong SHA-256 ETag of the serialized custody receipt",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Cache policy",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -230,15 +270,55 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "Conditional strong ETag (RFC 9110) returning 304 Not Modified when unchanged",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Offline-verifiable multi-rail custody bundle",
+            "headers": {
+              "ETag": {
+                "description": "Strong SHA-256 ETag of the custody proof bundle",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Private immutable cache policy for digest-bound proof bundle",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MultiRailCustodyBundle"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified — custody proof bundle unchanged for If-None-Match ETag",
+            "headers": {
+              "ETag": {
+                "description": "Strong SHA-256 ETag of the custody proof bundle",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Private immutable cache policy for digest-bound proof bundle",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
