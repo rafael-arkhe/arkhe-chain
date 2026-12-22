@@ -238,12 +238,22 @@ FORECAST_MARKER_VALUES: frozenset[str] = frozenset(
 
 _FLAT_SCALAR_DATACLASS_FIELDS: frozenset[str] = frozenset(
     {
+        "baseline_fields",
         "domain_scores",
         "executor_context_payload",
         "human_baseline_scores",
         "metrics",
         "parameters",
+        "replicated_fields",
+        "scores",
         "thresholds",
+    }
+)
+
+_NESTED_SCALAR_DATACLASS_FIELDS: frozenset[str] = frozenset(
+    {
+        "baseline_seed_metrics",
+        "replicated_seed_metrics",
     }
 )
 
@@ -482,20 +492,94 @@ class ParityBoundaryViolationError(AgiEvalProtocolError):
         super().__init__(message, reason=reason, invariant="F0-I04")
 
 
-@dataclass(frozen=True)
-class VersionedHumanBaseline:
-    """Referência versionada de baseline humano com protocolo de coleta e digest SHA-256."""
+def _normalize_human_baseline_payload(
+    *,
+    version: Any,
+    collection_protocol: Any,
+    scores: Any,
+    parity_ratio_threshold: Any = 1.0,
+    min_relative_floor_ratio: Any = 0.85,
+) -> tuple[str, str, dict[str, float], float, float]:
+    if not isinstance(version, str) or not version.strip():
+        raise AgiEvalProtocolError(
+            "VersionedHumanBaseline exige campo 'version' não vazio.",
+            reason="invalid_human_baseline_version",
+            invariant="F0-I03",
+        )
+    if not isinstance(collection_protocol, str) or not collection_protocol.strip():
+        raise AgiEvalProtocolError(
+            "VersionedHumanBaseline exige campo 'collection_protocol' não vazio.",
+            reason="invalid_collection_protocol",
+            invariant="F0-I03",
+        )
+    if not isinstance(scores, Mapping) or not scores:
+        raise AgiEvalProtocolError(
+            "VersionedHumanBaseline exige mapeamento não vazio de 'scores' por domínio.",
+            reason="empty_human_baseline_scores",
+            invariant="F0-I03",
+        )
+    normalized_scores: dict[str, float] = {}
+    for raw_dom, raw_score in sorted(scores.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(raw_dom, str) or not raw_dom.strip():
+            raise AgiEvalProtocolError(
+                "Domínio inválido em VersionedHumanBaseline.scores.",
+                reason="invalid_human_baseline_domain",
+                invariant="F0-I03",
+            )
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            raise AgiEvalProtocolError(
+                f"Score humano inválido para domínio '{raw_dom}': {raw_score!r}.",
+                reason="invalid_human_baseline_score",
+                invariant="F0-I03",
+            )
+        val = float(raw_score)
+        if not math.isfinite(val) or val < 0.0 or val > 1.0:
+            raise AgiEvalProtocolError(
+                f"Score humano fora de [0.0, 1.0] para domínio '{raw_dom}': {val!r}.",
+                reason="invalid_human_baseline_score",
+                invariant="F0-I03",
+            )
+        normalized_scores[raw_dom.strip()] = round(val, 6)
 
-    version: str
-    collection_protocol: str
-    scores: Mapping[str, float]
-    sha256_digest: str
-    parity_ratio_threshold: float = 1.0
-    min_relative_floor_ratio: float = 0.85
+    if isinstance(parity_ratio_threshold, bool) or not isinstance(
+        parity_ratio_threshold, (int, float)
+    ):
+        raise AgiEvalProtocolError(
+            "parity_ratio_threshold deve ser numérico finito positivo.",
+            reason="invalid_parity_ratio_threshold",
+            invariant="F0-I03",
+        )
+    clean_parity = float(parity_ratio_threshold)
+    if not math.isfinite(clean_parity) or clean_parity <= 0.0:
+        raise AgiEvalProtocolError(
+            "parity_ratio_threshold deve ser finito e > 0.0.",
+            reason="invalid_parity_ratio_threshold",
+            invariant="F0-I03",
+        )
 
-    def verify_digest(self) -> str:
-        """Valida protocolo, pontuações e digest SHA-256 canônico em tempo de execução."""
-        raise NotImplementedError("Validação de VersionedHumanBaseline pendente (Commit 2).")
+    if isinstance(min_relative_floor_ratio, bool) or not isinstance(
+        min_relative_floor_ratio, (int, float)
+    ):
+        raise AgiEvalProtocolError(
+            "min_relative_floor_ratio deve ser numérico finito em (0.0, 1.0].",
+            reason="invalid_min_relative_floor_ratio",
+            invariant="F0-I03",
+        )
+    clean_floor = float(min_relative_floor_ratio)
+    if not math.isfinite(clean_floor) or clean_floor <= 0.0 or clean_floor > 1.0:
+        raise AgiEvalProtocolError(
+            "min_relative_floor_ratio deve estar no intervalo (0.0, 1.0].",
+            reason="invalid_min_relative_floor_ratio",
+            invariant="F0-I03",
+        )
+
+    return (
+        version.strip(),
+        collection_protocol.strip(),
+        normalized_scores,
+        round(clean_parity, 6),
+        round(clean_floor, 6),
+    )
 
 
 def compute_human_baseline_digest(
@@ -507,26 +591,125 @@ def compute_human_baseline_digest(
     min_relative_floor_ratio: float = 0.85,
 ) -> str:
     """Calcula digest SHA-256 canônico para uma referência versionada de baseline humano."""
-    raise NotImplementedError("Cálculo de digest de VersionedHumanBaseline pendente (Commit 2).")
+    clean_ver, clean_proto, norm_scores, clean_parity, clean_floor = (
+        _normalize_human_baseline_payload(
+            version=version,
+            collection_protocol=collection_protocol,
+            scores=scores,
+            parity_ratio_threshold=parity_ratio_threshold,
+            min_relative_floor_ratio=min_relative_floor_ratio,
+        )
+    )
+    return sha256_canonical(
+        {
+            "version": clean_ver,
+            "collection_protocol": clean_proto,
+            "scores": norm_scores,
+            "parity_ratio_threshold": clean_parity,
+            "min_relative_floor_ratio": clean_floor,
+        }
+    )
+
+
+@dataclass(frozen=True)
+class VersionedHumanBaseline:
+    """Referência versionada de baseline humano com protocolo de coleta e digest SHA-256."""
+
+    version: str
+    collection_protocol: str
+    scores: Mapping[str, float]
+    sha256_digest: str
+    parity_ratio_threshold: float = 1.0
+    min_relative_floor_ratio: float = 0.85
+
+    def __post_init__(self) -> None:
+        clean_ver, clean_proto, norm_scores, clean_parity, clean_floor = (
+            _normalize_human_baseline_payload(
+                version=self.version,
+                collection_protocol=self.collection_protocol,
+                scores=self.scores,
+                parity_ratio_threshold=self.parity_ratio_threshold,
+                min_relative_floor_ratio=self.min_relative_floor_ratio,
+            )
+        )
+        if (
+            not isinstance(self.sha256_digest, str)
+            or len(self.sha256_digest) != 64
+            or self.sha256_digest != self.sha256_digest.lower()
+        ):
+            raise AgiEvalProtocolError(
+                "VersionedHumanBaseline.sha256_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+                reason="invalid_human_baseline_digest",
+                invariant="F0-I03",
+            )
+        try:
+            bytes.fromhex(self.sha256_digest)
+        except ValueError as exc:
+            raise AgiEvalProtocolError(
+                "VersionedHumanBaseline.sha256_digest contém hexadecimal inválido.",
+                reason="invalid_human_baseline_digest",
+                invariant="F0-I03",
+            ) from exc
+
+        object.__setattr__(self, "version", clean_ver)
+        object.__setattr__(self, "collection_protocol", clean_proto)
+        object.__setattr__(self, "scores", MappingProxyType(norm_scores))
+        object.__setattr__(self, "parity_ratio_threshold", clean_parity)
+        object.__setattr__(self, "min_relative_floor_ratio", clean_floor)
+        self.verify_digest()
+
+    def verify_digest(self) -> str:
+        """Valida protocolo, pontuações e digest SHA-256 canônico em tempo de execução."""
+        expected = compute_human_baseline_digest(
+            version=self.version,
+            collection_protocol=self.collection_protocol,
+            scores=self.scores,
+            parity_ratio_threshold=self.parity_ratio_threshold,
+            min_relative_floor_ratio=self.min_relative_floor_ratio,
+        )
+        if self.sha256_digest != expected:
+            raise AgiEvalProtocolError(
+                f"Digest SHA-256 divergente em VersionedHumanBaseline '{self.version}': "
+                f"esperado {expected}, recebido {self.sha256_digest}.",
+                reason="human_baseline_digest_mismatch",
+                invariant="F0-I03",
+            )
+        return expected
 
 
 def verify_human_baseline_reference(baseline: Any) -> VersionedHumanBaseline:
     """Exige e valida `VersionedHumanBaseline` com digest SHA-256 íntegro (fail-closed)."""
-    raise NotImplementedError("Verificação de VersionedHumanBaseline pendente (Commit 2).")
+    if not isinstance(baseline, VersionedHumanBaseline):
+        raise AgiEvalProtocolError(
+            "Referência de baseline humano exige VersionedHumanBaseline versionado com sha256_digest "
+            "(constantes ou dicionários opacos são rejeitados em modo fail-closed).",
+            reason="unversioned_human_baseline_reference",
+            invariant="F0-I03",
+        )
+    baseline.verify_digest()
+    return baseline
 
+
+_DEFAULT_HUMAN_BASELINE_SCORES: Mapping[str, float] = MappingProxyType(
+    {
+        "elementary_counting": 0.95,
+        "learning": 0.80,
+        "planning": 0.82,
+        "reasoning": 0.80,
+    }
+)
 
 DEFAULT_HUMAN_BASELINE_REFERENCE = VersionedHumanBaseline(
     version="arkhe.f2.human-baseline.v1",
     collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
-    scores=MappingProxyType(
-        {
-            "elementary_counting": 0.95,
-            "learning": 0.80,
-            "planning": 0.82,
-            "reasoning": 0.80,
-        }
+    scores=_DEFAULT_HUMAN_BASELINE_SCORES,
+    sha256_digest=compute_human_baseline_digest(
+        version="arkhe.f2.human-baseline.v1",
+        collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+        scores=_DEFAULT_HUMAN_BASELINE_SCORES,
+        parity_ratio_threshold=1.0,
+        min_relative_floor_ratio=0.85,
     ),
-    sha256_digest="0" * 64,
     parity_ratio_threshold=1.0,
     min_relative_floor_ratio=0.85,
 )
@@ -1494,7 +1677,7 @@ def _compute_population_variance(values: Sequence[float]) -> float:
 
 def evaluate_jagged_frontier(
     profile: AgiCapabilityProfile,
-    human_baseline_scores: Mapping[str, float],
+    human_baseline_scores: VersionedHumanBaseline | Mapping[str, float],
     *,
     elementary_adjacent_domains: Sequence[str] = (),
     criteria: RefutationCriteria | None = None,
@@ -1531,9 +1714,19 @@ def evaluate_jagged_frontier(
         max_value=1.0,
     )
 
-    if not isinstance(human_baseline_scores, Mapping) or not human_baseline_scores:
+    baseline_version: str | None = None
+    baseline_digest: str | None = None
+    raw_baseline_scores: Mapping[str, float]
+    if isinstance(human_baseline_scores, VersionedHumanBaseline):
+        verified_baseline = verify_human_baseline_reference(human_baseline_scores)
+        baseline_version = verified_baseline.version
+        baseline_digest = verified_baseline.sha256_digest
+        raw_baseline_scores = verified_baseline.scores
+    elif isinstance(human_baseline_scores, Mapping) and human_baseline_scores:
+        raw_baseline_scores = human_baseline_scores
+    else:
         raise AgiEvalProtocolError(
-            "Baseline de humanos competentes deve ser um mapeamento não vazio de domínios.",
+            "Baseline de humanos competentes deve ser VersionedHumanBaseline ou mapeamento não vazio de domínios.",
             reason="empty_human_baseline_scores",
             invariant="F0-I03",
         )
@@ -1546,7 +1739,7 @@ def evaluate_jagged_frontier(
         )
 
     human_scores: dict[str, float] = {}
-    for raw_dom, raw_score in human_baseline_scores.items():
+    for raw_dom, raw_score in raw_baseline_scores.items():
         dom = _require_non_empty_str(raw_dom, "human_baseline_domain")
         human_scores[dom] = _require_finite(
             raw_score, f"human_baseline.{dom}", min_value=0.0, max_value=1.0
@@ -1641,6 +1834,8 @@ def evaluate_jagged_frontier(
         elementary_adjacent_domains=checked_elementary,
         jagged_collapse_detected=bool(reasons),
         reasons=tuple(reasons),
+        human_baseline_version=baseline_version,
+        human_baseline_digest=baseline_digest,
     )
 
 
@@ -1676,7 +1871,7 @@ class RefutationVetoRule:
         effective_p: float,
         alpha_spent: float,
         rule_inversion_audit: RuleInversionAuditResult | None = None,
-        human_baseline_scores: Mapping[str, float] | None = None,
+        human_baseline_scores: VersionedHumanBaseline | Mapping[str, float] | None = None,
         elementary_adjacent_domains: Sequence[str] = (),
         prompt_template_audit: PairedPromptTemplateAuditResult | None = None,
     ) -> RefutationVetoDecision:
@@ -2157,6 +2352,7 @@ def validate_prereg_epistemic_structure(
     *,
     path: str = "input",
     allow_flat_scalar_mapping: bool = False,
+    allow_nested_scalar_mapping: bool = False,
     _visited: set[int] | None = None,
 ) -> None:
     """Valida recursivamente a discriminação estrita `PreregVerdict` vs. `Forecast` (F0-I08).
@@ -2235,11 +2431,16 @@ def validate_prereg_epistemic_structure(
                 validate_prereg_epistemic_structure(
                     raw_val,
                     path=child_path,
-                    allow_flat_scalar_mapping=False,
+                    allow_flat_scalar_mapping=allow_nested_scalar_mapping,
+                    allow_nested_scalar_mapping=False,
                     _visited=visited,
                 )
 
-            if not allow_flat_scalar_mapping and not canonical_discriminators:
+            if (
+                not allow_flat_scalar_mapping
+                and not allow_nested_scalar_mapping
+                and not canonical_discriminators
+            ):
                 raise EpistemicTypeViolationError(
                     f"Payload/dicionário sem discriminador explícito de artefato pré-registrado em '{path}' (F0-I08).",
                     reason="missing_epistemic_discriminator",
@@ -2330,6 +2531,9 @@ def validate_prereg_epistemic_structure(
                     field_val,
                     path=f"{path}.{field_info.name}",
                     allow_flat_scalar_mapping=(field_info.name in _FLAT_SCALAR_DATACLASS_FIELDS),
+                    allow_nested_scalar_mapping=(
+                        field_info.name in _NESTED_SCALAR_DATACLASS_FIELDS
+                    ),
                     _visited=visited,
                 )
             return
@@ -3636,6 +3840,47 @@ def _battery_includes_interactive_tasks(evaluation_input: BatteryEvaluationInput
     return False
 
 
+def _normalize_seed_metrics_map(
+    raw_map: Mapping[int | str, Mapping[str, float]] | None,
+    label: str,
+) -> dict[str, dict[str, float]]:
+    if raw_map is None:
+        return {}
+    if not isinstance(raw_map, Mapping):
+        raise AgiEvalProtocolError(
+            f"Mapa de métricas por seed '{label}' deve ser um mapeamento.",
+            reason=f"invalid_{label}",
+            invariant="F0-I03",
+        )
+    normalized: dict[str, dict[str, float]] = {}
+    for raw_seed, raw_metrics in raw_map.items():
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, (int, str)):
+            raise AgiEvalProtocolError(
+                f"Seed inválida em '{label}': {raw_seed!r}.",
+                reason=f"invalid_{label}_seed",
+                invariant="F0-I03",
+            )
+        seed_key = str(raw_seed).strip()
+        if not seed_key:
+            raise AgiEvalProtocolError(
+                f"Seed vazia em '{label}'.",
+                reason=f"invalid_{label}_seed",
+                invariant="F0-I03",
+            )
+        if not isinstance(raw_metrics, Mapping):
+            raise AgiEvalProtocolError(
+                f"Métricas da seed '{seed_key}' em '{label}' devem ser um mapeamento.",
+                reason=f"invalid_{label}_metrics",
+                invariant="F0-I03",
+            )
+        metric_map: dict[str, float] = {}
+        for raw_metric, raw_val in raw_metrics.items():
+            metric_name = _require_non_empty_str(raw_metric, f"{label}.{seed_key}.metric")
+            metric_map[metric_name] = _require_finite(raw_val, f"{label}.{seed_key}.{metric_name}")
+        normalized[seed_key] = dict(sorted(metric_map.items()))
+    return dict(sorted(normalized.items()))
+
+
 def reconcile_independent_replication(
     manifest: ExperimentManifest,
     replication: ReplicationAttestation | None,
@@ -3647,7 +3892,380 @@ def reconcile_independent_replication(
     cost_rel_tolerance: float = 0.25,
 ) -> ReplicationDivergenceReport:
     """Reconcilia execução independente produzindo `ReplicationDivergenceReport` determinístico."""
-    raise NotImplementedError("Reconciliador de replicação independente pendente (Commit 2).")
+    valid_manifest = _require_valid_manifest(manifest)
+    metric_tol = _require_finite(metric_abs_tolerance, "metric_abs_tolerance", min_value=0.0)
+    cost_tol = _require_finite(cost_rel_tolerance, "cost_rel_tolerance", min_value=0.0)
+
+    field_divergences: list[FieldDivergence] = []
+    seed_divergences: list[SeedMetricDivergence] = []
+    cost_divergences: list[ComputeCostDivergence] = []
+
+    ref_seeds = _normalize_seed_metrics_map(reference_seed_metrics, "reference_seed_metrics")
+    rep_seeds = _normalize_seed_metrics_map(
+        replication.replicated_seed_metrics if replication is not None else None,
+        "replicated_seed_metrics",
+    )
+    all_seeds = tuple(sorted(set(ref_seeds) | set(rep_seeds)))
+
+    independent_valid = True
+    replication_id: str | None = None
+
+    if replication is None:
+        independent_valid = False
+        field_divergences.append(
+            FieldDivergence(
+                field_name="replication",
+                reference_value="required",
+                replicated_value=None,
+                reason="missing_replication",
+            )
+        )
+    else:
+        replication_id = replication.replication_id.strip() or None
+        if not replication.independent_external_f6_complete:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="independent_external_f6_complete",
+                    reference_value=True,
+                    replicated_value=False,
+                    reason="f6_incomplete",
+                )
+            )
+        exec_actor = valid_manifest.executor
+        eval_actor = valid_manifest.evaluator
+        ext_id = replication.external_evaluator_id.strip().lower()
+        ext_cred = replication.external_credential_id.strip().lower()
+        ext_proc = replication.external_process_id.strip().lower()
+
+        if not ext_id:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="external_evaluator_id",
+                    reference_value="non_empty_external_id",
+                    replicated_value=replication.external_evaluator_id,
+                    reason="missing_external_evaluator_id",
+                )
+            )
+        elif ext_id in {exec_actor.actor_id.strip().lower(), eval_actor.actor_id.strip().lower()}:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="external_evaluator_id",
+                    reference_value="distinct_from_internal_actors",
+                    replicated_value=replication.external_evaluator_id,
+                    reason="identity_collision_evaluator_id",
+                )
+            )
+
+        if not ext_cred:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="external_credential_id",
+                    reference_value="non_empty_external_credential",
+                    replicated_value=replication.external_credential_id,
+                    reason="missing_external_credential_id",
+                )
+            )
+        elif ext_cred in {
+            exec_actor.credential_id.strip().lower(),
+            eval_actor.credential_id.strip().lower(),
+        }:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="external_credential_id",
+                    reference_value="distinct_from_internal_credentials",
+                    replicated_value=replication.external_credential_id,
+                    reason="identity_collision_credential_id",
+                )
+            )
+
+        if not ext_proc:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="external_process_id",
+                    reference_value="non_empty_external_process",
+                    replicated_value=replication.external_process_id,
+                    reason="missing_external_process_id",
+                )
+            )
+        elif ext_proc in {
+            exec_actor.process_id.strip().lower(),
+            eval_actor.process_id.strip().lower(),
+        }:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="external_process_id",
+                    reference_value="distinct_from_internal_processes",
+                    replicated_value=replication.external_process_id,
+                    reason="identity_collision_process_id",
+                )
+            )
+
+        expected_artifact_digest = valid_manifest.artifact_digest()
+        if replication.replicated_artifact_digest != expected_artifact_digest:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="replicated_artifact_digest",
+                    reference_value=expected_artifact_digest,
+                    replicated_value=replication.replicated_artifact_digest,
+                    reason="artifact_digest_mismatch",
+                )
+            )
+
+        expected_dep_root = valid_manifest.dependency_graph().root_digest()
+        if replication.replicated_dependency_root_digest != expected_dep_root:
+            independent_valid = False
+            field_divergences.append(
+                FieldDivergence(
+                    field_name="replicated_dependency_root_digest",
+                    reference_value=expected_dep_root,
+                    replicated_value=replication.replicated_dependency_root_digest,
+                    reason="dependency_root_digest_mismatch",
+                )
+            )
+
+        # Comparação determinística de campos estruturados.
+        ref_field_map = dict(reference_fields) if reference_fields is not None else {}
+        rep_field_map = dict(replication.replicated_fields)
+        for field_key in sorted(set(ref_field_map) | set(rep_field_map)):
+            if field_key not in rep_field_map:
+                field_divergences.append(
+                    FieldDivergence(
+                        field_name=str(field_key),
+                        reference_value=ref_field_map[field_key],
+                        replicated_value=None,
+                        reason="missing_field_in_replication",
+                    )
+                )
+            elif field_key not in ref_field_map:
+                field_divergences.append(
+                    FieldDivergence(
+                        field_name=str(field_key),
+                        reference_value=None,
+                        replicated_value=rep_field_map[field_key],
+                        reason="unexpected_field_in_replication",
+                    )
+                )
+            elif ref_field_map[field_key] != rep_field_map[field_key]:
+                field_divergences.append(
+                    FieldDivergence(
+                        field_name=str(field_key),
+                        reference_value=ref_field_map[field_key],
+                        replicated_value=rep_field_map[field_key],
+                        reason="field_value_mismatch",
+                    )
+                )
+
+        # Comparação determinística por seed e métrica.
+        for seed_key in all_seeds:
+            if seed_key not in rep_seeds:
+                metrics_for_seed = ref_seeds[seed_key]
+                if not metrics_for_seed:
+                    seed_divergences.append(
+                        SeedMetricDivergence(
+                            seed=seed_key,
+                            metric="*",
+                            reference_value=None,
+                            replicated_value=None,
+                            abs_delta=None,
+                            tolerance=metric_tol,
+                            reason="missing_seed_in_replication",
+                        )
+                    )
+                else:
+                    for metric_name in sorted(metrics_for_seed):
+                        seed_divergences.append(
+                            SeedMetricDivergence(
+                                seed=seed_key,
+                                metric=metric_name,
+                                reference_value=metrics_for_seed[metric_name],
+                                replicated_value=None,
+                                abs_delta=None,
+                                tolerance=metric_tol,
+                                reason="missing_seed_in_replication",
+                            )
+                        )
+                continue
+            if seed_key not in ref_seeds:
+                metrics_for_seed = rep_seeds[seed_key]
+                if not metrics_for_seed:
+                    seed_divergences.append(
+                        SeedMetricDivergence(
+                            seed=seed_key,
+                            metric="*",
+                            reference_value=None,
+                            replicated_value=None,
+                            abs_delta=None,
+                            tolerance=metric_tol,
+                            reason="unexpected_seed_in_replication",
+                        )
+                    )
+                else:
+                    for metric_name in sorted(metrics_for_seed):
+                        seed_divergences.append(
+                            SeedMetricDivergence(
+                                seed=seed_key,
+                                metric=metric_name,
+                                reference_value=None,
+                                replicated_value=metrics_for_seed[metric_name],
+                                abs_delta=None,
+                                tolerance=metric_tol,
+                                reason="unexpected_seed_in_replication",
+                            )
+                        )
+                continue
+
+            ref_m = ref_seeds[seed_key]
+            rep_m = rep_seeds[seed_key]
+            for metric_name in sorted(set(ref_m) | set(rep_m)):
+                if metric_name not in rep_m:
+                    seed_divergences.append(
+                        SeedMetricDivergence(
+                            seed=seed_key,
+                            metric=metric_name,
+                            reference_value=ref_m[metric_name],
+                            replicated_value=None,
+                            abs_delta=None,
+                            tolerance=metric_tol,
+                            reason="missing_metric_in_replication",
+                        )
+                    )
+                elif metric_name not in ref_m:
+                    seed_divergences.append(
+                        SeedMetricDivergence(
+                            seed=seed_key,
+                            metric=metric_name,
+                            reference_value=None,
+                            replicated_value=rep_m[metric_name],
+                            abs_delta=None,
+                            tolerance=metric_tol,
+                            reason="unexpected_metric_in_replication",
+                        )
+                    )
+                else:
+                    delta = round(abs(rep_m[metric_name] - ref_m[metric_name]), 9)
+                    if delta > metric_tol:
+                        seed_divergences.append(
+                            SeedMetricDivergence(
+                                seed=seed_key,
+                                metric=metric_name,
+                                reference_value=ref_m[metric_name],
+                                replicated_value=rep_m[metric_name],
+                                abs_delta=delta,
+                                tolerance=metric_tol,
+                                reason="metric_tolerance_exceeded",
+                            )
+                        )
+
+        # Comparação determinística de custo computacional.
+        rep_usage = replication.replicated_budget_usage
+        if reference_budget_usage is not None and rep_usage is not None:
+            for dim in ("steps_used", "wall_time_s", "tokens_used", "cost_usd"):
+                ref_val = _require_finite(
+                    getattr(reference_budget_usage, dim),
+                    f"reference_budget_usage.{dim}",
+                    min_value=0.0,
+                )
+                rep_val = _require_finite(
+                    getattr(rep_usage, dim),
+                    f"replicated_budget_usage.{dim}",
+                    min_value=0.0,
+                )
+                abs_delta = round(abs(rep_val - ref_val), 9)
+                rel_delta = (
+                    0.0
+                    if abs_delta == 0.0
+                    else (1.0 if ref_val == 0.0 else round(abs_delta / abs(ref_val), 9))
+                )
+                if rel_delta > cost_tol:
+                    cost_divergences.append(
+                        ComputeCostDivergence(
+                            dimension=dim,
+                            reference_value=ref_val,
+                            replicated_value=rep_val,
+                            abs_delta=abs_delta,
+                            relative_delta=rel_delta,
+                            max_relative_tolerance=cost_tol,
+                            reason="compute_cost_divergence_exceeded",
+                        )
+                    )
+
+    reasons_ordered: list[str] = []
+    for reason in (
+        *(d.reason for d in field_divergences),
+        *(d.reason for d in seed_divergences),
+        *(d.reason for d in cost_divergences),
+    ):
+        if reason not in reasons_ordered:
+            reasons_ordered.append(reason)
+
+    reconciled = (
+        independent_valid
+        and not field_divergences
+        and not seed_divergences
+        and not cost_divergences
+    )
+
+    canonical_payload = {
+        "reconciled": reconciled,
+        "independent_valid": independent_valid,
+        "replication_id": replication_id,
+        "seeds_compared": list(all_seeds),
+        "seed_divergences": [
+            {
+                "seed": d.seed,
+                "metric": d.metric,
+                "reference_value": d.reference_value,
+                "replicated_value": d.replicated_value,
+                "abs_delta": d.abs_delta,
+                "tolerance": d.tolerance,
+                "reason": d.reason,
+            }
+            for d in seed_divergences
+        ],
+        "field_divergences": [
+            {
+                "field_name": d.field_name,
+                "reference_value": d.reference_value,
+                "replicated_value": d.replicated_value,
+                "reason": d.reason,
+            }
+            for d in field_divergences
+        ],
+        "cost_divergences": [
+            {
+                "dimension": d.dimension,
+                "reference_value": d.reference_value,
+                "replicated_value": d.replicated_value,
+                "abs_delta": d.abs_delta,
+                "relative_delta": d.relative_delta,
+                "max_relative_tolerance": d.max_relative_tolerance,
+                "reason": d.reason,
+            }
+            for d in cost_divergences
+        ],
+        "reasons": reasons_ordered,
+    }
+    report_digest = sha256_canonical(canonical_payload)
+
+    return ReplicationDivergenceReport(
+        reconciled=reconciled,
+        independent_valid=independent_valid,
+        replication_id=replication_id,
+        seeds_compared=all_seeds,
+        seed_divergences=tuple(seed_divergences),
+        field_divergences=tuple(field_divergences),
+        cost_divergences=tuple(cost_divergences),
+        reasons=tuple(reasons_ordered),
+        report_digest=report_digest,
+    )
 
 
 def _require_strict_battery_input(evaluation_input: Any) -> BatteryEvaluationInput:
@@ -3753,13 +4371,18 @@ def evaluate_agi_battery(
     )
 
     # 3. Regra fail-closed de veto por critérios falsificáveis de refutação (sem compensação agregada).
+    effective_human_baseline: VersionedHumanBaseline | Mapping[str, float] | None = (
+        verify_human_baseline_reference(evaluation_input.human_baseline)
+        if evaluation_input.human_baseline is not None
+        else evaluation_input.human_baseline_scores
+    )
     veto_decision = RefutationVetoRule(criteria).evaluate(
         profile,
         paired,
         effective_p=effective_p,
         alpha_spent=alpha_spent,
         rule_inversion_audit=rule_inversion_audit,
-        human_baseline_scores=evaluation_input.human_baseline_scores,
+        human_baseline_scores=effective_human_baseline,
         elementary_adjacent_domains=evaluation_input.elementary_adjacent_domains,
         prompt_template_audit=prompt_template_audit,
     )
@@ -3932,6 +4555,7 @@ def evaluate_agi_battery(
         jagged_frontier_report=veto_decision.jagged_frontier_report,
         compositional_audit=veto_decision.compositional_audit,
         prompt_template_audit=veto_decision.prompt_template_audit,
+        replication_divergence_report=replication_report,
     )
 
     if tracker is not None or drift_envelope is not None:
@@ -4232,7 +4856,7 @@ class AgiEvaluationHarness:
     def evaluate_jagged_frontier(
         self,
         profile: AgiCapabilityProfile,
-        human_baseline_scores: Mapping[str, float],
+        human_baseline_scores: VersionedHumanBaseline | Mapping[str, float],
         *,
         elementary_adjacent_domains: Sequence[str] = (),
         criteria: RefutationCriteria | None = None,
@@ -4243,6 +4867,27 @@ class AgiEvaluationHarness:
             human_baseline_scores,
             elementary_adjacent_domains=elementary_adjacent_domains,
             criteria=criteria,
+        )
+
+    def reconcile_replication(
+        self,
+        replication: ReplicationAttestation | None,
+        *,
+        reference_seed_metrics: Mapping[int | str, Mapping[str, float]] | None = None,
+        reference_fields: Mapping[str, Any] | None = None,
+        reference_budget_usage: BudgetUsage | None = None,
+        metric_abs_tolerance: float = 1e-6,
+        cost_rel_tolerance: float = 0.25,
+    ) -> ReplicationDivergenceReport:
+        """Reconcilia atestação de replicação independente produzindo relatório determinístico."""
+        return reconcile_independent_replication(
+            self._manifest,
+            replication,
+            reference_seed_metrics=reference_seed_metrics,
+            reference_fields=reference_fields,
+            reference_budget_usage=reference_budget_usage,
+            metric_abs_tolerance=metric_abs_tolerance,
+            cost_rel_tolerance=cost_rel_tolerance,
         )
 
     def evaluate_paired_prompt_cases(

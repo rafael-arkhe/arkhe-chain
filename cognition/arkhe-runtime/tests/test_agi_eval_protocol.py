@@ -1952,4 +1952,3 @@ def test_reconciles_independent_replication_divergence_report() -> None:
     assert verdict.replication_divergence_report is not None
     assert verdict.replication_divergence_report.reconciled is False
     assert verdict.replication_divergence_report.report_digest == div_report.report_digest
-
