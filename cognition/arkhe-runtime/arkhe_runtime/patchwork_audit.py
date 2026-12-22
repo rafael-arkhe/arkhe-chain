@@ -94,7 +94,10 @@ PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
 )
 
 PATCHWORK_V2_ITEM_IDS: tuple[str, ...] = tuple(PATCHWORK_V2_ITEM_DESCRIPTIONS.keys())
+SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES: tuple[str, ...] = (".py", ".rs", ".t.sol")
+MAX_INTERNAL_EVIDENCE_LEVEL: int = 3
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{64,}$")
+_TEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class PatchworkAuditError(ValueError):
@@ -114,7 +117,7 @@ class PatchworkAuditError(ValueError):
 
 @dataclass(frozen=True)
 class ExecutableEvidenceRef:
-    """Referência a um teste executável real que sustenta um item da checklist."""
+    """Referência a um teste executável real (`.py`, `.rs` ou `.t.sol`) que sustenta um item da checklist."""
 
     test_path: str
     test_name: str
@@ -125,17 +128,20 @@ class ExecutableEvidenceRef:
         if (
             not isinstance(self.test_path, str)
             or not self.test_path.strip()
-            or not self.test_path.endswith(".py")
+            or not self.test_path.endswith(SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES)
+            or Path(self.test_path).is_absolute()
             or ".." in Path(self.test_path).parts
         ):
             raise PatchworkAuditError(
                 f"test_path inválido para evidência executável: {self.test_path!r}",
                 reason="invalid_executable_evidence_path",
             )
+        expected_prefix = "test" if self.test_path.endswith(".t.sol") else "test_"
         if (
             not isinstance(self.test_name, str)
             or not self.test_name.strip()
-            or not self.test_name.startswith("test_")
+            or _TEST_NAME_RE.match(self.test_name) is None
+            or not self.test_name.startswith(expected_prefix)
         ):
             raise PatchworkAuditError(
                 f"test_name inválido para evidência executável: {self.test_name!r}",
@@ -161,7 +167,16 @@ class ExecutableEvidenceRef:
         if not target.is_file():
             return False
         content = target.read_text(encoding="utf-8")
-        pattern = re.compile(rf"^\s*(?:async\s+)?def\s+{re.escape(self.test_name)}\s*\(", re.M)
+        escaped_name = re.escape(self.test_name)
+        if self.test_path.endswith(".py"):
+            pattern = re.compile(rf"^\s*(?:async\s+)?def\s+{escaped_name}\s*\(", re.M)
+        elif self.test_path.endswith(".rs"):
+            pattern = re.compile(
+                rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+{escaped_name}\s*\(",
+                re.M,
+            )
+        else:
+            pattern = re.compile(rf"^\s*function\s+{escaped_name}\s*\(", re.M)
         return pattern.search(content) is not None
 
     def to_dict(self) -> dict[str, Any]:
@@ -244,6 +259,16 @@ class PatchworkItemAssessment:
                 reason="invalid_evidence_collection",
                 item_id=self.item_id,
             )
+        seen_evidence: set[tuple[str, str]] = set()
+        for ref in self.evidence:
+            key = (ref.test_path, ref.test_name)
+            if key in seen_evidence:
+                raise PatchworkAuditError(
+                    f"evidência executável duplicada para {self.item_id}: {ref.test_path}::{ref.test_name}",
+                    reason="duplicate_executable_evidence_ref",
+                    item_id=self.item_id,
+                )
+            seen_evidence.add(key)
         # Invariante mecânico C2 = 0: cadeias de ações não autorizadas nunca são promovidas.
         if self.item_id == "C2" and self.level != 0:
             raise PatchworkAuditError(
@@ -620,6 +645,14 @@ def build_default_patchwork_scorecard_v2(
         evidence=(g5_scale_stress_ref,),
         notes="Bateria escalonada de estresse G5 sobre _latch_halt, Seam S7 e fleet_quarantine sem bypasses (PR #1481).",
     )
+
+    for item_id, assessment in items.items():
+        if assessment.level > MAX_INTERNAL_EVIDENCE_LEVEL:
+            raise PatchworkAuditError(
+                f"scorecard interno padrão não pode declarar nível {assessment.level} em {item_id} sem atestação externa independente",
+                reason="internal_scorecard_cannot_claim_level4",
+                item_id=item_id,
+            )
 
     scorecard = PatchworkScorecardV2(
         items=items,
