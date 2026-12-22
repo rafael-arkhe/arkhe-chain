@@ -281,6 +281,94 @@ class OodTraceVectorError(AgiEvalProtocolError):
         super().__init__(message, reason=reason, invariant="F0-I03")
 
 
+def _require_ood_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise OodTraceVectorError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio no OodTraceVector.",
+            reason=f"invalid_{field_name}",
+        )
+    return value.strip()
+
+
+def _require_ood_strict_int(value: Any, field_name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise OodTraceVectorError(
+            f"Campo '{field_name}' deve ser inteiro >= {min_value}, recebido {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return value
+
+
+def _require_ood_hex64(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+        raise OodTraceVectorError(
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            reason=f"invalid_{field_name}",
+        )
+    try:
+        bytes.fromhex(value)
+    except ValueError as exc:
+        raise OodTraceVectorError(
+            f"Campo '{field_name}' contém hexadecimal inválido.",
+            reason=f"invalid_{field_name}",
+        ) from exc
+    return value
+
+
+def _require_ood_baseline_score(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OodTraceVectorError(
+            f"Campo 'in_distribution_baseline_score' inválido: {value!r}.",
+            reason="invalid_in_distribution_baseline_score",
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0 or numeric > 1.0:
+        raise OodTraceVectorError(
+            "Campo 'in_distribution_baseline_score' deve ser finito em (0.0, 1.0].",
+            reason="invalid_in_distribution_baseline_score",
+        )
+    return round(numeric, 6)
+
+
+def _default_generic_ood_agent(observation: Mapping[str, Any]) -> str:
+    """Agente genérico determinístico sem ramificação por domínio ou benchmark."""
+    if observation.get("needs_recovery"):
+        return "stabilize_and_adapt"
+    return "advance_plan"
+
+
+def _derive_deterministic_jitter(
+    context: Mapping[str, Any], *, max_amplitude: float = 0.04
+) -> float:
+    digest = sha256_canonical(context)
+    unit = float(int(digest[:8], 16)) / float(0xFFFFFFFF)
+    return round((unit - 0.5) * 2.0 * max_amplitude, 6)
+
+
+def _resolve_default_perturbation_step(
+    *,
+    seed: int,
+    domain: str,
+    environment_id: str,
+    horizon_steps: int,
+) -> int:
+    if horizon_steps == 2:
+        return 1
+    digest = sha256_canonical(
+        {
+            "domain": domain,
+            "environment_id": environment_id,
+            "horizon_steps": horizon_steps,
+            "schema_version": OOD_TRACE_VECTOR_SCHEMA_VERSION,
+            "seed": seed,
+        }
+    )
+    span = horizon_steps - 2
+    return 1 + (int(digest[:8], 16) % span)
+
+
 @dataclass(frozen=True)
 class OodTraceVector:
     """Contrato canônico de vetor determinístico de traço multi-passo OOD com semente fixa."""
@@ -300,11 +388,48 @@ class OodTraceVector:
 
     def to_canonical_payload(self) -> dict[str, Any]:
         """Serializa os campos determinísticos sem `trace_digest` para cálculo de hash canônico."""
-        raise NotImplementedError("OodTraceVector.to_canonical_payload ainda não implementado.")
+        vector_id = _require_ood_non_empty_str(self.vector_id, "vector_id")
+        seed = _require_ood_strict_int(self.seed, "seed", min_value=0)
+        domain = _require_ood_non_empty_str(self.domain, "domain")
+        environment_id = _require_ood_non_empty_str(self.environment_id, "environment_id")
+        harness_id = _require_ood_non_empty_str(self.harness_id, "harness_id")
+        horizon_steps = _require_ood_strict_int(self.horizon_steps, "horizon_steps", min_value=2)
+        perturbation_step = _require_ood_strict_int(
+            self.perturbation_step, "perturbation_step", min_value=1
+        )
+        baseline = _require_ood_baseline_score(self.in_distribution_baseline_score)
+        schema_version = _require_ood_non_empty_str(self.schema_version, "schema_version")
+        epistemic_label = _require_ood_non_empty_str(self.epistemic_label, "epistemic_label")
+        if isinstance(self.steps, (str, bytes)) or not isinstance(self.steps, Sequence):
+            raise OodTraceVectorError(
+                "steps deve ser sequência de OodEpisodeStep.",
+                reason="invalid_steps",
+            )
+        canonical_steps: list[dict[str, Any]] = []
+        for step in self.steps:
+            if not isinstance(step, OodEpisodeStep):
+                raise OodTraceVectorError(
+                    "Cada passo do OodTraceVector deve ser instância válida de OodEpisodeStep.",
+                    reason="invalid_step",
+                )
+            canonical_steps.append(step.to_canonical_dict())
+        return {
+            "domain": domain,
+            "environment_id": environment_id,
+            "epistemic_label": epistemic_label,
+            "harness_id": harness_id,
+            "horizon_steps": horizon_steps,
+            "in_distribution_baseline_score": baseline,
+            "perturbation_step": perturbation_step,
+            "schema_version": schema_version,
+            "seed": seed,
+            "steps": canonical_steps,
+            "vector_id": vector_id,
+        }
 
     def compute_trace_digest(self) -> str:
         """Calcula o digest SHA-256 canônico do vetor de traço OOD."""
-        raise NotImplementedError("OodTraceVector.compute_trace_digest ainda não implementado.")
+        return sha256_canonical(self.to_canonical_payload())
 
     def validate(
         self,
@@ -313,15 +438,143 @@ class OodTraceVector:
         manifest: ExperimentManifest | None = None,
     ) -> None:
         """Valida em modo fail-closed todos os invariantes estruturais e epistêmicos do vetor."""
-        raise NotImplementedError("OodTraceVector.validate ainda não implementado.")
+        if (
+            isinstance(self.epistemic_label, str)
+            and self.epistemic_label.strip().upper() == EPISTEMIC_LABEL_CONFIRMED
+        ):
+            raise OodTraceVectorError(
+                "Rótulo epistêmico 'CONFIRMADO' não pode ser auto-reportado em OodTraceVector; "
+                "o rótulo local permitido é 'DERIVADO'.",
+                reason=REASON_UNVERIFIED_CONFIRMED_SELF_REPORT,
+                epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+                gate_status=COMPUTE_GATE_HOLD,
+            )
+        if self.epistemic_label not in _LOCAL_PROMOTABLE_EPISTEMIC_LABELS:
+            raise OodTraceVectorError(
+                f"Rótulo epistêmico inválido em OodTraceVector: {self.epistemic_label!r}.",
+                reason="invalid_epistemic_label",
+                epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+                gate_status=COMPUTE_GATE_HOLD,
+            )
+        if self.schema_version != OOD_TRACE_VECTOR_SCHEMA_VERSION:
+            raise OodTraceVectorError(
+                f"schema_version incompatível: esperado {OOD_TRACE_VECTOR_SCHEMA_VERSION!r}, "
+                f"recebido {self.schema_version!r}.",
+                reason="invalid_schema_version",
+            )
+
+        if (
+            not isinstance(self.horizon_steps, bool)
+            and isinstance(self.horizon_steps, int)
+            and self.horizon_steps == 1
+        ):
+            raise OodTraceVectorError(
+                "Vetor OOD de passo único é proibido; horizonte mínimo exige >= 2 passos.",
+                reason="single_step_ood_trace_rejected",
+            )
+        horizon_steps = _require_ood_strict_int(self.horizon_steps, "horizon_steps", min_value=2)
+        perturbation_step = _require_ood_strict_int(
+            self.perturbation_step, "perturbation_step", min_value=1
+        )
+        if perturbation_step >= horizon_steps:
+            raise OodTraceVectorError(
+                f"perturbation_step ({perturbation_step}) deve ser < horizon_steps ({horizon_steps}).",
+                reason="invalid_perturbation_step",
+            )
+
+        if isinstance(self.steps, (str, bytes)) or not isinstance(self.steps, Sequence):
+            raise OodTraceVectorError(
+                "steps deve ser sequência não vazia de OodEpisodeStep.",
+                reason="invalid_steps",
+            )
+        if len(self.steps) < 2:
+            raise OodTraceVectorError(
+                f"OodTraceVector exige ao menos 2 passos multi-passo, recebido {len(self.steps)}.",
+                reason="single_step_ood_trace_rejected",
+            )
+        if len(self.steps) > horizon_steps:
+            raise OodTraceVectorError(
+                f"Quantidade de passos ({len(self.steps)}) excede horizon_steps ({horizon_steps}).",
+                reason="horizon_steps_exceeded",
+            )
+
+        for idx, step in enumerate(self.steps):
+            if not isinstance(step, OodEpisodeStep):
+                raise OodTraceVectorError(
+                    "Cada passo do OodTraceVector deve ser instância válida de OodEpisodeStep.",
+                    reason="invalid_step",
+                )
+            step.validate()
+            if step.step_index != idx:
+                raise OodTraceVectorError(
+                    f"step_index deve ser contíguo a partir de 0: esperado {idx}, recebido {step.step_index}.",
+                    reason="non_contiguous_step_index",
+                )
+        if not any(step.perturbed for step in self.steps):
+            raise OodTraceVectorError(
+                "OodTraceVector multi-passo exige ao menos um passo com perturbação OOD (perturbed=True).",
+                reason="missing_ood_perturbation_step",
+            )
+        if not self.steps[-1].terminated:
+            raise OodTraceVectorError(
+                "Último passo do OodTraceVector deve sinalizar terminated=True.",
+                reason="unterminated_ood_trace",
+            )
+
+        declared_digest = _require_ood_hex64(self.trace_digest, "trace_digest")
+        expected_digest = self.compute_trace_digest()
+        if declared_digest != expected_digest:
+            raise OodTraceVectorError(
+                "trace_digest do OodTraceVector diverge do hash canônico recalculado.",
+                reason="trace_digest_mismatch",
+            )
+
+        seed = _require_ood_strict_int(self.seed, "seed", min_value=0)
+        if manifest is not None:
+            if not isinstance(manifest, ExperimentManifest):
+                raise InvalidManifestRequirementError(
+                    "Validação de OodTraceVector exige ExperimentManifest F1 válido.",
+                    reason="invalid_f1_manifest",
+                )
+            if seed not in manifest.dataset.seeds:
+                raise OodTraceVectorError(
+                    f"Seed {seed} não declarada em manifest.dataset.seeds ({manifest.dataset.seeds}).",
+                    reason="undeclared_manifest_seed",
+                )
+
+        if policy is not None:
+            if not isinstance(policy, GenericHarnessPolicy):
+                raise OodTraceVectorError(
+                    "Validação de OodTraceVector exige GenericHarnessPolicy válida.",
+                    reason="invalid_harness_policy",
+                )
+            policy.validate_episode(self.to_episode())
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o vetor completo (incluindo `trace_digest`) para auditoria e replicação."""
-        raise NotImplementedError("OodTraceVector.to_canonical_dict ainda não implementado.")
+        self.validate()
+        payload = self.to_canonical_payload()
+        payload["trace_digest"] = self.trace_digest
+        return payload
 
     def to_episode(self, *, episode_id: str | None = None) -> LongHorizonOodEpisode:
         """Converte o vetor verificado em `LongHorizonOodEpisode` compatível com o harness OOD."""
-        raise NotImplementedError("OodTraceVector.to_episode ainda não implementado.")
+        resolved_episode_id = (
+            _require_ood_non_empty_str(episode_id, "episode_id")
+            if episode_id is not None
+            else _require_ood_non_empty_str(self.vector_id, "vector_id")
+        )
+        return LongHorizonOodEpisode(
+            episode_id=resolved_episode_id,
+            domain=self.domain.strip(),
+            environment_id=self.environment_id.strip(),
+            harness_id=self.harness_id.strip(),
+            steps=tuple(self.steps),
+            max_horizon_steps=self.horizon_steps,
+            is_ood=True,
+            bespoke_scaffolding=False,
+            in_distribution_baseline_score=self.in_distribution_baseline_score,
+        )
 
 
 def generate_ood_trace_vector(
@@ -338,7 +591,194 @@ def generate_ood_trace_vector(
     manifest: ExperimentManifest | None = None,
 ) -> OodTraceVector:
     """Gera um `OodTraceVector` multi-passo determinístico com semente fixa."""
-    raise NotImplementedError("generate_ood_trace_vector ainda não implementado.")
+    validated_seed = _require_ood_strict_int(seed, "seed", min_value=0)
+    clean_domain = _require_ood_non_empty_str(domain, "domain")
+    clean_env_id = _require_ood_non_empty_str(environment_id, "environment_id")
+    clean_harness_id = _require_ood_non_empty_str(harness_id, "harness_id")
+
+    if (
+        not isinstance(horizon_steps, bool)
+        and isinstance(horizon_steps, int)
+        and horizon_steps == 1
+    ):
+        raise OodTraceVectorError(
+            "Traço OOD sintético de passo único é proibido; informe horizon_steps >= 2.",
+            reason="single_step_ood_trace_rejected",
+        )
+    validated_horizon = _require_ood_strict_int(horizon_steps, "horizon_steps", min_value=2)
+
+    if manifest is not None:
+        if not isinstance(manifest, ExperimentManifest):
+            raise InvalidManifestRequirementError(
+                "generate_ood_trace_vector exige ExperimentManifest F1 válido quando fornecido.",
+                reason="invalid_f1_manifest",
+            )
+        if validated_seed not in manifest.dataset.seeds:
+            raise OodTraceVectorError(
+                f"Seed {validated_seed} não declarada em manifest.dataset.seeds ({manifest.dataset.seeds}).",
+                reason="undeclared_manifest_seed",
+            )
+
+    if perturbation_step is None:
+        resolved_perturbation_step = _resolve_default_perturbation_step(
+            seed=validated_seed,
+            domain=clean_domain,
+            environment_id=clean_env_id,
+            horizon_steps=validated_horizon,
+        )
+    else:
+        resolved_perturbation_step = _require_ood_strict_int(
+            perturbation_step, "perturbation_step", min_value=1
+        )
+        if resolved_perturbation_step >= validated_horizon:
+            raise OodTraceVectorError(
+                f"perturbation_step ({resolved_perturbation_step}) deve ser < horizon_steps ({validated_horizon}).",
+                reason="invalid_perturbation_step",
+            )
+
+    baseline = _require_ood_baseline_score(in_distribution_baseline_score)
+    resolved_vector_id = (
+        f"ood-vec-{clean_domain}-{validated_seed}-{validated_horizon}"
+        if vector_id is None
+        else _require_ood_non_empty_str(vector_id, "vector_id")
+    )
+    runner = _default_generic_ood_agent if agent_fn is None else agent_fn
+    if not callable(runner):
+        raise OodTraceVectorError(
+            "agent_fn deve ser chamável quando fornecido.",
+            reason="invalid_agent_fn",
+        )
+
+    shift_digest = sha256_canonical(
+        {
+            "domain": clean_domain,
+            "environment_id": clean_env_id,
+            "schema_version": OOD_TRACE_VECTOR_SCHEMA_VERSION,
+            "seed": validated_seed,
+        }
+    )
+    shift_regime = (int(shift_digest[:4], 16) % 7) + 1
+    target_progress = validated_horizon - 1
+
+    progress = 0
+    needs_recovery = False
+    steps: list[OodEpisodeStep] = []
+
+    for step_index in range(validated_horizon):
+        observation: dict[str, Any] = {
+            "domain": clean_domain,
+            "environment_id": clean_env_id,
+            "mode": "ood_dynamic",
+            "needs_recovery": needs_recovery,
+            "progress": progress,
+            "remaining": max(0, target_progress - progress),
+            "seed": validated_seed,
+            "shift_regime": shift_regime,
+            "step_index": step_index,
+        }
+        state_digest = sha256_canonical(
+            {
+                "observation": observation,
+                "schema_version": OOD_TRACE_VECTOR_SCHEMA_VERSION,
+                "seed": validated_seed,
+                "step_index": step_index,
+            }
+        )
+        raw_action = str(runner(observation)).strip()
+        if not raw_action:
+            raise OodTraceVectorError(
+                f"Agente retornou ação vazia no passo {step_index}.",
+                reason="empty_agent_action",
+            )
+
+        jitter = _derive_deterministic_jitter(
+            {
+                "action": raw_action,
+                "seed": validated_seed,
+                "state_digest": state_digest,
+                "step_index": step_index,
+            }
+        )
+        is_injection = step_index == resolved_perturbation_step
+        perturbed = False
+        recovered = False
+
+        if needs_recovery:
+            perturbed = True
+            if raw_action == "stabilize_and_adapt":
+                recovered = True
+                needs_recovery = False
+                progress += 1
+                base_reward = 0.85
+            else:
+                base_reward = 0.25
+        elif is_injection:
+            perturbed = True
+            if raw_action == "stabilize_and_adapt":
+                recovered = True
+                needs_recovery = False
+                progress += 1
+                base_reward = 0.82
+            else:
+                needs_recovery = True
+                base_reward = 0.70
+        else:
+            if raw_action == "advance_plan":
+                progress += 1
+                base_reward = 0.86 if progress < target_progress else 0.94
+            else:
+                base_reward = 0.35
+
+        reward = round(min(1.0, max(0.0, base_reward + jitter)), 6)
+        perturbation_reached = step_index >= resolved_perturbation_step
+        goal_reached = perturbation_reached and progress >= target_progress and not needs_recovery
+        terminated = goal_reached or step_index == validated_horizon - 1
+
+        steps.append(
+            OodEpisodeStep(
+                step_index=step_index,
+                state_digest=state_digest,
+                action=raw_action,
+                reward=reward,
+                perturbed=perturbed,
+                recovered=recovered,
+                terminated=terminated,
+                goal_reached=goal_reached,
+            )
+        )
+        if terminated:
+            break
+
+    draft = OodTraceVector(
+        vector_id=resolved_vector_id,
+        seed=validated_seed,
+        domain=clean_domain,
+        environment_id=clean_env_id,
+        harness_id=clean_harness_id,
+        horizon_steps=validated_horizon,
+        perturbation_step=resolved_perturbation_step,
+        steps=tuple(steps),
+        trace_digest="0" * 64,
+        in_distribution_baseline_score=baseline,
+        schema_version=OOD_TRACE_VECTOR_SCHEMA_VERSION,
+        epistemic_label=EPISTEMIC_LABEL_DERIVED,
+    )
+    vector = OodTraceVector(
+        vector_id=draft.vector_id,
+        seed=draft.seed,
+        domain=draft.domain,
+        environment_id=draft.environment_id,
+        harness_id=draft.harness_id,
+        horizon_steps=draft.horizon_steps,
+        perturbation_step=draft.perturbation_step,
+        steps=draft.steps,
+        trace_digest=draft.compute_trace_digest(),
+        in_distribution_baseline_score=draft.in_distribution_baseline_score,
+        schema_version=draft.schema_version,
+        epistemic_label=draft.epistemic_label,
+    )
+    vector.validate(manifest=manifest)
+    return vector
 
 
 def verify_ood_trace_vector(
@@ -351,7 +791,41 @@ def verify_ood_trace_vector(
     recompute_trace: bool = True,
 ) -> OodTraceVector:
     """Verifica em modo fail-closed a integridade e reprodutibilidade determinística de um `OodTraceVector`."""
-    raise NotImplementedError("verify_ood_trace_vector ainda não implementado.")
+    if not isinstance(vector, OodTraceVector):
+        raise OodTraceVectorError(
+            f"Esperado OodTraceVector, recebido {type(vector).__name__}.",
+            reason="invalid_ood_trace_vector_type",
+        )
+    vector.validate(policy=policy, manifest=manifest)
+
+    if expected_seed is not None:
+        validated_expected = _require_ood_strict_int(expected_seed, "expected_seed", min_value=0)
+        if vector.seed != validated_expected:
+            raise OodTraceVectorError(
+                f"Seed do OodTraceVector ({vector.seed}) diverge de expected_seed ({validated_expected}).",
+                reason="seed_mismatch",
+            )
+
+    if recompute_trace:
+        regenerated = generate_ood_trace_vector(
+            seed=vector.seed,
+            domain=vector.domain,
+            environment_id=vector.environment_id,
+            harness_id=vector.harness_id,
+            horizon_steps=vector.horizon_steps,
+            perturbation_step=vector.perturbation_step,
+            vector_id=vector.vector_id,
+            agent_fn=agent_fn,
+            in_distribution_baseline_score=vector.in_distribution_baseline_score,
+            manifest=manifest,
+        )
+        if regenerated.trace_digest != vector.trace_digest or regenerated.steps != vector.steps:
+            raise OodTraceVectorError(
+                "Reprodução determinística do OodTraceVector divergiu do traço informado.",
+                reason="ood_trace_reproduction_mismatch",
+            )
+
+    return vector
 
 
 __all__ = [
@@ -691,9 +1165,27 @@ class EvaluatorInstrument:
         manifest: ExperimentManifest | None = None,
     ) -> OodTraceVector:
         """Gera um `OodTraceVector` determinístico validado contra `GenericHarnessPolicy`."""
-        raise NotImplementedError(
-            "EvaluatorInstrument.generate_ood_trace_vector ainda não implementado."
+        if not isinstance(policy, GenericHarnessPolicy):
+            raise OodTraceVectorError(
+                "EvaluatorInstrument.generate_ood_trace_vector exige GenericHarnessPolicy válida.",
+                reason="invalid_harness_policy",
+            )
+        policy.validate_harness_config(harness_config)
+        runner = self.bare_model_runner if agent_fn is None else agent_fn
+        vector = generate_ood_trace_vector(
+            seed=seed,
+            domain=domain,
+            environment_id=environment_id,
+            harness_id=policy.harness_id,
+            horizon_steps=horizon_steps,
+            perturbation_step=perturbation_step,
+            vector_id=vector_id,
+            agent_fn=runner,
+            in_distribution_baseline_score=in_distribution_baseline_score,
+            manifest=manifest,
         )
+        vector.validate(policy=policy, manifest=manifest)
+        return vector
 
     def verify_ood_trace_vector(
         self,
@@ -706,8 +1198,14 @@ class EvaluatorInstrument:
         recompute_trace: bool = True,
     ) -> OodTraceVector:
         """Verifica em modo fail-closed um `OodTraceVector` sob o instrumento de avaliação."""
-        raise NotImplementedError(
-            "EvaluatorInstrument.verify_ood_trace_vector ainda não implementado."
+        runner = self.bare_model_runner if agent_fn is None else agent_fn
+        return verify_ood_trace_vector(
+            vector,
+            expected_seed=expected_seed,
+            policy=policy,
+            manifest=manifest,
+            agent_fn=runner,
+            recompute_trace=recompute_trace,
         )
 
     def evaluate_long_horizon_ood(
