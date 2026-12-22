@@ -773,9 +773,12 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
         _ => return Ok(None),
     };
     let pool_cfg = PgPoolConfig::from_env();
+    let connect_opts = pool_cfg
+        .connect_options(&url)
+        .map_err(|error| anyhow::anyhow!("DATABASE_URL is invalid for PostgreSQL: {error}"))?;
     let pool = pool_cfg
         .build_options()
-        .connect(&url)
+        .connect_with(connect_opts)
         .await
         .map_err(|error| {
             anyhow::anyhow!("DATABASE_URL is set but PostgreSQL did not connect: {error}")

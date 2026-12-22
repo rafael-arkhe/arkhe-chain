@@ -14,7 +14,7 @@ use arkhe_core::{
     CanonicalEncode, Digest32,
 };
 use async_trait::async_trait;
-use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
+use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_COHORT_RESOLUTIONS: usize = 100_000;
@@ -39,7 +39,10 @@ impl PgWormGraph {
 
     /// Configuração canônica do pool lazy offline compatível com PgBouncer (`poolMode: transaction`).
     pub fn lazy_pool_config() -> arkhe_sql::pool::PgPoolConfig {
-        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(1, std::time::Duration::from_millis(100))
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(
+            1,
+            std::time::Duration::from_millis(100),
+        )
     }
 
     /// Configuração canônica do pool de migração compatível com PgBouncer (`poolMode: transaction`).
@@ -49,8 +52,7 @@ impl PgWormGraph {
 
     /// Deployment-only entry point. Runtime requests never run migrations.
     pub async fn migrate(url: &str) -> Result<(), String> {
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
+        let pool = Self::migrate_pool_config()
             .connect(url)
             .await
             .map_err(|e| e.to_string())?;
@@ -89,9 +91,7 @@ impl PgWormGraph {
         if tenant.trim().is_empty() {
             return Err("tenant is required".into());
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(std::time::Duration::from_millis(100))
+        let pool = Self::lazy_pool_config()
             .connect_lazy(url)
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -115,9 +115,7 @@ impl PgWormGraph {
         if stream_id.trim().is_empty() {
             return Err("stream is required".into());
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = Self::pool_config()
             .connect(url)
             .await
             .map_err(|e| e.to_string())?;
@@ -1553,8 +1551,8 @@ mod tests {
         assert_eq!(unverified_parents(&[c], &[a, b]), vec![c]);
     }
 
-    #[test]
-    fn pg_wormgraph_pool_config_disables_statement_cache_by_default() {
+    #[tokio::test]
+    async fn pg_wormgraph_pool_config_disables_statement_cache_by_default() {
         for cfg in [
             PgWormGraph::pool_config(),
             PgWormGraph::lazy_pool_config(),

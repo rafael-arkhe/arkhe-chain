@@ -14,7 +14,7 @@ use arkhe_kernel::{
     },
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{collections::HashMap, sync::Mutex};
 use tokio::runtime::Handle;
 
@@ -89,9 +89,7 @@ impl PgDispatchJournal {
         if tenant.trim().is_empty() {
             return Err("tenant is required".into());
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = Self::pool_config()
             .connect(url)
             .await
             .map_err(|e| e.to_string())?;

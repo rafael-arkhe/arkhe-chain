@@ -139,9 +139,7 @@ impl PgBrokerDispatchStore {
         if tenant_id.trim().is_empty() {
             return Err("tenant_id is required".into());
         }
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = Self::pool_config()
             .connect(url)
             .await
             .map_err(|_| "broker database unavailable".to_owned())?;

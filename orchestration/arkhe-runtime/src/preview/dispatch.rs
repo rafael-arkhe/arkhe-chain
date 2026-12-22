@@ -40,9 +40,7 @@ impl PreviewQueue {
         if tenant.trim().is_empty() {
             return Err("tenant required".into());
         }
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(6)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = Self::pool_config()
             .connect(url)
             .await
             .map_err(|_| "preview database unavailable")?;

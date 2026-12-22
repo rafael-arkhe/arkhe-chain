@@ -574,9 +574,7 @@ impl PgAp2NonceStore {
     }
 
     pub async fn connect(database_url: &str) -> Result<Self, String> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = Self::pool_config()
             .connect(database_url)
             .await
             .map_err(|e| format!("falha ao conectar ao PostgreSQL de nonces AP2: {e}"))?;

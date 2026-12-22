@@ -2,8 +2,9 @@
 """Linter CI fail-closed para migrações SQL PostgreSQL expand-and-contract (zero-downtime).
 
 Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
-``storage/sql/migrations/``, ``apps/arkhe-custody/migrations/`` e
-``integration/arkhe-ritual/migrations/`` que contenham operações bloqueantes em PostgreSQL:
+``storage/sql/migrations/``, ``apps/arkhe-custody/migrations/``,
+``integration/arkhe-ritual/migrations/`` e
+``packaging/core/deploy/cloud/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
 1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)``;
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
@@ -37,6 +38,7 @@ DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
     "storage/sql/migrations",
     "apps/arkhe-custody/migrations",
     "integration/arkhe-ritual/migrations",
+    "packaging/core/deploy/cloud/migrations",
 )
 
 # Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
@@ -129,11 +131,31 @@ HISTORICAL_ARKHE_RITUAL_MIGRATIONS: frozenset[str] = frozenset(
     }
 )
 
+# Allowlist explícita para as migrações históricas de packaging/core/deploy/cloud já aplicadas.
+# Novas migrações NÃO devem ser adicionadas aqui e devem cumprir o gate zero-downtime.
+HISTORICAL_CLOUD_MIGRATIONS: frozenset[str] = frozenset(
+    {
+        "packaging/core/deploy/cloud/migrations/20261201000001_cloud_billing_rls.sql",
+        "packaging/core/deploy/cloud/migrations/20261201000002_billing_meter_sync_trigger.sql",
+        "packaging/core/deploy/cloud/migrations/20261201000003_api_keys_rls.sql",
+        "packaging/core/deploy/cloud/migrations/20261201000004_meter_sync_discovery.sql",
+        "packaging/core/deploy/cloud/migrations/20261201000005_billing_usage_rollups_and_quota_alerts.sql",
+        "packaging/core/deploy/cloud/migrations/20261201000006_billing_meter_sync_leases.sql",
+        "packaging/core/deploy/cloud/migrations/20261215000007_cloud_billing_role.sql",
+        "packaging/core/deploy/cloud/migrations/20261215000008_api_key_lookup_by_hash.sql",
+        "packaging/core/deploy/cloud/migrations/20261216000008_revoke_public_definer_execute.sql",
+        "packaging/core/deploy/cloud/migrations/20261216000009_revoked_tokens_tenant_pk.sql",
+        "packaging/core/deploy/cloud/migrations/20261216000010_batch_billing_helpers.sql",
+        "packaging/core/deploy/cloud/migrations/20261217000010_revoked_tokens_hydration_and_global.sql",
+    }
+)
+
 HISTORICAL_MIGRATIONS_ALLOWLIST: frozenset[str] = (
     HISTORICAL_ARKHE_ASK_MIGRATIONS
     | HISTORICAL_STORAGE_SQL_MIGRATIONS
     | HISTORICAL_ARKHE_CUSTODY_MIGRATIONS
     | HISTORICAL_ARKHE_RITUAL_MIGRATIONS
+    | HISTORICAL_CLOUD_MIGRATIONS
 )
 
 RULE_MISSING_LOCK_TIMEOUT = "MISSING_LOCK_TIMEOUT"
@@ -620,7 +642,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Diretório com arquivos .sql (relativo ao repo-root ou absoluto; pode ser repetido). "
             "Padrão: apps/arkhe-ask/migrations, storage/sql/migrations, "
-            "apps/arkhe-custody/migrations e integration/arkhe-ritual/migrations."
+            "apps/arkhe-custody/migrations, integration/arkhe-ritual/migrations e "
+            "packaging/core/deploy/cloud/migrations."
         ),
     )
     parser.add_argument(

@@ -50,8 +50,8 @@ fn pg_pool_config_applies_safe_production_defaults_and_env_overrides() {
     assert_eq!(fallback, defaults);
 }
 
-#[test]
-fn pg_pool_config_connect_options_disables_statement_cache_by_default() {
+#[tokio::test]
+async fn pg_pool_config_connect_options_disables_statement_cache_by_default() {
     let cfg = PgPoolConfig::default();
     let opts = cfg
         .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")

@@ -358,10 +358,11 @@ pub async fn load_fenced_journal_state_from_url(
     url: &str,
     tenant_id: &str,
 ) -> Result<JournalResumeState, String> {
+    let connect_opts = pg_connect_options(url)?;
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(url)
+        .connect_with(connect_opts)
         .await
         .map_err(|e| e.to_string())?;
     let result = load_fenced_journal_state(&pool, tenant_id).await;
