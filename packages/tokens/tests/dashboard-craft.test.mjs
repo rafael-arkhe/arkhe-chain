@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -765,4 +766,76 @@ test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_
   assert.equal(capRes.report.tell_score, 100);
   const capYaml = mod.serializeSlopAuditReportYaml(capRes.report);
   assert.deepEqual(mod.validateSlopAuditReport(capYaml), capRes.report);
+});
+
+test('build.mjs --gate rejeita regressão real de hex hardcoded e paleta banida', () => {
+  const fixtureBase = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-'));
+  try {
+    const cleanDir = join(fixtureBase, 'clean');
+    const hexDir = join(fixtureBase, 'hex-regression');
+    const paletteDir = join(fixtureBase, 'palette-regression');
+
+    for (const dir of [cleanDir, hexDir, paletteDir]) {
+      execFileSync('mkdir', ['-p', dir]);
+    }
+
+    writeFileSync(
+      join(cleanDir, 'surface.css'),
+      '.panel { color: var(--arkhe-ink); padding: 8px 16px; border-radius: var(--radius-md); }\n@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(cleanDir, 'view.tsx'),
+      'export function View() { return <button type="button" className="arkhe-btn">Enviar</button>; }\n',
+      'utf8',
+    );
+
+    // Regressão 1: hex hardcoded fora do contrato DTCG
+    writeFileSync(
+      join(hexDir, 'surface.css'),
+      '.panel { color: #fe01dc; padding: 8px 16px; }\n@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms; } }\n',
+      'utf8',
+    );
+
+    // Regressão 2: paleta banida (Tailwind indigo default + hex violeta banido)
+    writeFileSync(
+      join(paletteDir, 'surface.css'),
+      '.panel { color: #7c3aed; padding: 8px 16px; }\n@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(paletteDir, 'view.tsx'),
+      'export function View() { return <button type="button" className="bg-indigo-600 text-white">Enviar</button>; }\n',
+      'utf8',
+    );
+
+    const runGate = (target) =>
+      spawnSync(
+        process.execPath,
+        [join(pkgRoot, 'scripts/build.mjs'), '--gate', `--target=${target}`],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+
+    // Fixture limpo deve passar com tell_score: 0
+    const cleanRes = runGate(cleanDir);
+    assert.equal(cleanRes.status, 0, `Fixture limpo deve passar no build.mjs --gate: ${cleanRes.stdout}\n${cleanRes.stderr}`);
+    assert.match(cleanRes.stdout, /^tell_score:\s*0$/m);
+    assert.match(cleanRes.stdout, /"passed": true/);
+
+    // Regressão de hex hardcoded deve falhar fechado e contabilizar dimensions.tokens > 0
+    const hexRes = runGate(hexDir);
+    assert.notEqual(hexRes.status, 0, 'build.mjs --gate deve rejeitar regressão real de hex hardcoded (#fe01dc)');
+    assert.match(hexRes.stdout, /^  tokens:\s*[1-9]\d*$/m, `dimensions.tokens deve acusar violação real: ${hexRes.stdout}`);
+    assert.match(hexRes.stdout, /"passed": false/);
+    assert.match(hexRes.stdout, /hardcoded/);
+
+    // Regressão de paleta banida deve falhar fechado e contabilizar dimensions.color > 0
+    const paletteRes = runGate(paletteDir);
+    assert.notEqual(paletteRes.status, 0, 'build.mjs --gate deve rejeitar regressão real de paleta banida (bg-indigo-600 / #7c3aed)');
+    assert.match(paletteRes.stdout, /^  color:\s*[1-9]\d*$/m, `dimensions.color deve acusar violação real: ${paletteRes.stdout}`);
+    assert.match(paletteRes.stdout, /"passed": false/);
+    assert.match(paletteRes.stdout, /app_banned_palette_hits/);
+  } finally {
+    rmSync(fixtureBase, { recursive: true, force: true });
+  }
 });
