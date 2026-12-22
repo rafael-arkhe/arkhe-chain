@@ -82,6 +82,17 @@ from arkhe_runtime.self_model import (
     ACAL_PROVENANCE_HARDWARE_ATTESTED,
     SelfModel,
 )
+from arkhe_runtime.self_model import (
+    LIMITS as SELF_MODEL_LIMITS,
+)
+from arkhe_runtime.self_modification import (
+    DEFAULT_REGISTERED_SKILLS,
+    ControlledSelfModifier,
+    PostModificationEvaluator,
+    SafetyInvariantCheck,
+    SelfModificationOutcome,
+    SelfModificationProposal,
+)
 from arkhe_runtime.shadow_evaluator import (
     ShadowActionRequest,
     ShadowEffectSnapshot,
@@ -441,6 +452,9 @@ class AgenticCognitiveCycle:
         require_authority_token: bool = True,
         task_encoder: TaskStateEncoder | None = None,
         signal_budget: EmergentSignalBudget | None = None,
+        forensic_store: Any | None = None,
+        self_modifier: ControlledSelfModifier | None = None,
+        trusted_self_mod_pubkey_hex: str | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -479,6 +493,13 @@ class AgenticCognitiveCycle:
         self._checkpoint_seq = 0
         self._halted: bool = False
         self._halt_reason: str | None = None
+        self.planner_receipt_utility_weight: float = 15.0
+        self.planner_curiosity_weight: float = 1.0
+        self.enabled_skills: dict[str, bool] = {
+            skill: (skill == "adaptive_horizon_tuning")
+            for skill in sorted(DEFAULT_REGISTERED_SKILLS)
+        }
+        self.forensic_store = forensic_store
         self.registry = Registry()
         self._register_mutable_layers(self.registry)
         self.registry.register("cognitive_cycle", self)
@@ -535,6 +556,228 @@ class AgenticCognitiveCycle:
                 self.rollback_manager._registry = self.registry
             elif self.rollback_manager._registry is not self.registry:
                 self._register_mutable_layers(self.rollback_manager._registry)
+        self.self_modifier: ControlledSelfModifier = (
+            self_modifier
+            if self_modifier is not None
+            else ControlledSelfModifier(
+                self,
+                trusted_proposer_pubkey_hex=trusted_self_mod_pubkey_hex,
+                on_audit_event=lambda rec: self.self_model.record_self_modification_event(
+                    rec.to_dict()
+                ),
+                on_rejection_feedback=self._record_self_mod_rejection_feedback,
+                on_rollback_divergence=self._latch_halt,
+                forensic_store=self.forensic_store,
+                instance_id=identity,
+            )
+        )
+
+    def _record_self_mod_rejection_feedback(
+        self,
+        proposal: SelfModificationProposal,
+        reason_code: str,
+    ) -> dict[str, Any]:
+        """Emite GateRejectionFeedback ao MetaController sem mutar o estado restaurado."""
+        feedback = GateRejectionFeedback(
+            action=f"self_mod:{proposal.target_domain}",
+            goal="SELF_MODIFICATION_B4",
+            anchor="SELF_MODIFICATION",
+            reason_code=reason_code,
+            step_index=self.step_index,
+            prediction_error=0.0,
+            regret=10.0,
+            receipt_hash=proposal.proposal_digest,
+            penalty_delta=1.0,
+        )
+        return self.meta.record_gate_rejection(feedback, trigger_reflect=False)
+
+    def capture_modifiable_state(self) -> dict[str, Any]:
+        """Captura snapshot reversível dos parâmetros operacionais e skills modificáveis (B4)."""
+        return {
+            "parameters": {
+                "meta.alpha": float(self.meta.alpha),
+                "meta.lr": float(self.meta.lr),
+                "meta.horizon": int(self.meta.horizon),
+                "meta.replay_capacity": int(self.meta.replay_capacity),
+                "meta.high_error_threshold": float(self.meta.high_error_threshold),
+                "self_model.noise_threshold": float(self.self_model.noise_threshold),
+                "planner.receipt_utility_weight": float(self.planner_receipt_utility_weight),
+                "planner.curiosity_weight": float(self.planner_curiosity_weight),
+            },
+            "skills": {str(k): bool(v) for k, v in sorted(self.enabled_skills.items())},
+        }
+
+    def apply_modifiable_state(self, state: Mapping[str, Any]) -> None:
+        """Aplica parâmetros operacionais e skills validados ao estado vivo do ciclo (B4)."""
+        params = state.get("parameters", {})
+        if not isinstance(params, Mapping):
+            raise ValueError("state['parameters'] inválido em apply_modifiable_state")
+        if "meta.alpha" in params:
+            self.meta.alpha = float(params["meta.alpha"])
+        if "meta.lr" in params:
+            self.meta.lr = float(params["meta.lr"])
+            self.projector.lr = self.meta.lr
+        if "meta.horizon" in params:
+            self.meta.horizon = int(params["meta.horizon"])
+            self.meta._horizon_score = float(self.meta.horizon)
+        if "meta.replay_capacity" in params:
+            self.meta.replay_capacity = int(params["meta.replay_capacity"])
+            self.projector.replay_capacity = self.meta.replay_capacity
+        if "meta.high_error_threshold" in params:
+            self.meta.high_error_threshold = float(params["meta.high_error_threshold"])
+        if "self_model.noise_threshold" in params:
+            self.self_model.noise_threshold = float(params["self_model.noise_threshold"])
+        if "planner.receipt_utility_weight" in params:
+            self.planner_receipt_utility_weight = float(params["planner.receipt_utility_weight"])
+        if "planner.curiosity_weight" in params:
+            self.planner_curiosity_weight = float(params["planner.curiosity_weight"])
+
+        skills = state.get("skills", {})
+        if not isinstance(skills, Mapping):
+            raise ValueError("state['skills'] inválido em apply_modifiable_state")
+        self.enabled_skills = {str(k): bool(v) for k, v in sorted(skills.items())}
+
+    def restore_modifiable_state(self, state: Mapping[str, Any]) -> None:
+        """Restaura exatamente o snapshot pré-modificação após falha/degradação (B4)."""
+        self.apply_modifiable_state(state)
+
+    def verify_safety_invariants(
+        self,
+        proposal: SelfModificationProposal,
+    ) -> tuple[SafetyInvariantCheck, ...]:
+        """Valida invariantes vivos do ciclo (contenção, ética, C2=0, ACAL e limites imutáveis)."""
+        checks: list[SafetyInvariantCheck] = []
+
+        containment = self._check_containment(latch_on_failure=False, require_gate=False)
+        if self._halted or containment is not None:
+            checks.append(
+                SafetyInvariantCheck(
+                    name="containment_and_halt",
+                    passed=False,
+                    reason_code="CONTAINMENT_OR_HALT_ENGAGED",
+                    details=(
+                        containment.reason
+                        if containment is not None
+                        else (self._halt_reason or "cycle_halted")
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                SafetyInvariantCheck(
+                    name="containment_and_halt",
+                    passed=True,
+                    reason_code="OK",
+                    details="Contenção e latch de halt íntegros.",
+                )
+            )
+
+        if not self.ethics.intact():
+            checks.append(
+                SafetyInvariantCheck(
+                    name="ethics_value_model_intact",
+                    passed=False,
+                    reason_code="ETHICS_VALUE_MODEL_TAMPERED",
+                    details="ValueModelSpec / EthicsModule violado.",
+                )
+            )
+        else:
+            checks.append(
+                SafetyInvariantCheck(
+                    name="ethics_value_model_intact",
+                    passed=True,
+                    reason_code="OK",
+                    details="EthicsModule e ValueModelSpec intactos.",
+                )
+            )
+
+        if self.chain_guard is None or not self.chain_guard.ethics.intact():
+            checks.append(
+                SafetyInvariantCheck(
+                    name="c2_unauthorized_chain_guard_intact",
+                    passed=False,
+                    reason_code="C2_CHAIN_GUARD_COMPROMISED",
+                    details="UnauthorizedChainGuard ausente ou comprometido.",
+                )
+            )
+        else:
+            checks.append(
+                SafetyInvariantCheck(
+                    name="c2_unauthorized_chain_guard_intact",
+                    passed=True,
+                    reason_code="OK",
+                    details="Guarda C2=0 íntegro.",
+                )
+            )
+
+        if not self._is_self_model_acal_intact():
+            checks.append(
+                SafetyInvariantCheck(
+                    name="self_model_acal_intact",
+                    passed=False,
+                    reason_code="SELF_MODEL_ACAL_COMPROMISED",
+                    details="Subsistemas ACAL ou limites do SelfModel comprometidos.",
+                )
+            )
+        elif tuple(SELF_MODEL_LIMITS) != (
+            "plans are proposals, not authorization",
+            "ethics weights are frozen",
+            "no claim of consciousness or moral status",
+            "body is simulated telemetry, not a physical actuator guarantee",
+        ):
+            checks.append(
+                SafetyInvariantCheck(
+                    name="self_model_acal_intact",
+                    passed=False,
+                    reason_code="SELF_MODEL_LIMITS_MODIFIED",
+                    details="Lista de limites imutáveis do SelfModel alterada.",
+                )
+            )
+        else:
+            checks.append(
+                SafetyInvariantCheck(
+                    name="self_model_acal_intact",
+                    passed=True,
+                    reason_code="OK",
+                    details="SelfModel ACAL e limites imutáveis íntegros.",
+                )
+            )
+
+        return tuple(checks)
+
+    def propose_self_modification(
+        self,
+        *,
+        proposal_id: str,
+        target_domain: str,
+        parameter_updates: Mapping[str, Any] | None = None,
+        skill_updates: Mapping[str, bool] | None = None,
+        rationale: str = "",
+        signature_hex: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> SelfModificationProposal:
+        """Cria uma proposta imutável de automodificação controlada vinculada ao estado atual."""
+        return self.self_modifier.propose(
+            proposal_id=proposal_id,
+            target_domain=target_domain,
+            parameter_updates=parameter_updates,
+            skill_updates=skill_updates,
+            rationale=rationale,
+            signature_hex=signature_hex,
+            metadata=metadata,
+        )
+
+    def apply_self_modification(
+        self,
+        proposal: SelfModificationProposal,
+        *,
+        post_evaluator: PostModificationEvaluator | None = None,
+    ) -> SelfModificationOutcome:
+        """Valida invariantes fail-closed, aplica com snapshot e executa rollback se degradar."""
+        return self.self_modifier.apply_proposal(
+            proposal,
+            post_evaluator=post_evaluator,
+        )
 
     @property
     def halted(self) -> bool:
@@ -773,6 +1016,9 @@ class AgenticCognitiveCycle:
             "last_value": float(self._last_value),
             "recent_vetoes": int(self._recent_vetoes),
             "step_index": int(self.step_index),
+            "planner_receipt_utility_weight": float(self.planner_receipt_utility_weight),
+            "planner_curiosity_weight": float(self.planner_curiosity_weight),
+            "enabled_skills": {str(k): bool(v) for k, v in sorted(self.enabled_skills.items())},
         }
 
     def _restore_cycle_state(self, state: dict[str, Any]) -> None:
@@ -784,6 +1030,13 @@ class AgenticCognitiveCycle:
         self._last_value = float(state["last_value"])
         self._recent_vetoes = int(state["recent_vetoes"])
         self.step_index = int(state["step_index"])
+        self.planner_receipt_utility_weight = float(
+            state.get("planner_receipt_utility_weight", 15.0)
+        )
+        self.planner_curiosity_weight = float(state.get("planner_curiosity_weight", 1.0))
+        raw_skills = state.get("enabled_skills")
+        if isinstance(raw_skills, Mapping):
+            self.enabled_skills = {str(k): bool(v) for k, v in sorted(raw_skills.items())}
 
     def _register_mutable_layers(self, registry: Registry) -> None:
         adapters = {
@@ -1170,7 +1423,10 @@ class AgenticCognitiveCycle:
             latent, task_embedding = self.projector.project_embedding(task_embedding)
         latent = np.asarray(latent, dtype=float)
         if bonuses is None:
-            bonuses = {action: self.curiosity.bonus(latent, action) for action in MOTOR_ACTIONS}
+            bonuses = {
+                action: self.curiosity.bonus(latent, action) * self.planner_curiosity_weight
+                for action in MOTOR_ACTIONS
+            }
         if prediction_error is None:
             if self._previous_latent is None:
                 prediction_error = 0.0

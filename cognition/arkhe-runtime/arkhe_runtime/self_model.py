@@ -294,12 +294,30 @@ class SelfModel:
         self.run_index: int = 0
         self.max_history_entries: int = max_history_entries
         self._history: list[SelfModelHistoryEntry] = []
+        self._self_modification_history: list[dict[str, Any]] = []
         self._pending_run_increment: bool = False
 
     @property
     def longitudinal_history(self) -> tuple[SelfModelHistoryEntry, ...]:
         """Retorna trilha longitudinal imutável e limitada de snapshots/deriva do SelfModel."""
         return tuple(self._history)
+
+    @property
+    def self_modification_history(self) -> tuple[dict[str, Any], ...]:
+        """Retorna trilha auditável de eventos de self-modification controlada (B4)."""
+        return tuple(copy.deepcopy(entry) for entry in self._self_modification_history)
+
+    def record_self_modification_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Registra um evento auditável de self-modification controlada no histórico do SelfModel."""
+        if not isinstance(event, dict):
+            raise ValueError("evento de self-modification deve ser um dicionário válido")
+        stored = copy.deepcopy(event)
+        self._self_modification_history.append(stored)
+        if len(self._self_modification_history) > self.max_history_entries:
+            self._self_modification_history = self._self_modification_history[
+                -self.max_history_entries :
+            ]
+        return copy.deepcopy(stored)
 
     def _compute_history_state_digest(self, *, run_index: int, step_index: int) -> str:
         prev_digest = (
@@ -740,6 +758,7 @@ class SelfModel:
             "run_index": int(self.run_index),
             "max_history_entries": int(self.max_history_entries),
             "longitudinal_history": [entry.to_dict() for entry in self._history],
+            "self_modification_history": copy.deepcopy(self._self_modification_history),
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -796,4 +815,11 @@ class SelfModel:
         if len(restored_history) > self.max_history_entries:
             restored_history = restored_history[-self.max_history_entries :]
         self._history = restored_history
+
+        raw_self_mod_history = state.get("self_modification_history", [])
+        if not isinstance(raw_self_mod_history, list):
+            raise ValueError("self_modification_history restaurado deve ser uma lista")
+        self._self_modification_history = [
+            copy.deepcopy(item) for item in raw_self_mod_history[-self.max_history_entries :]
+        ]
         self._pending_run_increment = True

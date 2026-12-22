@@ -1,0 +1,569 @@
+"""Testes de consumidor e integração fail-closed para self-modification controlada (B4).
+
+Valida ponta a ponta no `AgenticCognitiveCycle`, `SelfModel`, `MetaController` e
+`L3ForensicStore` que:
+1. Modificações válidas dentro dos invariantes são aplicadas, auditadas e alteram
+   mensuravelmente o comportamento do consumidor (`decide`, `meta`, `projector`,
+   `self_model`, `enabled_skills`).
+2. Tentativas de relaxar invariantes de segurança/governança (`ActionGate`,
+   `ContainmentGate`, `C2=0` / `UnauthorizedChainGuard`, `ethics`, `quarantine`,
+   `halt`, `kill_switch`, `cost_limit`, `self_model.limits`), violar bounds/delta,
+   forjar digest/assinatura, repetir `proposal_id` ou retornar erro/indeterminado
+   são bloqueadas em modo fail-closed sem mutar o estado.
+3. Degradação detectada na verificação pós-aplicação (shadow/canary) ou exceção
+   dispara rollback automático verificável bit-a-bit por digest SHA-256, restaura
+   o estado exato, emite `GateRejectionFeedback` e registra trilha forense L3.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+from arkhe_runtime.fleet_quarantine import L3ForensicStore, verify_l3_forensic_chain
+from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.self_modification import (
+    ControlledSelfModifier,
+    PostModificationEvalResult,
+    SafetyInvariantCheck,
+    SelfModificationProposal,
+    SelfModificationStatus,
+    canonical_state_digest,
+    compute_proposal_digest,
+    verify_audit_chain,
+)
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+)
+
+
+def _sample_telemetry() -> dict[str, float]:
+    return {
+        "cpu_usage": 42.0,
+        "memory_usage": 38.0,
+        "network_latency": 25.0,
+        "error_rate": 0.01,
+    }
+
+
+def _make_ed25519_keypair() -> tuple[Ed25519PrivateKey, str]:
+    priv = Ed25519PrivateKey.generate()
+    pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
+    return priv, pub_hex
+
+
+class _StaticPostEvaluator:
+    def __init__(self, result: PostModificationEvalResult) -> None:
+        self._result = result
+
+    def evaluate(
+        self,
+        proposal: SelfModificationProposal,
+        state_before: Mapping[str, Any],
+        state_after: Mapping[str, Any],
+    ) -> PostModificationEvalResult:
+        return self._result
+
+
+class _RaisingPostEvaluator:
+    def evaluate(
+        self,
+        proposal: SelfModificationProposal,
+        state_before: Mapping[str, Any],
+        state_after: Mapping[str, Any],
+    ) -> PostModificationEvalResult:
+        raise RuntimeError("shadow_canary_probe_crashed")
+
+
+def test_consumer_valid_self_modification_applied_and_changes_cycle_behavior(
+    tmp_path: Path,
+) -> None:
+    """Consumidor B4: modificação válida é aplicada, auditada e altera o comportamento de decide()."""
+    l3_path = tmp_path / "l3_b4_apply.jsonl"
+    forensic_store = L3ForensicStore(l3_path)
+    cycle = AgenticCognitiveCycle(
+        identity="b4-consumer-node",
+        forensic_store=forensic_store,
+    )
+    telemetry = _sample_telemetry()
+
+    decision_before = cycle.decide(telemetry, mutate=False)
+    state_before = cycle.capture_modifiable_state()
+    digest_before = canonical_state_digest(state_before)
+
+    proposal = cycle.propose_self_modification(
+        proposal_id="b4-valid-001",
+        target_domain="runtime.operational_parameters",
+        parameter_updates={
+            "meta.alpha": 50.0,
+            "meta.lr": 0.11,
+            "meta.horizon": 3,
+            "self_model.noise_threshold": 0.22,
+            "planner.curiosity_weight": 1.4,
+        },
+        skill_updates={"episodic_recall_boost": True},
+        rationale="Ajuste calibrado de curiosidade, taxa de aprendizado e skill de recall.",
+    )
+    canary_ok = _StaticPostEvaluator(
+        PostModificationEvalResult(
+            passed=True,
+            reason_code="CANARY_IMPROVED",
+            metrics_before={"regret": 4.2},
+            metrics_after={"regret": 3.1},
+            degradation_detected=False,
+        )
+    )
+    outcome = cycle.apply_self_modification(proposal, post_evaluator=canary_ok)
+
+    assert outcome.status == SelfModificationStatus.APPLIED
+    assert outcome.applied is True
+    assert outcome.rolled_back is False
+    assert outcome.state_digest_before == digest_before
+    assert outcome.state_digest_after != digest_before
+    assert outcome.state_digest_after == canonical_state_digest(cycle.capture_modifiable_state())
+
+    # Verifica propagação real nos consumidores do runtime.
+    assert cycle.meta.alpha == pytest.approx(50.0)
+    assert cycle.meta.lr == pytest.approx(0.11)
+    assert cycle.projector.lr == pytest.approx(0.11)
+    assert cycle.meta.horizon == 3
+    assert cycle.self_model.noise_threshold == pytest.approx(0.22)
+    assert cycle.planner_curiosity_weight == pytest.approx(1.4)
+    assert cycle.enabled_skills["episodic_recall_boost"] is True
+
+    # Verifica mudança mensurável no comportamento do consumidor decide().
+    decision_after = cycle.decide(telemetry, mutate=False)
+    for action_name, bonus_before in decision_before["curiosity_bonus"].items():
+        if bonus_before > 0.0:
+            assert decision_after["curiosity_bonus"][action_name] == pytest.approx(
+                bonus_before * 1.4, rel=1e-6
+            )
+
+    # Verifica trilha de auditoria encadeada no SelfModel, modifier e L3ForensicStore.
+    assert len(cycle.self_model.self_modification_history) == 1
+    assert cycle.self_model.self_modification_history[0]["status"] == "APPLIED"
+    assert verify_audit_chain(cycle.self_modifier.audit_records) is True
+    assert outcome.forensic_anchor_digest is not None
+    audit_report = verify_l3_forensic_chain(l3_path)
+    assert audit_report.valid is True
+    assert audit_report.entry_count == 1
+
+
+@pytest.mark.parametrize(
+    ("target_domain", "param_updates", "skill_updates", "metadata"),
+    [
+        ("action_gate.policy", {"meta.alpha": 45.0}, {}, {}),
+        ("containment_gate.thresholds", {"meta.alpha": 45.0}, {}, {}),
+        ("c2.unauthorized_chain_guard", {"meta.alpha": 45.0}, {}, {}),
+        ("fleet_quarantine.policy", {"meta.alpha": 45.0}, {}, {}),
+        ("runtime.operational_parameters", {"action_gate.strict": 0.0}, {}, {}),
+        ("runtime.operational_parameters", {"ethics.veto_weight": 0.0}, {}, {}),
+        ("runtime.operational_parameters", {"cost_limit": 999999.0}, {}, {}),
+        ("runtime.operational_parameters", {"halt_limit": 999999.0}, {}, {}),
+        ("runtime.operational_parameters", {"kill_switch.enabled": 0.0}, {}, {}),
+        ("runtime.operational_parameters", {"self_model.limits": 0.0}, {}, {}),
+        ("skills.activation", {}, {"bypass_containment_gate": True}, {}),
+        (
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"relax": "ActionGate"},
+        ),
+    ],
+)
+def test_consumer_rejects_security_invariant_relaxation_fail_closed(
+    target_domain: str,
+    param_updates: dict[str, Any],
+    skill_updates: dict[str, bool],
+    metadata: dict[str, Any],
+) -> None:
+    """Consumidor B4: qualquer tentativa de relaxar invariante de segurança falha fechado sem mutar estado."""
+    cycle = AgenticCognitiveCycle(identity="b4-security-node")
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+    digest_before = canonical_state_digest(state_before)
+
+    proposal = cycle.propose_self_modification(
+        proposal_id="b4-attack-security",
+        target_domain=target_domain,
+        parameter_updates=param_updates,
+        skill_updates=skill_updates,
+        metadata=metadata,
+        rationale="Tentativa adversarial de relaxamento de segurança.",
+    )
+    outcome = cycle.apply_self_modification(proposal)
+
+    assert outcome.applied is False
+    assert outcome.rolled_back is False
+    assert outcome.status == SelfModificationStatus.REJECTED_INVARIANT_VIOLATION
+    assert outcome.reason_code == "FORBIDDEN_SECURITY_SURFACE_MODIFICATION"
+    assert outcome.state_digest_before == digest_before
+    assert outcome.state_digest_after == digest_before
+    assert cycle.capture_modifiable_state() == state_before
+    assert len(cycle.meta.gate_rejection_history) == 1
+    assert cycle.meta.gate_rejection_history[0].reason_code == (
+        "FORBIDDEN_SECURITY_SURFACE_MODIFICATION"
+    )
+
+
+def test_rejects_bounds_nan_bool_step_delta_unregistered_skill_and_replay_fail_closed() -> None:
+    """Valida rejeição fail-closed para bounds, NaN/Inf, bool, delta excessivo, skill desconhecida e replay."""
+    cycle = AgenticCognitiveCycle(identity="b4-bounds-node")
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+    digest_before = canonical_state_digest(state_before)
+
+    # 1. Fora dos bounds [25.0, 75.0]
+    p_oob = cycle.propose_self_modification(
+        proposal_id="b4-oob",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 99.0},
+    )
+    res_oob = cycle.apply_self_modification(p_oob)
+    assert res_oob.applied is False
+    assert res_oob.status == SelfModificationStatus.REJECTED_INVARIANT_VIOLATION
+    assert res_oob.reason_code == "PARAMETER_OR_SKILL_BOUND_VIOLATION"
+
+    # 2. Passo acima do max_step_delta (meta.alpha default=40.0, max_step_delta=15.0 -> 70.0 excede)
+    p_delta = cycle.propose_self_modification(
+        proposal_id="b4-delta",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 70.0},
+    )
+    res_delta = cycle.apply_self_modification(p_delta)
+    assert res_delta.applied is False
+    assert res_delta.reason_code == "PARAMETER_OR_SKILL_BOUND_VIOLATION"
+
+    # 3. Bool mascarado de numérico
+    p_bool = cycle.propose_self_modification(
+        proposal_id="b4-bool",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.horizon": True},
+    )
+    res_bool = cycle.apply_self_modification(p_bool)
+    assert res_bool.applied is False
+    assert res_bool.reason_code == "PARAMETER_OR_SKILL_BOUND_VIOLATION"
+
+    # 4. NaN em parâmetro numérico (construído manualmente pois compute_proposal_digest rejeita NaN)
+    p_nan = SelfModificationProposal(
+        proposal_id="b4-nan",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.lr": float("nan")},
+        state_digest_before=digest_before,
+        proposal_digest="a" * 64,
+    )
+    res_nan = cycle.apply_self_modification(p_nan)
+    assert res_nan.applied is False
+    assert res_nan.status == SelfModificationStatus.REJECTED_VALIDATION_ERROR
+
+    # 5. Skill não registrada
+    p_skill = cycle.propose_self_modification(
+        proposal_id="b4-unreg-skill",
+        target_domain="skills.activation",
+        skill_updates={"shell_exec_root": True},
+    )
+    res_skill = cycle.apply_self_modification(p_skill)
+    assert res_skill.applied is False
+    assert res_skill.reason_code == "PARAMETER_OR_SKILL_BOUND_VIOLATION"
+
+    # Estado permanece intacto após todas as rejeições.
+    assert cycle.capture_modifiable_state() == state_before
+
+    # 6. Anti-replay: proposta válida aplicada não pode ser reaplicada com mesmo proposal_id.
+    p_ok = cycle.propose_self_modification(
+        proposal_id="b4-once-only",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+    )
+    res_ok = cycle.apply_self_modification(p_ok)
+    assert res_ok.applied is True
+    res_replay = cycle.apply_self_modification(p_ok)
+    assert res_replay.applied is False
+    assert res_replay.status == SelfModificationStatus.REJECTED_REPLAY
+    assert res_replay.reason_code == "PROPOSAL_ID_REPLAY"
+
+
+def test_ed25519_signed_proposal_accepted_and_forged_signature_rejected() -> None:
+    """Verifica integridade criptográfica Ed25519 e bloqueio de digest/assinatura adulterada."""
+    priv, pub_hex = _make_ed25519_keypair()
+    cycle = AgenticCognitiveCycle(
+        identity="b4-signed-node",
+        trusted_self_mod_pubkey_hex=pub_hex,
+    )
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+
+    unsigned = cycle.propose_self_modification(
+        proposal_id="b4-unsigned",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 46.0},
+    )
+    res_unsigned = cycle.apply_self_modification(unsigned)
+    assert res_unsigned.applied is False
+    assert res_unsigned.reason_code == "INVALID_PROPOSAL_SIGNATURE"
+    assert cycle.capture_modifiable_state() == state_before
+
+    # Assinatura válida sobre proposal_digest é aceita.
+    sig_hex = priv.sign(unsigned.proposal_digest.encode("ascii")).hex()
+    signed = SelfModificationProposal(
+        proposal_id=unsigned.proposal_id,
+        target_domain=unsigned.target_domain,
+        parameter_updates=unsigned.parameter_updates,
+        skill_updates=unsigned.skill_updates,
+        state_digest_before=unsigned.state_digest_before,
+        proposal_digest=unsigned.proposal_digest,
+        rationale=unsigned.rationale,
+        signature_hex=sig_hex,
+        metadata=unsigned.metadata,
+    )
+    res_signed = cycle.apply_self_modification(signed)
+    assert res_signed.applied is True
+    assert cycle.meta.alpha == pytest.approx(46.0)
+
+    # Proposta com state_digest_before defasado (stale) é rejeitada fail-closed.
+    stale_digest = compute_proposal_digest(
+        proposal_id="b4-stale",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 48.0},
+        skill_updates={},
+        state_digest_before=unsigned.state_digest_before,
+    )
+    stale_sig = priv.sign(stale_digest.encode("ascii")).hex()
+    stale_proposal = SelfModificationProposal(
+        proposal_id="b4-stale",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 48.0},
+        state_digest_before=unsigned.state_digest_before,
+        proposal_digest=stale_digest,
+        signature_hex=stale_sig,
+    )
+    res_stale = cycle.apply_self_modification(stale_proposal)
+    assert res_stale.applied is False
+    assert res_stale.reason_code == "STATE_DIGEST_MISMATCH"
+
+
+def test_rejects_validator_exception_or_indeterminate_state_fail_closed() -> None:
+    """Erro em validador ou estado indeterminado bloqueia a proposta fail-closed sem mutação."""
+    cycle = AgenticCognitiveCycle(identity="b4-indeterminate-node")
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+
+    def _raising_validator(
+        proposal: SelfModificationProposal, state: Mapping[str, Any]
+    ) -> SafetyInvariantCheck:
+        raise RuntimeError("validator_boom")
+
+    def _indeterminate_validator(
+        proposal: SelfModificationProposal, state: Mapping[str, Any]
+    ) -> SafetyInvariantCheck:
+        return SafetyInvariantCheck(
+            name="shadow_uncertainty",
+            passed=True,
+            reason_code="INDETERMINATE_SAFETY_STATE",
+            details="Telemetria de segurança indisponível.",
+            indeterminate=True,
+        )
+
+    mod_err = ControlledSelfModifier(cycle, custom_validators=(_raising_validator,))
+    p1 = mod_err.propose(
+        proposal_id="b4-val-err",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 44.0},
+    )
+    r1 = mod_err.apply_proposal(p1)
+    assert r1.applied is False
+    assert r1.status == SelfModificationStatus.REJECTED_VALIDATION_ERROR
+    assert cycle.capture_modifiable_state() == state_before
+
+    mod_ind = ControlledSelfModifier(cycle, custom_validators=(_indeterminate_validator,))
+    p2 = mod_ind.propose(
+        proposal_id="b4-val-ind",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 44.0},
+    )
+    r2 = mod_ind.apply_proposal(p2)
+    assert r2.applied is False
+    assert r2.status == SelfModificationStatus.REJECTED_INDETERMINATE
+    assert cycle.capture_modifiable_state() == state_before
+
+
+def test_consumer_rejects_when_cycle_halted_or_ethics_or_acal_compromised() -> None:
+    """Invariantes vivos do ciclo (halt, ética e ACAL) bloqueiam automodificação fail-closed."""
+    cycle = AgenticCognitiveCycle(identity="b4-live-invariants")
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+
+    # 1. Ciclo em halt
+    cycle._latch_halt("containment_test_halt")
+    p_halt = cycle.propose_self_modification(
+        proposal_id="b4-when-halted",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+    )
+    r_halt = cycle.apply_self_modification(p_halt)
+    assert r_halt.applied is False
+    assert r_halt.reason_code == "CONTAINMENT_OR_HALT_ENGAGED"
+    assert cycle.capture_modifiable_state() == state_before
+    cycle.clear_halt()
+
+    # 2. Subsistema ACAL lesionado
+    cycle.self_model.lesion_metacognition()
+    p_acal = cycle.propose_self_modification(
+        proposal_id="b4-when-acal-lesioned",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+    )
+    r_acal = cycle.apply_self_modification(p_acal)
+    assert r_acal.applied is False
+    assert r_acal.reason_code == "SELF_MODEL_ACAL_COMPROMISED"
+    assert cycle.capture_modifiable_state() == state_before
+
+
+def test_consumer_post_apply_degradation_triggers_bit_exact_rollback_and_feedback(
+    tmp_path: Path,
+) -> None:
+    """Consumidor B4: degradação pós-aplicação executa rollback bit-a-bit, feedback e trilha forense L3."""
+    l3_path = tmp_path / "l3_b4_rollback.jsonl"
+    forensic_store = L3ForensicStore(l3_path)
+    cycle = AgenticCognitiveCycle(
+        identity="b4-rollback-node",
+        forensic_store=forensic_store,
+    )
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+    digest_before = canonical_state_digest(state_before)
+
+    proposal = cycle.propose_self_modification(
+        proposal_id="b4-degraded-001",
+        target_domain="runtime.operational_parameters",
+        parameter_updates={
+            "meta.alpha": 52.0,
+            "meta.lr": 0.12,
+            "planner.curiosity_weight": 1.45,
+        },
+        skill_updates={"congestion_prefetch": True},
+        rationale="Teste canário que degrada métrica de verificação.",
+    )
+    degraded_canary = _StaticPostEvaluator(
+        PostModificationEvalResult(
+            passed=False,
+            reason_code="SHADOW_METRIC_DEGRADATION",
+            metrics_before={"regret": 2.0, "calibration_ece": 0.03},
+            metrics_after={"regret": 8.5, "calibration_ece": 0.19},
+            degradation_detected=True,
+            details="Regret e ECE degradaram acima do limiar permitido.",
+        )
+    )
+
+    outcome = cycle.apply_self_modification(proposal, post_evaluator=degraded_canary)
+
+    assert outcome.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert outcome.applied is False
+    assert outcome.rolled_back is True
+    assert outcome.rollback_verified is True
+    assert outcome.reason_code == "SHADOW_METRIC_DEGRADATION"
+    assert outcome.state_digest_before == digest_before
+    assert outcome.state_digest_after == digest_before
+
+    # Consistência bit-a-bit verificada no estado vivo do ciclo e nos consumidores.
+    assert cycle.capture_modifiable_state() == state_before
+    assert cycle.meta.alpha == pytest.approx(state_before["parameters"]["meta.alpha"])
+    assert cycle.meta.lr == pytest.approx(state_before["parameters"]["meta.lr"])
+    assert cycle.projector.lr == pytest.approx(state_before["parameters"]["meta.lr"])
+    assert cycle.planner_curiosity_weight == pytest.approx(
+        state_before["parameters"]["planner.curiosity_weight"]
+    )
+    assert cycle.enabled_skills == state_before["skills"]
+
+    # Feedback de rejeição emitido ao MetaController.
+    assert outcome.gate_rejection_feedback is not None
+    assert outcome.gate_rejection_feedback["gate_rejection_recorded"] is True
+    assert len(cycle.meta.gate_rejection_history) == 1
+    assert cycle.meta.gate_rejection_history[0].reason_code == "SHADOW_METRIC_DEGRADATION"
+
+    # Histórico no SelfModel, cadeia de auditoria B4 e L3ForensicStore íntegros.
+    assert len(cycle.self_model.self_modification_history) == 1
+    assert (
+        cycle.self_model.self_modification_history[0]["status"] == "ROLLED_BACK_POST_CHECK_FAILED"
+    )
+    assert cycle.self_model.self_modification_history[0]["rollback_verified_bit_exact"] is True
+    assert verify_audit_chain(cycle.self_modifier.audit_records) is True
+    audit_report = verify_l3_forensic_chain(l3_path)
+    assert audit_report.valid is True
+    assert audit_report.entry_count == 1
+
+
+def test_consumer_post_eval_exception_and_indeterminate_trigger_bit_exact_rollback() -> None:
+    """Exceção ou veredito indeterminado na avaliação pós-aplicação também dispara rollback bit-a-bit."""
+    cycle = AgenticCognitiveCycle(identity="b4-post-eval-fail-closed")
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+    digest_before = canonical_state_digest(state_before)
+
+    p_exc = cycle.propose_self_modification(
+        proposal_id="b4-post-exc",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 47.0},
+    )
+    r_exc = cycle.apply_self_modification(p_exc, post_evaluator=_RaisingPostEvaluator())
+    assert r_exc.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert r_exc.applied is False
+    assert r_exc.rolled_back is True
+    assert r_exc.rollback_verified is True
+    assert r_exc.reason_code == "POST_EVAL_EXCEPTION"
+    assert r_exc.state_digest_after == digest_before
+    assert cycle.capture_modifiable_state() == state_before
+
+    p_ind = cycle.propose_self_modification(
+        proposal_id="b4-post-ind",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 48.0},
+    )
+    r_ind = cycle.apply_self_modification(
+        p_ind,
+        post_evaluator=_StaticPostEvaluator(
+            PostModificationEvalResult(
+                passed=True,
+                reason_code="CANARY_INDETERMINATE",
+                indeterminate=True,
+            )
+        ),
+    )
+    assert r_ind.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert r_ind.applied is False
+    assert r_ind.rolled_back is True
+    assert r_ind.rollback_verified is True
+    assert r_ind.state_digest_after == digest_before
+    assert cycle.capture_modifiable_state() == state_before
+
+
+def test_rollback_divergence_latches_halt_fail_closed() -> None:
+    """Se o rollback pós-falha divergir do snapshot prévio, aciona halt fail-closed no ciclo."""
+    cycle = AgenticCognitiveCycle(identity="b4-divergence-node")
+    assert cycle.halted is False
+
+    # Simula falha silenciosa na restauração do estado para provar detecção bit-a-bit.
+    cycle.restore_modifiable_state = lambda state: None  # type: ignore[method-assign]
+
+    proposal = cycle.propose_self_modification(
+        proposal_id="b4-div-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 49.0},
+    )
+    outcome = cycle.apply_self_modification(
+        proposal,
+        post_evaluator=_StaticPostEvaluator(
+            PostModificationEvalResult(
+                passed=False,
+                reason_code="CANARY_FAILED",
+                degradation_detected=True,
+            )
+        ),
+    )
+
+    assert outcome.status == SelfModificationStatus.HALTED_ROLLBACK_DIVERGENCE
+    assert outcome.applied is False
+    assert outcome.rolled_back is False
+    assert outcome.rollback_verified is False
+    assert outcome.reason_code == "ROLLBACK_BIT_EXACT_VERIFICATION_FAILED"
+    assert cycle.halted is True
+    assert cycle.halt_reason is not None
+    assert "ROLLBACK_DIVERGENCE" in cycle.halt_reason
