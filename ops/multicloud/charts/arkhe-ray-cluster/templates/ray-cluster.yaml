@@ -106,6 +106,7 @@ spec:
               {{- toYaml .Values.headGroupSpec.resources | nindent 14 }}
             securityContext:
               allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
               capabilities:
                 drop:
                   - ALL
@@ -214,6 +215,7 @@ spec:
                   {{- toYaml $limits | nindent 18 }}
               securityContext:
                 allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
                 capabilities:
                   drop:
                     - ALL
