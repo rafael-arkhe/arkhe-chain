@@ -34,6 +34,28 @@ import { RevisionComparator } from './revision-comparator';
 
 type DecisionTab = 'approve' | 'request_changes';
 
+export const MAX_RECEIPT_JSON_BYTES = 256 * 1024;
+
+export const RECEIPT_JSON_ERRORS = {
+  missing: 'Selecione um arquivo JSON de recibo para reconciliar a ancoragem.',
+  oversized: `O arquivo de recibo excede o tamanho máximo permitido de ${MAX_RECEIPT_JSON_BYTES / 1024} KiB.`,
+  invalidJson: 'O arquivo selecionado não contém um JSON válido de recibo.',
+} as const;
+
+export type ReceiptFileLike = {
+  size: number;
+  text: () => Promise<string>;
+};
+
+export type ReceiptJsonValidationResult =
+  | { ok: true; payload: unknown }
+  | { ok: false; error: string };
+
+export type ReceiptJsonValidator = (
+  file: ReceiptFileLike | null | undefined,
+  maxBytes?: number,
+) => Promise<ReceiptJsonValidationResult>;
+
 export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: boolean }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
