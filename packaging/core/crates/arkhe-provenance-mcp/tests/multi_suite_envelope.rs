@@ -35,9 +35,10 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
         .expect("sign 65")
         .to_vec();
 
-    let recorded = verify_and_record_envelope(&env65, &pk65.to_bytes(), None, None, &wormgraph)
-        .await
-        .expect("ml-dsa-65 must pass and record");
+    let recorded =
+        verify_and_record_envelope(&env65, &pk65.to_bytes(), None, None, None, &wormgraph)
+            .await
+            .expect("ml-dsa-65 must pass and record");
     assert!(wormgraph.get(recorded).await.expect("read").is_some());
 
     // 2. Legacy Ed25519 envelope is rejected by default (downgrade protection).
@@ -67,6 +68,7 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
         &pk_ed,
         Some("tenant-strict"),
         Some(&rosters),
+        None,
         &wormgraph,
     )
     .await
@@ -78,6 +80,7 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
         &pk_ed,
         Some("tenant-legacy"),
         Some(&rosters),
+        None,
         &wormgraph,
     )
     .await

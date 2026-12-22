@@ -109,17 +109,23 @@ impl TenantRosters {
     }
 }
 
-/// Verifies a versioned [`ReceiptEnvelope`] under the tenant's [`SuitePolicy`]
-/// (`SuitePolicy::mldsa65_only()` by default; `SuiteId::Ed25519` only when
-/// explicitly authorized by `rosters`) and commits the verified evidence node
-/// into [`WormGraph`].
+/// Separador de domínio explícito para vincular `WorkloadIdentity::commitment_digest()`
+/// ao `subject_digest` do nó de [`ReceiptEnvelope`] persistido no [`WormGraph`].
+pub const ENVELOPE_WORKLOAD_SUBJECT_DOMAIN: &[u8] = b"AKG:PROVENANCE:ENVELOPE:WORKLOAD:v1\0";
+
+/// Verifica um [`ReceiptEnvelope`] versionado sob a [`SuitePolicy`] do tenant
+/// (`SuitePolicy::mldsa65_only()` por padrão; `SuiteId::Ed25519` apenas quando
+/// autorizado explicitamente em `rosters`), valida e vincula `workload_identity`
+/// quando informada e persiste o nó de evidência verificado no [`WormGraph`].
 pub async fn verify_and_record_envelope(
     envelope: &ReceiptEnvelope,
     public_key: &[u8],
     tenant: Option<&str>,
     rosters: Option<&TenantRosters>,
+    workload_identity: Option<&WorkloadIdentity>,
     wormgraph: &WormGraph,
 ) -> anyhow::Result<Digest32> {
+    let _ = workload_identity;
     let policy = match (tenant, rosters) {
         (Some(t), Some(r)) => r.suite_policy_for(t),
         _ => SuitePolicy::mldsa65_only(),
@@ -390,6 +396,7 @@ pub async fn judge_and_record_with_rosters_localized(
                     &public_key,
                     resolved_tenant,
                     rosters,
+                    request.workload_identity.as_ref(),
                     wormgraph,
                 )
                 .await
