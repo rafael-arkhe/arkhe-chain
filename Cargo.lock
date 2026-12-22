@@ -1605,6 +1605,8 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "http-body-util",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "p256 0.14.0",
  "reqwest 0.12.28",
  "serde",
@@ -1616,6 +1618,8 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
  "uuid",
 ]
 

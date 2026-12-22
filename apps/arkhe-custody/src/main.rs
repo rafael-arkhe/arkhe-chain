@@ -39,13 +39,17 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
-        let resp = client
+        let mut req = client
             .post(&self.endpoint)
             .bearer_auth(&self.bearer_token)
             .json(&serde_json::json!({
                 "key_id": self.key_id,
                 "digest_b64": STANDARD.encode(artifact_sha256),
-            }))
+            }));
+        for (name, value) in arkhe_telemetry::current_w3c_headers() {
+            req = req.header(name, value);
+        }
+        let resp = req
             .send()
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         if !resp.status().is_success() {
@@ -415,5 +419,78 @@ mod tests {
             vec!["tenant-a", "tenant-b", "tenant-c"]
         );
         assert!(parse_sweep_tenants_env(None).is_empty());
+    }
+
+    #[test]
+    fn http_rekor_kms_signer_propagates_w3c_trace_headers() {
+        use opentelemetry::{global, trace::TracerProvider as _};
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("rekor-kms-test")));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"signature_b64":"U0lH"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            raw_req
+        });
+
+        let expected_trace_id = "fedcba9876543210fedcba9876543210";
+        let expected_tracestate = "arkhe=rekor-kms";
+        let signer = HttpRekorKmsSigner {
+            endpoint: format!("http://{addr}/v1/sign"),
+            bearer_token: "rekor-kms-token".into(),
+            key_id: "rekor-key-1".into(),
+            public_key_pem_b64: "UEVN".into(),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut incoming = HashMap::new();
+            incoming.insert(
+                "traceparent".to_string(),
+                format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+            );
+            incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+            let span = tracing::info_span!("rekor.kms.sign");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+            let _entered = span.enter();
+
+            let (sig, pub_pem) = signer.sign_hashedrekord_digest(&[0x55; 32]).unwrap();
+            assert_eq!(sig, "U0lH");
+            assert_eq!(pub_pem, "UEVN");
+        });
+
+        let raw_request = server.join().unwrap().to_ascii_lowercase();
+        assert!(
+            raw_request.contains(&format!("traceparent: 00-{expected_trace_id}-")),
+            "HttpRekorKmsSigner must propagate W3C traceparent, got:\n{raw_request}"
+        );
+        assert!(
+            raw_request.contains(&format!("tracestate: {expected_tracestate}")),
+            "HttpRekorKmsSigner must propagate W3C tracestate, got:\n{raw_request}"
+        );
+
+        provider.shutdown().unwrap();
     }
 }
