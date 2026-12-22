@@ -15,6 +15,12 @@ export type SlideOverDialogProps = {
   closeLabel?: string;
   id?: string;
   className?: string;
+  /**
+   * Quando verdadeiro, bloqueia o fechamento do painel (tecla Escape, clique no
+   * backdrop, `onOpenChange(false)` e botão `<Dialog.Close>`) enquanto uma
+   * mutação está em andamento, replicando o contrato de `ConfirmDialog`.
+   */
+  busy?: boolean;
   error?: ReactNode;
   success?: ReactNode;
   returnFocusTo?: RefObject<HTMLElement | null>;
