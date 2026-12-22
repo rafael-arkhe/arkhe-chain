@@ -49,6 +49,19 @@ enum Command {
     },
 }
 
+#[allow(dead_code)]
+const MAX_CREEM_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[allow(dead_code)]
+fn validate_creem_base(_raw: &str) -> anyhow::Result<String> {
+    todo!("implementar validação de CREEM_API_BASE no commit de implementação")
+}
+
+#[allow(dead_code)]
+fn build_creem_http_client() -> anyhow::Result<reqwest::Client> {
+    todo!("implementar builder endurecido do cliente Creem no commit de implementação")
+}
+
 pub struct Config {
     pub creem_base: String,
     pub creem_key: String,
@@ -159,6 +172,7 @@ pub fn issue(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ActivateRequest {
     key: String,
     instance_name: String,
