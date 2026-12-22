@@ -781,44 +781,182 @@ pub fn load_outbox_file(path: &Path) -> Result<LoadedOutbox, DispatchOutboxError
     })
 }
 
-/// Implementação durável em arquivo do [`DurableDispatchOutbox`] com escrita atômica
-/// (`arquivo temporário + sync_all + rename`) e recarga fail-closed pós-crash.
-#[derive(Debug)]
-pub struct FileDurableDispatchOutbox {
+struct OutboxWalActor {
     path: PathBuf,
-    entries: Mutex<BTreeMap<String, DispatchOutboxEntry>>,
+    entries: BTreeMap<String, DispatchOutboxEntry>,
+    file: Option<fs::File>,
+    needs_compaction_before_append: bool,
+    wal_record_count: usize,
+    obsolete_records: usize,
+    compaction_config: OutboxWalCompactionConfig,
 }
 
-impl FileDurableDispatchOutbox {
-    /// Abre (ou inicializa) um outbox durável no caminho especificado, validando em modo
-    /// fail-closed todas as entradas persistidas anteriormente.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, DispatchOutboxError> {
-        let path = path.as_ref().to_path_buf();
-        let loaded = load_outbox_file(&path)?;
-
-        Ok(Self {
+impl OutboxWalActor {
+    fn new(
+        path: PathBuf,
+        loaded: LoadedOutbox,
+        compaction_config: OutboxWalCompactionConfig,
+    ) -> Self {
+        let needs_compaction_before_append =
+            loaded.format == OutboxStorageFormat::LegacyJsonSnapshot;
+        Self {
             path,
-            entries: Mutex::new(loaded.entries),
-        })
+            entries: loaded.entries,
+            file: None,
+            needs_compaction_before_append,
+            wal_record_count: loaded.wal_record_count,
+            obsolete_records: loaded.obsolete_records,
+            compaction_config,
+        }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    fn run(mut self, mut rx: tokio::sync::mpsc::Receiver<OutboxActorCommand>) {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                OutboxActorCommand::BeginExecute {
+                    idempotency_key,
+                    request,
+                    reply,
+                } => {
+                    let result = self.handle_begin_execute(&idempotency_key, &request);
+                    let _ = reply.send(result);
+                }
+                OutboxActorCommand::MarkCommitted {
+                    idempotency_key,
+                    receipt,
+                    reply,
+                } => {
+                    let result = self.handle_mark_committed(&idempotency_key, &receipt);
+                    let _ = reply.send(result);
+                }
+                OutboxActorCommand::MarkReconciliationRequired {
+                    idempotency_key,
+                    reason,
+                    reply,
+                } => {
+                    let result =
+                        self.handle_mark_reconciliation_required(&idempotency_key, &reason);
+                    let _ = reply.send(result);
+                }
+                OutboxActorCommand::MarkCompensated {
+                    idempotency_key,
+                    reason,
+                    reply,
+                } => {
+                    let result = self.handle_mark_compensated(&idempotency_key, &reason);
+                    let _ = reply.send(result);
+                }
+                OutboxActorCommand::GetEntry {
+                    idempotency_key,
+                    reply,
+                } => {
+                    let _ = reply.send(Ok(self.entries.get(&idempotency_key).cloned()));
+                }
+                OutboxActorCommand::PendingReconciliationCount { reply } => {
+                    let _ = reply.send(Ok(count_pending_reconciliation(&self.entries)));
+                }
+            }
+        }
     }
 
-    fn lock_entries(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, DispatchOutboxEntry>>, DispatchOutboxError>
-    {
-        self.entries
-            .lock()
-            .map_err(|_| DispatchOutboxError::Storage("mutex do outbox durável envenenado".into()))
+    fn rollback_entry(
+        entries: &mut BTreeMap<String, DispatchOutboxEntry>,
+        key: &str,
+        previous: Option<DispatchOutboxEntry>,
+    ) {
+        match previous {
+            Some(old) => {
+                entries.insert(key.to_owned(), old);
+            }
+            None => {
+                entries.remove(key);
+            }
+        }
     }
 
-    fn persist_atomic(
-        &self,
-        entries: &BTreeMap<String, DispatchOutboxEntry>,
+    fn handle_begin_execute(
+        &mut self,
+        idempotency_key: &str,
+        request: &ExternalProviderRequest,
+    ) -> Result<OutboxReserveOutcome, DispatchOutboxError> {
+        let previous = self.entries.get(idempotency_key).cloned();
+        let outcome = apply_begin_execute(&mut self.entries, idempotency_key, request)?;
+        if let OutboxReserveOutcome::ExecuteAcquired(ref entry) = outcome {
+            self.persist_mutation(idempotency_key, previous, entry)?;
+        }
+        Ok(outcome)
+    }
+
+    fn handle_mark_committed(
+        &mut self,
+        idempotency_key: &str,
+        receipt: &ExternalProviderReceipt,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let previous = self.entries.get(idempotency_key).cloned();
+        let entry = apply_mark_committed(&mut self.entries, idempotency_key, receipt)?;
+        self.persist_mutation(idempotency_key, previous, &entry)?;
+        Ok(entry)
+    }
+
+    fn handle_mark_reconciliation_required(
+        &mut self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let previous = self.entries.get(idempotency_key).cloned();
+        let entry = apply_mark_reconciliation_required(&mut self.entries, idempotency_key, reason)?;
+        self.persist_mutation(idempotency_key, previous, &entry)?;
+        Ok(entry)
+    }
+
+    fn handle_mark_compensated(
+        &mut self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let previous = self.entries.get(idempotency_key).cloned();
+        let entry = apply_mark_compensated(&mut self.entries, idempotency_key, reason)?;
+        self.persist_mutation(idempotency_key, previous, &entry)?;
+        Ok(entry)
+    }
+
+    fn persist_mutation(
+        &mut self,
+        key: &str,
+        previous: Option<DispatchOutboxEntry>,
+        updated: &DispatchOutboxEntry,
     ) -> Result<(), DispatchOutboxError> {
+        if self.needs_compaction_before_append {
+            if let Err(err) = self.compact_atomic() {
+                Self::rollback_entry(&mut self.entries, key, previous);
+                return Err(err);
+            }
+            self.needs_compaction_before_append = false;
+            return Ok(());
+        }
+
+        if let Err(err) = self.append_record(updated) {
+            Self::rollback_entry(&mut self.entries, key, previous);
+            return Err(err);
+        }
+
+        self.wal_record_count += 1;
+        if previous.is_some() {
+            self.obsolete_records += 1;
+        }
+
+        if self.should_compact() {
+            self.compact_atomic()?;
+        }
+        Ok(())
+    }
+
+    fn should_compact(&self) -> bool {
+        let min = self.compaction_config.min_obsolete_records.max(1);
+        self.obsolete_records >= min && self.obsolete_records >= self.entries.len() / 2
+    }
+
+    fn ensure_parent_dir(&self) -> Result<(), DispatchOutboxError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -829,11 +967,59 @@ impl FileDurableDispatchOutbox {
                 })?;
             }
         }
-        let encoded = serde_json::to_vec_pretty(entries).map_err(|e| {
-            DispatchOutboxError::Storage(format!("falha ao serializar outbox durável: {e}"))
+        Ok(())
+    }
+
+    fn open_append_file(&self) -> Result<fs::File, DispatchOutboxError> {
+        self.ensure_parent_dir()?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| {
+                DispatchOutboxError::Storage(format!(
+                    "falha ao abrir WAL append-only do outbox ({}): {e}",
+                    self.path.display()
+                ))
+            })
+    }
+
+    fn ensure_append_file(&mut self) -> Result<&mut fs::File, DispatchOutboxError> {
+        if self.file.is_none() {
+            self.file = Some(self.open_append_file()?);
+        }
+        Ok(self.file.as_mut().expect("descritor WAL inicializado"))
+    }
+
+    fn append_record(&mut self, entry: &DispatchOutboxEntry) -> Result<(), DispatchOutboxError> {
+        let record = OutboxWalRecord::UpsertEntry {
+            schema_version: OUTBOX_WAL_SCHEMA_VERSION,
+            entry: entry.clone(),
+        };
+        let mut encoded = serde_json::to_vec(&record).map_err(|e| {
+            DispatchOutboxError::Storage(format!("falha ao serializar registro WAL do outbox: {e}"))
         })?;
+        encoded.push(b'\n');
+
+        let path_display = self.path.display().to_string();
+        let file = self.ensure_append_file()?;
+        file.write_all(&encoded).map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "falha ao anexar registro WAL do outbox ({path_display}): {e}"
+            ))
+        })?;
+        file.sync_data().map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "falha ao sincronizar (fdatasync) WAL do outbox ({path_display}): {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn compact_atomic(&mut self) -> Result<(), DispatchOutboxError> {
+        self.ensure_parent_dir()?;
         let tmp_name = format!(
-            ".{}.tmp.{}.{}",
+            ".{}.wal.tmp.{}.{}",
             self.path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -842,35 +1028,129 @@ impl FileDurableDispatchOutbox {
             uuid::Uuid::new_v4()
         );
         let tmp_path = self.path.with_file_name(tmp_name);
-        let mut file = fs::File::create(&tmp_path).map_err(|e| {
+        let tmp_file = fs::File::create(&tmp_path).map_err(|e| {
             DispatchOutboxError::Storage(format!(
-                "falha ao criar arquivo temporário do outbox ({}): {e}",
+                "falha ao criar arquivo temporário de compactação do WAL ({}): {e}",
                 tmp_path.display()
             ))
         })?;
-        file.write_all(&encoded).map_err(|e| {
+        let mut writer = std::io::BufWriter::new(tmp_file);
+        for entry in self.entries.values() {
+            let record = OutboxWalRecord::UpsertEntry {
+                schema_version: OUTBOX_WAL_SCHEMA_VERSION,
+                entry: entry.clone(),
+            };
+            if let Err(e) = serde_json::to_writer(&mut writer, &record)
+                .map_err(|err| err.to_string())
+                .and_then(|()| writer.write_all(b"\n").map_err(|err| err.to_string()))
+            {
+                drop(writer);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(DispatchOutboxError::Storage(format!(
+                    "falha ao gravar registro compactado no WAL ({}): {e}",
+                    tmp_path.display()
+                )));
+            }
+        }
+        writer.flush().map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             DispatchOutboxError::Storage(format!(
-                "falha ao gravar arquivo temporário do outbox ({}): {e}",
+                "falha ao descarregar buffer de compactação do WAL ({}): {e}",
                 tmp_path.display()
             ))
         })?;
-        file.sync_all().map_err(|e| {
+        let tmp_file = writer.into_inner().map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             DispatchOutboxError::Storage(format!(
-                "falha ao sincronizar (fsync) outbox durável ({}): {e}",
+                "falha ao finalizar buffer de compactação do WAL ({}): {e}",
                 tmp_path.display()
             ))
         })?;
-        drop(file);
+        tmp_file.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchOutboxError::Storage(format!(
+                "falha ao sincronizar (fsync) compactação do WAL ({}): {e}",
+                tmp_path.display()
+            ))
+        })?;
+        drop(tmp_file);
+
+        // Fecha o descritor persistente antes do rename atômico para compatibilidade POSIX/Windows.
+        self.file = None;
         fs::rename(&tmp_path, &self.path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             DispatchOutboxError::Storage(format!(
-                "falha ao renomear atomicamente outbox durável para {}: {e}",
+                "falha ao renomear atomicamente WAL compactado para {}: {e}",
                 self.path.display()
             ))
         })?;
+        self.file = Some(self.open_append_file()?);
+        self.wal_record_count = self.entries.len();
+        self.obsolete_records = 0;
         Ok(())
+    }
+}
+
+/// Implementação durável em arquivo do [`DurableDispatchOutbox`] apoiada por um
+/// actor dedicado append-only (NDJSON/WAL) em thread OS separada com descritor de
+/// arquivo persistente, persistência `O(1)` por transição, compactação periódica
+/// atômica e recarga retrocompatível fail-closed pós-crash.
+#[derive(Debug)]
+pub struct FileDurableDispatchOutbox {
+    path: PathBuf,
+    sender: tokio::sync::mpsc::Sender<OutboxActorCommand>,
+}
+
+impl FileDurableDispatchOutbox {
+    /// Abre (ou inicializa) um outbox durável no caminho especificado, validando em modo
+    /// fail-closed todas as entradas persistidas anteriormente (formato WAL NDJSON ou
+    /// snapshot JSON legado) e iniciando o actor dedicado de persistência.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DispatchOutboxError> {
+        Self::open_with_compaction(path, OutboxWalCompactionConfig::default())
+    }
+
+    /// Abre (ou inicializa) um outbox durável com política explícita de compactação
+    /// periódica do WAL append-only.
+    pub fn open_with_compaction(
+        path: impl AsRef<Path>,
+        compaction_config: OutboxWalCompactionConfig,
+    ) -> Result<Self, DispatchOutboxError> {
+        let path = path.as_ref().to_path_buf();
+        let loaded = load_outbox_file(&path)?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(OUTBOX_ACTOR_CHANNEL_CAPACITY);
+        let actor = OutboxWalActor::new(path.clone(), loaded, compaction_config);
+
+        std::thread::Builder::new()
+            .name("arkhe-outbox-wal".into())
+            .spawn(move || actor.run(receiver))
+            .map_err(|e| {
+                DispatchOutboxError::Storage(format!(
+                    "falha ao iniciar thread OS dedicada do actor WAL do outbox: {e}"
+                ))
+            })?;
+
+        Ok(Self { path, sender })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn send_command<T>(
+        &self,
+        build_cmd: impl FnOnce(
+            tokio::sync::oneshot::Sender<Result<T, DispatchOutboxError>>,
+        ) -> OutboxActorCommand,
+    ) -> Result<T, DispatchOutboxError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.sender.send(build_cmd(reply_tx)).await.map_err(|_| {
+            DispatchOutboxError::Storage("actor de persistência do outbox indisponível".into())
+        })?;
+        reply_rx.await.map_err(|_| {
+            DispatchOutboxError::Storage(
+                "canal de resposta do actor de persistência do outbox encerrado".into(),
+            )
+        })?
     }
 }
 
@@ -881,14 +1161,14 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         request: &ExternalProviderRequest,
     ) -> Result<OutboxReserveOutcome, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
-        let mut staged = guard.clone();
-        let outcome = apply_begin_execute(&mut staged, idempotency_key, request)?;
-        if matches!(outcome, OutboxReserveOutcome::ExecuteAcquired(_)) {
-            self.persist_atomic(&staged)?;
-            *guard = staged;
-        }
-        Ok(outcome)
+        let idempotency_key = idempotency_key.to_owned();
+        let request = request.clone();
+        self.send_command(|reply| OutboxActorCommand::BeginExecute {
+            idempotency_key,
+            request,
+            reply,
+        })
+        .await
     }
 
     async fn mark_committed(
@@ -896,12 +1176,14 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         receipt: &ExternalProviderReceipt,
     ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
-        let mut staged = guard.clone();
-        let entry = apply_mark_committed(&mut staged, idempotency_key, receipt)?;
-        self.persist_atomic(&staged)?;
-        *guard = staged;
-        Ok(entry)
+        let idempotency_key = idempotency_key.to_owned();
+        let receipt = receipt.clone();
+        self.send_command(|reply| OutboxActorCommand::MarkCommitted {
+            idempotency_key,
+            receipt,
+            reply,
+        })
+        .await
     }
 
     async fn mark_reconciliation_required(
@@ -909,12 +1191,14 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         reason: &str,
     ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
-        let mut staged = guard.clone();
-        let entry = apply_mark_reconciliation_required(&mut staged, idempotency_key, reason)?;
-        self.persist_atomic(&staged)?;
-        *guard = staged;
-        Ok(entry)
+        let idempotency_key = idempotency_key.to_owned();
+        let reason = reason.to_owned();
+        self.send_command(|reply| OutboxActorCommand::MarkReconciliationRequired {
+            idempotency_key,
+            reason,
+            reply,
+        })
+        .await
     }
 
     async fn mark_compensated(
@@ -922,25 +1206,31 @@ impl DurableDispatchOutbox for FileDurableDispatchOutbox {
         idempotency_key: &str,
         reason: &str,
     ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
-        let mut guard = self.lock_entries()?;
-        let mut staged = guard.clone();
-        let entry = apply_mark_compensated(&mut staged, idempotency_key, reason)?;
-        self.persist_atomic(&staged)?;
-        *guard = staged;
-        Ok(entry)
+        let idempotency_key = idempotency_key.to_owned();
+        let reason = reason.to_owned();
+        self.send_command(|reply| OutboxActorCommand::MarkCompensated {
+            idempotency_key,
+            reason,
+            reply,
+        })
+        .await
     }
 
     async fn get_entry(
         &self,
         idempotency_key: &str,
     ) -> Result<Option<DispatchOutboxEntry>, DispatchOutboxError> {
-        let guard = self.lock_entries()?;
-        Ok(guard.get(idempotency_key).cloned())
+        let idempotency_key = idempotency_key.to_owned();
+        self.send_command(|reply| OutboxActorCommand::GetEntry {
+            idempotency_key,
+            reply,
+        })
+        .await
     }
 
     async fn pending_reconciliation_count(&self) -> Result<usize, DispatchOutboxError> {
-        let guard = self.lock_entries()?;
-        Ok(count_pending_reconciliation(&guard))
+        self.send_command(|reply| OutboxActorCommand::PendingReconciliationCount { reply })
+            .await
     }
 }
 
