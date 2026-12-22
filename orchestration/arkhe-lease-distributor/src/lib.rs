@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -410,6 +410,31 @@ pub fn encode_disarm_circuit_breaker_calldata(proof: &OnChainEnvelopeRecoveryPro
     out
 }
 
+/// Timeout padrão de conexão TCP/TLS para clientes HTTP do `arkhe-lease-distributor`.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão total de requisição HTTP para clientes RPC/LCD do `arkhe-lease-distributor`.
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn build_hardened_http_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, DistributorError> {
+    if connect_timeout.is_zero() || request_timeout.is_zero() {
+        return Err(DistributorError::Config(
+            "connect_timeout e request_timeout devem ser maiores que zero".into(),
+        ));
+    }
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| {
+            DistributorError::Config(format!("falha ao construir cliente HTTP endurecido: {e}"))
+        })
+}
+
 /// CosmWasm REST smart-query observer for `xclock-heartbeat-supervisor`.
 pub struct CosmWasmXClockObserver {
     client: reqwest::Client,
@@ -418,12 +443,32 @@ pub struct CosmWasmXClockObserver {
 }
 
 impl CosmWasmXClockObserver {
-    pub fn new(lcd_url: impl Into<String>, contract_address: impl Into<String>) -> Self {
-        Self {
-            client: reqwest::Client::new(),
+    /// Cria um observador REST CosmWasm com os timeouts padrão endurecidos.
+    pub fn new(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::with_timeouts(
+            lcd_url,
+            contract_address,
+            DEFAULT_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria um observador REST CosmWasm com timeouts explícitos de conexão e requisição.
+    pub fn with_timeouts(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, DistributorError> {
+        let client = build_hardened_http_client(connect_timeout, request_timeout)?;
+        Ok(Self {
+            client,
             lcd_url: lcd_url.into().trim_end_matches('/').to_string(),
             contract_address: contract_address.into(),
-        }
+        })
     }
 }
 
@@ -470,18 +515,37 @@ pub struct EvmJsonRpcSafetyPlaneClient {
 }
 
 impl EvmJsonRpcSafetyPlaneClient {
+    /// Cria um cliente JSON-RPC para `SafetyPlane.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
         contract_address: impl Into<String>,
         relayer_from: impl Into<String>,
-    ) -> Self {
-        Self {
-            client: reqwest::Client::new(),
+    ) -> Result<Self, DistributorError> {
+        Self::with_timeouts(
+            rpc_url,
+            contract_address,
+            relayer_from,
+            DEFAULT_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria um cliente JSON-RPC para `SafetyPlane.sol` com timeouts explícitos de conexão e requisição.
+    pub fn with_timeouts(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        relayer_from: impl Into<String>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, DistributorError> {
+        let client = build_hardened_http_client(connect_timeout, request_timeout)?;
+        Ok(Self {
+            client,
             rpc_url: rpc_url.into(),
             contract_address: contract_address.into(),
             relayer_from: relayer_from.into(),
             watched_proposal_hash: None,
-        }
+        })
     }
 
     pub fn with_watched_proposal_hash(mut self, proposal_hash: [u8; 32]) -> Self {
@@ -509,6 +573,12 @@ impl EvmJsonRpcSafetyPlaneClient {
             .send()
             .await
             .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DistributorError::Evm(format!(
+                "eth_call HTTP {} from SafetyPlane RPC",
+                resp.status()
+            )));
+        }
         let val: serde_json::Value = resp
             .json()
             .await
@@ -562,6 +632,12 @@ impl EvmJsonRpcSafetyPlaneClient {
             .send()
             .await
             .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DistributorError::Evm(format!(
+                "{action} HTTP {} from SafetyPlane RPC",
+                resp.status()
+            )));
+        }
         let val: serde_json::Value = resp
             .json()
             .await
@@ -661,18 +737,36 @@ pub struct EvmJsonRpcSeamS7AuthorityPublisher {
 }
 
 impl EvmJsonRpcSeamS7AuthorityPublisher {
-    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol`.
+    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
         contract_address: impl Into<String>,
         governance_from: impl Into<String>,
-    ) -> Self {
-        Self {
-            client: reqwest::Client::new(),
+    ) -> Result<Self, DistributorError> {
+        Self::with_timeouts(
+            rpc_url,
+            contract_address,
+            governance_from,
+            DEFAULT_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` com timeouts explícitos.
+    pub fn with_timeouts(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        governance_from: impl Into<String>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, DistributorError> {
+        let client = build_hardened_http_client(connect_timeout, request_timeout)?;
+        Ok(Self {
+            client,
             rpc_url: rpc_url.into(),
             contract_address: contract_address.into(),
             governance_from: governance_from.into(),
-        }
+        })
     }
 
     async fn send_tx(&self, action: &str, calldata: Vec<u8>) -> Result<String, DistributorError> {
@@ -1886,5 +1980,212 @@ mod tests {
         assert_eq!(&disarm_cd[0..4], &solidity_selector(&disarm_sig));
         // Offset da tupla dinâmica no 1º parâmetro: 0x20 (32 bytes).
         assert_eq!(disarm_cd[35], 32);
+    }
+
+    #[test]
+    fn http_clients_reject_zero_timeouts_fail_closed() {
+        assert!(matches!(
+            CosmWasmXClockObserver::with_timeouts(
+                "http://127.0.0.1:1317",
+                "juno1contract",
+                Duration::ZERO,
+                Duration::from_secs(1),
+            ),
+            Err(DistributorError::Config(_))
+        ));
+        assert!(matches!(
+            EvmJsonRpcSafetyPlaneClient::with_timeouts(
+                "http://127.0.0.1:8545",
+                "0x1111111111111111111111111111111111111111",
+                "0x2222222222222222222222222222222222222222",
+                Duration::from_secs(1),
+                Duration::ZERO,
+            ),
+            Err(DistributorError::Config(_))
+        ));
+        assert!(matches!(
+            EvmJsonRpcSeamS7AuthorityPublisher::with_timeouts(
+                "http://127.0.0.1:8545",
+                "0x1111111111111111111111111111111111111111",
+                "0x2222222222222222222222222222222222222222",
+                Duration::ZERO,
+                Duration::ZERO,
+            ),
+            Err(DistributorError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_clients_enforce_request_timeout_on_stalling_endpoints() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let stall_server = tokio::spawn(async move {
+            loop {
+                if let Ok((_stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    });
+                }
+            }
+        });
+
+        let short_timeout = Duration::from_millis(120);
+        let base_url = format!("http://{addr}");
+
+        let xclock = CosmWasmXClockObserver::with_timeouts(
+            &base_url,
+            "juno1xclock",
+            short_timeout,
+            short_timeout,
+        )
+        .expect("construir xclock observer");
+        let xclock_res =
+            tokio::time::timeout(Duration::from_secs(1), xclock.fetch_heartbeat_state())
+                .await
+                .expect("CosmWasmXClockObserver deve respeitar timeout sem travar");
+        assert!(
+            matches!(xclock_res, Err(DistributorError::XClock(_))),
+            "esperado erro XClock por timeout, obtido: {xclock_res:?}"
+        );
+
+        let safety_plane = EvmJsonRpcSafetyPlaneClient::with_timeouts(
+            &base_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+            short_timeout,
+            short_timeout,
+        )
+        .expect("construir SafetyPlane client");
+        let sp_res =
+            tokio::time::timeout(Duration::from_secs(1), safety_plane.fetch_safety_state())
+                .await
+                .expect("EvmJsonRpcSafetyPlaneClient deve respeitar timeout sem travar");
+        assert!(
+            matches!(sp_res, Err(DistributorError::Evm(_))),
+            "esperado erro Evm por timeout, obtido: {sp_res:?}"
+        );
+
+        let seam_s7 = EvmJsonRpcSeamS7AuthorityPublisher::with_timeouts(
+            &base_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+            short_timeout,
+            short_timeout,
+        )
+        .expect("construir SeamS7 publisher");
+        let s7_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            seam_s7.revoke_authority_token([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]),
+        )
+        .await
+        .expect("EvmJsonRpcSeamS7AuthorityPublisher deve respeitar timeout sem travar");
+        assert!(
+            matches!(s7_res, Err(DistributorError::Evm(_))),
+            "esperado erro Evm por timeout, obtido: {s7_res:?}"
+        );
+
+        stall_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_clients_reject_302_redirects_without_following() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target listener");
+        let target_addr = target_listener.local_addr().expect("target local_addr");
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect listener");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect local_addr");
+        let redirect_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/hijacked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redirect_url = format!("http://{redirect_addr}");
+
+        let xclock = CosmWasmXClockObserver::new(&redirect_url, "juno1xclock")
+            .expect("construir xclock observer");
+        assert!(
+            matches!(
+                xclock.fetch_heartbeat_state().await,
+                Err(DistributorError::XClock(msg)) if msg.contains("302")
+            ),
+            "CosmWasmXClockObserver deve falhar fechado em HTTP 302"
+        );
+
+        let safety_plane = EvmJsonRpcSafetyPlaneClient::new(
+            &redirect_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        )
+        .expect("construir SafetyPlane client");
+        assert!(
+            matches!(
+                safety_plane.fetch_safety_state().await,
+                Err(DistributorError::Evm(msg)) if msg.contains("302")
+            ),
+            "EvmJsonRpcSafetyPlaneClient::fetch_safety_state deve falhar fechado em HTTP 302"
+        );
+        assert!(
+            matches!(
+                safety_plane.record_heartbeat(1, 100, [0xAA; 32]).await,
+                Err(DistributorError::Evm(msg)) if msg.contains("302")
+            ),
+            "EvmJsonRpcSafetyPlaneClient::record_heartbeat deve falhar fechado em HTTP 302"
+        );
+
+        let seam_s7 = EvmJsonRpcSeamS7AuthorityPublisher::new(
+            &redirect_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        )
+        .expect("construir SeamS7 publisher");
+        assert!(
+            matches!(
+                seam_s7
+                    .revoke_authority_token([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32])
+                    .await,
+                Err(DistributorError::Evm(msg)) if msg.contains("302")
+            ),
+            "EvmJsonRpcSeamS7AuthorityPublisher deve falhar fechado em HTTP 302"
+        );
+
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "nenhum cliente HTTP do arkhe-lease-distributor pode seguir redirect 302"
+        );
+
+        redirect_server.abort();
+        target_server.abort();
     }
 }
