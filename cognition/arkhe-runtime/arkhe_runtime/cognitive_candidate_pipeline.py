@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from arkhe_runtime.independent_assurance import (
         BlindReplicationAttestation,
+        BlindReplicationPackage,
         ContaminationGuardCheck,
         ContaminationGuardReport,
         EvalSubmissionContaminationInput,
@@ -1019,6 +1020,7 @@ class ThirdPartyReplicationEvidence:
     cost_hash: str = ""
     contamination_input: EvalSubmissionContaminationInput | None = None
     expected_bundle_digest: str | None = None
+    replication_package: BlindReplicationPackage | None = None
 
 
 @dataclass(frozen=True)
@@ -1166,7 +1168,9 @@ class ThirdPartyReplicationGate:
             BLIND_REPLICATION_SIGNATURE_DOMAIN,
             AssuranceGateStatus,
             BlindReplicationAttestation,
+            BlindReplicationPackage,
             ContaminationGuardCheck,
+            OfflineBlindReplicationPackageVerifier,
             ReplicationMode,
             _verify_ed25519,
         )
@@ -1384,6 +1388,47 @@ class ThirdPartyReplicationGate:
                 reasons.append("replication_cost_hash_mismatch")
         elif not _is_non_zero_hex64(evidence.cost_hash):
             reasons.append("replication_cost_hash_mismatch")
+
+        # 8. Verificação fail-closed do pacote hermético BlindReplicationPackage (quando fornecido)
+        if evidence.replication_package is not None:
+            if not isinstance(evidence.replication_package, BlindReplicationPackage):
+                reasons.append("invalid_blind_replication_package_type")
+            else:
+                pkg_verifier = OfflineBlindReplicationPackageVerifier()
+                pkg_result = pkg_verifier.verify_package(
+                    evidence.replication_package,
+                    attestation=attestation,
+                    external_key_registry=effective_ext_registry,
+                    internal_key_registry=internal_key_registry,
+                    internal_organizations=tuple(self._internal_organizations),
+                    expected_manifest_digest=(
+                        manifest.artifact_digest()
+                        if isinstance(manifest, ExperimentManifest)
+                        else None
+                    ),
+                    expected_harness_hash=(
+                        manifest.code.code_digest.strip().lower()
+                        if isinstance(manifest, ExperimentManifest)
+                        else None
+                    ),
+                    expected_seeds_hash=(
+                        compute_replication_seeds_hash(manifest)
+                        if isinstance(manifest, ExperimentManifest)
+                        else None
+                    ),
+                    expected_cost_hash=(
+                        compute_replication_cost_hash(verdict.budget_result.usage)
+                        if isinstance(verdict, BatteryVerdict)
+                        else None
+                    ),
+                    coi_zero_certified=evidence.coi_zero_certified,
+                    coi_disclosures=evidence.coi_disclosures,
+                    isolated_environment=evidence.isolated_environment,
+                    now=now,
+                )
+                if not pkg_result.passed:
+                    for pkg_reason in pkg_result.reasons:
+                        reasons.append(f"blind_replication_package_failed:{pkg_reason}")
 
         dedup_reasons = tuple(dict.fromkeys(reasons))
         return ThirdPartyReplicationGateDecision(

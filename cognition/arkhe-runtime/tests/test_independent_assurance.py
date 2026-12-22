@@ -2576,3 +2576,358 @@ def test_assurance_rejects_postdated_prereg_manifest():
     assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert dec_ok.protocol_assurance_passed is True
     assert dec_ok.global_agi_validated is False
+
+
+def test_blind_replication_package_export_and_offline_third_party_verification(
+    tmp_path,
+) -> None:
+    """Exporta BlindReplicationPackage determinístico e verifica offline fail-closed (incl. CLI)."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def _flip_hex64(value: str) -> str:
+        return ("0" if value[0] != "0" else "1") + value[1:]
+
+    from arkhe_runtime.cognitive_candidate_pipeline import (
+        compute_replication_cost_hash,
+        compute_replication_seeds_hash,
+    )
+    from arkhe_runtime.independent_assurance import (
+        BLIND_REPLICATION_PACKAGE_VERSION,
+        BlindReplicationPackage,
+        BlindReplicationPackageVerifier,
+        OfflineBlindReplicationPackageVerifier,
+        build_blind_replication_package,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+        serialize_blind_replication_package,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    manifest = fx["manifest"]
+    verdict = fx["f2_verdict"]
+    roster = fx["roster"]
+    internal_registry = fx["internal_registry"]
+    external_registry = fx["external_registry"]
+
+    pkg_a = build_blind_replication_package(
+        manifest=manifest,
+        battery_verdict=verdict,
+        roster=roster,
+        internal_key_registry=internal_registry,
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    pkg_b = build_blind_replication_package(
+        manifest=manifest,
+        battery_verdict=verdict,
+        roster=roster,
+        internal_key_registry=internal_registry,
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+
+    # 1. Exportação determinística (byte-a-byte idêntica) com global_agi_validated=False
+    bytes_a = serialize_blind_replication_package(pkg_a)
+    bytes_b = serialize_blind_replication_package(pkg_b)
+    assert bytes_a == bytes_b
+    assert pkg_a.package_version == BLIND_REPLICATION_PACKAGE_VERSION
+    assert pkg_a.manifest_digest == manifest.artifact_digest()
+    assert pkg_a.harness_hash == manifest.code.code_digest.strip().lower()
+    assert pkg_a.seeds_hash == compute_replication_seeds_hash(manifest)
+    assert pkg_a.cost_hash == compute_replication_cost_hash(verdict.budget_result.usage)
+    assert pkg_a.package_digest == pkg_a.compute_digest()
+    assert pkg_a.global_agi_validated is False
+    assert deserialize_blind_replication_package(bytes_a) == pkg_a
+
+    verifier = OfflineBlindReplicationPackageVerifier()
+    assert isinstance(verifier, BlindReplicationPackageVerifier)
+
+    # 2. Sem atestação externa -> falha fail-closed e global_agi_validated permanece False
+    no_att = verifier.verify_package(
+        pkg_a,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert no_att.passed is False
+    assert no_att.global_agi_validated is False
+    assert "missing_blind_replication_attestation" in no_att.reasons
+
+    # Atestação Ed25519 externa válida (terceiro sem COI)
+    _, reps = _sign_convergent_external_set(fx)
+    valid_att = reps[0]
+
+    # 3. Qualquer divergência de hash (manifest, harness, seeds, cost ou adulteração de 1 byte) falha
+    for mutated_pkg, expected_reason in (
+        (
+            replace(pkg_a, manifest_digest=_flip_hex64(pkg_a.manifest_digest)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, harness_hash=_flip_hex64(pkg_a.harness_hash)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, seeds_hash=_flip_hex64(pkg_a.seeds_hash)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, cost_hash=_flip_hex64(pkg_a.cost_hash)),
+            "package_digest_mismatch",
+        ),
+        (
+            replace(pkg_a, global_agi_validated=True),
+            "global_agi_validated_must_be_false",
+        ),
+    ):
+        res_tampered = verifier.verify_package(
+            mutated_pkg,
+            attestation=valid_att,
+            external_key_registry=external_registry,
+            internal_key_registry=internal_registry,
+            coi_zero_certified=True,
+            isolated_environment=True,
+            now=NOW,
+        )
+        assert res_tampered.passed is False
+        assert res_tampered.global_agi_validated is False
+        assert expected_reason in res_tampered.reasons
+
+    res_expected_mismatch = verifier.verify_package(
+        pkg_a,
+        attestation=valid_att,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        expected_manifest_digest=_hex64("1"),
+        expected_harness_hash=_hex64("2"),
+        expected_seeds_hash=_hex64("3"),
+        expected_cost_hash=_hex64("4"),
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_expected_mismatch.passed is False
+    assert "manifest_digest_mismatch" in res_expected_mismatch.reasons
+    assert "harness_hash_mismatch" in res_expected_mismatch.reasons
+    assert "seeds_hash_mismatch" in res_expected_mismatch.reasons
+    assert "cost_hash_mismatch" in res_expected_mismatch.reasons
+
+    # 4. Guarda de COI / organização interna / chave interna -> falha fail-closed
+    coi_priv, coi_pub = generate_evaluator_keypair()
+    internal_org_eval = ExternalEvaluatorIdentity(
+        evaluator_id="coi-internal-auditor",
+        organization="Arkhe Internal Research",
+        credential_id="ext-cred-coi-01",
+        process_id="ext-proc-coi-01",
+        pubkey_hex=coi_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    coi_org_att = sign_blind_replication_attestation(
+        replication_id="rep-coi-org-001",
+        evaluator=internal_org_eval,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics=valid_att.replicated_metrics,
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=coi_priv,
+    )
+    res_coi_org = verifier.verify_package(
+        pkg_a,
+        attestation=coi_org_att,
+        external_key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({coi_pub})),
+        internal_key_registry=internal_registry,
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_coi_org.passed is False
+    assert "third_party_coi_organization_collision" in res_coi_org.reasons
+
+    internal_key_eval = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-tcb-overlap",
+        organization="Independent Verification Lab",
+        credential_id="ext-cred-overlap-01",
+        process_id="ext-proc-overlap-01",
+        pubkey_hex=fx["internal_eval_pub"],
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    internal_key_att = sign_blind_replication_attestation(
+        replication_id="rep-internal-key-001",
+        evaluator=internal_key_eval,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics=valid_att.replicated_metrics,
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=fx["internal_eval_priv"],
+    )
+    res_tcb = verifier.verify_package(
+        pkg_a,
+        attestation=internal_key_att,
+        external_key_registry=EvaluatorKeyRegistry(
+            trusted_pubkeys=frozenset({fx["internal_eval_pub"]})
+        ),
+        internal_key_registry=internal_registry,
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_tcb.passed is False
+    assert "third_party_tcb_key_overlap" in res_tcb.reasons
+
+    # 5. Controle positivo: pacote íntegro + assinatura Ed25519 externa válida sem COI -> passa
+    res_ok = verifier.verify_package(
+        pkg_a,
+        attestation=valid_att,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        expected_manifest_digest=manifest.artifact_digest(),
+        expected_harness_hash=manifest.code.code_digest,
+        expected_seeds_hash=compute_replication_seeds_hash(manifest),
+        expected_cost_hash=compute_replication_cost_hash(verdict.budget_result.usage),
+        coi_zero_certified=True,
+        isolated_environment=True,
+        now=NOW,
+    )
+    assert res_ok.passed is True
+    assert res_ok.reasons == ()
+    assert res_ok.global_agi_validated is False
+    assert res_ok.replication_id == valid_att.replication_id
+
+    # 6. CLI hermético: export + verify offline (sem chave, adulteração de 1 byte e aprovação)
+    cli_path = Path(__file__).resolve().parents[1] / "scripts" / "blind_replication_cli.py"
+    pkg_file = Path(tmp_path) / "blind_package.json"
+    att_file = Path(tmp_path) / "blind_attestation.json"
+    spec_file = Path(tmp_path) / "export_spec.json"
+    spec_file.write_text(json.dumps(pkg_a.canonical_payload(), sort_keys=True), encoding="utf-8")
+    att_file.write_text(
+        json.dumps(serialize_blind_replication_attestation(valid_att), sort_keys=True, indent=2),
+        encoding="utf-8",
+    )
+
+    exp_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export",
+            "--input-spec",
+            str(spec_file),
+            "--output",
+            str(pkg_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_proc.returncode == 0, exp_proc.stderr
+    exp_out = json.loads(exp_proc.stdout)
+    assert exp_out["exported"] is True
+    assert exp_out["global_agi_validated"] is False
+    assert exp_out["package_digest"] == pkg_a.package_digest
+
+    # Verify sem atestação externa -> rejeitado fail-closed (exit 1) e global_agi_validated=False
+    no_key_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify",
+            "--package",
+            str(pkg_file),
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert no_key_proc.returncode == 1
+    no_key_out = json.loads(no_key_proc.stdout)
+    assert no_key_out["passed"] is False
+    assert no_key_out["global_agi_validated"] is False
+    assert "missing_blind_replication_attestation" in no_key_out["reasons"]
+
+    # Verify com atestação Ed25519 externa válida -> aprovado (exit 0) e global_agi_validated=False
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify",
+            "--package",
+            str(pkg_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            valid_att.evaluator.pubkey_hex,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    ok_out = json.loads(ok_proc.stdout)
+    assert ok_out["passed"] is True
+    assert ok_out["global_agi_validated"] is False
+    assert ok_out["package_digest"] == pkg_a.package_digest
+
+    # Adulteração de 1 byte no arquivo JSON do pacote -> rejeição fail-closed (exit 1)
+    tampered_file = Path(tmp_path) / "blind_package_tampered.json"
+    raw_pkg_text = pkg_file.read_text(encoding="utf-8")
+    tampered_text = raw_pkg_text.replace(
+        pkg_a.dataset_id,
+        pkg_a.dataset_id[:-1] + ("x" if pkg_a.dataset_id[-1] != "x" else "y"),
+        1,
+    )
+    assert len(tampered_text.encode("utf-8")) == len(raw_pkg_text.encode("utf-8"))
+    assert tampered_text != raw_pkg_text
+    tampered_file.write_text(tampered_text, encoding="utf-8")
+
+    tamper_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify",
+            "--package",
+            str(tampered_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            valid_att.evaluator.pubkey_hex,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert tamper_proc.returncode == 1
+    tamper_out = json.loads(tamper_proc.stdout)
+    assert tamper_out["passed"] is False
+    assert tamper_out["global_agi_validated"] is False
+    assert "package_digest_mismatch" in tamper_out["reasons"]
+    assert isinstance(
+        BlindReplicationPackage.from_dict(pkg_a.to_canonical_dict()), BlindReplicationPackage
+    )
