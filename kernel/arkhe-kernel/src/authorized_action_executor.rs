@@ -36,9 +36,7 @@ pub use crate::mcu_unix_transport::{
     UnixSocketMcuTransport, MCU_GOVERNANCE_SIGNING_KEY_FILE_ENV,
     MCU_GOVERNANCE_SIGNING_KEY_HEX_ENV, MCU_VERIFYING_KEY_FILE_ENV, MCU_VERIFYING_KEY_HEX_ENV,
 };
-use crate::rt_frame_shm::{
-    rt_frame_shm_path_for_journal, RtFrameKind, RtFrameRecord, RtFrameShm, RT_FRAME_PAYLOAD_BYTES,
-};
+use crate::rt_frame_shm::{rt_frame_shm_path_for_journal, RtFrameKind, RtFrameShm};
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
 use arkhe_ethercat_types::{
@@ -568,15 +566,22 @@ pub struct DualChannelCycleInput {
 
 impl DualChannelCycleInput {
     /// Constrói telemetria nominal de 33 DOF (`0..18` QDD, `18..33` SEA) com freio liberado no instante `sample_now_us`.
+    #[inline]
     pub fn nominal_at(sample_now_us: u64) -> Self {
-        let torque_samples = std::array::from_fn(|idx| {
-            let joint_index = idx as u8;
-            if idx < MCU_UPPER_DOF_COUNT {
-                DualChannelTorqueSample::new_qdd(joint_index, 0.0, 0, 0.0, 0, sample_now_us)
-            } else {
-                DualChannelTorqueSample::new_sea(joint_index, 0.0, 0, 0.0, 0, sample_now_us)
-            }
+        static BASE_SAMPLES: OnceLock<[DualChannelTorqueSample; MCU_DOF_COUNT]> = OnceLock::new();
+        let mut torque_samples = *BASE_SAMPLES.get_or_init(|| {
+            std::array::from_fn(|idx| {
+                let joint_index = idx as u8;
+                if idx < MCU_UPPER_DOF_COUNT {
+                    DualChannelTorqueSample::new_qdd(joint_index, 0.0, 0, 0.0, 0, 0)
+                } else {
+                    DualChannelTorqueSample::new_sea(joint_index, 0.0, 0, 0.0, 0, 0)
+                }
+            })
         });
+        for sample in &mut torque_samples {
+            sample.sampled_at_us = sample_now_us;
+        }
         Self {
             brake_state: BrakeState::Released,
             torque_samples,
@@ -671,9 +676,15 @@ struct LoopbackMcuState {
 pub struct LoopbackMcuTransport {
     state: Mutex<LoopbackMcuState>,
     safety_layer: SafetyLayer,
+    joint_limits: [SafetyLimits; MCU_DOF_COUNT],
     fast_session: RwLock<Option<Arc<FastSessionSnapshot>>>,
     last_now_ns: AtomicI64,
     fast_path_permitted: AtomicBool,
+    fast_epoch: AtomicU64,
+    fast_cycle_seq: AtomicU64,
+    fast_clamp_activations: AtomicU64,
+    fast_nonce_max: AtomicU64,
+    fast_nonce_slots: Box<[AtomicU64]>,
     connected: AtomicBool,
     force_timeout: AtomicBool,
     corrupt_receipt_signature: AtomicBool,
@@ -734,16 +745,26 @@ impl LoopbackMcuTransport {
         );
         let safety_layer = mcu.safety_layer().clone();
         let fast_path_permitted =
-            mcu.is_contactor_energized() && mcu.stage() != WatchdogStage::DeEnergized;
+            mcu.is_contactor_energized() && mcu.stage() == WatchdogStage::Nominal;
+        let fast_nonce_slots = (0..1024)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             state: Mutex::new(LoopbackMcuState {
                 mcu,
                 last_now_ns: initial_now_ns,
             }),
             safety_layer,
+            joint_limits,
             fast_session: RwLock::new(None),
             last_now_ns: AtomicI64::new(initial_now_ns),
             fast_path_permitted: AtomicBool::new(fast_path_permitted),
+            fast_epoch: AtomicU64::new(0),
+            fast_cycle_seq: AtomicU64::new(0),
+            fast_clamp_activations: AtomicU64::new(0),
+            fast_nonce_max: AtomicU64::new(0),
+            fast_nonce_slots,
             connected: AtomicBool::new(true),
             force_timeout: AtomicBool::new(false),
             corrupt_receipt_signature: AtomicBool::new(false),
@@ -756,13 +777,107 @@ impl LoopbackMcuTransport {
         self.uptime_ms_cached
             .store(guard.mcu.uptime_ms(), Ordering::Release);
         let permitted =
-            guard.mcu.is_contactor_energized() && guard.mcu.stage() != WatchdogStage::DeEnergized;
+            guard.mcu.is_contactor_energized() && guard.mcu.stage() == WatchdogStage::Nominal;
         self.fast_path_permitted.store(permitted, Ordering::Release);
         if !permitted {
+            self.fast_epoch.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut slot) = self.fast_session.write() {
                 *slot = None;
             }
         }
+    }
+
+    fn reset_fast_nonce_window(&self) {
+        self.fast_nonce_max.store(0, Ordering::Release);
+        for slot in self.fast_nonce_slots.iter() {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn fast_nonce_check_and_record(&self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let slot = &self.fast_nonce_slots[(seq as usize) & 1023];
+        loop {
+            let prev = slot.load(Ordering::Acquire);
+            if prev >= seq {
+                return false;
+            }
+            let max_seen = self.fast_nonce_max.load(Ordering::Acquire);
+            if seq.saturating_add(1024) <= max_seen {
+                return false;
+            }
+            if slot
+                .compare_exchange_weak(prev, seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.fast_nonce_max.fetch_max(seq, Ordering::AcqRel);
+                return true;
+            }
+        }
+    }
+
+    /// Aplica clamps nominais 33-DOF sem adquirir `self.state` (`WatchdogStage::Nominal`).
+    /// Retorna `None` se qualquer comando for não-finito para que o caminho completo sob lock
+    /// trate a rejeição e contadores exatamente como `SafetyPlane::clamp_all_joints`.
+    #[inline]
+    fn try_clamp_nominal_lockfree(
+        &self,
+        requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        out: &mut [ClampedJointCommand; MCU_DOF_COUNT],
+    ) -> Option<usize> {
+        let mut clamped_count = 0usize;
+        for i in 0..MCU_DOF_COUNT {
+            let cmd = requested[i];
+            if !cmd.torque_nm.is_finite()
+                || !cmd.velocity_radps.is_finite()
+                || !cmd.position_rad.is_finite()
+            {
+                return None;
+            }
+            let lim = self.joint_limits[i];
+            if cmd.torque_nm == 0.0
+                && cmd.velocity_radps == 0.0
+                && cmd.position_rad == 0.0
+                && lim.min_position_rad() <= 0.0
+                && lim.max_position_rad() >= 0.0
+            {
+                out[i] = ClampedJointCommand {
+                    joint_index: i as u8,
+                    torque_nm: 0.0,
+                    velocity_radps: 0.0,
+                    position_rad: 0.0,
+                    was_clamped: false,
+                    stage: WatchdogStage::Nominal,
+                };
+                continue;
+            }
+            let t = cmd
+                .torque_nm
+                .clamp(-lim.max_torque_nm(), lim.max_torque_nm());
+            let v = cmd
+                .velocity_radps
+                .clamp(-lim.max_velocity_radps(), lim.max_velocity_radps());
+            let p = cmd
+                .position_rad
+                .clamp(lim.min_position_rad(), lim.max_position_rad());
+            let was_clamped =
+                t != cmd.torque_nm || v != cmd.velocity_radps || p != cmd.position_rad;
+            if was_clamped {
+                clamped_count += 1;
+            }
+            out[i] = ClampedJointCommand {
+                joint_index: i as u8,
+                torque_nm: t,
+                velocity_radps: v,
+                position_rad: p,
+                was_clamped,
+                stage: WatchdogStage::Nominal,
+            };
+        }
+        Some(clamped_count)
     }
 
     /// Simula conexão ou queda abrupta do barramento CAN FD / MCU (`CG-7`, `AAE-5`).
@@ -783,6 +898,8 @@ impl LoopbackMcuTransport {
 
     /// Dispara o E-stop físico no MCU (abre o contator e força `DeEnergized`).
     pub fn trip_hardware_estop(&self) {
+        self.fast_path_permitted.store(false, Ordering::Release);
+        self.fast_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.state.lock() {
             guard.mcu.on_hardware_estop_trip();
             drain_mcu_audit_ring(&mut guard.mcu);
@@ -792,6 +909,8 @@ impl LoopbackMcuTransport {
 
     /// Rearma o E-stop físico via chave física externa de operador.
     pub fn physical_key_reset_estop(&self) {
+        self.fast_path_permitted.store(false, Ordering::Release);
+        self.fast_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.state.lock() {
             guard.mcu.physical_key_reset_estop();
             drain_mcu_audit_ring(&mut guard.mcu);
@@ -804,6 +923,8 @@ impl LoopbackMcuTransport {
 
     /// Avança manualmente o temporizador de hardware `TIM2` do MCU em `ticks_ms` ms.
     pub fn advance_hardware_timer_ms(&self, ticks_ms: u64) -> WatchdogStage {
+        self.fast_path_permitted.store(false, Ordering::Release);
+        self.fast_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.state.lock() {
             let stage = guard.mcu.advance_hardware_timer_ms(ticks_ms);
             drain_mcu_audit_ring(&mut guard.mcu);
@@ -888,7 +1009,12 @@ impl McuTransport for LoopbackMcuTransport {
 
     fn clamp_activations(&self) -> Result<u64, McuTransportError> {
         self.check_link()?;
-        self.lock_state().map(|guard| guard.mcu.clamp_activations())
+        self.lock_state().map(|guard| {
+            guard
+                .mcu
+                .clamp_activations()
+                .saturating_add(self.fast_clamp_activations.load(Ordering::Acquire))
+        })
     }
 
     fn mcu_verifying_key(&self) -> Result<VerifyingKey, McuTransportError> {
@@ -932,6 +1058,8 @@ impl McuTransport for LoopbackMcuTransport {
         now_ns: i64,
     ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         self.check_link()?;
+        self.fast_path_permitted.store(false, Ordering::Release);
+        self.fast_epoch.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.lock_state()?;
         self.sync_clock_locked(&mut guard, now_ns);
         let mut established = guard
@@ -939,10 +1067,12 @@ impl McuTransport for LoopbackMcuTransport {
             .establish_authenticated_session(frame, client_eph_pk)
             .map_err(McuTransportError::McuRejected)?;
         drain_mcu_audit_ring(&mut guard.mcu);
-        self.sync_fast_cache_from_state(&guard);
+        self.reset_fast_nonce_window();
         if let Ok(mut slot) = self.fast_session.write() {
             *slot = guard.mcu.fast_session_snapshot().map(Arc::new);
         }
+        self.fast_epoch.fetch_add(1, Ordering::AcqRel);
+        self.sync_fast_cache_from_state(&guard);
         if self.corrupt_receipt_signature.load(Ordering::Acquire) {
             established.receipt.mcu_signature[0] ^= 0xFF;
         }
@@ -967,61 +1097,91 @@ impl McuTransport for LoopbackMcuTransport {
         McuTransportError,
     > {
         self.check_link()?;
-        // Fase 1 (totalmente paralela sem adquirir `self.state`): executa verificação
-        // ADR-001 (33 juntas + SHA-256) e HMAC-SHA256 de requisição sobre snapshot
-        // somente-leitura da sessão e `SafetyLayer` imutável, eliminando convoying de RwLock.
-        let precomputed = if self.fast_path_permitted.load(Ordering::Acquire)
+        let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
+
+        // Caminho rápido 100% lock-free sob `WatchdogStage::Nominal` e sem avanço de relógio:
+        // valida ADR-001 (33 juntas + SHA-256), autentica MAC de requisição, aplica clamps
+        // nominais, valida anti-replay atômico de 1024 slots e revalida `fast_epoch` (seqlock)
+        // antes de assinar o recibo — eliminando contenção de `Mutex` em 16 threads (AAE-6).
+        if self.fast_path_permitted.load(Ordering::Acquire)
             && elapsed_since_heartbeat_ms(now_ns, self.last_now_ns.load(Ordering::Acquire)) == 0
         {
+            let epoch_before = self.fast_epoch.load(Ordering::Acquire);
             let uptime_ms = self.uptime_ms_cached.load(Ordering::Acquire);
-            let snap_opt = self
-                .fast_session
-                .read()
-                .ok()
-                .and_then(|slot| slot.as_ref().map(Arc::clone));
-            snap_opt.and_then(|snap| {
-                if snap.session_id() != session_id || uptime_ms >= snap.expires_at_ms() {
-                    return None;
+            if let Ok(slot_guard) = self.fast_session.read() {
+                if let Some(snap) = slot_guard.as_ref() {
+                    if snap.session_id() == session_id && uptime_ms < snap.expires_at_ms() {
+                        if let Some(token) = snap.precompute_fast_cycle(
+                            &self.safety_layer,
+                            dual_channel.brake_state,
+                            &dual_channel.torque_samples,
+                            dual_channel.sample_now_us,
+                            session_id,
+                            sequence,
+                            intent_digest,
+                            request_mac,
+                            requested,
+                        ) {
+                            if let Some(clamped_joints_count) =
+                                self.try_clamp_nominal_lockfree(requested, &mut clamped_out)
+                            {
+                                if self.fast_path_permitted.load(Ordering::Acquire)
+                                    && self.fast_epoch.load(Ordering::Acquire) == epoch_before
+                                    && elapsed_since_heartbeat_ms(
+                                        now_ns,
+                                        self.last_now_ns.load(Ordering::Acquire),
+                                    ) == 0
+                                {
+                                    if !self.fast_nonce_check_and_record(sequence) {
+                                        return Err(McuTransportError::McuRejected(
+                                            McuCommandError::InvalidProceedToken,
+                                        ));
+                                    }
+                                    let cycle_seq =
+                                        self.fast_cycle_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                    if clamped_joints_count > 0 {
+                                        self.fast_clamp_activations.fetch_add(
+                                            clamped_joints_count as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    let mut receipt = EtherCatMailboxReceipt {
+                                        cycle_seq,
+                                        mcu_uptime_ms: uptime_ms,
+                                        intent_digest,
+                                        stage: WatchdogStage::Nominal,
+                                        estop_tripped: false,
+                                        contactor_energized: true,
+                                        clamped_joints_count: clamped_joints_count
+                                            .min(u8::MAX as usize)
+                                            as u8,
+                                        actuation_permitted: true,
+                                        mcu_signature: [0u8; 64],
+                                    };
+                                    snap.sign_receipt_in_place(&mut receipt);
+                                    if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+                                        receipt.mcu_signature[0] ^= 0xFF;
+                                    }
+                                    let outcome = CycleOutcome {
+                                        cycle_seq,
+                                        mcu_uptime_ms: uptime_ms,
+                                        stage: WatchdogStage::Nominal,
+                                        contactor_energized: true,
+                                        clamped_joints_count,
+                                        actuation_permitted: true,
+                                        receipt,
+                                    };
+                                    return Ok(Some((
+                                        outcome,
+                                        clamped_out,
+                                        token.into_admit_receipt(),
+                                    )));
+                                }
+                            }
+                        }
+                    }
                 }
-                snap.precompute_fast_cycle(
-                    &self.safety_layer,
-                    dual_channel.brake_state,
-                    &dual_channel.torque_samples,
-                    dual_channel.sample_now_us,
-                    session_id,
-                    sequence,
-                    intent_digest,
-                    request_mac,
-                    requested,
-                )
-            })
-        } else {
-            None
-        };
-
-        let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-        if let Some(token) = precomputed {
-            // Fase 2 (seção crítica exclusiva < 0.5 us sob Mutex): revalida E-stop, watchdog,
-            // sessão, SlidingNonceWindow e aplica clamps 33 DOF.
-            let (mut outcome, admit_receipt, signer) = {
-                let mut guard = self.lock_state()?;
-                self.sync_clock_locked(&mut guard, now_ns);
-                let committed = guard
-                    .mcu
-                    .commit_precomputed_fast_cycle(token, requested, &mut clamped_out)
-                    .map_err(|err| {
-                        self.sync_fast_cache_from_state(&guard);
-                        McuTransportError::McuRejected(err)
-                    })?;
-                drain_mcu_audit_ring(&mut guard.mcu);
-                committed
-            };
-            // Fase 3 (fora do lock exclusivo): assina recibo HMAC-SHA256 pré-chaveado.
-            signer.sign_in_place(&mut outcome.receipt);
-            if self.corrupt_receipt_signature.load(Ordering::Acquire) {
-                outcome.receipt.mcu_signature[0] ^= 0xFF;
             }
-            return Ok(Some((outcome, clamped_out, admit_receipt)));
         }
 
         // Caminho completo fail-closed (qualquer avanço de relógio ou anomalia ADR-001/sessão).
@@ -1583,6 +1743,70 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
 
         let dual_channel = self.resolve_dual_channel_input(now_ns);
 
+        // Caminho rápido sem `Arc::clone`/`Arc::drop`: mantém apenas guarda de leitura
+        // compartilhada da sessão ativa quando válida e verifica o recibo imediatamente.
+        if let Ok(session_guard) = self.session.read() {
+            if let Some(active) = session_guard.as_ref() {
+                if !active.is_expired_at(now_ns) {
+                    let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    let req_mac =
+                        active
+                            .mac_state
+                            .compute_request_mac(seq, &intent_digest, &requested);
+                    if let Ok(Some((outcome, clamped_joints, admit_receipt))) =
+                        self.transport.execute_fast_actuation_cycle(
+                            active.session_id,
+                            seq,
+                            intent_digest,
+                            &req_mac,
+                            &requested,
+                            &dual_channel,
+                            now_ns,
+                        )
+                    {
+                        verify_mcu_session_receipt(
+                            &outcome.receipt,
+                            &active.mac_state,
+                            &intent_digest,
+                        )?;
+                        drop(session_guard);
+                        if outcome.stage == WatchdogStage::DeEnergized
+                            || !outcome.contactor_energized
+                            || outcome.receipt.estop_tripped
+                            || !outcome.actuation_permitted
+                        {
+                            return Err((
+                                BlockedCode::BlockedSafetyViolation,
+                                "MCU bloqueou atuação (WatchdogStage::DeEnergized ou contator desenergizado)"
+                                    .into(),
+                            ));
+                        }
+                        let clamped_joint = clamped_joints[joint_idx];
+                        let clamped = clamped_joint.torque_nm != proposal.requested_torque_nm
+                            || clamped_joint.velocity_radps != proposal.requested_velocity_radps
+                            || clamped_joint.position_rad != proposal.requested_position_rad;
+                        return Ok(SafeActuatorCommand {
+                            actuator_id: proposal.actuator_id.clone(),
+                            joint_index: proposal.joint_index,
+                            proposal_hash: proposal.proposal_hash,
+                            nonce: proposal.nonce,
+                            context_id: proposal.context_id,
+                            requested_torque_nm: proposal.requested_torque_nm,
+                            applied_torque_nm: clamped_joint.torque_nm,
+                            requested_velocity_radps: proposal.requested_velocity_radps,
+                            applied_velocity_radps: clamped_joint.velocity_radps,
+                            requested_position_rad: proposal.requested_position_rad,
+                            applied_position_rad: clamped_joint.position_rad,
+                            clamped,
+                            watchdog_stage: outcome.stage,
+                            dual_channel_receipt_hash: Some(admit_receipt.receipt_hash),
+                            payload: proposal.payload.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
         // Sem `dispatch_lock` global: threads executam HMAC-SHA256 de requisição e
         // verificação de recibo em paralelo; a janela deslizante de nonces na MCU
         // garante anti-replay mesmo sob chegada fora de ordem concorrente (AAE-6).
@@ -1915,45 +2139,6 @@ fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String
     Ok(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
 }
 
-#[inline]
-fn pack_rt_nonce_entry(entry: &DurableNonceEntry) -> [u8; RT_FRAME_PAYLOAD_BYTES] {
-    let mut buf = [0u8; RT_FRAME_PAYLOAD_BYTES];
-    buf[0] = entry.state as u8;
-    buf[1] = entry.reversibility as u8;
-    buf[8..40].copy_from_slice(&entry.nonce.0);
-    buf[40..72].copy_from_slice(&entry.proposal_hash.0);
-    buf[72..104].copy_from_slice(&entry.state_hash.0);
-    buf[104..136].copy_from_slice(&entry.context_id.0);
-    buf[136..144].copy_from_slice(&entry.consumed_at_ns.to_le_bytes());
-    buf
-}
-
-#[inline]
-fn unpack_rt_nonce_entry(buf: &[u8; RT_FRAME_PAYLOAD_BYTES]) -> Result<DurableNonceEntry, String> {
-    let state = NonceRecordState::from_u8(buf[0])
-        .ok_or_else(|| format!("estado inválido ({}) em quadro RtFrameShm", buf[0]))?;
-    let reversibility = EffectReversibility::from_u8(buf[1])
-        .ok_or_else(|| format!("reversibilidade inválida ({}) em quadro RtFrameShm", buf[1]))?;
-    let mut nonce = [0u8; 32];
-    let mut proposal_hash = [0u8; 32];
-    let mut state_hash = [0u8; 32];
-    let mut context_id = [0u8; 32];
-    nonce.copy_from_slice(&buf[8..40]);
-    proposal_hash.copy_from_slice(&buf[40..72]);
-    state_hash.copy_from_slice(&buf[72..104]);
-    context_id.copy_from_slice(&buf[104..136]);
-    let consumed_at_ns = i64::from_le_bytes(buf[136..144].try_into().unwrap());
-    Ok(DurableNonceEntry {
-        nonce: Digest32(nonce),
-        proposal_hash: Digest32(proposal_hash),
-        state_hash: Digest32(state_hash),
-        context_id: Digest32(context_id),
-        consumed_at_ns,
-        state,
-        reversibility,
-    })
-}
-
 fn encode_journal_entry(sequence: u64, entry: &DurableNonceEntry) -> [u8; JOURNAL_ENTRY_BYTES] {
     let mut buf = [0u8; JOURNAL_ENTRY_BYTES];
     buf[0..4].copy_from_slice(JOURNAL_ENTRY_MAGIC);
@@ -2115,12 +2300,8 @@ impl BuildHasher for NonceBuildHasher {
 }
 
 struct MmapJournalInner {
-    capacity_entries: u64,
-    next_sequence: u64,
+    scanned_sequence: u64,
     entries: HashMap<[u8; 32], DurableNonceEntry, NonceBuildHasher>,
-    write_buf: Vec<u8>,
-    drain_buf: Vec<RtFrameRecord>,
-    decoded_entries: Vec<DurableNonceEntry>,
 }
 
 /// Política explícita de durabilidade em disco do [`MmapNonceJournal`].
@@ -2150,10 +2331,11 @@ pub enum JournalDurabilityPolicy {
 pub struct MmapNonceJournal {
     path: PathBuf,
     durability_policy: JournalDurabilityPolicy,
+    capacity_entries: AtomicU64,
+    next_sequence: AtomicU64,
+    expand_lock: Mutex<()>,
     inner: Mutex<MmapJournalInner>,
     sink: Box<dyn JournalSink>,
-    ring: RtFrameShm,
-    leader_active: AtomicBool,
     last_error: RwLock<Option<String>>,
     healthy: AtomicBool,
     telemetry: Arc<JournalSinkTelemetry>,
@@ -2384,6 +2566,13 @@ impl MmapNonceJournal {
         };
 
         let header = encode_journal_header(capacity_entries);
+        let shm_path = rt_frame_shm_path_for_journal(&path);
+        let ring = Arc::new(RtFrameShm::open_or_init(&shm_path).map_err(|e| {
+            format!(
+                "falha ao inicializar ring-buffer RtFrameShm em {}: {e}",
+                shm_path.display()
+            )
+        })?);
         let sink = ShmDiskCheckpointSink::start(
             file,
             &path,
@@ -2391,30 +2580,20 @@ impl MmapNonceJournal {
             &header,
             &sink_config,
             Arc::clone(&telemetry),
+            ring,
         )?;
-
-        let shm_path = rt_frame_shm_path_for_journal(&path);
-        let ring = RtFrameShm::open_or_init(&shm_path).map_err(|e| {
-            format!(
-                "falha ao inicializar ring-buffer RtFrameShm em {}: {e}",
-                shm_path.display()
-            )
-        })?;
 
         Ok(Self {
             path,
             durability_policy,
+            capacity_entries: AtomicU64::new(capacity_entries),
+            next_sequence: AtomicU64::new(next_sequence),
+            expand_lock: Mutex::new(()),
             inner: Mutex::new(MmapJournalInner {
-                capacity_entries,
-                next_sequence,
+                scanned_sequence: next_sequence,
                 entries,
-                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 128),
-                drain_buf: Vec::with_capacity(128),
-                decoded_entries: Vec::with_capacity(128),
             }),
             sink: Box::new(sink),
-            ring,
-            leader_active: AtomicBool::new(false),
             last_error: RwLock::new(None),
             healthy: AtomicBool::new(true),
             telemetry,
@@ -2462,153 +2641,28 @@ impl MmapNonceJournal {
         self.last_error.read().ok().and_then(|g| g.clone())
     }
 
-    fn write_batch_guard(
-        &self,
-        guard: &mut MmapJournalInner,
-        force_sync: bool,
-    ) -> Result<(), String> {
-        let batch_len = guard.drain_buf.len();
-        if batch_len == 0 && !force_sync {
+    #[cold]
+    fn ensure_capacity_for(&self, needed_end: u64) -> Result<(), String> {
+        let _expand_guard = self.expand_lock.lock().map_err(|_| {
+            self.record_error("lock de expansão do journal mmap envenenado");
+            "lock de expansão do journal mmap envenenado".to_owned()
+        })?;
+        let current_cap = self.capacity_entries.load(Ordering::Acquire);
+        if needed_end <= current_cap {
             return Ok(());
         }
-
-        guard.decoded_entries.clear();
-        if batch_len > 0 {
-            let needed_end = guard.next_sequence.saturating_add(batch_len as u64);
-            if needed_end > guard.capacity_entries {
-                let mut new_cap = guard.capacity_entries;
-                while new_cap < needed_end {
-                    new_cap = new_cap.saturating_add(16_384);
-                }
-                let header = encode_journal_header(new_cap);
-                self.sink
-                    .expand_capacity(new_cap, &header)
-                    .inspect_err(|msg| {
-                        self.record_error(msg);
-                    })?;
-                guard.capacity_entries = new_cap;
-            }
-
-            let start_seq = guard.next_sequence;
-            guard.write_buf.clear();
-            guard.write_buf.reserve(batch_len * JOURNAL_ENTRY_BYTES);
-            for idx in 0..batch_len {
-                let entry = unpack_rt_nonce_entry(&guard.drain_buf[idx].payload).map_err(|e| {
-                    let msg = format!("quadro corrompido no ring-buffer RtFrameShm: {e}");
-                    self.record_error(&msg);
-                    msg
-                })?;
-                let seq = start_seq + (idx as u64);
-                let encoded = encode_journal_entry(seq, &entry);
-                guard.write_buf.extend_from_slice(&encoded);
-                guard.decoded_entries.push(entry);
-            }
-            let requires_sync = force_sync
-                || guard
-                    .drain_buf
-                    .iter()
-                    .any(|item| item.kind == RtFrameKind::NonceReserveSync);
-            self.sink
-                .write_rt_batch(start_seq, &guard.write_buf, batch_len, requires_sync)
-                .inspect_err(|msg| {
-                    self.record_error(msg);
-                })?;
+        let mut new_cap = current_cap;
+        while new_cap < needed_end {
+            new_cap = new_cap.saturating_add(16_384);
         }
-
-        let has_reserve_sync = guard
-            .drain_buf
-            .iter()
-            .any(|item| item.kind == RtFrameKind::NonceReserveSync);
-        let needs_sync_here = force_sync
-            || (self.durability_policy == JournalDurabilityPolicy::StrictSyncPerBatch
-                && has_reserve_sync);
-        if needs_sync_here {
-            self.sink.flush_disk_checkpoint().inspect_err(|msg| {
+        let header = encode_journal_header(new_cap);
+        self.sink
+            .expand_capacity(new_cap, &header)
+            .inspect_err(|msg| {
                 self.record_error(msg);
             })?;
-        }
-
-        let decoded_len = guard.decoded_entries.len();
-        if decoded_len > 0 {
-            guard.next_sequence = guard.next_sequence.saturating_add(decoded_len as u64);
-            for i in 0..decoded_len {
-                let entry = guard.decoded_entries[i];
-                guard.entries.insert(entry.nonce.0, entry);
-            }
-        }
+        self.capacity_entries.store(new_cap, Ordering::Release);
         Ok(())
-    }
-
-    fn run_leader_loop(
-        &self,
-        stop_at_ticket: Option<u64>,
-        force_sync_first: bool,
-    ) -> Result<(), String> {
-        let mut force_sync = force_sync_first;
-        loop {
-            let mut guard = self.inner.lock().map_err(|_| {
-                self.record_error("lock do journal mmap envenenado");
-                self.leader_active.store(false, Ordering::Release);
-                "lock do journal mmap envenenado".to_owned()
-            })?;
-            guard.drain_buf.clear();
-            let last_ticket = self.ring.drain_ready_into(&mut guard.drain_buf, 128);
-            if guard.drain_buf.is_empty() && !force_sync {
-                drop(guard);
-                self.leader_active.store(false, Ordering::Release);
-                // Re-verificação lock-free contra corrida de publicação após liberar a liderança.
-                if stop_at_ticket.is_none()
-                    && self.ring.issued_ticket() > self.ring.completed_ticket()
-                    && self
-                        .leader_active
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    continue;
-                }
-                return Ok(());
-            }
-
-            let res = self.write_batch_guard(&mut guard, force_sync);
-            drop(guard);
-            force_sync = false;
-
-            match res {
-                Ok(()) => {
-                    if last_ticket > self.ring.completed_ticket() {
-                        self.ring.publish_completed(last_ticket);
-                    }
-                    // Se o líder já garantiu a durabilidade do próprio ticket (`stop_at_ticket`),
-                    // libera imediatamente `leader_active` para evitar starvation sob carga contínua
-                    // de 16 threads; threads com tickets posteriores assumem a liderança em seguida.
-                    if let Some(target) = stop_at_ticket {
-                        if self.ring.completed_ticket() >= target {
-                            self.leader_active.store(false, Ordering::Release);
-                            return Ok(());
-                        }
-                    } else if self.ring.issued_ticket() <= last_ticket {
-                        self.leader_active.store(false, Ordering::Release);
-                        if self.ring.issued_ticket() > self.ring.completed_ticket()
-                            && self
-                                .leader_active
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_ok()
-                        {
-                            continue;
-                        }
-                        return Ok(());
-                    }
-                }
-                Err(err) => {
-                    self.record_error(&err);
-                    if last_ticket > self.ring.completed_ticket() {
-                        self.ring.publish_completed(last_ticket);
-                    }
-                    self.leader_active.store(false, Ordering::Release);
-                    return Err(err);
-                }
-            }
-        }
     }
 
     fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
@@ -2620,81 +2674,87 @@ impl MmapNonceJournal {
         self.sink.health_check().inspect_err(|err| {
             self.record_error(err);
         })?;
-        let payload = pack_rt_nonce_entry(entry);
+
+        let seq = self.next_sequence.fetch_add(1, Ordering::AcqRel);
+        if seq >= self.capacity_entries.load(Ordering::Acquire) {
+            self.ensure_capacity_for(seq.saturating_add(1))?;
+        }
+
+        let encoded = encode_journal_entry(seq, entry);
         let kind = if sync_data {
             RtFrameKind::NonceReserveSync
         } else {
             RtFrameKind::NonceCompleteDeferred
         };
-        let my_ticket = self
-            .ring
-            .enqueue_lock_free(kind, &payload)
-            .map_err(|e| format!("falha ao enfileirar entrada no RtFrameShm: {e}"))?;
 
-        if !sync_data {
-            // COMPLETED não requer fdatasync síncrono; permanece no ring-buffer lock-free
-            // para ser drenado no próximo lote síncrono ou em drain_pending/Drop (AAE-6).
+        if self.durability_policy == JournalDurabilityPolicy::RealtimeShmAsyncFlush {
+            // Caminho crítico RT 1 kHz: submissão lock-free direta no ring-buffer SHM
+            // (sem `pwrite`, sem `Mutex`, sem `Condvar`, sem `yield_now()` e sem `HashMap::insert`).
+            self.sink
+                .try_enqueue_rt_frame(seq, &encoded, kind)
+                .inspect_err(|msg| {
+                    self.record_error(msg);
+                })?;
             return Ok(());
         }
 
-        if self
-            .leader_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return self.run_leader_loop(Some(my_ticket), false);
-        }
-
-        let mut spins = 0u32;
-        while self.ring.completed_ticket() < my_ticket {
-            if !self.leader_active.load(Ordering::Acquire)
-                && self.ring.completed_ticket() < my_ticket
-                && self
-                    .leader_active
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                return self.run_leader_loop(Some(my_ticket), false);
-            }
-            spins = spins.saturating_add(1);
-            if spins < 64 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err(self
-                .current_error()
-                .unwrap_or_else(|| "journal mmap indisponível".into()));
+        // Perfil conservador `StrictSyncPerBatch`: escrita síncrona + `fdatasync` por lote.
+        self.sink
+            .write_rt_batch(seq, &encoded, 1, sync_data)
+            .inspect_err(|msg| {
+                self.record_error(msg);
+            })?;
+        if sync_data {
+            self.sink.flush_disk_checkpoint().inspect_err(|msg| {
+                self.record_error(msg);
+            })?;
         }
         Ok(())
     }
+
     fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(self
                 .current_error()
                 .unwrap_or_else(|| "journal mmap indisponível".into()));
         }
-        let target_ticket = self.ring.issued_ticket();
-        loop {
-            if self
-                .leader_active
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return self.run_leader_loop(None, force_sync);
-            }
-            if !force_sync && self.ring.completed_ticket() >= target_ticket {
-                if !self.healthy.load(Ordering::Acquire) {
-                    return Err(self
-                        .current_error()
-                        .unwrap_or_else(|| "journal mmap indisponível".into()));
-                }
-                return Ok(());
-            }
-            std::thread::yield_now();
+        if force_sync || self.sink.pending_checkpoint_entries() > 0 {
+            self.sink.flush_disk_checkpoint().inspect_err(|msg| {
+                self.record_error(msg);
+            })?;
         }
+        Ok(())
+    }
+
+    fn refresh_entries_map_locked(&self, guard: &mut MmapJournalInner) -> Result<(), String> {
+        let target_seq = self.next_sequence.load(Ordering::Acquire);
+        if guard.scanned_sequence >= target_seq {
+            return Ok(());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&self.path)
+            .map_err(|e| {
+                format!(
+                    "falha ao abrir journal mmap {} para reconstrução de índice: {e}",
+                    self.path.display()
+                )
+            })?;
+        let mut slot_buf = [0u8; JOURNAL_ENTRY_BYTES];
+        let mut seq = guard.scanned_sequence;
+        while seq < target_seq {
+            let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
+            read_exact_at(&file, &mut slot_buf, offset)
+                .map_err(|e| format!("falha ao ler entrada {seq} do journal mmap: {e}"))?;
+            if slot_buf.iter().all(|&b| b == 0) {
+                break;
+            }
+            let decoded = decode_journal_entry(seq, &slot_buf)?;
+            guard.entries.insert(decoded.nonce.0, decoded);
+            seq += 1;
+        }
+        guard.scanned_sequence = seq;
+        Ok(())
     }
 }
 
@@ -2746,19 +2806,21 @@ impl DurableNonceJournal for MmapNonceJournal {
 
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
         self.drain_pending(false)?;
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
+        self.refresh_entries_map_locked(&mut guard)?;
         Ok(guard.entries.values().copied().collect())
     }
 
     fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
         self.drain_pending(false)?;
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
+        self.refresh_entries_map_locked(&mut guard)?;
         Ok(guard
             .entries
             .values()
@@ -3445,11 +3507,274 @@ impl Fe64 {
         (t19, t3)
     }
 
-    /// Calcula `self^(p - 2) = self^(2^255 - 21) mod p`.
+    /// Multiplica por escalar `u64` com redução rápida módulo `2^256 - 38` (4 muls).
+    #[inline(always)]
+    fn mul_u64(&self, rhs: u64) -> Self {
+        let b = rhs as u128;
+        let t = (self.0[0] as u128) * b;
+        let r0 = t as u64;
+        let t = (self.0[1] as u128) * b + (t >> 64);
+        let r1 = t as u64;
+        let t = (self.0[2] as u128) * b + (t >> 64);
+        let r2 = t as u64;
+        let t = (self.0[3] as u128) * b + (t >> 64);
+        let r3 = t as u64;
+        let carry = (t >> 64) as u64;
+        Self::add_u64([r0, r1, r2, r3], carry * 38)
+    }
+
+    #[inline(always)]
+    fn lincomb_i64(u: &Self, f: i64, v: &Self, g: i64) -> Self {
+        let ut = if f >= 0 {
+            u.mul_u64(f as u64)
+        } else {
+            u.mul_u64(f.unsigned_abs()).neg()
+        };
+        let vt = if g >= 0 {
+            v.mul_u64(g as u64)
+        } else {
+            v.mul_u64(g.unsigned_abs()).neg()
+        };
+        ut.add(&vt)
+    }
+
+    /// Calcula `self^(p - 2) = self^(2^255 - 21) mod p` em tempo constante (usado na inicialização).
     fn invert(&self) -> Self {
         let (t19, t3) = self.pow22501();
         let t20 = t19.pow2k(5);
         t20.mul(&t3)
+    }
+
+    /// Inversão modular em tempo variável via Binary Extended GCD em lotes de 30 passos
+    /// (Pornin 2020) para verificação Ed25519 sobre entradas públicas (`Z` do ponto esperado).
+    /// Retorna `ZERO` se `self ≡ 0 (mod p)`.
+    fn invert_vartime(&self) -> Self {
+        const P_LIMBS: [u64; 4] = [
+            0xffff_ffff_ffff_ffed,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0x7fff_ffff_ffff_ffff,
+        ];
+        const MASK31: u64 = (1u64 << 31) - 1;
+
+        #[inline(always)]
+        fn bit_len(x: &[u64; 4]) -> u32 {
+            if x[3] != 0 {
+                256 - x[3].leading_zeros()
+            } else if x[2] != 0 {
+                192 - x[2].leading_zeros()
+            } else if x[1] != 0 {
+                128 - x[1].leading_zeros()
+            } else {
+                64 - x[0].leading_zeros()
+            }
+        }
+
+        #[inline(always)]
+        fn top31(x: &[u64; 4], shift: u32) -> u64 {
+            let word = (shift / 64) as usize;
+            let bit = shift % 64;
+            let lo = x[word] >> bit;
+            let hi = if bit == 0 || word + 1 >= 4 {
+                0
+            } else {
+                x[word + 1] << (64 - bit)
+            };
+            lo | hi
+        }
+
+        #[inline(always)]
+        fn lincomb_shr30(a: &[u64; 4], f: i64, b: &[u64; 4], g: i64) -> ([u64; 4], bool) {
+            let fi = f as i128;
+            let gi = g as i128;
+            let mut t = (a[0] as i128) * fi + (b[0] as i128) * gi;
+            let r0 = t as u64;
+            t = (t >> 64) + (a[1] as i128) * fi + (b[1] as i128) * gi;
+            let r1 = t as u64;
+            t = (t >> 64) + (a[2] as i128) * fi + (b[2] as i128) * gi;
+            let r2 = t as u64;
+            t = (t >> 64) + (a[3] as i128) * fi + (b[3] as i128) * gi;
+            let r3 = t as u64;
+            let r4 = (t >> 64) as i64;
+
+            let s0 = (r0 >> 30) | (r1 << 34);
+            let s1 = (r1 >> 30) | (r2 << 34);
+            let s2 = (r2 >> 30) | (r3 << 34);
+            let s3 = (r3 >> 30) | ((r4 as u64) << 34);
+            if r4 < 0 {
+                // Negação em complemento de dois de `[s0, s1, s2, s3]`.
+                let (n0, c0) = (!s0).overflowing_add(1);
+                let (n1, c1) = (!s1).overflowing_add(c0 as u64);
+                let (n2, c2) = (!s2).overflowing_add(c1 as u64);
+                let n3 = (!s3).wrapping_add(c2 as u64);
+                ([n0, n1, n2, n3], true)
+            } else {
+                ([s0, s1, s2, s3], false)
+            }
+        }
+
+        // Reduz `self` canonicamente para `[0, p)`.
+        let canonical = self.to_bytes();
+        let mut a = [
+            u64::from_le_bytes(canonical[0..8].try_into().unwrap()),
+            u64::from_le_bytes(canonical[8..16].try_into().unwrap()),
+            u64::from_le_bytes(canonical[16..24].try_into().unwrap()),
+            u64::from_le_bytes(canonical[24..32].try_into().unwrap()),
+        ];
+        if (a[0] | a[1] | a[2] | a[3]) == 0 {
+            return Self::ZERO;
+        }
+        let mut b = P_LIMBS;
+        let mut u = Self::ONE;
+        let mut v = Self::ZERO;
+        let mut total_shift: u32 = 0;
+
+        while (a[1] | a[2] | a[3] | b[1] | b[2] | b[3]) != 0 {
+            let n = bit_len(&a).max(bit_len(&b));
+            let shift = n.saturating_sub(31);
+            let mut ah = top31(&a, shift);
+            let mut bh = top31(&b, shift);
+            let mut al = a[0] & MASK31;
+            let mut bl = b[0] & MASK31;
+
+            let mut f0: i64 = 1;
+            let mut g0: i64 = 0;
+            let mut f1: i64 = 0;
+            let mut g1: i64 = 1;
+
+            for _ in 0..30 {
+                if (al & 1) == 0 {
+                    ah >>= 1;
+                    al >>= 1;
+                    f1 <<= 1;
+                    g1 <<= 1;
+                } else if (bl & 1) == 0 {
+                    bh >>= 1;
+                    bl >>= 1;
+                    f0 <<= 1;
+                    g0 <<= 1;
+                } else if ah >= bh {
+                    ah = (ah - bh) >> 1;
+                    al = al.wrapping_sub(bl) >> 1;
+                    f0 -= f1;
+                    g0 -= g1;
+                    f1 <<= 1;
+                    g1 <<= 1;
+                } else {
+                    bh = (bh - ah) >> 1;
+                    bl = bl.wrapping_sub(al) >> 1;
+                    f1 -= f0;
+                    g1 -= g0;
+                    f0 <<= 1;
+                    g0 <<= 1;
+                }
+            }
+
+            let (a_new, neg_a) = lincomb_shr30(&a, f0, &b, g0);
+            let (b_new, neg_b) = lincomb_shr30(&a, f1, &b, g1);
+            if neg_a {
+                f0 = -f0;
+                g0 = -g0;
+            }
+            if neg_b {
+                f1 = -f1;
+                g1 = -g1;
+            }
+            let u_new = Self::lincomb_i64(&u, f0, &v, g0);
+            let v_new = Self::lincomb_i64(&u, f1, &v, g1);
+
+            a = a_new;
+            b = b_new;
+            u = u_new;
+            v = v_new;
+            total_shift += 30;
+
+            if (a[0] | a[1] | a[2] | a[3]) == 0 || (b[0] | b[1] | b[2] | b[3]) == 0 {
+                break;
+            }
+        }
+
+        // Fase final exata em 64 bits (`a < 2^64`, `b < 2^64`).
+        let mut a64 = a[0];
+        let mut b64 = b[0];
+        while a64 != 0 && b64 != 0 {
+            if (a64 & 1) == 0 {
+                let tz = a64.trailing_zeros();
+                a64 >>= tz;
+                v = Self::mul_pow2_small(&v, tz);
+                total_shift += tz;
+            } else if (b64 & 1) == 0 {
+                let tz = b64.trailing_zeros();
+                b64 >>= tz;
+                u = Self::mul_pow2_small(&u, tz);
+                total_shift += tz;
+            } else if a64 >= b64 {
+                a64 = (a64 - b64) >> 1;
+                u = u.sub(&v);
+                v = v.add(&v);
+                total_shift += 1;
+            } else {
+                b64 = (b64 - a64) >> 1;
+                v = v.sub(&u);
+                u = u.add(&u);
+                total_shift += 1;
+            }
+        }
+
+        let res = if a64 == 1 { u } else { v };
+        Self::mul_inv2_pow(&res, total_shift)
+    }
+
+    #[inline(always)]
+    fn mul_pow2_small(x: &Self, k: u32) -> Self {
+        if k == 0 {
+            return *x;
+        }
+        if k < 64 {
+            x.mul_u64(1u64 << k)
+        } else {
+            let mut acc = *x;
+            let mut rem = k;
+            while rem >= 63 {
+                acc = acc.mul_u64(1u64 << 63);
+                rem -= 63;
+            }
+            if rem > 0 {
+                acc = acc.mul_u64(1u64 << rem);
+            }
+            acc
+        }
+    }
+
+    /// Multiplica `x` por `2^(-shift) mod p` usando tabela pré-computada de potências de `2^(-1)`.
+    #[inline]
+    fn mul_inv2_pow(x: &Self, mut shift: u32) -> Self {
+        static INV2_POW2K: OnceLock<[Fe64; 11]> = OnceLock::new();
+        let table = INV2_POW2K.get_or_init(|| {
+            // 2^(-1) mod (2^255 - 19) = (p + 1) / 2 = 2^254 - 9.
+            let inv2 = Fe64([
+                0xffff_ffff_ffff_fff7,
+                0xffff_ffff_ffff_ffff,
+                0xffff_ffff_ffff_ffff,
+                0x3fff_ffff_ffff_ffff,
+            ]);
+            let mut arr = [Fe64::ONE; 11];
+            arr[0] = inv2;
+            for i in 1..11 {
+                arr[i] = arr[i - 1].square();
+            }
+            arr
+        });
+        let mut acc = *x;
+        let mut bit = 0usize;
+        while shift != 0 {
+            if (shift & 1) != 0 {
+                acc = acc.mul(&table[bit]);
+            }
+            shift >>= 1;
+            bit += 1;
+        }
+        acc
     }
 
     /// Calcula `self^((p - 5) / 8) = self^(2^252 - 3) mod p`.
@@ -3583,7 +3908,7 @@ impl ExtendedPoint {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn add_niels(&self, rhs: &AffineNielsPoint) -> Self {
         let y_plus_x = self.y.add(&self.x);
         let y_minus_x = self.y.sub(&self.x);
@@ -3603,7 +3928,7 @@ impl ExtendedPoint {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn sub_niels(&self, rhs: &AffineNielsPoint) -> Self {
         let y_plus_x = self.y.add(&self.x);
         let y_minus_x = self.y.sub(&self.x);
@@ -3648,7 +3973,7 @@ impl ExtendedPoint {
 
     #[inline]
     fn compress(&self) -> [u8; 32] {
-        let recip = self.z.invert();
+        let recip = self.z.invert_vartime();
         let x = self.x.mul(&recip);
         let y = self.y.mul(&recip);
         let mut s = y.to_bytes();
@@ -3657,33 +3982,45 @@ impl ExtendedPoint {
     }
 }
 
-/// Tabela pré-computada de dígitos assinados de 8 bits (`-128..=127`, ~393 KB) em
-/// coordenadas afins de Niels (`7M` por adição mista em `Fe64`) com indexação direta
-/// O(1) para verificação estrita Ed25519 sobre entradas públicas.
+/// Tabela pré-computada de dígitos assinados de 10 bits (`-512..=511`, 25 janelas de 10 bits
+/// e 1 janela superior de 6 bits, totalizando no máximo 26 adições mistas por escalar) em
+/// coordenadas afins de Niels (`7M` por adição mista em `Fe64`) com indexação direta O(1)
+/// para verificação estrita Ed25519 sobre entradas públicas.
 struct AffineNielsTable {
-    windows: Vec<[AffineNielsPoint; 128]>,
-    carry_point: AffineNielsPoint,
+    windows: Vec<[AffineNielsPoint; 512]>,
+    top_window: [AffineNielsPoint; 64],
 }
 
 impl AffineNielsTable {
+    const FULL_WINDOWS: usize = 25;
+    const WINDOW_ENTRIES: usize = 512;
+    const TOP_ENTRIES: usize = 64;
+
     fn create(point: &EdwardsPoint) -> Self {
         let start = ExtendedPoint::from_compressed(&point.compress().to_bytes())
             .expect("ponto Ed25519 validado por curve25519-dalek deve descomprimir em Fe64");
-        let mut raw = Vec::with_capacity(32 * 128 + 1);
+        let total = Self::FULL_WINDOWS * Self::WINDOW_ENTRIES + Self::TOP_ENTRIES;
+        let mut raw = Vec::with_capacity(total);
         let mut base = start;
-        for _ in 0..32 {
+        for _ in 0..Self::FULL_WINDOWS {
             let mut cur = base;
             raw.push(cur);
-            for _ in 1..128 {
+            for _ in 1..Self::WINDOW_ENTRIES {
                 cur = cur.add_extended(&base);
                 raw.push(cur);
             }
-            // Avança base por 2^8 = 256 (128 * base + 128 * base).
+            // Avança base por 2^10 = 1024 (512 * base + 512 * base).
             base = cur.add_extended(&cur);
         }
-        raw.push(base);
+        // Janela superior (bits 250..256 + carry, valores 1..=64).
+        let mut cur = base;
+        raw.push(cur);
+        for _ in 1..Self::TOP_ENTRIES {
+            cur = cur.add_extended(&base);
+            raw.push(cur);
+        }
 
-        // Inversão em lote de Montgomery: 1 única inversão de corpo para todos os 4097 pontos.
+        // Inversão em lote de Montgomery: 1 única inversão de corpo para todos os 12.864 pontos.
         let n = raw.len();
         let mut prefix = Vec::with_capacity(n);
         let mut acc = Fe64::ONE;
@@ -3691,7 +4028,7 @@ impl AffineNielsTable {
             acc = acc.mul(&pt.z);
             prefix.push(acc);
         }
-        let mut inv_acc = acc.invert();
+        let mut inv_acc = acc.invert_vartime();
         let d2 = Fe64::edwards_d2();
         let mut niels = vec![AffineNielsPoint::IDENTITY; n];
         for i in (0..n).rev() {
@@ -3707,21 +4044,38 @@ impl AffineNielsTable {
             };
         }
 
-        let mut windows = Vec::with_capacity(32);
-        for w in 0..32 {
-            let mut row = [AffineNielsPoint::IDENTITY; 128];
-            row.copy_from_slice(&niels[w * 128..(w + 1) * 128]);
+        let mut windows = Vec::with_capacity(Self::FULL_WINDOWS);
+        for w in 0..Self::FULL_WINDOWS {
+            let mut row = [AffineNielsPoint::IDENTITY; Self::WINDOW_ENTRIES];
+            row.copy_from_slice(&niels[w * Self::WINDOW_ENTRIES..(w + 1) * Self::WINDOW_ENTRIES]);
             windows.push(row);
         }
+        let mut top_window = [AffineNielsPoint::IDENTITY; Self::TOP_ENTRIES];
+        let top_start = Self::FULL_WINDOWS * Self::WINDOW_ENTRIES;
+        top_window.copy_from_slice(&niels[top_start..top_start + Self::TOP_ENTRIES]);
         Self {
             windows,
-            carry_point: niels[32 * 128],
+            top_window,
         }
     }
 
+    #[inline(always)]
+    fn extract_10bits(bytes: &[u8; 32], bit_pos: usize) -> i32 {
+        let byte_idx = bit_pos >> 3;
+        let bit_off = bit_pos & 7;
+        let b0 = bytes[byte_idx] as u32;
+        let b1 = bytes[byte_idx + 1] as u32;
+        let b2 = if byte_idx + 2 < 32 {
+            bytes[byte_idx + 2] as u32
+        } else {
+            0
+        };
+        (((b0 | (b1 << 8) | (b2 << 16)) >> bit_off) & 0x3FF) as i32
+    }
+
     /// Calcula `s * base_table + k * neg_pk_table` com dois acumuladores independentes
-    /// intercalados para explorar paralelismo em nível de instrução (ILP) e ocultar
-    /// latência de cache L2/L3.
+    /// intercalados (janelas assinadas de 10 bits, 52 adições mistas no máximo) para explorar
+    /// paralelismo em nível de instrução (ILP) e reduzir multiplicações de corpo em ~19%.
     #[inline]
     fn mul_two_scalars(
         base_table: &Self,
@@ -3731,14 +4085,15 @@ impl AffineNielsTable {
     ) -> ExtendedPoint {
         let mut acc_s = ExtendedPoint::IDENTITY;
         let mut acc_k = ExtendedPoint::IDENTITY;
-        let mut carry_s: i16 = 0;
-        let mut carry_k: i16 = 0;
+        let mut carry_s: i32 = 0;
+        let mut carry_k: i32 = 0;
 
-        for w in 0..32 {
-            let vs = (s_bytes[w] as i16) + carry_s;
-            let ds = if vs >= 128 {
+        for w in 0..Self::FULL_WINDOWS {
+            let bit_pos = w * 10;
+            let vs = Self::extract_10bits(s_bytes, bit_pos) + carry_s;
+            let ds = if vs >= 512 {
                 carry_s = 1;
-                vs - 256
+                vs - 1024
             } else {
                 carry_s = 0;
                 vs
@@ -3749,10 +4104,10 @@ impl AffineNielsTable {
                 acc_s = acc_s.sub_niels(&base_table.windows[w][((-ds) - 1) as usize]);
             }
 
-            let vk = (k_bytes[w] as i16) + carry_k;
-            let dk = if vk >= 128 {
+            let vk = Self::extract_10bits(k_bytes, bit_pos) + carry_k;
+            let dk = if vk >= 512 {
                 carry_k = 1;
-                vk - 256
+                vk - 1024
             } else {
                 carry_k = 0;
                 vk
@@ -3764,11 +4119,13 @@ impl AffineNielsTable {
             }
         }
 
-        if carry_s != 0 {
-            acc_s = acc_s.add_niels(&base_table.carry_point);
+        let ds_top = ((s_bytes[31] >> 2) as i32) + carry_s;
+        if ds_top > 0 {
+            acc_s = acc_s.add_niels(&base_table.top_window[(ds_top - 1) as usize]);
         }
-        if carry_k != 0 {
-            acc_k = acc_k.add_niels(&neg_pk_table.carry_point);
+        let dk_top = ((k_bytes[31] >> 2) as i32) + carry_k;
+        if dk_top > 0 {
+            acc_k = acc_k.add_niels(&neg_pk_table.top_window[(dk_top - 1) as usize]);
         }
         acc_s.add_extended(&acc_k)
     }
@@ -4033,6 +4390,24 @@ pub struct ExecutionReceipt {
     pub dual_channel_receipt_hash: Option<[u8; 32]>,
     pub effect_reversibility: EffectReversibility,
     pub actuator_response: Vec<u8>,
+}
+
+/// Telemetria de latência por estágio do pipeline normativo [`AuthorizedActionExecutor::execute`]
+/// (em nanossegundos), usada para auditoria e perfilamento do orçamento `AAE-6` (`<= 100 µs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecuteStageTimingsNs {
+    /// Gate 0: leitura da página SHM do kill switch e verificação de saúde das dependências.
+    pub gate0_kill_switch_and_health_ns: u64,
+    /// Etapa 1: `SafetyPlaneClient::enforce` (MCU dual-channel + HMAC + clamps 33 DOF).
+    pub stage1_safety_plane_ns: u64,
+    /// Etapa 2: validação criptográfica Ed25519 do token e vínculo com `state_hash`.
+    pub stage2_ed25519_verify_ns: u64,
+    /// Etapa 3: consumo atômico do nonce em memória + reserva `UNCERTAIN` no journal SHM.
+    pub stage3_nonce_and_journal_reserve_ns: u64,
+    /// Etapa 4: despacho para o atuador + marcação `COMPLETED` no journal SHM.
+    pub stage4_dispatch_and_journal_complete_ns: u64,
+    /// Latência total medida de ponta a ponta em nanossegundos.
+    pub total_ns: u64,
 }
 
 /// Decisão determinística do `AuthorizedActionExecutor`.
@@ -5395,6 +5770,39 @@ impl<
         observed_state_hash: Digest32,
         now_ns: i64,
     ) -> ExecutionDecision {
+        self.execute_inner(proposal, token, observed_state_hash, now_ns, None)
+    }
+
+    /// Executa o mesmo pipeline normativo de [`Self::execute`] coletando a decomposição de
+    /// latência por estágio em nanossegundos ([`ExecuteStageTimingsNs`]) para auditoria `AAE-6`.
+    pub fn execute_with_stage_profile(
+        &self,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
+    ) -> (ExecutionDecision, ExecuteStageTimingsNs) {
+        let mut timings = ExecuteStageTimingsNs::default();
+        let decision = self.execute_inner(
+            proposal,
+            token,
+            observed_state_hash,
+            now_ns,
+            Some(&mut timings),
+        );
+        (decision, timings)
+    }
+
+    #[inline]
+    fn execute_inner(
+        &self,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
+        mut timings: Option<&mut ExecuteStageTimingsNs>,
+    ) -> ExecutionDecision {
+        let t_start = timings.as_ref().map(|_| std::time::Instant::now());
         // Gate 0: Fail-closed kill switch (espelho cross-process 64B O(1) + atômico local
         // com guarda monotônica de epoch em memória) e watchdog de dependências críticas (AAE-5).
         let shm_ks = match self.kill_switch_shm.read_state() {
@@ -5458,6 +5866,13 @@ impl<
         if let Err((code, reason)) = self.safety_plane.health_check() {
             return ExecutionDecision::Blocked { code, reason };
         }
+        let t_after_gate0 = if let (Some(t), Some(start)) = (timings.as_deref_mut(), t_start) {
+            let now = std::time::Instant::now();
+            t.gate0_kill_switch_and_health_ns = now.duration_since(start).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 1: SafetyPlane (MCU) executada OBRIGATORIAMENTE antes da validação de token e nonce (AAE-4, CG-7).
         let safe_command = match self.safety_plane.enforce(proposal, now_ns) {
@@ -5474,6 +5889,14 @@ impl<
                 reason: "WatchdogStage::DeEnergized bloqueia atuação".into(),
             };
         }
+        let t_after_stage1 = if let (Some(t), Some(prev)) = (timings.as_deref_mut(), t_after_gate0)
+        {
+            let now = std::time::Instant::now();
+            t.stage1_safety_plane_ns = now.duration_since(prev).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 2: Validação criptográfica Ed25519 do token e vínculo com state_hash (AAE-1).
         if !ct_eq_32(&token.proposal_hash.0, &proposal.proposal_hash.0)
@@ -5525,6 +5948,14 @@ impl<
 
         // Tupla (proposal_hash, state_hash, nonce, context_id) já verificada em tempo constante.
         let binding = token_binding;
+        let t_after_stage2 = if let (Some(t), Some(prev)) = (timings.as_deref_mut(), t_after_stage1)
+        {
+            let now = std::time::Instant::now();
+            t.stage2_ed25519_verify_ns = now.duration_since(prev).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 3: Consumo atômico de nonce em memória + reserva síncrona UNCERTAIN no journal mmap (AAE-2, AAE-3).
         let shard_idx = (proposal.nonce.0[0] as usize) & (NONCE_SHARDS - 1);
@@ -5563,6 +5994,14 @@ impl<
                 reason: format!("falha ao sincronizar reserva UNCERTAIN no journal mmap: {err}"),
             };
         }
+        let t_after_stage3 = if let (Some(t), Some(prev)) = (timings.as_deref_mut(), t_after_stage2)
+        {
+            let now = std::time::Instant::now();
+            t.stage3_nonce_and_journal_reserve_ns = now.duration_since(prev).as_nanos() as u64;
+            Some(now)
+        } else {
+            None
+        };
 
         // Etapa 4: Despacho do comando já limitado pela SafetyPlane (MCU).
         match self.dispatcher.dispatch(&safe_command) {
@@ -5575,6 +6014,12 @@ impl<
                             "falha ao registrar conclusão COMPLETED no journal mmap: {err}"
                         ),
                     };
+                }
+                if let (Some(t), Some(prev), Some(start)) = (timings, t_after_stage3, t_start) {
+                    let now = std::time::Instant::now();
+                    t.stage4_dispatch_and_journal_complete_ns =
+                        now.duration_since(prev).as_nanos() as u64;
+                    t.total_ns = now.duration_since(start).as_nanos() as u64;
                 }
                 ExecutionDecision::Approved(ExecutionReceipt {
                     binding,
@@ -6653,6 +7098,153 @@ mod tests {
             "global_kill_switch_state() deve retornar Err quando leitura SHM falha"
         );
 
+        cleanup_aae_files(&db_path);
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn fe64_invert_vartime_matches_fermat_across_edge_and_random_inputs() {
+        let edge_cases = [
+            Fe64::ZERO,
+            Fe64::ONE,
+            Fe64::from_u64(2),
+            Fe64::from_u64(3),
+            Fe64::from_u64(19),
+            Fe64::from_u64(u64::MAX),
+            Fe64([0, 1, 0, 0]),
+            Fe64([0, 0, 1, 0]),
+            Fe64([0, 0, 0, 1]),
+            Fe64([
+                0xffff_ffff_ffff_ffec,
+                0xffff_ffff_ffff_ffff,
+                0xffff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+            ]), // p - 1
+            Fe64([
+                0xffff_ffff_ffff_ffeb,
+                0xffff_ffff_ffff_ffff,
+                0xffff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+            ]), // p - 2
+            Fe64::edwards_d(),
+            Fe64::sqrt_m1(),
+        ];
+        for x in edge_cases {
+            assert_eq!(
+                x.invert_vartime().to_bytes(),
+                x.invert().to_bytes(),
+                "invert_vartime divergiu de Fermat em caso de borda"
+            );
+        }
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2_000 {
+            let x = Fe64([
+                next_u64(),
+                next_u64(),
+                next_u64(),
+                next_u64() & !(1u64 << 63),
+            ]);
+            let fast = x.invert_vartime();
+            let fermat = x.invert();
+            assert_eq!(
+                fast.to_bytes(),
+                fermat.to_bytes(),
+                "invert_vartime divergiu de Fermat em entrada pseudoaleatória"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn execute_with_stage_profile_reports_stage_breakdown() {
+        let dir = std::env::temp_dir();
+        let db_path = dir.join(format!(
+            "arkhe-aae6-stage-profile-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let key = SigningKey::from_bytes(&[0x55; 32]);
+        let store = Ed25519AuthorizationStore::from_signing_key(&key);
+        let mcu = McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+        let executor =
+            AuthorizedActionExecutor::open_halted(&db_path, mcu, store, CountingDispatcher::new())
+                .unwrap();
+        let operator = AuthenticatedOperator::from_verified_boundary("op-bench").unwrap();
+        executor
+            .disengage_kill_switch(&operator, "perfilamento de estágios AAE-6", 1_000)
+            .unwrap();
+
+        let state_hash = Digest32([0x42; 32]);
+        let make_op = |i: u64| {
+            let nonce = Digest32::blake3(b"STAGE-NONCE\0", &i.to_le_bytes());
+            let proposal = ActionProposal {
+                actuator_id: "joint_0".to_owned(),
+                joint_index: 0,
+                proposal_hash: Digest32::blake3(b"STAGE-PROP\0", &i.to_le_bytes()),
+                nonce,
+                context_id: Digest32([0x11; 32]),
+                requested_torque_nm: 45.0,
+                requested_velocity_radps: 1.0,
+                requested_position_rad: 0.1,
+                payload: vec![1, 2, 3, 4],
+            };
+            let token = sign_authorization_token(
+                &key,
+                proposal.proposal_hash,
+                state_hash,
+                proposal.nonce,
+                proposal.context_id,
+                i64::MAX,
+            );
+            (proposal, token)
+        };
+
+        // Aquecimento
+        let (wp, wt) = make_op(0);
+        assert!(executor.execute(&wp, &wt, state_hash, 2_000).is_approved());
+
+        let ops = 500u64;
+        let mut g0 = Vec::with_capacity(ops as usize);
+        let mut s1 = Vec::with_capacity(ops as usize);
+        let mut s2 = Vec::with_capacity(ops as usize);
+        let mut s3 = Vec::with_capacity(ops as usize);
+        let mut s4 = Vec::with_capacity(ops as usize);
+        let mut tot = Vec::with_capacity(ops as usize);
+
+        for i in 1..=ops {
+            let (p, t) = make_op(i);
+            let (dec, timings) = executor.execute_with_stage_profile(&p, &t, state_hash, 2_000);
+            assert!(dec.is_approved(), "falha na execução nominal: {dec:?}");
+            g0.push(timings.gate0_kill_switch_and_health_ns);
+            s1.push(timings.stage1_safety_plane_ns);
+            s2.push(timings.stage2_ed25519_verify_ns);
+            s3.push(timings.stage3_nonce_and_journal_reserve_ns);
+            s4.push(timings.stage4_dispatch_and_journal_complete_ns);
+            tot.push(timings.total_ns);
+        }
+        for v in [&mut g0, &mut s1, &mut s2, &mut s3, &mut s4, &mut tot] {
+            v.sort_unstable();
+        }
+        let p50 = |v: &[u64]| v[v.len() / 2] as f64 / 1_000.0;
+        let p99 = |v: &[u64]| v[(v.len() * 99) / 100] as f64 / 1_000.0;
+        println!(
+            "=== Stage Profile ({ops} ops) ===\n  Gate0(KS+health): p50={:.2}us p99={:.2}us\n  Stage1(MCU):      p50={:.2}us p99={:.2}us\n  Stage2(Ed25519):  p50={:.2}us p99={:.2}us\n  Stage3(Reserve):  p50={:.2}us p99={:.2}us\n  Stage4(Dispatch): p50={:.2}us p99={:.2}us\n  TOTAL:            p50={:.2}us p99={:.2}us",
+            p50(&g0), p99(&g0),
+            p50(&s1), p99(&s1),
+            p50(&s2), p99(&s2),
+            p50(&s3), p99(&s3),
+            p50(&s4), p99(&s4),
+            p50(&tot), p99(&tot),
+        );
+        assert!(p50(&tot) > 0.0);
+
+        executor.shutdown().unwrap();
+        drop(executor);
         cleanup_aae_files(&db_path);
     }
 }

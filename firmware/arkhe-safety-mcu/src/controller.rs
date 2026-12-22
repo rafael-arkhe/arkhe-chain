@@ -165,18 +165,39 @@ pub fn compute_mcu_session_request_mac(
     header[39..71].copy_from_slice(intent_digest);
     mac.update(&header);
 
-    let mut joints_buf = [0u8; DOF_COUNT * 25];
-    for (idx, joint) in requested_joints.iter().enumerate() {
-        let base = idx * 25;
-        joints_buf[base] = joint.joint_index;
-        joints_buf[base + 1..base + 9].copy_from_slice(&joint.torque_nm.to_bits().to_le_bytes());
-        joints_buf[base + 9..base + 17]
-            .copy_from_slice(&joint.velocity_radps.to_bits().to_le_bytes());
-        joints_buf[base + 17..base + 25]
-            .copy_from_slice(&joint.position_rad.to_bits().to_le_bytes());
-    }
-    mac.update(&joints_buf);
+    let mut joints_buf = [0u8; 1 + DOF_COUNT * 26];
+    let len = encode_sparse_joints_canonical(requested_joints, &mut joints_buf);
+    mac.update(&joints_buf[..len]);
     mac.finalize().into_bytes().into()
+}
+
+/// Codifica de forma canônica, compacta e 100% injetiva todas as 33 juntas:
+/// `[active_count: u8, (idx: u8, joint_index: u8, torque_bits: 8B, vel_bits: 8B, pos_bits: 8B)*]`.
+/// Qualquer bit não-nulo em qualquer uma das 33 juntas entra no payload autenticado,
+/// evitando hashear 32 juntas zeradas quando apenas 1 junta está ativa no ciclo RT.
+#[inline]
+fn encode_sparse_joints_canonical(
+    requested_joints: &[JointActuationCommand; DOF_COUNT],
+    out: &mut [u8; 1 + DOF_COUNT * 26],
+) -> usize {
+    let mut active_count = 0u8;
+    let mut cursor = 1usize;
+    for (idx, joint) in requested_joints.iter().enumerate() {
+        let torque_bits = joint.torque_nm.to_bits();
+        let vel_bits = joint.velocity_radps.to_bits();
+        let pos_bits = joint.position_rad.to_bits();
+        if joint.joint_index != 0 || torque_bits != 0 || vel_bits != 0 || pos_bits != 0 {
+            out[cursor] = idx as u8;
+            out[cursor + 1] = joint.joint_index;
+            out[cursor + 2..cursor + 10].copy_from_slice(&torque_bits.to_le_bytes());
+            out[cursor + 10..cursor + 18].copy_from_slice(&vel_bits.to_le_bytes());
+            out[cursor + 18..cursor + 26].copy_from_slice(&pos_bits.to_le_bytes());
+            cursor += 26;
+            active_count += 1;
+        }
+    }
+    out[0] = active_count;
+    cursor
 }
 
 /// Calcula o autenticador HMAC-SHA256 de 64 bytes do `EtherCatMailboxReceipt` sob `rcpt_key`.
@@ -191,17 +212,17 @@ pub fn compute_mcu_session_receipt_mac(
         .expect("HMAC-SHA256 aceita chave de 32 bytes");
     base.update(MCU_SESSION_RCPT_KEY_DOMAIN);
 
-    let mut h1 = base.clone();
+    let mut h1 = base;
     h1.update(&[0x01u8]);
     h1.update(&session_bytes);
     h1.update(&msg);
     let tag1: [u8; 32] = h1.finalize().into_bytes().into();
 
-    let mut h2 = base;
-    h2.update(&[0x02u8]);
-    h2.update(&session_bytes);
-    h2.update(&tag1);
-    let tag2: [u8; 32] = h2.finalize().into_bytes().into();
+    let mut h2 = Sha256::new();
+    h2.update([0x02u8]);
+    h2.update(session_bytes);
+    h2.update(tag1);
+    let tag2: [u8; 32] = h2.finalize().into();
 
     let mut out = [0u8; 64];
     out[..32].copy_from_slice(&tag1);
@@ -227,7 +248,7 @@ fn ct_eq_32_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub struct McuSessionMacState {
     session_id: u64,
     req_base: HmacSha256,
-    rcpt_base: HmacSha256,
+    rcpt_tag1_base: HmacSha256,
 }
 
 impl core::fmt::Debug for McuSessionMacState {
@@ -241,19 +262,22 @@ impl core::fmt::Debug for McuSessionMacState {
 impl McuSessionMacState {
     /// Constrói os estados HMAC-SHA256 pré-chaveados a partir de `session_id` e [`McuSessionKeys`].
     pub fn new(session_id: u64, keys: &McuSessionKeys) -> Self {
+        let session_bytes = session_id.to_le_bytes();
         let mut req_base = <HmacSha256 as Mac>::new_from_slice(&keys.req_key)
             .expect("HMAC-SHA256 aceita chave de 32 bytes");
         req_base.update(MCU_SESSION_REQ_KEY_DOMAIN);
-        req_base.update(&session_id.to_le_bytes());
+        req_base.update(&session_bytes);
 
-        let mut rcpt_base = <HmacSha256 as Mac>::new_from_slice(&keys.rcpt_key)
+        let mut rcpt_tag1_base = <HmacSha256 as Mac>::new_from_slice(&keys.rcpt_key)
             .expect("HMAC-SHA256 aceita chave de 32 bytes");
-        rcpt_base.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+        rcpt_tag1_base.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+        rcpt_tag1_base.update(&[0x01u8]);
+        rcpt_tag1_base.update(&session_bytes);
 
         Self {
             session_id,
             req_base,
-            rcpt_base,
+            rcpt_tag1_base,
         }
     }
 
@@ -271,39 +295,28 @@ impl McuSessionMacState {
         tail[8..40].copy_from_slice(intent_digest);
         mac.update(&tail);
 
-        let mut joints_buf = [0u8; DOF_COUNT * 25];
-        for (idx, joint) in requested_joints.iter().enumerate() {
-            let base = idx * 25;
-            joints_buf[base] = joint.joint_index;
-            joints_buf[base + 1..base + 9]
-                .copy_from_slice(&joint.torque_nm.to_bits().to_le_bytes());
-            joints_buf[base + 9..base + 17]
-                .copy_from_slice(&joint.velocity_radps.to_bits().to_le_bytes());
-            joints_buf[base + 17..base + 25]
-                .copy_from_slice(&joint.position_rad.to_bits().to_le_bytes());
-        }
-        mac.update(&joints_buf);
+        let mut joints_buf = [0u8; 1 + DOF_COUNT * 26];
+        let len = encode_sparse_joints_canonical(requested_joints, &mut joints_buf);
+        mac.update(&joints_buf[..len]);
         mac.finalize().into_bytes().into()
     }
 
     /// Calcula o autenticador HMAC-SHA256 de 64 bytes do `EtherCatMailboxReceipt`
-    /// reaproveitando o estado `rcpt_base`.
+    /// reaproveitando `rcpt_tag1_base` para `tag1` (HMAC-SHA256) e derivando `tag2`
+    /// via `SHA-256(0x02 || session_id || tag1)` em 1 bloco.
     #[inline]
     pub fn compute_receipt_mac(&self, receipt: &EtherCatMailboxReceipt) -> [u8; 64] {
         let msg = receipt.signing_message();
-        let session_bytes = self.session_id.to_le_bytes();
 
-        let mut h1 = self.rcpt_base.clone();
-        h1.update(&[0x01u8]);
-        h1.update(&session_bytes);
+        let mut h1 = self.rcpt_tag1_base.clone();
         h1.update(&msg);
         let tag1: [u8; 32] = h1.finalize().into_bytes().into();
 
-        let mut h2 = self.rcpt_base.clone();
-        h2.update(&[0x02u8]);
-        h2.update(&session_bytes);
-        h2.update(&tag1);
-        let tag2: [u8; 32] = h2.finalize().into_bytes().into();
+        let mut h2 = Sha256::new();
+        h2.update([0x02u8]);
+        h2.update(self.session_id.to_le_bytes());
+        h2.update(tag1);
+        let tag2: [u8; 32] = h2.finalize().into();
 
         let mut out = [0u8; 64];
         out[..32].copy_from_slice(&tag1);
@@ -375,6 +388,13 @@ impl FastSessionSnapshot {
             admit_receipt,
         })
     }
+
+    /// Assina o `EtherCatMailboxReceipt` in-place usando o estado HMAC-SHA256 pré-chaveado
+    /// do snapshot sem clonar `McuSessionMacState` dentro do lock exclusivo da MCU.
+    #[inline]
+    pub fn sign_receipt_in_place(&self, receipt: &mut EtherCatMailboxReceipt) {
+        receipt.mcu_signature = self.mac_state.compute_receipt_mac(receipt);
+    }
 }
 
 /// Resultado opaco da pré-verificação somente-leitura (`&self`) de um ciclo rápido `ADR-001`.
@@ -388,6 +408,14 @@ pub struct PrecomputedFastCycle {
     seq: u64,
     intent_digest: [u8; 32],
     admit_receipt: DualChannelAdmitReceipt,
+}
+
+impl PrecomputedFastCycle {
+    /// Extrai o recibo `ADR-001` validado após verificação integral em `precompute_fast_cycle`.
+    #[inline]
+    pub fn into_admit_receipt(self) -> DualChannelAdmitReceipt {
+        self.admit_receipt
+    }
 }
 
 /// Assinador opaco de recibo HMAC-SHA256 emitido por [`SafetyMcuController::commit_precomputed_fast_cycle`]
@@ -931,14 +959,7 @@ impl<
         precomputed: PrecomputedFastCycle,
         requested_joints: &[JointActuationCommand; DOF_COUNT],
         clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
-    ) -> Result<
-        (
-            CycleOutcome,
-            DualChannelAdmitReceipt,
-            FastCycleReceiptSigner,
-        ),
-        McuCommandError,
-    > {
+    ) -> Result<(CycleOutcome, DualChannelAdmitReceipt), McuCommandError> {
         self.cycle_seq = self.cycle_seq.saturating_add(1);
 
         if self.contactor.read_estop_input() == HardwareEStopState::Tripped {
@@ -970,7 +991,6 @@ impl<
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
         }
-        let session_mac_state = session.mac_state.clone();
         if session.session_id != precomputed.session_id
             || !self.nonce_guard.check_and_record(precomputed.seq)
         {
@@ -1033,10 +1053,7 @@ impl<
             actuation_permitted,
             receipt,
         };
-        let signer = FastCycleReceiptSigner {
-            mac_state: session_mac_state,
-        };
-        Ok((outcome, precomputed.admit_receipt, signer))
+        Ok((outcome, precomputed.admit_receipt))
     }
 
     /// Execute one 1 kHz pre-PWM safety cycle across all 33 DOFs (`CG-1`, `CG-2`, `CG-4`, `CG-5`).

@@ -8,6 +8,7 @@
 use crate::authorized_action_executor::{
     write_exact_at, JOURNAL_ENTRY_BYTES, JOURNAL_HEADER_BYTES,
 };
+use crate::rt_frame_shm::{RtFrameKind, RtFrameRecord, RtFrameShm};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ use std::time::Duration;
 
 /// Intervalo máximo de coalescência em lote do worker de checkpoint em disco.
 const CHECKPOINT_COALESCE_INTERVAL: Duration = Duration::from_millis(10);
+/// Capacidade máxima de quadros drenados do `RtFrameShm` por iteração do worker de checkpoint.
+const RING_DRAIN_BATCH_LIMIT: usize = 1_024;
 /// Limiar padrão de entradas acumuladas para acordar antecipadamente o worker de checkpoint.
 const DEFAULT_CHECKPOINT_NOTIFY_THRESHOLD: usize = 1_024;
 
@@ -108,6 +111,26 @@ pub trait JournalSink: Send + Sync {
         entry_count: usize,
         requires_sync: bool,
     ) -> Result<(), String>;
+
+    /// Enfileira de forma não-bloqueante (lock-free em ring-buffer SHM, sem `pwrite`,
+    /// `Mutex` ou `Condvar` por entrada no modo `RealtimeShmAsyncFlush`) uma entrada já
+    /// codificada no formato final do journal (`JOURNAL_ENTRY_BYTES` com `CRC32C`),
+    /// garantindo visibilidade em SHM antes do retorno, preservando o orçamento atômico
+    /// `max_pending_entries` fail-closed e a drenagem síncrona obrigatória em
+    /// `flush_disk_checkpoint()` / `Drop`.
+    fn try_enqueue_rt_frame(
+        &self,
+        start_sequence: u64,
+        encoded_entry: &[u8; JOURNAL_ENTRY_BYTES],
+        kind: RtFrameKind,
+    ) -> Result<(), String> {
+        self.write_rt_batch(
+            start_sequence,
+            encoded_entry,
+            1,
+            matches!(kind, RtFrameKind::NonceReserveSync),
+        )
+    }
 
     /// Expande a capacidade pré-alocada (em disco com barreiras `sync_all` e em SHM) para
     /// `new_capacity_entries`, gravando o novo cabeçalho validado por `CRC32C`.
@@ -218,6 +241,7 @@ impl PendingDiskWrites {
 }
 
 struct CheckpointSharedState {
+    ring: Arc<RtFrameShm>,
     queue: Mutex<PendingDiskWrites>,
     queue_cv: Condvar,
     pending_entries: AtomicUsize,
@@ -313,8 +337,62 @@ fn open_fresh_shm_file(
     Ok(file)
 }
 
-fn run_checkpoint_worker(disk_file: File, shared: Arc<CheckpointSharedState>) {
+#[inline]
+fn entry_sequence_from_encoded(payload: &[u8; JOURNAL_ENTRY_BYTES]) -> u64 {
+    u64::from_le_bytes([
+        payload[8],
+        payload[9],
+        payload[10],
+        payload[11],
+        payload[12],
+        payload[13],
+        payload[14],
+        payload[15],
+    ])
+}
+
+fn drain_ring_into_pending(
+    ring: &RtFrameShm,
+    ring_buf: &mut Vec<RtFrameRecord>,
+    shm_file: &File,
+    target_disk_batch: Option<&mut PendingDiskWrites>,
+) -> Result<usize, String> {
+    ring_buf.clear();
+    let last_ticket = ring.drain_ready_into(ring_buf, RING_DRAIN_BATCH_LIMIT);
+    if ring_buf.is_empty() {
+        return Ok(0);
+    }
+    if ring_buf.len() > 1 {
+        ring_buf.sort_unstable_by_key(|rec| entry_sequence_from_encoded(&rec.payload));
+    }
+
+    let mut shm_batch = PendingDiskWrites::with_capacity(ring_buf.len() * JOURNAL_ENTRY_BYTES);
+    for rec in ring_buf.iter() {
+        let seq = entry_sequence_from_encoded(&rec.payload);
+        let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
+        shm_batch.push_write(offset, &rec.payload, 1);
+    }
+
+    let mut cursor = 0usize;
+    let mut disk_batch = target_disk_batch;
+    while let Some((offset, len, entry_count)) = shm_batch.segments.pop_front() {
+        let slice = &shm_batch.buf[cursor..cursor + len];
+        cursor += len;
+        write_exact_at(shm_file, slice, offset)
+            .map_err(|e| format!("falha ao replicar lote RT no SHM (offset {offset}): {e}"))?;
+        if let Some(ref mut disk) = disk_batch {
+            disk.push_write(offset, slice, entry_count);
+        }
+    }
+    if last_ticket > ring.completed_ticket() {
+        ring.publish_completed(last_ticket);
+    }
+    Ok(ring_buf.len())
+}
+
+fn run_checkpoint_worker(disk_file: File, shm_file: File, shared: Arc<CheckpointSharedState>) {
     let mut local_batch = PendingDiskWrites::with_capacity(JOURNAL_ENTRY_BYTES * 2_048);
+    let mut ring_buf: Vec<RtFrameRecord> = Vec::with_capacity(RING_DRAIN_BATCH_LIMIT);
     loop {
         #[cfg(test)]
         {
@@ -343,12 +421,16 @@ fn run_checkpoint_worker(disk_file: File, shared: Arc<CheckpointSharedState>) {
             loop {
                 let has_urgent = shared.urgent_ops.load(Ordering::Acquire) > 0;
                 let pending = shared.pending_entries.load(Ordering::Acquire);
-                if has_urgent || pending >= shared.notify_threshold {
+                let ring_ready = shared.ring.has_pending();
+                if has_urgent || pending >= shared.notify_threshold || ring_ready {
                     break;
                 }
                 if guard.is_empty() {
-                    guard = match shared.queue_cv.wait(guard) {
-                        Ok(g) => g,
+                    let (next_guard, _timeout) = match shared
+                        .queue_cv
+                        .wait_timeout(guard, CHECKPOINT_COALESCE_INTERVAL)
+                    {
+                        Ok(pair) => pair,
                         Err(_) => {
                             shared.record_error(
                                 "condvar do worker de checkpoint em disco envenenada",
@@ -356,6 +438,13 @@ fn run_checkpoint_worker(disk_file: File, shared: Arc<CheckpointSharedState>) {
                             return;
                         }
                     };
+                    guard = next_guard;
+                    if shared.ring.has_pending()
+                        || shared.urgent_ops.load(Ordering::Acquire) > 0
+                        || !guard.is_empty()
+                    {
+                        break;
+                    }
                 } else {
                     let (next_guard, timeout) = match shared
                         .queue_cv
@@ -376,6 +465,29 @@ fn run_checkpoint_worker(disk_file: File, shared: Arc<CheckpointSharedState>) {
                 }
             }
             std::mem::swap(&mut *guard, &mut local_batch);
+        }
+
+        // Drena todos os quadros lock-free prontos no RtFrameShm para SHM + fila de disco.
+        if shared.healthy.load(Ordering::Acquire) {
+            loop {
+                match drain_ring_into_pending(
+                    &shared.ring,
+                    &mut ring_buf,
+                    &shm_file,
+                    Some(&mut local_batch),
+                ) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if !shared.ring.has_pending() {
+                            break;
+                        }
+                    }
+                    Err(msg) => {
+                        shared.record_error(&msg);
+                        break;
+                    }
+                }
+            }
         }
 
         let mut pending_written_entries = 0usize;
@@ -499,6 +611,17 @@ fn run_checkpoint_worker(disk_file: File, shared: Arc<CheckpointSharedState>) {
                             .telemetry
                             .expansion_sync_all_barriers
                             .fetch_add(1, Ordering::Relaxed);
+                        shm_file.set_len(new_len).map_err(|e| {
+                            let msg = format!("falha ao expandir journal RT em SHM: {e}");
+                            shared.record_error(&msg);
+                            msg
+                        })?;
+                        write_exact_at(&shm_file, &header, 0).map_err(|e| {
+                            let msg =
+                                format!("falha ao atualizar cabeçalho do journal RT em SHM: {e}");
+                            shared.record_error(&msg);
+                            msg
+                        })?;
                         Ok(())
                     })();
                     reply_op(&reply, res);
@@ -588,11 +711,15 @@ impl ShmDiskCheckpointSink {
         encoded_header: &[u8],
         config: &JournalSinkConfig,
         telemetry: Arc<JournalSinkTelemetry>,
+        ring: Arc<RtFrameShm>,
     ) -> Result<Self, String> {
         let shm_path = shm_journal_path_for_disk(disk_path, config.shm_dir.as_deref());
         let total_bytes =
             (JOURNAL_HEADER_BYTES as u64) + capacity_entries * (JOURNAL_ENTRY_BYTES as u64);
         let shm_file = open_fresh_shm_file(&shm_path, total_bytes, encoded_header)?;
+        let worker_shm_file = shm_file
+            .try_clone()
+            .map_err(|e| format!("falha ao clonar descritor SHM para worker de checkpoint: {e}"))?;
 
         let max_pending_entries = config.max_pending_entries.max(1);
         let notify_threshold = DEFAULT_CHECKPOINT_NOTIFY_THRESHOLD
@@ -600,6 +727,7 @@ impl ShmDiskCheckpointSink {
             .max(1);
 
         let shared = Arc::new(CheckpointSharedState {
+            ring,
             queue: Mutex::new(PendingDiskWrites::with_capacity(
                 JOURNAL_ENTRY_BYTES * 2_048,
             )),
@@ -620,7 +748,7 @@ impl ShmDiskCheckpointSink {
         let worker_shared = Arc::clone(&shared);
         let worker = std::thread::Builder::new()
             .name("arkhe-journal-ckpt".to_owned())
-            .spawn(move || run_checkpoint_worker(disk_file, worker_shared))
+            .spawn(move || run_checkpoint_worker(disk_file, worker_shm_file, worker_shared))
             .map_err(|e| format!("falha ao iniciar thread de checkpoint em disco: {e}"))?;
 
         Ok(Self {
@@ -710,6 +838,40 @@ impl JournalSink for ShmDiskCheckpointSink {
         Ok(())
     }
 
+    fn try_enqueue_rt_frame(
+        &self,
+        _start_sequence: u64,
+        encoded_entry: &[u8; JOURNAL_ENTRY_BYTES],
+        kind: RtFrameKind,
+    ) -> Result<(), String> {
+        self.health_check()?;
+
+        // Reserva atômica do orçamento de backlog (fail-closed se exceder o limite configurado).
+        let prev_pending = self.shared.pending_entries.fetch_add(1, Ordering::AcqRel);
+        let new_pending = prev_pending.saturating_add(1);
+        if new_pending > self.max_pending_entries {
+            self.shared.pending_entries.fetch_sub(1, Ordering::AcqRel);
+            let msg = format!(
+                "{CHECKPOINT_QUEUE_OVERFLOW_ERROR} ({new_pending} > {})",
+                self.max_pending_entries
+            );
+            self.shared.record_error(&msg);
+            return Err(msg);
+        }
+
+        if let Err(e) = self.shared.ring.enqueue_lock_free(kind, encoded_entry) {
+            self.shared.pending_entries.fetch_sub(1, Ordering::AcqRel);
+            let msg = format!("falha ao enfileirar entrada RT no RtFrameShm: {e}");
+            self.shared.record_error(&msg);
+            return Err(msg);
+        }
+        self.shared
+            .telemetry
+            .rt_shm_writes
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn expand_capacity(
         &self,
         new_capacity_entries: u64,
@@ -734,19 +896,7 @@ impl JournalSink for ShmDiskCheckpointSink {
             });
         }
         self.shared.queue_cv.notify_one();
-        wait_op_reply(&reply)?;
-
-        self.shm_file.set_len(new_len).map_err(|e| {
-            let msg = format!("falha ao expandir journal RT em SHM: {e}");
-            self.shared.record_error(&msg);
-            msg
-        })?;
-        write_exact_at(&self.shm_file, encoded_header, 0).map_err(|e| {
-            let msg = format!("falha ao atualizar cabeçalho do journal RT em SHM: {e}");
-            self.shared.record_error(&msg);
-            msg
-        })?;
-        Ok(())
+        wait_op_reply(&reply)
     }
 
     fn flush_disk_checkpoint(&self) -> Result<(), String> {
@@ -784,6 +934,16 @@ impl JournalSink for ShmDiskCheckpointSink {
     fn abort(&self) {
         self.shared.aborted.store(true, Ordering::Release);
         self.shared.healthy.store(false, Ordering::Release);
+        // Preserva os quadros já publicados no RtFrameShm no arquivo SHM persistente
+        // (sem replicar para o disco) para reidratação fail-closed na próxima abertura.
+        let mut ring_buf = Vec::with_capacity(RING_DRAIN_BATCH_LIMIT);
+        while let Ok(drained) =
+            drain_ring_into_pending(&self.shared.ring, &mut ring_buf, &self.shm_file, None)
+        {
+            if drained == 0 {
+                break;
+            }
+        }
         #[cfg(test)]
         {
             if let Ok(mut paused) = self.shared.pause_gate.0.lock() {
@@ -942,6 +1102,32 @@ mod tests {
         assert!(
             sink.health_check().is_err(),
             "health_check deve permanecer fail-closed após estouro da fila"
+        );
+    }
+
+    #[test]
+    fn journal_sink_try_enqueue_rt_frame_contract_fails_closed_on_overflow() {
+        let sink: &dyn JournalSink = &BoundedContractSink::new(2);
+        let frame = [0u8; JOURNAL_ENTRY_BYTES];
+        assert!(sink
+            .try_enqueue_rt_frame(0, &frame, RtFrameKind::NonceReserveSync)
+            .is_ok());
+        assert_eq!(sink.pending_checkpoint_entries(), 1);
+        assert!(sink
+            .try_enqueue_rt_frame(1, &frame, RtFrameKind::NonceCompleteDeferred)
+            .is_ok());
+        assert_eq!(sink.pending_checkpoint_entries(), 2);
+
+        let err = sink
+            .try_enqueue_rt_frame(2, &frame, RtFrameKind::NonceReserveSync)
+            .expect_err("exceder max_pending_entries em try_enqueue_rt_frame deve falhar fechado");
+        assert!(
+            err.contains(CHECKPOINT_QUEUE_OVERFLOW_ERROR),
+            "mensagem inesperada: {err}"
+        );
+        assert!(
+            sink.health_check().is_err(),
+            "health_check deve permanecer fail-closed após estouro em try_enqueue_rt_frame"
         );
     }
 
