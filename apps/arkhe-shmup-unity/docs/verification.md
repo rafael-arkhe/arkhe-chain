@@ -1,6 +1,6 @@
 # Evidência de verificação — 26/10/2026
 
-Actualização 28/10/2026: a suite NUnit desktop em
+Atualização 28/10/2026: a suite NUnit desktop em
 `Tests/Conformance` executou os 37 golden vectors através de P/Invoke para
 `arkhe-core` nativo: **40 testes passaram, zero falhas/ignorados**, incluindo
 `LargePayload_NoMarshalingCorruption` e buffer insuficiente sem escrita.
