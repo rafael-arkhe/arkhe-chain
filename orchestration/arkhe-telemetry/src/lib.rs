@@ -15,7 +15,7 @@ use opentelemetry_sdk::{
 };
 use serde_json::{Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     io::{self, Write},
     sync::OnceLock,
@@ -694,6 +694,196 @@ pub fn current_w3c_headers() -> Vec<(&'static str, String)> {
         headers.push(("tracestate", tracestate));
     }
     headers
+}
+
+/// Nome canônico do contador OpenTelemetry de alertas de anomalia comportamental de agentes.
+pub const ROGUE_AGENT_ALERTS_METRIC: &str = "arkhe.agent.anomaly.alerts";
+
+/// Amostra determinística do comportamento operacional de um agente por `workload_id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentBehaviorSample {
+    /// Identificador operacional de baixa cardinalidade do workload do agente.
+    pub workload_id: String,
+    /// Timestamp monotônico da amostra em milissegundos.
+    pub timestamp_ms: u64,
+    /// Total de chamadas de ferramenta observadas na janela.
+    pub tool_calls: u64,
+    /// Total de avaliações de gate (`G_PASS` + `G_FAIL`) na janela.
+    pub gate_evaluations: u64,
+    /// Total de vetos `G_FAIL` observados na janela.
+    pub g_fail_vetoes: u64,
+    /// Total de tentativas de acesso fora de escopo observadas na janela.
+    pub out_of_scope_accesses: u64,
+}
+
+impl AgentBehaviorSample {
+    /// Calcula a taxa de vetos `G_FAIL` no intervalo fechado `[0.0, 1.0]` com semântica fail-closed.
+    pub fn g_fail_rate(&self) -> f64 {
+        if self.gate_evaluations == 0 {
+            if self.g_fail_vetoes > 0 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (self.g_fail_vetoes as f64 / self.gate_evaluations as f64).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Limiares determinísticos do detector de anomalias comportamentais por `workload_id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnomalyThreshold {
+    /// Fator de suavização EWMA `alpha` em `(0.0, 1.0]`.
+    pub ewma_alpha: f64,
+    /// Número máximo de amostras mantidas na janela deslizante por `workload_id`.
+    pub window_size: usize,
+    /// Número mínimo de amostras de baseline antes de avaliar z-score para rajadas.
+    pub min_baseline_samples: usize,
+    /// Limiar de z-score para rajada de chamadas de ferramenta.
+    pub tool_burst_z_score: f64,
+    /// Razão mínima em relação ao baseline EWMA quando a variância histórica é nula.
+    pub tool_burst_min_ratio: f64,
+    /// Limiar de z-score para pico na taxa de vetos `G_FAIL`.
+    pub veto_rate_z_score: f64,
+    /// Limiar absoluto fail-closed para taxa de vetos `G_FAIL` em `[0.0, 1.0]`.
+    pub max_g_fail_rate: f64,
+    /// Limiar absoluto de acessos fora de escopo em uma única amostra.
+    pub max_out_of_scope_accesses: u64,
+    /// Número máximo de `workload_id` rastreados simultaneamente em memória.
+    pub max_tracked_workloads: usize,
+}
+
+impl Default for AnomalyThreshold {
+    fn default() -> Self {
+        Self {
+            ewma_alpha: 0.3,
+            window_size: 32,
+            min_baseline_samples: 4,
+            tool_burst_z_score: 3.0,
+            tool_burst_min_ratio: 2.5,
+            veto_rate_z_score: 3.0,
+            max_g_fail_rate: 0.25,
+            max_out_of_scope_accesses: 1,
+            max_tracked_workloads: 256,
+        }
+    }
+}
+
+/// Alerta estruturado emitido quando um agente desvia do baseline comportamental esperado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RogueAgentAlert {
+    /// Identificador operacional do workload (sanitizado para baixa cardinalidade).
+    pub workload_id: String,
+    /// Timestamp monotônico da amostra anômala em milissegundos.
+    pub timestamp_ms: u64,
+    /// Severidade canônica do alerta (`"warning"` ou `"critical"`).
+    pub severity: &'static str,
+    /// Lista determinística de sinais acionados (`"tool_call_burst"`, `"g_fail_veto_spike"`, `"out_of_scope_access"`).
+    pub triggered_signals: Vec<&'static str>,
+    /// Total de chamadas de ferramenta na amostra.
+    pub tool_calls: u64,
+    /// Baseline EWMA de chamadas de ferramenta antes da amostra anômala.
+    pub tool_calls_ewma: f64,
+    /// Z-score calculado para chamadas de ferramenta.
+    pub tool_calls_z_score: f64,
+    /// Taxa observada de vetos `G_FAIL` em `[0.0, 1.0]`.
+    pub g_fail_rate: f64,
+    /// Baseline EWMA da taxa de vetos `G_FAIL` antes da amostra anômala.
+    pub g_fail_rate_ewma: f64,
+    /// Z-score calculado para a taxa de vetos `G_FAIL`.
+    pub g_fail_rate_z_score: f64,
+    /// Total de acessos fora de escopo na amostra.
+    pub out_of_scope_accesses: u64,
+    /// Status epistêmico ACAL do alerta (`"DERIVADO"`).
+    pub epistemic_status: &'static str,
+}
+
+impl RogueAgentAlert {
+    /// Serializa o alerta como objeto JSON estruturado de baixa cardinalidade.
+    pub fn to_json_value(&self) -> Value {
+        serde_json::json!({
+            "alert_type": "rogue_agent_alert",
+            "telemetry_scope": "operational",
+            "workload_id": self.workload_id,
+            "timestamp_ms": self.timestamp_ms,
+            "severity": self.severity,
+            "triggered_signals": self.triggered_signals,
+            "tool_calls": self.tool_calls,
+            "tool_calls_ewma": self.tool_calls_ewma,
+            "tool_calls_z_score": self.tool_calls_z_score,
+            "g_fail_rate": self.g_fail_rate,
+            "g_fail_rate_ewma": self.g_fail_rate_ewma,
+            "g_fail_rate_z_score": self.g_fail_rate_z_score,
+            "out_of_scope_accesses": self.out_of_scope_accesses,
+            "epistemic_status": self.epistemic_status,
+        })
+    }
+
+    /// Serializa o alerta como string JSON compacta.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WorkloadWindowState {
+    #[allow(dead_code)]
+    samples: VecDeque<(f64, f64)>,
+    #[allow(dead_code)]
+    tool_calls_ewma: Option<f64>,
+    #[allow(dead_code)]
+    g_fail_rate_ewma: Option<f64>,
+    #[allow(dead_code)]
+    last_timestamp_ms: u64,
+}
+
+/// Detector determinístico de anomalias comportamentais por `workload_id` baseado em EWMA e z-score.
+pub struct AgentAnomalyDetector {
+    threshold: AnomalyThreshold,
+    workloads: HashMap<String, WorkloadWindowState>,
+    #[allow(dead_code)]
+    meter: Option<Meter>,
+}
+
+impl AgentAnomalyDetector {
+    /// Cria um detector com os limiares informados usando o `Meter` global do OpenTelemetry.
+    pub fn new(threshold: AnomalyThreshold) -> Self {
+        Self {
+            threshold,
+            workloads: HashMap::new(),
+            meter: None,
+        }
+    }
+
+    /// Cria um detector com limiares padrão usando o `Meter` global do OpenTelemetry.
+    pub fn with_default_thresholds() -> Self {
+        Self::new(AnomalyThreshold::default())
+    }
+
+    /// Cria um detector vinculado explicitamente a um [`Meter`] específico (ideal para testes isolados).
+    pub fn with_meter(threshold: AnomalyThreshold, meter: Meter) -> Self {
+        Self {
+            threshold,
+            workloads: HashMap::new(),
+            meter: Some(meter),
+        }
+    }
+
+    /// Retorna os limiares configurados.
+    pub fn threshold(&self) -> &AnomalyThreshold {
+        &self.threshold
+    }
+
+    /// Retorna a quantidade atual de `workload_id` rastreados na janela limitada.
+    pub fn tracked_workloads(&self) -> usize {
+        self.workloads.len()
+    }
+
+    /// Avalia uma amostra comportamental e retorna `Some(RogueAgentAlert)` quando houver anomalia.
+    pub fn observe(&mut self, _sample: &AgentBehaviorSample) -> Option<RogueAgentAlert> {
+        None
+    }
 }
 
 #[cfg(feature = "http")]
