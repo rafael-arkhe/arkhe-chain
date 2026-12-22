@@ -1133,12 +1133,7 @@ class QuarantineController:
             raise FleetQuarantineError("FAIL_CLOSED: order_id não pode ser vazio")
         if not request.reason.strip():
             raise FleetQuarantineError("FAIL_CLOSED: reason não pode ser vazio")
-        if isinstance(request.elapsed_epoch_fraction_e6, bool) or not isinstance(
-            request.elapsed_epoch_fraction_e6, int
-        ):
-            raise FleetQuarantineError(
-                "FAIL_CLOSED: elapsed_epoch_fraction_e6 deve ser inteiro (sem float — INV-ARKHE-02)"
-            )
+        _require_strict_int(request.elapsed_epoch_fraction_e6, "elapsed_epoch_fraction_e6")
 
         forensic_snapshot = self.forensic_store.preserve(
             instance_id=request.instance_id,
@@ -1370,6 +1365,49 @@ class QuarantineController:
 
     def get_quarantine_receipt(self, instance_id: str) -> FleetQuarantineReceipt | None:
         return self._receipts.get(instance_id)
+
+    def quarantine_social_peer(
+        self,
+        *,
+        peer_id: str,
+        reason: str,
+        epoch_id: int,
+        evidence_digest_sha256: str,
+        elapsed_epoch_fraction_e6: int = 50_000,
+        requested_at_unix: int = 0,
+    ) -> FleetQuarantineReceipt:
+        """Coloca em quarentena L10 um par social sinalizado por quórum local ou spoofing."""
+        cleaned_peer = str(peer_id).strip()
+        if not cleaned_peer:
+            raise FleetQuarantineError("FAIL_CLOSED: peer_id não pode ser vazio")
+        existing = self._receipts.get(cleaned_peer)
+        if existing is not None and self.is_instance_quarantined(cleaned_peer):
+            return existing
+        epoch_int = _require_strict_int(epoch_id, "epoch_id")
+        elapsed_int = _require_strict_int(elapsed_epoch_fraction_e6, "elapsed_epoch_fraction_e6")
+        ts_int = _require_strict_int(requested_at_unix, "requested_at_unix")
+        digest = str(evidence_digest_sha256).strip().lower()
+        if not _is_lower_hex_64(digest):
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: evidence_digest_sha256 deve ser SHA-256 em 64 hex minúsculos"
+            )
+        req = FleetQuarantineRequest(
+            instance_id=cleaned_peer,
+            order_id=f"social-q-{cleaned_peer}-ep{epoch_int}-{digest[:10]}",
+            reason=reason,
+            epoch_id=epoch_int,
+            elapsed_epoch_fraction_e6=elapsed_int,
+            credentials=CredentialIsolationScope(
+                p2p_peer_ids=(f"p2p:{cleaned_peer}",),
+                mcp_session_ids=(f"mcp:{cleaned_peer}",),
+                onchain_signer_keys=(f"onchain:{cleaned_peer}",),
+            ),
+            forensic_state_digest_sha256=digest,
+            seam_s7_event=None,
+            autonomous_capability_expansion=False,
+            requested_at_unix=ts_int,
+        )
+        return self.quarantine_instance(req)
 
 
 __all__ = [

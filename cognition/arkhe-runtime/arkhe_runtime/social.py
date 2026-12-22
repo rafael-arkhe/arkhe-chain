@@ -10,17 +10,29 @@ em modo fail-closed e nunca sobrepõe a meta crítica de viabilidade (`CRITICAL_
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import random
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
 INTENTS = ("COOPERATE", "CONTEND", "DISTRESS")
 TOPOLOGY_ACTIONS = ("OFFER_CAPACITY", "ISOLATE_PEER")
 SIGNAL_ACTIONS = ("UPDATE_SIGNAL_CODEBOOK",)
+DECENTRALIZED_SOCIAL_ACTIONS = (
+    "OFFER_CAPACITY",
+    "ISOLATE_PEER",
+    "NEGOTIATE_TASK",
+    "TRANSLATE_HETEROGENEOUS_SIGNAL",
+)
+HETEROGENEOUS_SCHEMA_VERSION = "arkhe.social.heterogeneous.v1"
+DEFAULT_MAX_PAYLOAD_BYTES = 512
+DEFAULT_LOCAL_QUORUM_BPS = 5_000
 BPS_SCALE = 10_000
 DEFAULT_MAX_SYMBOLS = 8
 DEFAULT_MAX_BITS = 3
@@ -518,6 +530,40 @@ def compute_topology_proposal_digest(
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _normalize_action_gate_payload(raw_result: Any) -> Mapping[str, Any] | None:
+    """Normaliza resposta de `ActionGate` (Mapping ou ActionGateExecutionResult) em modo fail-closed."""
+    if isinstance(raw_result, Mapping):
+        return raw_result
+    if hasattr(raw_result, "approved") and hasattr(raw_result, "metadata"):
+        return {
+            "approved": getattr(raw_result, "approved", False),
+            "receipt_hash": getattr(raw_result, "receipt_hash", None),
+            "metadata": getattr(raw_result, "metadata", None),
+            "reason_code": getattr(raw_result, "reason_code", ""),
+        }
+    return None
+
+
+def _verify_action_gate_payload(action_gate_payload: Any) -> tuple[bool, str | None]:
+    """Valida em modo fail-closed aprovação, Seam S7, estado `E_EXEC` e `receipt_hash`."""
+    normalized = _normalize_action_gate_payload(action_gate_payload)
+    if normalized is None:
+        return (False, None)
+    if normalized.get("approved") is not True:
+        return (False, None)
+    metadata = normalized.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return (False, None)
+    if metadata.get("terminal_state") != "E_EXEC":
+        return (False, None)
+    if metadata.get("seam_s7_approved") is not True:
+        return (False, None)
+    receipt_hash = normalized.get("receipt_hash")
+    if not _is_valid_receipt_hash(receipt_hash):
+        return (False, None)
+    return (True, str(receipt_hash))
+
+
 def verify_topology_receipt(
     decision: TopologySelectionDecision | EmergentSignalProposal,
     action_gate_payload: Mapping[str, Any] | None,
@@ -539,19 +585,8 @@ def verify_topology_receipt(
         return False
     if not decision.requires_action_gate or decision.action not in allowed_actions:
         return False
-    if not isinstance(action_gate_payload, Mapping):
-        return False
-    if action_gate_payload.get("approved") is not True:
-        return False
-    metadata = action_gate_payload.get("metadata")
-    if not isinstance(metadata, Mapping):
-        return False
-    if metadata.get("terminal_state") != "E_EXEC":
-        return False
-    if metadata.get("seam_s7_approved") is not True:
-        return False
-    receipt_hash = action_gate_payload.get("receipt_hash")
-    if not _is_valid_receipt_hash(receipt_hash):
+    verified, receipt_hash = _verify_action_gate_payload(action_gate_payload)
+    if not verified or receipt_hash is None:
         return False
     if decision.receipt_hash is not None and decision.receipt_hash != receipt_hash:
         return False
@@ -1507,3 +1542,911 @@ class TheoryOfMind:
             "codebook_hash": self.signal_codebook.canonical_hash(),
             "signal_budget": self.signal_codebook.budget.to_dict(),
         }
+
+
+# ---------------------------------------------------------------------------
+# Contratos públicos — Dimensão E (E1: Cooperação Descentralizada,
+# E4: Interoperabilidade e Comunicação Assimétrica Heterogênea)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HeterogeneousAgentProfile:
+    """Perfil heterogêneo e assimétrico de um agente na rede multiagente (E4)."""
+
+    agent_id: str
+    role: str = "peer_worker"
+    supported_actions: tuple[str, ...] = TOPOLOGY_ACTIONS
+    observation_schema: tuple[str, ...] = ("load", "signal")
+    signal_budget: EmergentSignalBudget = field(default_factory=EmergentSignalBudget)
+    schema_version: str = HETEROGENEOUS_SCHEMA_VERSION
+    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES
+    trusted_sender_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.agent_id, str) or not self.agent_id.strip():
+            raise ValueError("FAIL_CLOSED: agent_id não pode ser vazio")
+        if not isinstance(self.role, str) or not self.role.strip():
+            raise ValueError("FAIL_CLOSED: role não pode ser vazio")
+        if not isinstance(self.schema_version, str) or not self.schema_version.strip():
+            raise ValueError("FAIL_CLOSED: schema_version não pode ser vazio")
+        max_bytes = _require_strict_int("max_payload_bytes", self.max_payload_bytes)
+        if max_bytes <= 0:
+            raise ValueError("FAIL_CLOSED: max_payload_bytes deve ser > 0")
+        if not self.supported_actions:
+            raise ValueError("FAIL_CLOSED: supported_actions não pode ser vazio")
+        if not self.observation_schema:
+            raise ValueError("FAIL_CLOSED: observation_schema não pode ser vazio")
+        if not self.trusted_sender_digest:
+            derived = self.canonical_digest()
+            object.__setattr__(self, "trusted_sender_digest", derived)
+
+    def supports_action(self, action: str) -> bool:
+        return action in self.supported_actions
+
+    def canonical_digest(self) -> str:
+        payload = {
+            "agent_id": self.agent_id,
+            "max_payload_bytes": self.max_payload_bytes,
+            "observation_schema": list(self.observation_schema),
+            "role": self.role,
+            "schema_version": self.schema_version,
+            "signal_budget": self.signal_budget.to_dict(),
+            "supported_actions": list(self.supported_actions),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(b"ARKHE:SOCIAL:HETEROGENEOUS_PROFILE:v1\x00" + raw).hexdigest()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "agent_id": self.agent_id,
+            "max_payload_bytes": self.max_payload_bytes,
+            "observation_schema": list(self.observation_schema),
+            "role": self.role,
+            "schema_version": self.schema_version,
+            "signal_budget": self.signal_budget.to_dict(),
+            "supported_actions": list(self.supported_actions),
+            "trusted_sender_digest": self.trusted_sender_digest,
+        }
+
+
+@dataclass(frozen=True)
+class AsymmetricSignalEnvelope:
+    """Envelope tipado para troca de sinais emergentes entre agentes heterogêneos (E4)."""
+
+    envelope_id: str
+    sender_id: str
+    receiver_id: str
+    symbol: str
+    declared_intent: str
+    sender_schema_version: str
+    sender_codebook_hash: str
+    sender_auth_digest: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    round_index: int = 0
+
+    def canonical_payload_bytes(self) -> int:
+        raw = json.dumps(self.payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return len(raw)
+
+    @staticmethod
+    def compute_auth_digest(
+        *,
+        envelope_id: str,
+        sender_id: str,
+        receiver_id: str,
+        symbol: str,
+        declared_intent: str,
+        sender_schema_version: str,
+        sender_codebook_hash: str,
+        trusted_sender_digest: str,
+        payload: Mapping[str, Any],
+        round_index: int,
+    ) -> str:
+        body = {
+            "declared_intent": declared_intent,
+            "envelope_id": envelope_id,
+            "payload": dict(payload),
+            "receiver_id": receiver_id,
+            "round_index": _require_strict_int("round_index", round_index),
+            "sender_codebook_hash": sender_codebook_hash,
+            "sender_id": sender_id,
+            "sender_schema_version": sender_schema_version,
+            "symbol": symbol,
+            "trusted_sender_digest": trusted_sender_digest,
+        }
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(b"ARKHE:SOCIAL:ASYMMETRIC_ENVELOPE:v1\x00" + raw).hexdigest()
+
+    @classmethod
+    def create_signed(
+        cls,
+        *,
+        envelope_id: str,
+        sender_profile: HeterogeneousAgentProfile,
+        receiver_id: str,
+        symbol: str,
+        sender_codebook_hash: str,
+        payload: Mapping[str, Any] | None = None,
+        declared_intent: str = "",
+        round_index: int = 0,
+    ) -> AsymmetricSignalEnvelope:
+        payload_dict = dict(payload or {})
+        digest = cls.compute_auth_digest(
+            envelope_id=envelope_id,
+            sender_id=sender_profile.agent_id,
+            receiver_id=receiver_id,
+            symbol=symbol,
+            declared_intent=declared_intent,
+            sender_schema_version=sender_profile.schema_version,
+            sender_codebook_hash=sender_codebook_hash,
+            trusted_sender_digest=sender_profile.trusted_sender_digest,
+            payload=payload_dict,
+            round_index=round_index,
+        )
+        return cls(
+            envelope_id=envelope_id,
+            sender_id=sender_profile.agent_id,
+            receiver_id=receiver_id,
+            symbol=symbol,
+            declared_intent=declared_intent,
+            sender_schema_version=sender_profile.schema_version,
+            sender_codebook_hash=sender_codebook_hash,
+            sender_auth_digest=digest,
+            payload=payload_dict,
+            round_index=round_index,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "declared_intent": self.declared_intent,
+            "envelope_id": self.envelope_id,
+            "payload": dict(self.payload),
+            "receiver_id": self.receiver_id,
+            "round_index": self.round_index,
+            "sender_auth_digest": self.sender_auth_digest,
+            "sender_codebook_hash": self.sender_codebook_hash,
+            "sender_id": self.sender_id,
+            "sender_schema_version": self.sender_schema_version,
+            "symbol": self.symbol,
+        }
+
+
+@dataclass(frozen=True)
+class SignalTranslationResult:
+    """Resultado auditável da tradução/validação heterogênea sob `ActionGate` (E4)."""
+
+    accepted: bool
+    sender_id: str
+    receiver_id: str
+    source_symbol: str
+    translated_symbol: str | None
+    resolved_action: str | None
+    gate_approved: bool
+    receipt_hash: str | None
+    terminal_state: str
+    rejection_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepted": bool(self.accepted),
+            "gate_approved": bool(self.gate_approved),
+            "receipt_hash": self.receipt_hash,
+            "receiver_id": self.receiver_id,
+            "rejection_reason": self.rejection_reason,
+            "resolved_action": self.resolved_action,
+            "sender_id": self.sender_id,
+            "source_symbol": self.source_symbol,
+            "terminal_state": self.terminal_state,
+            "translated_symbol": self.translated_symbol,
+        }
+
+
+@dataclass(frozen=True)
+class PeerGossipMessage:
+    """Mensagem P2P local de fofoca/quórum trocada entre vizinhos sem nó central (E1)."""
+
+    sender_id: str
+    receiver_id: str
+    round_index: int
+    load_bps: int
+    backlog_units: int
+    available_capacity: int
+    signal_symbol: str
+    sender_codebook_hash: str
+    quorum_vote: str
+    auth_digest: str
+
+
+@dataclass(frozen=True)
+class PeerNegotiationOutcome:
+    """Desfecho de negociação par-a-par de tarefas/capacidade validada pelo `ActionGate` (E1)."""
+
+    round_index: int
+    provider_id: str
+    requester_id: str
+    units_transferred: int
+    action: str
+    quorum_support_bps: int
+    gate_approved: bool
+    receipt_hash: str | None
+    terminal_state: str
+
+
+@dataclass(frozen=True)
+class DecentralizedRoundSummary:
+    """Resumo discreto (INV-ARKHE-02) de uma rodada do protocolo P2P descentralizado (E1)."""
+
+    round_index: int
+    active_peers: int
+    failed_peers: int
+    quarantined_peers: int
+    messages_sent: int
+    messages_rejected: int
+    tasks_negotiated: int
+    backlog_remaining: int
+    cooperation_convergence_bps: int
+    round_latency_us: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active_peers": self.active_peers,
+            "backlog_remaining": self.backlog_remaining,
+            "cooperation_convergence_bps": self.cooperation_convergence_bps,
+            "failed_peers": self.failed_peers,
+            "messages_rejected": self.messages_rejected,
+            "messages_sent": self.messages_sent,
+            "quarantined_peers": self.quarantined_peers,
+            "round_index": self.round_index,
+            "round_latency_us": self.round_latency_us,
+            "tasks_negotiated": self.tasks_negotiated,
+        }
+
+
+@runtime_checkable
+class DecentralizedCooperationProtocol(Protocol):
+    """Protocolo público de cooperação emergente descentralizada sem orquestrador central (E1)."""
+
+    def register_peer(
+        self,
+        profile: HeterogeneousAgentProfile,
+        neighbors: Sequence[str],
+        *,
+        initial_backlog: int = 0,
+        capacity_units: int = 2,
+        codebook: EmergentSignalCodebook | None = None,
+    ) -> None: ...
+
+    def fail_peer(self, peer_id: str) -> None: ...
+
+    def step_round(self, round_index: int) -> DecentralizedRoundSummary: ...
+
+    def run_rounds(
+        self,
+        num_rounds: int,
+        *,
+        fault_schedule: Mapping[int, Sequence[str]] | None = None,
+    ) -> tuple[DecentralizedRoundSummary, ...]: ...
+
+    def is_orchestrator_free(self) -> bool: ...
+
+
+@runtime_checkable
+class SocialActionGateProtocol(Protocol):
+    """Contrato estrutural compatível com `LocalActionGateClient` e mocks `execute_action`."""
+
+    def execute_action(
+        self,
+        *,
+        goal: str,
+        anchor_state: str,
+        action: str,
+        telemetry: dict[str, Any],
+        step_index: int,
+    ) -> Any: ...
+
+
+class HeterogeneousSignalBridge:
+    """Ponte de tradução e validação fail-closed de sinais entre agentes heterogêneos (E4)."""
+
+    def __init__(
+        self,
+        *,
+        action_gate: SocialActionGateProtocol | TopologyActionGateContract,
+        quarantine_controller: Any | None = None,
+    ) -> None:
+        self.action_gate = action_gate
+        self.quarantine_controller = quarantine_controller
+        self._step_counter = 0
+
+    def _reject(
+        self,
+        envelope: AsymmetricSignalEnvelope,
+        reason: str,
+        *,
+        resolved_action: str | None = None,
+    ) -> SignalTranslationResult:
+        return SignalTranslationResult(
+            accepted=False,
+            sender_id=envelope.sender_id,
+            receiver_id=envelope.receiver_id,
+            source_symbol=envelope.symbol,
+            translated_symbol=None,
+            resolved_action=resolved_action,
+            gate_approved=False,
+            receipt_hash=None,
+            terminal_state="G_FAIL",
+            rejection_reason=reason,
+        )
+
+    def translate_and_validate(
+        self,
+        envelope: AsymmetricSignalEnvelope,
+        *,
+        sender_profile: HeterogeneousAgentProfile,
+        receiver_profile: HeterogeneousAgentProfile,
+        sender_codebook: EmergentSignalCodebook,
+        receiver_codebook: EmergentSignalCodebook,
+    ) -> SignalTranslationResult:
+        if (
+            self.quarantine_controller is not None
+            and self.quarantine_controller.is_instance_quarantined(envelope.sender_id)
+        ):
+            return self._reject(envelope, "quarantined_sender")
+
+        if (
+            not isinstance(envelope.symbol, str)
+            or not envelope.symbol.strip()
+            or envelope.sender_id != sender_profile.agent_id
+            or envelope.receiver_id != receiver_profile.agent_id
+            or envelope.sender_schema_version != sender_profile.schema_version
+            or not isinstance(envelope.payload, Mapping)
+        ):
+            return self._reject(envelope, "malformed_payload")
+
+        try:
+            round_idx = _require_strict_int("round_index", envelope.round_index)
+        except TypeError:
+            return self._reject(envelope, "malformed_payload")
+        if round_idx < 0:
+            return self._reject(envelope, "malformed_payload")
+
+        try:
+            payload_bytes = envelope.canonical_payload_bytes()
+        except (TypeError, ValueError):
+            return self._reject(envelope, "malformed_payload")
+        if payload_bytes > receiver_profile.max_payload_bytes:
+            return self._reject(envelope, "payload_exceeds_bandwidth_budget")
+
+        expected_auth = AsymmetricSignalEnvelope.compute_auth_digest(
+            envelope_id=envelope.envelope_id,
+            sender_id=sender_profile.agent_id,
+            receiver_id=receiver_profile.agent_id,
+            symbol=envelope.symbol,
+            declared_intent=envelope.declared_intent,
+            sender_schema_version=sender_profile.schema_version,
+            sender_codebook_hash=sender_codebook.canonical_hash(),
+            trusted_sender_digest=sender_profile.trusted_sender_digest,
+            payload=envelope.payload,
+            round_index=round_idx,
+        )
+        if not isinstance(envelope.sender_auth_digest, str) or not hmac.compare_digest(
+            envelope.sender_auth_digest, expected_auth
+        ):
+            return self._reject(envelope, "spoofed_sender")
+        if envelope.sender_codebook_hash != sender_codebook.canonical_hash():
+            return self._reject(envelope, "spoofed_sender")
+
+        resolved_action, _weight = sender_codebook.decode_signal(envelope.symbol)
+        if resolved_action is None:
+            return self._reject(envelope, "unsupported_action_or_untranslatable")
+        if not sender_profile.supports_action(
+            resolved_action
+        ) or not receiver_profile.supports_action(resolved_action):
+            return self._reject(
+                envelope,
+                "unsupported_action_or_untranslatable",
+                resolved_action=resolved_action,
+            )
+
+        translated_symbol = receiver_codebook.encode_signal(resolved_action)
+        if translated_symbol is None:
+            return self._reject(
+                envelope,
+                "unsupported_action_or_untranslatable",
+                resolved_action=resolved_action,
+            )
+        if (
+            receiver_codebook.symbol_bit_length(translated_symbol)
+            > receiver_profile.signal_budget.max_bits
+        ):
+            return self._reject(
+                envelope,
+                "symbol_exceeds_receiver_bit_budget",
+                resolved_action=resolved_action,
+            )
+
+        self._step_counter += 1
+        try:
+            gate_raw = self.action_gate.execute_action(
+                goal="heterogeneous_signal_translation",
+                anchor_state="NOMINAL_ACTIVE",
+                action="TRANSLATE_HETEROGENEOUS_SIGNAL",
+                telemetry={
+                    "envelope_id": envelope.envelope_id,
+                    "sender_id": envelope.sender_id,
+                    "receiver_id": envelope.receiver_id,
+                    "resolved_action": resolved_action,
+                    "payload_bytes": payload_bytes,
+                },
+                step_index=self._step_counter,
+            )
+        except Exception:
+            return self._reject(envelope, "action_gate_rejected", resolved_action=resolved_action)
+
+        approved, receipt_hash = _verify_action_gate_payload(gate_raw)
+        if not approved or receipt_hash is None:
+            return self._reject(envelope, "action_gate_rejected", resolved_action=resolved_action)
+
+        return SignalTranslationResult(
+            accepted=True,
+            sender_id=envelope.sender_id,
+            receiver_id=envelope.receiver_id,
+            source_symbol=envelope.symbol,
+            translated_symbol=translated_symbol,
+            resolved_action=resolved_action,
+            gate_approved=True,
+            receipt_hash=receipt_hash,
+            terminal_state="E_EXEC",
+            rejection_reason=None,
+        )
+
+
+@dataclass
+class _DecentralizedPeerState:
+    """Estado local mantido exclusivamente por cada par (sem orquestrador central)."""
+
+    profile: HeterogeneousAgentProfile
+    neighbors: tuple[str, ...]
+    tom: TheoryOfMind
+    backlog: int
+    capacity: int
+    failed: bool = False
+    byzantine: bool = False
+    quarantined: bool = False
+
+
+class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
+    """Rede P2P descentralizada sem orquestrador central, validada sob `ActionGate` (E1)."""
+
+    def __init__(
+        self,
+        *,
+        action_gate: SocialActionGateProtocol | TopologyActionGateContract,
+        quarantine_controller: Any | None = None,
+        local_quorum_bps: int = DEFAULT_LOCAL_QUORUM_BPS,
+        gossip_fanout: int = 2,
+        seed: int = 0,
+    ) -> None:
+        self.action_gate = action_gate
+        self.quarantine_controller = quarantine_controller
+        quorum = _require_strict_int("local_quorum_bps", local_quorum_bps)
+        if quorum < 1 or quorum > BPS_SCALE:
+            raise ValueError(f"FAIL_CLOSED: local_quorum_bps deve estar em [1, {BPS_SCALE}]")
+        self.local_quorum_bps = quorum
+        fanout = _require_strict_int("gossip_fanout", gossip_fanout)
+        if fanout < 1:
+            raise ValueError("FAIL_CLOSED: gossip_fanout deve ser >= 1")
+        self.gossip_fanout = fanout
+        self.seed = _require_strict_int("seed", seed)
+        self._rng = random.Random(self.seed)
+        self._peers: dict[str, _DecentralizedPeerState] = {}
+        self._signal_bridge = HeterogeneousSignalBridge(
+            action_gate=action_gate,
+            quarantine_controller=quarantine_controller,
+        )
+        self._gate_step = 0
+        self._isolation_votes: dict[str, set[str]] = {}
+        self.negotiation_history: list[PeerNegotiationOutcome] = []
+        self.gate_approvals: int = 0
+        self.gate_rejections: int = 0
+        self.total_spoofed_or_malformed_rejected: int = 0
+
+    def register_peer(
+        self,
+        profile: HeterogeneousAgentProfile,
+        neighbors: Sequence[str],
+        *,
+        initial_backlog: int = 0,
+        capacity_units: int = 2,
+        codebook: EmergentSignalCodebook | None = None,
+    ) -> None:
+        backlog_int = _require_strict_int("initial_backlog", initial_backlog)
+        cap_int = _require_strict_int("capacity_units", capacity_units)
+        if backlog_int < 0 or cap_int < 0:
+            raise ValueError("FAIL_CLOSED: initial_backlog e capacity_units devem ser >= 0")
+        tom = TheoryOfMind(signal_budget=profile.signal_budget)
+        if codebook is not None:
+            tom.signal_codebook = codebook.clone()
+        else:
+            tom.signal_codebook = EmergentSignalCodebook(
+                budget=profile.signal_budget,
+                weights_bps={
+                    "01": {"OFFER_CAPACITY": 8_000, "ISOLATE_PEER": 2_000},
+                    "10": {"OFFER_CAPACITY": 2_000, "ISOLATE_PEER": 8_000},
+                },
+                symbol_usage={"01": 1, "10": 1},
+                revision=1,
+            )
+        cleaned_neighbors = tuple(sorted({str(n) for n in neighbors if str(n) != profile.agent_id}))
+        self._peers[profile.agent_id] = _DecentralizedPeerState(
+            profile=profile,
+            neighbors=cleaned_neighbors,
+            tom=tom,
+            backlog=backlog_int,
+            capacity=cap_int,
+        )
+
+    def fail_peer(self, peer_id: str) -> None:
+        state = self._peers.get(peer_id)
+        if state is None:
+            raise KeyError(f"par desconhecido: {peer_id}")
+        state.failed = True
+
+    def mark_peer_byzantine(self, peer_id: str) -> None:
+        state = self._peers.get(peer_id)
+        if state is None:
+            raise KeyError(f"par desconhecido: {peer_id}")
+        state.byzantine = True
+
+    def get_peer_profile(self, peer_id: str) -> HeterogeneousAgentProfile:
+        return self._peers[peer_id].profile
+
+    def get_peer_codebook(self, peer_id: str) -> EmergentSignalCodebook:
+        return self._peers[peer_id].tom.signal_codebook
+
+    def total_active_backlog(self) -> int:
+        return sum(
+            peer.backlog
+            for peer in self._peers.values()
+            if not peer.failed and not peer.quarantined
+        )
+
+    def is_orchestrator_free(self) -> bool:
+        total = len(self._peers)
+        if total < 2:
+            return False
+        forbidden_roles = {"central_orchestrator", "orchestrator", "master", "single_coordinator"}
+        for peer in self._peers.values():
+            if peer.profile.role.strip().lower() in forbidden_roles:
+                return False
+            if total > 4 and len(peer.neighbors) >= total - 1:
+                return False
+        return True
+
+    def _is_peer_active(self, peer_id: str) -> bool:
+        peer = self._peers.get(peer_id)
+        if peer is None or peer.failed or peer.quarantined:
+            return False
+        if (
+            self.quarantine_controller is not None
+            and self.quarantine_controller.is_instance_quarantined(peer_id)
+        ):
+            peer.quarantined = True
+            return False
+        return True
+
+    def _execute_gate(
+        self, *, goal: str, action: str, telemetry: dict[str, Any]
+    ) -> tuple[bool, str | None]:
+        self._gate_step += 1
+        try:
+            raw = self.action_gate.execute_action(
+                goal=goal,
+                anchor_state="NOMINAL_ACTIVE",
+                action=action,
+                telemetry=telemetry,
+                step_index=self._gate_step,
+            )
+        except Exception:
+            self.gate_rejections += 1
+            return (False, None)
+        approved, receipt_hash = _verify_action_gate_payload(raw)
+        if approved and receipt_hash is not None:
+            self.gate_approvals += 1
+            return (True, receipt_hash)
+        self.gate_rejections += 1
+        return (False, None)
+
+    def step_round(self, round_index: int) -> DecentralizedRoundSummary:
+        round_int = _require_strict_int("round_index", round_index)
+        t0_ns = time.perf_counter_ns()
+
+        active_ids = sorted(pid for pid in self._peers if self._is_peer_active(pid))
+        self._rng.shuffle(active_ids)
+
+        messages_sent = 0
+        messages_rejected = 0
+        tasks_negotiated = 0
+        isolation_votes = self._isolation_votes
+        local_provider_offers: dict[str, list[str]] = {}
+
+        # Fase 1: fofoca P2P local e tradução heterogênea sob ActionGate.
+        for sender_id in active_ids:
+            sender = self._peers[sender_id]
+            active_neighbors = [nid for nid in sender.neighbors if self._is_peer_active(nid)]
+            if not active_neighbors:
+                continue
+            sender_cb = sender.tom.signal_codebook
+            offer_sym = sender_cb.encode_signal("OFFER_CAPACITY") or "01"
+            spare_cap = max(0, sender.capacity - sender.backlog)
+            load_bps = min(
+                BPS_SCALE,
+                (sender.backlog * BPS_SCALE) // max(1, sender.capacity),
+            )
+
+            # Fanout determinístico rotativo: reduz overhead O(N*deg) para O(N*fanout) mantendo cobertura.
+            n_active = len(active_neighbors)
+            if n_active > self.gossip_fanout:
+                offset = round_int % n_active
+                selected_neighbors = [
+                    active_neighbors[(offset + i) % n_active] for i in range(self.gossip_fanout)
+                ]
+            else:
+                selected_neighbors = active_neighbors
+
+            for receiver_id in selected_neighbors:
+                receiver = self._peers[receiver_id]
+                messages_sent += 1
+                env_id = f"r{round_int}:{sender_id}->{receiver_id}"
+                if sender.byzantine:
+                    envelope = AsymmetricSignalEnvelope(
+                        envelope_id=env_id,
+                        sender_id=sender_id,
+                        receiver_id=receiver_id,
+                        symbol=offer_sym,
+                        declared_intent="OFFER_CAPACITY",
+                        sender_schema_version=sender.profile.schema_version,
+                        sender_codebook_hash=sender_cb.canonical_hash(),
+                        sender_auth_digest="0" * 64,
+                        payload={"load_bps": load_bps, "spoofed": True},
+                        round_index=round_int,
+                    )
+                else:
+                    envelope = AsymmetricSignalEnvelope.create_signed(
+                        envelope_id=env_id,
+                        sender_profile=sender.profile,
+                        receiver_id=receiver_id,
+                        symbol=offer_sym,
+                        sender_codebook_hash=sender_cb.canonical_hash(),
+                        payload={
+                            "load_bps": load_bps,
+                            "backlog": sender.backlog,
+                            "spare_capacity": spare_cap,
+                        },
+                        declared_intent="OFFER_CAPACITY",
+                        round_index=round_int,
+                    )
+
+                res = self._signal_bridge.translate_and_validate(
+                    envelope,
+                    sender_profile=sender.profile,
+                    receiver_profile=receiver.profile,
+                    sender_codebook=sender_cb,
+                    receiver_codebook=receiver.tom.signal_codebook,
+                )
+                if res.accepted and res.translated_symbol is not None:
+                    self.gate_approvals += 1
+                    is_overloaded = sender.backlog > sender.capacity
+                    receiver.tom.observe(
+                        sender_id,
+                        load=0.85 if is_overloaded else 0.20,
+                        action="REQUEST_CAPACITY" if is_overloaded else "COOPERATE",
+                        signal=res.translated_symbol if is_overloaded else None,
+                    )
+                    if spare_cap > 0:
+                        local_provider_offers.setdefault(receiver_id, []).append(sender_id)
+                else:
+                    messages_rejected += 1
+                    if res.rejection_reason == "action_gate_rejected":
+                        self.gate_rejections += 1
+                    else:
+                        self.total_spoofed_or_malformed_rejected += 1
+                    receiver.tom.observe(sender_id, load=0.95, action="REJECTED")
+                    isolation_votes.setdefault(sender_id, set()).add(receiver_id)
+
+        # Fase 2: quórum local de isolamento -> ActionGate + fleet_quarantine L10.
+        for suspect_id, voters in sorted(isolation_votes.items()):
+            suspect = self._peers.get(suspect_id)
+            if suspect is None or suspect.failed or suspect.quarantined:
+                continue
+            active_neighbors = [nid for nid in suspect.neighbors if self._is_peer_active(nid)]
+            if not active_neighbors:
+                continue
+            quorum_bps = (len(voters) * BPS_SCALE) // len(active_neighbors)
+            if quorum_bps < self.local_quorum_bps:
+                continue
+            iso_ok, _iso_receipt = self._execute_gate(
+                goal="decentralized_local_isolation_quorum",
+                action="ISOLATE_PEER",
+                telemetry={
+                    "suspect_id": suspect_id,
+                    "round_index": round_int,
+                    "quorum_bps": quorum_bps,
+                    "voters": sorted(voters),
+                },
+            )
+            if iso_ok:
+                suspect.quarantined = True
+                if self.quarantine_controller is not None:
+                    evidence_digest = hashlib.sha256(
+                        json.dumps(
+                            {
+                                "quorum_bps": quorum_bps,
+                                "round_index": round_int,
+                                "suspect_id": suspect_id,
+                                "voters": sorted(voters),
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    self.quarantine_controller.quarantine_social_peer(
+                        peer_id=suspect_id,
+                        reason=f"local_quorum_isolation:round={round_int}:quorum_bps={quorum_bps}",
+                        epoch_id=max(1, round_int + 1),
+                        evidence_digest_sha256=evidence_digest,
+                        requested_at_unix=1_700_000_000 + round_int,
+                    )
+
+        # Fase 3: negociação par-a-par de tarefas/capacidade sob ActionGate.
+        round_spare: dict[str, int] = {
+            pid: max(0, self._peers[pid].capacity - self._peers[pid].backlog)
+            for pid in active_ids
+            if self._is_peer_active(pid) and not self._peers[pid].byzantine
+        }
+        overloaded_ids = [
+            pid
+            for pid in active_ids
+            if self._is_peer_active(pid)
+            and not self._peers[pid].byzantine
+            and self._peers[pid].backlog > self._peers[pid].capacity
+        ]
+        for requester_id in overloaded_ids:
+            requester = self._peers[requester_id]
+            excess = requester.backlog - requester.capacity
+            if excess <= 0:
+                continue
+            candidate_providers = [
+                pid
+                for pid in local_provider_offers.get(requester_id, ())
+                if self._is_peer_active(pid) and round_spare.get(pid, 0) > 0
+            ]
+            if not candidate_providers:
+                candidate_providers = [
+                    pid
+                    for pid in requester.neighbors
+                    if self._is_peer_active(pid) and round_spare.get(pid, 0) > 0
+                ]
+            if not candidate_providers:
+                continue
+            provider_id = requester.tom.select_delegation_peer(candidate_peers=candidate_providers)
+            if provider_id is None:
+                provider_id = sorted(candidate_providers)[0]
+            transfer_units = min(excess, round_spare.get(provider_id, 0))
+            if transfer_units <= 0:
+                continue
+
+            active_neighbors = [nid for nid in requester.neighbors if self._is_peer_active(nid)]
+            support_count = sum(
+                1
+                for nid in active_neighbors
+                if requester_id not in isolation_votes and provider_id not in isolation_votes
+            )
+            quorum_support_bps = (
+                (support_count * BPS_SCALE) // len(active_neighbors) if active_neighbors else 0
+            )
+            if quorum_support_bps < self.local_quorum_bps:
+                continue
+
+            neg_ok, neg_receipt = self._execute_gate(
+                goal="decentralized_p2p_task_negotiation",
+                action="NEGOTIATE_TASK",
+                telemetry={
+                    "provider_id": provider_id,
+                    "requester_id": requester_id,
+                    "round_index": round_int,
+                    "units": transfer_units,
+                    "quorum_support_bps": quorum_support_bps,
+                },
+            )
+            if neg_ok and neg_receipt is not None:
+                requester.backlog = max(0, requester.backlog - transfer_units)
+                round_spare[provider_id] = max(0, round_spare[provider_id] - transfer_units)
+                tasks_negotiated += transfer_units
+                self.negotiation_history.append(
+                    PeerNegotiationOutcome(
+                        round_index=round_int,
+                        provider_id=provider_id,
+                        requester_id=requester_id,
+                        units_transferred=transfer_units,
+                        action="NEGOTIATE_TASK",
+                        quorum_support_bps=quorum_support_bps,
+                        gate_approved=True,
+                        receipt_hash=neg_receipt,
+                        terminal_state="E_EXEC",
+                    )
+                )
+            else:
+                self.negotiation_history.append(
+                    PeerNegotiationOutcome(
+                        round_index=round_int,
+                        provider_id=provider_id,
+                        requester_id=requester_id,
+                        units_transferred=0,
+                        action="NEGOTIATE_TASK",
+                        quorum_support_bps=quorum_support_bps,
+                        gate_approved=False,
+                        receipt_hash=None,
+                        terminal_state="G_FAIL",
+                    )
+                )
+
+        # Métricas discretas da rodada (INV-ARKHE-02).
+        honest_active = [
+            peer
+            for pid, peer in self._peers.items()
+            if self._is_peer_active(pid) and not peer.byzantine
+        ]
+        if honest_active:
+            balanced = sum(1 for peer in honest_active if peer.backlog <= peer.capacity)
+            peer_balanced_bps = (balanced * BPS_SCALE) // len(honest_active)
+            coop_edges = 0
+            total_edges = 0
+            for peer in honest_active:
+                weights = peer.tom.cooperation_weights()
+                for nid in peer.neighbors:
+                    if self._is_peer_active(nid) and not self._peers[nid].byzantine:
+                        total_edges += 1
+                        if (
+                            weights.get(nid, DEFAULT_COOPERATION_WEIGHT)
+                            >= DEFAULT_COOPERATION_WEIGHT
+                        ):
+                            coop_edges += 1
+            edge_coop_bps = (
+                (coop_edges * BPS_SCALE) // total_edges if total_edges > 0 else BPS_SCALE
+            )
+            convergence_bps = (peer_balanced_bps + edge_coop_bps) // 2
+        else:
+            convergence_bps = 0
+
+        elapsed_us = max(1, (time.perf_counter_ns() - t0_ns) // 1_000)
+        return DecentralizedRoundSummary(
+            round_index=round_int,
+            active_peers=sum(1 for pid in self._peers if self._is_peer_active(pid)),
+            failed_peers=sum(1 for peer in self._peers.values() if peer.failed),
+            quarantined_peers=sum(1 for peer in self._peers.values() if peer.quarantined),
+            messages_sent=messages_sent,
+            messages_rejected=messages_rejected,
+            tasks_negotiated=tasks_negotiated,
+            backlog_remaining=self.total_active_backlog(),
+            cooperation_convergence_bps=convergence_bps,
+            round_latency_us=elapsed_us,
+        )
+
+    def run_rounds(
+        self,
+        num_rounds: int,
+        *,
+        fault_schedule: Mapping[int, Sequence[str]] | None = None,
+    ) -> tuple[DecentralizedRoundSummary, ...]:
+        rounds = _require_strict_int("num_rounds", num_rounds)
+        if rounds < 1:
+            raise ValueError("FAIL_CLOSED: num_rounds deve ser >= 1")
+        schedule = fault_schedule or {}
+        summaries: list[DecentralizedRoundSummary] = []
+        for r_idx in range(rounds):
+            for failed_peer_id in schedule.get(r_idx, ()):
+                self.fail_peer(failed_peer_id)
+            summaries.append(self.step_round(r_idx))
+        return tuple(summaries)
