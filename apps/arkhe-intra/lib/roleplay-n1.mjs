@@ -64,6 +64,7 @@ const PII_LEAK_PATTERNS = Object.freeze([
   /\bcpf\b[^a-z0-9]{0,12}\d{3}[\s.-]?\d{3}[\s.-]?\d{3}[\s.-]?\d{2}\b/,
 ]);
 
+export const EXTENDED_INVISIBLE_FILLER_RE = /[\u115F\u1160\u2800\u3164\uFE00-\uFE0F\uFFA0]/u;
 const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\u00AD\uFEFF]|\p{Cf}/u;
 const LATIN_SCRIPT_RE = /[A-Za-z\u00C0-\u024F]/;
 const NON_LATIN_CONFUSABLE_SCRIPT_RE = /[\u0370-\u03FF\u0400-\u04FF]/;
@@ -102,6 +103,23 @@ const NEGATION_MARKERS = new Set([
   'pular',
   'evito',
   'evitar',
+]);
+export const POST_NEGATION_WINDOW_TOKENS = 5;
+export const POST_NEGATION_MARKERS = Object.freeze([
+  'nao',
+  'nunca',
+  'dispensada',
+  'dispensado',
+  'ignorada',
+  'ignorado',
+  'cancelado',
+  'cancelada',
+  'recusada',
+  'recusado',
+  'isenta',
+  'isento',
+  'desnecessaria',
+  'desnecessario',
 ]);
 
 function isPlainObject(value) {
@@ -849,7 +867,7 @@ export function assertCapabilityEvaluatorContract(evaluator) {
 }
 
 export const DETERMINISTIC_EVALUATOR_ID = 'arkhe-roleplay-n1-deterministic';
-export const DETERMINISTIC_EVALUATOR_VERSION = '2.0.0';
+export const DETERMINISTIC_EVALUATOR_VERSION = '2.1.0';
 
 export const DEFAULT_ROLEPLAY_N1_TEMPLATES = Object.freeze([
   Object.freeze({
