@@ -1,3 +1,9 @@
+:root {
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+}
+
 /* Equipe & acesso — Dedicated Tenant Access Management Hub */
 .equipe-callout {
   display: flex;
@@ -72,7 +78,7 @@
   align-items: center;
   gap: 8px;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   border: 1px solid #d5dce6;
   font-size: 13px;
@@ -174,7 +180,7 @@
   margin: 0;
   padding: 8px 12px 8px 34px;
   min-height: 38px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   font-size: 13px;
 }
@@ -183,13 +189,13 @@
   margin: 0;
   min-height: 38px;
   padding: 6px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   font-size: 13px;
 }
 .equipe-toolbar .equipe-export-btn {
   min-height: 38px;
-  padding: 6px 12px;
+  padding: 8px 12px;
   font-size: 13px;
   white-space: nowrap;
 }
@@ -249,7 +255,7 @@
   padding: 2px 4px;
   margin: -2px -4px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   background: transparent;
   text-align: left;
   cursor: pointer;
@@ -276,7 +282,7 @@
   display: inline-flex;
   align-items: center;
   padding: 3px 9px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   font-size: 12px;
   font-weight: 500;
   background: #f2f4fa;
@@ -335,7 +341,7 @@
   align-items: center;
   justify-content: center;
   padding: 5px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   border: 0;
   background: transparent;
   color: #434655;
@@ -453,7 +459,7 @@
   background: var(--arkhe-surface-lowest, #ffffff);
   color: var(--arkhe-on-surface, #131b2e);
   border: 1px solid var(--arkhe-border, #e4e7ee);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   box-shadow: 0 20px 48px rgba(17, 34, 71, 0.24);
   padding: 24px;
   display: flex;
@@ -491,7 +497,7 @@
 .confirm-dialog-warning {
   margin: 0;
   padding: 12px 14px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: var(--arkhe-fail-bg, #ffdad6);
   color: var(--arkhe-fail, #ba1a1a);
   font-size: 13px;
@@ -549,7 +555,7 @@
 }
 .equipe-fp-box {
   padding: 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #f2f4fa;
   border: 1px solid #d5dce6;
 }
@@ -574,7 +580,7 @@
   font-weight: 600;
   cursor: pointer;
   padding: 2px 4px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 .equipe-fp-copy-link:hover {
   text-decoration: underline;
@@ -641,7 +647,7 @@
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #f8faff;
   border: 1px solid #e4e7ee;
   font-size: 12px;
@@ -749,7 +755,7 @@
 .equipe-batch-import {
   margin-top: 10px;
   padding: 14px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   border: 1px solid #d5dce6;
   background: #f8faff;
   display: flex;
@@ -819,7 +825,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 12px 14px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #eefaf2;
   border: 1px solid #bde4cc;
 }
@@ -851,7 +857,7 @@
   font-size: 12px;
   font-weight: 500;
   padding: 5px 10px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   cursor: pointer;
 }
 .equipe-action-btn:hover {

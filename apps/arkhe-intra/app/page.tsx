@@ -107,17 +107,17 @@ export default function Home() {
         <div className="metrics">
           <div>
             <span>DOCUMENTOS</span>
-            <strong>{data?.counts.documents ?? '—'}</strong>
+            <strong>{data?.counts.documents ?? '-'}</strong>
             <small>No repositório</small>
           </div>
           <div>
             <span>PUBLICADOS</span>
-            <strong className="text-primary">{data?.counts.published ?? '—'}</strong>
+            <strong className="text-primary">{data?.counts.published ?? '-'}</strong>
             <small>Com recibo verificado</small>
           </div>
           <div>
             <span>PARA VOCÊ</span>
-            <strong>{data?.counts.pending ?? '—'}</strong>
+            <strong>{data?.counts.pending ?? '-'}</strong>
             <small>Ações pendentes</small>
           </div>
         </div>
@@ -294,7 +294,7 @@ export default function Home() {
                 <ListTodo size={21} />
                 Minhas tarefas
               </h2>
-              <span className="pill">{data ? data.counts.pending : '—'} pendentes</span>
+              <span className="pill">{data ? data.counts.pending : '-'} pendentes</span>
             </div>
             {dashboard.isPending ? (
               <p className="thinking" role="status">
@@ -332,7 +332,7 @@ export default function Home() {
             <dl>
               <div>
                 <dt>Eventos registrados</dt>
-                <dd>{data?.counts.events ?? '—'}</dd>
+                <dd>{data?.counts.events ?? '-'}</dd>
               </div>
               <div>
                 <dt>Âncora Rekor</dt>

@@ -422,11 +422,11 @@ test('formatIssuedInvitesBulkCopy formats safe #token= links without query strin
 
   const lines = formatted.split('\n');
   assert.equal(lines.length, 2);
-  assert.equal(lines[0], 'ana@corp.com — https://intra.arkhe.test/registro#token=tok%2B1%2F2%3D3');
-  assert.equal(lines[1], 'bruno@corp.com — https://intra.arkhe.test/registro#token=tok_second');
+  assert.equal(lines[0], 'ana@corp.com - https://intra.arkhe.test/registro#token=tok%2B1%2F2%3D3');
+  assert.equal(lines[1], 'bruno@corp.com - https://intra.arkhe.test/registro#token=tok_second');
 
   for (const line of lines) {
-    const [, urlPart] = line.split(' — ');
+    const [, urlPart] = line.split(' - ');
     const parsed = new URL(urlPart);
     assert.equal(parsed.pathname, '/registro');
     assert.equal(parsed.search, '');

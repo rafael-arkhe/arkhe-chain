@@ -43,7 +43,7 @@ function roleLabel(role: string) {
 }
 
 function shortFingerprint(value: string) {
-  if (!value) return '—';
+  if (!value) return '-';
   if (value.length <= 12) return `b3:${value}`;
   return `b3:${value.slice(0, 6)}…${value.slice(-4)}`;
 }
@@ -222,7 +222,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                     <td className="directory-actions-cell">
                       {isOwner ? (
                         <span className="directory-muted" title="Contas de governança exigem recuperação operacional independente.">
-                          —
+                          -
                         </span>
                       ) : isRevoked ? (
                         <div className="directory-actions-group">
@@ -418,7 +418,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                   </label>
                   {request ? (
                     <label>
-                      Nova chave pública — confira por canal independente
+                      Nova chave pública: confira por canal independente
                       <textarea readOnly rows={3} value={request.publicKey} className="mono" />
                     </label>
                   ) : null}

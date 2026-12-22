@@ -543,11 +543,11 @@ function AuditTrail() {
       <div className="summary-grid">
         <div>
           <small>EVENTOS REGISTRADOS</small>
-          <strong>{data?.summary.totalEvents ?? '—'}</strong>
+          <strong>{data?.summary.totalEvents ?? '-'}</strong>
         </div>
         <div>
           <small>DOCUMENTOS NA TRILHA</small>
-          <strong>{data?.summary.distinctDocuments ?? '—'}</strong>
+          <strong>{data?.summary.distinctDocuments ?? '-'}</strong>
         </div>
         <div>
           <small>ÚLTIMO REGISTRO</small>
@@ -902,7 +902,7 @@ function AuditTrail() {
               </label>
               {signWithEd25519 ? (
                 <label className="auditoria-pem-field">
-                  <span>Chave privada Ed25519 (.pem) — assinada localmente no navegador</span>
+                  <span>Chave privada Ed25519 (.pem), assinada localmente no navegador</span>
                   <input
                     type="file"
                     accept=".pem"
@@ -1044,7 +1044,7 @@ function AuditTrail() {
                     job.signStatement ? (
                       <div className="auditoria-sign-box">
                         <label className="auditoria-pem-field">
-                          <span>Chave privada Ed25519 (.pem) — assinada localmente no navegador</span>
+                          <span>Chave privada Ed25519 (.pem), assinada localmente no navegador</span>
                           <input
                             type="file"
                             accept=".pem"

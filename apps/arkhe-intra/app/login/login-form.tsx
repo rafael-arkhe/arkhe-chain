@@ -49,7 +49,7 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
         <div>
           <p className="eyebrow">DIGITAL WORKPLACE FIDUCIÁRIO</p>
           <h1>Decisões claras.<br />Confiança verificável.</h1>
-          <p>Um lugar para conectar pessoas, documentos e evidências — com autoridade visível em cada etapa.</p>
+          <p>Um lugar para conectar pessoas, documentos e evidências, com autoridade visível em cada etapa.</p>
           <div className="login-features">
             <span><Fingerprint />Assinatura Ed25519</span>
             <span><FileCheck2 />Verificação independente</span>

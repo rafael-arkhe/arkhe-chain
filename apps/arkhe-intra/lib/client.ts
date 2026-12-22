@@ -328,7 +328,7 @@ export function formatIssuedInvitesBulkCopy(
     const email = typeof item?.email === 'string' ? item.email.replace(/[\r\n]+/g, ' ').trim() : '';
     const link = buildInviteRegistrationLink(origin, typeof item?.token === 'string' ? item.token : '');
     if (!email || !link) continue;
-    lines.push(`${email} — ${link}`);
+    lines.push(`${email} - ${link}`);
   }
   return lines.join('\n');
 }
