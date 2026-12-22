@@ -1,8 +1,10 @@
 {
   "commit": "68da70ef3",
   "target": "apps/arkhe-intra",
-  "note": "Frozen ratchet baseline. Default `slop:gate` fails on any net-new regression (current > baseline). Baseline may only move down.",
+  "note": "Frozen ratchet baseline across all 6 web apps. Default `slop:gate` fails on any net-new regression (current > baseline). Baseline may only move down.",
   "metrics": {
+    "dtcg_banned_palette_inventory": 0,
+    "dtcg_banned_semantic_refs": 0,
     "dtcg_banned_palette_refs": 2,
     "app_banned_palette_hits": 0,
     "hardcoded": 413,
@@ -20,5 +22,145 @@
     "sparkles": 0,
     "em_dashes": 11,
     "arrow_labels": 3
+  },
+  "targets": {
+    "apps/arkhe-intra": {
+      "commit": "68da70ef3",
+      "metrics": {
+        "dtcg_banned_palette_inventory": 0,
+        "dtcg_banned_semantic_refs": 0,
+        "app_banned_palette_hits": 0,
+        "hardcoded": 413,
+        "distinct_uncontracted_hex": 133,
+        "micro_text": 194,
+        "dim_text": 0,
+        "gradient_text": 0,
+        "radius_scales_max": 11,
+        "off_scale_spacing": 246,
+        "transition_all": 0,
+        "layout_animations": 0,
+        "interactive_divs": 0,
+        "focus_removed": 0,
+        "competing_libs": 0,
+        "sparkles": 0,
+        "em_dashes": 11,
+        "arrow_labels": 3
+      }
+    },
+    "apps/arkhe-enterprise": {
+      "commit": "e5154173a",
+      "metrics": {
+        "dtcg_banned_palette_inventory": 0,
+        "dtcg_banned_semantic_refs": 0,
+        "app_banned_palette_hits": 0,
+        "hardcoded": 0,
+        "distinct_uncontracted_hex": 0,
+        "micro_text": 4,
+        "dim_text": 0,
+        "gradient_text": 0,
+        "radius_scales_max": 2,
+        "off_scale_spacing": 4,
+        "transition_all": 0,
+        "layout_animations": 0,
+        "interactive_divs": 0,
+        "focus_removed": 0,
+        "competing_libs": 0,
+        "sparkles": 0,
+        "em_dashes": 3,
+        "arrow_labels": 0
+      }
+    },
+    "apps/arkhe-govtech": {
+      "commit": "e5154173a",
+      "metrics": {
+        "dtcg_banned_palette_inventory": 0,
+        "dtcg_banned_semantic_refs": 0,
+        "app_banned_palette_hits": 0,
+        "hardcoded": 0,
+        "distinct_uncontracted_hex": 0,
+        "micro_text": 0,
+        "dim_text": 0,
+        "gradient_text": 0,
+        "radius_scales_max": 0,
+        "off_scale_spacing": 0,
+        "transition_all": 0,
+        "layout_animations": 0,
+        "interactive_divs": 0,
+        "focus_removed": 0,
+        "competing_libs": 0,
+        "sparkles": 0,
+        "em_dashes": 0,
+        "arrow_labels": 0
+      }
+    },
+    "apps/preflight": {
+      "commit": "e5154173a",
+      "metrics": {
+        "dtcg_banned_palette_inventory": 0,
+        "dtcg_banned_semantic_refs": 0,
+        "app_banned_palette_hits": 17,
+        "hardcoded": 54,
+        "distinct_uncontracted_hex": 34,
+        "micro_text": 8,
+        "dim_text": 1,
+        "gradient_text": 0,
+        "radius_scales_max": 0,
+        "off_scale_spacing": 2,
+        "transition_all": 0,
+        "layout_animations": 0,
+        "interactive_divs": 0,
+        "focus_removed": 0,
+        "competing_libs": 0,
+        "sparkles": 0,
+        "em_dashes": 16,
+        "arrow_labels": 0
+      }
+    },
+    "apps/melodic-lab": {
+      "commit": "e5154173a",
+      "metrics": {
+        "dtcg_banned_palette_inventory": 0,
+        "dtcg_banned_semantic_refs": 0,
+        "app_banned_palette_hits": 14,
+        "hardcoded": 0,
+        "distinct_uncontracted_hex": 0,
+        "micro_text": 0,
+        "dim_text": 1,
+        "gradient_text": 0,
+        "radius_scales_max": 0,
+        "off_scale_spacing": 0,
+        "transition_all": 0,
+        "layout_animations": 0,
+        "interactive_divs": 0,
+        "focus_removed": 0,
+        "competing_libs": 0,
+        "sparkles": 0,
+        "em_dashes": 6,
+        "arrow_labels": 0
+      }
+    },
+    "apps/chladni-dashboard": {
+      "commit": "e5154173a",
+      "metrics": {
+        "dtcg_banned_palette_inventory": 0,
+        "dtcg_banned_semantic_refs": 0,
+        "app_banned_palette_hits": 1,
+        "hardcoded": 214,
+        "distinct_uncontracted_hex": 141,
+        "micro_text": 0,
+        "dim_text": 0,
+        "gradient_text": 0,
+        "radius_scales_max": 0,
+        "off_scale_spacing": 31,
+        "transition_all": 0,
+        "layout_animations": 1,
+        "interactive_divs": 0,
+        "focus_removed": 0,
+        "competing_libs": 0,
+        "sparkles": 0,
+        "em_dashes": 0,
+        "arrow_labels": 0
+      }
+    }
   }
 }
