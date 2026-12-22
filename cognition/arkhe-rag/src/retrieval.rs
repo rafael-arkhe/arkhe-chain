@@ -87,19 +87,120 @@ impl RetrievalSecurityContext {
         Ok(ctx)
     }
 
-    /// Valida invariantes estruturais do contexto de segurança.
+    /// Valida invariantes estruturais do contexto de segurança em modo fail-closed.
     pub fn validate(&self) -> Result<(), SecurityContextError> {
+        let trimmed_tenant = self.tenant_id.trim();
+        if trimmed_tenant.is_empty() || self.tenant_id != trimmed_tenant {
+            RAG_SECURITY_REJECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return Err(SecurityContextError::InvalidTenantId);
+        }
+        if self.principal_roles.iter().any(|role| {
+            let trimmed = role.trim();
+            trimmed.is_empty() || role != trimmed
+        }) {
+            RAG_SECURITY_REJECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return Err(SecurityContextError::InvalidPrincipalRole);
+        }
         Ok(())
     }
 
     /// Filtra candidatos pós-recuperação em modo fail-closed segundo tenant, clearance e papéis.
     pub fn filter_candidates(
         &self,
-        _candidates: &[RetrievedChunkCandidate],
+        candidates: &[RetrievedChunkCandidate],
     ) -> Result<SecurityFilterReport, SecurityContextError> {
+        self.validate()?;
+
+        let mut authorized = Vec::with_capacity(candidates.len());
+        let mut rejections = Vec::new();
+
+        let mut record_rejection = |chunk_id: &str, reason: ChunkRejectionReason| {
+            RAG_SECURITY_REJECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            rejections.push(ChunkRejectionAudit {
+                chunk_id: chunk_id.to_string(),
+                reason,
+            });
+        };
+
+        for candidate in candidates {
+            let trimmed_id = candidate.chunk_id.trim();
+            if trimmed_id.is_empty()
+                || candidate.chunk_id != trimmed_id
+                || !candidate.score.is_finite()
+            {
+                record_rejection(
+                    &candidate.chunk_id,
+                    ChunkRejectionReason::InvalidChunkMetadata,
+                );
+                continue;
+            }
+
+            let tenant_id = match candidate.tenant_id.as_deref() {
+                None => {
+                    record_rejection(&candidate.chunk_id, ChunkRejectionReason::MissingTenantId);
+                    continue;
+                }
+                Some(raw) if raw.trim().is_empty() => {
+                    record_rejection(&candidate.chunk_id, ChunkRejectionReason::MissingTenantId);
+                    continue;
+                }
+                Some(raw) if raw != raw.trim() || raw != self.tenant_id => {
+                    record_rejection(
+                        &candidate.chunk_id,
+                        ChunkRejectionReason::CrossTenantMismatch,
+                    );
+                    continue;
+                }
+                Some(raw) => raw,
+            };
+
+            let clearance_level = match candidate.clearance_level {
+                None => {
+                    record_rejection(
+                        &candidate.chunk_id,
+                        ChunkRejectionReason::MissingClearanceLevel,
+                    );
+                    continue;
+                }
+                Some(level) if level > self.clearance_level => {
+                    record_rejection(
+                        &candidate.chunk_id,
+                        ChunkRejectionReason::InsufficientClearance,
+                    );
+                    continue;
+                }
+                Some(level) => level,
+            };
+
+            if !candidate.allowed_roles.is_empty() {
+                if candidate.allowed_roles.iter().any(|role| {
+                    let trimmed = role.trim();
+                    trimmed.is_empty() || role != trimmed
+                }) {
+                    record_rejection(
+                        &candidate.chunk_id,
+                        ChunkRejectionReason::InvalidChunkMetadata,
+                    );
+                    continue;
+                }
+                if candidate.allowed_roles.is_disjoint(&self.principal_roles) {
+                    record_rejection(&candidate.chunk_id, ChunkRejectionReason::InsufficientRole);
+                    continue;
+                }
+            }
+
+            authorized.push(AuthorizedChunk {
+                chunk_id: candidate.chunk_id.clone(),
+                score: candidate.score,
+                text: candidate.text.clone(),
+                tenant_id: tenant_id.to_string(),
+                clearance_level,
+            });
+        }
+
         Ok(SecurityFilterReport {
-            authorized: Vec::new(),
-            rejections: Vec::new(),
+            authorized,
+            rejections,
         })
     }
 }
