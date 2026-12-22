@@ -878,6 +878,90 @@ class ReleaseGatesTests(unittest.TestCase):
                 msg=cmd_errors,
             )
 
+    def test_precommit_release_gates_hook_triggers_on_freshness_watched_paths(self) -> None:
+        precommit_path = ROOT / ".pre-commit-config.yaml"
+        self.assertTrue(precommit_path.is_file(), msg="Missing .pre-commit-config.yaml")
+
+        lines = precommit_path.read_text(encoding="utf-8").splitlines()
+        hook_fields: dict[str, str] | None = None
+        hook_indent: int | None = None
+
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+            if hook_fields is None:
+                if stripped == "- id: release-gates":
+                    hook_fields = {"id": "release-gates"}
+                    hook_indent = indent
+                continue
+
+            assert hook_indent is not None
+            if indent <= hook_indent:
+                break
+
+            key, sep, raw_value = stripped.partition(":")
+            if not sep:
+                continue
+            value = raw_value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            hook_fields[key.strip()] = value
+
+        self.assertIsNotNone(
+            hook_fields,
+            msg="Hook `release-gates` não encontrado em .pre-commit-config.yaml.",
+        )
+        assert hook_fields is not None
+
+        self.assertIn(
+            "scripts/check_release_gates.py --check",
+            hook_fields.get("entry", ""),
+            msg=f"Entry inesperada no hook release-gates: {hook_fields!r}",
+        )
+        self.assertEqual(
+            hook_fields.get("pass_filenames"),
+            "false",
+            msg=f"Hook release-gates deve definir pass_filenames: false ({hook_fields!r})",
+        )
+        self.assertNotIn(
+            "manual",
+            hook_fields.get("stages", ""),
+            msg=(
+                "Hook `release-gates` não pode ficar restrito a `stages: [manual]`; "
+                "deve executar automaticamente em commits que alterem FRESHNESS_WATCHED_PATHS."
+            ),
+        )
+
+        files_regex = hook_fields.get("files")
+        self.assertTrue(
+            files_regex,
+            msg="Hook `release-gates` deve declarar filtro `files:` cobrindo FRESHNESS_WATCHED_PATHS e docs/STATUS.md.",
+        )
+        assert files_regex is not None
+        pattern = re.compile(files_regex)
+
+        watched_paths = tuple(rg.FRESHNESS_WATCHED_PATHS) + (rg.STATUS_MD_REL,)
+        for watched_path in watched_paths:
+            self.assertIsNotNone(
+                pattern.search(watched_path),
+                msg=(
+                    f"Filtro `files: {files_regex!r}` do hook `release-gates` não casa com "
+                    f"caminho monitorado `{watched_path}`."
+                ),
+            )
+
+        for unrelated_path in ("README.md", ".github/workflows/ci.yml"):
+            self.assertIsNone(
+                pattern.search(unrelated_path),
+                msg=(
+                    f"Filtro `files: {files_regex!r}` do hook `release-gates` não deve "
+                    f"disparar para arquivo não relacionado `{unrelated_path}`."
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
