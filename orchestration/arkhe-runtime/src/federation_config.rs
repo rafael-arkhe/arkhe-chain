@@ -600,6 +600,7 @@ impl FederationConfig {
         }
 
         let seam_s7 = SeamS7PublisherConfig::from_env()?;
+        let fleet_ood_reporter = FleetOodReporterConfig::from_env()?;
         let quorum_n = regional_hubs.len();
         let cfg = Self {
             instance_id,
@@ -618,7 +619,7 @@ impl FederationConfig {
             correlated_audit_path,
             emergent_policy_budget,
             seam_s7,
-            fleet_ood_reporter: None,
+            fleet_ood_reporter,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(Some(cfg))
@@ -864,6 +865,89 @@ impl SeamS7PublisherConfig {
 }
 
 impl FleetOodReporterConfig {
+    /// Carrega a configuração do reporter L10 -> `AegisPolicyRegistry` a partir das variáveis
+    /// de ambiente `ARKHE_FLEET_OOD_*`. Retorna `Ok(None)` somente quando nenhuma variável
+    /// `ARKHE_FLEET_OOD_*` está definida e `ARKHE_FLEET_OOD_STRICT` não está ativo.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let strict = parse_env_bool_strict("ARKHE_FLEET_OOD_STRICT")?.unwrap_or(false);
+        let rpc_url = env::var("ARKHE_FLEET_OOD_RPC_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let registry_address = env::var("ARKHE_FLEET_OOD_REGISTRY_ADDRESS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let reporter_sender = env::var("ARKHE_FLEET_OOD_REPORTER_SENDER")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let has_policy_id = env::var("ARKHE_FLEET_OOD_POLICY_ID")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_connect_timeout = env::var("ARKHE_FLEET_OOD_CONNECT_TIMEOUT_MS")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_request_timeout = env::var("ARKHE_FLEET_OOD_REQUEST_TIMEOUT_MS")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+
+        if !strict
+            && rpc_url.is_none()
+            && registry_address.is_none()
+            && reporter_sender.is_none()
+            && !has_policy_id
+            && !has_connect_timeout
+            && !has_request_timeout
+        {
+            return Ok(None);
+        }
+
+        let rpc_url = rpc_url.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_FLEET_OOD_RPC_URL é obrigatório quando FleetOodDemotionReporter está habilitado"
+                .to_string()
+        })?;
+        let registry_address = registry_address.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_FLEET_OOD_REGISTRY_ADDRESS é obrigatório quando FleetOodDemotionReporter está habilitado"
+                .to_string()
+        })?;
+        let reporter_sender = reporter_sender.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_FLEET_OOD_REPORTER_SENDER é obrigatório quando FleetOodDemotionReporter está habilitado"
+                .to_string()
+        })?;
+        let policy_id = decode_non_zero_bytes32_env("ARKHE_FLEET_OOD_POLICY_ID")?;
+
+        let connect_timeout_ms = match env::var("ARKHE_FLEET_OOD_CONNECT_TIMEOUT_MS") {
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|e| {
+                format!("FAIL_CLOSED: ARKHE_FLEET_OOD_CONNECT_TIMEOUT_MS inválido: {e}")
+            })?,
+            _ => DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS,
+        };
+        let request_timeout_ms = match env::var("ARKHE_FLEET_OOD_REQUEST_TIMEOUT_MS") {
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|e| {
+                format!("FAIL_CLOSED: ARKHE_FLEET_OOD_REQUEST_TIMEOUT_MS inválido: {e}")
+            })?,
+            _ => DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS,
+        };
+
+        let cfg = Self {
+            rpc_url,
+            registry_address,
+            reporter_sender,
+            policy_id,
+            connect_timeout_ms,
+            request_timeout_ms,
+            strict,
+        };
+        cfg.validate().map_err(|e| {
+            format!("FAIL_CLOSED: configuração FleetOodDemotionReporter inválida: {e}")
+        })?;
+        Ok(Some(cfg))
+    }
+
     /// Valida em modo fail-closed os parâmetros de conexão, endereços EVM, `policy_id` não nulo
     /// e timeouts positivos do reporter L10 -> `AegisPolicyRegistry`.
     pub fn validate(&self) -> Result<(), FederationError> {

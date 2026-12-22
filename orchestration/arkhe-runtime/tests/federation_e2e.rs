@@ -5087,3 +5087,316 @@ async fn test_production_coordinator_wires_seam_s7_publisher_with_prereg_refutat
     rpc_server.abort();
     let _ = std::fs::remove_file(&audit_path);
 }
+
+#[tokio::test]
+async fn test_production_coordinator_wires_fleet_ood_demotion_reporter_from_env() {
+    use arkhe_federation_proto::{sign_quarantine_order, NetworkQuarantineOrder};
+    use arkhe_lease_distributor::keccak256_bytes;
+    use arkhe_runtime::evm_governance_hub::SEL_REPORT_FLEET_OOD_SHIFT;
+    use axum::{extract::State, response::Redirect, routing::post, Json, Router};
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+            for &k in keys {
+                std::env::remove_var(k);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                if let Some(val) = v {
+                    std::env::set_var(k, val);
+                } else {
+                    std::env::remove_var(k);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct CapturedTx {
+        from: String,
+        to: String,
+        calldata: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct MockOodRpcState {
+        captured_txs: Arc<Mutex<Vec<CapturedTx>>>,
+    }
+
+    async fn handle_ood_rpc(
+        State(state): State<MockOodRpcState>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "eth_sendTransaction" => {
+                let tx = &req["params"][0];
+                let from = tx["from"].as_str().unwrap_or("").to_string();
+                let to = tx["to"].as_str().unwrap_or("").to_string();
+                let data_hex = tx["data"]
+                    .as_str()
+                    .expect("missing calldata in eth_sendTransaction");
+                let calldata = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
+                    .expect("valid hex calldata");
+                let idx = {
+                    let mut guard = state.captured_txs.lock().unwrap();
+                    guard.push(CapturedTx { from, to, calldata });
+                    guard.len()
+                };
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": format!("0x{:064x}", idx)
+                }))
+            }
+            "eth_getTransactionReceipt" => {
+                let tx_hash = req["params"][0].as_str().unwrap_or("0x0");
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "status": "0x1",
+                        "transactionHash": tx_hash
+                    }
+                }))
+            }
+            other => panic!("unexpected JSON-RPC method: {other}"),
+        }
+    }
+
+    let rpc_state = MockOodRpcState {
+        captured_txs: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_router = Router::new()
+        .route("/", post(handle_ood_rpc))
+        .route("/redirect", post(|| async { Redirect::temporary("/") }))
+        .with_state(rpc_state.clone());
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_router).await;
+    });
+    let rpc_url = format!("http://{rpc_addr}/");
+    let redirect_rpc_url = format!("http://{rpc_addr}/redirect");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-fleet-ood-prod-env-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ca_path = tmp_dir.join("ca.pem");
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let audit_path = tmp_dir.join("audit.ndjson");
+    let audit_path_redirect = tmp_dir.join("audit_redirect.ndjson");
+    std::fs::write(&ca_path, b"test-ca-pem").unwrap();
+    std::fs::write(&cert_path, b"test-cert-pem").unwrap();
+    std::fs::write(&key_path, b"test-key-pem").unwrap();
+
+    let cog_key = SigningKey::from_bytes(&[0x31u8; 32]);
+    let ver_key = SigningKey::from_bytes(&[0x32u8; 32]);
+    let gateway_key = SigningKey::from_bytes(&[0x33u8; 32]);
+    let runtime_key = SigningKey::from_bytes(&[0x34u8; 32]);
+
+    const ENV_KEYS: &[&str] = &[
+        "ARKHE_COGNITION_GRPC_URL",
+        "ARKHE_VERIFIER_GRPC_URL",
+        "ARKHE_VERIFIER_QUORUM",
+        "ARKHE_FEDERATION_MTLS_CA_CERT",
+        "ARKHE_FEDERATION_MTLS_CERT",
+        "ARKHE_FEDERATION_MTLS_KEY",
+        "ARKHE_COGNITION_PUBKEY_HEX",
+        "ARKHE_VERIFIER_PUBKEY_HEX",
+        "ARKHE_GATEWAY_PUBKEY_HEX",
+        "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+        "ARKHE_CORRELATED_AUDIT_PATH",
+        "ARKHE_INSTANCE_ID",
+        "ARKHE_REGION_ID",
+        "ARKHE_SEAM_S7_STRICT",
+        "ARKHE_SEAM_S7_RPC_URL",
+        "ARKHE_SEAM_S7_CONTRACT_ADDRESS",
+        "ARKHE_SEAM_S7_GOVERNANCE_FROM",
+        "ARKHE_SEAM_S7_PREREG_REFUTATION_HASH",
+        "ARKHE_FLEET_OOD_STRICT",
+        "ARKHE_FLEET_OOD_RPC_URL",
+        "ARKHE_FLEET_OOD_REGISTRY_ADDRESS",
+        "ARKHE_FLEET_OOD_REPORTER_SENDER",
+        "ARKHE_FLEET_OOD_POLICY_ID",
+        "ARKHE_FLEET_OOD_CONNECT_TIMEOUT_MS",
+        "ARKHE_FLEET_OOD_REQUEST_TIMEOUT_MS",
+    ];
+    let _env_guard = EnvGuard::new(ENV_KEYS);
+
+    let instance_id = "runtime-prod-ood-node-1";
+    let registry_address = "0x00000000000000000000000000000000000000a8";
+    let reporter_sender = "0x00000000000000000000000000000000000000bb";
+    let policy_id = keccak256_bytes(b"arkhe-prod-fleet-ood-policy-v1");
+    let policy_id_hex = format!("0x{}", hex::encode(policy_id));
+
+    std::env::set_var("ARKHE_COGNITION_GRPC_URL", "https://127.0.0.1:50051");
+    std::env::set_var("ARKHE_VERIFIER_GRPC_URL", "https://127.0.0.1:50052");
+    std::env::set_var("ARKHE_FEDERATION_MTLS_CA_CERT", &ca_path);
+    std::env::set_var("ARKHE_FEDERATION_MTLS_CERT", &cert_path);
+    std::env::set_var("ARKHE_FEDERATION_MTLS_KEY", &key_path);
+    std::env::set_var(
+        "ARKHE_COGNITION_PUBKEY_HEX",
+        hex::encode(cog_key.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_VERIFIER_PUBKEY_HEX",
+        hex::encode(ver_key.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_GATEWAY_PUBKEY_HEX",
+        hex::encode(gateway_key.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+        hex::encode(runtime_key.to_bytes()),
+    );
+    std::env::set_var("ARKHE_CORRELATED_AUDIT_PATH", &audit_path);
+    std::env::set_var("ARKHE_INSTANCE_ID", instance_id);
+    std::env::set_var("ARKHE_REGION_ID", "sa-east-1");
+
+    // 1. Fail-closed: ARKHE_FLEET_OOD_STRICT=true sem RPC falha no startup.
+    std::env::set_var("ARKHE_FLEET_OOD_STRICT", "true");
+    let strict_err = FederationConfig::from_env("tenant-ood-prod")
+        .expect_err("ARKHE_FLEET_OOD_STRICT=true sem RPC deve falhar fechado no startup");
+    assert!(
+        strict_err.contains("FAIL_CLOSED") && strict_err.contains("ARKHE_FLEET_OOD_RPC_URL"),
+        "erro inesperado para strict sem RPC: {strict_err}"
+    );
+    std::env::remove_var("ARKHE_FLEET_OOD_STRICT");
+
+    // 2. Fail-closed: configuração parcial (apenas RPC) falha no startup em vez de degradar para None.
+    std::env::set_var("ARKHE_FLEET_OOD_RPC_URL", &rpc_url);
+    let partial_err = FederationConfig::from_env("tenant-ood-prod")
+        .expect_err("configuração parcial ARKHE_FLEET_OOD_* deve falhar fechado no startup");
+    assert!(
+        partial_err.contains("FAIL_CLOSED"),
+        "erro inesperado para configuração parcial: {partial_err}"
+    );
+
+    // 3. Configuração completa via env -> FederationConfig::from_env + FederationCoordinator::try_new_production.
+    std::env::set_var("ARKHE_FLEET_OOD_REGISTRY_ADDRESS", registry_address);
+    std::env::set_var("ARKHE_FLEET_OOD_REPORTER_SENDER", reporter_sender);
+    std::env::set_var("ARKHE_FLEET_OOD_POLICY_ID", &policy_id_hex);
+    std::env::set_var("ARKHE_FLEET_OOD_STRICT", "true");
+    std::env::set_var("ARKHE_FLEET_OOD_CONNECT_TIMEOUT_MS", "2000");
+    std::env::set_var("ARKHE_FLEET_OOD_REQUEST_TIMEOUT_MS", "5000");
+
+    let cfg = FederationConfig::from_env("tenant-ood-prod")
+        .expect("FederationConfig::from_env deve aceitar configuração completa ARKHE_FLEET_OOD_*")
+        .expect("FederationConfig::from_env deve retornar Some(cfg)");
+    assert!(
+        cfg.fleet_ood_reporter.is_some(),
+        "fleet_ood_reporter deve estar preenchido em FederationConfig"
+    );
+    let coordinator = FederationCoordinator::try_new_production(cfg, None)
+        .expect("try_new_production deve acoplar FleetOodDemotionReporter a partir do env");
+
+    // 4. Injeta evento L10 de queda de coerência/OOD no coordenador de produção e verifica JSON-RPC emitido.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut ood_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "ood-prod-e2e-order-1".into(),
+        issuer_hub_id: "hub-monitor-prod".into(),
+        region_id: "sa-east-1".into(),
+        reason: "coherence_drop_ood_shift_detected".into(),
+        coherence_score_e6: 180_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 600,
+        attestations: Vec::new(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        ood_hold_state: OodHoldState::OodHold as i32,
+    };
+    sign_quarantine_order(&mut ood_order, &gateway_key);
+
+    let ack = coordinator
+        .apply_network_quarantine_order(ood_order.clone(), now_unix)
+        .await
+        .expect("coordenador de produção deve emitir reporte OOD ao AegisPolicyRegistry");
+    assert!(ack.quarantine_active);
+
+    {
+        let txs = rpc_state.captured_txs.lock().unwrap();
+        assert_eq!(
+            txs.len(),
+            1,
+            "deve emitir exatamente 1 chamada eth_sendTransaction de demotion OOD"
+        );
+        let tx = &txs[0];
+        assert_eq!(tx.to, registry_address);
+        assert_eq!(tx.from, reporter_sender);
+        assert_eq!(tx.calldata.len(), 4 + 32 * 4);
+        assert_eq!(
+            &tx.calldata[0..4],
+            hex::decode(SEL_REPORT_FLEET_OOD_SHIFT).unwrap().as_slice(),
+            "seletor ABI deve ser reportFleetOodShift(bytes32,bytes32,bytes32,uint64)"
+        );
+        assert_eq!(
+            &tx.calldata[4..36],
+            &policy_id,
+            "policy_id no calldata deve corresponder ao ARKHE_FLEET_OOD_POLICY_ID configurado"
+        );
+        assert_eq!(
+            &tx.calldata[36..68],
+            &keccak256_bytes(instance_id.as_bytes()),
+            "instance_id hash no calldata deve corresponder ao ARKHE_INSTANCE_ID"
+        );
+    }
+
+    let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_contents.contains("fleet_ood_demotion_report"));
+    assert!(audit_contents.contains("ood-prod-e2e-order-1"));
+
+    // 5. Hardening HTTP (Policy::none): redirecionamento 307 no RPC falha fechado sem seguir redirect.
+    std::env::set_var("ARKHE_FLEET_OOD_RPC_URL", &redirect_rpc_url);
+    std::env::set_var("ARKHE_CORRELATED_AUDIT_PATH", &audit_path_redirect);
+    let redirect_cfg = FederationConfig::from_env("tenant-ood-prod")
+        .expect("configuração com endpoint redirect deve fazer parse")
+        .expect("Some(cfg)");
+    let redirect_coord = FederationCoordinator::try_new_production(redirect_cfg, None)
+        .expect("coordenador deve inicializar antes da chamada HTTP");
+    let mut ood_order_2 = ood_order;
+    ood_order_2.order_id = "ood-prod-e2e-order-redirect".into();
+    ood_order_2.canonical_digest.clear();
+    ood_order_2.signer_public_key.clear();
+    ood_order_2.signature.clear();
+    sign_quarantine_order(&mut ood_order_2, &gateway_key);
+
+    let redirect_err = redirect_coord
+        .apply_network_quarantine_order(ood_order_2, now_unix)
+        .await
+        .expect_err("redirecionamento HTTP deve falhar fechado em Policy::none()");
+    assert!(
+        matches!(redirect_err, FederationError::FleetOodReportFailed { .. }),
+        "esperado FleetOodReportFailed para redirect bloqueado, obtido: {redirect_err:?}"
+    );
+    assert_eq!(
+        rpc_state.captured_txs.lock().unwrap().len(),
+        1,
+        "redirect bloqueado nunca pode chegar ao handler /"
+    );
+
+    rpc_server.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

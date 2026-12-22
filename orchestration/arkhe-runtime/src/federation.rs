@@ -20,7 +20,9 @@ use crate::emergent_aggregator::{
     CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
     FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
 };
-use crate::evm_governance_hub::FleetOodDemotionReporter;
+use crate::evm_governance_hub::{
+    EvmGovernanceHubClient, EvmHubAddresses, FleetOodDemotionReporter,
+};
 use crate::federation_config::parse_env_bool_strict;
 pub use crate::federation_config::{
     EffectProfile, EvidenceAnchorEndpoint, FederatedExecutionOutcome, FederationAuditEvent,
@@ -1206,6 +1208,10 @@ impl FederationCoordinator {
                 "ARKHE_SEAM_S7_STRICT=true exige SeamS7PublisherConfig válido (RPC, contrato, governança e prereg_refutation_hash)".into(),
             ));
         }
+        let fleet_ood_cfg = config.fleet_ood_reporter.clone();
+        if let Some(ref fleet_ood) = fleet_ood_cfg {
+            fleet_ood.validate()?;
+        }
 
         let mut coordinator = Self::try_new(config)?
             .with_audit_sink(Arc::new(sink))
@@ -1224,6 +1230,31 @@ impl FederationCoordinator {
                 .with_strict_seam_s7_publishing(seam_s7.strict)
                 .with_seam_s7_envelope_config(seam_s7.envelope)
                 .with_seam_s7_prereg_refutation_hash(seam_s7.prereg_refutation_hash);
+        }
+        if let Some(fleet_ood) = fleet_ood_cfg {
+            let hub_client = EvmGovernanceHubClient::new_with_timeouts(
+                fleet_ood.rpc_url,
+                EvmHubAddresses {
+                    action_gate: String::new(),
+                    safety_plane: String::new(),
+                    aegis_policy_registry: fleet_ood.registry_address,
+                    model_registry: String::new(),
+                    wavs_sgx_tee_verifier: String::new(),
+                    receipt_anchor: String::new(),
+                },
+                Duration::from_millis(fleet_ood.connect_timeout_ms),
+                Duration::from_millis(fleet_ood.request_timeout_ms),
+            )
+            .map_err(|e| {
+                FederationError::InvalidConfig(format!(
+                    "falha ao inicializar FleetOodDemotionReporter (EvmGovernanceHubClient): {e}"
+                ))
+            })?
+            .with_ood_reporter_sender(fleet_ood.reporter_sender);
+            let reporter: Arc<dyn FleetOodDemotionReporter> = Arc::new(hub_client);
+            coordinator = coordinator
+                .with_fleet_ood_reporter(reporter)
+                .with_fleet_ood_policy_id(fleet_ood.policy_id);
         }
         coordinator
             .logical_clock
