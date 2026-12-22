@@ -171,9 +171,9 @@ jobs:
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
-            grep -q "kind: PeerAuthentication" "/tmp/arkhe-$cloud-deployment.yaml"
-            grep -q "mode: STRICT" "/tmp/arkhe-$cloud-deployment.yaml"
-            grep -q "kind: AuthorizationPolicy" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "security.arkhe.io/mesh-provider: cilium" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "security.arkhe.io/mtls-mode: strict" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "mode: required" "/tmp/arkhe-$cloud-deployment.yaml"
             grep -q "kind: CiliumNetworkPolicy" "/tmp/arkhe-$cloud-deployment.yaml"
             if grep -q -E "nvidia\.com/gpu|runtimeClassName:" "/tmp/arkhe-$cloud-deployment.yaml"; then
               echo "FAIL: GPU fields unexpectedly rendered when gpu.enabled=false" >&2
