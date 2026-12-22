@@ -113,7 +113,7 @@ fn resolve_witness_path(cli_witness: Option<PathBuf>) -> Result<Option<PathBuf>>
     if let Some(path) = cli_witness {
         anyhow::ensure!(
             !path.as_os_str().is_empty() && !path.to_string_lossy().trim().is_empty(),
-            "{ERR_WITNESS_REQUIRED}: caminho da testemunha externa (--witness) não pode ser vazio"
+            "FAIL_CLOSED ({ERR_WITNESS_REQUIRED}): caminho da testemunha externa (--witness) não pode ser vazio"
         );
         return Ok(Some(path));
     }
@@ -121,7 +121,7 @@ fn resolve_witness_path(cli_witness: Option<PathBuf>) -> Result<Option<PathBuf>>
         Some(value) => {
             anyhow::ensure!(
                 !value.is_empty() && !value.to_string_lossy().trim().is_empty(),
-                "{ERR_WITNESS_REQUIRED}: variável {WITNESS_ENV_VAR} não pode ser vazia"
+                "FAIL_CLOSED ({ERR_WITNESS_REQUIRED}): variável {WITNESS_ENV_VAR} não pode ser vazia"
             );
             Ok(Some(PathBuf::from(value)))
         }
@@ -134,24 +134,38 @@ fn open_store_with_policy(
     allow_unwitnessed: bool,
     command: &str,
 ) -> Result<Store> {
-    if let Some(path) = resolve_witness_path(witness_path)? {
-        let witness = Arc::new(FileCheckpointWitness::new(path));
-        return Store::open_with_witness(database, witness);
+    match (resolve_witness_path(witness_path)?, allow_unwitnessed) {
+        (Some(path), false) => {
+            anyhow::ensure!(
+                path != database,
+                "FAIL_CLOSED: arquivo da testemunha externa deve ser independente do banco SQLite"
+            );
+            let witness = Arc::new(FileCheckpointWitness::new(path));
+            Store::open_with_witness(database, witness)
+        }
+        (Some(_), true) => {
+            anyhow::bail!(
+                "FAIL_CLOSED: --allow-unwitnessed-dev não pode ser combinado com --witness ou {WITNESS_ENV_VAR}"
+            );
+        }
+        (None, true) => {
+            let warning = serde_json::json!({
+                "level": "WARN",
+                "code": "WARN_WITNESS_OMITTED",
+                "command": command,
+                "database": database.display().to_string(),
+                "env": WITNESS_ENV_VAR,
+                "message": "Executando em modo --allow-unwitnessed-dev sem testemunha externa (--witness / ARKHE_CRM_WITNESS_PATH); rollback completo do banco SQLite não será detectado."
+            });
+            eprintln!("{warning}");
+            Store::open(database)
+        }
+        (None, false) => {
+            anyhow::bail!(
+                "FAIL_CLOSED ({ERR_WITNESS_REQUIRED}): --witness ou {WITNESS_ENV_VAR} é obrigatório em modo fail-closed (use --allow-unwitnessed-dev apenas em desenvolvimento local)"
+            );
+        }
     }
-    anyhow::ensure!(
-        allow_unwitnessed,
-        "{ERR_WITNESS_REQUIRED}: --witness ou {WITNESS_ENV_VAR} é obrigatório em modo fail-closed (use --allow-unwitnessed-dev apenas em desenvolvimento local)"
-    );
-    let warning = serde_json::json!({
-        "level": "WARN",
-        "code": "WARN_WITNESS_OMITTED",
-        "command": command,
-        "database": database.display().to_string(),
-        "env": WITNESS_ENV_VAR,
-        "message": "Executando em modo --allow-unwitnessed-dev sem testemunha externa (--witness / ARKHE_CRM_WITNESS_PATH); rollback completo do banco SQLite não será detectado."
-    });
-    eprintln!("{warning}");
-    Store::open(database)
 }
 fn main() -> Result<()> {
     match Cli::parse().command {

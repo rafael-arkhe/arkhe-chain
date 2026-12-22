@@ -28,11 +28,12 @@ import check_stride_threat_models as stride  # noqa: E402
 
 
 def _stage_security_architecture_tree(tmp_root: Path) -> Path:
-    """Copia a matriz Zero-Trust, SECURITY-MODEL.md e PULL_REQUEST_TEMPLATE.md para um diretório temporário."""
+    """Copia a matriz Zero-Trust, SECURITY-MODEL.md, PULL_REQUEST_TEMPLATE.md e overlays cloud para um diretório temporário."""
     for rel in (
         soc.ZERO_TRUST_MATRIX_REL_PATH,
         soc.SECURITY_MODEL_REL_PATH,
         soc.PR_TEMPLATE_REL_PATH,
+        *soc.CHART_CLOUD_VALUES_REL_PATHS,
     ):
         src = ROOT / rel
         dst = tmp_root / rel
@@ -336,9 +337,57 @@ def test_pr_template_and_matrix_link_ir_playbooks() -> None:
         )
 
 
+def test_zero_trust_matrix_mtls_drift_fails_audit() -> None:
+    """Reintroduzir afirmação desatualizada de mTLS não implantado no chart falha com ZERO_TRUST_MATRIX_MTLS_DRIFT."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = _stage_security_architecture_tree(Path(tmp))
+        matrix_path = tmp_root / soc.ZERO_TRUST_MATRIX_REL_PATH
+        original = matrix_path.read_text(encoding="utf-8")
+        stale_clause = (
+            "Malha **SPIFFE/SPIRE + mTLS** leste-oeste entre pods ainda "
+            "**não implantada** no chart `arkhe-service`."
+        )
+        if soc.ZERO_TRUST_MATRIX_STALE_MTLS_RE.search(
+            soc._MARKDOWN_DECORATION_RE.sub("", original)
+        ):
+            mutated = original
+        else:
+            mutated = original.replace(
+                "Data Plane HTTP/API",
+                f"Data Plane HTTP/API | {stale_clause}",
+                1,
+            )
+        matrix_path.write_text(mutated, encoding="utf-8")
+
+        findings = soc.audit_zero_trust_matrix(tmp_root)
+        codes = {f.code for f in findings}
+        assert soc.ZERO_TRUST_MATRIX_MTLS_DRIFT in codes, (
+            f"Esperado erro fail-closed {soc.ZERO_TRUST_MATRIX_MTLS_DRIFT} ao reintroduzir "
+            f"afirmação desatualizada de mTLS no chart, obtido: {findings}"
+        )
+
+        # Se um overlay não declarar mtlsMode: STRICT, a deriva não deve disparar falsamente
+        aws_values = tmp_root / soc.CHART_CLOUD_VALUES_REL_PATHS[0]
+        aws_values.write_text(
+            aws_values.read_text(encoding="utf-8").replace(
+                "mtlsMode: STRICT", "mtlsMode: PERMISSIVE"
+            ),
+            encoding="utf-8",
+        )
+        findings_relaxed = soc.audit_zero_trust_matrix(tmp_root)
+        codes_relaxed = {f.code for f in findings_relaxed}
+        assert soc.ZERO_TRUST_MATRIX_MTLS_DRIFT not in codes_relaxed, (
+            f"Não deveria emitir {soc.ZERO_TRUST_MATRIX_MTLS_DRIFT} quando overlay não usa STRICT: "
+            f"{findings_relaxed}"
+        )
+
+
 class SecurityArchitectureTests(unittest.TestCase):
     def test_pr_template_and_matrix_link_ir_playbooks(self) -> None:
         test_pr_template_and_matrix_link_ir_playbooks()
+
+    def test_zero_trust_matrix_mtls_drift_fails_audit(self) -> None:
+        test_zero_trust_matrix_mtls_drift_fails_audit()
 
     def test_real_repository_passes_zero_trust_matrix_and_pr_template_audit(self) -> None:
         matrix_findings = soc.audit_zero_trust_matrix(ROOT)
