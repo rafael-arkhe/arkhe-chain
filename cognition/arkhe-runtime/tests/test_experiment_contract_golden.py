@@ -18,7 +18,9 @@ from arkhe_runtime.experiment_contract import (
     verify_cognitive_prereg_contract,
 )
 
-GOLDEN_VECTOR_PATH = Path(__file__).resolve().parents[3] / "tests" / "vectors" / "prereg_jcs_v1.json"
+GOLDEN_VECTOR_PATH = (
+    Path(__file__).resolve().parents[3] / "tests" / "vectors" / "prereg_jcs_v1.json"
+)
 
 
 def _load_golden_vectors() -> dict[str, Any]:
@@ -77,15 +79,13 @@ def test_prereg_jcs_digest_matches_golden_vector() -> None:
         expected_experiment_id=f2["experiment_id"],
     )
 
-    assert (
-        ec.jcs_canonical_bytes(verified.canonical_metrics_thresholds_payload())
-        == f2["metrics_thresholds_jcs_utf8"].encode("utf-8")
-    )
+    assert ec.jcs_canonical_bytes(verified.canonical_metrics_thresholds_payload()) == f2[
+        "metrics_thresholds_jcs_utf8"
+    ].encode("utf-8")
     assert verified.metrics_thresholds_digest == f2["metrics_thresholds_digest"]
-    assert (
-        ec.jcs_canonical_bytes(verified.signing_payload())
-        == f2["signing_payload_jcs_utf8"].encode("utf-8")
-    )
+    assert ec.jcs_canonical_bytes(verified.signing_payload()) == f2[
+        "signing_payload_jcs_utf8"
+    ].encode("utf-8")
     assert verified.signer_pubkey_hex == f2["signer_pubkey_hex"]
     assert verified.signature_hex == f2["signature_hex"]
     assert verified.canonical_digest() == f2["canonical_digest"]

@@ -1693,7 +1693,10 @@ def test_cognitive_prereg_contract_freezes_metrics_thresholds_and_rejects_postho
         key_registry=registry,
         expected_experiment_id=base_manifest.experiment_id,
     )
-    assert verified.metrics_thresholds_digest == prereg.compute_metrics_thresholds_digest()
+    golden_path = Path(__file__).resolve().parents[3] / "tests" / "vectors" / "prereg_jcs_v1.json"
+    golden_doc = json.loads(golden_path.read_text(encoding="utf-8"))
+    expected_golden_digest = golden_doc["cognitive_prereg_f2_default"]["metrics_thresholds_digest"]
+    assert verified.metrics_thresholds_digest == expected_golden_digest
 
     manifest_with_prereg = replace(base_manifest, cognitive_prereg_contract=prereg)
     manifest_with_prereg.validate()
