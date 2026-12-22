@@ -7,8 +7,10 @@ determinística, e expõe uma interface somente leitura para o planejador HTN.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import re
 import unicodedata
 import urllib.request
@@ -1235,6 +1237,221 @@ class LgpdTombstoneRecord:
     consistency_proof_digest: str
 
 
+def _get_aesgcm_types() -> tuple[Any, type[Exception]]:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    return AESGCM, InvalidTag
+
+
+def _subject_id_hash(subject_id: str) -> str:
+    cleaned = str(subject_id).strip()
+    if not cleaned:
+        raise PersistenceContinuityError(
+            "FAIL_CLOSED: subject_id não pode estar vazio",
+            code="FAIL_CLOSED:INVALID_SUBJECT_ID",
+        )
+    digest = hashlib.sha256(b"ARKHE-LGPD-SUBJECT-v1:" + cleaned.encode("utf-8")).hexdigest()
+    return "0x" + digest
+
+
+def _compute_policy_root(
+    policy_epoch: int,
+    safety_plane_epoch: int,
+    gov2_mandate: Gov2Mandate | None,
+) -> str:
+    payload = {
+        "policy_epoch": int(policy_epoch),
+        "safety_plane_epoch": int(safety_plane_epoch),
+        "mandate_id": gov2_mandate.mandate_id if gov2_mandate is not None else None,
+    }
+    return "0x" + _canonical_sha256(payload)
+
+
+def _compute_snapshot_anchor_digest(anchor: SnapshotAnchor) -> str:
+    payload = {
+        "snapshot_id": anchor.snapshot_id,
+        "anchor_seq": int(anchor.anchor_seq),
+        "mmr_leaf_count": int(anchor.mmr_leaf_count),
+        "mmr_root": anchor.mmr_root,
+        "log_head_digest": anchor.log_head_digest,
+        "state_root": anchor.state_root,
+        "policy_root": anchor.policy_root,
+        "policy_epoch": int(anchor.policy_epoch),
+        "safety_plane_epoch": int(anchor.safety_plane_epoch),
+        "retraction_count": int(anchor.retraction_count),
+        "prev_snapshot_id": anchor.prev_snapshot_id,
+    }
+    return "0x" + _canonical_sha256(payload)
+
+
+def _snapshot_anchor_to_dict(anchor: SnapshotAnchor) -> dict[str, Any]:
+    return {
+        "snapshot_id": anchor.snapshot_id,
+        "anchor_seq": int(anchor.anchor_seq),
+        "mmr_leaf_count": int(anchor.mmr_leaf_count),
+        "mmr_root": anchor.mmr_root,
+        "log_head_digest": anchor.log_head_digest,
+        "state_root": anchor.state_root,
+        "policy_root": anchor.policy_root,
+        "policy_epoch": int(anchor.policy_epoch),
+        "safety_plane_epoch": int(anchor.safety_plane_epoch),
+        "retraction_count": int(anchor.retraction_count),
+        "prev_snapshot_id": anchor.prev_snapshot_id,
+        "anchor_digest": anchor.anchor_digest,
+    }
+
+
+def _snapshot_anchor_from_dict(data: Mapping[str, Any]) -> SnapshotAnchor:
+    try:
+        anchor = SnapshotAnchor(
+            snapshot_id=str(data["snapshot_id"]),
+            anchor_seq=int(data["anchor_seq"]),
+            mmr_leaf_count=int(data["mmr_leaf_count"]),
+            mmr_root=_normalize_hex32(str(data["mmr_root"])),
+            log_head_digest=_normalize_hex32(str(data["log_head_digest"])),
+            state_root=_normalize_hex32(str(data["state_root"])),
+            policy_root=_normalize_hex32(str(data["policy_root"])),
+            policy_epoch=int(data["policy_epoch"]),
+            safety_plane_epoch=int(data["safety_plane_epoch"]),
+            retraction_count=int(data.get("retraction_count", 0)),
+            prev_snapshot_id=_normalize_hex32(str(data.get("prev_snapshot_id", ZERO_BYTES32_HEX))),
+            anchor_digest=str(data["anchor_digest"]),
+        )
+    except (KeyError, TypeError, ValueError, EpisodicMemoryVerificationError) as exc:
+        raise PersistenceContinuityError(
+            f"FAIL_CLOSED: SnapshotAnchor malformado: {exc}",
+            code="FAIL_CLOSED:MALFORMED_SNAPSHOT_ANCHOR",
+        ) from exc
+
+    expected_digest = _compute_snapshot_anchor_digest(anchor)
+    if anchor.anchor_digest != expected_digest:
+        raise PersistenceContinuityError(
+            "FAIL_CLOSED: anchor_digest divergente em SnapshotAnchor (checkpoint envenenado)",
+            code="FAIL_CLOSED:POISONED_SNAPSHOT_ANCHOR",
+        )
+    return anchor
+
+
+def _compute_continuity_token_digest(
+    *,
+    session_id: str,
+    snapshot_anchor: SnapshotAnchor,
+    last_committed_seq: int,
+    last_valid_frame_seq: int,
+    issued_at_seq: int,
+    policy_epoch: int,
+    safety_plane_epoch: int,
+) -> str:
+    payload = {
+        "session_id": session_id,
+        "snapshot_anchor_digest": snapshot_anchor.anchor_digest,
+        "snapshot_id": snapshot_anchor.snapshot_id,
+        "last_committed_seq": int(last_committed_seq),
+        "last_valid_frame_seq": int(last_valid_frame_seq),
+        "issued_at_seq": int(issued_at_seq),
+        "policy_epoch": int(policy_epoch),
+        "safety_plane_epoch": int(safety_plane_epoch),
+    }
+    return "0x" + _canonical_sha256(payload)
+
+
+def _tombstone_to_dict(record: LgpdTombstoneRecord) -> dict[str, Any]:
+    return {
+        "tombstone_id": record.tombstone_id,
+        "subject_id_hash": record.subject_id_hash,
+        "target_record_hashes": list(record.target_record_hashes),
+        "retraction_record_hash": record.retraction_record_hash,
+        "retraction_leaf_index": int(record.retraction_leaf_index),
+        "parent_hash": record.parent_hash,
+        "mmr_root_before": record.mmr_root_before,
+        "mmr_root_after": record.mmr_root_after,
+        "leaf_count_before": int(record.leaf_count_before),
+        "leaf_count_after": int(record.leaf_count_after),
+        "reason": record.reason,
+        "key_fingerprint": record.key_fingerprint,
+        "shredded_at_seq": int(record.shredded_at_seq),
+        "consistency_proof_digest": record.consistency_proof_digest,
+    }
+
+
+def _tombstone_from_dict(data: Mapping[str, Any]) -> LgpdTombstoneRecord:
+    return LgpdTombstoneRecord(
+        tombstone_id=str(data["tombstone_id"]),
+        subject_id_hash=str(data["subject_id_hash"]),
+        target_record_hashes=tuple(str(h) for h in data["target_record_hashes"]),
+        retraction_record_hash=str(data["retraction_record_hash"]),
+        retraction_leaf_index=int(data["retraction_leaf_index"]),
+        parent_hash=str(data["parent_hash"]),
+        mmr_root_before=str(data["mmr_root_before"]),
+        mmr_root_after=str(data["mmr_root_after"]),
+        leaf_count_before=int(data["leaf_count_before"]),
+        leaf_count_after=int(data["leaf_count_after"]),
+        reason=str(data["reason"]),
+        key_fingerprint=str(data["key_fingerprint"]),
+        shredded_at_seq=int(data["shredded_at_seq"]),
+        consistency_proof_digest=str(data["consistency_proof_digest"]),
+    )
+
+
+def _encode_retraction_leaf_hash(
+    *,
+    target_record_hashes: tuple[str, ...],
+    reason: str,
+    at_seq: int,
+    parent_hash: str,
+    subject_id_hash: str,
+    key_fingerprint: str,
+) -> str:
+    body = json.dumps(
+        {
+            "target_record_hashes": list(target_record_hashes),
+            "reason": reason,
+            "at_seq": int(at_seq),
+            "parent_hash": parent_hash,
+            "subject_id_hash": subject_id_hash,
+            "key_fingerprint": key_fingerprint,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return keccak256_hex(RETRACTION_PAYLOAD_DOMAIN + body)
+
+
+def _compute_consistency_proof_digest(
+    *,
+    leaf_count_before: int,
+    mmr_root_before: str,
+    leaf_count_after: int,
+    mmr_root_after: str,
+    prefix_hashes: Sequence[str],
+    suffix_hashes: Sequence[str],
+) -> str:
+    payload = {
+        "leaf_count_before": int(leaf_count_before),
+        "mmr_root_before": mmr_root_before,
+        "leaf_count_after": int(leaf_count_after),
+        "mmr_root_after": mmr_root_after,
+        "prefix_digest": _canonical_sha256({"hashes": list(prefix_hashes)}),
+        "suffix_digest": _canonical_sha256({"hashes": list(suffix_hashes)}),
+    }
+    return "0x" + _canonical_sha256(payload)
+
+
+def _fsync_directory(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(directory), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 class EpisodicMemoryWormGraphAdapter:
     """Adaptador de compatibilidade que expõe `EpisodicMemoryAdapter` como `WormGraphReceiptClient`.
 
@@ -1254,20 +1471,172 @@ class EpisodicMemoryWormGraphAdapter:
         self.storage_dir: Path | None = Path(storage_dir) if storage_dir is not None else None
         self.last_committed_seq: int = 0
         self.last_valid_frame_seq: int = 0
+        self._latest_anchor: SnapshotAnchor | None = None
+        self._anchor_history: list[SnapshotAnchor] = []
+        self._leaves: list[dict[str, Any]] = []
+        self._leaf_index_by_hash: dict[str, int] = {}
+        self._leaf_seq_by_hash: dict[str, int] = {}
+        self._retractions: list[LgpdTombstoneRecord] = []
+        self._retracted_hashes: set[str] = set()
+        self._subject_keys: dict[str, bytearray] = {}
+        self._shredded_subjects: set[str] = set()
+        self._pii_envelopes: dict[str, dict[str, Any]] = {}
+        self._last_wal_digest: str = ZERO_BYTES32_HEX
 
     @property
     def latest_snapshot_anchor(self) -> SnapshotAnchor | None:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        return self._latest_anchor
 
     @property
     def retractions(self) -> tuple[LgpdTombstoneRecord, ...]:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        return tuple(self._retractions)
 
     def is_retracted(self, receipt_hash: str) -> bool:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        try:
+            key = _normalize_hex32(receipt_hash)
+        except EpisodicMemoryVerificationError:
+            return False
+        return key in self._retracted_hashes
 
     def is_subject_shredded(self, subject_id: str) -> bool:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        return _subject_id_hash(subject_id) in self._shredded_subjects
+
+    def _ensure_safe_storage_dir(self) -> Path:
+        if self.storage_dir is None:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: storage_dir não configurado para persistência durável",
+                code="FAIL_CLOSED:STORAGE_DIR_NOT_CONFIGURED",
+            )
+        target = self.storage_dir
+        if os.path.islink(target):
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: symlink rejeitado em storage_dir ({target})",
+                code="FAIL_CLOSED:SYMLINK_REJECTED",
+            )
+        target.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink() or not target.is_dir():
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: storage_dir inválido ou symlink ({target})",
+                code="FAIL_CLOSED:SYMLINK_REJECTED",
+            )
+        return target
+
+    def _safe_storage_path(self, filename: str) -> Path:
+        if "/" in filename or "\\" in filename or ".." in filename:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: path traversal rejeitado: {filename!r}",
+                code="FAIL_CLOSED:PATH_TRAVERSAL_REJECTED",
+            )
+        base = self._ensure_safe_storage_dir()
+        base_resolved = base.resolve()
+        candidate = base / filename
+        if os.path.islink(candidate):
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: symlink rejeitado em arquivo de persistência ({candidate})",
+                code="FAIL_CLOSED:SYMLINK_REJECTED",
+            )
+        if candidate.resolve().parent != base_resolved:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: arquivo fora da raiz canônica de storage ({candidate})",
+                code="FAIL_CLOSED:PATH_TRAVERSAL_REJECTED",
+            )
+        return candidate
+
+    def _atomic_write_text(
+        self,
+        target: Path,
+        content: str,
+        *,
+        stop_before_rename: bool = False,
+    ) -> None:
+        tmp_path = self._safe_storage_path(f"{target.name}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp_path), flags, 0o600)
+        try:
+            os.write(fd, content.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if stop_before_rename:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: crash simulado antes do rename atômico de commit.anchor",
+                code="SIMULATED_CRASH_BEFORE_RENAME",
+            )
+        os.replace(str(tmp_path), str(target))
+        _fsync_directory(target.parent)
+
+    def _append_line_fsync(self, target: Path, line: str) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(target), flags, 0o600)
+        try:
+            os.write(fd, (line + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_directory(target.parent)
+
+    def _sync_onchain_leaves(self) -> None:
+        receipts = self.adapter.fetch_receipts(verify=self.verify)
+        for receipt in receipts:
+            key = receipt.receipt_hash
+            if key in self._leaf_index_by_hash:
+                idx = self._leaf_index_by_hash[key]
+                existing = self._leaves[idx]
+                if existing["leaf_hash"] != key:
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED: mutação retroativa detectada na folha histórica {idx}",
+                        code="FAIL_CLOSED:RETROACTIVE_LEAF_MUTATION",
+                    )
+                continue
+            parent_hash = self._leaves[-1]["leaf_hash"] if self._leaves else ZERO_BYTES32_HEX
+            self._leaves.append(
+                {
+                    "kind": "ActionGateReceipt",
+                    "leaf_hash": key,
+                    "parent_hash": parent_hash,
+                    "sequence": int(receipt.sequence),
+                }
+            )
+            self._leaf_index_by_hash[key] = len(self._leaves) - 1
+            self._leaf_seq_by_hash[key] = int(receipt.sequence)
+
+    def _persist_pii_vault_state(self) -> None:
+        if self.storage_dir is None:
+            return
+        keys_path = self._safe_storage_path("subject_keys.json")
+        keys_payload = {
+            "active_keys": {
+                subj_hash: base64.b64encode(bytes(dek)).decode("ascii")
+                for subj_hash, dek in sorted(self._subject_keys.items())
+            },
+            "shredded_subjects": sorted(self._shredded_subjects),
+        }
+        self._atomic_write_text(
+            keys_path,
+            json.dumps(keys_payload, sort_keys=True, separators=(",", ":")),
+        )
+
+        envelopes_path = self._safe_storage_path("pii_envelopes.json")
+        self._atomic_write_text(
+            envelopes_path,
+            json.dumps(self._pii_envelopes, sort_keys=True, separators=(",", ":")),
+        )
+
+    def _load_pii_vault_state(self) -> None:
+        if self.storage_dir is None:
+            return
+        keys_path = self._safe_storage_path("subject_keys.json")
+        if keys_path.exists():
+            raw = json.loads(keys_path.read_text(encoding="utf-8"))
+            self._subject_keys = {
+                str(subj_hash): bytearray(base64.b64decode(b64_key))
+                for subj_hash, b64_key in raw.get("active_keys", {}).items()
+            }
+            self._shredded_subjects = {str(s) for s in raw.get("shredded_subjects", [])}
+        envelopes_path = self._safe_storage_path("pii_envelopes.json")
+        if envelopes_path.exists():
+            raw_env = json.loads(envelopes_path.read_text(encoding="utf-8"))
+            self._pii_envelopes = {str(k): dict(v) for k, v in raw_env.items()}
 
     def commit_snapshot_anchor(
         self,
@@ -1276,13 +1645,323 @@ class EpisodicMemoryWormGraphAdapter:
         state_projection: Mapping[str, Any] | None = None,
         simulate_crash_stage: Literal["after_wal", "before_rename", "torn_wal"] | None = None,
     ) -> SnapshotAnchor:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        cleaned_session = str(session_id).strip()
+        if not cleaned_session:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: session_id não pode estar vazio",
+                code="FAIL_CLOSED:INVALID_SESSION_ID",
+            )
+        self._sync_onchain_leaves()
+
+        leaf_hashes = [str(item["leaf_hash"]) for item in self._leaves]
+        mmr_leaf_count = len(leaf_hashes)
+        mmr_root = compute_mmr_root(leaf_hashes)
+        log_head_digest = leaf_hashes[-1] if leaf_hashes else ZERO_BYTES32_HEX
+        next_anchor_seq = self.last_committed_seq + 1
+        prev_snapshot_id = (
+            self._latest_anchor.snapshot_id if self._latest_anchor is not None else ZERO_BYTES32_HEX
+        )
+        policy_root = _compute_policy_root(
+            self.adapter.policy_epoch,
+            self.adapter.safety_plane_epoch,
+            self.adapter.gov2_mandate,
+        )
+        state_root = "0x" + _canonical_sha256(
+            {
+                "session_id": cleaned_session,
+                "projection": dict(state_projection or {}),
+                "mmr_leaf_count": mmr_leaf_count,
+                "mmr_root": mmr_root,
+                "retraction_count": len(self._retractions),
+                "shredded_subjects": sorted(self._shredded_subjects),
+            }
+        )
+        snapshot_id = "0x" + _canonical_sha256(
+            {
+                "anchor_seq": next_anchor_seq,
+                "mmr_leaf_count": mmr_leaf_count,
+                "mmr_root": mmr_root,
+                "log_head_digest": log_head_digest,
+                "state_root": state_root,
+                "policy_root": policy_root,
+                "retraction_count": len(self._retractions),
+                "prev_snapshot_id": prev_snapshot_id,
+            }
+        )
+        unsigned_anchor = SnapshotAnchor(
+            snapshot_id=snapshot_id,
+            anchor_seq=next_anchor_seq,
+            mmr_leaf_count=mmr_leaf_count,
+            mmr_root=mmr_root,
+            log_head_digest=log_head_digest,
+            state_root=state_root,
+            policy_root=policy_root,
+            policy_epoch=int(self.adapter.policy_epoch),
+            safety_plane_epoch=int(self.adapter.safety_plane_epoch),
+            retraction_count=len(self._retractions),
+            prev_snapshot_id=prev_snapshot_id,
+            anchor_digest="",
+        )
+        anchor = SnapshotAnchor(
+            snapshot_id=unsigned_anchor.snapshot_id,
+            anchor_seq=unsigned_anchor.anchor_seq,
+            mmr_leaf_count=unsigned_anchor.mmr_leaf_count,
+            mmr_root=unsigned_anchor.mmr_root,
+            log_head_digest=unsigned_anchor.log_head_digest,
+            state_root=unsigned_anchor.state_root,
+            policy_root=unsigned_anchor.policy_root,
+            policy_epoch=unsigned_anchor.policy_epoch,
+            safety_plane_epoch=unsigned_anchor.safety_plane_epoch,
+            retraction_count=unsigned_anchor.retraction_count,
+            prev_snapshot_id=unsigned_anchor.prev_snapshot_id,
+            anchor_digest=_compute_snapshot_anchor_digest(unsigned_anchor),
+        )
+
+        if self.storage_dir is not None:
+            wal_path = self._safe_storage_path("wal.jsonl")
+            anchor_path = self._safe_storage_path("commit.anchor")
+            history_path = self._safe_storage_path("anchor_history.jsonl")
+
+            if simulate_crash_stage == "torn_wal":
+                self._append_line_fsync(wal_path, '{"wal_seq":999999,"truncated":')
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED: crash simulado com frame WAL rasgado",
+                    code="SIMULATED_CRASH_TORN_WAL",
+                )
+
+            next_wal_seq = self.last_valid_frame_seq + 1
+            frame_body = {
+                "wal_seq": next_wal_seq,
+                "anchor_seq": anchor.anchor_seq,
+                "prev_frame_digest": self._last_wal_digest,
+                "anchor": _snapshot_anchor_to_dict(anchor),
+                "leaves": list(self._leaves),
+                "retractions": [_tombstone_to_dict(r) for r in self._retractions],
+                "shredded_subjects": sorted(self._shredded_subjects),
+            }
+            frame_digest = "0x" + _canonical_sha256(frame_body)
+            frame_record = {**frame_body, "frame_digest": frame_digest}
+            self._append_line_fsync(
+                wal_path,
+                json.dumps(frame_record, sort_keys=True, separators=(",", ":")),
+            )
+            self.last_valid_frame_seq = next_wal_seq
+            self._last_wal_digest = frame_digest
+
+            if simulate_crash_stage == "after_wal":
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED: crash simulado após escrita do WAL sem commit.anchor",
+                    code="SIMULATED_CRASH_AFTER_WAL",
+                )
+
+            anchor_json = json.dumps(
+                _snapshot_anchor_to_dict(anchor), sort_keys=True, separators=(",", ":")
+            )
+            self._atomic_write_text(
+                anchor_path,
+                anchor_json,
+                stop_before_rename=(simulate_crash_stage == "before_rename"),
+            )
+            self._append_line_fsync(history_path, anchor_json)
+            self._persist_pii_vault_state()
+
+        self._latest_anchor = anchor
+        self.last_committed_seq = anchor.anchor_seq
+        self.last_valid_frame_seq = max(self.last_valid_frame_seq, anchor.anchor_seq)
+        self._anchor_history.append(anchor)
+        return anchor
 
     def recover_from_storage(self) -> SnapshotAnchor | None:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        self._ensure_safe_storage_dir()
+        anchor_path = self._safe_storage_path("commit.anchor")
+        tmp_anchor_path = self._safe_storage_path("commit.anchor.tmp")
+        wal_path = self._safe_storage_path("wal.jsonl")
+        history_path = self._safe_storage_path("anchor_history.jsonl")
+
+        if tmp_anchor_path.exists():
+            tmp_anchor_path.unlink()
+
+        if not anchor_path.exists():
+            self._load_pii_vault_state()
+            self._sync_onchain_leaves()
+            return None
+
+        try:
+            raw_anchor = json.loads(anchor_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: commit.anchor corrompido: {exc}",
+                code="FAIL_CLOSED:CORRUPTED_COMMIT_ANCHOR",
+            ) from exc
+
+        committed_anchor = _snapshot_anchor_from_dict(raw_anchor)
+
+        # Valida histórico pós-linearização para detectar rollback ou fork (TM-01 / TM-12).
+        parsed_history: list[SnapshotAnchor] = []
+        if history_path.exists():
+            expected_prev = ZERO_BYTES32_HEX
+            for idx, line in enumerate(history_path.read_text(encoding="utf-8").splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    hist_item = _snapshot_anchor_from_dict(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED: anchor_history.jsonl corrompido na linha {idx}",
+                        code="FAIL_CLOSED:CORRUPTED_ANCHOR_HISTORY",
+                    ) from exc
+                if hist_item.anchor_seq != idx or hist_item.prev_snapshot_id != expected_prev:
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED: quebra de cadeia em anchor_history.jsonl no seq {idx}",
+                        code="FAIL_CLOSED:ANCHOR_HISTORY_FORK",
+                    )
+                expected_prev = hist_item.snapshot_id
+                parsed_history.append(hist_item)
+
+            if parsed_history:
+                latest_hist = parsed_history[-1]
+                if (
+                    committed_anchor.anchor_seq < latest_hist.anchor_seq
+                    or committed_anchor.snapshot_id != latest_hist.snapshot_id
+                ):
+                    raise PersistenceContinuityError(
+                        "FAIL_CLOSED: rollback ou divergência detectada em commit.anchor vs anchor_history.jsonl",
+                        code="FAIL_CLOSED:ANCHOR_ROLLBACK_DETECTED",
+                    )
+
+        # Reconstrói e valida frames WAL até o ponto de linearização (sem promover órfãos TM-13).
+        committed_frame: dict[str, Any] | None = None
+        last_valid_frame_seq = 0
+        last_wal_digest = ZERO_BYTES32_HEX
+        valid_wal_lines: list[str] = []
+        torn_tail_detected = False
+
+        if wal_path.exists():
+            lines = wal_path.read_text(encoding="utf-8").splitlines()
+            for line_idx, line in enumerate(lines):
+                if not line.strip():
+                    continue
+                is_last_line = line_idx == len(lines) - 1
+                try:
+                    frame = json.loads(line)
+                    if not isinstance(frame, dict):
+                        raise ValueError("frame não é objeto JSON")
+                    frame_digest = str(frame["frame_digest"])
+                    body = {k: v for k, v in frame.items() if k != "frame_digest"}
+                    if "0x" + _canonical_sha256(body) != frame_digest:
+                        raise ValueError("frame_digest inválido")
+                    if str(frame["prev_frame_digest"]) != last_wal_digest:
+                        raise ValueError("prev_frame_digest divergente")
+                    wal_seq = int(frame["wal_seq"])
+                    if wal_seq != last_valid_frame_seq + 1:
+                        raise ValueError("wal_seq não monotônico")
+                except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                    # Cauda rasgada após o commit.anchor linearizado é descartada sem promover órfão.
+                    if committed_frame is not None and is_last_line:
+                        torn_tail_detected = True
+                        break
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED: corrupção no prefixo comprometido do WAL (linha {line_idx + 1}): {exc}",
+                        code="FAIL_CLOSED:CORRUPTED_COMMITTED_WAL",
+                    ) from exc
+
+                last_valid_frame_seq = wal_seq
+                last_wal_digest = frame_digest
+                valid_wal_lines.append(line)
+
+                frame_anchor = _snapshot_anchor_from_dict(frame["anchor"])
+                if (
+                    frame_anchor.anchor_seq == committed_anchor.anchor_seq
+                    and frame_anchor.snapshot_id == committed_anchor.snapshot_id
+                ):
+                    committed_frame = frame
+
+        if committed_frame is None:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: commit.anchor sem frame correspondente validado no WAL",
+                code="FAIL_CLOSED:MISSING_WAL_FOR_ANCHOR",
+            )
+
+        if torn_tail_detected:
+            self._atomic_write_text(wal_path, "\n".join(valid_wal_lines) + "\n")
+
+        # Restaura estado exclusivamente no ponto de linearização (`commit.anchor`).
+        self._leaves = [dict(leaf) for leaf in committed_frame.get("leaves", [])]
+        self._leaf_index_by_hash = {
+            str(leaf["leaf_hash"]): idx for idx, leaf in enumerate(self._leaves)
+        }
+        self._leaf_seq_by_hash = {
+            str(leaf["leaf_hash"]): int(leaf.get("sequence", idx + 1))
+            for idx, leaf in enumerate(self._leaves)
+        }
+        self._retractions = [
+            _tombstone_from_dict(item) for item in committed_frame.get("retractions", [])
+        ]
+        self._retracted_hashes = {h for rec in self._retractions for h in rec.target_record_hashes}
+        self._shredded_subjects = {str(s) for s in committed_frame.get("shredded_subjects", [])}
+        self._load_pii_vault_state()
+
+        # Validação integral 1..=N do MMR e da cadeia on-chain (TM-09).
+        leaf_hashes = [str(item["leaf_hash"]) for item in self._leaves]
+        if len(leaf_hashes) != committed_anchor.mmr_leaf_count:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: mmr_leaf_count divergente na recuperação do snapshot",
+                code="FAIL_CLOSED:MMR_LEAF_COUNT_MISMATCH",
+            )
+        recomputed_mmr = compute_mmr_root(leaf_hashes)
+        if recomputed_mmr != committed_anchor.mmr_root:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: mmr_root divergente na recuperação do snapshot (TM-09)",
+                code="FAIL_CLOSED:POISONED_SNAPSHOT_MMR",
+            )
+        expected_head = leaf_hashes[-1] if leaf_hashes else ZERO_BYTES32_HEX
+        if expected_head != committed_anchor.log_head_digest:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: log_head_digest divergente na recuperação do snapshot",
+                code="FAIL_CLOSED:LOG_HEAD_MISMATCH",
+            )
+
+        self._sync_onchain_leaves()
+
+        self._latest_anchor = committed_anchor
+        self._anchor_history = parsed_history if parsed_history else [committed_anchor]
+        self.last_committed_seq = committed_anchor.anchor_seq
+        self.last_valid_frame_seq = max(last_valid_frame_seq, committed_anchor.anchor_seq)
+        self._last_wal_digest = last_wal_digest
+        return committed_anchor
 
     def issue_continuity_token(self, *, session_id: str) -> ContinuityReplayToken:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        cleaned_session = str(session_id).strip()
+        if not cleaned_session:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: session_id não pode estar vazio",
+                code="FAIL_CLOSED:INVALID_SESSION_ID",
+            )
+        if self._latest_anchor is None:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: nenhum SnapshotAnchor comprometido para emitir token de continuidade",
+                code="FAIL_CLOSED:NO_COMMITTED_SNAPSHOT",
+            )
+        anchor = self._latest_anchor
+        digest = _compute_continuity_token_digest(
+            session_id=cleaned_session,
+            snapshot_anchor=anchor,
+            last_committed_seq=self.last_committed_seq,
+            last_valid_frame_seq=self.last_valid_frame_seq,
+            issued_at_seq=anchor.anchor_seq,
+            policy_epoch=anchor.policy_epoch,
+            safety_plane_epoch=anchor.safety_plane_epoch,
+        )
+        return ContinuityReplayToken(
+            session_id=cleaned_session,
+            snapshot_anchor=anchor,
+            last_committed_seq=self.last_committed_seq,
+            last_valid_frame_seq=self.last_valid_frame_seq,
+            issued_at_seq=anchor.anchor_seq,
+            policy_epoch=anchor.policy_epoch,
+            safety_plane_epoch=anchor.safety_plane_epoch,
+            token_digest=digest,
+        )
 
     def resume_session(
         self,
@@ -1291,7 +1970,70 @@ class EpisodicMemoryWormGraphAdapter:
         expected_policy_epoch: int | None = None,
         expected_safety_plane_epoch: int | None = None,
     ) -> SnapshotAnchor:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        if not str(token.session_id).strip():
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: token de continuidade sem session_id",
+                code="FAIL_CLOSED:REPLAY_TOKEN_INVALID",
+            )
+
+        # Valida integridade criptográfica do SnapshotAnchor e do próprio token (TM-09 / TM-14).
+        expected_anchor_digest = _compute_snapshot_anchor_digest(token.snapshot_anchor)
+        if token.snapshot_anchor.anchor_digest != expected_anchor_digest:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: SnapshotAnchor adulterado no token de continuidade",
+                code="FAIL_CLOSED:POISONED_SNAPSHOT_ANCHOR",
+            )
+        expected_token_digest = _compute_continuity_token_digest(
+            session_id=token.session_id,
+            snapshot_anchor=token.snapshot_anchor,
+            last_committed_seq=token.last_committed_seq,
+            last_valid_frame_seq=token.last_valid_frame_seq,
+            issued_at_seq=token.issued_at_seq,
+            policy_epoch=token.policy_epoch,
+            safety_plane_epoch=token.safety_plane_epoch,
+        )
+        if token.token_digest != expected_token_digest:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: token_digest inválido em ContinuityReplayToken",
+                code="FAIL_CLOSED:REPLAY_TOKEN_INVALID",
+            )
+
+        # Checagem de epoch lógico (nunca relógio autodeclarado, TM-11).
+        if expected_policy_epoch is not None and int(token.policy_epoch) != int(
+            expected_policy_epoch
+        ):
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: deriva de policy_epoch na retomada de sessão",
+                code="FAIL_CLOSED:POLICY_EPOCH_DRIFT",
+            )
+        if expected_safety_plane_epoch is not None and int(token.safety_plane_epoch) != int(
+            expected_safety_plane_epoch
+        ):
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: deriva de safety_plane_epoch na retomada de sessão",
+                code="FAIL_CLOSED:SAFETY_PLANE_EPOCH_DRIFT",
+            )
+
+        # Revalida integralmente o log 1..=N a partir do storage antes de aceitar o token (TM-09).
+        if self.storage_dir is not None:
+            recovered = self.recover_from_storage()
+        else:
+            self._sync_onchain_leaves()
+            recovered = self._latest_anchor
+
+        if recovered is None:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: nenhum SnapshotAnchor persistido encontrado para retomada",
+                code="FAIL_CLOSED:NO_COMMITTED_SNAPSHOT",
+            )
+        if recovered != token.snapshot_anchor or token.last_committed_seq != recovered.anchor_seq:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: token de continuidade diverge do SnapshotAnchor linearizado",
+                code="FAIL_CLOSED:REPLAY_ANCHOR_MISMATCH",
+            )
+
+        self.verify_append_only_consistency(recovered.mmr_leaf_count, recovered.mmr_root)
+        return recovered
 
     def record_subject_pii_payload(
         self,
@@ -1301,7 +2043,59 @@ class EpisodicMemoryWormGraphAdapter:
         pii_payload: Mapping[str, Any],
         consent_scope: str,
     ) -> str:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        key = _normalize_hex32(receipt_hash)
+        cleaned_scope = str(consent_scope).strip()
+        if not cleaned_scope:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: consent_scope obrigatório para registro de PII",
+                code="FAIL_CLOSED:EMPTY_CONSENT_SCOPE",
+            )
+        subj_hash = _subject_id_hash(subject_id)
+        if subj_hash in self._shredded_subjects:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: titular já passou por crypto-shredding LGPD (OD-23)",
+                code="FAIL_CLOSED:SUBJECT_SHREDDED",
+            )
+        if key in self._retracted_hashes:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: recibo alvo já retratado no grafo append-only",
+                code="FAIL_CLOSED:RECEIPT_RETRACTED",
+            )
+
+        AESGCM, _ = _get_aesgcm_types()
+        dek = self._subject_keys.get(subj_hash)
+        if dek is None:
+            dek = bytearray(os.urandom(32))
+            self._subject_keys[subj_hash] = dek
+
+        nonce = os.urandom(12)
+        aad = json.dumps(
+            {
+                "receipt_hash": key,
+                "subject_id_hash": subj_hash,
+                "consent_scope": cleaned_scope,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        plaintext = json.dumps(dict(pii_payload), sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        ciphertext = AESGCM(bytes(dek)).encrypt(nonce, plaintext, aad)
+        pii_commitment = "0x" + hashlib.sha256(ciphertext).hexdigest()
+        key_fingerprint = "0x" + hashlib.sha256(bytes(dek)).hexdigest()
+
+        self._pii_envelopes[key] = {
+            "receipt_hash": key,
+            "subject_id_hash": subj_hash,
+            "consent_scope": cleaned_scope,
+            "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            "pii_commitment": pii_commitment,
+            "key_fingerprint": key_fingerprint,
+        }
+        self._persist_pii_vault_state()
+        return pii_commitment
 
     def read_subject_pii_payload(
         self,
@@ -1309,7 +2103,59 @@ class EpisodicMemoryWormGraphAdapter:
         *,
         subject_id: str,
     ) -> dict[str, Any]:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        key = _normalize_hex32(receipt_hash)
+        subj_hash = _subject_id_hash(subject_id)
+
+        if subj_hash in self._shredded_subjects:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: chave do titular destruída por tombstone LGPD (OD-23)",
+                code="FAIL_CLOSED:SUBJECT_SHREDDED",
+            )
+        if key in self._retracted_hashes:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: payload indisponível — folha retratada por RetractionEvent",
+                code="FAIL_CLOSED:RECEIPT_RETRACTED",
+            )
+
+        envelope = self._pii_envelopes.get(key)
+        if envelope is None:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: envelope PII não encontrado para o receipt_hash informado",
+                code="FAIL_CLOSED:PII_ENVELOPE_NOT_FOUND",
+            )
+        if envelope.get("subject_id_hash") != subj_hash:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: subject_id não autorizado para este envelope PII",
+                code="FAIL_CLOSED:UNAUTHORIZED_SUBJECT",
+            )
+        dek = self._subject_keys.get(subj_hash)
+        if dek is None:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: chave criptográfica do titular indisponível (crypto-shredded)",
+                code="FAIL_CLOSED:SUBJECT_KEY_MISSING",
+            )
+
+        AESGCM, InvalidTag = _get_aesgcm_types()
+        nonce = base64.b64decode(str(envelope["nonce_b64"]))
+        ciphertext = base64.b64decode(str(envelope["ciphertext_b64"]))
+        aad = json.dumps(
+            {
+                "receipt_hash": key,
+                "subject_id_hash": subj_hash,
+                "consent_scope": str(envelope["consent_scope"]),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            plaintext = AESGCM(bytes(dek)).decrypt(nonce, ciphertext, aad)
+        except InvalidTag as exc:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: falha de autenticação AES-256-GCM no envelope PII",
+                code="FAIL_CLOSED:PII_ENVELOPE_INTEGRITY_ERROR",
+            ) from exc
+
+        return dict(json.loads(plaintext.decode("utf-8")))
 
     def tombstone_subject_lgpd(
         self,
@@ -1319,7 +2165,147 @@ class EpisodicMemoryWormGraphAdapter:
         target_receipt_hashes: Sequence[str] | None = None,
         at_seq: int | None = None,
     ) -> LgpdTombstoneRecord:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        self._sync_onchain_leaves()
+        cleaned_reason = str(reason).strip()
+        if not cleaned_reason:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: justificativa (reason) da retratação LGPD não pode estar vazia",
+                code="FAIL_CLOSED:EMPTY_RETRACTION_REASON",
+            )
+        subj_hash = _subject_id_hash(subject_id)
+
+        if target_receipt_hashes is None:
+            inferred = [
+                k
+                for k, env in self._pii_envelopes.items()
+                if env.get("subject_id_hash") == subj_hash
+            ]
+            raw_targets: Sequence[str] = inferred
+        else:
+            raw_targets = target_receipt_hashes
+
+        if not raw_targets:
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: tombstone LGPD requer ao menos um target_receipt_hash comprometido",
+                code="FAIL_CLOSED:TARGET_NOT_FOUND",
+            )
+
+        normalized_targets: list[str] = []
+        min_required_seq = 0
+        for raw_hash in raw_targets:
+            norm = _normalize_hex32(raw_hash)
+            if norm == ZERO_BYTES32_HEX:
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED: target_record_hash da retratação não pode ser zerado",
+                    code="FAIL_CLOSED:ZERO_TARGET_HASH",
+                )
+            if norm not in self._leaf_index_by_hash:
+                raise PersistenceContinuityError(
+                    f"FAIL_CLOSED: target_record_hash {norm} não encontrado no grafo append-only",
+                    code="FAIL_CLOSED:TARGET_NOT_FOUND",
+                )
+            target_seq = self._leaf_seq_by_hash.get(norm, self._leaf_index_by_hash[norm] + 1)
+            if target_seq > min_required_seq:
+                min_required_seq = target_seq
+            if norm not in normalized_targets:
+                normalized_targets.append(norm)
+
+        effective_seq = (
+            max(min_required_seq, len(self._leaves) + 1) if at_seq is None else int(at_seq)
+        )
+        if effective_seq < min_required_seq:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: sequência retroativa na retratação ({effective_seq} < {min_required_seq})",
+                code="FAIL_CLOSED:RETROACTIVE_TOMBSTONE_SEQ",
+            )
+
+        targets_tuple = tuple(normalized_targets)
+
+        # 1. Crypto-shredding da chave DEK do titular (sobrescreve memória e remove do cofre).
+        existing_dek = self._subject_keys.pop(subj_hash, None)
+        if existing_dek is not None:
+            key_fingerprint = "0x" + hashlib.sha256(bytes(existing_dek)).hexdigest()
+            for i in range(len(existing_dek)):
+                existing_dek[i] = 0
+        else:
+            key_fingerprint = (
+                "0x"
+                + hashlib.sha256(
+                    b"ARKHE-LGPD-NO-ACTIVE-DEK:" + subj_hash.encode("utf-8")
+                ).hexdigest()
+            )
+        self._shredded_subjects.add(subj_hash)
+        self._persist_pii_vault_state()
+
+        # 2. Anexa RetractionEvent estritamente append-only sem mutar folhas históricas (ADR-022).
+        prefix_hashes = [str(item["leaf_hash"]) for item in self._leaves]
+        leaf_count_before = len(prefix_hashes)
+        mmr_root_before = compute_mmr_root(prefix_hashes)
+        parent_hash = prefix_hashes[-1]
+        retraction_leaf_index = leaf_count_before
+
+        retraction_record_hash = _encode_retraction_leaf_hash(
+            target_record_hashes=targets_tuple,
+            reason=cleaned_reason,
+            at_seq=effective_seq,
+            parent_hash=parent_hash,
+            subject_id_hash=subj_hash,
+            key_fingerprint=key_fingerprint,
+        )
+        self._leaves.append(
+            {
+                "kind": "RetractionEvent",
+                "leaf_hash": retraction_record_hash,
+                "parent_hash": parent_hash,
+                "sequence": effective_seq,
+                "target_record_hashes": list(targets_tuple),
+                "reason": cleaned_reason,
+                "subject_id_hash": subj_hash,
+            }
+        )
+        self._leaf_index_by_hash[retraction_record_hash] = retraction_leaf_index
+        self._leaf_seq_by_hash[retraction_record_hash] = effective_seq
+
+        all_hashes = [str(item["leaf_hash"]) for item in self._leaves]
+        leaf_count_after = len(all_hashes)
+        mmr_root_after = compute_mmr_root(all_hashes)
+
+        # 3. Prova determinística de consistência append-only M -> N.
+        consistency_proof_digest = _compute_consistency_proof_digest(
+            leaf_count_before=leaf_count_before,
+            mmr_root_before=mmr_root_before,
+            leaf_count_after=leaf_count_after,
+            mmr_root_after=mmr_root_after,
+            prefix_hashes=prefix_hashes,
+            suffix_hashes=all_hashes[leaf_count_before:],
+        )
+        tombstone_id = "0x" + _canonical_sha256(
+            {
+                "subject_id_hash": subj_hash,
+                "retraction_record_hash": retraction_record_hash,
+                "consistency_proof_digest": consistency_proof_digest,
+                "shredded_at_seq": effective_seq,
+            }
+        )
+        record = LgpdTombstoneRecord(
+            tombstone_id=tombstone_id,
+            subject_id_hash=subj_hash,
+            target_record_hashes=targets_tuple,
+            retraction_record_hash=retraction_record_hash,
+            retraction_leaf_index=retraction_leaf_index,
+            parent_hash=parent_hash,
+            mmr_root_before=mmr_root_before,
+            mmr_root_after=mmr_root_after,
+            leaf_count_before=leaf_count_before,
+            leaf_count_after=leaf_count_after,
+            reason=cleaned_reason,
+            key_fingerprint=key_fingerprint,
+            shredded_at_seq=effective_seq,
+            consistency_proof_digest=consistency_proof_digest,
+        )
+        self._retractions.append(record)
+        self._retracted_hashes.update(targets_tuple)
+        return record
 
     def verify_append_only_consistency(
         self,
@@ -1329,7 +2315,43 @@ class EpisodicMemoryWormGraphAdapter:
         leaf_count_after: int | None = None,
         mmr_root_after: str | None = None,
     ) -> bool:
-        raise NotImplementedError("M3-M6 interface pendente de implementação")
+        self._sync_onchain_leaves()
+        total_leaves = len(self._leaves)
+        m = int(leaf_count_before)
+        n = total_leaves if leaf_count_after is None else int(leaf_count_after)
+
+        if m < 0 or n < m or n > total_leaves:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED: intervalo de consistência MMR inválido ({m} -> {n}, total={total_leaves})",
+                code="FAIL_CLOSED:CONSISTENCY_PROOF_INVALID",
+            )
+
+        expected_parent = ZERO_BYTES32_HEX
+        for idx, leaf in enumerate(self._leaves[:n]):
+            if str(leaf["parent_hash"]) != expected_parent:
+                raise PersistenceContinuityError(
+                    f"FAIL_CLOSED: quebra de encadeamento parent_hash na folha {idx}",
+                    code="FAIL_CLOSED:CONSISTENCY_PROOF_INVALID",
+                )
+            expected_parent = str(leaf["leaf_hash"])
+
+        all_hashes = [str(item["leaf_hash"]) for item in self._leaves]
+        computed_before = compute_mmr_root(all_hashes[:m])
+        if computed_before != _normalize_hex32(mmr_root_before):
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED: raiz histórica MMR divergente (possível mutação retroativa)",
+                code="FAIL_CLOSED:CONSISTENCY_PROOF_INVALID",
+            )
+
+        if mmr_root_after is not None:
+            computed_after = compute_mmr_root(all_hashes[:n])
+            if computed_after != _normalize_hex32(mmr_root_after):
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED: raiz MMR final divergente na prova de consistência",
+                    code="FAIL_CLOSED:CONSISTENCY_PROOF_INVALID",
+                )
+
+        return True
 
     @staticmethod
     def to_anchored_episode(receipt: AnchoredReceipt) -> AnchoredEpisode:
