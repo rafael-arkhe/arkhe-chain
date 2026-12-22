@@ -642,3 +642,120 @@ def test_blocks_candidate_promotion_without_clean_third_party_replication() -> N
     assert promoted_cycle.rollback_receipt is None
     assert promoted_cycle.global_agi_validated is False
     assert promoted_cycle.operational_authority_granted is False
+
+
+def test_third_party_replication_gate_enforces_blind_replication_package_integrity_and_coi() -> (
+    None
+):
+    """Consumidor ThirdPartyReplicationGate rejeita pacote adulterado/divergente/COI e aprova somente válido."""
+    from arkhe_runtime.independent_assurance import build_blind_replication_package
+
+    manifest = _make_manifest()
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    internal_priv, internal_pub = generate_evaluator_keypair()
+    rep_priv, rep_pub = generate_evaluator_keypair()
+    internal_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({internal_pub}))
+    external_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({rep_pub}))
+    prereg: CognitivePreregContract = sign_cognitive_prereg_contract(
+        contract_id=f"prereg-pkg-{manifest.experiment_id}",
+        experiment_id=manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=NOW - 950,
+        signer_private_key_hex=internal_priv,
+    )
+    gate = ThirdPartyReplicationGate(
+        external_key_registry=external_registry,
+        contamination_guard=ContaminationGuardCheck(),
+        internal_organizations=("Arkhe Internal Research",),
+    )
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(max_iterations=2),
+        key_registry=internal_registry,
+        evaluator_private_key_hex=internal_priv,
+        replication_gate=gate,
+        prereg_contract=prereg,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=NOW - 100)
+    eval_input = _make_eval_input()
+    intake = pipeline.bind_candidate(_make_proposal(baseline))
+    _, verdict = pipeline.evaluate_candidate(
+        intake,
+        eval_input,
+        measured_at=NOW - 50,
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+    custody_digest = verdict.contamination_audit.custody_digest
+    clean_evidence = _make_clean_replication_evidence(
+        manifest=manifest,
+        usage=eval_input.usage,
+        custody_digest=custody_digest,
+        rep_priv=rep_priv,
+        rep_pub=rep_pub,
+        external_registry=external_registry,
+    )
+    package = build_blind_replication_package(
+        manifest=manifest,
+        battery_verdict=verdict,
+        roster=roster,
+        internal_key_registry=internal_registry,
+        bundle_digest=clean_evidence.attestation.replicated_bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 30,
+    )
+
+    # 1. Pacote adulterado (digest divergente) -> ThirdPartyReplicationGate bloqueia fail-closed
+    tampered_pkg = replace(package, seeds_hash=_hex64("e"))
+    dec_tampered = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=NOW,
+        replication_evidence=replace(clean_evidence, replication_package=tampered_pkg),
+    )
+    assert dec_tampered.promoted is False
+    assert dec_tampered.stage is CandidateStage.ROLLED_BACK
+    assert "blind_replication_package_failed:package_digest_mismatch" in dec_tampered.reasons
+    assert "blind_replication_package_failed:seeds_hash_mismatch" in dec_tampered.reasons
+    assert dec_tampered.global_agi_validated is False
+
+    # 2. Pacote válido com organização interna/COI na atestação -> bloqueado fail-closed
+    coi_evidence = _make_clean_replication_evidence(
+        manifest=manifest,
+        usage=eval_input.usage,
+        custody_digest=custody_digest,
+        rep_priv=rep_priv,
+        rep_pub=rep_pub,
+        external_registry=external_registry,
+        organization="Arkhe Internal Research",
+    )
+    dec_coi = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=NOW,
+        replication_evidence=replace(coi_evidence, replication_package=package),
+    )
+    assert dec_coi.promoted is False
+    assert "third_party_coi_organization_collision" in dec_coi.reasons
+    assert (
+        "blind_replication_package_failed:third_party_coi_organization_collision" in dec_coi.reasons
+    )
+
+    # 3. Pacote íntegro + atestação Ed25519 externa válida sem COI -> promoção técnica com global_agi_validated=False
+    dec_ok = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=NOW,
+        replication_evidence=replace(clean_evidence, replication_package=package),
+    )
+    assert dec_ok.promoted is True
+    assert dec_ok.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert dec_ok.global_agi_validated is False
+    assert dec_ok.operational_authority_granted is False
