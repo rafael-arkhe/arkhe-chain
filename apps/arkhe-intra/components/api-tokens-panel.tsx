@@ -286,8 +286,8 @@ export function ApiTokensPanel() {
                 />
               </label>
 
-              <div className="api-tokens-field-group">
-                <span className="api-tokens-field-label">Escopos</span>
+              <fieldset className="api-tokens-field-group">
+                <legend className="api-tokens-field-label">Escopos</legend>
                 <div className="api-tokens-scopes">
                   {AVAILABLE_SCOPES.map(scope => (
                     <label key={scope} className="api-tokens-scope-option">
@@ -300,7 +300,7 @@ export function ApiTokensPanel() {
                     </label>
                   ))}
                 </div>
-              </div>
+              </fieldset>
 
               <div className="api-tokens-field-group">
                 <span className="api-tokens-field-label">Validade do token</span>
@@ -323,7 +323,7 @@ export function ApiTokensPanel() {
               </div>
 
               <button className="button full api-tokens-submit" type="submit" disabled={busy}>
-                <KeyRound size={16} />
+                <KeyRound size={16} aria-hidden="true" />
                 {busy ? 'Emitindo…' : 'Emitir token assinado'}
               </button>
             </fieldset>
@@ -336,7 +336,7 @@ export function ApiTokensPanel() {
               <h2 className="api-tokens-title">Token emitido (exibição única)</h2>
               {issued ? (
                 <span className="token-validity-pill">
-                  <span className="token-validity-dot" />
+                  <span className="token-validity-dot" aria-hidden="true" />
                   Válido por {formatRemainingValidity(issued.expiresAt, nowMs)}
                 </span>
               ) : (
@@ -364,7 +364,7 @@ export function ApiTokensPanel() {
                   disabled={!issued}
                   onClick={() => setShowToken(prev => !prev)}
                 >
-                  {showToken ? <EyeOff size={17} /> : <Eye size={17} />}
+                  {showToken ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
                 </button>
               </div>
               <button
@@ -441,7 +441,7 @@ export function ApiTokensPanel() {
                   className="button secondary"
                   onClick={() => void tokensQuery.refetch()}
                 >
-                  <RefreshCw size={15} />
+                  <RefreshCw size={15} aria-hidden="true" />
                   Tentar novamente
                 </button>
               </div>
@@ -454,11 +454,11 @@ export function ApiTokensPanel() {
                 <table className="nonce-table">
                   <thead>
                     <tr>
-                      <th>Token ID</th>
-                      <th>Identificador / Seat</th>
-                      <th>Escopo</th>
-                      <th>Status / Expiração</th>
-                      <th className="nonce-action-col">Ação</th>
+                      <th scope="col">Token ID</th>
+                      <th scope="col">Identificador / Seat</th>
+                      <th scope="col">Escopo</th>
+                      <th scope="col">Status / Expiração</th>
+                      <th scope="col" className="nonce-action-col">Ação</th>
                     </tr>
                   </thead>
                   <tbody>

@@ -10,7 +10,7 @@ Objetivo: subir o CFC sem escrever código de produto. Mapa atualizado em
 |---|---|---|
 | CFC (fluxos com caminho negativo testado **e** ligado a CI) | 9/20 = 45 % | **14/20 = 70 %** |
 | Gate `check_architecture.py` | falha | passa (31 crates, 9 pacotes Node, 18 migrações) |
-| `cargo fmt --all --check` | falha (8 ficheiros) | passa |
+| `cargo fmt --all --check` | falha (8 arquivos) | passa |
 | `cargo clippy --workspace --all-targets -D warnings` | falha (3 erros) | passa |
 | `cargo test --workspace` | 511 / 0 falhas / 20 ignorados | 511 / 0 / 20 (inalterado) |
 
@@ -23,12 +23,12 @@ execução remota sustenta estes estados (ver pendências).
 | Falha | Correção |
 |---|---|
 | 4 crates do workspace fora do registro | `config/architecture.json` `rust_members` = membros do `Cargo.toml` |
-| 9 crates com workspace próprio tratadas como "fora do workspace" | Nova lista `independent_workspaces` (caminho + razão). O gate exige `[workspace]` e `Cargo.lock` próprios e recusa sobreposição com membros; crates não registadas continuam a falhar. `apps/` passou a ser varrido |
-| `20261026000018_wormgraph_fencing.sql` fora do lock (achado QA-002 de 28/10) | Revista (aditiva: tabela de fencing, colunas `writer_epoch` com CHECK) e registada. As 17 identidades anteriores foram re-verificadas antes; nenhuma mudou |
+| 9 crates com workspace próprio tratadas como "fora do workspace" | Nova lista `independent_workspaces` (caminho + razão). O gate exige `[workspace]` e `Cargo.lock` próprios e recusa sobreposição com membros; crates não registradas continuam a falhar. `apps/` passou a ser varrido |
+| `20261026000018_wormgraph_fencing.sql` fora do lock (achado QA-002 de 28/10) | Revista (aditiva: tabela de fencing, colunas `writer_epoch` com CHECK) e registrada. As 17 identidades anteriores foram re-verificadas antes; nenhuma mudou |
 | `apps/arkhe-ask` usa `sqlx::migrate!` sem `rerun-if-changed` | `apps/arkhe-ask/build.rs` |
 
 Testes negativos novos: `scripts/tests/test_architecture_independent.py`
-(registo sem lockfile, sem `[workspace]`, sobreposto a membro, inexistente,
+(registro sem lockfile, sem `[workspace]`, sobreposto a membro, inexistente,
 fora da raiz ou sem razão → `ValueError`).
 
 ## CI do que só corria à mão (CF-05, CF-10, CF-11, CF-12)
@@ -48,8 +48,8 @@ Em `.github/workflows/ci.yml`:
 workspace e falha se um literal `AKG:*` é usado por mais de uma crate sem
 declaração em `config/domain-sharing.json`, se uma declaração ficou obsoleta,
 se um registro tem hex/comprimento errado ou um literal para dois objetos, ou
-se um domínio registado como implementado não aparece no código.
-Estado: 191 literais, 16 registados, 4 partilhas declaradas (todas o mesmo
+se um domínio registrado como implementado não aparece no código.
+Estado: 191 literais, 16 registrados, 4 partilhas declaradas (todas o mesmo
 objeto re-derivado). Testes: `scripts/tests/test_check_domains.py`.
 
 Correção à semana 1: os dois usos de `AKG:CHECKPOINT:v1` têm o mesmo esquema de
@@ -57,7 +57,7 @@ checkpoint; não havia colisão.
 
 ## Correções de lint/formatação anteriores
 
-- `cargo fmt` em 8 ficheiros já existentes (só formatação).
+- `cargo fmt` em 8 arquivos já existentes (só formatação).
 - `arkhe-rag` `ConstrainedDecoder`: `#[allow(clippy::large_enum_variant)]`
   justificado, para não mudar o tipo público que os testes desestruturam.
 - `arkhe-governance` `sign_policy_bundle`: `#[allow(clippy::too_many_arguments)]`,

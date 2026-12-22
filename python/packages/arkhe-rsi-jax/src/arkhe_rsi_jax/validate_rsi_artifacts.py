@@ -24,7 +24,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1392,7 +1392,8 @@ def validate_artifact_bundle(
     require_certificates: bool = False,
     require_alignment_metrics: bool = False,
     require_acal_calibration: bool = False,
-    trusted_pubkeys: Sequence[str] | None = None,
+    trusted_pubkeys: Collection[str] | None = None,
+    revoked_pubkeys: Collection[str] | None = None,
     min_seeds: int = 10,
     replication_manifest: RsiReplicationManifest | Mapping[str, Any] | Path | None = None,
 ) -> dict[str, Any]:
@@ -1455,6 +1456,7 @@ def validate_artifact_bundle(
             bundle = rsi_evidence.load_and_validate_evidence_file(
                 ev_path,
                 trusted_pubkeys=trusted_pubkeys,
+                revoked_pubkeys=revoked_pubkeys,
             )
         except Exception as exc:
             raise ArtifactValidationError(f"Evidencia invalida {ev_path}: {exc}") from exc
@@ -1824,6 +1826,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--trusted-pubkey",
+        action="append",
+        default=None,
+        help=(
+            "Chave pública x-only secp256k1 (64 caracteres hexadecimais) confiável "
+            "para validação de evidências RSI (repetível)."
+        ),
+    )
+    parser.add_argument(
+        "--revoked-pubkey",
+        action="append",
+        default=None,
+        help=(
+            "Chave pública x-only secp256k1 (64 caracteres hexadecimais) revogada "
+            "a rejeitar na validação de evidências RSI (repetível)."
+        ),
+    )
+    parser.add_argument(
         "--split-ablation-reports",
         action="store_true",
         help="Gera stress_results.txt e order_trend.txt a partir de ablation_all.json antes da validacao.",
@@ -1875,6 +1895,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_certificates=args.require_certificates,
             require_alignment_metrics=args.require_alignment_metrics,
             require_acal_calibration=args.require_acal_calibration,
+            trusted_pubkeys=args.trusted_pubkey,
+            revoked_pubkeys=args.revoked_pubkey,
             min_seeds=args.min_seeds,
             replication_manifest=args.replication_manifest,
         )

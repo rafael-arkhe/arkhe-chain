@@ -976,3 +976,60 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
     );
   }
 });
+
+test('governança de CI e ratchet: slop_baseline.json zera G1/G4 em preflight/melodic-lab/chladni-dashboard e workflows executam slop:gate + melodic-lab build', () => {
+  const expectedWebApps = [
+    'apps/arkhe-intra',
+    'apps/arkhe-enterprise',
+    'apps/arkhe-govtech',
+    'apps/preflight',
+    'apps/melodic-lab',
+    'apps/chladni-dashboard',
+  ];
+
+  const baseline = JSON.parse(readFileSync(join(pkgRoot, 'slop_baseline.json'), 'utf8'));
+  for (const appRel of expectedWebApps) {
+    const metrics = baseline.targets?.[appRel]?.metrics;
+    assert.ok(metrics, `slop_baseline.json deve declarar métricas para ${appRel}`);
+    assert.equal(
+      metrics.app_banned_palette_hits,
+      0,
+      `slop_baseline.json deve exigir app_banned_palette_hits === 0 em ${appRel} (obtido: ${metrics.app_banned_palette_hits})`,
+    );
+    assert.equal(
+      metrics.layout_animations,
+      0,
+      `slop_baseline.json deve exigir layout_animations === 0 em ${appRel} (obtido: ${metrics.layout_animations})`,
+    );
+  }
+
+  for (const cleanCopyApp of ['apps/preflight', 'apps/melodic-lab']) {
+    assert.equal(
+      baseline.targets[cleanCopyApp].metrics.em_dashes,
+      0,
+      `slop_baseline.json deve exigir em_dashes === 0 em ${cleanCopyApp}`,
+    );
+  }
+
+  const jsLintWorkflow = readFileSync(join(repoRoot, '.github/workflows/js-lint.yml'), 'utf8');
+  assert.match(
+    jsLintWorkflow,
+    /\bpnpm run slop:gate\b/,
+    '.github/workflows/js-lint.yml deve invocar `pnpm run slop:gate`',
+  );
+  assert.match(
+    jsLintWorkflow,
+    /node --test packages\/tokens\/tests\/\*\.test\.mjs/,
+    '.github/workflows/js-lint.yml deve invocar `node --test packages/tokens/tests/*.test.mjs`',
+  );
+
+  const melodicLabWorkflow = readFileSync(
+    join(repoRoot, '.github/workflows/melodic-lab-ci.yml'),
+    'utf8',
+  );
+  assert.match(
+    melodicLabWorkflow,
+    /\bpnpm --filter @arkhe\/melodic-lab run build\b/,
+    '.github/workflows/melodic-lab-ci.yml deve invocar `pnpm --filter @arkhe/melodic-lab run build`',
+  );
+});

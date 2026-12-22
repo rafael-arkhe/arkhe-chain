@@ -11,7 +11,7 @@ A lista está organizada por camadas, com prioridade (P0 bloqueia tudo, P1 é va
 | 1.1 | `ContentHash` (BLAKE3, domain separation) | **P0** | `LEMMA` | — |
 | 1.2 | Canonical CBOR (RFC 8949 §4.2.1, chaves ordenadas pelo encoding, duplicados rejeitados, floats determinísticos) | **P0** | `LEMMA` | — |
 | 1.3 | `Did`, `RequestIdentity`, `Timestamp` | **P0** | `LEMMA` | 1.1 |
-| 1.4 | `ArtifactEnvelope` (envelope genérico de artefacto) | **P0** | `LEMMA` | 1.1, 1.2 |
+| 1.4 | `ArtifactEnvelope` (envelope genérico de artefato) | **P0** | `LEMMA` | 1.1, 1.2 |
 | 1.5 | `ArkheError` (erros do core) | **P0** | `LEMMA` | — |
 | 1.6 | `WorkIntent`, `WorkIntentType`, `OperationId` (exclui parâmetros) | **P0** | `LEMMA` | 1.1, 1.3 |
 | 1.7 | `WorkerExecutionRecord` (WER) com `finalized() -> Result` | **P0** | `LEMMA` | 1.1, 1.2 |
@@ -23,12 +23,12 @@ A lista está organizada por camadas, com prioridade (P0 bloqueia tudo, P1 é va
 | # | Feature | Prioridade | Estado | Depende de |
 |:---|:---|:---|:---|:---|
 | 2.1 | **Gate 1** — parser GGUF v2/v3 com bounds checks, `checked_mul`, validação de `offset+nbytes`, `general.alignment` | **P1** | `CONJECTURE` (spec escrita, não executada) | 1.1 |
-| 2.2 | **Gate 2** — projeção canónica (CBOR determinístico, tipo de array preservado, floats por bit-pattern) + raiz Merkle de tensores | **P1** | `CONJECTURE` | 1.2, 2.1 |
+| 2.2 | **Gate 2** — projeção canônica (CBOR determinístico, tipo de array preservado, floats por bit-pattern) + raiz Merkle de tensores | **P1** | `CONJECTURE` | 1.2, 2.1 |
 | 2.3 | **Gate 3** — statement assinado in-toto v1 (`_type`, `subject`, `predicateType`, `predicate`), digest SHA-256+BLAKE3 comparado com assinado, política de identidade | **P1** | `CONJECTURE` | 2.2, 1.1 |
 | 2.4 | **Gate 4** — combinador de veredito; `PENDING` nunca vira `PASS` | **P1** | `CONJECTURE` | 2.1–2.3 |
 | 2.5 | Fixture mínimo de 24 bytes (cabeçalho vazio, zero tensores) | **P0** | `PENDING` | 2.1 |
 | 2.6 | 12+ testes unitários negativos (magic inválido, versão, alinhamento, overflow, tensor fora dos limites, digest mismatch, assinatura de outra chave) | **P0** | `PENDING` | 2.1–2.4 |
-| 2.7 | Correção do design de assinatura: statement assinado deve incluir digest do artefacto completo (não só metadados) | **P0** | `PENDING` | 2.3 |
+| 2.7 | Correção do design de assinatura: statement assinado deve incluir digest do artefato completo (não só metadados) | **P0** | `PENDING` | 2.3 |
 
 ---
 

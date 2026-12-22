@@ -24,6 +24,7 @@ function stripVolatileFields(report: PreflightVerificationReport) {
 
 describe('preflight-verifier-core', () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -146,5 +147,80 @@ describe('preflight-verifier-core', () => {
       expect(vector.detail.length).toBeGreaterThan(0);
       expect(vector.detail).not.toMatch(/Peak & bag|Mountain height|peaks bagged|Balanced tree|Bagging applies|Direction order|Canonical ordering|Different policies|Rejected duplicate|emits PASS|diverges from artifact|Release gate strictly|Indeterminate version|Rejects basis|Rejects snapshot|Context difference/);
     }
+  });
+
+  it('runPreflightVerificationCore reports structured pt-BR error in check I5 when Solana proxy returns 200 OK HTML or 502 Bad Gateway', async () => {
+    const scenario = buildSampleScenarios()[0];
+
+    // 1) Proxy returns 200 OK with HTML gateway fallback
+    const html200Fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html><body>Gateway Fallback</body></html>', {
+          status: 200,
+          statusText: 'OK',
+          headers: {'Content-Type': 'text/html; charset=utf-8'}
+        })
+      );
+    vi.stubGlobal('fetch', html200Fetch);
+
+    const report200Html = await runPreflightVerificationCore({
+      ledger: scenario.ledger,
+      mode: 'release',
+      trustPolicy: scenario.ledger.trust_policy,
+      audioABytes: scenario.audioABytes,
+      audioBBytes: scenario.audioBBytes,
+      c2paAVerified: scenario.c2paAVerified,
+      c2paBVerified: scenario.c2paBVerified,
+      online: true
+    });
+
+    const checkI5Html200 = report200Html.checks.find(c => c.id === 'I5');
+    expect(html200Fetch).toHaveBeenCalledTimes(2);
+    expect(checkI5Html200).toBeDefined();
+    expect(checkI5Html200?.result).toBe('FAIL');
+    expect(checkI5Html200?.detail).toContain('Proxy Solana retornou HTTP 200');
+    expect(checkI5Html200?.detail).toContain('resposta não-JSON');
+    expect(checkI5Html200?.detail).toContain('resposta HTML inesperada do gateway');
+    expect(checkI5Html200?.detail).not.toMatch(/^Error:/);
+    expect(checkI5Html200?.detail).not.toContain('SyntaxError');
+    expect(checkI5Html200?.detail).not.toContain('<html>');
+
+    // 2) Proxy returns 502 Bad Gateway with HTML error page
+    const html502Fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(
+        new Response('<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>', {
+          status: 502,
+          statusText: 'Bad Gateway',
+          headers: {'Content-Type': 'text/html; charset=utf-8'}
+        })
+      );
+    vi.stubGlobal('fetch', html502Fetch);
+
+    const report502 = await runPreflightVerificationCore({
+      ledger: scenario.ledger,
+      mode: 'release',
+      trustPolicy: scenario.ledger.trust_policy,
+      audioABytes: scenario.audioABytes,
+      audioBBytes: scenario.audioBBytes,
+      c2paAVerified: scenario.c2paAVerified,
+      c2paBVerified: scenario.c2paBVerified,
+      online: true
+    });
+
+    const checkI5Html502 = report502.checks.find(c => c.id === 'I5');
+    expect(html502Fetch).toHaveBeenCalledTimes(2);
+    expect(checkI5Html502).toBeDefined();
+    expect(checkI5Html502?.result).toBe('FAIL');
+    expect(checkI5Html502?.detail).toContain('Proxy Solana retornou HTTP 502 Bad Gateway');
+    expect(checkI5Html502?.detail).toContain('resposta HTML inesperada do gateway');
+    expect(checkI5Html502?.detail).not.toMatch(/^Error:/);
+    expect(checkI5Html502?.detail).not.toContain('SyntaxError');
+    expect(checkI5Html502?.detail).not.toContain('<h1>');
+    expect(report502.checks.find(c => c.id === 'I6')?.result).toBe('NOT_CHECKED');
+    expect(report502.checks.find(c => c.id === 'I7')?.result).toBe('NOT_CHECKED');
   });
 });

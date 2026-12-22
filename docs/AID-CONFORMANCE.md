@@ -12,7 +12,7 @@ envelhece a cada commit e convida a erros de composição.
 | **V01** | Uma génese autorizada, apresentada sozinha | `PASS` |
 | **V03** | `previous_aid` declarado sem predecessor apresentado | `INCONCLUSIVE`, com `model` e `history` ainda verificados |
 | **V04** | A chave assinante está autorizada para outro `agent_id` | `FAIL` em `authorization` |
-| **V06** (unitário e integrado) | O `aid` do predecessor é recomputado antes de qualquer assinatura | Controlo `PASS`; variante `FAIL` em `predecessor_aid_recomputation` |
+| **V06** (unitário e integrado) | O `aid` do predecessor é recomputado antes de qualquer assinatura | Controle `PASS`; variante `FAIL` em `predecessor_aid_recomputation` |
 | **V07a** | A operação está dentro do digest: trocá-la e manter o `aid` quebra a recomputação | `FAIL` em `aid_recomputation` |
 | **V07b** | Trocar a operação e recomputar o `aid` não renova a assinatura | `FAIL` em `signature_verification` |
 | **V02a** | Extensão de 2 para 5 eventos, com prova de consistência de dois passos | `PASS` |
@@ -22,12 +22,12 @@ envelhece a cada commit e convida a erros de composição.
 | **V14a** | `N = M = 0` com `previous_aid != null` e a raiz vazia normativa | `PASS` |
 | **V14b** | `N = 0` com uma raiz declarada que não é `SHA-256("")` | `FAIL` em `continuity` |
 | **V14c** | `M < N`: o histórico encolheu | `FAIL` em `history_consistency` |
-| **V20** | Dimensões fora do perfil marcadas `NOT_REQUIRED` | Congelado em cada controlo `model-only` |
+| **V20** | Dimensões fora do perfil marcadas `NOT_REQUIRED` | Congelado em cada controle `model-only` |
 
 | Onde | O quê |
 |:---|:---|
 | `verification/vectors/aid/V01.json`, `V03.json`, `V04.json` | A génese, o predecessor ausente e a chave de outro agente |
-| `verification/vectors/aid/V06.json` | Controlo e variante do predecessor adulterado |
+| `verification/vectors/aid/V06.json` | Controle e variante do predecessor adulterado |
 | `verification/vectors/aid/V07.json` | Os dois envelopes de operação trocada e os três digests relevantes |
 | `verification/vectors/aid/V02.json` | As duas extensões com prova e o pacote sem eventos |
 | `verification/vectors/aid/V14.json` | A fronteira da relação *append-only* |
@@ -267,7 +267,7 @@ decididos, incluindo `N = 0`, `N = M` e `N < M`.
 | A fronteira `N = 0`, `N = M`, `M < N` está fechada | `LEMMA` local | V14a, V14b, V14c |
 | As raízes de 3 e 5 folhas e a de duas folhas idênticas | `LEMMA` (RFC 6962) | V13a–V13c, com o hexadecimal calculado por uma segunda implementação independente |
 | Ordenação JCS por unidades UTF-16, não por bytes UTF-8 | `LEMMA` (RFC 8785) | Teste com U+FF61 e U+10000, onde as duas ordens divergem |
-| `NOT_REQUIRED` não contribui para o veredito global | `LEMMA` local | V20, congelado em cada controlo |
+| `NOT_REQUIRED` não contribui para o veredito global | `LEMMA` local | V20, congelado em cada controle |
 | Um pacote sem eventos é `INCONCLUSIVE`, nunca `PASS` | `LEMMA` local | V02 sem eventos, com a dimensão `model` preservada |
 | As catorze decisões da §2 acima | `PROPOSAL` | Fechadas neste build; nenhuma segunda implementação as confirmou ainda |
 | Um vetor ML-DSA-65 é congelável com bytes reproduzíveis | `LEMMA` (FIPS 204) | Modo determinístico (`rnd` = `0^32`) e `KeyGen` a partir de ξ, ambos expostos pela `fips204 0.4.6` |

@@ -1,0 +1,306 @@
+"""Testes consumidores fail-closed para `scripts/check_openapi_breaking.py` e alvo `make check-contracts`."""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
+ASK_SPEC_REL = "apps/arkhe-ask/openapi.json"
+CUSTODY_SPEC_REL = "apps/arkhe-custody/openapi.json"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_openapi_breaking as openapi_gate  # noqa: E402
+
+
+def _git(repo_dir: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _run_main(argv: list[str]) -> tuple[int, str, str]:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+        rc = openapi_gate.main(argv)
+    return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _load_real_spec(relpath: str) -> dict[str, Any]:
+    return json.loads((REPO_ROOT / relpath).read_text(encoding="utf-8"))
+
+
+def _init_openapi_git_fixture(tmp_root: Path) -> tuple[Path, str]:
+    """Cria um repositório git temporário com as especificações OpenAPI reais como baseline."""
+    repo_dir = tmp_root / "arkhe-chain"
+    for rel in (ASK_SPEC_REL, CUSTODY_SPEC_REL):
+        dst = repo_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / rel, dst)
+
+    _git(repo_dir, "init")
+    _git(repo_dir, "config", "user.name", "Arkhe Test")
+    _git(repo_dir, "config", "user.email", "test@arkhe.local")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "chore: baseline openapi specs")
+    base_sha = _git(repo_dir, "rev-parse", "HEAD")
+    return repo_dir, base_sha
+
+
+def _write_json(path: Path, doc: dict[str, Any]) -> None:
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+
+def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field() -> None:
+    """Falha se o gate OpenAPI ou o acoplamento em `Makefile` (`check-contracts`) for removido."""
+    # 1. Acoplamento obrigatório em `Makefile` (`check-contracts:`).
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    match = re.search(
+        r"(?ms)^check-contracts:\s*\n((?:\t[^\n]*\n?)+)",
+        makefile_text,
+    )
+    assert match is not None, "Alvo `check-contracts:` não encontrado no Makefile."
+    recipe = match.group(1)
+    assert "scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)" in recipe, (
+        "Alvo `check-contracts` no Makefile deve invocar "
+        "`scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)`."
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo_dir, base_sha = _init_openapi_git_fixture(Path(tmpdir))
+
+        # 2. Baseline intacto deve passar com schema `arkhe-openapi-breaking-v1`.
+        rc_ok, stdout_ok, stderr_ok = _run_main(
+            ["--check-breaking", base_sha, "--repo-root", str(repo_dir)]
+        )
+        assert rc_ok == 0, f"baseline deveria passar, obtido rc={rc_ok}, stderr={stderr_ok}"
+        payload_ok = json.loads(stdout_ok)
+        assert payload_ok["schema_version"] == "arkhe-openapi-breaking-v1"
+        assert payload_ok["status"] == "ok"
+        assert payload_ok["specs_checked"] == 2
+        assert payload_ok["breaking_changes"] == []
+
+        # 3. Remover rota em `arkhe-ask` + adicionar campo obrigatório em request de `arkhe-custody`
+        #    deve falhar com exit 1 e reportar ambos os códigos de quebra.
+        ask_path = repo_dir / ASK_SPEC_REL
+        ask_doc = json.loads(ask_path.read_text(encoding="utf-8"))
+        del ask_doc["paths"]["/v1/ask/stream"]
+        _write_json(ask_path, ask_doc)
+
+        custody_path = repo_dir / CUSTODY_SPEC_REL
+        custody_doc = json.loads(custody_path.read_text(encoding="utf-8"))
+        commit_req = custody_doc["components"]["schemas"]["CustodyCommitRequest"]
+        commit_req["properties"]["mandatory_nonce"] = {"type": "string"}
+        commit_req["required"].append("mandatory_nonce")
+        _write_json(custody_path, custody_doc)
+
+        rc_fail, stdout_fail, stderr_fail = _run_main(
+            ["--check-breaking", base_sha, "--repo-root", str(repo_dir)]
+        )
+        assert rc_fail == 1, f"quebra OpenAPI deve retornar exit 1, obtido {rc_fail}"
+        assert "FAIL" in stderr_fail or "quebra" in stderr_fail.lower()
+        payload_fail = json.loads(stdout_fail)
+        assert payload_fail["schema_version"] == "arkhe-openapi-breaking-v1"
+        assert payload_fail["status"] == "breaking_rejected"
+        codes = {(item["spec"], item["code"]) for item in payload_fail["breaking_changes"]}
+        assert (ASK_SPEC_REL, openapi_gate.CODE_PATH_REMOVED) in codes, (
+            f"esperava {openapi_gate.CODE_PATH_REMOVED} para {ASK_SPEC_REL}, obtido: {payload_fail}"
+        )
+        assert (CUSTODY_SPEC_REL, openapi_gate.CODE_REQUEST_REQUIRED_FIELD_ADDED) in codes, (
+            f"esperava {openapi_gate.CODE_REQUEST_REQUIRED_FIELD_ADDED} para {CUSTODY_SPEC_REL}, "
+            f"obtido: {payload_fail}"
+        )
+
+
+class CheckOpenApiBreakingTest(unittest.TestCase):
+    """Testes unitários e de integração do verificador de compatibilidade OpenAPI 3.1."""
+
+    def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field(self) -> None:
+        test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
+
+    def test_blocks_removed_method_and_required_request_param(self) -> None:
+        base_doc = _load_real_spec(CUSTODY_SPEC_REL)
+        head_doc = copy.deepcopy(base_doc)
+
+        # Remove método POST de `/v1/custody/proofs/{receipt_id}/compensate` mantendo o path.
+        del head_doc["paths"]["/v1/custody/proofs/{receipt_id}/compensate"]["post"]
+
+        # Promove header opcional `x-tenant-id` para obrigatório e adiciona novo query param obrigatório.
+        commit_params = head_doc["paths"]["/v1/custody/commit"]["post"]["parameters"]
+        commit_params[0]["required"] = True
+        commit_params.append(
+            {
+                "name": "idempotency_key",
+                "in": "header",
+                "required": True,
+                "schema": {"type": "string"},
+            }
+        )
+
+        diffs = openapi_gate.diff_openapi_compatibility(CUSTODY_SPEC_REL, base_doc, head_doc)
+        codes = [item.code for item in diffs]
+        self.assertIn(openapi_gate.CODE_METHOD_REMOVED, codes)
+        self.assertEqual(codes.count(openapi_gate.CODE_REQUEST_REQUIRED_PARAM_ADDED), 2)
+
+    def test_blocks_removed_2xx_status_and_response_field(self) -> None:
+        base_doc = _load_real_spec(ASK_SPEC_REL)
+        head_doc = copy.deepcopy(base_doc)
+
+        # Remove código 200 de `/v1/ask/stream`.
+        del head_doc["paths"]["/v1/ask/stream"]["post"]["responses"]["200"]
+
+        # Remove campo `evidence_id` de `ClaimData` (referenciado em `AskResponse.claims`).
+        del head_doc["components"]["schemas"]["ClaimData"]["properties"]["evidence_id"]
+        head_doc["components"]["schemas"]["ClaimData"]["required"].remove("evidence_id")
+
+        diffs = openapi_gate.diff_openapi_compatibility(ASK_SPEC_REL, base_doc, head_doc)
+        codes = {item.code for item in diffs}
+        self.assertIn(openapi_gate.CODE_RESPONSE_2XX_REMOVED, codes)
+        self.assertIn(openapi_gate.CODE_RESPONSE_FIELD_REMOVED, codes)
+
+    def test_blocks_incompatible_type_changes_including_openapi31_nullability(self) -> None:
+        base_doc = _load_real_spec(CUSTODY_SPEC_REL)
+        head_doc = copy.deepcopy(base_doc)
+
+        # Request: estreitar `["string", "null"]` -> `"string"` em `CustodyCommitRequest.tenant_id`.
+        head_doc["components"]["schemas"]["CustodyCommitRequest"]["properties"]["tenant_id"] = {
+            "type": "string"
+        }
+        # Response 201: alterar `created_at_unix` de `integer` para `string`.
+        head_doc["components"]["schemas"]["CustodyCommitResponse"]["properties"][
+            "created_at_unix"
+        ] = {"type": "string"}
+        # Response 200: tornar `receipt_id` nulável (`string` -> `["string", "null"]`).
+        head_doc["components"]["schemas"]["MultiRailCustodyBundle"]["properties"]["receipt_id"] = {
+            "type": ["string", "null"]
+        }
+
+        diffs = openapi_gate.diff_openapi_compatibility(CUSTODY_SPEC_REL, base_doc, head_doc)
+        codes = {item.code for item in diffs}
+        self.assertIn(openapi_gate.CODE_REQUEST_TYPE_INCOMPATIBLE, codes)
+        self.assertIn(openapi_gate.CODE_RESPONSE_TYPE_INCOMPATIBLE, codes)
+        response_type_symbols = {
+            item.symbol
+            for item in diffs
+            if item.code == openapi_gate.CODE_RESPONSE_TYPE_INCOMPATIBLE
+        }
+        self.assertTrue(
+            any("created_at_unix" in sym for sym in response_type_symbols),
+            msg=f"esperava quebra de tipo em created_at_unix, obtido: {response_type_symbols}",
+        )
+        self.assertTrue(
+            any("receipt_id" in sym for sym in response_type_symbols),
+            msg=f"esperava quebra de nulabilidade em receipt_id, obtido: {response_type_symbols}",
+        )
+
+    def test_allows_additive_backward_compatible_changes(self) -> None:
+        base_doc = _load_real_spec(ASK_SPEC_REL)
+        head_doc = copy.deepcopy(base_doc)
+
+        # Nova rota aditiva.
+        head_doc["paths"]["/v1/ask/health"] = {
+            "get": {
+                "operationId": "askHealth",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {"ok": {"type": "boolean"}},
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        # Novo campo opcional em request.
+        head_doc["components"]["schemas"]["AskRequest"]["properties"]["locale"] = {"type": "string"}
+        # Novo campo aditivo em response 200.
+        head_doc["components"]["schemas"]["AskResponse"]["properties"]["trace_id"] = {
+            "type": "string"
+        }
+        # Novo código 2xx aditivo.
+        head_doc["paths"]["/v1/ask"]["post"]["responses"]["202"] = {
+            "description": "Accepted",
+            "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/AskResponse"},
+                }
+            },
+        }
+
+        diffs = openapi_gate.diff_openapi_compatibility(ASK_SPEC_REL, base_doc, head_doc)
+        self.assertEqual(diffs, [], msg=f"mudanças aditivas não devem quebrar: {diffs}")
+
+    def test_cli_allow_breaking_and_invalid_base_ref_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir, base_sha = _init_openapi_git_fixture(Path(tmpdir))
+
+            # Introduz quebra (remoção de rota).
+            ask_path = repo_dir / ASK_SPEC_REL
+            ask_doc = json.loads(ask_path.read_text(encoding="utf-8"))
+            del ask_doc["paths"]["/v1/proofs/{receipt_id}"]
+            _write_json(ask_path, ask_doc)
+
+            # Com --allow-breaking: exit 0 e status `breaking_allowed`.
+            rc_allow, stdout_allow, stderr_allow = _run_main(
+                ["--check-breaking", base_sha, "--allow-breaking", "--repo-root", str(repo_dir)]
+            )
+            self.assertEqual(rc_allow, 0, msg=stderr_allow)
+            payload_allow = json.loads(stdout_allow)
+            self.assertEqual(payload_allow["status"], "breaking_allowed")
+            self.assertTrue(payload_allow["allow_breaking"])
+            self.assertTrue(len(payload_allow["breaking_changes"]) >= 1)
+
+            # base_ref inexistente: fail-closed (exit 1) mesmo com --allow-breaking.
+            rc_bad, stdout_bad, _ = _run_main(
+                [
+                    "--check-breaking",
+                    "refs/heads/nonexistent-openapi-ref",
+                    "--allow-breaking",
+                    "--repo-root",
+                    str(repo_dir),
+                ]
+            )
+            self.assertEqual(rc_bad, 1)
+            payload_bad = json.loads(stdout_bad)
+            self.assertEqual(payload_bad["status"], "breaking_rejected")
+            self.assertEqual(
+                payload_bad["breaking_changes"][0]["code"],
+                openapi_gate.CODE_INVALID_BASE_REF,
+            )
+
+    def test_real_repo_specs_pass_against_head(self) -> None:
+        rc, stdout, stderr = _run_main(["--check-breaking", "HEAD", "--repo-root", str(REPO_ROOT)])
+        self.assertEqual(rc, 0, msg=stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["schema_version"], openapi_gate.OPENAPI_BREAKING_SCHEMA_VERSION)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["specs_checked"], 2)
+        self.assertEqual(payload["breaking_changes"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

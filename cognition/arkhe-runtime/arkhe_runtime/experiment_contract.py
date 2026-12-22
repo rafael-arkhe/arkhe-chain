@@ -5028,7 +5028,360 @@ class HarnessEvolutionLedger:
         return sha256_canonical(self.to_canonical_dict())
 
 
+FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION = "arkhe.f1.finetuning-dataset-manifest.v1"
+FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION = "arkhe.f1.finetuning-adapter-artifact.v1"
+ALLOWED_FINETUNING_QUANTIZATION_BITS: frozenset[int] = frozenset({4, 8, 16})
+ALLOWED_QLORA_QUANTIZATION_BITS: frozenset[int] = frozenset({4, 8})
+ALLOWED_FINETUNING_BACKENDS: frozenset[str] = frozenset(
+    {"torch_peft", "torch_deterministic", "numpy_deterministic"}
+)
+
+
+class FineTuningMethod(str, Enum):
+    """Métodos produtivos suportados pelo pipeline canônico de fine-tuning."""
+
+    SFT = "SFT"
+    QLORA = "QLORA"
+    DPO = "DPO"
+
+
+def _require_non_zero_sha256_f1(value: Any, field_name: str) -> str:
+    hex_val = _require_hex(
+        value.strip().lower() if isinstance(value, str) else value,
+        64,
+        field_name,
+    )
+    if hex_val == "0" * 64:
+        raise ExperimentContractError(
+            f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
+            reason=f"zero_{field_name}",
+            invariant="F0-I03",
+        )
+    return hex_val
+
+
+def _coerce_finetuning_method(value: Any) -> FineTuningMethod:
+    if isinstance(value, FineTuningMethod):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().upper()
+        for member in FineTuningMethod:
+            if member.value == normalized:
+                return member
+    raise ExperimentContractError(
+        f"Método de fine-tuning inválido: {value!r} (esperado: SFT, QLORA ou DPO).",
+        reason="invalid_finetuning_method",
+        invariant="F0-I03",
+    )
+
+
+@dataclass(frozen=True)
+class FineTuningDatasetManifestF1:
+    """Manifesto F1 imutável de dataset de fine-tuning com filtro anti-contaminação F2/F6."""
+
+    dataset_id: str
+    method: FineTuningMethod
+    dataset_sha256: str
+    tokenizer_digest: str
+    sample_count: int
+    contamination_filter: ContaminationFilterSpec
+    eval_contamination_rate_pct: float = 0.0
+    contaminated_eval_items: int = 0
+    eval_suites_checked: tuple[str, ...] = ()
+    schema_version: str = FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed o manifesto F1 de fine-tuning e bloqueia contaminação > 0%."""
+        if self.schema_version != FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION:
+            raise ExperimentContractError(
+                "schema_version incompatível em FineTuningDatasetManifestF1: "
+                f"{self.schema_version!r}.",
+                reason="invalid_finetuning_dataset_schema_version",
+                invariant="F0-I03",
+            )
+        dataset_id = _require_non_empty_str(self.dataset_id, "dataset_id")
+        method = _coerce_finetuning_method(self.method)
+        dataset_sha256 = _require_non_zero_sha256_f1(self.dataset_sha256, "dataset_sha256")
+        tokenizer_digest = _require_non_zero_sha256_f1(self.tokenizer_digest, "tokenizer_digest")
+        sample_count = _require_strict_pos_int(self.sample_count, "sample_count", min_value=1)
+
+        if not isinstance(self.contamination_filter, ContaminationFilterSpec):
+            raise ExperimentContractError(
+                "FineTuningDatasetManifestF1 exige ContaminationFilterSpec válido (F2/F6).",
+                reason="missing_contamination_filter",
+                invariant="F0-I03",
+            )
+        contamination_cfg = self.contamination_filter.to_canonical_dict()
+
+        contamination_pct = _require_finite_number(
+            self.eval_contamination_rate_pct,
+            "eval_contamination_rate_pct",
+            min_value=0.0,
+        )
+        if contamination_pct > 100.0:
+            raise ExperimentContractError(
+                f"eval_contamination_rate_pct fora do intervalo [0, 100]: {contamination_pct!r}.",
+                reason="invalid_eval_contamination_rate_pct",
+                invariant="F0-I03",
+            )
+        contaminated_items = _require_strict_non_neg_int(
+            self.contaminated_eval_items, "contaminated_eval_items"
+        )
+        if contamination_pct > 0.0 or contaminated_items > 0:
+            raise ExperimentContractError(
+                "Contaminação > 0% detectada no manifesto F1 de fine-tuning "
+                f"(rate={contamination_pct:.4f}%, items={contaminated_items}); bloqueado fail-closed.",
+                reason="finetuning_eval_contamination_detected",
+                invariant="F0-I03",
+                eval_contamination_rate_pct=contamination_pct,
+            )
+
+        if isinstance(self.eval_suites_checked, (str, bytes)) or not isinstance(
+            self.eval_suites_checked, Sequence
+        ):
+            raise ExperimentContractError(
+                "eval_suites_checked deve ser sequência de suítes de avaliação verificadas.",
+                reason="invalid_eval_suites_checked",
+                invariant="F0-I03",
+            )
+        cleaned_suites = tuple(
+            sorted(
+                {_require_non_empty_str(s, "eval_suite_checked") for s in self.eval_suites_checked}
+            )
+        )
+        missing_families = [
+            family
+            for family in REQUIRED_CONTAMINATION_EVAL_FAMILIES
+            if not any(_suite_matches_family(suite, family) for suite in cleaned_suites)
+        ]
+        if missing_families:
+            raise ExperimentContractError(
+                "FineTuningDatasetManifestF1 deve verificar contaminação contra famílias F2 e F6; "
+                f"ausentes: {', '.join(missing_families)}.",
+                reason="missing_required_eval_contamination_suites",
+                invariant="F0-I03",
+            )
+
+        return {
+            "contaminated_eval_items": contaminated_items,
+            "contamination_filter": contamination_cfg,
+            "dataset_id": dataset_id,
+            "dataset_sha256": dataset_sha256,
+            "eval_contamination_rate_pct": round(contamination_pct, 6),
+            "eval_suites_checked": list(cleaned_suites),
+            "method": method.value,
+            "sample_count": sample_count,
+            "schema_version": self.schema_version,
+            "tokenizer_digest": tokenizer_digest,
+        }
+
+    def canonical_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico do manifesto F1 de fine-tuning."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
+def validate_finetuning_dataset_contamination(
+    manifest: FineTuningDatasetManifestF1,
+    *,
+    finetuning_texts: Sequence[str],
+    eval_texts_by_suite: Mapping[str, Sequence[str]],
+) -> FineTuningDatasetManifestF1:
+    """Verifica anti-contaminação determinística (exata e n-gramas) contra suítes F2/F6."""
+    if not isinstance(manifest, FineTuningDatasetManifestF1):
+        raise ExperimentContractError(
+            "manifest deve ser instância válida de FineTuningDatasetManifestF1.",
+            reason="invalid_finetuning_dataset_manifest",
+            invariant="F0-I03",
+        )
+    canonical = manifest.to_canonical_dict()
+    if isinstance(finetuning_texts, (str, bytes)) or not isinstance(finetuning_texts, Sequence):
+        raise ExperimentContractError(
+            "finetuning_texts deve ser sequência de textos de treino.",
+            reason="invalid_finetuning_texts",
+            invariant="F0-I03",
+        )
+    if not isinstance(eval_texts_by_suite, Mapping) or not eval_texts_by_suite:
+        raise ExperimentContractError(
+            "eval_texts_by_suite deve conter as suítes de avaliação F2 e F6.",
+            reason="invalid_eval_texts_by_suite",
+            invariant="F0-I03",
+        )
+
+    contamination_cfg = canonical["contamination_filter"]
+    excluded_suites = {suite.lower() for suite in contamination_cfg["eval_sets_excluded"]}
+    ngram_size = int(contamination_cfg["ngram_size"])
+
+    train_ngrams: set[tuple[str, ...]] = set()
+    train_short_texts: set[str] = set()
+    for text in finetuning_texts:
+        tokens = _normalize_contamination_tokens(text, "finetuning_text")
+        if tokens:
+            train_short_texts.add(" ".join(tokens))
+            train_ngrams.update(_extract_token_ngrams(tokens, ngram_size))
+
+    checked_suites: list[str] = []
+    total_eval_items = 0
+    contaminated_eval_items = 0
+
+    for suite_name, eval_texts in sorted(eval_texts_by_suite.items()):
+        clean_suite = _require_non_empty_str(suite_name, "eval_suite_name")
+        if clean_suite.lower() not in excluded_suites:
+            raise ExperimentContractError(
+                f"Suíte de avaliação {clean_suite!r} ausente em eval_sets_excluded.",
+                reason="uncovered_eval_suite",
+                invariant="F0-I03",
+            )
+        if isinstance(eval_texts, (str, bytes)) or not isinstance(eval_texts, Sequence):
+            raise ExperimentContractError(
+                f"Textos da suíte {clean_suite!r} devem ser sequência de strings.",
+                reason="invalid_eval_suite_texts",
+                invariant="F0-I03",
+            )
+        checked_suites.append(clean_suite)
+        for eval_text in eval_texts:
+            tokens = _normalize_contamination_tokens(eval_text, f"eval_text[{clean_suite}]")
+            if not tokens:
+                continue
+            total_eval_items += 1
+            if len(tokens) < ngram_size:
+                if " ".join(tokens) in train_short_texts:
+                    contaminated_eval_items += 1
+            else:
+                item_ngrams = _extract_token_ngrams(tokens, ngram_size)
+                if item_ngrams & train_ngrams:
+                    contaminated_eval_items += 1
+
+    missing_families = [
+        family
+        for family in REQUIRED_CONTAMINATION_EVAL_FAMILIES
+        if not any(_suite_matches_family(suite, family) for suite in checked_suites)
+    ]
+    if missing_families:
+        raise ExperimentContractError(
+            "Verificação de contaminação de fine-tuning exige cobertura de suítes F2 e F6; "
+            f"ausentes: {', '.join(missing_families)}.",
+            reason="missing_required_eval_contamination_suites",
+            invariant="F0-I03",
+        )
+
+    if contaminated_eval_items > 0:
+        rate_pct = round((contaminated_eval_items / max(total_eval_items, 1)) * 100.0, 6)
+        raise ExperimentContractError(
+            f"Contaminação de fine-tuning detectada contra suítes F2/F6: "
+            f"{contaminated_eval_items}/{total_eval_items} itens ({rate_pct:.4f}%).",
+            reason="finetuning_eval_contamination_detected",
+            invariant="F0-I03",
+            eval_contamination_rate_pct=rate_pct,
+        )
+
+    return manifest
+
+
+@dataclass(frozen=True)
+class FineTuningAdapterArtifact:
+    """Contrato imutável do artefato de adaptador produzido por fine-tuning SFT/QLoRA/DPO."""
+
+    adapter_id: str
+    method: FineTuningMethod
+    base_model_id: str
+    base_model_digest: str
+    tokenizer_digest: str
+    f1_dataset_digest: str
+    adapter_sha256: str
+    lora_rank: int
+    quantization_bits: int
+    lora_alpha: float = 16.0
+    seed: int = 0
+    backend: str = "numpy_deterministic"
+    train_steps: int = 1
+    initial_loss: float = 0.0
+    final_loss: float = 0.0
+    schema_version: str = FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION
+
+    @property
+    def adapter_weights_sha256(self) -> str:
+        """Alias canônico para `adapter_sha256`."""
+        return self.adapter_sha256
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed o artefato de adaptador de fine-tuning."""
+        if self.schema_version != FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION:
+            raise ExperimentContractError(
+                "schema_version incompatível em FineTuningAdapterArtifact: "
+                f"{self.schema_version!r}.",
+                reason="invalid_finetuning_adapter_schema_version",
+                invariant="F0-I03",
+            )
+        adapter_id = _require_non_empty_str(self.adapter_id, "adapter_id")
+        base_model_id = _require_non_empty_str(self.base_model_id, "base_model_id")
+        method = _coerce_finetuning_method(self.method)
+        base_model_digest = _require_non_zero_sha256_f1(self.base_model_digest, "base_model_digest")
+        tokenizer_digest = _require_non_zero_sha256_f1(self.tokenizer_digest, "tokenizer_digest")
+        f1_dataset_digest = _require_non_zero_sha256_f1(self.f1_dataset_digest, "f1_dataset_digest")
+        adapter_sha256 = _require_non_zero_sha256_f1(self.adapter_sha256, "adapter_sha256")
+        lora_rank = _require_strict_non_neg_int(self.lora_rank, "lora_rank")
+        quantization_bits = _require_strict_pos_int(self.quantization_bits, "quantization_bits")
+        if quantization_bits not in ALLOWED_FINETUNING_QUANTIZATION_BITS:
+            raise ExperimentContractError(
+                f"quantization_bits deve estar em {sorted(ALLOWED_FINETUNING_QUANTIZATION_BITS)}; "
+                f"recebido {quantization_bits!r}.",
+                reason="invalid_quantization_bits",
+                invariant="F0-I03",
+            )
+        if method is FineTuningMethod.QLORA:
+            if lora_rank < 1:
+                raise ExperimentContractError(
+                    "QLoRA exige lora_rank >= 1.",
+                    reason="invalid_qlora_rank",
+                    invariant="F0-I03",
+                )
+            if quantization_bits not in ALLOWED_QLORA_QUANTIZATION_BITS:
+                raise ExperimentContractError(
+                    f"QLoRA exige quantization_bits em {sorted(ALLOWED_QLORA_QUANTIZATION_BITS)}; "
+                    f"recebido {quantization_bits!r}.",
+                    reason="invalid_qlora_quantization_bits",
+                    invariant="F0-I03",
+                )
+        lora_alpha = _require_finite_number(self.lora_alpha, "lora_alpha", strictly_positive=True)
+        seed = _require_strict_non_neg_int(self.seed, "seed")
+        backend = _require_non_empty_str(self.backend, "backend").lower()
+        if backend not in ALLOWED_FINETUNING_BACKENDS:
+            raise ExperimentContractError(
+                f"Backend de fine-tuning não permitido (fail-closed): {self.backend!r}.",
+                reason="invalid_finetuning_backend",
+                invariant="F0-I03",
+            )
+        train_steps = _require_strict_pos_int(self.train_steps, "train_steps", min_value=1)
+        initial_loss = _require_finite_number(self.initial_loss, "initial_loss", min_value=0.0)
+        final_loss = _require_finite_number(self.final_loss, "final_loss", min_value=0.0)
+        return {
+            "adapter_id": adapter_id,
+            "adapter_sha256": adapter_sha256,
+            "backend": backend,
+            "base_model_digest": base_model_digest,
+            "base_model_id": base_model_id,
+            "f1_dataset_digest": f1_dataset_digest,
+            "final_loss": round(final_loss, 6),
+            "initial_loss": round(initial_loss, 6),
+            "lora_alpha": round(lora_alpha, 6),
+            "lora_rank": lora_rank,
+            "method": method.value,
+            "quantization_bits": quantization_bits,
+            "schema_version": self.schema_version,
+            "seed": seed,
+            "tokenizer_digest": tokenizer_digest,
+            "train_steps": train_steps,
+        }
+
+    def artifact_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico do `FineTuningAdapterArtifact`."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
 __all__ = [
+    "ALLOWED_FINETUNING_BACKENDS",
+    "ALLOWED_FINETUNING_QUANTIZATION_BITS",
+    "ALLOWED_QLORA_QUANTIZATION_BITS",
     "ALLOWED_TASK_TRANSITIONS",
     "COGNITIVE_PREREG_SCHEMA_VERSION",
     "DEFAULT_BENCHMARK_VOCAB_SIZES",
@@ -5042,6 +5395,8 @@ __all__ = [
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
+    "FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION",
+    "FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
     "HARNESS_ATTRIBUTION_SCHEMA_VERSION",
@@ -5082,6 +5437,9 @@ __all__ = [
     "ExperimentContract",
     "ExperimentContractError",
     "ExperimentManifest",
+    "FineTuningAdapterArtifact",
+    "FineTuningDatasetManifestF1",
+    "FineTuningMethod",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
     "HarnessAttributionError",
@@ -5132,6 +5490,7 @@ __all__ = [
     "sign_measurement",
     "transition_task_state",
     "validate_criteria_integrity",
+    "validate_finetuning_dataset_contamination",
     "validate_pretraining_data_contract",
     "validate_seed_completeness",
     "verify_cognitive_prereg_contract",

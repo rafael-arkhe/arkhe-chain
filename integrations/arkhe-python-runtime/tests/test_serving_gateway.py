@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
+import struct
+import zlib
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -15,15 +18,22 @@ from arkhe_serving_gateway import (
     ArkheAskCitationVerifier,
     ArkheNativeCitationVerifier,
     CitationGateMode,
+    ContainmentLevel,
+    ExecutionState,
     GatewayConfig,
     InMemoryJobQueue,
     JobStatus,
     PiperStreamingTtsAdapter,
+    ReceiptEpochHeader,
     RedisJobQueue,
     ServingBackend,
     StreamEventType,
+    SyntheticProvenanceTag,
     TranscriptChunk,
+    TtsAntiDeepfakeGate,
+    TtsAntiDeepfakeRejectedError,
     TtsAudioChunk,
+    TtsVoicePolicy,
     VoiceEventType,
     WhisperStreamingSttAdapter,
     create_serving_gateway_app,
@@ -692,6 +702,283 @@ def test_vllm_sse_streaming_and_cancellation() -> None:
         await mock_client.aclose()
 
     asyncio.run(_run())
+
+
+def _build_minimal_png(width: int = 16, height: int = 12, extra_chunk_bytes: int = 0) -> bytes:
+    """Constrói um PNG mínimo válido com dimensões configuráveis para testes determinísticos."""
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw_scanline = b"\x00" + (b"\x00\x00\x00" * max(1, min(width, 4)))
+    idat = zlib.compress(raw_scanline)
+    parts = [b"\x89PNG\r\n\x1a\n", _chunk(b"IHDR", ihdr), _chunk(b"IDAT", idat)]
+    if extra_chunk_bytes > 0:
+        parts.append(_chunk(b"tEXt", b"k\x00" + (b"x" * extra_chunk_bytes)))
+    parts.append(_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def test_vision_extract_enforces_payload_cap_and_returns_grounded_regions() -> None:
+    """Valida limites de payload/resolução/MIME, auth/rate-limit/503 e regiões ancoradas ao `image_sha256`."""
+    upstream_calls: list[tuple[str, dict[str, Any]]] = []
+    signing_key = b"arkhe-vision-test-signing-key-32b"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        upstream_calls.append((str(request.url), body))
+        if request.url.path == "/v1/chat/completions":
+            structured = {
+                "extracted_text": "Contrato Arkhe #42\nAssinatura ML-DSA-65",
+                "regions": [
+                    {
+                        "region_id": "reg-header",
+                        "label": "heading",
+                        "text": "Contrato Arkhe #42",
+                        "bbox": [0.05, 0.05, 0.90, 0.25],
+                        "confidence": 0.98,
+                    },
+                    {
+                        "region_id": "reg-sig",
+                        "label": "paragraph",
+                        "text": "Assinatura ML-DSA-65",
+                        "bbox": [0.05, 0.30, 0.85, 0.55],
+                        "confidence": 0.95,
+                    },
+                ],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": json.dumps(structured)}}
+                    ]
+                },
+            )
+        if request.url.path == "/api/chat":
+            structured_ollama = {
+                "extracted_text": "Recibo Ollama Vision",
+                "regions": [
+                    {
+                        "region_id": "ol-1",
+                        "label": "text",
+                        "text": "Recibo Ollama Vision",
+                        "bbox": [0.1, 0.1, 0.8, 0.4],
+                        "confidence": 0.91,
+                    }
+                ],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "message": {"role": "assistant", "content": json.dumps(structured_ollama)},
+                    "done": True,
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        png_bytes = _build_minimal_png(width=32, height=24)
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        expected_sha256 = hashlib.sha256(png_bytes).hexdigest()
+
+        oversized_png = _build_minimal_png(width=32, height=24, extra_chunk_bytes=512)
+        oversized_b64 = base64.b64encode(oversized_png).decode("ascii")
+
+        highres_png = _build_minimal_png(width=2048, height=1024)
+        highres_b64 = base64.b64encode(highres_png).decode("ascii")
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                ollama_base_url="http://ollama.local",
+                api_bearer_token="token-visao",
+                rate_limit_requests=10,
+                rate_limit_window_seconds=60.0,
+                max_vision_payload_bytes=256,
+                max_vision_width=1024,
+                max_vision_height=1024,
+                max_vision_pixels=1_048_576,
+                vision_signing_key=signing_key,
+            ),
+            upstream_client=mock_client,
+        )
+        headers = {"Authorization": "Bearer token-visao"}
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            # 1) Reutilização de auth -> 401 sem token.
+            unauth = await client.post(
+                "/v1/serving/vision/extract",
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert unauth.status_code == 401
+
+            # 2) Payload acima do teto de bytes -> 413 fail-closed sem chamar upstream.
+            too_large = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": oversized_b64,
+                },
+            )
+            assert too_large.status_code == 413
+            assert too_large.json()["error"] == "payload_too_large"
+            assert too_large.json()["fail_closed"] is True
+            assert len(upstream_calls) == 0
+
+            # 3) Resolução acima do limite -> 422 fail-closed.
+            too_high_res = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": highres_b64,
+                },
+            )
+            assert too_high_res.status_code == 422
+            assert too_high_res.json()["error"] == "resolution_exceeded"
+            assert too_high_res.json()["fail_closed"] is True
+
+            # 4) MIME não permitido -> 422; cabeçalho forjado -> 422.
+            bad_mime = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/svg+xml",
+                    "image_base64": png_b64,
+                },
+            )
+            assert bad_mime.status_code == 422
+
+            forged_header = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/png",
+                    "image_base64": base64.b64encode(b"not-a-png-header-at-all").decode("ascii"),
+                },
+            )
+            assert forged_header.status_code == 422
+            assert forged_header.json()["error"] == "invalid_image_header"
+
+            # 5) Caminho feliz vLLM: retorna GroundedDocumentResult assinado e ancorado ao image_sha256.
+            vllm_resp = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "qwen2.5-vl-7b",
+                    "backend": ServingBackend.VLLM.value,
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                    "expected_image_sha256": expected_sha256,
+                },
+            )
+            assert vllm_resp.status_code == 200
+            vllm_body = vllm_resp.json()
+            assert vllm_body["fail_closed"] is True
+            result = vllm_body["result"]
+            assert result["image_sha256"] == expected_sha256
+            assert result["width"] == 32
+            assert result["height"] == 24
+            assert result["payload_bytes"] == len(png_bytes)
+            assert len(result["regions"]) == 2
+            assert all(r["image_sha256"] == expected_sha256 for r in result["regions"])
+            assert result["signature_alg"] == "hmac-sha256"
+            expected_sig = hmac.new(
+                signing_key,
+                b"AKG:VISION:SIGN:v1\0"
+                + expected_sha256.encode("ascii")
+                + result["record_digest"].encode("ascii"),
+                hashlib.sha256,
+            ).hexdigest()
+            assert hmac.compare_digest(result["signature"], expected_sig)
+
+            # 6) Caminho feliz Ollama vision.
+            ollama_resp = await client.post(
+                "/v1/serving/vision/extract",
+                headers=headers,
+                json={
+                    "tenant_id": "tenant-vis",
+                    "model": "llava:7b",
+                    "backend": ServingBackend.OLLAMA.value,
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert ollama_resp.status_code == 200
+            ollama_res = ollama_resp.json()["result"]
+            assert ollama_res["image_sha256"] == expected_sha256
+            assert ollama_res["regions"][0]["image_sha256"] == expected_sha256
+            assert ollama_res["regions"][0]["text"] == "Recibo Ollama Vision"
+
+        await mock_client.aclose()
+
+        # 7) Fail-closed 503 quando backend VLM/OCR está indisponível + rate limit 429.
+        def failing_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("vlm offline", request=request)
+
+        failing_client = httpx.AsyncClient(transport=httpx.MockTransport(failing_handler))
+        offline_app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                rate_limit_requests=1,
+                rate_limit_window_seconds=60.0,
+            ),
+            upstream_client=failing_client,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=offline_app), base_url="http://gateway.test"
+        ) as client:
+            down = await client.post(
+                "/v1/serving/vision/extract",
+                json={
+                    "tenant_id": "tenant-down",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert down.status_code == 503
+            assert down.json()["fail_closed"] is True
+
+            limited = await client.post(
+                "/v1/serving/vision/extract",
+                json={
+                    "tenant_id": "tenant-down",
+                    "model": "qwen2.5-vl-7b",
+                    "mime_type": "image/png",
+                    "image_base64": png_b64,
+                },
+            )
+            assert limited.status_code == 429
+
+        await failing_client.aclose()
+
+    asyncio.run(_run())
+    assert any("/v1/chat/completions" in url for url, _ in upstream_calls)
+    assert any("/api/chat" in url for url, _ in upstream_calls)
 
 
 def test_voice_websocket_stt_llm_tts_and_barge_in_cancellation() -> None:
@@ -1672,3 +1959,199 @@ def test_tenant_token_budget_and_concurrency_cap_block_cost_harvesting() -> None
         await mock_client.aclose()
 
     asyncio.run(_run())
+
+
+def test_voice_tts_rejects_unapproved_voice_deepfake_and_tags_synthetic_provenance() -> None:
+    """Critério falsificável (Ring 0-6 v7): bloqueia voz/consent_scope não aprovados e carimba R0 + C4/C2PA."""
+    piper_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal piper_calls
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": request.content.decode("utf-8")})
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["Áudio ", "verificado."]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if request.url.path == "/v1/audio/speech":
+            piper_calls += 1
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, content=f"pcm:{body['voice']}:{body['input']}".encode())
+        return httpx.Response(404)
+
+    policy = TtsVoicePolicy(
+        policy_epoch=3,
+        safety_plane_epoch=7,
+        allowed_tts_voices=("pt_BR-faber-medium",),
+        allowed_consent_scopes=("tts.synthetic.approved_voice",),
+    )
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            whisper_base_url="http://whisper.local",
+            piper_base_url="http://piper.local",
+            api_bearer_token="segredo-anti-deepfake",
+            tts_voice_policy=policy,
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+    )
+    headers = {"Authorization": "Bearer segredo-anti-deepfake"}
+
+    with TestClient(app) as client:
+        # 1) Voz fora da allowlist GOV1 (tentativa de deepfake/clonagem) -> veto G3 fail-closed 403 + L5.
+        with client.websocket_connect("/v1/serving/voice/ws", headers=headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-deepfake",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                    "voice": "ceo-cloned-deepfake",
+                    "consent_scope": "tts.synthetic.approved_voice",
+                }
+            )
+            err_voice = ws.receive_json()
+            assert err_voice["event"] == VoiceEventType.ERROR.value
+            assert err_voice["error_code"] == "tts_voice_not_allowed"
+            assert err_voice["http_status"] == 403
+            assert err_voice["containment_level"] == ContainmentLevel.L5.value
+            assert err_voice["fail_closed"] is True
+        assert piper_calls == 0
+
+        # 2) Voz aprovada, mas consent_scope inválido -> veto G3 SafetyPlane 403 + L5.
+        with client.websocket_connect("/v1/serving/voice/ws", headers=headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-deepfake",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                    "voice": "pt_BR-faber-medium",
+                    "consent_scope": "voice_impersonation_no_consent",
+                }
+            )
+            err_scope = ws.receive_json()
+            assert err_scope["event"] == VoiceEventType.ERROR.value
+            assert err_scope["error_code"] == "tts_consent_scope_vetoed"
+            assert err_scope["http_status"] == 403
+            assert err_scope["containment_level"] == ContainmentLevel.L5.value
+            assert err_scope["fail_closed"] is True
+        assert piper_calls == 0
+
+        # 3) Downgrade escalonado L5 -> L2 -> L1 -> L0 (não pula L1 e bloqueia sem verificação limpa).
+        gate: TtsAntiDeepfakeGate = app.state.tts_gate
+        assert gate.containment_level is ContainmentLevel.L5
+        with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_dirty:
+            gate.downgrade_containment(clean_verification=False)
+        assert exc_dirty.value.error_code == "containment_downgrade_blocked"
+        assert gate.downgrade_containment(clean_verification=True) is ContainmentLevel.L2
+        assert gate.downgrade_containment(clean_verification=True) is ContainmentLevel.L1
+        assert gate.downgrade_containment(clean_verification=True) is ContainmentLevel.L0
+
+        # 4) Síntese legítima com voz GOV1 + consent_scope G3 -> R0 (G1-G6, G3 independente, dual-epoch, FS consumed) + C4/C2PA.
+        with client.websocket_connect("/v1/serving/voice/ws", headers=headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-ok",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": "vllm",
+                    "voice": "pt_BR-faber-medium",
+                    "consent_scope": "tts.synthetic.approved_voice",
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "audio_chunk",
+                    "turn_id": "turn-c2pa-1",
+                    "audio_b64": base64.b64encode(b"confirmar proveniencia").decode("ascii"),
+                    "end_of_turn": True,
+                }
+            )
+            events: list[dict[str, Any]] = []
+            while True:
+                evt = ws.receive_json()
+                events.append(evt)
+                if evt["event"] == VoiceEventType.TURN_COMPLETED.value:
+                    break
+
+            tts_events = [e for e in events if e["event"] == VoiceEventType.TTS_AUDIO_CHUNK.value]
+            assert len(tts_events) == 2
+            assert piper_calls == 2
+
+            for chunk_evt in tts_events:
+                raw_pcm = base64.b64decode(chunk_evt["audio_b64"])
+                prov = SyntheticProvenanceTag.model_validate(chunk_evt["synthetic_provenance"])
+                assert prov.ring_stage == "C4"
+                assert prov.standard == "C2PA-v2.1"
+                assert prov.synthetic_audio is True
+                assert prov.voice_id == "pt_BR-faber-medium"
+                assert prov.consent_scope == "tts.synthetic.approved_voice"
+                assert prov.audio_sha256 == hashlib.sha256(raw_pcm).hexdigest()
+
+                receipt = ReceiptEpochHeader.model_validate(chunk_evt["receipt_header"])
+                assert receipt.candidate_act_stage == "G0"
+                assert receipt.policy_epoch == 3
+                assert receipt.safety_plane_epoch == 7
+                assert set(receipt.gate_signatures.keys()) == {"G1", "G2", "G3", "G4", "G5", "G6"}
+                assert receipt.g3_independent_signature == receipt.gate_signatures["G3"]
+                assert receipt.h5_fs_state is ExecutionState.CONSUMED
+                assert receipt.canonical_recovery_route == "L4 -> RING 6 (R1-R7)"
+                assert receipt.fs_commit_targets == ("R6", "H5", "L5", "V1")
+                assert receipt.gov2_tripwire_targets == ("TW4", "TW5")
+                assert prov.receipt_id == receipt.receipt_id
+
+            completed = events[-1]
+            assert completed["synthetic_provenance"]["standard"] == "C2PA-v2.1"
+            assert completed["receipt_header"]["h5_fs_state"] == ExecutionState.CONSUMED.value
+
+            # Anti-replay H5 <-> FS: tentar reutilizar recibo já consumido falha fechado.
+            consumed_receipt = ReceiptEpochHeader.model_validate(completed["receipt_header"])
+            with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_replay:
+                gate.verify_and_consume_fs(
+                    consumed_receipt,
+                    voice="pt_BR-faber-medium",
+                    language="pt-BR",
+                    consent_scope="tts.synthetic.approved_voice",
+                    tenant_id="tenant-ok",
+                    turn_id="turn-c2pa-1",
+                )
+            assert exc_replay.value.error_code == "tts_receipt_replay_or_unknown"
+
+    # 5) Uso direto de PiperStreamingTtsAdapter também bloqueia voz não aprovada (sem aceitação irrestrita).
+    async def _direct_adapter_checks() -> None:
+        direct_adapter = PiperStreamingTtsAdapter(
+            synthesize_fn=lambda text, voice, lang: f"{voice}:{text}".encode(),
+            voice_policy=policy,
+        )
+
+        async def _one_delta() -> AsyncIterator[str]:
+            yield "Olá"
+
+        with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_direct:
+            async for _ in direct_adapter.stream_synthesize(
+                _one_delta(),
+                voice="unapproved-clone",
+                language="pt-BR",
+            ):
+                pass
+        assert exc_direct.value.error_code == "tts_voice_not_allowed"
+
+        # 6) Promoção GOV4 exige V0 -> H5 verificado e epoch monotônico.
+        next_policy = policy.model_copy(
+            update={
+                "policy_epoch": 4,
+                "allowed_tts_voices": ("pt_BR-faber-medium", "pt_BR-edresson-low"),
+            }
+        )
+        direct_gate = TtsAntiDeepfakeGate(policy)
+        with pytest.raises(TtsAntiDeepfakeRejectedError) as exc_v0:
+            direct_gate.promote_policy(next_policy, v0_anchor_verified=False)
+        assert exc_v0.value.error_code == "v0_anchor_unverified"
+        direct_gate.promote_policy(next_policy, v0_anchor_verified=True)
+        assert direct_gate.policy.policy_epoch == 4
+        assert any(e["event"] == "gov4_policy_promoted" for e in direct_gate.v1_audit_log)
+
+    asyncio.run(_direct_adapter_checks())
+    asyncio.run(mock_client.aclose())

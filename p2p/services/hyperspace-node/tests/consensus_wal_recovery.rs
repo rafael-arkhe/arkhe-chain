@@ -5,12 +5,15 @@ use arkhe_crypto::{
 };
 use arkhe_hyperspace_sdk::DagBlock;
 use ed25519_dalek::SigningKey;
+use hyperspace_node_service::bootstrap::BOOTSTRAP_CONFIG_PATH_ENV;
 use hyperspace_node_service::consensus::{
     MysticetiConsensusEngine, PeerEndpoint, SelfImprovementProposal,
 };
+use hyperspace_node_service::handshake::{write_handshake_v2, P2pHandshakeV2};
+use hyperspace_node_service::keystore::default_transport_key_path;
 use hyperspace_node_service::p2p::{
-    sign_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage, HyperspaceResponse,
-    MmrAnchorCommitment,
+    read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
+    HyperspaceResponse, MmrAnchorCommitment, P2pError,
 };
 use rand::rngs::OsRng;
 use std::collections::BTreeMap;
@@ -336,6 +339,277 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn wait_until_ready(health_addr: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok((200, _)) = http_get(health_addr, "/readyz").await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("hyperspace-node-service não ficou pronto em /readyz ({health_addr})");
+}
+
+async fn send_query_status_capture_server_pubkey(
+    bind_addr: SocketAddr,
+    sender_id: &str,
+    client_sk: &SigningKey,
+) -> Result<([u8; 32], HyperspaceResponse), P2pError> {
+    let mut stream = TcpStream::connect(bind_addr).await?;
+    let _ = stream.set_nodelay(true);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let handshake = P2pHandshakeV2::new_signed_random(client_sk, now_secs);
+    write_handshake_v2(&mut stream, &handshake).await?;
+
+    let payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus)?;
+    let frame = sign_frame(sender_id, client_sk, payload, now_secs);
+    write_frame(&mut stream, &frame).await?;
+
+    let resp_frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .map_err(|_| P2pError::Timeout {
+            operation: "read",
+            elapsed: Duration::from_secs(5),
+        })??;
+    let resp: HyperspaceResponse = serde_json::from_slice(&resp_frame.payload)?;
+    Ok((resp_frame.sender_pubkey, resp))
+}
+
+async fn stop_child_gracefully(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("enviar SIGTERM ao hyperspace-node-service");
+        assert!(kill_status.success());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let exit_status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .expect("consultar saída do hyperspace-node-service")
+            {
+                break status;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "hyperspace-node-service não encerrou após SIGTERM"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "hyperspace-node-service deve sair com código 0 após SIGTERM"
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[tokio::test]
+async fn hyperspace_binary_persists_ed25519_identity_and_accepts_bootstrapped_peer() {
+    let dir = unique_temp_dir("ed25519-bootstrap-e2e");
+    let state_path = dir.join("hyperspace_state.db");
+    let bootstrap_path = dir.join("bootstrap.json");
+
+    let peer_sk = SigningKey::generate(&mut OsRng);
+    let client_sk = SigningKey::generate(&mut OsRng);
+    let rogue_sk = SigningKey::generate(&mut OsRng);
+    let afir_kp = MlDsa65KeyPair::generate();
+    let mmr_pqc_kp = MlDsa65KeyPair::generate();
+    let mmr_ed_sk = SigningKey::generate(&mut OsRng);
+    let gw_pqc_kp = MlDsa65KeyPair::generate();
+    let gw_ed_sk = SigningKey::generate(&mut OsRng);
+
+    let manifest = serde_json::json!({
+        "peers": [
+            {
+                "node_id": "peer-bootstrap-1",
+                "addr": "127.0.0.1:19999",
+                "pubkey_hex": hex::encode(peer_sk.verifying_key().to_bytes())
+            }
+        ],
+        "allowed_clients": [
+            hex::encode(client_sk.verifying_key().to_bytes())
+        ],
+        "trusted_afir_keys": [
+            hex::encode(&afir_kp.public.key_bytes)
+        ],
+        "trusted_mmr_pqc_keys": [
+            hex::encode(&mmr_pqc_kp.public.key_bytes)
+        ],
+        "trusted_mmr_ed25519_keys": [
+            hex::encode(mmr_ed_sk.verifying_key().to_bytes())
+        ],
+        "gateway_policy": {
+            "trusted_gateways": [
+                {
+                    "gateway_id": "gw-bootstrap-1",
+                    "pqc_pubkey_hex": hex::encode(&gw_pqc_kp.public.key_bytes),
+                    "ed25519_pubkey_hex": hex::encode(gw_ed_sk.verifying_key().to_bytes())
+                }
+            ],
+            "required_quorum": 1
+        }
+    });
+    std::fs::write(
+        &bootstrap_path,
+        serde_json::to_vec_pretty(&manifest).expect("serializar manifesto de bootstrap"),
+    )
+    .expect("gravar manifesto de bootstrap");
+
+    let bin = env!("CARGO_BIN_EXE_hyperspace-node-service");
+
+    // 1. Primeira execução do binário real com HYPERSPACE_STATE_PATH + HYPERSPACE_BOOTSTRAP_CONFIG_PATH.
+    let bind_addr_1 = free_loopback_addr();
+    let health_addr_1 = free_loopback_addr();
+    let mut child_1 = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-bootstrap-e2e")
+        .env("HYPERSPACE_BIND_ADDR", bind_addr_1.to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", health_addr_1.to_string())
+        .env("HYPERSPACE_STATE_PATH", &state_path)
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, &bootstrap_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar primeira instância do hyperspace-node-service");
+
+    wait_until_ready(health_addr_1).await;
+
+    // Verifica arquivo 0600 de chave Ed25519 de transporte criado ao lado de state_path.
+    let transport_key_path = default_transport_key_path(&state_path);
+    assert!(
+        transport_key_path.exists(),
+        "arquivo de chave Ed25519 de transporte deve ser persistido"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&transport_key_path)
+            .expect("ler metadados da chave de transporte")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "chave Ed25519 de transporte deve ter permissão estrita 0600"
+        );
+    }
+
+    // Cliente autorizado no manifesto executa handshake + QueryStatus e recebe Status válido.
+    let (server_pubkey_pre_restart, status_pre) =
+        send_query_status_capture_server_pubkey(bind_addr_1, "client-bootstrap", &client_sk)
+            .await
+            .expect("cliente autorizado no manifesto deve receber resposta válida pré-restart");
+    assert!(
+        matches!(
+            status_pre,
+            HyperspaceResponse::Status { ref node_id, .. } if node_id == "node-bootstrap-e2e"
+        ),
+        "esperado HyperspaceResponse::Status pré-restart, obtido {status_pre:?}"
+    );
+
+    // Peer autorizado no manifesto também deve ser aceito.
+    let (server_pubkey_peer_view, peer_status) =
+        send_query_status_capture_server_pubkey(bind_addr_1, "peer-bootstrap-1", &peer_sk)
+            .await
+            .expect("peer autorizado no manifesto deve receber resposta válida");
+    assert_eq!(server_pubkey_peer_view, server_pubkey_pre_restart);
+    assert!(matches!(peer_status, HyperspaceResponse::Status { .. }));
+
+    // Cliente não autorizado deve ser rejeitado (fail-closed no handshake).
+    let rogue_res =
+        send_query_status_capture_server_pubkey(bind_addr_1, "rogue-client", &rogue_sk).await;
+    assert!(
+        !matches!(rogue_res, Ok((_, HyperspaceResponse::Status { .. }))),
+        "cliente não autorizado jamais deve receber Status, obtido: {rogue_res:?}"
+    );
+
+    // Encerra com SIGTERM.
+    stop_child_gracefully(&mut child_1).await;
+
+    // 2. Reinicia o binário com o mesmo HYPERSPACE_STATE_PATH e confirma identidade Ed25519 idêntica.
+    let bind_addr_2 = free_loopback_addr();
+    let health_addr_2 = free_loopback_addr();
+    let mut child_2 = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-bootstrap-e2e")
+        .env("HYPERSPACE_BIND_ADDR", bind_addr_2.to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", health_addr_2.to_string())
+        .env("HYPERSPACE_STATE_PATH", &state_path)
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, &bootstrap_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("reiniciar hyperspace-node-service");
+
+    wait_until_ready(health_addr_2).await;
+
+    let (server_pubkey_post_restart, status_post) =
+        send_query_status_capture_server_pubkey(bind_addr_2, "client-bootstrap", &client_sk)
+            .await
+            .expect("cliente autorizado deve continuar sendo aceito pós-restart");
+    assert_eq!(
+        server_pubkey_post_restart, server_pubkey_pre_restart,
+        "chave pública Ed25519 do servidor pós-restart deve ser idêntica à pré-restart"
+    );
+    assert!(
+        matches!(
+            status_post,
+            HyperspaceResponse::Status { ref node_id, .. } if node_id == "node-bootstrap-e2e"
+        ),
+        "esperado HyperspaceResponse::Status pós-restart, obtido {status_post:?}"
+    );
+
+    stop_child_gracefully(&mut child_2).await;
+
+    // 3. Fail-closed: manifesto ausente ou malformado deve abortar startup com exit code 1.
+    let missing_manifest_status = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-bootstrap-missing")
+        .env("HYPERSPACE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_STATE_PATH", &state_path)
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, dir.join("nao-existe.json"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com manifesto ausente");
+    assert_eq!(
+        missing_manifest_status.code(),
+        Some(1),
+        "manifesto ausente deve abortar startup com código 1"
+    );
+
+    let malformed_path = dir.join("malformed.json");
+    std::fs::write(&malformed_path, "{invalido").expect("gravar JSON malformado");
+    let malformed_manifest_status = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-bootstrap-malformed")
+        .env("HYPERSPACE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_STATE_PATH", &state_path)
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, &malformed_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com manifesto malformado");
+    assert_eq!(
+        malformed_manifest_status.code(),
+        Some(1),
+        "manifesto malformado deve abortar startup com código 1"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

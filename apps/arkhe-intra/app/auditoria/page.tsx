@@ -169,6 +169,7 @@ function AuditTrail() {
   const [manualSignJobId, setManualSignJobId] = useState<string | null>(null);
   const [manualPemFile, setManualPemFile] = useState<File | null>(null);
   const [signingJobId, setSigningJobId] = useState<string | null>(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const pendingSignRef = useRef<Map<string, string>>(new Map());
   const signingIdsRef = useRef<Set<string>>(new Set());
 
@@ -448,6 +449,7 @@ function AuditTrail() {
   async function handleRetryJob(jobId: string) {
     setExportError('');
     setExportNotice('');
+    setRetryingJobId(jobId);
     try {
       await api<AuditExportJob>(`audit/exports/${jobId}/retry`, {});
       setExportNotice('Nova tentativa enfileirada com segurança.');
@@ -458,6 +460,8 @@ function AuditTrail() {
       ]);
     } catch (error) {
       setExportError(error instanceof Error ? error.message : 'Não foi possível reexecutar a exportação.');
+    } finally {
+      setRetryingJobId(null);
     }
   }
 
@@ -498,6 +502,7 @@ function AuditTrail() {
 
   const jobs = exportsQuery.data?.jobs ?? [];
   const activeJobCount = jobs.filter(job => job.status === 'queued' || job.status === 'running').length;
+  const drawerBusy = exportBusy || signingJobId !== null || retryingJobId !== null;
 
   if (user.isPending) {
     return (
@@ -806,7 +811,10 @@ function AuditTrail() {
         <ArkheDrawer
           id="auditoria-export-drawer"
           open={drawerOpen}
-          onClose={() => setDrawerOpen(false)}
+          busy={drawerBusy}
+          onClose={() => {
+            if (!drawerBusy) setDrawerOpen(false);
+          }}
           mode="non-modal"
           aria-labelledby="auditoria-export-title"
           returnFocusRef={exportTriggerRef}
@@ -818,7 +826,10 @@ function AuditTrail() {
               type="button"
               className="icon-button"
               aria-label="Fechar painel"
-              onClick={() => setDrawerOpen(false)}
+              disabled={drawerBusy}
+              onClick={() => {
+                if (!drawerBusy) setDrawerOpen(false);
+              }}
             >
               <X size={18} aria-hidden="true" />
             </button>
@@ -906,6 +917,7 @@ function AuditTrail() {
                   <input
                     type="file"
                     accept=".pem"
+                    disabled={exportBusy}
                     onChange={event => handlePemFileSelection(event, setGovernancePemFile)}
                   />
                 </label>
@@ -1028,10 +1040,11 @@ function AuditTrail() {
                         <button
                           type="button"
                           className="button secondary"
+                          disabled={retryingJobId === job.id}
                           onClick={() => void handleRetryJob(job.id)}
                         >
                           <RotateCcw size={14} aria-hidden="true" />
-                          Tentar novamente
+                          {retryingJobId === job.id ? 'Reenfileirando…' : 'Tentar novamente'}
                         </button>
                       ) : null}
                     </div>
@@ -1048,6 +1061,7 @@ function AuditTrail() {
                           <input
                             type="file"
                             accept=".pem"
+                            disabled={signingJobId === job.id}
                             aria-label={`Selecionar chave Ed25519 para assinar ${job.fileName || job.id.slice(0, 8)}`}
                             onChange={event => handlePemFileSelection(event, setManualPemFile)}
                           />
