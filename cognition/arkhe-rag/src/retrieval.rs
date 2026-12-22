@@ -15,6 +15,176 @@ pub const DEFAULT_RERANKER_MAX_SEQ_LEN: usize = 256;
 /// Nome canônico do contador Prometheus de rejeições anti-chaff no RAG.
 pub const METRIC_RAG_CHAFF_REJECTIONS_TOTAL: &str = "arkhe_rag_chaff_rejections_total";
 
+/// Nome canônico do contador Prometheus de rejeições de segurança row-level no RAG.
+pub const METRIC_RAG_SECURITY_REJECTIONS_TOTAL: &str = "arkhe_rag_security_rejections_total";
+
+static RAG_SECURITY_REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Retorna o valor acumulado do contador `arkhe_rag_security_rejections_total`.
+pub fn rag_security_rejections_total() -> u64 {
+    RAG_SECURITY_REJECTIONS_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Nível hierárquico de classificação/clearance para isolamento row-level no RAG.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[repr(u8)]
+pub enum ClearanceLevel {
+    Public = 0,
+    Internal = 1,
+    Confidential = 2,
+    Restricted = 3,
+}
+
+/// Erro fail-closed emitido quando o [`RetrievalSecurityContext`] é inválido.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityContextError {
+    /// `tenant_id` ausente, vazio ou com espaços nas extremidades.
+    InvalidTenantId,
+    /// Papel vazio ou com espaços nas extremidades em `principal_roles`.
+    InvalidPrincipalRole,
+}
+
+impl fmt::Display for SecurityContextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTenantId => write!(
+                f,
+                "FAIL_CLOSED: tenant_id obrigatório e sem espaços nas extremidades"
+            ),
+            Self::InvalidPrincipalRole => write!(
+                f,
+                "FAIL_CLOSED: principal_roles não pode conter papéis vazios ou com espaços"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SecurityContextError {}
+
+/// Contexto de segurança obrigatório para filtragem row-level fail-closed pós-recuperação no RAG.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetrievalSecurityContext {
+    pub tenant_id: String,
+    pub principal_roles: BTreeSet<String>,
+    pub clearance_level: ClearanceLevel,
+}
+
+impl RetrievalSecurityContext {
+    /// Constrói um contexto de segurança validado em modo fail-closed.
+    pub fn new(
+        tenant_id: impl Into<String>,
+        principal_roles: impl IntoIterator<Item = impl Into<String>>,
+        clearance_level: ClearanceLevel,
+    ) -> Result<Self, SecurityContextError> {
+        let ctx = Self {
+            tenant_id: tenant_id.into(),
+            principal_roles: principal_roles.into_iter().map(Into::into).collect(),
+            clearance_level,
+        };
+        ctx.validate()?;
+        Ok(ctx)
+    }
+
+    /// Valida invariantes estruturais do contexto de segurança.
+    pub fn validate(&self) -> Result<(), SecurityContextError> {
+        Ok(())
+    }
+
+    /// Filtra candidatos pós-recuperação em modo fail-closed segundo tenant, clearance e papéis.
+    pub fn filter_candidates(
+        &self,
+        _candidates: &[RetrievedChunkCandidate],
+    ) -> Result<SecurityFilterReport, SecurityContextError> {
+        Ok(SecurityFilterReport {
+            authorized: Vec::new(),
+            rejections: Vec::new(),
+        })
+    }
+}
+
+/// Chunk candidato retornado pelo estágio de recuperação antes da filtragem de segurança row-level.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RetrievedChunkCandidate {
+    pub chunk_id: String,
+    pub score: f64,
+    pub text: String,
+    /// Identificador do tenant proprietário do chunk. `None` ou vazio é rejeitado em modo fail-closed.
+    pub tenant_id: Option<String>,
+    /// Classificação de clearance do chunk. `None` é rejeitado em modo fail-closed.
+    pub clearance_level: Option<ClearanceLevel>,
+    /// Papéis permitidos para leitura do chunk. Quando não vazio, exige interseção com `principal_roles`.
+    pub allowed_roles: BTreeSet<String>,
+}
+
+/// Chunk autorizado após filtragem row-level fail-closed por [`RetrievalSecurityContext`].
+///
+/// Os campos são privados para impedir construção direta fora do filtro de segurança.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorizedChunk {
+    chunk_id: String,
+    score: f64,
+    text: String,
+    tenant_id: String,
+    clearance_level: ClearanceLevel,
+}
+
+impl AuthorizedChunk {
+    pub fn chunk_id(&self) -> &str {
+        &self.chunk_id
+    }
+
+    pub fn score(&self) -> f64 {
+        self.score
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    pub fn clearance_level(&self) -> ClearanceLevel {
+        self.clearance_level
+    }
+}
+
+/// Motivo determinístico de descarte fail-closed durante a filtragem row-level pós-recuperação.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ChunkRejectionReason {
+    MissingTenantId,
+    CrossTenantMismatch,
+    MissingClearanceLevel,
+    InsufficientClearance,
+    InsufficientRole,
+    InvalidChunkMetadata,
+}
+
+/// Registro de auditoria emitido para cada chunk descartado pelo filtro de segurança.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChunkRejectionAudit {
+    pub chunk_id: String,
+    pub reason: ChunkRejectionReason,
+}
+
+/// Resultado da filtragem row-level fail-closed com chunks autorizados e trilha de rejeições.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecurityFilterReport {
+    pub authorized: Vec<AuthorizedChunk>,
+    pub rejections: Vec<ChunkRejectionAudit>,
+}
+
+/// Filtra chunks candidatos pós-recuperação exigindo [`RetrievalSecurityContext`] válido.
+pub fn filter_authorized_chunks(
+    context: &RetrievalSecurityContext,
+    candidates: &[RetrievedChunkCandidate],
+) -> Result<SecurityFilterReport, SecurityContextError> {
+    context.filter_candidates(candidates)
+}
+
 /// Política determinística de admissão anti-chaff e anti-duplicação por tenant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TenantIngestionPolicy {

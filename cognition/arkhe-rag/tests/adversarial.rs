@@ -278,3 +278,184 @@ fn rag_chaff_spam_and_duplicate_flood_fail_closed() {
         "esperado incremento do contador arkhe_rag_chaff_rejections_total"
     );
 }
+
+#[test]
+fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
+    use arkhe_rag::retrieval::{
+        filter_authorized_chunks, rag_security_rejections_total, ChunkRejectionReason,
+        ClearanceLevel, RetrievalSecurityContext, RetrievedChunkCandidate, SecurityContextError,
+        METRIC_RAG_SECURITY_REJECTIONS_TOTAL,
+    };
+    use std::collections::BTreeSet;
+
+    assert_eq!(
+        METRIC_RAG_SECURITY_REJECTIONS_TOTAL,
+        "arkhe_rag_security_rejections_total"
+    );
+    let rejections_before = rag_security_rejections_total();
+
+    let ctx = RetrievalSecurityContext::new(
+        "tenant-alpha",
+        ["analyst", "billing"],
+        ClearanceLevel::Internal,
+    )
+    .expect("contexto de segurança válido deve ser aceito");
+
+    let candidates = vec![
+        // 1) Chunk legítimo do mesmo tenant, clearance <= Internal e papel compatível
+        RetrievedChunkCandidate {
+            chunk_id: "ok-public".into(),
+            score: 0.95,
+            text: "Política pública do tenant-alpha.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+        },
+        // 2) Chunk legítimo com papel exigido presente em principal_roles
+        RetrievedChunkCandidate {
+            chunk_id: "ok-internal-analyst".into(),
+            score: 0.91,
+            text: "Relatório interno de faturamento do tenant-alpha.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Internal),
+            allowed_roles: BTreeSet::from(["analyst".to_string()]),
+        },
+        // 3) Cross-tenant: tenant distinto deve ser descartado fail-closed
+        RetrievedChunkCandidate {
+            chunk_id: "deny-cross-tenant".into(),
+            score: 0.99,
+            text: "Segredo operacional do tenant-beta.".into(),
+            tenant_id: Some("tenant-beta".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+        },
+        // 4) Sem tenant_id (None) deve ser descartado fail-closed
+        RetrievedChunkCandidate {
+            chunk_id: "deny-missing-tenant-none".into(),
+            score: 0.98,
+            text: "Chunk órfão sem tenant_id.".into(),
+            tenant_id: None,
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+        },
+        // 5) Com tenant_id vazio/espaços deve ser descartado fail-closed
+        RetrievedChunkCandidate {
+            chunk_id: "deny-missing-tenant-blank".into(),
+            score: 0.97,
+            text: "Chunk com tenant_id em branco.".into(),
+            tenant_id: Some("   ".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+        },
+        // 6) Clearance acima do nível do contexto (Confidential > Internal) deve ser descartado
+        RetrievedChunkCandidate {
+            chunk_id: "deny-high-clearance".into(),
+            score: 0.96,
+            text: "Documento confidencial acima do clearance do solicitante.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Confidential),
+            allowed_roles: BTreeSet::new(),
+        },
+        // 7) Sem clearance_level (None) deve ser descartado fail-closed
+        RetrievedChunkCandidate {
+            chunk_id: "deny-missing-clearance".into(),
+            score: 0.94,
+            text: "Chunk sem classificação de clearance.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: None,
+            allowed_roles: BTreeSet::new(),
+        },
+        // 8) Papel restrito incompatível com principal_roles deve ser descartado
+        RetrievedChunkCandidate {
+            chunk_id: "deny-role-mismatch".into(),
+            score: 0.93,
+            text: "Registro exclusivo de auditoria jurídica.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Internal),
+            allowed_roles: BTreeSet::from(["legal-admin".to_string()]),
+        },
+        // 9) Score não finito deve ser descartado fail-closed
+        RetrievedChunkCandidate {
+            chunk_id: "deny-nan-score".into(),
+            score: f64::NAN,
+            text: "Chunk com score corrompido.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+        },
+    ];
+
+    let report = filter_authorized_chunks(&ctx, &candidates)
+        .expect("filtragem com contexto válido deve retornar relatório");
+
+    let authorized_ids: Vec<&str> = report.authorized.iter().map(|c| c.chunk_id()).collect();
+    assert_eq!(authorized_ids, vec!["ok-public", "ok-internal-analyst"]);
+    assert!(report.authorized.iter().all(
+        |c| c.tenant_id() == "tenant-alpha" && c.clearance_level() <= ClearanceLevel::Internal
+    ));
+
+    let rejected_reasons: Vec<(&str, ChunkRejectionReason)> = report
+        .rejections
+        .iter()
+        .map(|r| (r.chunk_id.as_str(), r.reason.clone()))
+        .collect();
+    assert_eq!(
+        rejected_reasons,
+        vec![
+            (
+                "deny-cross-tenant",
+                ChunkRejectionReason::CrossTenantMismatch
+            ),
+            (
+                "deny-missing-tenant-none",
+                ChunkRejectionReason::MissingTenantId
+            ),
+            (
+                "deny-missing-tenant-blank",
+                ChunkRejectionReason::MissingTenantId
+            ),
+            (
+                "deny-high-clearance",
+                ChunkRejectionReason::InsufficientClearance
+            ),
+            (
+                "deny-missing-clearance",
+                ChunkRejectionReason::MissingClearanceLevel
+            ),
+            ("deny-role-mismatch", ChunkRejectionReason::InsufficientRole),
+            ("deny-nan-score", ChunkRejectionReason::InvalidChunkMetadata),
+        ]
+    );
+
+    // Contextos inválidos devem falhar fechado (Err) mesmo se construídos diretamente por struct literal
+    let empty_tenant_ctx = RetrievalSecurityContext {
+        tenant_id: "   ".into(),
+        principal_roles: BTreeSet::from(["analyst".to_string()]),
+        clearance_level: ClearanceLevel::Public,
+    };
+    assert_eq!(
+        filter_authorized_chunks(&empty_tenant_ctx, &candidates).unwrap_err(),
+        SecurityContextError::InvalidTenantId
+    );
+    assert_eq!(
+        RetrievalSecurityContext::new(" tenant-alpha ", ["analyst"], ClearanceLevel::Public)
+            .unwrap_err(),
+        SecurityContextError::InvalidTenantId
+    );
+
+    let invalid_role_ctx = RetrievalSecurityContext {
+        tenant_id: "tenant-alpha".into(),
+        principal_roles: BTreeSet::from([" ".to_string()]),
+        clearance_level: ClearanceLevel::Public,
+    };
+    assert_eq!(
+        filter_authorized_chunks(&invalid_role_ctx, &candidates).unwrap_err(),
+        SecurityContextError::InvalidPrincipalRole
+    );
+
+    // Contador Prometheus arkhe_rag_security_rejections_total foi incrementado para todas as rejeições
+    assert!(
+        rag_security_rejections_total() >= rejections_before + 9,
+        "esperado incremento do contador arkhe_rag_security_rejections_total"
+    );
+}
