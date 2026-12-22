@@ -1,8 +1,8 @@
 'use client';
 import Link from 'next/link';
 import * as Dialog from '@radix-ui/react-dialog';
-import { useEffect, useRef, useState } from 'react';
-import { usePathname, useRouter } from 'next/navigation';
+import { Suspense, useEffect, useRef, useState, type RefObject } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ShieldCheck,
@@ -24,7 +24,11 @@ import {
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import { api } from '@/lib/client';
-import { useUi } from '@/lib/ui-store';
+import {
+  buildDocumentListQuery,
+  buildGlobalSearchHref,
+  parseDocumentListQuery,
+} from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
 
@@ -77,6 +81,66 @@ function initials(name: string): string {
     .join('');
 }
 
+function GlobalSearchForm({
+  pathname,
+  searchInput,
+}: {
+  pathname: string;
+  searchInput: RefObject<HTMLInputElement | null>;
+}) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const urlQuery = pathname === '/documentos' ? (searchParams.get('q') ?? '') : '';
+  const [searchQuery, setSearchQuery] = useState(urlQuery);
+
+  useEffect(() => {
+    if (pathname === '/documentos') {
+      setSearchQuery(current => (current.trim() === urlQuery.trim() ? current : urlQuery));
+    }
+  }, [pathname, urlQuery]);
+
+  return (
+    <form
+      className="global-search"
+      onSubmit={event => {
+        event.preventDefault();
+        router.push(buildGlobalSearchHref(searchQuery));
+      }}
+    >
+      <Search size={17} aria-hidden="true" />
+      <input
+        ref={searchInput}
+        aria-label="Pesquisar documentos"
+        placeholder="Pesquisar documentos…"
+        value={searchQuery}
+        onChange={event => setSearchQuery(event.target.value)}
+      />
+      {searchQuery ? (
+        <button
+          type="button"
+          className="clear-filter"
+          aria-label="Limpar pesquisa"
+          onClick={() => {
+            setSearchQuery('');
+            if (pathname === '/documentos' && searchParams.get('q')) {
+              const parsed = parseDocumentListQuery(searchParams);
+              const nextQuery = buildDocumentListQuery({ ...parsed, q: '' }).toString();
+              router.replace(nextQuery ? `/documentos?${nextQuery}` : '/documentos', {
+                scroll: false,
+              });
+            }
+            searchInput.current?.focus();
+          }}
+        >
+          <X size={14} />
+        </button>
+      ) : (
+        <kbd title="Atalho Ctrl+K">Ctrl K</kbd>
+      )}
+    </form>
+  );
+}
+
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname(),
     router = useRouter(),
@@ -86,8 +150,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
-  const search = useUi(s => s.search),
-    setSearch = useUi(s => s.setSearch);
   const publicAccess =
     pathname === '/login' ||
     pathname === '/registro' ||
@@ -191,37 +253,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
           Arkhe<span className="brand-light">-Intra</span>
         </Link>
         <span className="environment">AMBIENTE LOCAL</span>
-        <form
-          className="global-search"
-          onSubmit={event => {
-            event.preventDefault();
-            router.push('/documentos');
-          }}
-        >
-          <Search size={17} aria-hidden="true" />
-          <input
-            ref={searchInput}
-            aria-label="Pesquisar documentos"
-            placeholder="Pesquisar documentos…"
-            value={search}
-            onChange={event => setSearch(event.target.value)}
-          />
-          {search ? (
-            <button
-              type="button"
-              className="clear-filter"
-              aria-label="Limpar pesquisa"
-              onClick={() => {
-                setSearch('');
-                searchInput.current?.focus();
-              }}
-            >
-              <X size={14} />
-            </button>
-          ) : (
-            <kbd title="Atalho Ctrl+K">Ctrl K</kbd>
-          )}
-        </form>
+        <Suspense fallback={null}>
+          <GlobalSearchForm pathname={pathname} searchInput={searchInput} />
+        </Suspense>
         <Link className="quick-verify" href="/verificar">
           <ScanLine size={18} />
           Verificar
