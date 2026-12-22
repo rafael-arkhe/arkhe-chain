@@ -89,8 +89,9 @@
   --craft-chart-border: #5b7390;
   --craft-chart-gridline: #5c738f;
   --craft-chart-axis: #94a3b8;
+  --skill: #2dd4bf;
   --craft-chart-primary: #38bdf8;
-  --craft-chart-secondary: #c084fc;
+  --craft-chart-secondary: var(--skill);
   --craft-chart-success: #34d399;
   --craft-chart-warning: #fbbf24;
   --craft-chart-danger: #f87171;
@@ -332,9 +333,12 @@ header p {
   margin-top: 6px;
 }
 .bar-fill {
+  width: 100%;
   height: 100%;
   border-radius: var(--radius-sm);
-  transition: width var(--craft-duration-base) var(--craft-ease-standard), background-color var(--craft-duration-base) var(--craft-ease-standard);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform var(--craft-duration-base) var(--craft-ease-standard), background-color var(--craft-duration-base) var(--craft-ease-standard);
 }
 .sparkline {
   width: 100%;
@@ -605,8 +609,9 @@ body.light {
   --craft-chart-border: #5b768c;
   --craft-chart-gridline: #64748b;
   --craft-chart-axis: #475569;
+  --skill: #0f766e;
   --craft-chart-primary: #0369a1;
-  --craft-chart-secondary: #6d28d9;
+  --craft-chart-secondary: var(--skill);
   --craft-chart-success: #047857;
   --craft-chart-warning: #b45309;
   --craft-chart-danger: #b91c1c;
@@ -1108,8 +1113,8 @@ body.light .replication-seed-table tr.divergence-exceeded {
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  padding: 4px 6px;
-  margin: 1px 0;
+  padding: 4px 8px;
+  margin: 0;
   min-height: 24px;
   font-family: inherit;
   font-size: inherit;
@@ -1155,8 +1160,8 @@ dialog.arkhe-modal:not([open]) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 16px;
+  gap: 8px;
+  padding: 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-header-start);
 }
@@ -1173,7 +1178,7 @@ dialog.arkhe-modal:not([open]) {
   border-radius: var(--radius-sm);
   min-width: 28px;
   min-height: 28px;
-  padding: 2px 8px;
+  padding: 4px 8px;
   font-family: inherit;
   font-size: 0.85rem;
   cursor: pointer;
@@ -1187,7 +1192,7 @@ dialog.arkhe-modal:not([open]) {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
   font-size: 0.84rem;
 }
 .modal-impact,
@@ -1199,7 +1204,7 @@ dialog.arkhe-modal:not([open]) {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   background: var(--bg-deep);
   border: 1px solid var(--border-hi);
   border-radius: var(--radius-sm);
@@ -1232,7 +1237,7 @@ dialog.arkhe-modal:not([open]) {
 .shortcuts-table th,
 .shortcuts-table td {
   text-align: left;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
@@ -1244,7 +1249,7 @@ dialog.arkhe-modal:not([open]) {
 }
 .shortcuts-table kbd {
   display: inline-block;
-  padding: 2px 6px;
+  padding: 4px 8px;
   border-radius: var(--radius-sm);
   background: var(--surface-kbd);
   color: var(--fg-kbd);
@@ -1262,14 +1267,14 @@ dialog.arkhe-modal:not([open]) {
   background: var(--bg-deep);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: 8px 12px;
 }
 .event-meta-item dt {
   color: var(--text-dim);
   font-size: 0.72rem;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  margin-bottom: 3px;
+  margin-bottom: 4px;
 }
 .event-meta-item dd {
   color: var(--text);
@@ -1288,7 +1293,7 @@ dialog.arkhe-modal:not([open]) {
   background: var(--bg-deep);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: 8px 12px;
   color: var(--text);
   overflow-wrap: anywhere;
 }
@@ -1296,7 +1301,7 @@ dialog.arkhe-modal:not([open]) {
   background: var(--bg-deep);
   border: 1px solid var(--border-hi);
   border-radius: var(--radius-sm);
-  padding: 10px;
+  padding: 8px;
   color: var(--success);
   font-family: monospace;
   font-size: 0.78rem;

@@ -183,7 +183,7 @@ export class ScriptViewerModal {
     { name: 'extract_skyline', colorClass: 'text-amber-300' },
     { name: 'intervals_from_pitches', colorClass: 'text-amber-300' },
     { name: 'smith_waterman', colorClass: 'text-amber-300' },
-    { name: 'calibrate_threshold', colorClass: 'text-purple-300' },
+    { name: 'calibrate_threshold', colorClass: 'text-teal-300' },
     { name: 'fingerprint_acoustid', colorClass: 'text-emerald-300' },
     { name: 'clap_embed', colorClass: 'text-sky-300' },
   ];

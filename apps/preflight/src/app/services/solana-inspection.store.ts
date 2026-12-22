@@ -62,7 +62,7 @@ export class SolanaInspectionStore {
           id: 'I7',
           title: 'Conformidade Temporal',
           status: 'PENDING',
-          detail: 'Drift: —',
+          detail: 'Drift: –',
         },
       ];
     }
@@ -91,7 +91,7 @@ export class SolanaInspectionStore {
           id: 'I7',
           title: 'Conformidade Temporal',
           status: 'PENDING',
-          detail: 'Drift: —',
+          detail: 'Drift: –',
         },
       ];
     }
@@ -121,7 +121,7 @@ export class SolanaInspectionStore {
           id: 'I7',
           title: 'Conformidade Temporal',
           status: 'PENDING',
-          detail: 'Drift: —',
+          detail: 'Drift: –',
         },
       ];
     }
@@ -181,7 +181,7 @@ export class SolanaInspectionStore {
           id: 'I7',
           title: 'Conformidade Temporal',
           status: 'PENDING',
-          detail: 'Drift: —',
+          detail: 'Drift: –',
         },
       ];
     }
@@ -400,7 +400,7 @@ export class SolanaInspectionStore {
       commitmentMatches: false,
       blockTimeCompliesWithGeneratedAt: false,
       driftSeconds: null,
-      driftFormatted: '—',
+      driftFormatted: '–',
       programLogs: [],
       rawResult: null,
     };

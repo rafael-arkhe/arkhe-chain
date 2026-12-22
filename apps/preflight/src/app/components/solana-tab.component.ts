@@ -79,7 +79,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
           <div class="p-5 space-y-4">
             <div class="flex items-center justify-between gap-3">
               <div class="flex items-center gap-3 min-w-0">
-                <div class="w-9 h-9 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-400 flex items-center justify-center shrink-0">
+                <div class="w-9 h-9 rounded-xl bg-teal-500/10 border border-teal-500/20 text-teal-400 flex items-center justify-center shrink-0">
                   <mat-icon svgIcon="account_balance_wallet" aria-hidden="true"></mat-icon>
                 </div>
                 <div class="min-w-0">
@@ -103,7 +103,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
             <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/80 border border-slate-800 text-xs font-mono">
               @if (resolvedWallet().publicKey) {
                 <span class="text-slate-300 truncate">
-                  Chave Pública: <strong class="text-purple-300">{{ resolvedWallet().publicKey?.slice(0, 8) }}…{{ resolvedWallet().publicKey?.slice(-8) }}</strong>
+                  Chave Pública: <strong class="text-teal-300">{{ resolvedWallet().publicKey?.slice(0, 8) }}…{{ resolvedWallet().publicKey?.slice(-8) }}</strong>
                 </span>
                 <arkhe-icon-button
                   ariaLabel="Copiar chave pública"
@@ -130,7 +130,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                 <button
                   type="button"
                   (click)="requestAirdrop.emit()"
-                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-200 border preflight-control-border text-xs font-semibold cursor-pointer">
+                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-600/20 hover:bg-teal-600/30 text-teal-200 border preflight-control-border text-xs font-semibold cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="savings"></mat-icon>
                   <span>+1 SOL Airdrop</span>
                 </button>
@@ -144,7 +144,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                 <button
                   type="button"
                   (click)="connectWallet.emit()"
-                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold shadow-md cursor-pointer">
+                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-600 text-white text-xs font-bold shadow-md cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="account_balance_wallet"></mat-icon>
                   <span>Conectar Phantom</span>
                 </button>
@@ -214,15 +214,15 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
           <div class="space-y-2 text-xs font-mono">
             <div class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2">
               <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px]">Content Hash</span>
-              <span class="text-slate-200 font-bold truncate">{{ currentLedger().content_hash?.slice(0, 20) || '—' }}…</span>
+              <span class="text-slate-200 font-bold truncate">{{ currentLedger().content_hash?.slice(0, 20) || '–' }}…</span>
             </div>
             <div class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2">
               <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px]">Raiz MMR</span>
-              <span class="text-slate-200 font-bold truncate">{{ currentLedger().anchor?.mmr_root?.slice(0, 20) || '—' }}…</span>
+              <span class="text-slate-200 font-bold truncate">{{ currentLedger().anchor?.mmr_root?.slice(0, 20) || '–' }}…</span>
             </div>
             <div class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2">
               <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px]">Compromisso Base58</span>
-              <span class="text-emerald-400 font-bold truncate">{{ currentLedger().anchor?.anchor_commitment || '—' }}</span>
+              <span class="text-emerald-400 font-bold truncate">{{ currentLedger().anchor?.anchor_commitment || '–' }}</span>
             </div>
           </div>
 
@@ -326,7 +326,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 class="text-base font-bold text-white flex items-center gap-2">
-                <mat-icon class="text-indigo-400" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <mat-icon class="text-cyan-400" aria-hidden="true" svgIcon="policy"></mat-icon>
                 <span>Inspetor &amp; Validador On-Chain de Transação Solana</span>
               </h3>
               <p class="text-xs text-slate-400 mt-0.5">
@@ -494,15 +494,15 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                     <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
                       <div>
                         <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Slot do Bloco</span>
-                        <span class="text-slate-200 font-bold">{{ tx.slot || '—' }}</span>
+                        <span class="text-slate-200 font-bold">{{ tx.slot || '–' }}</span>
                       </div>
                       <div>
                         <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Data do Bloco (Block Time)</span>
-                        <span class="text-slate-200 font-bold">{{ tx.blockTimeIso || '—' }}</span>
+                        <span class="text-slate-200 font-bold">{{ tx.blockTimeIso || '–' }}</span>
                       </div>
                       <div>
                         <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">Taxa Paga pelos Validadores</span>
-                        <span class="text-emerald-400 font-bold">{{ tx.feeSol !== null ? tx.feeSol.toFixed(6) + ' SOL' : '—' }}</span>
+                        <span class="text-emerald-400 font-bold">{{ tx.feeSol !== null ? tx.feeSol.toFixed(6) + ' SOL' : '–' }}</span>
                       </div>
                     </div>
 

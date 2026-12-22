@@ -55,8 +55,8 @@ describe('App (Web Worker Offload & Debounce)', () => {
     fixture.detectChanges();
     await fixture.whenStable();
     await vi.waitFor(() => {
-      expect(app.audioAComputedSha()).not.toBe('—');
-      expect(app.audioBComputedSha()).not.toBe('—');
+      expect(app.audioAComputedSha()).not.toBe('–');
+      expect(app.audioBComputedSha()).not.toBe('–');
     });
 
     const audioABefore = app.audioABytes()!;

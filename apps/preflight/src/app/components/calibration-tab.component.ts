@@ -11,7 +11,7 @@ import {ClopperPearsonResult} from '../models/tab-views.types';
     <div class="space-y-6">
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
         <h2 class="text-base font-semibold text-white flex items-center gap-2">
-          <mat-icon class="text-purple-400" aria-hidden="true" svgIcon="query_stats"></mat-icon>
+          <mat-icon class="text-teal-400" aria-hidden="true" svgIcon="query_stats"></mat-icon>
           <span>Simulador Estatístico de Limite Superior Clopper-Pearson</span>
         </h2>
         <p class="text-xs text-slate-400 mt-1">

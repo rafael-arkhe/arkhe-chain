@@ -69,7 +69,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             appControlButton
             (click)="playBoth()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'both'"
-            class="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 font-bold transition shadow-lg shadow-purple-500/10 disabled:opacity-50"
+            class="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 font-bold transition shadow-lg shadow-teal-500/10 disabled:opacity-50"
             [title]="'Reproduzir ambos em estéreo simultâneo (Esquerda: ' + targetA().artist + ', Direita: ' + targetB().artist + ')'"
           >
             <mat-icon class="text-base" [svgIcon]="audio.isPlaying() && audio.playingSide() === 'both' ? 'graphic_eq' : 'compare_arrows'"></mat-icon>
@@ -126,7 +126,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
             <div
               class="h-2 rounded-full transition-all duration-75"
-              [class]="audio.playingSide() === 'A' ? 'bg-amber-400' : audio.playingSide() === 'B' ? 'bg-rose-400' : 'bg-gradient-to-r from-amber-400 via-purple-400 to-rose-400'"
+              [class]="audio.playingSide() === 'A' ? 'bg-amber-400' : audio.playingSide() === 'B' ? 'bg-rose-400' : 'bg-gradient-to-r from-amber-400 via-teal-400 to-rose-400'"
               [style.width.%]="audio.playbackProgress()"
             ></div>
           </div>

@@ -54,6 +54,6 @@ export class ReportExportActionsComponent {
 
   readonly csvButtonClass = computed(
     () =>
-      `${this.paddingClass()} rounded-xl bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-700/60 text-indigo-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed`,
+      `${this.paddingClass()} rounded-xl bg-teal-950/60 hover:bg-teal-900/60 border border-teal-700/60 text-teal-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed`,
   );
 }

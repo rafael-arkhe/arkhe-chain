@@ -14,23 +14,23 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
     <div class="space-y-4">
       <app-c2pa-alert-banner />
       <!-- P0-1 Contract Highlight Banner -->
-      <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
+      <div class="bg-gradient-to-r from-cyan-950/40 to-slate-900 border border-cyan-500/30 rounded-2xl p-5">
         <div class="flex items-start justify-between gap-4">
           <div class="flex items-start gap-3 min-w-0">
-            <div class="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
+            <div class="w-9 h-9 rounded-xl bg-cyan-500/20 text-cyan-400 flex items-center justify-center shrink-0">
               <mat-icon svgIcon="security" aria-hidden="true"></mat-icon>
             </div>
             <div class="min-w-0">
               <h2 class="text-sm font-bold text-white flex flex-wrap items-center gap-2">
                 <span>Contrato P0-1 Arkhe Preflight v{{ appVersion() }} · Separação Declarado vs Verificado</span>
-                <span class="text-[10px] font-mono bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded">Core Contract</span>
+                <span class="text-[10px] font-mono bg-cyan-900/60 text-cyan-200 px-2 py-0.5 rounded">Core Contract</span>
               </h2>
               <p class="text-xs text-slate-300 mt-1 leading-relaxed">
                 O ledger declara os hashes e identidades dos ativos, mas o motor preflight só valida o selo de segurança com base no resultado verificado emitido pelo leitor C2PA independente. Isso impede que um ledger malicioso "declare" falsamente um status válido de um assinante não confiável.
               </p>
             </div>
           </div>
-          <span class="hidden sm:inline-flex shrink-0 px-2.5 py-1 rounded-lg bg-indigo-900/40 border border-indigo-500/30 font-mono text-[11px] text-indigo-200">
+          <span class="hidden sm:inline-flex shrink-0 px-2.5 py-1 rounded-lg bg-cyan-900/40 border border-cyan-500/30 font-mono text-[11px] text-cyan-200">
             P0-1 · STRICT
           </span>
         </div>
@@ -415,7 +415,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 [attr.data-testid]="'c2pa-toggle-integrity-' + card.target"
                 [disabled]="card.source === 'local'"
                 (click)="onToggleIntegrity(card.target)"
-                class="flex-1 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
+                class="flex-1 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 disabled:bg-slate-900 disabled:text-slate-400 disabled:border-slate-600 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
                 Alternar Integridade
               </button>
               <button
@@ -423,7 +423,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 [attr.data-testid]="'c2pa-toggle-trust-' + card.target"
                 [disabled]="card.source === 'local'"
                 (click)="onToggleTrust(card.target)"
-                class="flex-1 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
+                class="flex-1 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 disabled:bg-slate-900 disabled:text-slate-400 disabled:border-slate-600 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
                 Alternar Confiança (I10c)
               </button>
             </div>

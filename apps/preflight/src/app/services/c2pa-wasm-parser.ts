@@ -332,10 +332,10 @@ export async function parseC2paManifestWithWasm(
       const certificate: C2PACertificate = {
         subject: certRaw?.subject ?? 'Desconhecido',
         issuer: certRaw?.issuer ?? 'Desconhecido',
-        serialNumber: certRaw?.serialNumber ?? '—',
-        validFrom: certRaw?.validFrom ?? '—',
-        validTo: certRaw?.validTo ?? '—',
-        fingerprintSha256: certRaw?.fingerprintSha256 ?? '—',
+        serialNumber: certRaw?.serialNumber ?? '–',
+        validFrom: certRaw?.validFrom ?? '–',
+        validTo: certRaw?.validTo ?? '–',
+        fingerprintSha256: certRaw?.fingerprintSha256 ?? '–',
         status: 'untrusted_self_signed',
       };
 
@@ -374,10 +374,10 @@ export async function parseC2paManifestWithWasm(
       certificate: {
         subject: 'Cadeia X.509 CBOR/COSE',
         issuer: 'Não verificado localmente (sem trust anchor)',
-        serialNumber: '—',
-        validFrom: '—',
-        validTo: '—',
-        fingerprintSha256: '—',
+        serialNumber: '–',
+        validFrom: '–',
+        validTo: '–',
+        fingerprintSha256: '–',
         status: 'untrusted_self_signed',
       },
       assertions: fallback.assertions,

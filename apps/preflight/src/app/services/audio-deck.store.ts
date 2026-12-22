@@ -284,7 +284,7 @@ export class AudioDeckStore {
   readonly audioASource = signal<AudioDeckSource>('demo');
   readonly audioAIsLocalUpload = computed<boolean>(() => this.audioASource() === 'local');
   readonly audioATampered = signal<boolean>(false);
-  readonly audioAComputedSha = signal<string>('—');
+  readonly audioAComputedSha = signal<string>('–');
   readonly audioAJumbfScan = signal<JumbfScanResult | null>(null);
   readonly audioASampleRateHz = signal<number | null>(null);
   readonly audioADurationSec = signal<number | null>(null);
@@ -302,7 +302,7 @@ export class AudioDeckStore {
   readonly audioBSource = signal<AudioDeckSource>('demo');
   readonly audioBIsLocalUpload = computed<boolean>(() => this.audioBSource() === 'local');
   readonly audioBTampered = signal<boolean>(false);
-  readonly audioBComputedSha = signal<string>('—');
+  readonly audioBComputedSha = signal<string>('–');
   readonly audioBJumbfScan = signal<JumbfScanResult | null>(null);
   readonly audioBSampleRateHz = signal<number | null>(null);
   readonly audioBDurationSec = signal<number | null>(null);
@@ -394,7 +394,7 @@ export class AudioDeckStore {
       this.audioAName.set(file.name);
       this.audioAMimeType.set(mimeType);
       this.audioATampered.set(false);
-      this.audioAComputedSha.set('—');
+      this.audioAComputedSha.set('–');
       this.audioAJumbfScan.set(null);
       this.audioASampleRateHz.set(null);
       this.audioADurationSec.set(null);
@@ -409,7 +409,7 @@ export class AudioDeckStore {
       this.audioBName.set(file.name);
       this.audioBMimeType.set(mimeType);
       this.audioBTampered.set(false);
-      this.audioBComputedSha.set('—');
+      this.audioBComputedSha.set('–');
       this.audioBJumbfScan.set(null);
       this.audioBSampleRateHz.set(null);
       this.audioBDurationSec.set(null);
@@ -445,14 +445,14 @@ export class AudioDeckStore {
     if (target === 'A') {
       this.audioATampered.set(true);
       this.audioABytes.set(tampered);
-      this.audioAComputedSha.set('—');
+      this.audioAComputedSha.set('–');
       this.decodedMonoPcmA = null;
       this.decodeErrorA = null;
       this.decodePromiseA = null;
     } else {
       this.audioBTampered.set(true);
       this.audioBBytes.set(tampered);
-      this.audioBComputedSha.set('—');
+      this.audioBComputedSha.set('–');
       this.decodedMonoPcmB = null;
       this.decodeErrorB = null;
       this.decodePromiseB = null;
@@ -484,10 +484,10 @@ export class AudioDeckStore {
 
   clearRegistrationState(target: AudioDeckTarget): void {
     if (target === 'A') {
-      this.audioAComputedSha.set('—');
+      this.audioAComputedSha.set('–');
       this.audioAJumbfScan.set(null);
     } else {
-      this.audioBComputedSha.set('—');
+      this.audioBComputedSha.set('–');
       this.audioBJumbfScan.set(null);
     }
   }

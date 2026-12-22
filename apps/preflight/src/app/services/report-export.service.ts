@@ -105,8 +105,8 @@ export class ReportExportService {
       ['summary', 'overall_status', 'Status Geral', ctx.report.overallStatus, 'hard', 'system', `Modo: ${ctx.report.mode}; Release grade: ${ctx.report.isReleaseGrade}`],
       ['summary', 'timestamp', 'Data/Hora da Verificação', ctx.report.timestamp, 'info', 'system', `Tempo de execução: ${ctx.report.executionTimeMs.toFixed(2)} ms`],
       ['summary', 'trust_policy', 'Política de Confiança', ctx.report.trustPolicy, 'hard', 'trust', ctx.report.requireTrustPolicy ? `Exigida: ${ctx.report.requireTrustPolicy}` : 'Sem restrição adicional'],
-      ['summary', 'content_hash', 'Content Hash', ctx.report.contentHash ?? '—', 'hard', 'hash', ctx.report.txSignature ? `Solana TX: ${ctx.report.txSignature}` : 'Sem assinatura on-chain'],
-      ['summary', 'audio_metrics_source', 'Origem das Métricas de Áudio', ctx.audioMetrics.source, 'info', 'audio', `${ctx.audioMetrics.badgeLabel} — ${ctx.audioMetrics.methodNote}`],
+      ['summary', 'content_hash', 'Content Hash', ctx.report.contentHash ?? '–', 'hard', 'hash', ctx.report.txSignature ? `Solana TX: ${ctx.report.txSignature}` : 'Sem assinatura on-chain'],
+      ['summary', 'audio_metrics_source', 'Origem das Métricas de Áudio', ctx.audioMetrics.source, 'info', 'audio', `${ctx.audioMetrics.badgeLabel} – ${ctx.audioMetrics.methodNote}`],
     ];
 
     for (const card of ctx.audioMetrics.cards) {
@@ -257,15 +257,15 @@ export class ReportExportService {
     const metaRows: {term: string; value: string; mono?: boolean}[] = [
       {
         term: 'Alvo A',
-        value: `${ledger.target_a.title} — ${ledger.target_a.artist} (${ledger.target_a.year})`,
+        value: `${ledger.target_a.title} – ${ledger.target_a.artist} (${ledger.target_a.year})`,
       },
       {
         term: 'Alvo B',
-        value: `${ledger.target_b.title} — ${ledger.target_b.artist} (${ledger.target_b.year})`,
+        value: `${ledger.target_b.title} – ${ledger.target_b.artist} (${ledger.target_b.year})`,
       },
       {term: 'Política de Confiança', value: report.trustPolicy, mono: true},
       {term: 'Tempo de Execução', value: `${report.executionTimeMs.toFixed(2)} ms`, mono: true},
-      {term: 'Content Hash', value: report.contentHash ?? '—', mono: true},
+      {term: 'Content Hash', value: report.contentHash ?? '–', mono: true},
       {term: 'Assinatura On-Chain', value: report.txSignature ?? 'Sem ancoragem', mono: true},
     ];
     for (const row of metaRows) {
@@ -326,7 +326,7 @@ export class ReportExportService {
       tr.appendChild(makeEl('td', 'print-mono', check.id));
       tr.appendChild(makeEl('td', undefined, check.name));
       tr.appendChild(makeEl('td', 'print-mono', check.severity));
-      tr.appendChild(makeEl('td', undefined, check.category ?? '—'));
+      tr.appendChild(makeEl('td', undefined, check.category ?? '–'));
       tr.appendChild(makeEl('td', 'print-mono print-detail', check.detail));
       tbody.appendChild(tr);
     }

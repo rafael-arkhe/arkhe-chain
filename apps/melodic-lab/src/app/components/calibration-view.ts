@@ -23,8 +23,8 @@ interface CalibrationScatterPoint {
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-purple-400 text-lg" aria-hidden="true" svgIcon="science"></mat-icon>
-            Bancada de Calibração Conformal (<code class="text-purple-300 font-mono text-sm">calibrate_threshold</code>)
+            <mat-icon class="text-teal-400 text-lg" aria-hidden="true" svgIcon="science"></mat-icon>
+            Bancada de Calibração Conformal (<code class="text-teal-300 font-mono text-sm">calibrate_threshold</code>)
           </h2>
           <p class="text-xs text-slate-400">
             Garantia de falsos positivos em amostra finita via distribuição nula empírica de negativos (quantis conformais).
@@ -41,11 +41,11 @@ interface CalibrationScatterPoint {
       <!-- Conformal Prediction Theory Explanation -->
       <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-300 space-y-2">
         <div class="flex items-center space-x-2 font-bold text-white">
-          <mat-icon class="text-purple-400 text-base" aria-hidden="true" svgIcon="balance"></mat-icon>
+          <mat-icon class="text-teal-400 text-base" aria-hidden="true" svgIcon="balance"></mat-icon>
           <span>Método Conformal de Negativos e Distribuição Nula Empírica</span>
         </div>
         <p class="leading-relaxed text-slate-400">
-          Na perícia de direitos autorais, escolher um limiar arbitrário de similaridade (como 0,50) é juridicamente indefensável. O pipeline Arkhe utiliza <strong class="text-slate-200">predição conformal sobre pares negativos</strong>: pares não relacionados definem a distribuição nula. O limiar é definido na estatística de ordem <code class="text-amber-300 font-mono">k = ceil((n_cal + 1)(1 - &alpha;))</code>. Sob permutabilidade, isso fornece uma garantia matemática livre de distribuição de que a taxa de falsos positivos não excederá <strong class="text-purple-300">&alpha; ({{ (pipeline.alpha() * 100).toFixed(0) }}%)</strong>.
+          Na perícia de direitos autorais, escolher um limiar arbitrário de similaridade (como 0,50) é juridicamente indefensável. O pipeline Arkhe utiliza <strong class="text-slate-200">predição conformal sobre pares negativos</strong>: pares não relacionados definem a distribuição nula. O limiar é definido na estatística de ordem <code class="text-amber-300 font-mono">k = ceil((n_cal + 1)(1 - &alpha;))</code>. Sob permutabilidade, isso fornece uma garantia matemática livre de distribuição de que a taxa de falsos positivos não excederá <strong class="text-teal-300">&alpha; ({{ (pipeline.alpha() * 100).toFixed(0) }}%)</strong>.
         </p>
       </div>
 
@@ -60,8 +60,8 @@ interface CalibrationScatterPoint {
           [step]="0.01"
           [value]="pipeline.alpha()"
           [valueDisplay]="(pipeline.alpha() * 100).toFixed(1) + '%'"
-          valueClass="text-purple-300 font-bold"
-          accentClass="accent-purple-500"
+          valueClass="text-teal-300 font-bold"
+          accentClass="accent-teal-500"
           (valueChange)="onAlphaChange($event)"
         />
 
@@ -100,7 +100,7 @@ interface CalibrationScatterPoint {
       <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
           <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">&tau; CALIBRADO</span>
-          <span class="text-base font-bold text-purple-400">{{ (cal().threshold * 100).toFixed(1) }}%</span>
+          <span class="text-base font-bold text-teal-400">{{ (cal().threshold * 100).toFixed(1) }}%</span>
           <span class="text-[10px] text-slate-400">Limiar de Decisão</span>
         </div>
 
@@ -139,7 +139,7 @@ interface CalibrationScatterPoint {
       <div class="space-y-2 pt-2">
         <div class="flex justify-between items-center text-xs font-mono text-slate-400">
           <span>Distribuição de Similaridade: Negativos Nulos vs. Precedentes de Benchmark</span>
-          <span class="text-purple-400 font-bold" role="status" aria-live="polite">Limiar &tau; = {{ (cal().threshold * 100).toFixed(1) }}%</span>
+          <span class="text-teal-400 font-bold" role="status" aria-live="polite">Limiar &tau; = {{ (cal().threshold * 100).toFixed(1) }}%</span>
         </div>
 
         <div class="relative bg-slate-950 rounded-xl border border-slate-800 p-4 min-h-24 flex items-center select-none">
@@ -148,8 +148,8 @@ interface CalibrationScatterPoint {
           <div class="absolute inset-y-0 right-0 rounded-r-xl bg-rose-950/20" [style.left.%]="cal().threshold * 100"></div>
 
           <!-- Threshold Line -->
-          <div class="absolute inset-y-0 w-0.5 bg-purple-400 z-10 shadow-lg shadow-purple-500" [style.left.%]="cal().threshold * 100">
-            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--arkhe-badge-accent-bg,#6d28d9)] text-[color:var(--arkhe-badge-accent-fg,#ffffff)] text-xs font-mono font-bold whitespace-nowrap">
+          <div class="absolute inset-y-0 w-0.5 bg-teal-400 z-10 shadow-lg shadow-teal-500" [style.left.%]="cal().threshold * 100">
+            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--arkhe-badge-accent-bg,#0f766e)] text-[color:var(--arkhe-badge-accent-fg,#ffffff)] text-xs font-mono font-bold whitespace-nowrap">
               &tau; {{ (cal().threshold * 100).toFixed(0) }}%
             </span>
           </div>
@@ -204,7 +204,7 @@ interface CalibrationScatterPoint {
               title="Ponto anterior"
               [disabled]="sortedValScores().length === 0"
               (click)="selectPreviousPoint()"
-              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
+              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:bg-slate-950 disabled:text-slate-400 disabled:border-slate-600 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
             >
               <mat-icon class="text-base" aria-hidden="true" svgIcon="chevron_left"></mat-icon>
             </button>
@@ -215,7 +215,7 @@ interface CalibrationScatterPoint {
               title="Próximo ponto"
               [disabled]="sortedValScores().length === 0"
               (click)="selectNextPoint()"
-              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
+              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:bg-slate-950 disabled:text-slate-400 disabled:border-slate-600 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
             >
               <mat-icon class="text-base" aria-hidden="true" svgIcon="chevron_right"></mat-icon>
             </button>
@@ -227,7 +227,7 @@ interface CalibrationScatterPoint {
             role="status"
             aria-live="polite"
             data-testid="calibration-selected-point"
-            class="px-3 py-1.5 rounded-lg bg-slate-950 border border-purple-500/40 text-xs font-mono text-slate-200 flex flex-wrap items-center justify-between gap-2"
+            class="px-3 py-1.5 rounded-lg bg-slate-950 border border-teal-500/40 text-xs font-mono text-slate-200 flex flex-wrap items-center justify-between gap-2"
           >
             <span>
               Ponto selecionado: <strong class="text-white">{{ point.name || (point.label === 'positive' ? 'Precedente Positivo' : 'Negativo Nulo') }}</strong>
@@ -240,7 +240,7 @@ interface CalibrationScatterPoint {
 
         <div class="flex justify-between items-center text-[10px] font-mono text-[color:var(--arkhe-dark-text-muted)]">
           <span>0,0% (Obras Nulas Não Relacionadas)</span>
-          <span class="text-purple-400 font-bold">&larr; Faixa Sem Infração | Domínio de Infração &rarr;</span>
+          <span class="text-teal-400 font-bold">&larr; Faixa Sem Infração | Domínio de Infração &rarr;</span>
           <span>100,0% (Motivo Idêntico)</span>
         </div>
       </div>
@@ -283,7 +283,7 @@ export class CalibrationView {
   formatBenchmarkOptionLabel(item: CalibrationScatterPoint): string {
     const classLabel = item.label === 'positive' ? 'Positivo' : 'Negativo';
     const name = item.name || (item.label === 'positive' ? 'Precedente Positivo' : 'Negativo Nulo');
-    return `${name} — ${classLabel} · ${(item.score * 100).toFixed(1)}%`;
+    return `${name} – ${classLabel} · ${(item.score * 100).toFixed(1)}%`;
   }
 
   getScatterPointLabel(item: CalibrationScatterPoint): string {

@@ -57,13 +57,13 @@ import { PipelineService } from '../services/pipeline.service';
                 <div class="flex justify-between items-center text-[11px]">
                   <span class="text-amber-400">A:</span>
                   <span class="font-bold text-white">
-                    {{ step.valA !== null ? (step.valA > 0 ? '+' : '') + step.valA : '—' }}
+                    {{ step.valA !== null ? (step.valA > 0 ? '+' : '') + step.valA : '–' }}
                   </span>
                 </div>
                 <div class="flex justify-between items-center text-[11px]">
                   <span class="text-rose-400">B:</span>
                   <span class="font-bold text-white">
-                    {{ step.valB !== null ? (step.valB > 0 ? '+' : '') + step.valB : '—' }}
+                    {{ step.valB !== null ? (step.valB > 0 ? '+' : '') + step.valB : '–' }}
                   </span>
                 </div>
               </div>

@@ -88,8 +88,8 @@ interface GridCoords {
           [step]="1"
           [value]="pipeline.gapScore()"
           [valueDisplay]="'' + pipeline.gapScore()"
-          valueClass="text-purple-300 font-bold"
-          accentClass="accent-purple-500"
+          valueClass="text-teal-300 font-bold"
+          accentClass="accent-teal-500"
           (valueChange)="onGapChange($event)"
         />
       </div>
