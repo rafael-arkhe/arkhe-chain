@@ -24,7 +24,7 @@ import {C2paInspectionStore} from '../services/c2pa-inspection.store';
           data-testid="dismiss-dropzone-error-btn"
           aria-label="Fechar aviso de erro de upload"
           (click)="store.dismissDropzoneError()"
-          class="p-1 rounded-lg text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors cursor-pointer shrink-0">
+          class="inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors cursor-pointer shrink-0">
           <mat-icon class="text-[16px]" aria-hidden="true" svgIcon="close"></mat-icon>
         </button>
       </div>
@@ -70,7 +70,7 @@ import {C2paInspectionStore} from '../services/c2pa-inspection.store';
             data-testid="dismiss-remediation-btn"
             aria-label="Fechar instruções de remediação C2PA"
             (click)="store.dismissBackendRemediation()"
-            class="p-1 rounded-lg text-amber-200 hover:text-white hover:bg-amber-900/60 transition-colors cursor-pointer shrink-0">
+            class="inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-amber-200 hover:text-white hover:bg-amber-900/60 transition-colors cursor-pointer shrink-0">
             <mat-icon class="text-[16px]" aria-hidden="true" svgIcon="close"></mat-icon>
           </button>
         </div>
