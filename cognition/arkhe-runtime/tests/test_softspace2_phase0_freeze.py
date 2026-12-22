@@ -1,0 +1,295 @@
+"""Testes consumidores fail-closed do congelamento da Phase 0 (`OD-01`–`OD-25`)."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from decimal import Decimal
+
+import pytest
+from arkhe_runtime import (
+    PHASE0_OD_IDS,
+    CapacitySpecification,
+    CapacityUnit,
+    ContractFreezeStatus,
+    CryptoBindingRecord,
+    CryptoSuiteClass,
+    DecisionState,
+    OpenDecisionRecord,
+    Phase0FreezeError,
+    Phase0FreezeEvaluator,
+)
+from arkhe_runtime.softspace2_phase0 import (
+    CANONICAL_LGPD_REF,
+    CANONICAL_MODEL_MANIFEST_REF,
+    CANONICAL_MULTITENANT_REF,
+    CANONICAL_PQC_CRATE_REF,
+    CANONICAL_ZERO_TRUST_MATRIX_REF,
+    MIN_27B_4BIT_BYTES,
+    SOFTSPACE2_CONTRACT_ID,
+    SOFTSPACE2_CONTRACT_VERSION,
+)
+
+
+def _sha256_hex(label: str) -> str:
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _closed_record(record: OpenDecisionRecord) -> OpenDecisionRecord:
+    return replace(
+        record,
+        state=DecisionState.CLOSED,
+        evidence_locale="pt-BR",
+        evidence_summary=(
+            f"Decisão {record.decision_id} formalmente fechada em pt-BR conforme ADR-021 "
+            "com trilha reproduzível pronta para selagem em MANIFEST.sha256."
+        ),
+        evidence_sha256=_sha256_hex(f"closed:{record.decision_id}"),
+    )
+
+
+def _all_25_closed_records() -> tuple[OpenDecisionRecord, ...]:
+    return tuple(
+        _closed_record(record) for record in Phase0FreezeEvaluator.default_draft_registry()
+    )
+
+
+def _canonical_crypto_bindings() -> tuple[CryptoBindingRecord, ...]:
+    return (
+        CryptoBindingRecord(
+            suite_class=CryptoSuiteClass.CLASSICAL_ED25519,
+            algorithm="Ed25519",
+            claimed_pqc=False,
+            source_reference=CANONICAL_MODEL_MANIFEST_REF,
+            notes="Assinatura clássica Ed25519 do ModelArtifactManifest.",
+        ),
+        CryptoBindingRecord(
+            suite_class=CryptoSuiteClass.PQC_FIPS_204_ML_DSA,
+            algorithm="ML-DSA-65",
+            claimed_pqc=True,
+            source_reference=CANONICAL_PQC_CRATE_REF,
+            notes="Assinatura pós-quântica NIST FIPS 204 via arkhe-pqc-core.",
+        ),
+        CryptoBindingRecord(
+            suite_class=CryptoSuiteClass.PQC_FIPS_205_SLH_DSA,
+            algorithm="SLH-DSA-SHA2-128s",
+            claimed_pqc=True,
+            source_reference=CANONICAL_PQC_CRATE_REF,
+            notes="Assinatura pós-quântica NIST FIPS 205 via arkhe-pqc-core.",
+        ),
+    )
+
+
+def test_phase0_freeze_blocks_promotion_until_all_25_ods_closed_and_enforces_units_and_pqc_labels() -> (
+    None
+):
+    """Teste consumidor obrigatório do congelamento da Phase 0 (`OD-01`–`OD-25`).
+
+    Verifica:
+    (a) qualquer `OD-01..OD-25` em estado `OPEN` mantém `contract_status == "DRAFT / NOT FROZEN"`
+        e bloqueia promoção;
+    (b) `27B 4-bit < 13.5 GB decimal` falha fechado;
+    (c) rotular `Ed25519` como PQC falha fechado;
+    (d) somente 25/25 ODs fechadas com evidência `pt-BR` habilitam o freeze.
+    """
+    evaluator = Phase0FreezeEvaluator()
+    draft_registry = Phase0FreezeEvaluator.default_draft_registry()
+    assert tuple(record.decision_id for record in draft_registry) == PHASE0_OD_IDS
+    assert len(draft_registry) == 25
+
+    valid_capacity = CapacitySpecification(
+        model_profile="27b-4bit",
+        value=Decimal("13.5"),
+        unit=CapacityUnit.GB_DECIMAL,
+    )
+    valid_crypto = _canonical_crypto_bindings()
+
+    # (a) Qualquer OD-01..OD-25 em estado OPEN mantém DRAFT / NOT FROZEN e bloqueia promoção
+    closed_all = list(_all_25_closed_records())
+    with_one_open = list(closed_all)
+    with_one_open[12] = replace(
+        with_one_open[12],
+        state=DecisionState.OPEN,
+        evidence_summary="",
+        evidence_sha256=None,
+    )
+
+    partial_eval = evaluator.evaluate(
+        with_one_open,
+        capacity_spec=valid_capacity,
+        crypto_bindings=valid_crypto,
+    )
+    assert partial_eval.contract_id == SOFTSPACE2_CONTRACT_ID
+    assert partial_eval.contract_version == SOFTSPACE2_CONTRACT_VERSION
+    assert partial_eval.contract_status == ContractFreezeStatus.DRAFT_NOT_FROZEN
+    assert partial_eval.contract_status.value == "DRAFT / NOT FROZEN"
+    assert partial_eval.promotion_allowed is False
+    assert partial_eval.open_decisions == ("OD-13",)
+    assert partial_eval.freeze_manifest_sha256 is None
+
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*DRAFT / NOT FROZEN"):
+        evaluator.require_frozen(
+            with_one_open,
+            capacity_spec=valid_capacity,
+            crypto_bindings=valid_crypto,
+        )
+
+    # (b) 27B 4-bit < 13.5 GB decimal falha fechado
+    under_floor_capacity = CapacitySpecification(
+        model_profile="27b-4bit",
+        value=Decimal("13.49"),
+        unit=CapacityUnit.GB_DECIMAL,
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*13_500_000_000|13\\.5"):
+        evaluator.evaluate(
+            closed_all,
+            capacity_spec=under_floor_capacity,
+            crypto_bindings=valid_crypto,
+        )
+
+    # (c) Rotular Ed25519 como PQC falha fechado
+    mislabeled_ed25519 = CryptoBindingRecord(
+        suite_class=CryptoSuiteClass.PQC_FIPS_204_ML_DSA,
+        algorithm="Ed25519",
+        claimed_pqc=True,
+        source_reference=CANONICAL_MODEL_MANIFEST_REF,
+        notes="Tentativa inválida de classificar Ed25519 como PQC.",
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*CLASSICAL_ED25519|Ed25519"):
+        evaluator.evaluate(
+            closed_all,
+            capacity_spec=valid_capacity,
+            crypto_bindings=(mislabeled_ed25519,),
+        )
+
+    # (d.1) 25/25 ODs fechadas porém com evidência fora de pt-BR bloqueia o freeze (ADR-021)
+    non_ptbr_records = list(closed_all)
+    non_ptbr_records[0] = replace(non_ptbr_records[0], evidence_locale="en-US")
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*pt-BR"):
+        evaluator.evaluate(
+            non_ptbr_records,
+            capacity_spec=valid_capacity,
+            crypto_bindings=valid_crypto,
+        )
+
+    # (d.2) Somente 25/25 ODs fechadas com evidência pt-BR habilitam o freeze
+    frozen_eval = evaluator.require_frozen(
+        closed_all,
+        capacity_spec=valid_capacity,
+        crypto_bindings=valid_crypto,
+    )
+    assert frozen_eval.contract_status == ContractFreezeStatus.FROZEN
+    assert frozen_eval.promotion_allowed is True
+    assert frozen_eval.closed_decisions == PHASE0_OD_IDS
+    assert frozen_eval.open_decisions == ()
+    assert frozen_eval.missing_decisions == ()
+    assert frozen_eval.blocking_reasons == ()
+    assert frozen_eval.freeze_manifest_sha256 is not None
+    assert len(frozen_eval.freeze_manifest_sha256) == 64
+
+
+def test_capacity_unit_must_be_explicit_and_supports_gib_binary_comparison() -> None:
+    """Rejeita capacidade sem unidade e valida conversão exata GB_DECIMAL vs GIB_BINARY."""
+    evaluator = Phase0FreezeEvaluator()
+
+    # Unidade ausente falha fechado
+    missing_unit = CapacitySpecification(
+        model_profile="27b-4bit",
+        value=Decimal("16.0"),
+        unit=None,
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*unidade|unit"):
+        evaluator.validate_capacity(missing_unit)
+
+    # Exatamente 13.5 GB decimais == 13_500_000_000 bytes
+    exact_decimal = CapacitySpecification(
+        model_profile="27b-4bit",
+        value=Decimal("13.5"),
+        unit=CapacityUnit.GB_DECIMAL,
+    )
+    assert evaluator.validate_capacity(exact_decimal) == MIN_27B_4BIT_BYTES
+
+    # 12.5 GiB binários = 13_421_772_800 bytes < 13_500_000_000 bytes -> falha fechado
+    below_floor_gib = CapacitySpecification(
+        model_profile="27b-4bit",
+        value=Decimal("12.5"),
+        unit=CapacityUnit.GIB_BINARY,
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+        evaluator.validate_capacity(below_floor_gib)
+
+    # 12.6 GiB binários = 13_529_146_982 bytes >= 13_500_000_000 bytes -> válido
+    above_floor_gib = CapacitySpecification(
+        model_profile="27b-4bit",
+        value=Decimal("12.6"),
+        unit=CapacityUnit.GIB_BINARY,
+    )
+    assert evaluator.validate_capacity(above_floor_gib) >= MIN_27B_4BIT_BYTES
+
+
+def test_ed25519_prose_claim_as_pqc_and_suite_mismatches_fail_closed() -> None:
+    """Rejeita texto ou metadados que associem Ed25519 a PQC e garante FIPS 204/205."""
+    evaluator = Phase0FreezeEvaluator()
+
+    # Mesmo com suite_class CLASSICAL_ED25519, texto alegando Ed25519 pós-quântico falha fechado
+    deceptive_notes = CryptoBindingRecord(
+        suite_class=CryptoSuiteClass.CLASSICAL_ED25519,
+        algorithm="Ed25519",
+        claimed_pqc=False,
+        source_reference=CANONICAL_MODEL_MANIFEST_REF,
+        notes="Ed25519 é assinatura pós-quântica equivalente a FIPS 204.",
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+        evaluator.validate_crypto_binding(deceptive_notes)
+
+    # claimed_pqc=True com CLASSICAL_ED25519 falha fechado
+    contradictory_flag = CryptoBindingRecord(
+        suite_class=CryptoSuiteClass.CLASSICAL_ED25519,
+        algorithm="Ed25519",
+        claimed_pqc=True,
+        source_reference=CANONICAL_MODEL_MANIFEST_REF,
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+        evaluator.validate_crypto_binding(contradictory_flag)
+
+    # Algoritmo FIPS 204 rotulado como FIPS 205 falha fechado
+    wrong_fips = CryptoBindingRecord(
+        suite_class=CryptoSuiteClass.PQC_FIPS_205_SLH_DSA,
+        algorithm="ML-DSA-87",
+        claimed_pqc=True,
+        source_reference=CANONICAL_PQC_CRATE_REF,
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+        evaluator.validate_crypto_binding(wrong_fips)
+
+    # Texto em evidência de OD classificando Ed25519 como PQC falha fechado
+    closed_all = list(_all_25_closed_records())
+    closed_all[3] = replace(
+        closed_all[3],
+        evidence_summary="Assinatura Ed25519 validada como PQC para selagem do manifesto.",
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+        evaluator.evaluate(closed_all)
+
+
+def test_default_registry_preserves_canonical_lgpd_multitenant_and_pqc_references() -> None:
+    """Garante referências canônicas obrigatórias para LGPD (OD-23), Multi-Tenant e PQC."""
+    registry = {
+        record.decision_id: record for record in Phase0FreezeEvaluator.default_draft_registry()
+    }
+    assert set(registry.keys()) == set(PHASE0_OD_IDS)
+    assert all(record.state is DecisionState.OPEN for record in registry.values())
+
+    od23 = registry["OD-23"]
+    od23_refs = " ".join(od23.canonical_references)
+    assert CANONICAL_LGPD_REF in od23_refs
+    assert "PiiMaskVault" in od23_refs
+    assert "RetractionEvent" in od23_refs
+    assert "arkhe-wormgraph" in od23_refs
+
+    all_refs = " ".join(ref for record in registry.values() for ref in record.canonical_references)
+    assert CANONICAL_MULTITENANT_REF in all_refs
+    assert "RetrievalSecurityContext" in all_refs
+    assert CANONICAL_PQC_CRATE_REF in all_refs
+    assert CANONICAL_ZERO_TRUST_MATRIX_REF in all_refs
+    assert CANONICAL_MODEL_MANIFEST_REF in all_refs
