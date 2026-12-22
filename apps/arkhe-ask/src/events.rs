@@ -63,6 +63,139 @@ pub const DEFAULT_OUTBOX_LAG_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_LAG_SAMPLE_CONCURRENCY: usize = 8;
 /// Default maximum number of contiguous Kafka records batched into one epoch MMR checkpoint per tick.
 pub const DEFAULT_OUTBOX_MAX_BATCH_SIZE: usize = 64;
+/// Variável de ambiente para o intervalo (em segundos) de expurgo da quarentena Kafka.
+pub const ENV_QUARANTINE_PURGE_INTERVAL_SECS: &str = "ARKHE_ASK_QUARANTINE_PURGE_INTERVAL_SECS";
+/// Intervalo padrão (em segundos) do worker `kafka_quarantine_purger`.
+pub const DEFAULT_QUARANTINE_PURGE_INTERVAL_SECS: u64 = 300;
+
+/// Configuração fail-closed do worker periódico de expurgo da quarentena Kafka (`kafka_quarantine_purger`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantinePurgeConfig {
+    interval: Duration,
+}
+
+impl Default for QuarantinePurgeConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(DEFAULT_QUARANTINE_PURGE_INTERVAL_SECS),
+        }
+    }
+}
+
+impl QuarantinePurgeConfig {
+    /// Constrói uma configuração validada exigindo `interval > 0` (fail-closed).
+    pub fn new(interval: Duration) -> Result<Self, String> {
+        if interval.is_zero() {
+            return Err(
+                "FAIL_CLOSED: intervalo de expurgo da quarentena Kafka deve ser > 0".into(),
+            );
+        }
+        Ok(Self { interval })
+    }
+
+    /// Retorna o intervalo validado entre varreduras de expurgo.
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Carrega a configuração a partir de `ARKHE_ASK_QUARANTINE_PURGE_INTERVAL_SECS` (padrão 300s).
+    ///
+    /// Falha fechado (`Err`) caso a variável esteja vazia, não numérica ou `<= 0`.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_env_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_env_lookup(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let Some(raw) = lookup(ENV_QUARANTINE_PURGE_INTERVAL_SECS) else {
+            return Ok(Self::default());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "FAIL_CLOSED: {ENV_QUARANTINE_PURGE_INTERVAL_SECS} não pode ser vazio; informe um inteiro > 0"
+            ));
+        }
+        let secs = trimmed.parse::<i64>().map_err(|_| {
+            format!(
+                "FAIL_CLOSED: {ENV_QUARANTINE_PURGE_INTERVAL_SECS} inválido ('{trimmed}'); informe um inteiro > 0"
+            )
+        })?;
+        if secs <= 0 {
+            return Err(format!(
+                "FAIL_CLOSED: {ENV_QUARANTINE_PURGE_INTERVAL_SECS} deve ser > 0; recebido {secs}"
+            ));
+        }
+        Self::new(Duration::from_secs(secs as u64))
+    }
+}
+
+/// Executa o loop periódico de expurgo de payloads expirados na quarentena Kafka sob o supervisor.
+pub async fn run_quarantine_purge_loop(
+    journal: Arc<PgProofJournal>,
+    config: QuarantinePurgeConfig,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let interval = config.interval();
+    tracing::info!(
+        worker = "kafka_quarantine_purger",
+        interval_secs = interval.as_secs(),
+        interval_ms = interval.as_millis() as u64,
+        "worker periódico de expurgo da quarentena Kafka iniciado"
+    );
+
+    while !shutdown.is_cancelled() {
+        let now_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+
+        let purge_res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            res = journal.purge_expired_quarantine(now_unix_secs) => res,
+        };
+
+        match purge_res {
+            Ok(purged_rows) => {
+                tracing::info!(
+                    worker = "kafka_quarantine_purger",
+                    purged_rows,
+                    now_unix_secs,
+                    "varredura de expurgo da quarentena Kafka concluída"
+                );
+                let remaining_res = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    res = journal.quarantine_row_count() => res,
+                };
+                if let Ok(remaining_rows) = remaining_res {
+                    crate::telemetry::record_kafka_quarantine_rows(remaining_rows);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    worker = "kafka_quarantine_purger",
+                    now_unix_secs,
+                    error = %err,
+                    "falha na varredura de expurgo da quarentena Kafka; nova tentativa no próximo intervalo"
+                );
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+
+    tracing::info!(
+        worker = "kafka_quarantine_purger",
+        "worker periódico de expurgo da quarentena Kafka encerrado com sucesso"
+    );
+}
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
 
@@ -4447,5 +4580,33 @@ mod tests {
             migration_sql.contains("GRANT EXECUTE ON FUNCTION %I.ask_quarantine_purge_expired(TIMESTAMPTZ) TO arkhe_ask_quarantine_worker"),
             "ask_quarantine_purge_expired must be executable exclusively by arkhe_ask_quarantine_worker"
         );
+    }
+
+    #[test]
+    fn test_quarantine_purge_config_defaults_and_fails_closed_on_invalid_interval() {
+        let default_cfg = QuarantinePurgeConfig::from_env_lookup(|_| None)
+            .expect("variável ausente deve usar o padrão de 300s");
+        assert_eq!(
+            default_cfg.interval(),
+            Duration::from_secs(DEFAULT_QUARANTINE_PURGE_INTERVAL_SECS)
+        );
+
+        let valid_cfg = QuarantinePurgeConfig::from_env_lookup(|_| Some(" 45 ".into()))
+            .expect("inteiro positivo válido deve ser aceito");
+        assert_eq!(valid_cfg.interval(), Duration::from_secs(45));
+
+        for invalid in ["0", "-1", "-300", "", "   ", "abc", "1.5"] {
+            let err = QuarantinePurgeConfig::from_env_lookup(|_| Some(invalid.into())).expect_err(
+                &format!("valor inválido '{invalid}' deve falhar fechado (fail-closed)"),
+            );
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "erro deve conter marcador FAIL_CLOSED:, obtido: {err}"
+            );
+        }
+
+        let zero_err = QuarantinePurgeConfig::new(Duration::ZERO)
+            .expect_err("Duration::ZERO deve falhar fechado");
+        assert!(zero_err.contains("FAIL_CLOSED:"));
     }
 }

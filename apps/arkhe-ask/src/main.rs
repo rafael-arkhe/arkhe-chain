@@ -338,6 +338,16 @@ async fn main() {
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
+    let quarantine_purge_config =
+        arkhe_ask::events::QuarantinePurgeConfig::from_env().unwrap_or_else(|e| {
+            tracing::error!(
+                service = "arkhe-ask",
+                worker = "kafka_quarantine_purger",
+                error = %e,
+                "fail-closed: inicialização abortada por configuração inválida de expurgo da quarentena Kafka"
+            );
+            panic!("configuração do worker kafka_quarantine_purger (fail-closed): {e}");
+        });
     let mut supervisor = WorkerSupervisor::new(Duration::from_secs(15));
     let legacy_custody = if custody_client.is_some() {
         None
@@ -352,7 +362,8 @@ async fn main() {
             HttpOtsCalendarClient, OtsCalendarClient,
         };
         use arkhe_ask::events::{
-            run_outbox_worker, DbPoolConfig, PgKafkaOutboxDriver, PgProofJournal,
+            run_outbox_worker, run_quarantine_purge_loop, DbPoolConfig, PgKafkaOutboxDriver,
+            PgProofJournal,
         };
         use arkhe_supervisor::BackoffPolicy;
         use std::sync::atomic::AtomicBool;
@@ -484,6 +495,17 @@ async fn main() {
                 "background custody batch sealer and OTS upgrader enabled on worker pool"
             );
         }
+
+        let purger_journal = Arc::clone(&worker_journal);
+        supervisor.spawn("kafka_quarantine_purger", move |shutdown| async move {
+            run_quarantine_purge_loop(purger_journal, quarantine_purge_config, shutdown).await;
+        });
+        tracing::info!(
+            service = "arkhe-ask",
+            worker = "kafka_quarantine_purger",
+            purge_interval_secs = quarantine_purge_config.interval().as_secs(),
+            "worker periódico de expurgo da quarentena Kafka habilitado no pool de workers"
+        );
 
         let relay_ready = if !brokers.trim().is_empty() {
             let topic =
@@ -708,6 +730,32 @@ mod tests {
         match prev_retriever {
             Some(v) => std::env::set_var("ARKHE_RETRIEVER", v),
             None => std::env::remove_var("ARKHE_RETRIEVER"),
+        }
+    }
+
+    #[test]
+    fn quarantine_purge_config_from_env_fails_closed_on_non_positive_interval() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var(arkhe_ask::events::ENV_QUARANTINE_PURGE_INTERVAL_SECS).ok();
+
+        std::env::remove_var(arkhe_ask::events::ENV_QUARANTINE_PURGE_INTERVAL_SECS);
+        let default_cfg = arkhe_ask::events::QuarantinePurgeConfig::from_env()
+            .expect("variável ausente deve adotar intervalo padrão de 300s");
+        assert_eq!(default_cfg.interval(), Duration::from_secs(300));
+
+        for bad in ["0", "-10", "invalido"] {
+            std::env::set_var(arkhe_ask::events::ENV_QUARANTINE_PURGE_INTERVAL_SECS, bad);
+            let err = arkhe_ask::events::QuarantinePurgeConfig::from_env()
+                .expect_err("valor não positivo ou inválido deve falhar fechado");
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "erro esperado com FAIL_CLOSED:, obtido: {err}"
+            );
+        }
+
+        match prev {
+            Some(v) => std::env::set_var(arkhe_ask::events::ENV_QUARANTINE_PURGE_INTERVAL_SECS, v),
+            None => std::env::remove_var(arkhe_ask::events::ENV_QUARANTINE_PURGE_INTERVAL_SECS),
         }
     }
 }
