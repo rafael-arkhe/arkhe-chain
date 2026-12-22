@@ -1456,6 +1456,7 @@ def validate_artifact_bundle(
             bundle = rsi_evidence.load_and_validate_evidence_file(
                 ev_path,
                 trusted_pubkeys=trusted_pubkeys,
+                revoked_pubkeys=revoked_pubkeys,
             )
         except Exception as exc:
             raise ArtifactValidationError(f"Evidencia invalida {ev_path}: {exc}") from exc
@@ -1894,6 +1895,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_certificates=args.require_certificates,
             require_alignment_metrics=args.require_alignment_metrics,
             require_acal_calibration=args.require_acal_calibration,
+            trusted_pubkeys=args.trusted_pubkey,
+            revoked_pubkeys=args.revoked_pubkey,
             min_seeds=args.min_seeds,
             replication_manifest=args.replication_manifest,
         )
