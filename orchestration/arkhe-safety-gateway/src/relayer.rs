@@ -31,10 +31,16 @@ use futures_util::stream::{self, StreamExt};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Limite padrão de concorrência por rodada de fan-out para hubs pares de quarentena.
 pub const DEFAULT_MAX_CONCURRENT_PEERS: usize = 8;
+/// Limite padrão de requisições concorrentes por conexão HTTP/2 no servidor gRPC mTLS.
+pub const DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 64;
+/// Intervalo padrão de keepalive HTTP/2 no servidor gRPC mTLS do gateway.
+pub const DEFAULT_GRPC_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Timeout padrão de keepalive HTTP/2 no servidor gRPC mTLS do gateway.
+pub const DEFAULT_GRPC_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL: &str =
     "arkhe_safety_gateway_relayer_estop_ipc_errors_total";
@@ -105,23 +111,125 @@ pub struct QuarantineMeshConfig {
     pub max_concurrent_peers: usize,
 }
 
+/// Configuração de retry limitado e circuit-breaker por peer da malha de quarentena.
+///
+/// Reutiliza o mesmo contrato conceitual de `orchestration/arkhe-runtime/src/federation_pool.rs`:
+/// após `failure_threshold` falhas consecutivas o circuito abre por `circuit_open_duration`
+/// e transita para half-open ao término do cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerResilienceConfig {
+    /// Número máximo de retentativas em `is_transport_error` após a tentativa inicial.
+    pub max_retries: usize,
+    /// Backoff base para retentativas exponenciais curtas.
+    pub retry_base_backoff: Duration,
+    /// Número de falhas consecutivas necessário para abrir o circuit-breaker do peer.
+    pub failure_threshold: u32,
+    /// Duração de abertura do circuit-breaker antes de permitir tentativa half-open.
+    pub circuit_open_duration: Duration,
+}
+
+impl Default for PeerResilienceConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: 2,
+            retry_base_backoff: Duration::from_millis(20),
+            failure_threshold: 3,
+            circuit_open_duration: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Parâmetros de resiliência HTTP/2 aplicados ao servidor gRPC mTLS do gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtlsServerResilienceConfig {
+    pub concurrency_limit_per_connection: usize,
+    pub http2_keepalive_interval: Duration,
+    pub http2_keepalive_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PeerCircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
 /// Pool assíncrono de canais Tonic mTLS reutilizáveis por hub par da malha de quarentena.
 #[derive(Debug)]
 pub struct PeerChannelPool {
     channels: tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>,
+    circuits: tokio::sync::RwLock<HashMap<String, PeerCircuitState>>,
     mtls: MtlsMaterials,
     rpc_timeout: Duration,
+    resilience: PeerResilienceConfig,
 }
 
 impl PeerChannelPool {
     /// Cria um novo pool de canais mTLS com os materiais TLS e timeout de RPC informados.
     #[must_use]
     pub fn new(mtls: MtlsMaterials, rpc_timeout: Duration) -> Self {
+        Self::with_resilience(mtls, rpc_timeout, PeerResilienceConfig::default())
+    }
+
+    /// Cria um novo pool de canais mTLS com configuração explícita de retry e circuit-breaker.
+    #[must_use]
+    pub fn with_resilience(
+        mtls: MtlsMaterials,
+        rpc_timeout: Duration,
+        mut resilience: PeerResilienceConfig,
+    ) -> Self {
+        resilience.failure_threshold = resilience.failure_threshold.max(1);
         Self {
             channels: tokio::sync::RwLock::new(HashMap::new()),
+            circuits: tokio::sync::RwLock::new(HashMap::new()),
             mtls,
             rpc_timeout,
+            resilience,
         }
+    }
+
+    /// Retorna a configuração ativa de retry e circuit-breaker do pool.
+    #[must_use]
+    pub fn resilience_config(&self) -> PeerResilienceConfig {
+        self.resilience
+    }
+
+    /// Informa se o circuit-breaker do peer está atualmente aberto.
+    pub async fn is_circuit_open(&self, peer: &QuarantinePeerEndpoint) -> bool {
+        let key = Self::peer_key(peer);
+        let now = Instant::now();
+        let guard = self.circuits.read().await;
+        guard
+            .get(&key)
+            .and_then(|st| st.open_until)
+            .is_some_and(|until| now < until)
+    }
+
+    /// Registra uma chamada bem-sucedida ao peer, zerando falhas consecutivas e fechando o circuito.
+    pub async fn record_success(&self, peer: &QuarantinePeerEndpoint) {
+        let key = Self::peer_key(peer);
+        let mut guard = self.circuits.write().await;
+        let entry = guard.entry(key).or_default();
+        entry.consecutive_failures = 0;
+        entry.open_until = None;
+    }
+
+    /// Registra uma falha no peer e abre o circuit-breaker ao atingir `failure_threshold`.
+    pub async fn record_failure(&self, peer: &QuarantinePeerEndpoint) {
+        let key = Self::peer_key(peer);
+        let now = Instant::now();
+        let mut guard = self.circuits.write().await;
+        let entry = guard.entry(key).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= self.resilience.failure_threshold {
+            entry.open_until = Some(now + self.resilience.circuit_open_duration);
+        }
+    }
+
+    /// Retorna o número de falhas consecutivas registradas para o peer informado.
+    pub async fn consecutive_failures(&self, peer: &QuarantinePeerEndpoint) -> u32 {
+        let key = Self::peer_key(peer);
+        let guard = self.circuits.read().await;
+        guard.get(&key).map_or(0, |st| st.consecutive_failures)
     }
 
     fn peer_key(peer: &QuarantinePeerEndpoint) -> String {
@@ -374,6 +482,16 @@ pub struct GatewayQuarantineRelayService {
 }
 
 impl GatewayQuarantineRelayService {
+    /// Retorna os parâmetros de resiliência HTTP/2 aplicados em `spawn_mtls_server`.
+    #[must_use]
+    pub fn server_resilience_config() -> MtlsServerResilienceConfig {
+        MtlsServerResilienceConfig {
+            concurrency_limit_per_connection: DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION,
+            http2_keepalive_interval: DEFAULT_GRPC_HTTP2_KEEPALIVE_INTERVAL,
+            http2_keepalive_timeout: DEFAULT_GRPC_HTTP2_KEEPALIVE_TIMEOUT,
+        }
+    }
+
     /// Sobe o servidor gRPC mTLS de entrada de coerência do gateway com desligamento gracioso.
     pub async fn spawn_mtls_server(
         self,
@@ -383,9 +501,13 @@ impl GatewayQuarantineRelayService {
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), String> {
         let tls = mtls.server_tls_config();
+        let resilience = Self::server_resilience_config();
         let builder = tonic::transport::Server::builder()
             .tls_config(tls)
-            .map_err(|e| format!("FAIL_CLOSED: invalid gateway quarantine mTLS config: {e}"))?;
+            .map_err(|e| format!("FAIL_CLOSED: invalid gateway quarantine mTLS config: {e}"))?
+            .concurrency_limit_per_connection(resilience.concurrency_limit_per_connection)
+            .http2_keepalive_interval(Some(resilience.http2_keepalive_interval))
+            .http2_keepalive_timeout(Some(resilience.http2_keepalive_timeout));
         let listener = tokio::net::TcpListener::bind(listen_addr)
             .await
             .map_err(|e| {
@@ -887,31 +1009,89 @@ impl HeartbeatRelayer {
         order: NetworkQuarantineOrder,
         rpc_timeout: Duration,
     ) -> Result<QuarantineAck, String> {
+        if pool.is_circuit_open(&peer).await {
+            return Err(format!(
+                "FAIL_CLOSED: peer {} circuit breaker open",
+                peer.hub_id
+            ));
+        }
+
+        let resilience = pool.resilience_config();
+        let deadline = Instant::now() + rpc_timeout;
         let rpc_result = tokio::time::timeout(rpc_timeout, async {
-            let ch = pool.get_or_connect(&peer).await?;
-            let mut client = FederationQuarantineServiceClient::new(ch);
-            let mut req = tonic::Request::new(order);
-            req.set_timeout(rpc_timeout);
-            match client.propagate_quarantine(req).await {
-                Ok(resp) => Ok(resp.into_inner()),
-                Err(status) => {
-                    if Self::is_transport_error(&status) {
-                        pool.invalidate(&peer).await;
+            let mut last_err = String::new();
+            for attempt in 0..=resilience.max_retries {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let ch = match pool.get_or_connect(&peer).await {
+                    Ok(ch) => ch,
+                    Err(err) => {
+                        last_err = err;
+                        if attempt < resilience.max_retries {
+                            let backoff = resilience.retry_base_backoff.saturating_mul(
+                                1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX),
+                            );
+                            let remaining_after =
+                                deadline.saturating_duration_since(Instant::now());
+                            if remaining_after.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(backoff.min(remaining_after)).await;
+                            continue;
+                        }
+                        return Err(last_err);
                     }
-                    Err(format!(
-                        "peer {} propagate_quarantine failed: {status}",
-                        peer.hub_id
-                    ))
+                };
+                let mut client = FederationQuarantineServiceClient::new(ch);
+                let mut req = tonic::Request::new(order.clone());
+                req.set_timeout(remaining);
+                match client.propagate_quarantine(req).await {
+                    Ok(resp) => return Ok(resp.into_inner()),
+                    Err(status) => {
+                        let transient = Self::is_transport_error(&status);
+                        if transient {
+                            pool.invalidate(&peer).await;
+                        }
+                        last_err =
+                            format!("peer {} propagate_quarantine failed: {status}", peer.hub_id);
+                        if transient && attempt < resilience.max_retries {
+                            let backoff = resilience.retry_base_backoff.saturating_mul(
+                                1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX),
+                            );
+                            let remaining_after =
+                                deadline.saturating_duration_since(Instant::now());
+                            if remaining_after.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(backoff.min(remaining_after)).await;
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
                 }
             }
+            Err(if last_err.is_empty() {
+                format!(
+                    "peer {} propagate_quarantine timed out after {:?}",
+                    peer.hub_id, rpc_timeout
+                )
+            } else {
+                last_err
+            })
         })
         .await;
 
         let ack = match rpc_result {
             Ok(Ok(ack)) => ack,
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => {
+                pool.record_failure(&peer).await;
+                return Err(err);
+            }
             Err(_) => {
                 pool.invalidate(&peer).await;
+                pool.record_failure(&peer).await;
                 return Err(format!(
                     "peer {} propagate_quarantine timed out after {:?}",
                     peer.hub_id, rpc_timeout
@@ -919,8 +1099,11 @@ impl HeartbeatRelayer {
             }
         };
 
-        verify_quarantine_ack(&ack, &peer.verifying_key)
-            .map_err(|err| format!("peer {} invalid QuarantineAck: {err}", peer.hub_id))?;
+        if let Err(err) = verify_quarantine_ack(&ack, &peer.verifying_key) {
+            pool.record_failure(&peer).await;
+            return Err(format!("peer {} invalid QuarantineAck: {err}", peer.hub_id));
+        }
+        pool.record_success(&peer).await;
         Ok(ack)
     }
 
@@ -1498,5 +1681,248 @@ mod tests {
             ),
             estop_failed_before + 1
         );
+    }
+
+    #[tokio::test]
+    async fn quarantine_peer_circuit_breaker_and_retry_on_transient_error() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+            SanType,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::TcpListenerStream;
+        use tonic::{transport::Server, Request, Response, Status};
+
+        // 1. Contrato de resiliência HTTP/2 do servidor gRPC mTLS do gateway.
+        let server_cfg = GatewayQuarantineRelayService::server_resilience_config();
+        assert_eq!(
+            server_cfg.concurrency_limit_per_connection,
+            DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION
+        );
+        assert_eq!(
+            server_cfg.http2_keepalive_interval,
+            DEFAULT_GRPC_HTTP2_KEEPALIVE_INTERVAL
+        );
+        assert_eq!(
+            server_cfg.http2_keepalive_timeout,
+            DEFAULT_GRPC_HTTP2_KEEPALIVE_TIMEOUT
+        );
+
+        // 2. Servidor peer mTLS efêmero com injeção controlada de falhas transitórias.
+        struct FlakyPeerServer {
+            peer_key: SigningKey,
+            remaining_failures: Arc<AtomicUsize>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl FederationQuarantineService for FlakyPeerServer {
+            async fn report_coherence(
+                &self,
+                _request: Request<CoherenceReport>,
+            ) -> Result<Response<QuarantineAck>, Status> {
+                Err(Status::unimplemented("peer test stub"))
+            }
+
+            async fn propagate_quarantine(
+                &self,
+                request: Request<NetworkQuarantineOrder>,
+            ) -> Result<Response<QuarantineAck>, Status> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                loop {
+                    let current = self.remaining_failures.load(Ordering::SeqCst);
+                    if current == 0 {
+                        break;
+                    }
+                    if self
+                        .remaining_failures
+                        .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return Err(Status::unavailable("transient peer overload"));
+                    }
+                }
+                let order = request.into_inner();
+                let mut ack = QuarantineAck {
+                    protocol_version: PROTOCOL_VERSION.into(),
+                    hub_id: "peer-flaky".into(),
+                    region_id: "us-east-1".into(),
+                    order_id: order.order_id,
+                    quarantine_active: true,
+                    acked_at_unix: current_unix_secs() as i64,
+                    signer_public_key: Vec::new(),
+                    signature: Vec::new(),
+                    ood_hold_state: OodHoldState::Quarantined as i32,
+                };
+                sign_quarantine_ack(&mut ack, &self.peer_key);
+                Ok(Response::new(ack))
+            }
+        }
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "arkhe-relayer-resilience-ca");
+        ca_params.distinguished_name = ca_dn;
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem().into_bytes();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let issue_mtls = |dns: &str| -> MtlsMaterials {
+            let mut p = CertificateParams::default();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, dns);
+            p.distinguished_name = dn;
+            p.subject_alt_names = vec![
+                SanType::DnsName(dns.try_into().unwrap()),
+                SanType::DnsName("localhost".try_into().unwrap()),
+            ];
+            let k = KeyPair::generate().unwrap();
+            let c = p.signed_by(&k, &issuer).unwrap();
+            MtlsMaterials {
+                ca_cert_pem: ca_pem.clone(),
+                cert_pem: c.pem().into_bytes(),
+                key_pem: k.serialize_pem().into_bytes(),
+            }
+        };
+
+        let peer_tls = issue_mtls("peer-flaky.arkhe.local");
+        let gateway_tls = issue_mtls("gateway-resilience.arkhe.local");
+        let peer_key = SigningKey::from_bytes(&[0x41u8; 32]);
+        let gateway_key = SigningKey::from_bytes(&[0x42u8; 32]);
+
+        let remaining_failures = Arc::new(AtomicUsize::new(2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let svc = FlakyPeerServer {
+            peer_key: peer_key.clone(),
+            remaining_failures: Arc::clone(&remaining_failures),
+            calls: Arc::clone(&calls),
+        };
+        let server_handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .tls_config(peer_tls.server_tls_config())
+                .unwrap()
+                .add_service(FederationQuarantineServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let peer = QuarantinePeerEndpoint {
+            hub_id: "peer-flaky".into(),
+            region_id: "us-east-1".into(),
+            url: format!("https://{peer_addr}"),
+            server_domain: "peer-flaky.arkhe.local".into(),
+            verifying_key: peer_key.verifying_key(),
+        };
+
+        let make_order = |seq: u64| -> NetworkQuarantineOrder {
+            let now = current_unix_secs() as i64;
+            let mut order = NetworkQuarantineOrder {
+                protocol_version: PROTOCOL_VERSION.into(),
+                order_id: format!("quarantine-resilience-{seq}"),
+                issuer_hub_id: "gateway-resilience".into(),
+                region_id: "us-east-1".into(),
+                reason: "resilience-test".into(),
+                coherence_score_e6: 100_000,
+                threshold_e6: 750_000,
+                issued_at_unix: now,
+                expires_at_unix: now + 600,
+                attestations: Vec::new(),
+                canonical_digest: Vec::new(),
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
+            };
+            sign_quarantine_order(&mut order, &gateway_key);
+            order
+        };
+
+        let pool = Arc::new(PeerChannelPool::with_resilience(
+            gateway_tls,
+            Duration::from_secs(2),
+            PeerResilienceConfig {
+                max_retries: 2,
+                retry_base_backoff: Duration::from_millis(10),
+                failure_threshold: 2,
+                circuit_open_duration: Duration::from_millis(120),
+            },
+        ));
+
+        // 2a. Falha transitória (2x Unavailable -> sucesso na 3a tentativa): deve recuperar via retry.
+        let ack = HeartbeatRelayer::propagate_quarantine_to_peer(
+            Arc::clone(&pool),
+            peer.clone(),
+            make_order(1),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("retry limitado deve recuperar de 2 erros transitórios Unavailable");
+        assert!(ack.quarantine_active);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!pool.is_circuit_open(&peer).await);
+        assert_eq!(pool.consecutive_failures(&peer).await, 0);
+
+        // 2b. Falhas consecutivas até failure_threshold (2): circuito deve abrir e bloquear novas RPCs.
+        remaining_failures.store(100, Ordering::SeqCst);
+        for seq in 2..=3 {
+            let err = HeartbeatRelayer::propagate_quarantine_to_peer(
+                Arc::clone(&pool),
+                peer.clone(),
+                make_order(seq),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("peer indisponível deve falhar após esgotar retentativas");
+            assert!(err.contains("peer-flaky"), "erro inesperado: {err}");
+        }
+        assert!(
+            pool.is_circuit_open(&peer).await,
+            "circuit-breaker deve abrir após failure_threshold falhas consecutivas"
+        );
+        let calls_when_opened = calls.load(Ordering::SeqCst);
+
+        // Enquanto o circuito está aberto, falha imediatamente sem acionar o servidor remoto.
+        let fast_fail = HeartbeatRelayer::propagate_quarantine_to_peer(
+            Arc::clone(&pool),
+            peer.clone(),
+            make_order(4),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("circuit-breaker aberto deve falhar rapidamente (fail-closed)");
+        assert!(
+            fast_fail.contains("circuit breaker open"),
+            "erro deveria indicar circuit breaker aberto, obteve: {fast_fail}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_when_opened,
+            "chamada com circuito aberto não pode enviar RPC ao peer"
+        );
+
+        // 2c. Após janela de cooldown (half-open), peer saudável volta a ser aceito e fecha o circuito.
+        remaining_failures.store(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !pool.is_circuit_open(&peer).await,
+            "circuit-breaker deve sair do estado aberto após o cooldown (half-open)"
+        );
+        let recovered_ack = HeartbeatRelayer::propagate_quarantine_to_peer(
+            Arc::clone(&pool),
+            peer.clone(),
+            make_order(5),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("tentativa half-open após cooldown deve suceder e fechar o circuito");
+        assert!(recovered_ack.quarantine_active);
+        assert!(!pool.is_circuit_open(&peer).await);
+        assert_eq!(pool.consecutive_failures(&peer).await, 0);
+
+        server_handle.abort();
     }
 }

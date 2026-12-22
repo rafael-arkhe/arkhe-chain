@@ -46,6 +46,9 @@ DEV_MAIN_TF = INFRA_DIR / "environments/dev/main.tf"
 AWS_EKS_MAIN_TF = INFRA_DIR / "modules/aws-eks/main.tf"
 AZURE_AKS_MAIN_TF = INFRA_DIR / "modules/azure-aks/main.tf"
 ARGOCD_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
+ARGOCD_DATA_PLANE_APPSET = ROOT / "ops/multicloud/gitops/applicationsets/data-plane.yaml"
+ENTERPRISE_CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
+CLOUD_INGRESS_TLS_WAF = ROOT / "packaging/core/deploy/cloud/ingress-tls-waf.yaml"
 WORKFLOW_PATH = ROOT / ".github/workflows/multicloud-validate.yml"
 
 SPIFFE_PRINCIPAL_RE = re.compile(
@@ -934,6 +937,99 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
                         "required",
                     )
                     self.assertEqual(len(l7_cnps), 1)
+
+    def test_argocd_staging_overlay_and_edge_tls_timeouts(self) -> None:
+        # 1. ArgoCD ApplicationSet data-plane.yaml deve selecionar overlay staging quando
+        #    arkhe.io/environment == "staging" e manter fallback values-<cloud>.yaml para prod/outros.
+        self.assertTrue(
+            ARGOCD_DATA_PLANE_APPSET.is_file(),
+            f"ApplicationSet ausente: {ARGOCD_DATA_PLANE_APPSET}",
+        )
+        appset_raw = ARGOCD_DATA_PLANE_APPSET.read_bytes()
+        self.assertNotIn(b"\r\n", appset_raw, "data-plane.yaml não deve conter CRLF.")
+        appset = yaml.safe_load(appset_raw.decode("utf-8"))
+        value_files = (
+            appset.get("spec", {})
+            .get("template", {})
+            .get("spec", {})
+            .get("source", {})
+            .get("helm", {})
+            .get("valueFiles", [])
+        )
+        self.assertIsInstance(value_files, list)
+        self.assertIn("values.yaml", value_files)
+        dynamic_entries = [vf for vf in value_files if isinstance(vf, str) and vf != "values.yaml"]
+        self.assertEqual(
+            len(dynamic_entries),
+            1,
+            f"data-plane.yaml deve declarar exatamente 1 entrada dinâmica em valueFiles, obtido: {value_files!r}",
+        )
+        overlay_expr = dynamic_entries[0]
+        self.assertIn(
+            "arkhe.io/environment",
+            overlay_expr,
+            "data-plane.yaml deve inspecionar o label arkhe.io/environment em valueFiles.",
+        )
+        self.assertIn(
+            '"staging"',
+            overlay_expr,
+            "data-plane.yaml deve selecionar overlay dedicado quando arkhe.io/environment == 'staging'.",
+        )
+        self.assertIn(
+            "-staging.yaml",
+            overlay_expr,
+            "data-plane.yaml deve referenciar values-<cloud>-staging.yaml para staging.",
+        )
+        self.assertIn(
+            "values-%s.yaml",
+            overlay_expr,
+            "data-plane.yaml deve manter fallback values-<cloud>.yaml para prod/outros ambientes.",
+        )
+
+        # 2. Hardening de borda TLS 1.3, HSTS com includeSubDomains e timeouts de transporte no Caddyfile.
+        self.assertTrue(
+            ENTERPRISE_CADDYFILE.is_file(),
+            f"Caddyfile ausente: {ENTERPRISE_CADDYFILE}",
+        )
+        caddy_raw = ENTERPRISE_CADDYFILE.read_bytes()
+        self.assertNotIn(b"\r\n", caddy_raw, "ops/enterprise/Caddyfile não deve conter CRLF.")
+        caddy = caddy_raw.decode("utf-8")
+        self.assertRegex(
+            caddy,
+            re.compile(
+                r"tls\s+\{\$ARKHE_TLS_EMAIL\}\s*\{[^}]*protocols\s+tls1\.3[^}]*\}", re.DOTALL
+            ),
+            "ops/enterprise/Caddyfile deve restringir tls {$ARKHE_TLS_EMAIL} a protocols tls1.3.",
+        )
+        self.assertIn(
+            'Strict-Transport-Security "max-age=63072000; includeSubDomains"',
+            caddy,
+            "ops/enterprise/Caddyfile deve impor HSTS max-age=63072000; includeSubDomains.",
+        )
+        self.assertRegex(
+            caddy,
+            re.compile(
+                r"transport\s+http\s*\{[^}]*dial_timeout\s+5s[^}]*response_header_timeout\s+15s[^}]*\}",
+                re.DOTALL,
+            ),
+            "ops/enterprise/Caddyfile deve declarar transport http com dial_timeout 5s e response_header_timeout 15s.",
+        )
+
+        # 3. Hardening de borda no Ingress NGINX (TLS 1.3 + timeouts e retry upstream).
+        self.assertTrue(
+            CLOUD_INGRESS_TLS_WAF.is_file(),
+            f"Ingress ausente: {CLOUD_INGRESS_TLS_WAF}",
+        )
+        ingress = yaml.safe_load(CLOUD_INGRESS_TLS_WAF.read_text(encoding="utf-8"))
+        annotations = ingress.get("metadata", {}).get("annotations", {})
+        self.assertEqual(annotations.get("nginx.ingress.kubernetes.io/ssl-protocols"), "TLSv1.3")
+        self.assertEqual(annotations.get("nginx.ingress.kubernetes.io/proxy-connect-timeout"), "5")
+        self.assertEqual(annotations.get("nginx.ingress.kubernetes.io/proxy-read-timeout"), "30")
+        self.assertEqual(annotations.get("nginx.ingress.kubernetes.io/proxy-send-timeout"), "30")
+        self.assertEqual(
+            annotations.get("nginx.ingress.kubernetes.io/proxy-next-upstream"),
+            "error timeout http_502 http_503",
+        )
 
 
 if __name__ == "__main__":
