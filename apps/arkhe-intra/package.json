@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1 --port 3003",
-    "build": "node scripts/build.mjs",
+    "build": "node scripts/build.mjs && node scripts/check-bundle-budget.mjs",
+    "check:bundle-budget": "node scripts/check-bundle-budget.mjs",
     "start": "next start --hostname 127.0.0.1 --port 3003",
     "typecheck": "tsc --noEmit",
     "test": "tsc --noEmit && node ../../scripts/ensure_verifier_wasm.mjs && node --test tests/*.test.mjs",

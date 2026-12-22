@@ -12,6 +12,7 @@ import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { ArkheLiveAnnouncerService, ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
+import { ArkheControlButtonDirective } from '../shared/accessible-control-button';
 import {
   AsyncStatusBanner,
   AsyncStatusState,
@@ -33,6 +34,7 @@ interface KeyFunctionChip {
   imports: [
     MatIconModule,
     ArkheScrollRegionDirective,
+    ArkheControlButtonDirective,
     DeferredPanelSkeleton,
     AsyncStatusBanner,
   ],
@@ -60,10 +62,11 @@ interface KeyFunctionChip {
         <div class="flex items-center space-x-2">
           <button
             type="button"
+            appControlButton
             data-testid="copy-script-button"
             [disabled]="!canCopy()"
             (click)="copyCode()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
@@ -71,9 +74,10 @@ interface KeyFunctionChip {
 
           <button
             type="button"
+            appControlButton
             (click)="dialogRef.close()"
             aria-label="Fechar visualizador do script Python"
-            class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+            class="inline-flex items-center justify-center p-1.5 rounded-lg border text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
             title="Fechar modal"
           >
             <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
@@ -87,11 +91,12 @@ interface KeyFunctionChip {
         @for (fn of keyFunctions; track fn.name) {
           <button
             type="button"
+            appControlButton
             [disabled]="!scriptLoaded()"
             [attr.aria-pressed]="activeFunction() === fn.name ? 'true' : 'false'"
             [attr.aria-label]="'Ir para a função ' + fn.name + ' no script'"
             (click)="jumpToFunction(fn.name)"
-            class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            class="px-2 py-1 rounded border bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-800' : '')"
           >{{ fn.name }}()</button>
         }
@@ -123,8 +128,9 @@ interface KeyFunctionChip {
             </div>
             <button
               type="button"
+              appControlButton
               (click)="loadScript()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-mono transition cursor-pointer"
+              class="px-3 py-1.5 rounded-lg border bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-mono transition cursor-pointer"
             >
               Tentar novamente
             </button>

@@ -8,7 +8,10 @@ ingress:
   className: alb
 serviceMesh:
   enabled: true
+  provider: cilium
   mtlsMode: STRICT
+  allowedPrincipals:
+    - spiffe://cluster.local/ns/ingress-nginx/sa/ingress-nginx
 ciliumL7:
   enabled: true
 admissionPolicy:

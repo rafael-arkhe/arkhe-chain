@@ -203,26 +203,41 @@ pub const DEFAULT_OTS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct HttpOtsCalendarClient {
     client: reqwest::Client,
     calendars: Vec<String>,
+    allow_loopback: bool,
 }
 
 impl HttpOtsCalendarClient {
     pub fn new(calendars: Vec<String>) -> Result<Self, String> {
-        let cleaned: Vec<String> = calendars
-            .into_iter()
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty())
-            .collect();
+        Self::new_with_policy(calendars, crate::allow_loopback_upstreams_from_env())
+    }
+
+    /// Constrói cliente OpenTimestamps validando todas as URLs e aplicando
+    /// `SafeEgressResolver` + `Policy::none()`.
+    pub fn new_with_policy(calendars: Vec<String>, allow_loopback: bool) -> Result<Self, String> {
+        let mut cleaned = Vec::new();
+        for raw in calendars {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            crate::validate_outbound_url(trimmed, allow_loopback).map_err(|e| {
+                format!("URL de calendário OpenTimestamps rejeitada ({trimmed}): {e}")
+            })?;
+            cleaned.push(trimmed.to_string());
+        }
         if cleaned.is_empty() {
             return Err("at least one OpenTimestamps calendar URL is required".into());
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .user_agent("arkhe-ask-ots/0.1")
-            .build()
-            .map_err(|e| format!("failed to build OTS HTTP client: {e}"))?;
+        let client = crate::build_egress_client(
+            Duration::from_secs(15),
+            allow_loopback,
+            Some("arkhe-ask-ots/0.1"),
+        )
+        .map_err(|e| format!("failed to build OTS HTTP client: {e}"))?;
         Ok(Self {
             client,
             calendars: cleaned,
+            allow_loopback,
         })
     }
 }
@@ -236,6 +251,7 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
             let resp = match self
                 .client
                 .post(&url)
+                .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
                 .header(
                     reqwest::header::CONTENT_TYPE,
                     "application/x-www-form-urlencoded",
@@ -295,10 +311,13 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
         commitment: &[u8],
     ) -> Result<Option<Vec<u8>>, String> {
         let base = calendar_url.trim().trim_end_matches('/');
+        crate::validate_outbound_url(base, self.allow_loopback)
+            .map_err(|e| format!("URL de calendário OpenTimestamps rejeitada ({base}): {e}"))?;
         let url = format!("{base}/timestamp/{}", hex::encode(commitment));
         let resp = self
             .client
             .get(&url)
+            .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
             .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
             .send()
             .await
