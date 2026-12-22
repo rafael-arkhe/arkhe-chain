@@ -62,10 +62,16 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
         .to_vec();
 
     let state = AppState::default();
-    let committed =
-        verify_and_record_envelope(&envelope, &pk65.to_bytes(), None, None, &state.wormgraph)
-            .await
-            .expect("valid canonical ReceiptEnvelope must pass and persist in WormGraph");
+    let committed = verify_and_record_envelope(
+        &envelope,
+        &pk65.to_bytes(),
+        None,
+        None,
+        None,
+        &state.wormgraph,
+    )
+    .await
+    .expect("valid canonical ReceiptEnvelope must pass and persist in WormGraph");
     assert!(state
         .wormgraph
         .get(committed)
@@ -91,7 +97,7 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
         signature: legacy_sig,
     };
     assert!(
-        verify_and_record_envelope(&bad_env, &legacy_pk, None, None, &state.wormgraph)
+        verify_and_record_envelope(&bad_env, &legacy_pk, None, None, None, &state.wormgraph)
             .await
             .is_err()
     );

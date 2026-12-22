@@ -76,7 +76,11 @@ test('PublicMain landmark wraps /verificar/pix without nesting <main> on arkhe-e
   assert.ok(intraUi.includes("from '@arkhe/ui'"), 'intra ui.tsx must consume @arkhe/ui');
 
   const publicPix = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.match(publicPix, /<main id="conteudo"[^>]*>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/main>/);
+  assert.match(
+    publicPix,
+    /<main id="conteudo" tabIndex=\{-1\}[^>]*>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/main>/,
+    '/verificar/pix <main id="conteudo"> must set tabIndex={-1} for programmatic skip-link focus (WCAG 2.2 SC 2.4.1)',
+  );
   assert.equal((publicPix.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
 
   const enterpriseRecibos = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/recibos/page.tsx'), 'utf8');
@@ -440,6 +444,52 @@ test('ConfirmDialog restores focus via fallbackFocusRef when trigger unmounts an
       pageSrc,
       /<ConfirmDialog[\s\S]*?returnFocusTo=\{confirmTriggerRef\}[\s\S]*?fallbackFocusRef=\{confirmFallbackRef\}/,
       `${label} must pass fallbackFocusRef={confirmFallbackRef} to ConfirmDialog`,
+    );
+  }
+});
+
+test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.tsx expose tabIndex={-1} (WCAG 2.2 SC 2.4.1)', () => {
+  const targets = [
+    {
+      relPath: 'components/shell.tsx',
+      tagName: 'main',
+      id: 'conteudo',
+      skipHref: '#conteudo',
+    },
+    {
+      relPath: 'app/verificar/pix/page.tsx',
+      tagName: 'main',
+      id: 'conteudo',
+      skipHref: null,
+    },
+    {
+      relPath: 'app/registro/page.tsx',
+      tagName: 'section',
+      id: 'registration-content',
+      skipHref: '#registration-content',
+    },
+  ];
+
+  for (const { relPath, tagName, id, skipHref } of targets) {
+    const source = stripComments(readFileSync(join(root, relPath), 'utf8'));
+    if (skipHref) {
+      assert.ok(
+        source.includes(`href="${skipHref}"`),
+        `${relPath} must render a skip-link pointing to ${skipHref} (SC 2.4.1)`,
+      );
+    }
+    const matchingTags = extractOpeningTags(source, tagName).filter((tag) =>
+      new RegExp(`\\bid\\s*=\\s*["']${id}["']`).test(tag),
+    );
+    assert.equal(
+      matchingTags.length,
+      1,
+      `${relPath} must render exactly one <${tagName} id="${id}"> skip-link target (SC 2.4.1)`,
+    );
+    assert.match(
+      matchingTags[0],
+      /\btabIndex\s*=\s*\{\s*-1\s*\}/,
+      `${relPath} <${tagName} id="${id}"> skip-link target must declare tabIndex={-1} so focus moves programmatically on skip-link activation (WCAG 2.2 SC 2.4.1)`,
     );
   }
 });

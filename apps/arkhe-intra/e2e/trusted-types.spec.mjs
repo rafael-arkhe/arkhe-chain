@@ -96,6 +96,13 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
     });
 
     const routeSummaries = [];
+    const cspConsoleErrors = [];
+    let captureConsoleCspErrors = true;
+    page.on('console', (msg) => {
+      if (captureConsoleCspErrors && msg.type() === 'error' && msg.text().includes('Content Security Policy')) {
+        cspConsoleErrors.push(msg.text());
+      }
+    });
     let observedPolicies = [];
     let observedEnforced = false;
     let observedAllowDuplicates = false;
@@ -103,6 +110,7 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
     let totalImportMaps = 0;
 
     const inspectRoute = async (route) => {
+      const consoleErrorsBefore = cspConsoleErrors.length;
       const response = await page.goto(route, { waitUntil: 'domcontentloaded' });
       expect(response, `Resposta ausente na rota ${route}`).not.toBeNull();
       expect(response.status(), `Rota ${route} retornou erro HTTP`).toBeLessThan(400);
@@ -186,6 +194,10 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
         audit.workerCalls.filter((call) => !call.isTrustedScriptURL),
         `Rota ${route}: Worker instanciado sem TrustedScriptURL`,
       ).toEqual([]);
+      expect(
+        cspConsoleErrors.slice(consoleErrorsBefore),
+        `Rota ${route}: erros de Content Security Policy no console durante hidratação`,
+      ).toEqual([]);
 
       routeSummaries.push({
         route,
@@ -206,6 +218,7 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
     }
 
     // 3. Prova de isolamento cross-realm em iframe about:blank e bloqueio de Worker sem TrustedScriptURL
+    captureConsoleCspErrors = false;
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('main')).toBeVisible();
     await page.waitForLoadState('load');

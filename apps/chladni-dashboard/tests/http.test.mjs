@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {copyResponse} from '../public/dashboard.js';
 const require=createRequire(import.meta.url);
 const {createDashboardServer,integrationHealth,CSP}=require('../dashboard-http.cjs');
 test('HTTP serves v27 with CSP, no inline handlers, no arbitrary paths or mutation routes',async(t)=>{
@@ -105,4 +106,147 @@ test('test_index_html_exposes_live_stream_filter_and_pause_controls', async (t) 
  assert.ok(js.includes('new LiveStreamBuffer('));
  assert.ok(js.includes('filterLiveEvents('));
  assert.ok(!js.includes('log.appendChild(div)'));
+});
+test('copyResponse guards missing navigator.clipboard and emits copy_failed toast', async () => {
+ const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+ const originalNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+ const originalSetTimeout = globalThis.setTimeout;
+ globalThis.setTimeout = () => 0;
+
+ const createFakeDoc = (preText) => {
+  const container = {
+   children: [],
+   get firstElementChild() { return this.children[0] ?? null; },
+   appendChild(el) { this.children.push(el); return el; },
+  };
+  return {
+   container,
+   doc: {
+    querySelector(selector) {
+     if (selector === '#controlResponse pre' && preText !== null) {
+      return { textContent: preText };
+     }
+     return null;
+    },
+    getElementById(id) {
+     return id === 'toast-container' ? container : null;
+    },
+    createElement() {
+     const el = {
+      className: '',
+      textContent: '',
+      style: {},
+      remove() {
+       const idx = container.children.indexOf(el);
+       if (idx >= 0) container.children.splice(idx, 1);
+      },
+     };
+     return el;
+    },
+   },
+  };
+ };
+
+ const setNavigator = (value) => {
+  Object.defineProperty(globalThis, 'navigator', {
+   value,
+   configurable: true,
+   writable: true,
+  });
+ };
+
+ try {
+  // 1. navigator.clipboard === undefined -> no TypeError, emits copy_failed toast
+  {
+   const { container, doc } = createFakeDoc('{"ok":true}');
+   globalThis.document = doc;
+   setNavigator({ clipboard: undefined });
+   assert.doesNotThrow(() => copyResponse());
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.copy_failed');
+  }
+
+  // 2. navigator === undefined -> no TypeError, emits copy_failed toast
+  {
+   const { container, doc } = createFakeDoc('{"ok":true}');
+   globalThis.document = doc;
+   setNavigator(undefined);
+   assert.doesNotThrow(() => copyResponse());
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.copy_failed');
+  }
+
+  // 3. navigator.clipboard.writeText missing -> no TypeError, emits copy_failed toast
+  {
+   const { container, doc } = createFakeDoc('{"ok":true}');
+   globalThis.document = doc;
+   setNavigator({ clipboard: {} });
+   assert.doesNotThrow(() => copyResponse());
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.copy_failed');
+  }
+
+  // 4. Synchronous throw from writeText -> caught, emits copy_failed toast
+  {
+   const { container, doc } = createFakeDoc('{"ok":true}');
+   globalThis.document = doc;
+   setNavigator({
+    clipboard: {
+     writeText() { throw new Error('clipboard denied'); },
+    },
+   });
+   assert.doesNotThrow(() => copyResponse());
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.copy_failed');
+  }
+
+  // 5. Async rejection from writeText -> emits copy_failed toast
+  {
+   const { container, doc } = createFakeDoc('{"ok":true}');
+   globalThis.document = doc;
+   setNavigator({
+    clipboard: {
+     writeText() { return Promise.reject(new Error('permission denied')); },
+    },
+   });
+   assert.doesNotThrow(() => copyResponse());
+   await Promise.resolve();
+   await Promise.resolve();
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.copy_failed');
+  }
+
+  // 6. Successful writeText -> copies text and emits copy_success toast
+  {
+   const { container, doc } = createFakeDoc('{"copied":"payload"}');
+   const copied = [];
+   globalThis.document = doc;
+   setNavigator({
+    clipboard: {
+     writeText(text) {
+      copied.push(text);
+      return Promise.resolve();
+     },
+    },
+   });
+   assert.doesNotThrow(() => copyResponse());
+   await Promise.resolve();
+   await Promise.resolve();
+   assert.deepEqual(copied, ['{"copied":"payload"}']);
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast success');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.copy_success');
+  }
+ } finally {
+  globalThis.setTimeout = originalSetTimeout;
+  if (originalDoc) Object.defineProperty(globalThis, 'document', originalDoc);
+  else delete globalThis.document;
+  if (originalNav) Object.defineProperty(globalThis, 'navigator', originalNav);
+  else delete globalThis.navigator;
+ }
 });

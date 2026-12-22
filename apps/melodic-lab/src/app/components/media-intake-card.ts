@@ -13,6 +13,7 @@ import {
 } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { ArkheStatusRegionComponent } from '@arkhe/preflight-a11y';
+import { ArkheControlButtonDirective } from '../shared/accessible-control-button';
 import {
   AccessibleSelect,
   AccessibleSelectOption,
@@ -28,6 +29,15 @@ import {
   MediaIngestionStage,
 } from '../services/media-ingestion.service';
 import { MAX_MIDI_NOTES, ParsedMidiTrack } from '../services/midi-parser';
+
+export type CliCopyState = 'idle' | 'copied' | 'error';
+
+export const CLI_COPY_RESET_MS = 2500;
+
+export function escapeCliArg(value: string): string {
+  const sanitized = value.replace(/[\0\r\n]+/g, '');
+  return `'${sanitized.replace(/'/g, `'\\''`)}'`;
+}
 
 interface WaveformBar {
   x: number;
@@ -51,7 +61,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
 @Component({
   selector: 'app-media-intake-card',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleTextInput, AccessibleSelect, ArkheStatusRegionComponent],
+  imports: [MatIconModule, AccessibleTextInput, AccessibleSelect, ArkheStatusRegionComponent, ArkheControlButtonDirective],
   template: `
     <section
       class="rounded-xl bg-slate-950/80 border p-4 space-y-3 flex flex-col justify-between h-full"
@@ -113,9 +123,10 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               </div>
               <button
                 type="button"
+                appControlButton
                 data-testid="cancel-ingestion-btn"
                 (click)="cancelIngestion(true)"
-                class="px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-mono transition cursor-pointer shrink-0"
+                class="px-2 py-1 rounded border bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-mono transition cursor-pointer shrink-0"
               >
                 Cancelar
               </button>
@@ -185,8 +196,9 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 <label
+                  appControlButton
                   [attr.for]="fileInputId()"
-                  class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
+                  class="relative inline-flex items-center px-2 py-1 rounded border bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
                   [class]="
                     accent() === 'amber'
                       ? 'focus-within:outline-amber-400 focus-within:ring-amber-400'
@@ -204,10 +216,11 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                 </label>
                 <button
                   type="button"
+                  appControlButton
                   (click)="clearMedia()"
                   [attr.aria-label]="'Remover arquivo do Alvo ' + side()"
                   [title]="'Remover arquivo do Alvo ' + side()"
-                  class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                  class="inline-flex items-center justify-center p-1.5 rounded border text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
                 >
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
                 </button>
@@ -298,23 +311,56 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                 <div class="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    appControlButton
                     data-testid="fallback-manual-notes-btn"
                     (click)="openManualEditor()"
-                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-mono transition cursor-pointer"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-mono transition cursor-pointer"
                   >
                     <mat-icon class="text-xs" aria-hidden="true" svgIcon="edit_note"></mat-icon>
                     <span>Editar notas manualmente</span>
                   </button>
                   <button
                     type="button"
+                    appControlButton
                     data-testid="fallback-copy-cli-btn"
                     (click)="copyCliCommand()"
-                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-mono transition cursor-pointer"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded border font-mono transition cursor-pointer"
+                    [class]="
+                      cliCopyState() === 'error'
+                        ? 'border-rose-500/50 bg-rose-950/60 hover:bg-rose-900/60 text-rose-200'
+                        : 'bg-slate-900 hover:bg-slate-800 text-slate-200'
+                    "
                   >
-                    <mat-icon class="text-xs" aria-hidden="true" [svgIcon]="cliCopied() ? 'check' : 'content_copy'"></mat-icon>
-                    <span>{{ cliCopied() ? 'Comando copiado!' : 'Copiar comando CLI (Demucs)' }}</span>
+                    <mat-icon
+                      class="text-xs"
+                      aria-hidden="true"
+                      [svgIcon]="
+                        cliCopyState() === 'copied'
+                          ? 'check'
+                          : cliCopyState() === 'error'
+                            ? 'error_outline'
+                            : 'content_copy'
+                      "
+                    ></mat-icon>
+                    <span>
+                      {{
+                        cliCopyState() === 'copied'
+                          ? 'Comando copiado!'
+                          : cliCopyState() === 'error'
+                            ? 'Falha ao copiar comando'
+                            : 'Copiar comando CLI (Demucs)'
+                      }}
+                    </span>
                   </button>
                 </div>
+                @if (cliCopyError()) {
+                  <p
+                    data-testid="fallback-copy-cli-error"
+                    class="text-rose-200 text-[11px] font-medium"
+                  >
+                    {{ cliCopyError() }}
+                  </p>
+                }
               </div>
             }
           </div>
@@ -347,8 +393,9 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                 (valueChange)="onMidiTrackChange($event)"
               />
               <label
+                appControlButton
                 [attr.for]="fileInputId()"
-                class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
+                class="relative inline-flex items-center px-2 py-1 rounded border bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
                 [class]="
                   accent() === 'amber'
                     ? 'focus-within:outline-amber-400 focus-within:ring-amber-400'
@@ -366,10 +413,11 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               </label>
               <button
                 type="button"
+                appControlButton
                 (click)="clearMedia()"
                 [attr.aria-label]="'Remover arquivo MIDI do Alvo ' + side()"
                 [title]="'Remover arquivo MIDI do Alvo ' + side()"
-                class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                class="inline-flex items-center justify-center p-1.5 rounded border text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
               >
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
               </button>
@@ -504,14 +552,20 @@ export class MediaIntakeCard {
   readonly isIngesting = signal<boolean>(false);
   readonly progress = signal<MediaIngestionProgress | null>(null);
   readonly cardError = signal<string>('');
-  readonly cliCopied = signal<boolean>(false);
+  readonly cliCopyState = signal<CliCopyState>('idle');
+  readonly cliCopyError = signal<string>('');
+  readonly cliCopied = computed(() => this.cliCopyState() === 'copied');
   readonly statusAnnouncement = signal<string>('');
 
   private activeController: AbortController | null = null;
   private lastAnnouncedStage: MediaIngestionStage | null = null;
+  private cliCopyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private destroyed = false;
 
   constructor() {
     this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.clearCliCopyResetTimer();
       this.cancelIngestion();
     });
   }
@@ -698,7 +752,7 @@ export class MediaIntakeCard {
   async handleFile(file: File): Promise<void> {
     this.cancelIngestion();
     this.cardError.set('');
-    this.cliCopied.set(false);
+    this.resetCliCopyState();
 
     const controller = new AbortController();
     this.activeController = controller;
@@ -811,7 +865,7 @@ export class MediaIntakeCard {
     this.cancelIngestion();
     this.media.set(null);
     this.cardError.set('');
-    this.cliCopied.set(false);
+    this.resetCliCopyState();
     this.announceStatus(`Arquivo do Alvo ${this.side()} removido.`);
     this.focusElementAfterRender(this.fileInputId());
   }
@@ -824,24 +878,63 @@ export class MediaIntakeCard {
   buildCliCommand(): string {
     const audio = this.audioResult();
     const flag = this.side() === 'A' ? '--audio-a' : '--audio-b';
-    const fileName = audio?.fileName || `alvo_${this.sideLower()}.wav`;
-    return `python3 arkhe_melodic_pipeline.py ${flag} "${fileName}" --separate-vocals --out arkhe_report.json`;
+    const rawName =
+      audio?.fileName?.replace(/[\0\r\n]+/g, '').trim() || `alvo_${this.sideLower()}.wav`;
+    return `python3 arkhe_melodic_pipeline.py ${flag} ${escapeCliArg(rawName)} --separate-vocals --out arkhe_report.json`;
   }
 
   async copyCliCommand(): Promise<void> {
+    this.clearCliCopyResetTimer();
+    this.cliCopyError.set('');
+
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      const errorMessage = `Área de transferência indisponível para copiar o comando CLI do Alvo ${this.side()}.`;
+      this.cliCopyState.set('error');
+      this.cliCopyError.set(errorMessage);
+      this.announceStatus(errorMessage, true);
+      return;
+    }
+
     const cmd = this.buildCliCommand();
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cmd);
+      await navigator.clipboard.writeText(cmd);
+      if (this.destroyed) {
+        return;
       }
-      this.cliCopied.set(true);
+      this.cliCopyState.set('copied');
+      this.cliCopyError.set('');
       this.announceStatus(
         `Comando CLI do Alvo ${this.side()} copiado para a área de transferência.`,
         true,
       );
+      this.cliCopyResetTimer = setTimeout(() => {
+        this.cliCopyResetTimer = null;
+        if (this.cliCopyState() === 'copied') {
+          this.cliCopyState.set('idle');
+        }
+      }, CLI_COPY_RESET_MS);
     } catch {
-      this.cliCopied.set(false);
+      if (this.destroyed) {
+        return;
+      }
+      const errorMessage = `Não foi possível copiar o comando CLI do Alvo ${this.side()}. Verifique as permissões da área de transferência.`;
+      this.cliCopyState.set('error');
+      this.cliCopyError.set(errorMessage);
+      this.announceStatus(errorMessage, true);
     }
+  }
+
+  private clearCliCopyResetTimer(): void {
+    if (this.cliCopyResetTimer !== null) {
+      clearTimeout(this.cliCopyResetTimer);
+      this.cliCopyResetTimer = null;
+    }
+  }
+
+  private resetCliCopyState(): void {
+    this.clearCliCopyResetTimer();
+    this.cliCopyState.set('idle');
+    this.cliCopyError.set('');
   }
 
   private announceStatus(message: string, forceRepeat = false): void {

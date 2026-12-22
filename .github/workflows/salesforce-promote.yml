@@ -15,8 +15,30 @@ permissions:
   contents: read
   actions: read
 jobs:
+  release-train-gate:
+    name: release-train-gate
+    if: github.ref == 'refs/heads/main' && inputs.environment == 'production'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-train-gate.yml
+    with:
+      tier: commercial_ga
+      tag: ${{ github.ref_name }}
+    secrets: inherit
+
   promote:
-    if: github.ref == 'refs/heads/main'
+    needs: [release-train-gate]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      (
+        inputs.environment == 'integration-qa' ||
+        (inputs.environment == 'production' && needs.release-train-gate.result == 'success')
+      )
     environment: ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 100

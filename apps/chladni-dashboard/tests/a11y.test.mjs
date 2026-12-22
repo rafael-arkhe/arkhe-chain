@@ -10,7 +10,22 @@ import {
   stepSubstrateIndex,
   formatSparklineSummary,
   formatMmrSummary,
+  MODAL_IDS,
+  SHORTCUT_HELP_ITEMS,
+  requiresControlConfirmation,
+  isShortcutsHelpKey,
+  formatEventPayloadJson,
+  ModalManager,
 } from '../public/a11y.js';
+import {
+  requestControlExecution,
+  confirmPendingControl,
+  openShortcutsHelpModal,
+  openEventInspectModal,
+  copyEventInspectPayload,
+  closeActiveModal,
+  getModalState,
+} from '../public/dashboard.js';
 
 const require = createRequire(import.meta.url);
 const { createDashboardServer } = require('../dashboard-http.cjs');
@@ -310,4 +325,381 @@ test('pt-BR i18n bundle includes all new accessibility keys and HTTP server serv
   const url = `http://127.0.0.1:${server.address().port}`;
   const res = await fetch(`${url}/a11y.js`);
   assert.equal(res.status, 200);
+});
+
+function createModalTestDom() {
+  const byId = new Map();
+  let activeElement = null;
+
+  const makeEl = (tag, id = '') => {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      className: '',
+      textContent: '',
+      innerHTML: '',
+      style: {},
+      open: false,
+      hidden: false,
+      disabled: false,
+      children,
+      focusCalls: 0,
+      get firstElementChild() { return children[0] || null; },
+      focus() {
+        this.focusCalls += 1;
+        activeElement = el;
+      },
+      showModal() {
+        this.open = true;
+        this.hidden = false;
+        attrs.set('open', '');
+      },
+      close() {
+        this.open = false;
+        attrs.delete('open');
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        children.push(child);
+        return child;
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (typeof n === 'object' && n !== null) children.push(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        children.length = 0;
+        this.append(...nodes);
+      },
+      remove() {},
+      querySelectorAll(selector) {
+        const results = [];
+        const walk = (node) => {
+          for (const child of node.children || []) {
+            if (selector.includes('button') && child.tagName === 'BUTTON' && !child.disabled) {
+              results.push(child);
+            }
+            walk(child);
+          }
+        };
+        walk(el);
+        return results;
+      },
+    };
+    if (id) byId.set(id, el);
+    return el;
+  };
+
+  // Confirmation modal
+  const confirmModal = makeEl('dialog', MODAL_IDS.CONFIRM_CONTROL);
+  confirmModal.append(
+    makeEl('h2', 'confirmControlTitle'),
+    makeEl('p', 'confirmControlImpact'),
+    makeEl('code', 'confirmControlCommand'),
+    makeEl('button', 'confirmControlClose'),
+    makeEl('button', 'confirmControlCancel'),
+    makeEl('button', 'confirmControlConfirm'),
+  );
+
+  // Shortcuts help modal
+  const shortcutsModal = makeEl('dialog', MODAL_IDS.SHORTCUTS_HELP);
+  shortcutsModal.append(
+    makeEl('h2', 'shortcutsHelpTitle'),
+    makeEl('p', 'shortcutsHelpNote'),
+    makeEl('tbody', 'shortcutsHelpBody'),
+    makeEl('button', 'shortcutsHelpClose'),
+    makeEl('button', 'shortcutsHelpDone'),
+  );
+
+  // Event inspect modal
+  const eventModal = makeEl('dialog', MODAL_IDS.EVENT_INSPECT);
+  eventModal.append(
+    makeEl('h2', 'eventInspectTitle'),
+    makeEl('dd', 'eventInspectTimestamp'),
+    makeEl('dd', 'eventInspectType'),
+    makeEl('dd', 'eventInspectTopic'),
+    makeEl('dd', 'eventInspectSource'),
+    makeEl('dd', 'eventInspectMetric'),
+    makeEl('p', 'eventInspectMessage'),
+    makeEl('pre', 'eventInspectPayload'),
+    makeEl('button', 'eventInspectClose'),
+    makeEl('button', 'eventInspectCopy'),
+    makeEl('button', 'eventInspectDone'),
+  );
+
+  const toastContainer = makeEl('div', 'toast-container');
+  const shortcutHelpBtn = makeEl('button', 'shortcutHelpBtn');
+  const resetBtn = makeEl('button', 'resetTriggerBtn');
+  const stopLoopBtn = makeEl('button', 'stopLoopTriggerBtn');
+  const eventEntryBtn = makeEl('button', 'eventEntryTriggerBtn');
+  const body = makeEl('body', 'docBody');
+
+  const doc = {
+    body,
+    get activeElement() { return activeElement; },
+    set activeElement(el) { activeElement = el; },
+    getElementById(id) { return byId.get(id) || null; },
+    createElement(tag) { return makeEl(tag); },
+  };
+  for (const el of byId.values()) el.ownerDocument = doc;
+
+  return {
+    doc,
+    byId,
+    confirmModal,
+    shortcutsModal,
+    eventModal,
+    toastContainer,
+    shortcutHelpBtn,
+    resetBtn,
+    stopLoopBtn,
+    eventEntryBtn,
+  };
+}
+
+test('accessible modals markup, header shortcuts help trigger, and pt-BR i18n keys exist', () => {
+  const js = readFileSync(new URL('../public/dashboard.js', import.meta.url), 'utf8');
+
+  // Header shortcuts help trigger button next to #shortcutToggle
+  assert.match(html, /<button id="shortcutHelpBtn"[^>]*aria-haspopup="dialog"[^>]*aria-controls="shortcutsHelpModal"/);
+
+  // Native <dialog> elements with accessible semantics and zero inline handlers
+  for (const modalId of Object.values(MODAL_IDS)) {
+    const dialogRe = new RegExp(`<dialog[^>]*id="${modalId}"[^>]*role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="[^"]+"`);
+    assert.match(html, dialogRe, `Missing accessible <dialog id="${modalId}">`);
+  }
+  assert.match(html, /id="confirmControlModal"[^>]*aria-describedby="confirmControlImpact"/);
+  assert.ok(!html.includes('onclick='), 'Inline onclick handlers are forbidden by CSP');
+
+  // Alt+Shift+R and [data-control] clicks must route through requestControlExecution
+  assert.ok(js.includes("requestControlExecution('reset'"), 'Alt+Shift+R must route through requestControlExecution');
+  assert.ok(js.includes('requestControlExecution(button.dataset.control'), '[data-control] click must route through requestControlExecution');
+
+  // CSS defines >= 24px interactive targets for header button, modal close button, and event log entries
+  assert.match(css, /#shortcutHelpBtn[\s\S]*?min-height:\s*24px/);
+  assert.match(css, /\.modal-close-btn[\s\S]*?min-height:\s*28px/);
+  assert.match(css, /#event-log\s+\.entry-btn[\s\S]*?min-height:\s*24px/);
+
+  // Required pt-BR translation keys exist and are non-empty
+  const modalKeys = [
+    'chladni.a11y.shortcuts_help_aria',
+    'chladni.a11y.shortcuts_help_label',
+    'chladni.a11y.shortcuts_help_title',
+    'chladni.modal.close_aria',
+    'chladni.modal.confirm_cancel',
+    'chladni.modal.confirm_confirm',
+    'chladni.modal.confirm_reset_action',
+    'chladni.modal.confirm_reset_impact',
+    'chladni.modal.confirm_reset_title',
+    'chladni.modal.confirm_stop_loop_action',
+    'chladni.modal.confirm_stop_loop_impact',
+    'chladni.modal.confirm_stop_loop_title',
+    'chladni.modal.event_copy_json',
+    'chladni.modal.event_inspect_aria',
+    'chladni.modal.event_title',
+    'chladni.modal.shortcuts_col_action',
+    'chladni.modal.shortcuts_col_keys',
+    'chladni.modal.shortcuts_note',
+    'chladni.modal.shortcuts_title',
+  ];
+  for (const key of modalKeys) {
+    assert.equal(typeof i18n.messages[key], 'string', `Missing i18n key ${key}`);
+    assert.ok(i18n.messages[key].length > 0, `Empty i18n key ${key}`);
+  }
+});
+
+test('critical controls reset and stop_loop require confirmation modal before sendControl', () => {
+  const { doc, byId, confirmModal, resetBtn, stopLoopBtn } = createModalTestDom();
+  const sent = [];
+  const fakeSendControl = (metric, value) => sent.push({ metric, value });
+
+  assert.equal(requiresControlConfirmation('reset'), true);
+  assert.equal(requiresControlConfirmation('stop_loop'), true);
+  assert.equal(requiresControlConfirmation('status'), false);
+
+  // Non-critical control bypasses modal and executes directly
+  const statusRes = requestControlExecution('status', {}, null, { doc, executeControl: fakeSendControl });
+  assert.deepEqual(statusRes, { confirmed: true, modalOpened: false });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].metric, 'status');
+
+  // 1. reset opens confirmation modal, does NOT call sendControl immediately, focuses Cancel
+  resetBtn.focus();
+  const resetRes = requestControlExecution('reset', {}, resetBtn, { doc, executeControl: fakeSendControl });
+  assert.deepEqual(resetRes, { confirmed: false, modalOpened: true });
+  assert.equal(sent.length, 1, 'reset must not invoke sendControl before confirmation');
+  assert.equal(confirmModal.open, true);
+  assert.equal(getModalState().activeModalId, MODAL_IDS.CONFIRM_CONTROL);
+  assert.equal(byId.get('confirmControlCommand').textContent, 'reset');
+  assert.ok(byId.get('confirmControlImpact').textContent.includes('reset'));
+  assert.equal(doc.activeElement, byId.get('confirmControlCancel'));
+
+  // Cancel / close aborts without sending and restores focus to trigger
+  closeActiveModal({ restoreFocus: true });
+  assert.equal(confirmModal.open, false);
+  assert.equal(sent.length, 1, 'canceling reset modal must not invoke sendControl');
+  assert.equal(doc.activeElement, resetBtn, 'closing confirmation modal must restore focus to trigger');
+
+  // 2. stop_loop opens confirmation modal and executes sendControl ONLY after confirmPendingControl()
+  stopLoopBtn.focus();
+  const stopRes = requestControlExecution('stop_loop', {}, stopLoopBtn, { doc, executeControl: fakeSendControl });
+  assert.deepEqual(stopRes, { confirmed: false, modalOpened: true });
+  assert.equal(sent.length, 1, 'stop_loop must not invoke sendControl before confirmation');
+  assert.equal(byId.get('confirmControlCommand').textContent, 'stop_loop');
+  assert.ok(byId.get('confirmControlImpact').textContent.includes('stop_loop'));
+
+  const confirmed = confirmPendingControl();
+  assert.equal(confirmed, true);
+  assert.equal(confirmModal.open, false);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], { metric: 'stop_loop', value: {} });
+  assert.equal(doc.activeElement, stopLoopBtn, 'confirming modal must restore focus to trigger');
+});
+
+test('shortcuts help modal opens via button or ? shortcut, traps focus, closes on Escape, and restores focus', () => {
+  const { doc, byId, shortcutsModal, shortcutHelpBtn } = createModalTestDom();
+
+  // `?` shortcut is accepted on plain targets and blocked inside editable fields
+  const plainTarget = { closest: () => null };
+  const inputTarget = { closest: (sel) => (sel.includes('input') ? {} : null) };
+  const textareaTarget = { closest: (sel) => (sel.includes('textarea') ? {} : null) };
+  assert.equal(isShortcutsHelpKey({ key: '?', target: plainTarget }), true);
+  assert.equal(isShortcutsHelpKey({ key: '?', target: inputTarget }), false);
+  assert.equal(isShortcutsHelpKey({ key: '?', target: textareaTarget }), false);
+  assert.equal(isShortcutsHelpKey({ key: '?', ctrlKey: true, target: plainTarget }), false);
+  assert.equal(isShortcutsHelpKey({ key: '?', altKey: true, target: plainTarget }), false);
+
+  // Open shortcuts modal via dashboard helper and verify rendered rows + initial focus
+  shortcutHelpBtn.focus();
+  const opened = openShortcutsHelpModal(shortcutHelpBtn, doc);
+  assert.equal(opened, true);
+  assert.equal(shortcutsModal.open, true);
+  assert.equal(getModalState().activeModalId, MODAL_IDS.SHORTCUTS_HELP);
+  assert.equal(byId.get('shortcutsHelpBody').children.length, SHORTCUT_HELP_ITEMS.length);
+  assert.equal(doc.activeElement, byId.get('shortcutsHelpClose'));
+
+  // Close restores focus to #shortcutHelpBtn
+  closeActiveModal({ restoreFocus: true });
+  assert.equal(shortcutsModal.open, false);
+  assert.equal(doc.activeElement, shortcutHelpBtn);
+
+  // Verify ModalManager Tab/Shift+Tab focus trap and Escape dismissal
+  const manager = new ModalManager({ doc });
+  const closeBtn = byId.get('shortcutsHelpClose');
+  const doneBtn = byId.get('shortcutsHelpDone');
+  manager.open(shortcutsModal, { modalId: MODAL_IDS.SHORTCUTS_HELP, trigger: shortcutHelpBtn, initialFocus: closeBtn });
+  assert.equal(doc.activeElement, closeBtn);
+
+  // Shift+Tab on first focusable wraps to last focusable
+  let prevented = false;
+  manager.handleKeydown({ key: 'Tab', shiftKey: true, target: closeBtn, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(doc.activeElement, doneBtn);
+
+  // Tab on last focusable wraps to first focusable
+  prevented = false;
+  manager.handleKeydown({ key: 'Tab', shiftKey: false, target: doneBtn, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(doc.activeElement, closeBtn);
+
+  // Escape closes modal and restores focus to trigger
+  prevented = false;
+  manager.handleKeydown({ key: 'Escape', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(shortcutsModal.open, false);
+  assert.equal(manager.isOpen, false);
+  assert.equal(doc.activeElement, shortcutHelpBtn);
+});
+
+test('event inspection modal safely renders XSS payload as textContent and copies JSON with honest clipboard fallback', async () => {
+  const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const originalNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = () => 0;
+
+  const { doc, byId, eventModal, toastContainer, eventEntryBtn } = createModalTestDom();
+  const xssString = '<img src=x onerror=alert(1)><script>evil()</script>';
+  const circular = { label: xssString };
+  circular.self = circular;
+
+  const eventRecord = {
+    timestamp: '12:34:56',
+    eventType: 'warn',
+    kind: 'warn',
+    topic: '/cathedral/events',
+    source: 'orchestrator',
+    metric: 'security_event',
+    message: `Alerta: ${xssString}`,
+    payload: circular,
+  };
+
+  try {
+    globalThis.document = doc;
+    eventEntryBtn.focus();
+
+    const opened = openEventInspectModal(eventRecord, eventEntryBtn, doc);
+    assert.equal(opened, true);
+    assert.equal(eventModal.open, true);
+    assert.equal(doc.activeElement, byId.get('eventInspectClose'));
+
+    // Safe textContent rendering: innerHTML remains untouched and XSS payload is literal JSON text
+    const payloadEl = byId.get('eventInspectPayload');
+    assert.equal(payloadEl.innerHTML, '', 'Event inspect payload must not use innerHTML');
+    assert.ok(payloadEl.textContent.includes(xssString), 'Payload textContent must preserve literal XSS string safely');
+    assert.ok(payloadEl.textContent.includes('[Circular]'), 'Circular references must be safely formatted');
+    assert.equal(byId.get('eventInspectTopic').textContent, '/cathedral/events');
+    assert.equal(byId.get('eventInspectMessage').textContent, `Alerta: ${xssString}`);
+
+    // Pure formatter handles circular & bigint safely
+    const formattedBigInt = formatEventPayloadJson({ n: 42n });
+    assert.ok(formattedBigInt.includes('"42"'));
+
+    // Honest clipboard fallback when navigator.clipboard is missing
+    Object.defineProperty(globalThis, 'navigator', { value: { clipboard: undefined }, configurable: true, writable: true });
+    assert.doesNotThrow(() => copyEventInspectPayload(doc));
+    assert.equal(toastContainer.children.length, 1);
+    assert.equal(toastContainer.children[0].className, 'toast error');
+    assert.equal(toastContainer.children[0].textContent, 'chladni.runtime.copy_failed');
+
+    // Successful clipboard copy copies the exact formatted JSON
+    toastContainer.children.length = 0;
+    const copied = [];
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          writeText(text) {
+            copied.push(text);
+            return Promise.resolve();
+          },
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    copyEventInspectPayload(doc);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(copied.length, 1);
+    assert.equal(copied[0], payloadEl.textContent);
+    assert.equal(toastContainer.children.length, 1);
+    assert.equal(toastContainer.children[0].className, 'toast success');
+    assert.equal(toastContainer.children[0].textContent, 'chladni.runtime.copy_success');
+
+    // Close restores focus to triggering event entry button
+    closeActiveModal({ restoreFocus: true });
+    assert.equal(eventModal.open, false);
+    assert.equal(doc.activeElement, eventEntryBtn);
+  } finally {
+    closeActiveModal({ restoreFocus: false });
+    globalThis.setTimeout = originalSetTimeout;
+    if (originalDoc) Object.defineProperty(globalThis, 'document', originalDoc);
+    else delete globalThis.document;
+    if (originalNav) Object.defineProperty(globalThis, 'navigator', originalNav);
+    else delete globalThis.navigator;
+  }
 });

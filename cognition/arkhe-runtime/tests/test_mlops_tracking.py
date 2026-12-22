@@ -20,6 +20,7 @@ import sys
 import threading
 import urllib.parse
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -45,10 +46,12 @@ from arkhe_runtime.mlops_tracking import (
     load_dvc_remote_config,
 )
 from arkhe_runtime.model_artifact_manifest import (
+    HarnessArtifactBlock,
     ModelArtifactManifest,
     PretrainingArchitectureMetadata,
     PretrainingScaleTier,
     QatProfileMetadata,
+    sign_model_artifact_manifest,
 )
 
 COMMIT_SHA = "a" * 40
@@ -771,6 +774,263 @@ def test_mlflow_http_tracker_fail_closed_on_server_error() -> None:
             tracker.ensure_experiment("arkhe-error-case")
     finally:
         server.stop()
+
+
+def test_eval_runner_logs_record_and_enforces_drift_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: falha se `eval_runner` deixar de acoplar `MlflowOrLocalTracker` / `evaluate_drift_envelope`."""
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    priv_hex, _ = generate_evaluator_keypair()
+
+    parent_ckpt = {"weights": [1.0, -2.0, 0.5, 0.25]}
+    healthy_ckpt = {"weights": [1.02, -2.0, 0.5, 0.25]}
+    degraded_ckpt = {"weights": [2.8, -0.2, -0.5, 1.25]}
+    heldout_suite = {
+        "suite_id": "heldout-mlops-consumer-v1",
+        "probes": [
+            {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+            {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+            {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+            {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+        ],
+    }
+
+    ledger_path = tmp_path / "eval_runner_ledger.jsonl"
+    tracker = MlflowOrLocalTracker(ledger_path)
+    envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+    )
+
+    # 1. Caminho saudável: registra EvalRunRecord + DriftCheckVerdict(PASS) e retorna recibo assinado.
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint=parent_ckpt,
+        candidate_checkpoint=healthy_ckpt,
+        heldout_suite=heldout_suite,
+        private_key_hex=priv_hex,
+        receipt_id="eval-runner-healthy-001",
+        issued_at=RECORDED_AT,
+        tracker=tracker,
+        drift_envelope=envelope,
+        experiment_name="arkhe-eval-runner-consumer",
+        commit_sha=COMMIT_SHA,
+        model_id="arkhe-10m-bitllm",
+        model_version="v0.2.0",
+        latency_p99_ms=25.0,
+        embedding_drift_psi=0.05,
+    )
+    records = tracker.read_records()
+    assert len(records) == 1
+    assert records[0].run_id == "eval-runner-healthy-001"
+    assert records[0].weights_sha256 == receipt.checkpoint_digest
+    assert records[0].dataset_manifest_blake3 == receipt.benchmark_suite_digest
+    assert records[0].metrics["latency_p99_ms"] == 25.0
+    assert records[0].metrics["embedding_drift_psi"] == 0.05
+
+    # 2. Regressão de drift / latência acima do envelope -> falha fechada (MlopsTrackingError) e persiste auditoria.
+    with pytest.raises(MlopsTrackingError) as exc_info:
+        evaluate_checkpoints_and_sign(
+            parent_checkpoint=parent_ckpt,
+            candidate_checkpoint=degraded_ckpt,
+            heldout_suite=heldout_suite,
+            private_key_hex=priv_hex,
+            receipt_id="eval-runner-drifted-002",
+            issued_at=RECORDED_AT + 10,
+            tracker=tracker,
+            drift_envelope=envelope,
+            experiment_name="arkhe-eval-runner-consumer",
+            commit_sha=COMMIT_SHA,
+            model_id="arkhe-10m-bitllm",
+            model_version="v0.2.1",
+            latency_p99_ms=145.0,
+            embedding_drift_psi=0.45,
+        )
+    assert exc_info.value.reason == DriftVerdictStatus.REJECTED_DRIFT_REGRESSION.value
+    assert len(tracker.read_records()) == 2
+
+    ledger_entries = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    verdict_entries = [e for e in ledger_entries if e.get("entry_kind") == "drift_verdict"]
+    assert len(verdict_entries) == 2
+    assert verdict_entries[0]["verdict"]["passed"] is True
+    assert verdict_entries[1]["verdict"]["passed"] is False
+    assert (
+        verdict_entries[1]["verdict"]["status"]
+        == DriftVerdictStatus.REJECTED_DRIFT_REGRESSION.value
+    )
+
+    # 3. Contrato dvc.yaml vinculado a .dvc/config e aos corpora dourados do repositório.
+    dvc_yaml_path = REPO_ROOT / "dvc.yaml"
+    assert dvc_yaml_path.is_file(), "dvc.yaml ausente na raiz de arkhe-chain"
+    dvc_yaml_text = dvc_yaml_path.read_text(encoding="utf-8")
+    assert ".dvc/config" in dvc_yaml_text
+    assert "tests/evaluation/live-retrieval-local-corpus-v1.json" in dvc_yaml_text
+    assert "apps/arkhe-ask/tests/fixtures/" in dvc_yaml_text
+
+
+def test_eval_run_rejects_unpinned_or_tampered_harness_digest(tmp_path: Path) -> None:
+    """Teste consumidor obrigatório: exige `HarnessArtifactBlock` pinado e bloqueia adulteração."""
+    base_manifest = _sample_model_manifest()
+
+    # 1. Manifesto sem HarnessArtifactBlock com require_harness=True deve falhar fechado.
+    with pytest.raises(MlopsTrackingError) as exc_unpinned:
+        EvalRunRecord.from_model_manifest(
+            run_id="eval-harness-unpinned-001",
+            experiment_name="arkhe-harness-eval",
+            commit_sha=COMMIT_SHA,
+            manifest=base_manifest,
+            params={"suite": "harness"},
+            metrics={"latency_p99_ms": 45.0, "embedding_drift_psi": 0.04},
+            recorded_at=RECORDED_AT,
+            require_harness=True,
+        )
+    assert exc_unpinned.value.reason == "unpinned_harness_artifact"
+
+    # 2. Harness com digest nulo (all-zeros) ou malformado deve falhar fechado.
+    zero_harness_manifest = replace(
+        base_manifest,
+        harness=HarnessArtifactBlock(
+            prompt_bundle_sha256="0" * 64,
+            skills_digest_sha256=_hex64("b"),
+            tool_policy_sha256=_hex64("c"),
+        ),
+    )
+    with pytest.raises(MlopsTrackingError) as exc_zero:
+        EvalRunRecord.from_model_manifest(
+            run_id="eval-harness-zero-001",
+            experiment_name="arkhe-harness-eval",
+            commit_sha=COMMIT_SHA,
+            manifest=zero_harness_manifest,
+            params={"suite": "harness"},
+            metrics={"latency_p99_ms": 45.0, "embedding_drift_psi": 0.04},
+            recorded_at=RECORDED_AT,
+            require_harness=True,
+        )
+    assert exc_zero.value.reason == "zero_prompt_bundle_sha256"
+
+    # 3. Manifesto assinado com HarnessArtifactBlock válido propaga digests para EvalRunRecord,
+    #    ledger local e MlflowTagSchema.
+    valid_harness = HarnessArtifactBlock(
+        prompt_bundle_sha256=_hex64("1"),
+        skills_digest_sha256=_hex64("2"),
+        tool_policy_sha256=_hex64("3"),
+    )
+    expected_harness_digest = valid_harness.compute_harness_digest()
+    signed_manifest = sign_model_artifact_manifest(
+        replace(base_manifest, harness=valid_harness),
+        private_key_hex=_hex64("5"),
+        signer_id="arkhe-release-signer-01",
+        signed_at=RECORDED_AT,
+    )
+
+    record = EvalRunRecord.from_model_manifest(
+        run_id="eval-harness-pinned-001",
+        experiment_name="arkhe-harness-eval",
+        commit_sha=COMMIT_SHA,
+        manifest=signed_manifest,
+        params={"suite": "harness"},
+        metrics={"latency_p99_ms": 42.0, "embedding_drift_psi": 0.03},
+        recorded_at=RECORDED_AT,
+        require_harness=True,
+        expected_harness_digest=expected_harness_digest,
+    )
+    assert record.harness_digest_sha256 == expected_harness_digest
+    assert record.artifact_digests["harness_digest_sha256"] == expected_harness_digest
+    assert record.artifact_digests["prompt_bundle_sha256"] == valid_harness.prompt_bundle_sha256
+    assert record.artifact_digests["skills_digest_sha256"] == valid_harness.skills_digest_sha256
+    assert record.artifact_digests["tool_policy_sha256"] == valid_harness.tool_policy_sha256
+    assert record.tags["arkhe.harness_digest_sha256"] == expected_harness_digest
+
+    tracker = MlflowOrLocalTracker(tmp_path / "harness_ledger.jsonl")
+    tracker.log_run(record)
+    persisted = tracker.read_records()
+    assert len(persisted) == 1
+    assert persisted[0].harness_digest_sha256 == expected_harness_digest
+
+    tag_schema = MlflowTagSchema(
+        repo="arkhe-chain",
+        git_commit=COMMIT_SHA,
+        dvc_manifest_sha256=_hex64("d"),
+        dvc_remote="local-minio",
+        dvc_bucket_url="s3://arkhe-mlops/dvc",
+        eval_gate_status="independent_pass",
+        harness_digest_sha256=expected_harness_digest,
+        prompt_bundle_sha256=valid_harness.prompt_bundle_sha256,
+        skills_digest_sha256=valid_harness.skills_digest_sha256,
+        tool_policy_sha256=valid_harness.tool_policy_sha256,
+    )
+    mlflow_tags = tag_schema.to_mlflow_tags()
+    assert mlflow_tags["arkhe.harness_digest_sha256"] == expected_harness_digest
+    assert mlflow_tags["arkhe.prompt_bundle_sha256"] == valid_harness.prompt_bundle_sha256
+    assert mlflow_tags["arkhe.skills_digest_sha256"] == valid_harness.skills_digest_sha256
+    assert mlflow_tags["arkhe.tool_policy_sha256"] == valid_harness.tool_policy_sha256
+
+    # 4. Adulteração do HarnessArtifactBlock em manifesto assinado sem re-assinatura falha fechado.
+    tampered_harness = replace(valid_harness, tool_policy_sha256=_hex64("f"))
+    tampered_signed_manifest = replace(signed_manifest, harness=tampered_harness)
+    with pytest.raises(MlopsTrackingError) as exc_tampered_signed:
+        EvalRunRecord.from_model_manifest(
+            run_id="eval-harness-tampered-signed",
+            experiment_name="arkhe-harness-eval",
+            commit_sha=COMMIT_SHA,
+            manifest=tampered_signed_manifest,
+            params={"suite": "harness"},
+            metrics={"latency_p99_ms": 42.0, "embedding_drift_psi": 0.03},
+            recorded_at=RECORDED_AT,
+            require_harness=True,
+        )
+    assert exc_tampered_signed.value.reason == "tampered_manifest_harness_digest"
+
+    # 5. Divergência de `expected_harness_digest` ou de `artifact_digests["tool_policy_sha256"]` falha fechado.
+    with pytest.raises(MlopsTrackingError) as exc_tampered_expected:
+        EvalRunRecord.from_model_manifest(
+            run_id="eval-harness-tampered-expected",
+            experiment_name="arkhe-harness-eval",
+            commit_sha=COMMIT_SHA,
+            manifest=signed_manifest,
+            params={"suite": "harness"},
+            metrics={"latency_p99_ms": 42.0, "embedding_drift_psi": 0.03},
+            recorded_at=RECORDED_AT,
+            require_harness=True,
+            expected_harness_digest=_hex64("e"),
+        )
+    assert exc_tampered_expected.value.reason == "tampered_harness_digest"
+
+    with pytest.raises(MlopsTrackingError) as exc_tampered_artifact:
+        EvalRunRecord.from_model_manifest(
+            run_id="eval-harness-tampered-artifact",
+            experiment_name="arkhe-harness-eval",
+            commit_sha=COMMIT_SHA,
+            manifest=signed_manifest,
+            params={"suite": "harness"},
+            metrics={"latency_p99_ms": 42.0, "embedding_drift_psi": 0.03},
+            recorded_at=RECORDED_AT,
+            artifact_digests={"tool_policy_sha256": _hex64("e")},
+            require_harness=True,
+        )
+    assert exc_tampered_artifact.value.reason == "tampered_harness_digest"
+
+    # 6. `MlflowTagSchema` rejeita `harness_digest_sha256` divergente dos 3 digests componentes.
+    with pytest.raises(MlopsConfigError, match="harness_digest_sha256 diverge"):
+        MlflowTagSchema(
+            repo="arkhe-chain",
+            git_commit=COMMIT_SHA,
+            dvc_manifest_sha256=_hex64("d"),
+            dvc_remote="local-minio",
+            dvc_bucket_url="s3://arkhe-mlops/dvc",
+            harness_digest_sha256=_hex64("e"),
+            prompt_bundle_sha256=valid_harness.prompt_bundle_sha256,
+            skills_digest_sha256=valid_harness.skills_digest_sha256,
+            tool_policy_sha256=valid_harness.tool_policy_sha256,
+        )
 
 
 def test_cli_wrapper_ingests_eval_receipt_and_fails_on_drift(

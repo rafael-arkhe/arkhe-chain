@@ -183,9 +183,10 @@ class AlertContext:
     description: str = ""
     target_scope: AlertTargetScope = AlertTargetScope.KUBERNETES_POD
     instance: str = ""
+    decision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "alertname": self.alertname,
             "severity": self.severity,
             "severity_level": self.severity_level,
@@ -198,6 +199,9 @@ class AlertContext:
             "summary": self.summary,
             "description": self.description,
         }
+        if self.decision:
+            payload["decision"] = self.decision
+        return payload
 
 
 @dataclasses.dataclass(frozen=True)
@@ -423,6 +427,17 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
         )
 
     if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+        if mode == "kubernetes":
+            findings.append(
+                VerificationFinding(
+                    code="RUNTIME_INSTANCE_KUBERNETES_MODE_UNSUPPORTED",
+                    path=rel,
+                    message=(
+                        "Modo kubernetes não é suportado para alertas em escopo 'runtime_instance' "
+                        "(ausência de k8s_ns_name/k8s_pod_name)."
+                    ),
+                )
+            )
         target_obj = plan.get("target")
         raw_instance = target_obj.get("instance") if isinstance(target_obj, dict) else ""
         if not isinstance(raw_instance, str) or not raw_instance.strip():
@@ -962,6 +977,7 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
     description = redact_secrets(
         str(annotations.get("description", payload.get("description", ""))).strip()
     )
+    decision = redact_secrets(str(labels.get("decision", "")).strip())
 
     return AlertContext(
         alertname=alertname,
@@ -975,6 +991,7 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
         description=description,
         target_scope=target_scope,
         instance=instance,
+        decision=decision,
     )
 
 

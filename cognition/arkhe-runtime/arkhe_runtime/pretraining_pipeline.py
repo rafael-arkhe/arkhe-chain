@@ -78,6 +78,7 @@ QAT_WEIGHT_BITS = 1.58
 REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH = "shard_report_digest_manifest_mismatch"
 REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH = "mup_evidence_digest_manifest_mismatch"
 REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH = "tokenizer_digest_manifest_mismatch"
+REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH = "tokenizer_digest_bundle_mismatch"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
@@ -515,10 +516,22 @@ def _stage_forward_backward_qat(
 
 
 def serialize_weights_deterministic(params: Mapping[str, np.ndarray]) -> bytes:
-    """Serializa tensores de pesos em formato binário canônico little-endian determinístico."""
+    """Serializa tensores de pesos em formato binário canônico little-endian determinístico.
+
+    Normaliza `-0.0` para `+0.0` em IEEE-754 float32 antes da serialização (evitando
+    divergência espúria de `weights_sha256` entre CPUs/arquiteturas) e falha fechado
+    diante de qualquer valor `NaN` ou `±Inf`.
+    """
     chunks: list[bytes] = [b"ARKHE_WEIGHTS_V1"]
     for name in sorted(params.keys()):
         arr = np.ascontiguousarray(params[name], dtype="<f4")
+        if not np.all(np.isfinite(arr)):
+            raise ModelArtifactManifestError(
+                f"Tensor de pesos '{name}' contém valores não finitos (NaN/Inf); "
+                "serialização bloqueada em modo fail-closed.",
+                reason="numeric_non_finite_value",
+            )
+        arr = np.where(arr == np.float32(0.0), np.float32(0.0), arr).astype("<f4", copy=False)
         name_bytes = name.encode("utf-8")
         chunks.append(struct.pack("<I", len(name_bytes)))
         chunks.append(name_bytes)
@@ -1095,6 +1108,14 @@ class PretrainingModelRegistry:
             ):
                 digest_mismatch_reasons.append(REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH)
 
+        bundle_tokenizer_digest = _normalize_digest_hex(promotion_bundle.tokenizer_digest)
+        if (
+            pinned_tokenizer_digest is None
+            or bundle_tokenizer_digest is None
+            or not hmac.compare_digest(bundle_tokenizer_digest, pinned_tokenizer_digest)
+        ):
+            digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_BUNDLE_MISMATCH)
+
         if (
             effective_f1_manifest is not None
             and isinstance(effective_f1_manifest, ExperimentManifest)
@@ -1112,7 +1133,8 @@ class PretrainingModelRegistry:
                 or f1_tokenizer_digest is None
                 or not hmac.compare_digest(f1_tokenizer_digest, pinned_tokenizer_digest)
             ):
-                digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
+                if REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH not in digest_mismatch_reasons:
+                    digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
 
         if digest_mismatch_reasons:
             raise ModelRegistryLifecycleError(
