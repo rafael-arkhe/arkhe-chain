@@ -5,8 +5,9 @@ use crate::handshake::{
 };
 use crate::health::HyperspaceHealthMonitor;
 use crate::keystore::{
-    default_validator_key_path, EphemeralValidatorKeyProvider, FileValidatorKeyProvider,
-    KeystoreError, ValidatorKeyProvider,
+    default_transport_key_path, default_validator_key_path, EphemeralValidatorKeyProvider,
+    FileTransportKeyProvider, FileValidatorKeyProvider, KeystoreError, TransportKeyProvider,
+    ValidatorKeyProvider,
 };
 use crate::p2p::{
     read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
@@ -952,7 +953,8 @@ impl MysticetiConsensusEngine {
     }
 
     /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path`,
-    /// carregando a chave ML-DSA-65 do arquivo dedicado `0600` adjacente e recuperando o estado.
+    /// carregando as chaves ML-DSA-65 e Ed25519 dos arquivos dedicados `0600` adjacentes
+    /// e recuperando o estado.
     pub fn open(
         node_id: String,
         state_path: impl AsRef<Path>,
@@ -961,18 +963,38 @@ impl MysticetiConsensusEngine {
         let key_provider: Arc<dyn ValidatorKeyProvider> = Arc::new(FileValidatorKeyProvider::new(
             default_validator_key_path(state_ref),
         ));
-        Self::open_with_key_provider(node_id, state_ref, key_provider)
+        let transport_key_provider: Arc<dyn TransportKeyProvider> = Arc::new(
+            FileTransportKeyProvider::new(default_transport_key_path(state_ref)),
+        );
+        Self::open_with_key_providers(node_id, state_ref, key_provider, transport_key_provider)
     }
 
     /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path` com um
-    /// [`ValidatorKeyProvider`] externo (arquivo `0600`, variável de ambiente ou KMS).
+    /// [`ValidatorKeyProvider`] externo e chave Ed25519 persistida (`0600`) ao lado de `state_path`.
     pub fn open_with_key_provider(
         node_id: String,
         state_path: impl AsRef<Path>,
         key_provider: Arc<dyn ValidatorKeyProvider>,
     ) -> Result<Self, ConsensusStateError> {
+        let state_ref = state_path.as_ref();
+        let transport_key_provider: Arc<dyn TransportKeyProvider> = Arc::new(
+            FileTransportKeyProvider::new(default_transport_key_path(state_ref)),
+        );
+        Self::open_with_key_providers(node_id, state_ref, key_provider, transport_key_provider)
+    }
+
+    /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path` com provedores
+    /// externos para a chave ML-DSA-65 de validador e para a chave Ed25519 de transporte P2P.
+    pub fn open_with_key_providers(
+        node_id: String,
+        state_path: impl AsRef<Path>,
+        key_provider: Arc<dyn ValidatorKeyProvider>,
+        transport_key_provider: Arc<dyn TransportKeyProvider>,
+    ) -> Result<Self, ConsensusStateError> {
         let store = Arc::new(SqliteConsensusStateStore::open(state_path)?);
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = transport_key_provider
+            .load_or_create_transport_key(&node_id)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
         Self::with_state_store_and_key_provider(
             node_id,
             signing_key,
@@ -991,7 +1013,11 @@ impl MysticetiConsensusEngine {
     ) -> Result<Self, ConsensusStateError> {
         let state_ref = state_path.as_ref();
         let store = Arc::new(SqliteConsensusStateStore::open(state_ref)?);
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let transport_key_provider =
+            FileTransportKeyProvider::new(default_transport_key_path(state_ref));
+        let signing_key = transport_key_provider
+            .load_or_create_transport_key(&node_id)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
         let key_provider: Arc<dyn ValidatorKeyProvider> = Arc::new(FileValidatorKeyProvider::new(
             default_validator_key_path(state_ref),
         ));
