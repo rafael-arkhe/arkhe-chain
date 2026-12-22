@@ -97,6 +97,7 @@ verify-kernel:
 	python3 scripts/cognition_conformance.py
 
 up:
+	python3 scripts/dev_doctor.py --check-runtime-ports
 	python3 scripts/live_runtime.py up $(RUNTIME_ARGS)
 
 down:
