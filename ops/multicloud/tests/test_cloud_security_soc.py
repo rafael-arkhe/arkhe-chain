@@ -394,6 +394,53 @@ resource "azurerm_network_security_group" "unsafe" {
         self.assertEqual(escaped.returncode, 0, escaped.stderr)
         self.assertNotIn("kind: NetworkPolicy", escaped.stdout)
 
+    def test_ray_cluster_chart_covered_by_soc_audit(self) -> None:
+        ray_chart = ROOT / "ops/multicloud/charts/arkhe-ray-cluster"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            charts_dir = tmp_root / "ops/multicloud/charts"
+            charts_dir.mkdir(parents=True, exist_ok=True)
+            (charts_dir / "arkhe-service").symlink_to(CHART)
+            ray_copy = _copy_tree(ray_chart, charts_dir / "arkhe-ray-cluster")
+            (tmp_root / "ops/multicloud/infra").symlink_to(INFRA)
+            (tmp_root / "ops/prometheus").symlink_to(PROMETHEUS)
+            (tmp_root / "ops/runbooks").symlink_to(ROOT / "ops/runbooks")
+            (tmp_root / "docs").symlink_to(ROOT / "docs")
+            (tmp_root / ".github").symlink_to(ROOT / ".github")
+
+            # Repositório íntegro deve passar sem violações
+            self.assertEqual(soc.run_all_checks(tmp_root, run_helm=False), [])
+
+            # Deletar templates/network-policy.yaml de arkhe-ray-cluster deve falhar em run_all_checks
+            np_tpl = ray_copy / "templates/network-policy.yaml"
+            self.assertTrue(
+                np_tpl.is_file(),
+                "templates/network-policy.yaml ausente em ops/multicloud/charts/arkhe-ray-cluster.",
+            )
+            np_tpl.unlink()
+            findings_missing = soc.run_all_checks(tmp_root, run_helm=False)
+            self.assertTrue(
+                any(
+                    f.code == "NETPOL_TEMPLATE_MISSING" and "arkhe-ray-cluster" in f.path
+                    for f in findings_missing
+                ),
+                f"run_all_checks deveria detectar ausência de network-policy.yaml em arkhe-ray-cluster: {findings_missing}",
+            )
+
+            # Desabilitar networkPolicy.enabled em arkhe-ray-cluster/values.yaml deve falhar em run_all_checks
+            values_path = ray_copy / "values.yaml"
+            values_data = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+            values_data["networkPolicy"]["enabled"] = False
+            values_path.write_text(yaml.safe_dump(values_data), encoding="utf-8")
+            findings_disabled = soc.run_all_checks(tmp_root, run_helm=False)
+            self.assertTrue(
+                any(
+                    f.code == "NETPOL_DISABLED_BY_DEFAULT" and "arkhe-ray-cluster" in f.path
+                    for f in findings_disabled
+                ),
+                f"run_all_checks deveria detectar networkPolicy.enabled=false em arkhe-ray-cluster: {findings_disabled}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
