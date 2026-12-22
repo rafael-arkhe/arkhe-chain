@@ -18,4 +18,4 @@ preservada, não reescrita. Ver
 O desenvolvimento neste diretório pode continuar a usar paths do workspace
 original; isso não descreve o pacote distribuído. Publicação não significa
 aceitação por cliente, implantação de dashboard, identidade ICP real, TEE ou
-VERIFIED de produção. As fixtures continuam sintéticas por instrução do utilizador.
+VERIFIED de produção. As fixtures continuam sintéticas por instrução do usuário.

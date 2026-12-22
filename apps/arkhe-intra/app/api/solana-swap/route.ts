@@ -1,10 +1,17 @@
 import { session } from '../../../lib/auth.mjs';
-import { allowedOrigins, cookie } from '../../../lib/http.mjs';
+import {
+  allowedOrigins,
+  cookie,
+  readBoundedResponseText,
+  validateOutboundGatewayUrl,
+} from '../../../lib/http.mjs';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const MAX_BODY_CHARS = 524_288;
+const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
+const UPSTREAM_TIMEOUT_MS = 15_000;
 
 function json(value: unknown, status = 200) {
   return Response.json(value, {
@@ -20,13 +27,11 @@ function gatewayConfig(): { baseUrl: string; token: string } | null {
   const baseUrl = (process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL || '').trim().replace(/\/+$/, '');
   const token = (process.env.ARKHE_SOLANA_SWAP_TOKEN || '').trim();
   if (!baseUrl || !token) return null;
-  try {
-    const u = new URL(baseUrl);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-  } catch {
-    return null;
-  }
-  return { baseUrl, token };
+  const validatedBaseUrl = validateOutboundGatewayUrl(baseUrl, {
+    allowLoopback: process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS === '1' || process.env.NODE_ENV !== 'production',
+  });
+  if (!validatedBaseUrl) return null;
+  return { baseUrl: validatedBaseUrl, token };
 }
 
 function validateOrigin(request: Request): boolean {
@@ -124,8 +129,10 @@ export async function POST(request: Request) {
       },
       body: outboundBody,
       cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
-    const raw = await upstream.text();
+    const raw = await readBoundedResponseText(upstream, MAX_UPSTREAM_RESPONSE_BYTES);
     try {
       return json(JSON.parse(raw), upstream.status);
     } catch {

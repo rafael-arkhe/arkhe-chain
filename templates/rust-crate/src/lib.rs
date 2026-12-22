@@ -27,21 +27,37 @@ pub enum ServiceError {
 
 /// Entrada mínima de contrato para o serviço.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ServiceRequest {
     /// Identificador único da requisição a ser validado em modo *fail-closed*.
     pub request_id: String,
 }
 
+impl ServiceRequest {
+    /// Cria uma nova requisição de serviço com o identificador informado.
+    pub fn new(request_id: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+        }
+    }
+}
+
 /// Resposta determinística emitida pelo serviço após validação.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ServiceResponse {
     /// Identificador normalizado (sem espaços nas extremidades) da requisição aceita.
     pub request_id: String,
-    /// Indica se a requisição foi aceita após passar pelas invariantes do contrato.
+    /// Indica se a requisição foi aceita após passar pela validação *fail-closed*.
     pub accepted: bool,
 }
 
 /// Valida e processa uma requisição em modo *fail-closed*.
+///
+/// # Erros
+///
+/// Retorna [`ServiceError::EmptyRequestId`] quando `request.request_id` estiver vazio
+/// ou contiver apenas espaços em branco.
 pub fn process_request(request: &ServiceRequest) -> Result<ServiceResponse, ServiceError> {
     let trimmed = request.request_id.trim();
     if trimmed.is_empty() {
@@ -65,9 +81,7 @@ mod tests {
 
     #[test]
     fn accepts_non_empty_request_id() {
-        let req = ServiceRequest {
-            request_id: "req-001".to_string(),
-        };
+        let req = ServiceRequest::new("req-001");
         let resp = process_request(&req).expect("requisição válida deve ser aceita");
         assert!(resp.accepted);
         assert_eq!(resp.request_id, "req-001");
@@ -75,9 +89,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_request_id_fail_closed() {
-        let req = ServiceRequest {
-            request_id: "   ".to_string(),
-        };
+        let req = ServiceRequest::new("   ");
         assert_eq!(process_request(&req), Err(ServiceError::EmptyRequestId));
     }
 }

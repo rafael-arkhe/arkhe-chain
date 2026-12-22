@@ -8,15 +8,11 @@ use proptest::prelude::*;
 
 #[test]
 fn contract_rejects_blank_request_and_roundtrips_json() {
-    let rejected = process_request(&ServiceRequest {
-        request_id: String::new(),
-    });
+    let rejected = process_request(&ServiceRequest::new(""));
     assert_eq!(rejected, Err(ServiceError::EmptyRequestId));
 
-    let accepted = process_request(&ServiceRequest {
-        request_id: "contract-check-1".to_string(),
-    })
-    .expect("requisição válida deve satisfazer o contrato");
+    let accepted = process_request(&ServiceRequest::new("contract-check-1"))
+        .expect("requisição válida deve satisfazer o contrato");
 
     let serialized = serde_json::to_string(&accepted).expect("resposta deve serializar em JSON");
     assert!(serialized.contains("contract-check-1"));
@@ -25,14 +21,14 @@ fn contract_rejects_blank_request_and_roundtrips_json() {
 proptest! {
     #[test]
     fn prop_whitespace_only_request_id_fails_closed(raw in "\\s*") {
-        let result = process_request(&ServiceRequest { request_id: raw });
+        let result = process_request(&ServiceRequest::new(raw));
         prop_assert_eq!(result, Err(ServiceError::EmptyRequestId));
     }
 
     #[test]
     fn prop_non_empty_trimmed_request_id_roundtrips_deterministically(raw in ".*\\S.*") {
         let expected_id = raw.trim().to_string();
-        let response = process_request(&ServiceRequest { request_id: raw })
+        let response = process_request(&ServiceRequest::new(raw))
             .expect("identificador não-vazio após trim() deve ser aceito");
 
         prop_assert!(response.accepted);

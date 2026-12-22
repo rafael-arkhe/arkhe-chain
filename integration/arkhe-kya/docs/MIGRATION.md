@@ -3,7 +3,7 @@
 ## Apresentação com estado persistente
 
 `scripts/gen_fixtures.mjs` produz agora também `presentation.json`, contendo
-recibo + status. Recusa sobrescrever ficheiros; para preservar a geração anterior,
+recibo + status. Recusa sobrescrever arquivos; para preservar a geração anterior,
 fornecer um diretório de saída novo.
 
 ```powershell

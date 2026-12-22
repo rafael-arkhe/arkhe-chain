@@ -113,7 +113,7 @@ jobs:
           fi
           cargo clippy --locked -p "${PACKAGE}" --all-targets "${feature_args[@]}" -- -D warnings
 
-      - name: Validar documentação Rust (cargo doc --no-deps --locked)
+      - name: Validar documentação pública (cargo doc --no-deps --locked)
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
