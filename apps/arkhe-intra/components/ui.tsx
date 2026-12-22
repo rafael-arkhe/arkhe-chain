@@ -75,7 +75,7 @@ export {
 } from '@arkhe/ui';
 export type { Tau } from '@arkhe/ui';
 
-export { ArkheDrawer, resolveDrawerModalState } from './drawer';
+export { ArkheDrawer, canCloseArkheDrawer, resolveDrawerModalState } from './drawer';
 export type { ArkheDrawerMode, ArkheDrawerProps, DrawerModalState } from './drawer';
 export { LiveStatus, resolveNextLiveMessage } from './live-status';
 export type { LiveMessageResolution, LiveStatusProps } from './live-status';

@@ -36,10 +36,18 @@ export function resolveDrawerModalState(
   };
 }
 
+/**
+ * Indica se o drawer pode ser fechado (bloqueado enquanto `busy` estiver ativo).
+ */
+export function canCloseArkheDrawer(busy?: boolean): boolean {
+  return !busy;
+}
+
 export interface ArkheDrawerProps {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly children: ReactNode;
+  readonly busy?: boolean;
   readonly mode?: ArkheDrawerMode;
   readonly mobileModalBreakpoint?: number;
   readonly as?: 'aside' | 'section' | 'div';
