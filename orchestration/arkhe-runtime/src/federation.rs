@@ -21,9 +21,19 @@ use crate::emergent_aggregator::{
     FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
 };
 use crate::evm_governance_hub::FleetOodDemotionReporter;
+pub use crate::federation_config::{
+    EffectProfile, EvidenceAnchorEndpoint, FederatedExecutionOutcome, FederationAuditEvent,
+    FederationConfig, FederationError, PrewarmReport, PublishedSeamS7Authority,
+    RegionalHubEndpoint, SeamS7EnvelopeConfig, SeamS7PublisherConfig,
+    DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6, DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
+};
 use crate::federation_pool::{
     spawn_mtls_refresher, EwmaHubHealthTracker, HubHealthConfig, HubHealthSnapshot,
     HubHealthTracker,
+};
+pub use crate::federation_wal::{
+    derive_quarantine_ledger_path, quarantine_order_from_snapshot, quarantine_order_to_snapshot,
+    WalQuarantineLedgerStore,
 };
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
@@ -65,7 +75,7 @@ use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, AcalEpistemicAttestationClaim, AuthorityTokenClaim,
     CognitiveProposalClaim, CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim,
     FederatedIntentClaim, FederatedReceiptBundle, FederatedTrustAnchor, FormalVerdictClaim,
-    LogicalClockClaim, PrepareVoteClaim, VectorClockEntryClaim, VerifiedFederatedReceipt,
+    LogicalClockClaim, PrepareVoteClaim, VectorClockEntryClaim,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -82,7 +92,6 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use thiserror::Error;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -164,89 +173,6 @@ pub const DEFAULT_MAX_HEDGED_ATTEMPTS: usize = 2;
 /// Janela de época (em segundos) utilizada para agrupar reportes OOD da frota L10 no
 /// gancho `AegisPolicyRegistry.reportFleetOodShift`.
 pub const FLEET_OOD_EPOCH_WINDOW_SECS: u64 = 300;
-
-/// Relatório de pré-aquecimento dos canais mTLS persistentes de todos os hubs regionais.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrewarmReport {
-    /// Total de endpoints únicos identificados na configuração.
-    pub total_endpoints: usize,
-    /// Quantidade de endpoints aquecidos com sucesso.
-    pub warmed_endpoints: usize,
-    /// Endpoints que falharam durante o pré-aquecimento (`(url, motivo)`).
-    pub failed_endpoints: Vec<(String, String)>,
-}
-
-/// Structured audit metadata returned with every federated execution outcome.
-/// Persistence is performed exclusively via [`CorrelatedAuditSink`] (never `println!`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FederationAuditEvent {
-    pub instance_id: String,
-    pub region_id: String,
-    pub correlation_id: String,
-    pub logical_clock: u64,
-    pub event: String,
-    pub stage: String,
-    pub protocol_version: String,
-    pub expected_protocol_version: String,
-    pub intent_digest: String,
-    pub error_code: Option<String>,
-    pub reason: Option<String>,
-    pub latency_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cognition_hub_id: Option<String>,
-    #[serde(default)]
-    pub cognition_hedged: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verification_quorum_hubs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub anchor_quorum_hubs: Vec<String>,
-}
-
-/// Optional endpoint configuration for parallel TEE receipt anchoring (`arkhe-evidence-service`).
-#[derive(Debug, Clone)]
-pub struct EvidenceAnchorEndpoint {
-    pub url: String,
-    pub server_domain: String,
-    pub verifying_key: VerifyingKey,
-}
-
-/// Typed regional hub endpoint for `k-of-n` multi-hub cross-validation, quorum commit, and collective quarantine.
-#[derive(Debug, Clone)]
-pub struct RegionalHubEndpoint {
-    pub hub_id: String,
-    pub region_id: String,
-    pub cognition_url: String,
-    pub cognition_server_domain: String,
-    pub cognition_verifying_key: VerifyingKey,
-    pub verifier_url: String,
-    pub verifier_server_domain: String,
-    pub verifier_verifying_key: VerifyingKey,
-    pub evidence_anchor: Option<EvidenceAnchorEndpoint>,
-    pub quarantine_url: Option<String>,
-    pub quarantine_server_domain: Option<String>,
-    pub hub_verifying_key: VerifyingKey,
-}
-
-/// Fail-closed multi-hub configuration for the 5-layer mTLS gRPC federation mesh (Layer L10).
-#[derive(Debug, Clone)]
-pub struct FederationConfig {
-    pub instance_id: String,
-    pub region_id: String,
-    pub regional_hubs: Vec<RegionalHubEndpoint>,
-    pub quorum_k: usize,
-    pub quorum_n: usize,
-    pub trusted_quarantine_signers: Vec<VerifyingKey>,
-    pub gateway_verifying_key: VerifyingKey,
-    pub runtime_signing_key: SigningKey,
-    pub mtls: MtlsMaterials,
-    pub tenant_id: String,
-    pub rpc_timeout: Duration,
-    pub quarantine_listen_addr: Option<SocketAddr>,
-    pub quarantine_allowed_peers: Vec<String>,
-    pub correlated_audit_path: Option<PathBuf>,
-    pub emergent_policy_budget: EmergentPolicyBudget,
-    pub seam_s7: Option<SeamS7PublisherConfig>,
-}
 
 fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
     let raw =
@@ -638,50 +564,6 @@ impl FederationConfig {
     }
 }
 
-/// Fail-closed errors returned when any layer of the federated pipeline rejects or fails.
-#[derive(Debug, Error)]
-pub enum FederationError {
-    #[error("FAIL_CLOSED: invalid federation configuration: {0}")]
-    InvalidConfig(String),
-    #[error("FAIL_CLOSED: network quarantine active (order={order_id}, reason={reason})")]
-    NetworkQuarantined { order_id: String, reason: String },
-    #[error("FAIL_CLOSED: protocol version mismatch: expected '{expected}', got '{actual}'")]
-    ProtocolVersionMismatch { expected: String, actual: String },
-    #[error("FAIL_CLOSED: cryptographic contract verification failed at {stage}: {reason}")]
-    ContractRejected { stage: &'static str, reason: String },
-    #[error("FAIL_CLOSED: upstream service unavailable at {stage}: {reason}")]
-    ServiceUnavailable { stage: &'static str, reason: String },
-    #[error("FAIL_CLOSED: k-of-n quorum not met at {stage} (required={required}, achieved={achieved}): {reason}")]
-    QuorumNotMet {
-        stage: &'static str,
-        required: usize,
-        achieved: usize,
-        reason: String,
-    },
-    #[error("FAIL_CLOSED: formal verification rejected proposal (code={code}, reason={reason})")]
-    FormalVerdictRejected { code: i32, reason: String },
-    #[error("FAIL_CLOSED: containment gate rejected work: {0}")]
-    ContainmentRejected(String),
-    #[error("FAIL_CLOSED: ACAL epistemic gate rejected authority issuance: {reason}")]
-    AcalEpistemicViolation { reason: String },
-    #[error("FAIL_CLOSED: emergent fleet invariant violated: {reason}")]
-    EmergentInvariantViolated { reason: String },
-    #[error("FAIL_CLOSED: evidence persistence failed: {0}")]
-    EvidenceCommitFailed(String),
-    #[error("FAIL_CLOSED: correlated audit sink failed: {0}")]
-    AuditSinkFailed(String),
-    #[error("FAIL_CLOSED: execution dispatch failed: {0}")]
-    ExecutionFailed(String),
-    #[error("FAIL_CLOSED: offline receipt verification failed: {0}")]
-    ReceiptVerificationFailed(String),
-    #[error("FAIL_CLOSED: Seam S7 authority publication failed: {reason}")]
-    SeamS7PublicationFailed { reason: String },
-    #[error("FAIL_CLOSED: Seam S7 cascade revocation failed: {reason}")]
-    SeamS7RevocationFailed { reason: String },
-    #[error("FAIL_CLOSED: fleet OOD demotion hook report failed: {reason}")]
-    FleetOodReportFailed { reason: String },
-}
-
 impl FederationError {
     #[must_use]
     pub fn error_code(&self) -> &'static str {
@@ -707,16 +589,6 @@ impl FederationError {
     }
 }
 
-/// Configuração do `OperationalEnvelope` publicado no contrato `SeamS7AuthorityVerifier.sol`
-/// após o commit formal L9.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeamS7EnvelopeConfig {
-    pub chain_id: u64,
-    pub max_latency_ms: u64,
-    pub hardware_profile_hash: [u8; 32],
-    pub token_ttl_secs: u64,
-}
-
 impl Default for SeamS7EnvelopeConfig {
     fn default() -> Self {
         Self {
@@ -726,18 +598,6 @@ impl Default for SeamS7EnvelopeConfig {
             token_ttl_secs: 300,
         }
     }
-}
-
-/// Configuração do publicador off-chain L9 -> Seam S7 (`SeamS7AuthorityVerifier.sol`)
-/// vinculada ao protocolo de refutação pré-registrado (`prereg_refutation_hash != [0u8; 32]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeamS7PublisherConfig {
-    pub rpc_url: String,
-    pub contract_address: String,
-    pub governance_from: String,
-    pub strict: bool,
-    pub envelope: SeamS7EnvelopeConfig,
-    pub prereg_refutation_hash: [u8; 32],
 }
 
 fn is_valid_non_zero_evm_address(addr: &str) -> bool {
@@ -942,42 +802,6 @@ impl SeamS7PublisherConfig {
     }
 }
 
-/// Registro em memória de um `AuthorityToken` L8/S7 publicado on-chain e elegível para
-/// revogação em cascata sob quarentena L10 ou revogação L9.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublishedSeamS7Authority {
-    pub token_id: String,
-    pub proposal_hash: [u8; 32],
-    pub model_id: [u8; 32],
-    pub message_hash: [u8; 32],
-    pub signer_key: [u8; 32],
-    pub commit_certificate_digest: [u8; 32],
-    pub expires_at: u64,
-    pub prereg_refutation_hash: [u8; 32],
-    pub envelope: OnChainOperationalEnvelope,
-    pub tx_hash: String,
-}
-
-/// Complete verified outcome of a 5-layer multi-hub federated execution.
-#[derive(Debug, Clone)]
-pub struct FederatedExecutionOutcome {
-    pub bundle: FederatedReceiptBundle,
-    pub verified: VerifiedFederatedReceipt,
-    pub authority_token: CoreAuthorityToken,
-    pub evidence_anchor_digest: Option<[u8; 32]>,
-    pub attestations: Vec<CrossValidationAttestation>,
-    pub latency_ms: u64,
-    pub audit_event: FederationAuditEvent,
-}
-
-/// Per-coordinator default effect profile submitted to [`EmergentEffectAggregator`].
-#[derive(Debug, Clone, Copy)]
-pub struct EffectProfile {
-    pub risk_cost_e6: u64,
-    pub resource_delta_e6: u64,
-    pub blast_radius_bps: u32,
-}
-
 impl Default for EffectProfile {
     fn default() -> Self {
         Self {
@@ -988,15 +812,9 @@ impl Default for EffectProfile {
     }
 }
 
-/// Limiar padrão de erro de calibração anti-mimetismo ACAL por instância (`150_000` = 15%).
-pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
-
-/// Limiar padrão de divergência de calibração anti-mimetismo entre instâncias da frota (`100_000` = 10%).
-pub const DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6: u64 = 100_000;
-
-/// Converte uma [`NetworkQuarantineOrder`] assinada para [`QuarantineOrderSnapshot`] serializável em WAL.
-#[must_use]
-pub fn quarantine_order_to_snapshot(order: &NetworkQuarantineOrder) -> QuarantineOrderSnapshot {
+pub(crate) fn quarantine_order_to_snapshot_impl(
+    order: &NetworkQuarantineOrder,
+) -> QuarantineOrderSnapshot {
     QuarantineOrderSnapshot {
         protocol_version: order.protocol_version.clone(),
         order_id: order.order_id.clone(),
@@ -1014,8 +832,7 @@ pub fn quarantine_order_to_snapshot(order: &NetworkQuarantineOrder) -> Quarantin
     }
 }
 
-/// Reconstrói uma [`NetworkQuarantineOrder`] assinada a partir de um [`QuarantineOrderSnapshot`] persistido.
-pub fn quarantine_order_from_snapshot(
+pub(crate) fn quarantine_order_from_snapshot_impl(
     snapshot: &QuarantineOrderSnapshot,
 ) -> Result<NetworkQuarantineOrder, QuarantineLedgerError> {
     let canonical_digest = hex::decode(&snapshot.canonical_digest_hex).map_err(|e| {
@@ -1044,10 +861,7 @@ pub fn quarantine_order_from_snapshot(
     })
 }
 
-/// Deriva o caminho determinístico do WAL durável de quarentena L10 a partir do
-/// `correlated_audit_path` configurado.
-#[must_use]
-pub fn derive_quarantine_ledger_path(audit_path: &Path) -> PathBuf {
+pub(crate) fn derive_quarantine_ledger_path_impl(audit_path: &Path) -> PathBuf {
     let mut os = audit_path.as_os_str().to_os_string();
     os.push(".quarantine.wal.ndjson");
     PathBuf::from(os)
@@ -1102,20 +916,9 @@ impl WalBatchReply {
     }
 }
 
-struct WalBatchRequest {
+pub(crate) struct WalBatchRequest {
     ops: Vec<QuarantineLedgerOp>,
     reply: WalBatchReply,
-}
-
-/// Implementação durável em disco/WAL (NDJSON append-only com `flush` + `sync_data` / `fsync`)
-/// da interface [`QuarantineLedgerStore`], com actor de escrita dedicado em thread bloqueante
-/// dono de um único descritor de arquivo aberto em modo append e canal limitado com backpressure.
-pub struct WalQuarantineLedgerStore {
-    path: PathBuf,
-    remove_on_drop: bool,
-    entries: Arc<RwLock<BTreeMap<String, QuarantineLedgerEntry>>>,
-    writer_tx: Option<tokio::sync::mpsc::Sender<WalBatchRequest>>,
-    writer_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WalQuarantineLedgerStore {
