@@ -22,9 +22,35 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedBaseManifest {
+    axioms_manifest_hash: String,
+    binary_hash: String,
+    compiler_version: String,
+    declared_scope: String,
+    proof_hash: String,
+    residual_risks: Vec<String>,
+    schema_version: String,
+    source_hash: String,
+}
+
+#[derive(Deserialize)]
 struct BundleLockFile {
     schema_version: String,
     cache_path: String,
+    bundle_sha256: String,
+    trusted_base_manifest: TrustedBaseManifest,
+}
+
+fn assert_valid_hex64_nonzero(value: &str, field: &str) {
+    assert!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && value.bytes().any(|b| b != b'0'),
+        "FAIL_CLOSED: {field} must be a non-zero 64-char lowercase hex SHA-256, got {value:?}"
+    );
 }
 
 fn load_bundle_member(member: &str) -> String {
@@ -36,7 +62,45 @@ fn load_bundle_member(member: &str) -> String {
     let lock_raw = std::fs::read_to_string(&lock_path).expect("read formal/bundle.lock.json");
     let lock: BundleLockFile =
         serde_json::from_str(&lock_raw).expect("valid formal/bundle.lock.json");
-    assert_eq!(lock.schema_version, "arkhe-formal-bundle-lock-v1");
+    assert_eq!(lock.schema_version, "arkhe-formal-bundle-lock-v2");
+    assert_eq!(
+        lock.trusted_base_manifest.schema_version,
+        "arkhe-trusted-base-manifest-v1"
+    );
+    assert_valid_hex64_nonzero(
+        &lock.trusted_base_manifest.source_hash,
+        "trusted_base_manifest.source_hash",
+    );
+    assert_valid_hex64_nonzero(
+        &lock.trusted_base_manifest.binary_hash,
+        "trusted_base_manifest.binary_hash",
+    );
+    assert_valid_hex64_nonzero(
+        &lock.trusted_base_manifest.proof_hash,
+        "trusted_base_manifest.proof_hash",
+    );
+    assert_valid_hex64_nonzero(
+        &lock.trusted_base_manifest.axioms_manifest_hash,
+        "trusted_base_manifest.axioms_manifest_hash",
+    );
+    assert_eq!(
+        lock.trusted_base_manifest.binary_hash, lock.bundle_sha256,
+        "FAIL_CLOSED: trusted_base_manifest.binary_hash must equal bundle_sha256"
+    );
+    assert!(!lock
+        .trusted_base_manifest
+        .compiler_version
+        .trim()
+        .is_empty());
+    assert!(!lock.trusted_base_manifest.declared_scope.trim().is_empty());
+    assert!(
+        !lock.trusted_base_manifest.residual_risks.is_empty()
+            && lock
+                .trusted_base_manifest
+                .residual_risks
+                .iter()
+                .all(|r| !r.trim().is_empty())
+    );
 
     let bundle_path = repo_root.join(&lock.cache_path);
     let output = Command::new("tar")
