@@ -4707,3 +4707,165 @@ async fn wrap_with_guard_and_evaluate_reject_transactions_exceeding_1232_bytes()
     assert_ne!(json_eval_oversized["verdict"], "ELEGÍVEL");
     assert_eq!(state.real_signatures_produced.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn swap_errors_return_rfc9457_and_openapi_declares_idempotency_key() {
+    // 0. OpenAPI 3.1 declara ProblemDetails (application/problem+json) e header Idempotency-Key.
+    let openapi_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("solana-swap-openapi.json");
+    let doc: Value = serde_json::from_slice(&std::fs::read(&openapi_path).unwrap()).unwrap();
+    assert!(
+        doc["components"]["schemas"]["ProblemDetails"].is_object(),
+        "solana-swap-openapi.json deve declarar components.schemas.ProblemDetails"
+    );
+    assert!(
+        doc["components"]["schemas"].get("HttpApiError").is_none(),
+        "schema legado HttpApiError deve ser removido de solana-swap-openapi.json"
+    );
+    for path in [
+        "/v1/solana/swap/shadow-quote-and-evaluate",
+        "/v1/solana/swap/receipts/{receipt_id}/reconcile-rpc",
+        "/v1/solana/swap/receipts/{receipt_id}/track-tx",
+    ] {
+        let has_idem = doc["paths"][path]["post"]["parameters"]
+            .as_array()
+            .is_some_and(|params| {
+                params.iter().any(|p| {
+                    p["in"] == "header"
+                        && p["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("Idempotency-Key"))
+                })
+            });
+        assert!(
+            has_idem,
+            "POST {path} deve declarar parâmetro de cabeçalho Idempotency-Key no OpenAPI"
+        );
+    }
+    assert_eq!(
+        doc["paths"]["/v1/solana/swap/health"]["get"]["responses"]["401"]["content"]
+            ["application/problem+json"]["schema"]["$ref"],
+        "#/components/schemas/ProblemDetails"
+    );
+
+    let sc = TestScenario::new();
+    let tmp = TestTempDir::new("rfc9457-contract");
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let state = open_gateway(&tmp.db_path(), sc.policy, BTreeMap::new(), clock);
+    let app = router(state);
+
+    let assert_problem =
+        |ct: Option<&str>, body: &Value, expected_status: StatusCode, code: &str| {
+            let ct = ct.expect("resposta de erro deve incluir Content-Type");
+            assert!(
+                ct.to_ascii_lowercase()
+                    .starts_with("application/problem+json"),
+                "esperado Content-Type application/problem+json, obtido: {ct}"
+            );
+            assert!(
+                body["type"].as_str().is_some_and(|s| !s.is_empty()),
+                "ProblemDetails.type ausente: {body}"
+            );
+            assert!(
+                body["title"].as_str().is_some_and(|s| !s.is_empty()),
+                "ProblemDetails.title ausente: {body}"
+            );
+            assert_eq!(
+                body["status"].as_u64(),
+                Some(expected_status.as_u16() as u64),
+                "ProblemDetails.status divergente: {body}"
+            );
+            assert!(
+                body["detail"].as_str().is_some_and(|s| !s.is_empty()),
+                "ProblemDetails.detail ausente: {body}"
+            );
+            assert_eq!(body["code"].as_str(), Some(code));
+        };
+
+    // 1. 401 Unauthorized -> application/problem+json com ProblemDetails
+    let resp_401 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/solana/swap/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+    let ct_401 = resp_401
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes_401 = to_bytes(resp_401.into_body(), 1024 * 1024).await.unwrap();
+    let body_401: Value = serde_json::from_slice(&bytes_401).unwrap();
+    assert_problem(
+        ct_401.as_deref(),
+        &body_401,
+        StatusCode::UNAUTHORIZED,
+        "AUTH_REQUIRED",
+    );
+
+    // 2. 404 Not Found (recibo inexistente) -> application/problem+json com ProblemDetails
+    let resp_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/solana/swap/receipts/missing-receipt-rfc9457/bundle")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_404.status(), StatusCode::NOT_FOUND);
+    let ct_404 = resp_404
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes_404 = to_bytes(resp_404.into_body(), 1024 * 1024).await.unwrap();
+    let body_404: Value = serde_json::from_slice(&bytes_404).unwrap();
+    assert_problem(
+        ct_404.as_deref(),
+        &body_404,
+        StatusCode::NOT_FOUND,
+        "SWAP_RECEIPT_NOT_FOUND",
+    );
+
+    // 3. 400 Bad Request (Idempotency-Key vazio) -> application/problem+json com ProblemDetails
+    let resp_400 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/solana/swap/receipts/any-receipt/reconcile-rpc")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", "   ")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "txSignature": "5".repeat(88) })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
+    let ct_400 = resp_400
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes_400 = to_bytes(resp_400.into_body(), 1024 * 1024).await.unwrap();
+    let body_400: Value = serde_json::from_slice(&bytes_400).unwrap();
+    assert_problem(
+        ct_400.as_deref(),
+        &body_400,
+        StatusCode::BAD_REQUEST,
+        "SWAP_INVALID_IDEMPOTENCY_KEY",
+    );
+}
