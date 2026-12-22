@@ -241,6 +241,8 @@ impl KmsSigningBackend for HttpKmsBackend {
 /// TTL máximo permitido (em segundos) para tokens efêmeros JIT emitidos pelo broker.
 pub const MAX_EPHEMERAL_TOKEN_TTL_SECS: u64 = 300;
 
+const EPHEMERAL_TOKEN_SIGNING_DOMAIN: &[u8] = b"AKG:BROKER:EPHEMERAL_TOKEN:v1\0";
+
 /// Escopo restritivo vinculado a um token efêmero JIT emitido para um workload de agente.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenScope {
@@ -250,6 +252,35 @@ pub struct TokenScope {
     pub tool_allowlist: Vec<String>,
     /// Escopo de ação autorizado para execução.
     pub action_scope: String,
+}
+
+impl TokenScope {
+    /// Valida as invariantes fail-closed do escopo antes de emitir ou aceitar um token.
+    pub fn validate(&self) -> Result<(), EphemeralTokenError> {
+        if self.workload_id.trim().is_empty() {
+            return Err(EphemeralTokenError::InvalidScope(
+                "workload_id não pode ser vazio".into(),
+            ));
+        }
+        if self.action_scope.trim().is_empty() {
+            return Err(EphemeralTokenError::InvalidScope(
+                "action_scope não pode ser vazio".into(),
+            ));
+        }
+        if self.tool_allowlist.is_empty() {
+            return Err(EphemeralTokenError::InvalidScope(
+                "tool_allowlist não pode ser vazia".into(),
+            ));
+        }
+        for tool in &self.tool_allowlist {
+            if tool.trim().is_empty() || tool.contains('*') {
+                return Err(EphemeralTokenError::InvalidScope(format!(
+                    "entrada inválida na tool_allowlist: '{tool}'"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Token efêmero JIT assinado via Ed25519/KMS com TTL <= 300s e nonce de uso único.
@@ -269,6 +300,17 @@ pub struct EphemeralAgentToken {
     pub broker_public_key_hex: String,
     /// Assinatura Ed25519 (64 bytes em hex) sobre os bytes canônicos do token.
     pub signature_hex: String,
+}
+
+impl EphemeralAgentToken {
+    /// Serialização canônica com separação de domínio usada para assinar e verificar o token.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut v = serde_json::to_value(self).expect("serializable ephemeral token");
+        v.as_object_mut().unwrap().remove("signature_hex");
+        let mut bytes = EPHEMERAL_TOKEN_SIGNING_DOMAIN.to_vec();
+        bytes.extend(serde_json::to_vec(&v).expect("canonical json"));
+        bytes
+    }
 }
 
 /// Erros fail-closed de emissão e verificação de tokens efêmeros JIT.
@@ -303,8 +345,6 @@ pub enum EphemeralTokenError {
     SigningFailed(String),
     #[error("FAIL_CLOSED: armazenamento anti-replay corrompido (mutex poisoned)")]
     NonceStorePoisoned,
-    #[error("FAIL_CLOSED: EphemeralTokenBroker ainda não implementado")]
-    NotImplemented,
 }
 
 /// Contrato de emissão e verificação de tokens efêmeros JIT com escopo e anti-replay.
@@ -331,9 +371,7 @@ pub trait EphemeralTokenBroker: Send + Sync {
 
 /// Broker de tokens efêmeros JIT respaldado por um [`BrokerReceiptSigner`] (KMS/HSM ou teste).
 pub struct KmsEphemeralTokenBroker {
-    #[allow(dead_code)]
     signer: Arc<dyn BrokerReceiptSigner>,
-    #[allow(dead_code)]
     consumed_nonces: Mutex<HashMap<String, i64>>,
 }
 
@@ -351,21 +389,153 @@ impl KmsEphemeralTokenBroker {
 impl EphemeralTokenBroker for KmsEphemeralTokenBroker {
     async fn issue_token(
         &self,
-        _scope: TokenScope,
-        _ttl_secs: u64,
-        _now_unix: i64,
+        scope: TokenScope,
+        ttl_secs: u64,
+        now_unix: i64,
     ) -> Result<EphemeralAgentToken, EphemeralTokenError> {
-        Err(EphemeralTokenError::NotImplemented)
+        scope.validate()?;
+        if ttl_secs == 0 || ttl_secs > MAX_EPHEMERAL_TOKEN_TTL_SECS {
+            return Err(EphemeralTokenError::InvalidTtl {
+                requested_secs: ttl_secs,
+                max_secs: MAX_EPHEMERAL_TOKEN_TTL_SECS,
+            });
+        }
+        let expires_at_unix = now_unix.checked_add(ttl_secs as i64).ok_or(
+            EphemeralTokenError::InvalidTimestamps {
+                issued_at_unix: now_unix,
+                expires_at_unix: i64::MAX,
+            },
+        )?;
+
+        let mut token = EphemeralAgentToken {
+            scope,
+            nonce: uuid::Uuid::new_v4().to_string(),
+            issued_at_unix: now_unix,
+            expires_at_unix,
+            key_id: self.signer.key_id().map(str::to_owned),
+            broker_public_key_hex: hex::encode(self.signer.public_key()),
+            signature_hex: String::new(),
+        };
+
+        let bytes = token.signing_bytes();
+        let sig = self
+            .signer
+            .sign(&bytes)
+            .await
+            .map_err(EphemeralTokenError::SigningFailed)?;
+        token.signature_hex = hex::encode(sig);
+        Ok(token)
     }
 
     async fn verify_and_consume(
         &self,
-        _token: &EphemeralAgentToken,
-        _expected_workload_id: &str,
-        _requested_tool: &str,
-        _requested_action_scope: &str,
-        _now_unix: i64,
+        token: &EphemeralAgentToken,
+        expected_workload_id: &str,
+        requested_tool: &str,
+        requested_action_scope: &str,
+        now_unix: i64,
     ) -> Result<(), EphemeralTokenError> {
-        Err(EphemeralTokenError::NotImplemented)
+        token.scope.validate()?;
+        if token.nonce.trim().is_empty() {
+            return Err(EphemeralTokenError::InvalidSignature(
+                "nonce vazio no token efêmero".into(),
+            ));
+        }
+
+        let ttl = token
+            .expires_at_unix
+            .checked_sub(token.issued_at_unix)
+            .ok_or(EphemeralTokenError::InvalidTimestamps {
+                issued_at_unix: token.issued_at_unix,
+                expires_at_unix: token.expires_at_unix,
+            })?;
+        if ttl <= 0 || ttl > MAX_EPHEMERAL_TOKEN_TTL_SECS as i64 {
+            return Err(EphemeralTokenError::InvalidTimestamps {
+                issued_at_unix: token.issued_at_unix,
+                expires_at_unix: token.expires_at_unix,
+            });
+        }
+
+        if token.key_id.as_deref() != self.signer.key_id() {
+            return Err(EphemeralTokenError::InvalidSignature(
+                "key_id divergente da chave KMS configurada".into(),
+            ));
+        }
+
+        let expected_pk = self.signer.public_key();
+        if token.broker_public_key_hex != hex::encode(expected_pk) {
+            return Err(EphemeralTokenError::InvalidSignature(
+                "chave pública divergente da chave KMS configurada".into(),
+            ));
+        }
+
+        let sig_vec = hex::decode(token.signature_hex.trim()).map_err(|e| {
+            EphemeralTokenError::InvalidSignature(format!("assinatura hex inválida: {e}"))
+        })?;
+        let sig_bytes: [u8; 64] = sig_vec.try_into().map_err(|_| {
+            EphemeralTokenError::InvalidSignature("assinatura Ed25519 deve ter 64 bytes".into())
+        })?;
+        let vk = VerifyingKey::from_bytes(&expected_pk).map_err(|_| {
+            EphemeralTokenError::InvalidSignature("chave pública Ed25519 inválida".into())
+        })?;
+        if vk.is_weak() {
+            return Err(EphemeralTokenError::InvalidSignature(
+                "chave pública Ed25519 fraca".into(),
+            ));
+        }
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(&token.signing_bytes(), &sig)
+            .map_err(|_| {
+                EphemeralTokenError::InvalidSignature("verificação Ed25519 estrita falhou".into())
+            })?;
+
+        if now_unix >= token.expires_at_unix {
+            return Err(EphemeralTokenError::Expired {
+                now_unix,
+                expires_at_unix: token.expires_at_unix,
+            });
+        }
+        if now_unix < token.issued_at_unix {
+            return Err(EphemeralTokenError::NotYetValid {
+                now_unix,
+                issued_at_unix: token.issued_at_unix,
+            });
+        }
+
+        if token.scope.workload_id != expected_workload_id {
+            return Err(EphemeralTokenError::WorkloadMismatch {
+                expected: expected_workload_id.to_owned(),
+                actual: token.scope.workload_id.clone(),
+            });
+        }
+        if token.scope.action_scope != requested_action_scope {
+            return Err(EphemeralTokenError::ActionOutOfScope {
+                expected: requested_action_scope.to_owned(),
+                actual: token.scope.action_scope.clone(),
+            });
+        }
+        if !token
+            .scope
+            .tool_allowlist
+            .iter()
+            .any(|t| t == requested_tool)
+        {
+            return Err(EphemeralTokenError::ToolOutOfScope {
+                tool: requested_tool.to_owned(),
+            });
+        }
+
+        let mut nonces = self
+            .consumed_nonces
+            .lock()
+            .map_err(|_| EphemeralTokenError::NonceStorePoisoned)?;
+        nonces.retain(|_, &mut exp| exp > now_unix);
+        if nonces.contains_key(&token.nonce) {
+            return Err(EphemeralTokenError::ReplayedNonce {
+                nonce: token.nonce.clone(),
+            });
+        }
+        nonces.insert(token.nonce.clone(), token.expires_at_unix);
+        Ok(())
     }
 }
