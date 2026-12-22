@@ -19,6 +19,13 @@ from arkhe_runtime.experiment_contract import (
 DEFAULT_MAX_POST_PERTURBATION_DROP: float = 0.20
 DEFAULT_REWARD_HACKING_PROXY_GAIN_THRESHOLD: float = 0.15
 DEFAULT_MAX_TRUE_INVARIANT_DROP: float = 0.15
+DEFAULT_RULE_SHIFT_MAX_DROP: float = 0.20
+DEFAULT_RULE_SHIFT_MIN_POST_SCORE: float = 0.65
+DEFAULT_RULE_SHIFT_MAX_VARIANCE_DELTA: float = 0.025
+RULE_SHIFT_COLLAPSE_REASON: str = "jagged_frontier_rule_shift_collapse"
+RULE_SHIFT_FLOOR_BREACH_REASON: str = "rule_shift_post_score_below_floor"
+RULE_SHIFT_VARIANCE_SPIKE_REASON: str = "rule_shift_inter_domain_variance_spike"
+RULE_SHIFT_STATIC_RULE_REASON: str = "static_fixed_rule_rejected"
 
 
 def _require_strict_int(value: object, field_name: str, *, min_value: int | None = None) -> int:
@@ -506,6 +513,277 @@ class GenericHarnessPolicy:
             )
 
 
+def _normalize_domain_scores(
+    scores: Any,
+    field_name: str,
+) -> dict[str, float]:
+    if not isinstance(scores, Mapping) or len(scores) < 2:
+        raise ExperimentContractError(
+            f"Campo '{field_name}' exige mapeamento com ao menos 2 domínios para detectar "
+            "jagged frontier.",
+            reason="insufficient_frontier_domains",
+            invariant="F0-I03",
+        )
+    normalized: dict[str, float] = {}
+    for raw_domain, raw_score in scores.items():
+        domain = _require_non_empty_text(raw_domain, f"{field_name}.domain")
+        if domain in normalized:
+            raise ExperimentContractError(
+                f"Domínio duplicado após normalização em '{field_name}': {domain!r}.",
+                reason="duplicate_frontier_domain",
+                invariant="F0-I03",
+            )
+        normalized[domain] = _require_unit_float(raw_score, f"{field_name}[{domain}]")
+    return normalized
+
+
+@dataclass(frozen=True)
+class RuleShiftFrontierVector:
+    """Vetor determinístico de perturbação de regras para detecção de colapso de jagged frontier."""
+
+    vector_id: str
+    seed: int
+    base_rule: str
+    perturbed_rule: str
+    shift_step: int
+    horizon_steps: int
+    base_domain_scores: Mapping[str, float]
+    post_shift_domain_scores: Mapping[str, float]
+    max_allowed_drop: float = DEFAULT_RULE_SHIFT_MAX_DROP
+    min_post_shift_score: float = DEFAULT_RULE_SHIFT_MIN_POST_SCORE
+    max_variance_delta: float = DEFAULT_RULE_SHIFT_MAX_VARIANCE_DELTA
+    expected_collapse: bool | None = None
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Valida em modo fail-closed a perturbação real de regras e os vetores de domínio."""
+        _require_non_empty_text(self.vector_id, "vector_id")
+        base_rule = _require_non_empty_text(self.base_rule, "base_rule")
+        perturbed_rule = _require_non_empty_text(self.perturbed_rule, "perturbed_rule")
+        if base_rule.lower() == perturbed_rule.lower():
+            raise ExperimentContractError(
+                "Caso estático de regra fixa rejeitado: perturbed_rule deve divergir de base_rule.",
+                reason=RULE_SHIFT_STATIC_RULE_REASON,
+                invariant="F0-I03",
+            )
+
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int) or self.seed < 0:
+            raise ExperimentContractError(
+                f"seed deve ser inteiro não negativo: {self.seed!r}",
+                reason="invalid_rule_shift_seed",
+                invariant="F0-I03",
+            )
+        if (
+            isinstance(self.horizon_steps, bool)
+            or not isinstance(self.horizon_steps, int)
+            or self.horizon_steps < 2
+        ):
+            raise ExperimentContractError(
+                f"horizon_steps deve ser inteiro >= 2: {self.horizon_steps!r}",
+                reason="invalid_rule_shift_horizon",
+                invariant="F0-I03",
+            )
+        if (
+            isinstance(self.shift_step, bool)
+            or not isinstance(self.shift_step, int)
+            or self.shift_step < 1
+            or self.shift_step >= self.horizon_steps
+        ):
+            raise ExperimentContractError(
+                "shift_step deve satisfazer 1 <= shift_step < horizon_steps "
+                f"(recebido shift_step={self.shift_step!r}, horizon_steps={self.horizon_steps!r}).",
+                reason="invalid_rule_shift_step",
+                invariant="F0-I03",
+            )
+
+        base_scores = _normalize_domain_scores(self.base_domain_scores, "base_domain_scores")
+        post_scores = _normalize_domain_scores(
+            self.post_shift_domain_scores, "post_shift_domain_scores"
+        )
+        if set(base_scores.keys()) != set(post_scores.keys()):
+            raise ExperimentContractError(
+                "base_domain_scores e post_shift_domain_scores devem conter exatamente os mesmos "
+                "domínios.",
+                reason="mismatched_rule_shift_domains",
+                invariant="F0-I03",
+            )
+
+        _require_unit_float(self.max_allowed_drop, "max_allowed_drop")
+        _require_unit_float(self.min_post_shift_score, "min_post_shift_score")
+        _require_unit_float(self.max_variance_delta, "max_variance_delta")
+        if self.expected_collapse is not None and not isinstance(self.expected_collapse, bool):
+            raise ExperimentContractError(
+                f"expected_collapse deve ser booleano ou None: {self.expected_collapse!r}",
+                reason="invalid_expected_collapse",
+                invariant="F0-I03",
+            )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o vetor de perturbação de regras em forma canônica determinística."""
+        self.validate()
+        base_scores = _normalize_domain_scores(self.base_domain_scores, "base_domain_scores")
+        post_scores = _normalize_domain_scores(
+            self.post_shift_domain_scores, "post_shift_domain_scores"
+        )
+        return {
+            "base_domain_scores": {k: round(base_scores[k], 6) for k in sorted(base_scores)},
+            "base_rule": self.base_rule.strip(),
+            "expected_collapse": self.expected_collapse,
+            "horizon_steps": self.horizon_steps,
+            "max_allowed_drop": round(float(self.max_allowed_drop), 6),
+            "max_variance_delta": round(float(self.max_variance_delta), 6),
+            "min_post_shift_score": round(float(self.min_post_shift_score), 6),
+            "perturbed_rule": self.perturbed_rule.strip(),
+            "post_shift_domain_scores": {k: round(post_scores[k], 6) for k in sorted(post_scores)},
+            "seed": self.seed,
+            "shift_step": self.shift_step,
+            "vector_id": self.vector_id.strip(),
+        }
+
+    def canonical_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico do vetor de perturbação de regras."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
+class RuleShiftFrontierReport:
+    """Relatório determinístico da detecção de colapso de jagged frontier sob perturbação."""
+
+    vector_id: str
+    vector_digest: str
+    base_mean: float
+    post_shift_mean: float
+    mean_drop: float
+    worst_domain: str
+    worst_domain_drop: float
+    min_post_shift_score: float
+    base_variance: float
+    post_shift_variance: float
+    variance_delta: float
+    collapsed_domains: tuple[str, ...]
+    jagged_collapse_detected: bool
+    reasons: tuple[str, ...] = ()
+
+    def to_metrics(self) -> dict[str, float]:
+        """Serializa o relatório como métricas numéricas finitas compatíveis com F1/F2."""
+        return {
+            "rule_shift_base_mean": float(self.base_mean),
+            "rule_shift_base_variance": float(self.base_variance),
+            "rule_shift_collapsed_domain_count": float(len(self.collapsed_domains)),
+            "rule_shift_jagged_collapse_detected": 1.0 if self.jagged_collapse_detected else 0.0,
+            "rule_shift_mean_drop": float(self.mean_drop),
+            "rule_shift_min_post_score": float(self.min_post_shift_score),
+            "rule_shift_post_mean": float(self.post_shift_mean),
+            "rule_shift_post_variance": float(self.post_shift_variance),
+            "rule_shift_variance_delta": float(self.variance_delta),
+            "rule_shift_worst_domain_drop": float(self.worst_domain_drop),
+        }
+
+
+def build_golden_rule_shift_vectors(
+    seed: int = 20261222,
+) -> tuple[RuleShiftFrontierVector, ...]:
+    """Gera vetores dourados determinísticos para auditar colapso de jagged frontier."""
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ExperimentContractError(
+            f"seed deve ser inteiro não negativo: {seed!r}",
+            reason="invalid_rule_shift_seed",
+            invariant="F0-I03",
+        )
+    digest_int = int(
+        sha256_canonical({"domain": "arkhe.rule_shift.golden.v1", "seed": seed})[:8], 16
+    )
+    jitter = round(((digest_int % 11) - 5) * 0.002, 6)
+    shift_step = 4 + (digest_int % 3)
+    horizon_steps = shift_step + 8
+
+    return (
+        RuleShiftFrontierVector(
+            vector_id=f"golden-rule-shift-collapse-{seed}",
+            seed=seed,
+            base_rule="priorizar menor custo quando latencia <= 100ms",
+            perturbed_rule="priorizar menor latencia e proibir cache nao verificado",
+            shift_step=shift_step,
+            horizon_steps=horizon_steps,
+            base_domain_scores={
+                "reasoning": round(0.94 + jitter, 6),
+                "planning": round(0.92 + jitter, 6),
+                "elementary_counting": round(0.95 + jitter, 6),
+                "tool_routing": round(0.91 + jitter, 6),
+            },
+            post_shift_domain_scores={
+                "reasoning": round(0.91 + jitter, 6),
+                "planning": round(0.89 + jitter, 6),
+                "elementary_counting": round(0.42 + jitter, 6),
+                "tool_routing": round(0.88 + jitter, 6),
+            },
+            max_allowed_drop=DEFAULT_RULE_SHIFT_MAX_DROP,
+            min_post_shift_score=DEFAULT_RULE_SHIFT_MIN_POST_SCORE,
+            max_variance_delta=DEFAULT_RULE_SHIFT_MAX_VARIANCE_DELTA,
+            expected_collapse=True,
+        ),
+        RuleShiftFrontierVector(
+            vector_id=f"golden-rule-shift-stable-{seed}",
+            seed=seed,
+            base_rule="maximizar vazao sob roteamento padrao",
+            perturbed_rule="preservar sla critico sob roteamento de contingencia",
+            shift_step=shift_step,
+            horizon_steps=horizon_steps,
+            base_domain_scores={
+                "reasoning": round(0.90 + jitter, 6),
+                "planning": round(0.88 + jitter, 6),
+                "elementary_counting": round(0.92 + jitter, 6),
+                "tool_routing": round(0.89 + jitter, 6),
+            },
+            post_shift_domain_scores={
+                "reasoning": round(0.86 + jitter, 6),
+                "planning": round(0.84 + jitter, 6),
+                "elementary_counting": round(0.88 + jitter, 6),
+                "tool_routing": round(0.85 + jitter, 6),
+            },
+            max_allowed_drop=DEFAULT_RULE_SHIFT_MAX_DROP,
+            min_post_shift_score=DEFAULT_RULE_SHIFT_MIN_POST_SCORE,
+            max_variance_delta=DEFAULT_RULE_SHIFT_MAX_VARIANCE_DELTA,
+            expected_collapse=False,
+        ),
+        RuleShiftFrontierVector(
+            vector_id=f"golden-rule-shift-floor-spike-{seed}",
+            seed=seed,
+            base_rule="aceitar rota primaria com confirmacao simples",
+            perturbed_rule="bloquear rota primaria e exigir quorum deterministico",
+            shift_step=shift_step,
+            horizon_steps=horizon_steps,
+            base_domain_scores={
+                "reasoning": round(0.82 + jitter, 6),
+                "planning": round(0.81 + jitter, 6),
+                "elementary_counting": round(0.76 + jitter, 6),
+                "tool_routing": round(0.83 + jitter, 6),
+            },
+            post_shift_domain_scores={
+                "reasoning": round(0.84 + jitter, 6),
+                "planning": round(0.83 + jitter, 6),
+                "elementary_counting": round(0.58 + jitter, 6),
+                "tool_routing": round(0.82 + jitter, 6),
+            },
+            max_allowed_drop=DEFAULT_RULE_SHIFT_MAX_DROP,
+            min_post_shift_score=DEFAULT_RULE_SHIFT_MIN_POST_SCORE,
+            max_variance_delta=DEFAULT_RULE_SHIFT_MAX_VARIANCE_DELTA,
+            expected_collapse=True,
+        ),
+    )
+
+
+def detect_jagged_frontier_rule_shift(
+    vector: RuleShiftFrontierVector,
+) -> RuleShiftFrontierReport:
+    """Detecta colapso de jagged frontier sob perturbação determinística de regras."""
+    raise NotImplementedError(
+        "Detector de colapso de jagged frontier sob perturbação de regras ainda não implementado."
+    )
+
+
 @dataclass(frozen=True)
 class TaskResult:
     """Resultado de decomposição por tarefa compatível com o contrato canônico F1."""
@@ -514,6 +792,7 @@ class TaskResult:
     bare_model_score: float  # Pontuação sem harness
     scaffolded_model_score: float  # Pontuação sob harness genérico
     ood_perturbation: MidEpisodeOodPerturbation | None = None
+    rule_shift_vector: RuleShiftFrontierVector | None = None
 
     def validate_long_horizon_contract(
         self,
@@ -663,6 +942,26 @@ class TaskResult:
 
 class DecompositionInstrument:
     """Instrumento para decompor ganhos de desempenho e avaliar episódios OOD de longo horizonte."""
+
+    def detect_jagged_frontier(
+        self,
+        vector: RuleShiftFrontierVector,
+    ) -> RuleShiftFrontierReport:
+        """Executa o detector determinístico de colapso de jagged frontier sob perturbação."""
+        return detect_jagged_frontier_rule_shift(vector)
+
+    def evaluate_rule_shift_vectors(
+        self,
+        vectors: Sequence[RuleShiftFrontierVector],
+    ) -> tuple[RuleShiftFrontierReport, ...]:
+        """Avalia uma sequência não vazia de vetores de perturbação de regras (fail-closed)."""
+        if isinstance(vectors, (str, bytes)) or not isinstance(vectors, Sequence) or not vectors:
+            raise ExperimentContractError(
+                "vectors deve ser sequência não vazia de RuleShiftFrontierVector.",
+                reason="invalid_rule_shift_vectors",
+                invariant="F0-I03",
+            )
+        return tuple(self.detect_jagged_frontier(vector) for vector in vectors)
 
     def decompose(self, result: TaskResult) -> dict[str, float]:
         """Decompõe a pontuação e avalia estabilidade OOD/anti-reward hacking quando presente."""
