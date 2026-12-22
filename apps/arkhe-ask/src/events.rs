@@ -137,7 +137,64 @@ pub async fn run_quarantine_purge_loop(
     config: QuarantinePurgeConfig,
     shutdown: arkhe_supervisor::ShutdownToken,
 ) {
-    let _ = (journal, config, shutdown);
+    let interval = config.interval();
+    tracing::info!(
+        worker = "kafka_quarantine_purger",
+        interval_secs = interval.as_secs(),
+        interval_ms = interval.as_millis() as u64,
+        "worker periódico de expurgo da quarentena Kafka iniciado"
+    );
+
+    while !shutdown.is_cancelled() {
+        let now_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+
+        let purge_res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            res = journal.purge_expired_quarantine(now_unix_secs) => res,
+        };
+
+        match purge_res {
+            Ok(purged_rows) => {
+                tracing::info!(
+                    worker = "kafka_quarantine_purger",
+                    purged_rows,
+                    now_unix_secs,
+                    "varredura de expurgo da quarentena Kafka concluída"
+                );
+                let remaining_res = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    res = journal.quarantine_row_count() => res,
+                };
+                if let Ok(remaining_rows) = remaining_res {
+                    crate::telemetry::record_kafka_quarantine_rows(remaining_rows);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    worker = "kafka_quarantine_purger",
+                    now_unix_secs,
+                    error = %err,
+                    "falha na varredura de expurgo da quarentena Kafka; nova tentativa no próximo intervalo"
+                );
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+
+    tracing::info!(
+        worker = "kafka_quarantine_purger",
+        "worker periódico de expurgo da quarentena Kafka encerrado com sucesso"
+    );
 }
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
