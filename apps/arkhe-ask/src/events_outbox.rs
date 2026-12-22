@@ -588,6 +588,15 @@ impl SplitPgPoolsConfig {
         cfg
     }
 
+    pub fn connect_options(
+        &self,
+        database_url: &str,
+    ) -> Result<sqlx::postgres::PgConnectOptions, String> {
+        database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .map_err(|e| format!("invalid Postgres database URL: {e}"))
+    }
+
     pub async fn connect(&self, database_url: &str) -> Result<SplitPgPools, String> {
         let http = sqlx::postgres::PgPoolOptions::new()
             .max_connections(self.http_max_connections)
