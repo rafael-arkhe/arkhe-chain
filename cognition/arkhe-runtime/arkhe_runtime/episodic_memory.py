@@ -15,6 +15,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -119,6 +120,74 @@ RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(RECEIPT_ANCHORED_EVENT_SIGNATURE.encode(
 
 class EpisodicMemoryVerificationError(ValueError):
     """Falha fechada quando logs `ReceiptAnchored` violam sequência, `parentHash` ou `mmrRoot`."""
+
+
+class PersistenceContinuityError(EpisodicMemoryVerificationError):
+    """Falha fechada para invariantes `SS-I9..SS-I16`, mitigações `TM-09..TM-15` e `OD-23`."""
+
+
+RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
+CrashSimulationStage = Literal[
+    "after_wal_before_anchor",
+    "torn_wal_frame",
+    "after_temp_before_rename",
+]
+
+
+@dataclass(frozen=True)
+class SnapshotAnchor:
+    """Âncora transacional atômica (`M3`–`M4`, `SS-I9..SS-I12`, `TM-09..TM-13`)."""
+
+    snapshot_id: str
+    session_id: str
+    anchor_seq: int
+    wal_seq: int
+    mmr_leaf_count: int
+    mmr_root: str
+    log_head_hash: str
+    state_root: str
+    policy_epoch: int
+    safety_plane_epoch: int
+    prev_anchor_hash: str
+    anchor_hash: str
+    created_at_unix: int
+
+
+@dataclass(frozen=True)
+class ContinuityReplayToken:
+    """Token autenticado e de uso único para continuidade entre sessões (`M5`, `SS-I13..SS-I15`)."""
+
+    token_id: str
+    source_session_id: str
+    target_session_id: str
+    anchor_seq: int
+    anchor_hash: str
+    mmr_root: str
+    state_root: str
+    policy_epoch: int
+    safety_plane_epoch: int
+    issued_at_unix: int
+    expires_at_unix: int
+    token_mac: str
+
+
+@dataclass(frozen=True)
+class LgpdTombstoneRecord:
+    """Registro append-only de tombstone LGPD (`OD-23`, `SS-I16`) sem mutação retroativa de MMR."""
+
+    tombstone_hash: str
+    target_record_hash: str
+    subject_id_hash: str
+    target_leaf_index: int
+    retraction_leaf_index: int
+    parent_hash: str
+    reason: str
+    timestamp_unix: int
+    retraction_payload_hex: str
+    mmr_root_before: str
+    mmr_root_after: str
+    key_shredded: bool
+    shredded_key_fingerprint: str
 
 
 CANONICAL_RECONCILIATION_PATH = "L4->RING6(R1-R7)"
@@ -1172,16 +1241,117 @@ class EpisodicMemoryAdapter:
 
 
 class EpisodicMemoryWormGraphAdapter:
-    """Adaptador de compatibilidade que expõe `EpisodicMemoryAdapter` como `WormGraphReceiptClient`."""
+    """Adaptador de compatibilidade que expõe `EpisodicMemoryAdapter` como `WormGraphReceiptClient`.
+
+    Também materializa os contratos `M3`–`M6` (`SS-I9..SS-I16`), mitigações `TM-09..TM-15`
+    e tombstones LGPD (`OD-23`) compatíveis com `evidence/arkhe-wormgraph` (`ADR-022`).
+    """
 
     def __init__(
         self,
         adapter: EpisodicMemoryAdapter,
         *,
         verify: bool = True,
+        storage_dir: str | Path | None = None,
+        session_id: str = "default-session",
+        replay_secret: bytes | None = None,
     ) -> None:
         self.adapter = adapter
         self.verify = bool(verify)
+        self.storage_dir = Path(storage_dir) if storage_dir is not None else None
+        self.session_id = str(session_id)
+        self._replay_secret = replay_secret
+
+    @property
+    def tombstones(self) -> tuple[LgpdTombstoneRecord, ...]:
+        """Retorna a sequência imutável de tombstones LGPD anexados em modo append-only."""
+        raise NotImplementedError("SS-I16/OD-23: tombstones ainda não implementado")
+
+    def is_retracted(self, record_hash: str) -> bool:
+        """Indica se um `record_hash` possui `RetractionEvent`/tombstone LGPD anexado."""
+        raise NotImplementedError("SS-I16/OD-23: is_retracted ainda não implementado")
+
+    def leaf_hashes(self) -> tuple[str, ...]:
+        """Retorna todas as folhas MMR (recibos ancorados + retratações append-only) na ordem."""
+        raise NotImplementedError("SS-I9..SS-I16: leaf_hashes ainda não implementado")
+
+    def current_mmr_root(self) -> str:
+        """Calcula a raiz MMR determinística atual sobre recibos e folhas de retratação."""
+        raise NotImplementedError("SS-I9..SS-I16: current_mmr_root ainda não implementado")
+
+    def commit_atomic_snapshot(
+        self,
+        *,
+        session_id: str | None = None,
+        timestamp_unix: int | None = None,
+        simulate_crash_stage: CrashSimulationStage | None = None,
+    ) -> SnapshotAnchor:
+        """Persiste snapshot transacional atômico com WAL e linearização única (`SS-I9..SS-I12`)."""
+        raise NotImplementedError("M3-M4: commit_atomic_snapshot ainda não implementado")
+
+    def recover_from_crash(self) -> SnapshotAnchor | None:
+        """Executa recuperação determinística pós-crash e valida integridade do WAL/âncora."""
+        raise NotImplementedError("M3-M4: recover_from_crash ainda não implementado")
+
+    def issue_continuity_replay_token(
+        self,
+        *,
+        target_session_id: str,
+        now_unix: int,
+        ttl_secs: int = 300,
+    ) -> ContinuityReplayToken:
+        """Emite `ContinuityReplayToken` autenticado para continuidade entre sessões (`M5`)."""
+        raise NotImplementedError("M5: issue_continuity_replay_token ainda não implementado")
+
+    def resume_session_with_replay_token(
+        self,
+        token: ContinuityReplayToken,
+        *,
+        session_id: str,
+        now_unix: int,
+    ) -> SnapshotAnchor:
+        """Valida `ContinuityReplayToken` (single-use, TTL, MAC, epochs) e retoma sessão (`M5`)."""
+        raise NotImplementedError("M5: resume_session_with_replay_token ainda não implementado")
+
+    def store_subject_pii_payload(
+        self,
+        *,
+        receipt_hash: str,
+        subject_id: str,
+        pii_payload: Mapping[str, Any],
+        timestamp_unix: int,
+    ) -> str:
+        """Armazena payload PII cifrado com DEK por titular (AES-256-GCM) retornando `pii_commitment`."""
+        raise NotImplementedError("M6/OD-23: store_subject_pii_payload ainda não implementado")
+
+    def read_subject_pii_payload(
+        self,
+        *,
+        receipt_hash: str,
+        subject_id: str,
+    ) -> dict[str, Any]:
+        """Decifra payload PII do titular enquanto não houver tombstone/crypto-shredding (`OD-23`)."""
+        raise NotImplementedError("M6/OD-23: read_subject_pii_payload ainda não implementado")
+
+    def apply_lgpd_tombstone(
+        self,
+        *,
+        target_record_hash: str,
+        subject_id: str,
+        reason: str,
+        timestamp_unix: int,
+    ) -> LgpdTombstoneRecord:
+        """Executa crypto-shredding da DEK do titular e anexa `RetractionEvent` sem mutar MMR."""
+        raise NotImplementedError("M6/OD-23: apply_lgpd_tombstone ainda não implementado")
+
+    def verify_append_only_consistency(
+        self,
+        *,
+        previous_leaf_count: int,
+        previous_mmr_root: str,
+    ) -> bool:
+        """Verifica que o histórico atual estende o prefixo `M -> N` sem mutação retroativa."""
+        raise NotImplementedError("M6/OD-23: verify_append_only_consistency ainda não implementado")
 
     @staticmethod
     def to_anchored_episode(receipt: AnchoredReceipt) -> AnchoredEpisode:
