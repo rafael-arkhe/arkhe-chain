@@ -48,6 +48,45 @@ interface SolanaRawTxResponse {
   };
 }
 
+export interface SolanaRpcJsonError {
+  code?: number;
+  message?: string;
+}
+
+export interface SolanaRpcJsonEnvelope<T = unknown> {
+  result?: T;
+  error?: string | SolanaRpcJsonError;
+}
+
+export type SolanaProxyErrorCode = 'HTTP_ERROR' | 'NON_JSON_RESPONSE' | 'INVALID_JSON' | 'RPC_ERROR';
+
+export interface SolanaProxyErrorDetails {
+  code: SolanaProxyErrorCode;
+  status: number;
+  statusText: string;
+  contentType: string | null;
+  summary: string;
+}
+
+export class SolanaProxyError extends Error {
+  readonly code: SolanaProxyErrorCode;
+  readonly status: number;
+  readonly statusText: string;
+  readonly contentType: string | null;
+  readonly summary: string;
+
+  constructor(message: string, details: SolanaProxyErrorDetails) {
+    super(message);
+    this.name = 'SolanaProxyError';
+    this.code = details.code;
+    this.status = details.status;
+    this.statusText = details.statusText;
+    this.contentType = details.contentType;
+    this.summary = details.summary;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -151,8 +190,19 @@ export class SolanaWeb3Service {
     // Mutations use a single request: a lost response must never cause automatic resubmission.
     if (['sendTransaction', 'requestAirdrop'].includes(method)) {
       const response = await fetch('/api/solana-proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rpcUrl, body: payload }), signal: AbortSignal.timeout(15000) });
-      const json = await response.json();
-      if (!response.ok || json.error) throw new Error(json.error?.message || json.error || 'Falha na requisição Solana.');
+      const json = await this.parseRpcJsonResponse<T>(response);
+      if (json.error) {
+        const errorMessage = typeof json.error === 'string'
+          ? this.sanitizeErrorSummary(json.error)
+          : this.sanitizeErrorSummary(json.error.message || 'Falha na requisição Solana.');
+        throw new SolanaProxyError(errorMessage, {
+          code: 'RPC_ERROR',
+          status: response.status,
+          statusText: response.statusText,
+          contentType: response.headers?.get('content-type') ?? null,
+          summary: errorMessage
+        });
+      }
       return json.result as T;
     }
 
@@ -166,9 +216,12 @@ export class SolanaWeb3Service {
       });
 
       if (response.ok) {
-        const json = await response.json();
+        const json = await this.parseRpcJsonResponse<T>(response);
         if (json.error) {
-          throw new Error(json.error.message || `Erro RPC: ${JSON.stringify(json.error)}`);
+          const errorMessage = typeof json.error === 'string'
+            ? json.error
+            : json.error.message || `Erro RPC: ${JSON.stringify(json.error)}`;
+          throw new Error(errorMessage);
         }
         return json.result as T;
       }
@@ -187,16 +240,126 @@ export class SolanaWeb3Service {
       signal: AbortSignal.timeout(8000)
     });
 
-    if (!proxyResponse.ok) {
-      throw new Error(`Proxy Solana HTTP ${proxyResponse.status}: ${proxyResponse.statusText}`);
-    }
-
-    const proxyJson = await proxyResponse.json();
+    const proxyJson = await this.parseRpcJsonResponse<T>(proxyResponse);
     if (proxyJson.error) {
-      throw new Error(typeof proxyJson.error === 'string' ? proxyJson.error : proxyJson.error.message || 'Erro RPC Solana');
+      const errorMessage = typeof proxyJson.error === 'string'
+        ? this.sanitizeErrorSummary(proxyJson.error)
+        : this.sanitizeErrorSummary(proxyJson.error.message || 'Erro RPC Solana.');
+      throw new SolanaProxyError(errorMessage, {
+        code: 'RPC_ERROR',
+        status: proxyResponse.status,
+        statusText: proxyResponse.statusText,
+        contentType: proxyResponse.headers?.get('content-type') ?? null,
+        summary: errorMessage
+      });
     }
 
     return proxyJson.result as T;
+  }
+
+  private async parseRpcJsonResponse<T = unknown>(response: Response): Promise<SolanaRpcJsonEnvelope<T>> {
+    const rawText = await response.text();
+    const contentType = response.headers?.get('content-type') ?? null;
+    const normalizedContentType = contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
+    const isJsonContentType =
+      normalizedContentType === 'application/json' ||
+      normalizedContentType.endsWith('+json');
+    const trimmed = rawText.trim();
+    const looksLikeHtml =
+      normalizedContentType === 'text/html' ||
+      normalizedContentType === 'application/xhtml+xml' ||
+      /^<!doctype\s+html/i.test(trimmed) ||
+      /^<(?:html|head|body|title|h1|p|div|script|style)\b/i.test(trimmed);
+
+    const statusLabel = response.statusText ? ` ${response.statusText}` : '';
+
+    let parsed: unknown = null;
+    let parseFailed = false;
+    if (trimmed.length > 0 && !looksLikeHtml && (isJsonContentType || normalizedContentType === '')) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parseFailed = true;
+      }
+    }
+
+    const extractJsonErrorSummary = (value: unknown): string | null => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+      const err = (value as SolanaRpcJsonEnvelope<T>).error;
+      if (typeof err === 'string' && err.trim()) return this.sanitizeErrorSummary(err);
+      if (err && typeof err === 'object' && typeof err.message === 'string' && err.message.trim()) {
+        return this.sanitizeErrorSummary(err.message);
+      }
+      return null;
+    };
+
+    if (!response.ok) {
+      const jsonError = extractJsonErrorSummary(parsed);
+      const summary = jsonError ?? this.buildSafeNonJsonSummary(trimmed, normalizedContentType, looksLikeHtml);
+      const formattedSummary = summary.endsWith('.') ? summary : `${summary}.`;
+      throw new SolanaProxyError(
+        `Proxy Solana retornou HTTP ${response.status}${statusLabel}: ${formattedSummary}`,
+        {
+          code: 'HTTP_ERROR',
+          status: response.status,
+          statusText: response.statusText,
+          contentType,
+          summary
+        }
+      );
+    }
+
+    if (looksLikeHtml || (normalizedContentType !== '' && !isJsonContentType)) {
+      const summary = this.buildSafeNonJsonSummary(trimmed, normalizedContentType, looksLikeHtml);
+      const formattedSummary = summary.endsWith('.') ? summary : `${summary}.`;
+      throw new SolanaProxyError(
+        `Proxy Solana retornou HTTP ${response.status}${statusLabel} com resposta não-JSON: ${formattedSummary}`,
+        {
+          code: 'NON_JSON_RESPONSE',
+          status: response.status,
+          statusText: response.statusText,
+          contentType,
+          summary
+        }
+      );
+    }
+
+    if (parseFailed || trimmed.length === 0 || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const summary = trimmed.length === 0
+        ? 'corpo de resposta vazio'
+        : 'corpo JSON inválido ou malformado';
+      throw new SolanaProxyError(
+        `Proxy Solana retornou HTTP ${response.status}${statusLabel} com JSON inválido: ${summary}.`,
+        {
+          code: 'INVALID_JSON',
+          status: response.status,
+          statusText: response.statusText,
+          contentType,
+          summary
+        }
+      );
+    }
+
+    return parsed as SolanaRpcJsonEnvelope<T>;
+  }
+
+  private buildSafeNonJsonSummary(trimmedBody: string, normalizedContentType: string, looksLikeHtml: boolean): string {
+    if (looksLikeHtml) {
+      return 'resposta HTML inesperada do gateway';
+    }
+    if (!trimmedBody) {
+      return 'corpo de resposta vazio';
+    }
+    if (normalizedContentType && normalizedContentType !== 'application/json') {
+      return `conteúdo não-JSON (${normalizedContentType})`;
+    }
+    return 'resposta não-JSON do proxy';
+  }
+
+  private sanitizeErrorSummary(raw: string): string {
+    const cleaned = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!cleaned) return 'erro interno do proxy';
+    return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
   }
 
   // --- Wallet Management ---

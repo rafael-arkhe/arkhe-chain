@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -262,4 +263,162 @@ class AsyncJobQueueProtocol(Protocol):
 
     async def ping(self) -> dict[str, Any]:
         """Retorna metadados de prontidão da fila sem expor credenciais."""
+        ...
+
+
+class VoiceEventType(str, Enum):
+    """Tipos de eventos bidirecionais do canal WebSocket de voz (`/v1/serving/voice/ws`)."""
+
+    AUDIO_CHUNK = "audio_chunk"
+    TRANSCRIPT_DELTA = "transcript_delta"
+    LLM_DELTA = "llm_delta"
+    TTS_AUDIO_CHUNK = "tts_audio_chunk"
+    BARGE_IN = "barge_in"
+    TURN_INTERRUPTED = "turn_interrupted"
+    TURN_COMPLETED = "turn_completed"
+    ERROR = "error"
+
+
+class VoiceLatencyBudget(BaseModel):
+    """Orçamento determinístico de latência e tamanho de frame do pipeline de voz."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_barge_in_cancel_ms: float = Field(default=150.0, gt=0.0, le=5000.0)
+    max_audio_frame_bytes: int = Field(default=65_536, ge=256, le=4_194_304)
+    stt_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    tts_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    max_turn_audio_bytes: int = Field(default=10_485_760, ge=1024, le=52_428_800)
+
+
+class VoiceSessionConfig(BaseModel):
+    """Configuração inicial da sessão WebSocket bidirecional de voz."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str = Field(min_length=1, max_length=128)
+    model: str = Field(min_length=1, max_length=256)
+    backend: ServingBackend = Field(default=ServingBackend.VLLM)
+    mime_type: str = Field(default="audio/pcm;rate=16000", min_length=3, max_length=128)
+    sample_rate_hz: int = Field(default=16000, ge=8000, le=48000)
+    language: str = Field(default="pt-BR", min_length=2, max_length=16)
+    voice: str = Field(default="pt_BR-faber-medium", min_length=1, max_length=128)
+    system_prompt: str | None = Field(default=None)
+    max_tokens: int = Field(default=512, ge=1, le=32_768)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    latency_budget: VoiceLatencyBudget = Field(default_factory=VoiceLatencyBudget)
+
+    @model_validator(mode="after")
+    def _validate_audio_mime_type(self) -> VoiceSessionConfig:
+        if not self.mime_type.strip().lower().startswith("audio/"):
+            raise ValueError(
+                f"FAIL_CLOSED: mime_type de voz deve iniciar com 'audio/', recebido: {self.mime_type!r}"
+            )
+        return self
+
+
+class VoiceClientFrame(BaseModel):
+    """Frame enviado pelo cliente no canal WebSocket `/v1/serving/voice/ws`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event: Literal[VoiceEventType.AUDIO_CHUNK, VoiceEventType.BARGE_IN]
+    turn_id: str | None = Field(default=None, max_length=128)
+    audio_b64: str | None = Field(default=None)
+    mime_type: str | None = Field(default=None, max_length=128)
+    vad_speech: bool = Field(default=False)
+    end_of_turn: bool = Field(default=False)
+    reason: str | None = Field(default=None, max_length=256)
+
+    @model_validator(mode="after")
+    def _validate_client_frame(self) -> VoiceClientFrame:
+        if (
+            self.event is VoiceEventType.AUDIO_CHUNK
+            and self.audio_b64 is None
+            and not self.end_of_turn
+        ):
+            raise ValueError(
+                "Frame 'audio_chunk' exige 'audio_b64' preenchido ou 'end_of_turn=true'."
+            )
+        if self.mime_type is not None and not self.mime_type.strip().lower().startswith("audio/"):
+            raise ValueError(
+                f"FAIL_CLOSED: mime_type de voz deve iniciar com 'audio/', recebido: {self.mime_type!r}"
+            )
+        return self
+
+
+class VoiceStreamEvent(BaseModel):
+    """Evento JSON emitido pelo gateway no canal WebSocket `/v1/serving/voice/ws`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event: VoiceEventType
+    sequence: int = Field(ge=0)
+    turn_id: str | None = None
+    delta: str | None = None
+    is_final: bool | None = None
+    audio_b64: str | None = None
+    mime_type: str | None = None
+    chunk_index: int | None = Field(default=None, ge=0)
+    audio_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    transcript: str | None = None
+    answer: str | None = None
+    cancel_latency_ms: float | None = Field(default=None, ge=0.0)
+    dropped_chunks: int | None = Field(default=None, ge=0)
+    reason: str | None = None
+    error_code: str | None = None
+    detail: str | None = None
+    http_status: int | None = Field(default=None, ge=200, le=599)
+    fail_closed: bool = Field(default=True)
+
+
+class TranscriptChunk(BaseModel):
+    """Delta incremental emitido por um adaptador STT em streaming."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    is_final: bool = False
+
+
+class TtsAudioChunk(BaseModel):
+    """Chunk incremental de áudio sintetizado por um adaptador TTS."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    audio_bytes: bytes
+    mime_type: str = Field(default="audio/pcm;rate=16000", min_length=3, max_length=128)
+    chunk_index: int = Field(default=0, ge=0)
+    is_final: bool = False
+
+
+@runtime_checkable
+class StreamingSttAdapter(Protocol):
+    """Contrato assíncrono para adaptadores STT em streaming (ex.: Whisper)."""
+
+    def stream_transcribe(
+        self,
+        audio_chunks: AsyncIterator[bytes],
+        *,
+        mime_type: str,
+        language: str,
+        sample_rate_hz: int,
+    ) -> AsyncIterator[TranscriptChunk]:
+        """Transcreve frames de áudio incrementalmente em deltas de transcrição."""
+        ...
+
+
+@runtime_checkable
+class StreamingTtsAdapter(Protocol):
+    """Contrato assíncrono para adaptadores TTS chunked (ex.: Piper)."""
+
+    def stream_synthesize(
+        self,
+        text_deltas: AsyncIterator[str],
+        *,
+        voice: str,
+        language: str,
+    ) -> AsyncIterator[TtsAudioChunk]:
+        """Sintetiza deltas de texto do LLM em chunks incrementais de áudio."""
         ...

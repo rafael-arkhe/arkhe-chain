@@ -170,6 +170,12 @@ type EquipeConfirmAction =
       role: 'author' | 'reviewer';
     };
 
+/**
+ * Contrato do callback `onOpenChange` dos SlideOverDialogs de equipe:
+ * fechamentos (`open === false`) devem ser ignorados enquanto `busy === true`.
+ */
+type BusyGuardedDrawerOpenChange = (open: boolean) => void;
+
 function roleLabel(role: string): string {
   if (role === 'owner') return 'Governança';
   if (role === 'reviewer') return 'Revisão';
@@ -610,6 +616,27 @@ function EquipeContent() {
 
   const counts = membersQuery.data?.counts;
 
+  const handleBatchDrawerOpenChange: BusyGuardedDrawerOpenChange = open => {
+    if (open) {
+      setShowBatchForm(true);
+      return;
+    }
+    if (!open && !busy) {
+      setShowBatchForm(false);
+      setBatchDrawerError('');
+      setBatchDrawerSuccess('');
+      setBulkImportStatus('');
+    }
+  };
+
+  const handleMemberDrawerOpenChange: BusyGuardedDrawerOpenChange = open => {
+    if (!open && !busy) {
+      setSelectedMemberId(null);
+      setMemberDrawerError('');
+      setMemberDrawerSuccess('');
+    }
+  };
+
   return (
     <>
       <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO / ACESSO" title="Equipe & acesso">
@@ -648,14 +675,7 @@ function EquipeContent() {
       <SlideOverDialog
         id="equipe-batch-dialog"
         open={showBatchForm}
-        onOpenChange={open => {
-          setShowBatchForm(open);
-          if (!open) {
-            setBatchDrawerError('');
-            setBatchDrawerSuccess('');
-            setBulkImportStatus('');
-          }
-        }}
+        onOpenChange={handleBatchDrawerOpenChange}
         title="Convidar em lote"
         description="Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite concede governança."
         closeLabel="Fechar convite em lote"
@@ -1213,13 +1233,7 @@ function EquipeContent() {
           <SlideOverDialog
             id="equipe-member-dialog"
             open={Boolean(selectedMember)}
-            onOpenChange={open => {
-              if (!open) {
-                setSelectedMemberId(null);
-                setMemberDrawerError('');
-                setMemberDrawerSuccess('');
-              }
-            }}
+            onOpenChange={handleMemberDrawerOpenChange}
             title={selectedMember?.name ?? ''}
             headerExtra={
               selectedMember ? (

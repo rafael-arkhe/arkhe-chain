@@ -407,5 +407,140 @@ class TargetSandboxQualificationGateTests(unittest.TestCase):
         self.assertTrue(valid.qualification.enforce_fail_closed)
 
 
+class EphemeralCodeInterpreterSandboxTests(unittest.TestCase):
+    """Testes consumidores do executor REPL Python/SQL efêmero em `packaging/sandbox/`."""
+
+    @staticmethod
+    def _import_code_interpreter() -> Any:
+        sandbox_dir = str(ROOT / "packaging" / "sandbox")
+        if sandbox_dir not in sys.path:
+            sys.path.insert(0, sandbox_dir)
+        import code_interpreter  # type: ignore[import-not-found]
+
+        return code_interpreter
+
+    def test_reuses_export_sandbox_policy_and_fails_closed_in_production_without_landlock(
+        self,
+    ) -> None:
+        """Reaproveita `scripts/export_sandbox_policy.mjs` e falha fechado sem Landlock/Firecracker."""
+        ci = self._import_code_interpreter()
+        policy = ci.load_exported_sandbox_policy(repo_root=ROOT)
+        self.assertIn("--network=none", policy.arguments)
+        self.assertIn("--read-only", policy.arguments)
+        self.assertEqual(policy.seccomp_sha256, ci.PINNED_SECCOMP_PROFILE_SHA256)
+
+        interpreter = ci.LandlockCodeInterpreter(
+            exported_policy=policy,
+            capability_probe=lambda: ci.KernelSandboxCapabilities(
+                landlock_abi_version=None,
+                landlock_supported=False,
+                firecracker_available=False,
+                linux_namespaces_supported=True,
+            ),
+        )
+        prod_spec = ci.SandboxExecSpec(
+            code="print(40 + 2)",
+            language="python",
+            target_environment="production",
+        )
+        self.assertEqual(prod_spec.required_capability, ci.CODE_INTERPRETER_PYTHON_CAPABILITY)
+        with self.assertRaises(ci.SandboxUnavailableError):
+            interpreter.execute(prod_spec)
+
+        with self.assertRaises(ci.SandboxContractError):
+            ci.SandboxExecSpec(code="print(1)", allow_network=True)
+        with self.assertRaises(ci.SandboxContractError):
+            ci.SandboxExecSpec(code="print(1)", read_only_fs=False)
+
+    def test_code_interpreter_enforces_egress_fs_timeout_memory_and_sql(self) -> None:
+        """Valida execução Python/SQL, bloqueio de egress, escrita FS, timeout e RLIMIT_AS."""
+        ci = self._import_code_interpreter()
+        interpreter = ci.LandlockCodeInterpreter(repo_root=ROOT)
+
+        # 1. Python determinístico com recibo canônico.
+        py_spec = ci.SandboxExecSpec(
+            code="print(6 * 7)",
+            language="python",
+            target_environment="ci",
+        )
+        py_receipt = interpreter.execute(py_spec)
+        self.assertEqual(py_receipt.exit_code, 0, msg=py_receipt.stderr)
+        self.assertFalse(py_receipt.timed_out)
+        self.assertEqual(py_receipt.stdout.strip(), "42")
+        self.assertEqual(py_receipt.code_sha256, py_spec.code_sha256)
+        self.assertEqual(py_receipt.stdout_sha256, ci.sha256_text(py_receipt.stdout))
+        self.assertEqual(
+            py_receipt.policy_digest_sha256, interpreter.exported_policy.policy_digest_sha256
+        )
+
+        # 2. SQL efêmero in-memory determinístico.
+        sql_spec = ci.SandboxExecSpec(
+            code="SELECT nome, total FROM contas ORDER BY total DESC;",
+            language="sql",
+            sql_schema_statements=(
+                "CREATE TABLE contas (nome TEXT, total INTEGER);",
+                "INSERT INTO contas VALUES ('alpha', 10), ('beta', 25);",
+            ),
+            target_environment="ci",
+        )
+        sql_receipt = interpreter.execute(sql_spec)
+        self.assertEqual(sql_receipt.exit_code, 0, msg=sql_receipt.stderr)
+        self.assertEqual(
+            json.loads(sql_receipt.stdout),
+            {"columns": ["nome", "total"], "rows": [["beta", 25], ["alpha", 10]]},
+        )
+
+        # 3. Egress bloqueado por CLONE_NEWNET.
+        egress_spec = ci.SandboxExecSpec(
+            code=(
+                "import socket\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "s.settimeout(1.0)\n"
+                "s.connect(('1.1.1.1', 80))\n"
+            ),
+            language="python",
+            target_environment="ci",
+        )
+        egress_receipt = interpreter.execute(egress_spec)
+        self.assertNotEqual(egress_receipt.exit_code, 0)
+        self.assertIn("OSError", egress_receipt.stderr)
+
+        # 4. Escrita em filesystem (workspace e /tmp) bloqueada em modo read-only.
+        for path_expr in ("'escape.txt'", "'/tmp/arkhe_escape_test.txt'"):
+            fs_spec = ci.SandboxExecSpec(
+                code=f"open({path_expr}, 'w').write('forbidden')",
+                language="python",
+                target_environment="ci",
+            )
+            fs_receipt = interpreter.execute(fs_spec)
+            self.assertNotEqual(fs_receipt.exit_code, 0, msg=path_expr)
+            self.assertTrue(
+                "PermissionError" in fs_receipt.stderr or "OSError" in fs_receipt.stderr,
+                msg=fs_receipt.stderr,
+            )
+
+        # 5. Timeout rígido encerra loop infinito.
+        timeout_spec = ci.SandboxExecSpec(
+            code="import time\ntime.sleep(5)\n",
+            language="python",
+            timeout_seconds=0.4,
+            target_environment="ci",
+        )
+        timeout_receipt = interpreter.execute(timeout_spec)
+        self.assertTrue(timeout_receipt.timed_out)
+        self.assertNotEqual(timeout_receipt.exit_code, 0)
+
+        # 6. Limite de memória RLIMIT_AS bloqueia alocação excessiva.
+        mem_spec = ci.SandboxExecSpec(
+            code="buf = bytearray(256 * 1024 * 1024)\nprint(len(buf))\n",
+            language="python",
+            max_memory_bytes=128 * 1024 * 1024,
+            target_environment="ci",
+        )
+        mem_receipt = interpreter.execute(mem_spec)
+        self.assertNotEqual(mem_receipt.exit_code, 0)
+        self.assertIn("MemoryError", mem_receipt.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

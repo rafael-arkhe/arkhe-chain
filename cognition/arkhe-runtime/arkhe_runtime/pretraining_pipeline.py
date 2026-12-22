@@ -27,6 +27,12 @@ import numpy as np
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import ExperimentManifest
+from arkhe_runtime.finetuning_pipeline import (
+    DEFAULT_MIN_OOD_F6_SCORE,
+    FineTuningPipelineError,
+    FineTuningPromotionBundle,
+    verify_finetuning_promotion_bundle,
+)
 from arkhe_runtime.independent_assurance import (
     PretrainingPromotionBundle,
     PretrainingPromotionError,
@@ -980,11 +986,13 @@ class PretrainingModelRegistry:
         self,
         model_id: str,
         *,
-        promotion_bundle: PretrainingPromotionBundle,
+        promotion_bundle: PretrainingPromotionBundle | FineTuningPromotionBundle,
         actor_id: str,
         weights_bytes: bytes | None = None,
         expected_manifest: ModelArtifactManifest | None = None,
         f1_manifest: ExperimentManifest | None = None,
+        expected_dvc_manifest_sha256: str | None = None,
+        min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -1061,9 +1069,35 @@ class PretrainingModelRegistry:
                 reason=exc.reason,
             ) from exc
 
-        if not isinstance(promotion_bundle, PretrainingPromotionBundle):
+        effective_promotion_bundle: PretrainingPromotionBundle
+        if isinstance(promotion_bundle, FineTuningPromotionBundle):
+            try:
+                verify_finetuning_promotion_bundle(
+                    promotion_bundle,
+                    key_registry=self._key_registry,
+                    expected_weights_sha256=pin_record.weights_sha256,
+                    expected_f1_dataset_blake3=pinned_manifest.dataset_manifest_blake3,
+                    expected_dvc_manifest_sha256=expected_dvc_manifest_sha256,
+                    min_ood_f6_score=min_ood_f6_score,
+                    require_signature=True,
+                )
+                effective_promotion_bundle = promotion_bundle.to_pretraining_promotion_bundle(
+                    shard_report_digest=pinned_manifest.shard_report_digest,
+                    mup_evidence_digest=pinned_manifest.mup_coordinate_digest,
+                    tokenizer_digest=pinned_manifest.tokenizer_digest,
+                )
+            except FineTuningPipelineError as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09: promote de fine-tuning bloqueado — {exc}",
+                    reason=exc.reason,
+                    reasons=exc.reasons,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                ) from exc
+        elif isinstance(promotion_bundle, PretrainingPromotionBundle):
+            effective_promotion_bundle = promotion_bundle
+        else:
             raise ModelRegistryLifecycleError(
-                "INV-ARKHE-09: promote exige PretrainingPromotionBundle válido.",
+                "INV-ARKHE-09: promote exige PretrainingPromotionBundle ou FineTuningPromotionBundle válido.",
                 reason="missing_promotion_bundle",
             )
 
@@ -1090,8 +1124,10 @@ class PretrainingModelRegistry:
         pinned_tokenizer_digest = _normalize_digest_hex(pinned_manifest.tokenizer_digest)
         digest_mismatch_reasons: list[str] = []
 
-        if promotion_bundle.shard_report_digest is not None:
-            bundle_shard_digest = _normalize_digest_hex(promotion_bundle.shard_report_digest)
+        if effective_promotion_bundle.shard_report_digest is not None:
+            bundle_shard_digest = _normalize_digest_hex(
+                effective_promotion_bundle.shard_report_digest
+            )
             if (
                 pinned_shard_digest is None
                 or bundle_shard_digest is None
@@ -1099,8 +1135,10 @@ class PretrainingModelRegistry:
             ):
                 digest_mismatch_reasons.append(REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH)
 
-        if promotion_bundle.mup_evidence_digest is not None:
-            bundle_mup_digest = _normalize_digest_hex(promotion_bundle.mup_evidence_digest)
+        if effective_promotion_bundle.mup_evidence_digest is not None:
+            bundle_mup_digest = _normalize_digest_hex(
+                effective_promotion_bundle.mup_evidence_digest
+            )
             if (
                 pinned_mup_digest is None
                 or bundle_mup_digest is None
@@ -1108,7 +1146,7 @@ class PretrainingModelRegistry:
             ):
                 digest_mismatch_reasons.append(REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH)
 
-        bundle_tokenizer_digest = _normalize_digest_hex(promotion_bundle.tokenizer_digest)
+        bundle_tokenizer_digest = _normalize_digest_hex(effective_promotion_bundle.tokenizer_digest)
         if (
             pinned_tokenizer_digest is None
             or bundle_tokenizer_digest is None
@@ -1149,7 +1187,7 @@ class PretrainingModelRegistry:
 
         try:
             decision = self._promotion_gate.assert_eligible(
-                promotion_bundle,
+                effective_promotion_bundle,
                 expected_weights_sha256=pin_record.weights_sha256,
                 now=effective_now,
                 **extra_kwargs,

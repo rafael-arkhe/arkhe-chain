@@ -30,7 +30,19 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      ARKHE_HERMETIC_CACHE_ISOLATION: "1"
+      PIP_NO_CACHE_DIR: "1"
+      UV_NO_CACHE: "1"
+      SCCACHE_DISABLE: "1"
+      XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
     steps:
+      - name: Preparar ambiente hermético isolado
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/hermetic-cache" "${RUNNER_TEMP}/hermetic-bin" /tmp/solc
+          mkdir -p "${RUNNER_TEMP}/hermetic-cache" "${RUNNER_TEMP}/hermetic-bin"
+
       - name: Checkout do repositório alvo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,19 +106,30 @@ jobs:
           PY
           )
 
-          mkdir -p "$HOME/.local/bin"
+          mkdir -p "${RUNNER_TEMP}/hermetic-bin"
           curl --fail --location --silent --show-error --retry 3 \
             "https://binaries.soliditylang.org/linux-amd64/${SOLC_ARTIFACT}" \
-            -o /tmp/solc
-          echo "${SOLC_SHA256}  /tmp/solc" | sha256sum -c -
-          install -m 0755 /tmp/solc "$HOME/.local/bin/solc"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            -o "${RUNNER_TEMP}/hermetic-bin/solc.download"
+          echo "${SOLC_SHA256}  ${RUNNER_TEMP}/hermetic-bin/solc.download" | sha256sum -c -
+          install -m 0755 "${RUNNER_TEMP}/hermetic-bin/solc.download" "${RUNNER_TEMP}/hermetic-bin/solc"
+          rm -f "${RUNNER_TEMP}/hermetic-bin/solc.download"
+          echo "${RUNNER_TEMP}/hermetic-bin" >> "$GITHUB_PATH"
 
-      - name: Verificar registro arquitetural, Foundry, AST Solidity e integridade de pré-registro (fail-closed)
+      - name: Verificar registro arquitetural, Foundry, AST Solidity e integridade de pré-registro (fail-closed, offline)
         env:
           USE_LOCAL: ${{ steps.gov.outputs.use_local }}
           TARGET_REPO: ${{ inputs.repo || github.repository }}
           PREREG_BASE_REF: ${{ inputs.prereg_base_ref || github.event.pull_request.base.sha }}
+          ARKHE_HERMETIC_NO_NETWORK: "1"
+          CARGO_NET_OFFLINE: "true"
+          PIP_NO_INDEX: "1"
+          UV_OFFLINE: "1"
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          HTTP_PROXY: ""
+          HTTPS_PROXY: ""
+          ALL_PROXY: ""
+          NO_PROXY: "*"
         run: |
           set -euo pipefail
           if [[ "$USE_LOCAL" == "true" ]]; then
@@ -125,10 +148,27 @@ jobs:
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
             --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
-            --solc-bin "$HOME/.local/bin/solc" \
+            --solc-bin "${RUNNER_TEMP}/hermetic-bin/solc" \
             --require-solc \
             "${prereg_args[@]}"
 
-      - name: Verificar paridade do manifesto constitucional (18 invariantes)
+      - name: Verificar paridade do manifesto constitucional (18 invariantes, offline)
         if: steps.gov.outputs.use_local == 'true'
+        env:
+          ARKHE_HERMETIC_NO_NETWORK: "1"
+          CARGO_NET_OFFLINE: "true"
+          PIP_NO_INDEX: "1"
+          UV_OFFLINE: "1"
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          HTTP_PROXY: ""
+          HTTPS_PROXY: ""
+          ALL_PROXY: ""
+          NO_PROXY: "*"
         run: python3 scripts/sync_constitutional_invariants.py --check
+
+      - name: Limpeza hermética determinística de ambiente e caches efêmeros
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/hermetic-cache" "${RUNNER_TEMP}/hermetic-bin" .architecture-registry-guard /tmp/solc
