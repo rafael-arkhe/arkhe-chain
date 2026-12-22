@@ -22,25 +22,24 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_kernel::solana_swap_sqlite::{
-    AppendedReceipt, AuthConsumeStatus, IdempotentSettlementOutcome, PendingReconciliationRow,
-    ReceiptSummaryRow, SigningBoundaryEventRow, SolanaSwapMmrSnapshot, SolanaSwapStoreStats,
-    SqliteSolanaSwapStore, StoredConfirmationRow, StoredReceiptRow, SwapSettlementPhase,
+    AuthConsumeStatus, IdempotentSettlementOutcome, PendingReconciliationRow, ReceiptSummaryRow,
+    SigningBoundaryEventRow, SolanaSwapMmrSnapshot, SolanaSwapStoreStats, SqliteSolanaSwapStore,
+    StoredConfirmationRow, StoredReceiptRow, SwapSettlementPhase,
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::hash::blake3_256;
-use arkhe_verify_core::rbb::mmr::{self, Proof};
+use arkhe_verify_core::rbb::mmr;
 use arkhe_verify_core::rfc9421::{
     base64_decode_strict, sha256_hex, verify_0x_http_response, HttpRequestEvidence,
-    HttpResponseEvidence, Rfc9421VerificationResult, DEFAULT_0X_TAG, DEFAULT_MAX_AGE_SECONDS,
-    DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+    HttpResponseEvidence, DEFAULT_0X_TAG, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_FUTURE_SKEW_SECONDS,
 };
 use arkhe_verify_core::solana_swap::{
     base58_decode_32, compile_solana_message_v0, evaluate_message_v0, normalize_raw_0x_payload,
     reconcile_solana_confirmation, AddressLookupTableSnapshot, CompiledMessageV0Artifact,
-    EvaluationContext, OnChainConfirmationEvidence, OnChainReconciliationReport, Raw0xSwapPayload,
-    SolanaSwapEvaluation, SolanaSwapPolicy, RECON_CONFIRMED_WITHIN_POLICY,
-    RECON_INSUFFICIENT_CONFIRMATION, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
-    TX_PACKET_SIZE_EXCEEDED, VERDICT_BLOCKED, VERDICT_ELIGIBLE, VERDICT_INCONCLUSIVE,
+    EvaluationContext, OnChainConfirmationEvidence, Raw0xSwapPayload, SolanaSwapPolicy,
+    RECON_CONFIRMED_WITHIN_POLICY, RECON_INSUFFICIENT_CONFIRMATION, TOKEN_2022_PROGRAM_ID,
+    TOKEN_PROGRAM_ID, TX_PACKET_SIZE_EXCEEDED, VERDICT_BLOCKED, VERDICT_ELIGIBLE,
+    VERDICT_INCONCLUSIVE,
 };
 use arkhe_verify_core::swap_guard_program::{
     build_guard_bracket_instructions, is_trusted_spl_token_program, parse_spl_token_account_full,
@@ -53,343 +52,33 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_error::{resolve_locale, HttpApiError};
+use crate::solana_swap_store::{
+    SolanaSwapReaderPool, SolanaSwapWriterCmd, SolanaSwapWriterHandle, WriterDispatchError,
+    DEFAULT_READER_POOL_SIZE, DEFAULT_WRITER_QUEUE_CAPACITY,
+};
+pub use crate::solana_swap_types::{
+    ClockFn, CompileMessageRequest, DryRunSigningSink, EvaluateSwapRequest, EvaluateSwapResponse,
+    IsolatedSigningSink, ListBoundaryEventsQuery, ListReceiptsQuery, PublicKeysDocument,
+    ReconcileRpcRequest, ReconciliationTickSummary, ShadowQuoteAndEvaluateRequest,
+    SignedConfirmationReceipt, SignedSwapMmrCheckpoint, SignedSwapTestAuthorization,
+    SigningBoundaryRequest, SigningBoundaryResponse, SigningSinkInvocation, SigningSinkOutcome,
+    SolanaSwapConfirmationReceipt, SolanaSwapDecisionReceipt, SolanaSwapOfflineBundle,
+    SplTokenAccountSnapshot, SwapMmrCheckpointPayload, SwapTestAuthorizationPayload,
+    TrackTransactionRequest, VerifyBundleResponse, WrapWithGuardRequest, RUST_SWAP_AUTHORITY,
+    SWAP_AUTH_SCHEMA, SWAP_CHECKPOINT_SCHEMA, SWAP_CONFIRMATION_SCHEMA, SWAP_RECEIPT_SCHEMA,
+    SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT,
+};
+use crate::solana_swap_types::{
+    AUTH_DOMAIN, CHECKPOINT_DOMAIN, CONFIRMATION_DOMAIN, RECEIPT_DOMAIN,
+};
 use crate::solana_swap_upstream::{
     AltObserverSigner, SolanaRpcReadOnlyClient, ZeroXQuoteRequest, ZeroXSwapClient,
 };
 
-const AUTH_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-AUTH:v1\0";
-const RECEIPT_DOMAIN: &[u8] = b"ARKHE:ZEROX-DECISION-RECEIPT:v1\0";
-const CHECKPOINT_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CHECKPOINT:v1\0";
-const CONFIRMATION_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CONFIRMATION:v1\0";
 const MAX_CONCURRENT_SOLANA_RPC_REQUESTS: usize = 8;
-
-pub const SWAP_AUTH_SCHEMA: &str = "arkhe-solana-swap-auth/v1";
-pub const SWAP_RECEIPT_SCHEMA: &str = "arkhe-zerox-decision-receipt/v1";
-pub const SWAP_CHECKPOINT_SCHEMA: &str = "arkhe-solana-swap-checkpoint/v1";
-pub const SWAP_CONFIRMATION_SCHEMA: &str = "arkhe-solana-swap-confirmation/v1";
-pub const RUST_SWAP_AUTHORITY: &str = "arkhe-verify-core/solana_swap/v1";
-pub const SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT: &str = "SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT";
-
-pub type ClockFn = dyn Fn() -> i64 + Send + Sync;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SwapTestAuthorizationPayload {
-    pub schema: String,
-    pub mode: String,
-    pub authority: String,
-    pub auth_id: String,
-    pub network: String,
-    pub verdict: String,
-    pub policy_digest: String,
-    pub request_body_sha256: String,
-    pub response_body_sha256: String,
-    pub compiled_message_sha256: String,
-    pub compiled_message_blake3: String,
-    pub issued_at: i64,
-    pub expires_at: i64,
-    pub kid: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SignedSwapTestAuthorization {
-    pub payload: SwapTestAuthorizationPayload,
-    pub signature_hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SwapMmrCheckpointPayload {
-    pub schema: String,
-    pub profile: String,
-    pub network: String,
-    pub leaf_count: u64,
-    pub root_hex: String,
-    pub issued_at: i64,
-    pub kid: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SignedSwapMmrCheckpoint {
-    pub payload: SwapMmrCheckpointPayload,
-    pub signature_hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SolanaSwapDecisionReceipt {
-    pub schema: String,
-    pub receipt_id: String,
-    pub case_id: String,
-    pub provenance: String,
-    pub decision_authority: String,
-    pub clock_unix_seconds: i64,
-    pub policy_digest: String,
-    pub policy_verdict: String,
-    pub signing_boundary_outcome: String,
-    pub final_outcome: String,
-    pub reason_code: String,
-    pub reason_detail: String,
-    pub http_verification: Rfc9421VerificationResult,
-    pub evaluation: Option<SolanaSwapEvaluation>,
-    pub authorization: Option<SignedSwapTestAuthorization>,
-    pub receipt_kid: String,
-    pub real_signatures_produced: u64,
-    pub broadcast_calls: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SolanaSwapOfflineBundle {
-    pub schema: String,
-    pub receipt_id: String,
-    pub leaf_index: u64,
-    pub leaf_json_base64: String,
-    pub receipt: SolanaSwapDecisionReceipt,
-    pub receipt_signature_hex: String,
-    pub mmr_proof: Proof,
-    pub checkpoint: SignedSwapMmrCheckpoint,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct EvaluateSwapRequest {
-    pub case_id: String,
-    pub provenance: String,
-    pub request: HttpRequestEvidence,
-    pub response: HttpResponseEvidence,
-    /// Pre-compiled MessageV0 wire bytes (base64). Optional when `recentBlockhash` is provided,
-    /// in which case the backend compiles `MessageV0` natively in Rust.
-    #[serde(default)]
-    pub compiled_message_base64: Option<String>,
-    /// Solana recent blockhash (base58) used for pure-Rust `MessageV0` compilation when
-    /// `compiledMessageBase64` is omitted.
-    #[serde(default)]
-    pub recent_blockhash: Option<String>,
-    #[serde(default)]
-    pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CompileMessageRequest {
-    #[serde(default)]
-    pub payer: Option<String>,
-    pub recent_blockhash: String,
-    #[serde(default)]
-    pub response_body_base64: Option<String>,
-    #[serde(default)]
-    pub swap_instructions_payload: Option<Value>,
-    #[serde(default)]
-    pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SplTokenAccountSnapshot {
-    pub pubkey: String,
-    pub program_owner: String,
-    pub data_base64: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WrapWithGuardRequest {
-    pub guard_state_pda: String,
-    pub recent_blockhash: String,
-    #[serde(default)]
-    pub response_body_base64: Option<String>,
-    #[serde(default)]
-    pub swap_instructions_payload: Option<Value>,
-    #[serde(default)]
-    pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
-    #[serde(default)]
-    pub spl_token_accounts: Vec<SplTokenAccountSnapshot>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SolanaSwapConfirmationReceipt {
-    pub schema: String,
-    pub receipt_id: String,
-    pub auth_id: String,
-    pub policy_digest: String,
-    pub recorded_at: i64,
-    pub receipt_kid: String,
-    pub reconciliation: OnChainReconciliationReport,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SignedConfirmationReceipt {
-    pub receipt: SolanaSwapConfirmationReceipt,
-    pub receipt_json_base64: String,
-    pub signature_hex: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvaluateSwapResponse {
-    pub receipt_id: String,
-    pub provenance: String,
-    pub decision_authority: String,
-    pub policy_verdict: String,
-    pub final_outcome: String,
-    pub reason_code: String,
-    pub reason_detail: String,
-    pub http_signature_valid: bool,
-    pub authorization: Option<SignedSwapTestAuthorization>,
-    pub receipt: SolanaSwapDecisionReceipt,
-    pub receipt_signature_hex: String,
-    pub mmr_proof: Proof,
-    pub checkpoint: SignedSwapMmrCheckpoint,
-    pub test_signer_calls: u64,
-    pub real_signatures_produced: u64,
-    pub broadcast_calls: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SigningBoundaryRequest {
-    pub compiled_message_base64: String,
-    pub authorization: SignedSwapTestAuthorization,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicKeysDocument {
-    pub schema: String,
-    pub authority: String,
-    pub network: String,
-    pub policy_digest: String,
-    pub auth_key_id: String,
-    pub auth_public_key_hex: String,
-    pub receipt_key_id: String,
-    pub receipt_public_key_hex: String,
-    pub checkpoint_key_id: String,
-    pub checkpoint_public_key_hex: String,
-    pub trusted_0x_key_ids: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListReceiptsQuery {
-    pub limit: Option<u64>,
-    pub offset: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListBoundaryEventsQuery {
-    pub auth_id: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VerifyBundleResponse {
-    pub valid: bool,
-    pub error: Option<String>,
-    pub receipt_id: String,
-    pub policy_verdict: String,
-    pub provenance: String,
-}
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SigningBoundaryResponse {
-    pub accepted: bool,
-    pub signing_boundary_outcome: String,
-    pub reject_code: Option<String>,
-    pub reject_detail: Option<String>,
-    pub received_message_sha256: String,
-    pub received_message_blake3: String,
-    pub authorized_message_sha256: String,
-    pub exact_message_match: bool,
-    pub test_signer_calls: u64,
-    pub real_signatures_produced: u64,
-    pub broadcast_calls: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ShadowQuoteAndEvaluateRequest {
-    pub case_id: String,
-    pub amount_in: u64,
-    #[serde(default)]
-    pub token_in: Option<String>,
-    #[serde(default)]
-    pub token_out: Option<String>,
-    #[serde(default)]
-    pub taker: Option<String>,
-    #[serde(default)]
-    pub slippage_bps: Option<u32>,
-    #[serde(default)]
-    pub recent_blockhash: Option<String>,
-    #[serde(default)]
-    pub fetch_alts: Option<bool>,
-    #[serde(default)]
-    pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
-    #[serde(default)]
-    pub idempotency_key: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReconcileRpcRequest {
-    pub tx_signature: String,
-    #[serde(default)]
-    pub idempotency_key: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TrackTransactionRequest {
-    pub tx_signature: String,
-    #[serde(default)]
-    pub idempotency_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ReconciliationTickSummary {
-    pub checked: usize,
-    pub completed: usize,
-    pub deferred: usize,
-}
-
-/// Contract for an isolated downstream signing boundary (HSM / KMS / enclave).
-/// Implementations MUST independently verify `authorization` Ed25519 signature and
-/// `compiled_message_sha256` / `compiled_message_blake3` inside the enclave before signing.
-pub struct SigningSinkInvocation<'a> {
-    pub auth_id: &'a str,
-    pub compiled_message_bytes: &'a [u8],
-    pub compiled_message_sha256: &'a str,
-    pub compiled_message_blake3: &'a str,
-    pub authorization: &'a SignedSwapTestAuthorization,
-}
-
-#[derive(Debug, Clone)]
-pub struct SigningSinkOutcome {
-    pub mode_label: String,
-    pub real_signature_produced: bool,
-}
-
-pub trait IsolatedSigningSink: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn accept_authorized_message(
-        &self,
-        invocation: &SigningSinkInvocation<'_>,
-    ) -> Result<SigningSinkOutcome, String>;
-}
-
-/// Default fail-safe dry-run signing sink: NEVER signs a real Solana transaction and NEVER broadcasts.
-#[derive(Debug, Default)]
-pub struct DryRunSigningSink;
 
 impl IsolatedSigningSink for DryRunSigningSink {
     fn name(&self) -> &'static str {
@@ -414,84 +103,6 @@ impl IsolatedSigningSink for DryRunSigningSink {
     }
 }
 
-const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 256;
-const DEFAULT_READER_POOL_SIZE: usize = 8;
-
-enum SolanaSwapWriterCmd {
-    Consume0xResponseOnce {
-        response_sig_digest: String,
-        key_id: String,
-        created_at: i64,
-        consumed_at: i64,
-        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
-    },
-    RecordIssuedAuthorization {
-        auth_id: String,
-        message_sha256: String,
-        message_blake3: String,
-        expires_at: i64,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
-    },
-    AppendReceipt {
-        receipt_id: String,
-        leaf_json: Vec<u8>,
-        signature_hex: String,
-        verdict: String,
-        final_outcome: String,
-        reply: tokio::sync::oneshot::Sender<Result<AppendedReceipt, String>>,
-    },
-    ConsumeAuthorizationOnce {
-        auth_id: String,
-        received_sha256: String,
-        received_blake3: String,
-        now: i64,
-        reply: tokio::sync::oneshot::Sender<Result<AuthConsumeStatus, String>>,
-    },
-    RecordSigningBoundaryEvent {
-        auth_id: String,
-        accepted: bool,
-        reject_code: Option<String>,
-        received_sha256: String,
-        received_blake3: String,
-        recorded_at: i64,
-        reply: tokio::sync::oneshot::Sender<Result<u64, String>>,
-    },
-    RecordOnchainConfirmation {
-        receipt_id: String,
-        tx_signature: String,
-        slot: u64,
-        confirmation_status: String,
-        reconciliation_status: String,
-        report_json: Vec<u8>,
-        signature_hex: String,
-        recorded_at: i64,
-        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
-    },
-    UpsertIdempotentSettlement {
-        idempotency_key: String,
-        receipt_id: String,
-        tx_signature: String,
-        phase: SwapSettlementPhase,
-        now_unix_seconds: i64,
-        last_error: Option<String>,
-        reply: tokio::sync::oneshot::Sender<Result<IdempotentSettlementOutcome, String>>,
-    },
-    RecordReconciliationAttempt {
-        receipt_id: String,
-        phase: SwapSettlementPhase,
-        last_error: Option<String>,
-        now_unix_seconds: i64,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
-    },
-}
-
-#[derive(Debug)]
-enum WriterDispatchError {
-    Overloaded,
-    Closed,
-    Store(String),
-}
-
 impl std::fmt::Display for WriterDispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -500,10 +111,6 @@ impl std::fmt::Display for WriterDispatchError {
             Self::Store(msg) => write!(f, "store error: {msg}"),
         }
     }
-}
-
-struct SolanaSwapWriterHandle {
-    actor: crate::sqlite_actor::SqliteWriterActor<SolanaSwapWriterCmd>,
 }
 
 impl SolanaSwapWriterHandle {
@@ -687,10 +294,6 @@ impl SolanaSwapWriterHandle {
     async fn shutdown(&self) {
         self.actor.shutdown().await;
     }
-}
-
-struct SolanaSwapReaderPool {
-    pool: crate::sqlite_actor::SqliteReaderPool<SqliteSolanaSwapStore>,
 }
 
 impl SolanaSwapReaderPool {
@@ -4911,5 +4514,66 @@ mod tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solana_swap_gateway_public_contract_reexports_are_frozen() {
+        // Garante que as constantes de schema, sink dry-run, validação de política e
+        // verificadores Ed25519 permanecem re-exportados na superfície pública de solana_swap_gateway.
+        assert_eq!(SWAP_AUTH_SCHEMA, "arkhe-solana-swap-auth/v1");
+        assert_eq!(SWAP_RECEIPT_SCHEMA, "arkhe-zerox-decision-receipt/v1");
+        assert_eq!(SWAP_CHECKPOINT_SCHEMA, "arkhe-solana-swap-checkpoint/v1");
+        assert_eq!(
+            SWAP_CONFIRMATION_SCHEMA,
+            "arkhe-solana-swap-confirmation/v1"
+        );
+        assert_eq!(RUST_SWAP_AUTHORITY, "arkhe-verify-core/solana_swap/v1");
+        assert_eq!(
+            SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT,
+            "SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT"
+        );
+
+        let sink = DryRunSigningSink;
+        assert_eq!(sink.name(), "dry-run-sink");
+
+        let (policy, _, _, _, _, _, _) = build_policy();
+        let digest = validate_solana_swap_policy(&policy).expect("política válida deve aprovar");
+        assert_eq!(digest.len(), 64);
+
+        let signing_key = SigningKey::from_bytes(&[77; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let auth = SignedSwapTestAuthorization {
+            payload: SwapTestAuthorizationPayload {
+                schema: SWAP_AUTH_SCHEMA.to_string(),
+                mode: "DRY_RUN".to_string(),
+                authority: RUST_SWAP_AUTHORITY.to_string(),
+                auth_id: "auth-contract-1".to_string(),
+                network: policy.network.clone(),
+                verdict: VERDICT_ELIGIBLE.to_string(),
+                policy_digest: digest,
+                request_body_sha256: "00".repeat(32),
+                response_body_sha256: "11".repeat(32),
+                compiled_message_sha256: "22".repeat(32),
+                compiled_message_blake3: "33".repeat(32),
+                issued_at: FIXED_NOW,
+                expires_at: FIXED_NOW + 60,
+                kid: "auth-key-contract".to_string(),
+            },
+            signature_hex: "00".repeat(64),
+        };
+        let err = verify_signed_authorization(&auth, &verifying_key, FIXED_NOW)
+            .expect_err("assinatura forjada deve falhar fechado");
+        assert_eq!(err.0, "INVALID_AUTHORIZATION_SIGNATURE");
+
+        let _check_bundle_fn: fn(
+            &SolanaSwapOfflineBundle,
+            &VerifyingKey,
+            &VerifyingKey,
+            &VerifyingKey,
+        ) -> Result<(), String> = verify_solana_swap_receipt_bundle;
+        let _check_confirmation_fn: fn(
+            &SignedConfirmationReceipt,
+            &VerifyingKey,
+        ) -> Result<(), String> = verify_solana_swap_confirmation_receipt;
     }
 }
