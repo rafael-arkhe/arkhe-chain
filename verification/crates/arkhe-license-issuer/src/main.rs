@@ -159,6 +159,7 @@ pub fn issue(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ActivateRequest {
     key: String,
     instance_name: String,
@@ -316,7 +317,7 @@ async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> R
     }
 }
 
-pub fn router(cfg: Arc<Config>) -> Router {
+pub fn router(cfg: Arc<Config>) -> anyhow::Result<Router> {
     let app = Router::new()
         .route("/v1/activate", post(activate))
         .route("/healthz", get(healthz))
@@ -324,7 +325,10 @@ pub fn router(cfg: Arc<Config>) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state((cfg, reqwest::Client::new()));
-    arkhe_observability::instrument_router(app, "arkhe-license-issuer")
+    Ok(arkhe_observability::instrument_router(
+        app,
+        "arkhe-license-issuer",
+    ))
 }
 
 #[tokio::main]
@@ -379,7 +383,7 @@ async fn main() -> anyhow::Result<()> {
                 creem_base = %cfg.creem_base,
                 "arkhe-license-issuer listening"
             );
-            axum::serve(listener, arkhe_telemetry::instrument(router(cfg)))
+            axum::serve(listener, arkhe_telemetry::instrument(router(cfg)?))
                 .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
                 .await?;
             telemetry.shutdown().await;
@@ -479,7 +483,7 @@ mod tests {
         let pk = c.signing.verifying_key().to_bytes();
         let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer_addr = issuer.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(issuer, router(c)).await.unwrap() });
+        tokio::spawn(async move { axum::serve(issuer, router(c).unwrap()).await.unwrap() });
 
         let http = reqwest::Client::new();
         let call = |key: &'static str| {
@@ -501,7 +505,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(healthy_cfg)).await;
+            let _ = axum::serve(listener, router(healthy_cfg).unwrap()).await;
         });
 
         let http = reqwest::Client::new();
@@ -534,7 +538,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(degraded_cfg)).await;
+            let _ = axum::serve(listener, router(degraded_cfg).unwrap()).await;
         });
 
         let not_ready = http
