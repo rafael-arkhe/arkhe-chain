@@ -255,6 +255,16 @@ pub struct CognitiveAdvisoryClient {
     http: Option<reqwest::Client>,
 }
 
+fn build_sidecar_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    let connect_timeout = timeout.min(Duration::from_millis(DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS));
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+}
+
 impl CognitiveAdvisoryClient {
     /// Constrói um cliente de aconselhamento cognitivo retornando erro se o cliente HTTP endurecido falhar.
     pub fn try_new(config: CognitiveAdvisoryConfig) -> Result<Self, String> {
@@ -263,10 +273,7 @@ impl CognitiveAdvisoryClient {
         } else {
             config.timeout
         };
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .no_proxy()
-            .build()
+        let http = build_sidecar_http_client(timeout)
             .map_err(|e| format!("falha ao construir cliente HTTP do sidecar cognitivo: {e}"))?;
         Ok(Self {
             base_url: config
@@ -606,5 +613,142 @@ pub fn deterministic_fallback(
         source: AdvisorySource::DeterministicFallback {
             reason: reason.into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn nominal_telemetry() -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            cpu_usage: 35.0,
+            network_latency: 25.0,
+            active_connections: 120.0,
+            memory_usage: 42.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_302_redirect_without_following_or_leaking_hmac_header() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect target");
+        let target_addr = target_listener.local_addr().expect("target local_addr");
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "schema_version": ADVISORY_SCHEMA_VERSION,
+                    "mode": "read-only",
+                    "anchor": "NOMINAL_ACTIVE",
+                    "goal": "COMPETENCE",
+                    "action": "OPTIMIZE_CONGESTION",
+                    "saturation": 0.2,
+                    "horizon": 1,
+                    "ethics": {"verdict": "ALLOW", "penalty": 0.0, "reasons": []},
+                    "ranked_actions": []
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let sidecar_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirecting sidecar");
+        let sidecar_addr = sidecar_listener.local_addr().expect("sidecar local_addr");
+        let sidecar_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = sidecar_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let raw_req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    raw_req.contains(ADVISORY_HMAC_HEADER),
+                    "requisição inicial com goal override deve enviar {ADVISORY_HMAC_HEADER}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v2/advisory\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = CognitiveAdvisoryClient::try_new(CognitiveAdvisoryConfig {
+            base_url: Some(format!("http://{sidecar_addr}")),
+            timeout: Duration::from_secs(1),
+            hmac_secret: Some("super-secret-advisory-hmac-key".to_string()),
+        })
+        .expect("construir CognitiveAdvisoryClient");
+
+        let decision = client
+            .advise(&nominal_telemetry(), Some("COMPETENCE"))
+            .await;
+        assert_eq!(
+            decision.source,
+            AdvisorySource::DeterministicFallback {
+                reason: "sidecar_http_302".to_string()
+            },
+            "redirect 302 deve acionar fallback determinístico sem ser seguido"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "destino do redirect 302 não pode receber requisição nem cabeçalho HMAC"
+        );
+
+        sidecar_server.abort();
+        target_server.abort();
+    }
+
+    #[tokio::test]
+    async fn enforces_request_timeout_without_falling_back_to_unbounded_client() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling sidecar");
+        let addr = listener.local_addr().expect("local_addr");
+        let stall_server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let client = CognitiveAdvisoryClient::try_new(CognitiveAdvisoryConfig {
+            base_url: Some(format!("http://{addr}")),
+            timeout: Duration::from_millis(120),
+            hmac_secret: None,
+        })
+        .expect("construir CognitiveAdvisoryClient");
+
+        let decision = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.advise(&nominal_telemetry(), None),
+        )
+        .await
+        .expect("chamada ao sidecar deve expirar dentro do timeout configurado");
+
+        assert_eq!(
+            decision.source,
+            AdvisorySource::DeterministicFallback {
+                reason: "sidecar_timeout".to_string()
+            }
+        );
+
+        stall_server.abort();
     }
 }
