@@ -10,6 +10,8 @@ pub mod auth;
 pub mod custody;
 pub mod custody_client;
 pub mod events;
+pub mod events_outbox;
+pub mod events_saga;
 pub mod pipeline;
 pub mod providers;
 pub mod rls;
