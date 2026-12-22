@@ -7,6 +7,8 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import re
 import struct
 import zlib
 from collections.abc import AsyncIterator
@@ -88,13 +90,17 @@ def _ollama_ndjson_bytes(tokens: list[str]) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def test_sse_stream_proxies_vllm_and_enforces_citation_gate() -> None:
-    """Testa proxy SSE para vLLM + aplicação fail-closed do gate de citações `arkhe-ask`."""
-    captured_requests: list[tuple[str, dict[str, Any]]] = []
+def test_sse_stream_proxies_vllm_and_enforces_citation_gate(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Testa proxy SSE para vLLM + gate de citações + observabilidade (traceparent, JSON logs e /metrics)."""
+    captured_requests: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+    expected_traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    expected_tracestate = "arkhe=gateway"
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        captured_requests.append((str(request.url), body))
+        captured_requests.append((str(request.url), body, dict(request.headers)))
         if request.url.path == "/v1/chat/completions":
             if "unsupported" in body["messages"][0]["content"]:
                 return httpx.Response(
@@ -147,9 +153,13 @@ def test_sse_stream_proxies_vllm_and_enforces_citation_gate() -> None:
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
-            # 1) Caminho feliz: proxy SSE vLLM -> gate arkhe-ask aprova e emite citation_verified + done.
+            # 1) Caminho feliz: proxy SSE vLLM -> gate arkhe-ask aprova e propaga traceparent/tracestate.
             ok_resp = await client.post(
                 "/v1/serving/stream",
+                headers={
+                    "traceparent": expected_traceparent,
+                    "tracestate": expected_tracestate,
+                },
                 json={
                     "tenant_id": "tenant-br",
                     "model": "qwen2.5-7b-instruct",
@@ -161,6 +171,8 @@ def test_sse_stream_proxies_vllm_and_enforces_citation_gate() -> None:
             )
             assert ok_resp.status_code == 200
             assert ok_resp.headers["content-type"].startswith("text/event-stream")
+            assert ok_resp.headers.get("traceparent") == expected_traceparent
+            assert ok_resp.headers.get("tracestate") == expected_tracestate
             events = _parse_sse_events(ok_resp.text)
             token_events = [e for e in events if e["event"] == StreamEventType.TOKEN.value]
             assert [e["delta"] for e in token_events] == ["O protocolo ", "usa ", "ML-DSA-65."]
@@ -169,9 +181,10 @@ def test_sse_stream_proxies_vllm_and_enforces_citation_gate() -> None:
             assert events[-1]["event"] == StreamEventType.DONE.value
             assert events[-1]["answer"] == "O protocolo usa ML-DSA-65."
 
-            # 2) Caminho fail-closed (SSE live): gate rejeita e emite citation_rejected (422), sem done.
+            # 2) Caminho fail-closed (SSE live): traceparent inválido deve gerar novo W3C traceparent.
             rej_resp = await client.post(
                 "/v1/serving/stream",
+                headers={"traceparent": "malformed-trace"},
                 json={
                     "tenant_id": "tenant-br",
                     "model": "qwen2.5-7b-instruct",
@@ -181,6 +194,8 @@ def test_sse_stream_proxies_vllm_and_enforces_citation_gate() -> None:
                 },
             )
             assert rej_resp.status_code == 200
+            generated_tp = rej_resp.headers.get("traceparent", "")
+            assert re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}", generated_tp)
             rej_events = _parse_sse_events(rej_resp.text)
             assert rej_events[-1]["event"] == StreamEventType.CITATION_REJECTED.value
             assert rej_events[-1]["error_code"] == "unsupported_claim"
@@ -204,11 +219,54 @@ def test_sse_stream_proxies_vllm_and_enforces_citation_gate() -> None:
             assert buffered_rej.json()["error"] == "unsupported_claim"
             assert buffered_rej.json()["fail_closed"] is True
 
+            # 4) Endpoint /metrics Prometheus text exposition 0.0.4.
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            assert metrics_resp.headers["content-type"].startswith("text/plain; version=0.0.4")
+            metrics_body = metrics_resp.text
+            assert (
+                'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="200"} 2'
+                in metrics_body
+            )
+            assert (
+                'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="422"} 1'
+                in metrics_body
+            )
+            assert (
+                'arkhe_serving_request_duration_seconds_count{method="POST",route="/v1/serving/stream"} 3'
+                in metrics_body
+            )
+
         await mock_client.aclose()
 
-    asyncio.run(_run())
-    assert any("/v1/chat/completions" in url for url, _ in captured_requests)
-    assert any("/v1/ask" in url for url, _ in captured_requests)
+    with caplog.at_level(logging.INFO, logger="arkhe_serving_gateway"):
+        asyncio.run(_run())
+
+    vllm_calls = [
+        (url, headers) for url, _, headers in captured_requests if "/v1/chat/completions" in url
+    ]
+    ask_calls = [(url, headers) for url, _, headers in captured_requests if "/v1/ask" in url]
+    assert vllm_calls
+    assert ask_calls
+    assert vllm_calls[0][1].get("traceparent") == expected_traceparent
+    assert vllm_calls[0][1].get("tracestate") == expected_tracestate
+    assert ask_calls[0][1].get("traceparent") == expected_traceparent
+    assert ask_calls[0][1].get("tracestate") == expected_tracestate
+
+    json_logs = [json.loads(rec.getMessage()) for rec in caplog.records]
+    matched_http_logs = [
+        entry
+        for entry in json_logs
+        if entry.get("event") == "http_request"
+        and entry.get("traceparent") == expected_traceparent
+        and entry.get("route") == "/v1/serving/stream"
+    ]
+    assert len(matched_http_logs) == 1
+    assert matched_http_logs[0]["service"] == "arkhe-serving-gateway"
+    assert matched_http_logs[0]["trace_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert matched_http_logs[0]["status_code"] == 200
+    assert "timestamp" in matched_http_logs[0]
+    assert matched_http_logs[0]["level"] == "INFO"
 
 
 def test_sse_stream_proxies_ollama_and_verifies_via_arkhe_native() -> None:
@@ -293,9 +351,13 @@ def test_sse_stream_proxies_ollama_and_verifies_via_arkhe_native() -> None:
 
 
 def test_websocket_stream_proxies_tokens_and_enforces_citation_gate() -> None:
-    """Valida streaming WebSocket com aprovação verificada e recusa fail-closed."""
+    """Valida streaming WebSocket com aprovação verificada, recusa fail-closed e propagação traceparent."""
+    ws_traceparent = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"
+    ws_tracestate = "arkhe=ws"
+    captured_headers: list[dict[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        captured_headers.append(dict(request.headers))
         body = json.loads(request.content.decode("utf-8"))
         if "alucinacao" in body["messages"][0]["content"]:
             return httpx.Response(200, content=_vllm_sse_bytes(["Usa MD5."]))
@@ -312,7 +374,11 @@ def test_websocket_stream_proxies_tokens_and_enforces_citation_gate() -> None:
         verifier=ArkheNativeCitationVerifier(),
     )
 
-    ws_headers = {"Authorization": "Bearer segredo-ws"}
+    ws_headers = {
+        "Authorization": "Bearer segredo-ws",
+        "traceparent": ws_traceparent,
+        "tracestate": ws_tracestate,
+    }
     with TestClient(app) as client:
         with client.websocket_connect("/v1/serving/ws", headers=ws_headers) as ws:
             ws.send_json(
@@ -349,11 +415,19 @@ def test_websocket_stream_proxies_tokens_and_enforces_citation_gate() -> None:
             assert frames[1]["http_status"] == 422
             assert frames[1]["error_code"] == "unsupported_claim"
 
+    assert captured_headers
+    assert captured_headers[0].get("traceparent") == ws_traceparent
+    assert captured_headers[0].get("tracestate") == ws_tracestate
     asyncio.run(mock_client.aclose())
 
 
-def test_async_jobs_enqueue_poll_redis_celery_and_fail_closed_503() -> None:
-    """Valida fila assíncrona em memória, adaptador Redis/Celery e erro 503 fail-closed."""
+def test_async_jobs_enqueue_poll_redis_celery_and_fail_closed_503(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Valida fila assíncrona, propagação traceparent em Redis/Celery, logs JSON, /metrics e 503 fail-closed."""
+    job_traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+    job_tracestate = "arkhe=jobs"
+    redis_job_id: str | None = None
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
@@ -466,8 +540,13 @@ def test_async_jobs_enqueue_poll_redis_celery_and_fail_closed_503() -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=redis_app), base_url="http://gateway.test"
         ) as client:
+            nonlocal redis_job_id
             r = await client.post(
                 "/v1/serving/jobs",
+                headers={
+                    "traceparent": job_traceparent,
+                    "tracestate": job_tracestate,
+                },
                 json={
                     "request": {
                         "tenant_id": "tenant-r",
@@ -478,8 +557,31 @@ def test_async_jobs_enqueue_poll_redis_celery_and_fail_closed_503() -> None:
                 },
             )
             assert r.status_code == 202
+            assert r.headers.get("traceparent") == job_traceparent
+            assert r.headers.get("tracestate") == job_tracestate
+            redis_job_id = r.json()["job_id"]
             assert r.json()["celery_task_id"] == "celery-task-99"
             assert len(dispatched) == 1
+
+            # Verifica propagação W3C traceparent no envelope Redis (set + rpush) e nos kwargs/headers Celery.
+            stored_envelope = json.loads(fake_redis.store[f"arkhe:serving:job:{redis_job_id}"])
+            assert stored_envelope["traceparent"] == job_traceparent
+            assert stored_envelope["tracestate"] == job_tracestate
+            queue_envelope = json.loads(fake_redis.lists["arkhe.serving.inference"][0])
+            assert queue_envelope["job_id"] == redis_job_id
+            assert queue_envelope["traceparent"] == job_traceparent
+            assert dispatched[0][1]["kwargs"]["traceparent"] == job_traceparent
+            assert dispatched[0][1]["kwargs"]["tracestate"] == job_tracestate
+            assert dispatched[0][1]["headers"]["traceparent"] == job_traceparent
+            assert dispatched[0][1]["headers"]["tracestate"] == job_tracestate
+
+            # Confirma que GET /v1/serving/jobs/{job_id} lê o envelope Redis sem falhar na validação.
+            poll_redis = await client.get(
+                f"/v1/serving/jobs/{redis_job_id}",
+                headers={"X-Tenant-Id": "tenant-r"},
+            )
+            assert poll_redis.status_code == 200
+            assert poll_redis.json()["job_id"] == redis_job_id
 
             fake_redis.fail = True
             fail_resp = await client.post(
@@ -496,9 +598,37 @@ def test_async_jobs_enqueue_poll_redis_celery_and_fail_closed_503() -> None:
             assert fail_resp.status_code == 503
             assert fail_resp.json()["fail_closed"] is True
 
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            assert metrics_resp.headers["content-type"].startswith("text/plain; version=0.0.4")
+            metrics_body = metrics_resp.text
+            assert (
+                'arkhe_serving_queue_enqueued_total{queue_name="arkhe.serving.inference",backend="vllm"} 1'
+                in metrics_body
+            )
+            assert (
+                'arkhe_serving_upstream_errors_total{backend="redis",error_code="redis_enqueue_failed"} 1'
+                in metrics_body
+            )
+
         await mock_client.aclose()
 
-    asyncio.run(_run())
+    with caplog.at_level(logging.INFO, logger="arkhe_serving_gateway"):
+        asyncio.run(_run())
+
+    assert redis_job_id is not None
+    json_logs = [json.loads(rec.getMessage()) for rec in caplog.records]
+    enqueued_logs = [
+        entry
+        for entry in json_logs
+        if entry.get("event") == "job_enqueued" and entry.get("job_id") == redis_job_id
+    ]
+    assert len(enqueued_logs) == 1
+    assert enqueued_logs[0]["service"] == "arkhe-serving-gateway"
+    assert enqueued_logs[0]["traceparent"] == job_traceparent
+    assert enqueued_logs[0]["trace_id"] == "11111111111111111111111111111111"
+    assert enqueued_logs[0]["route"] == "/v1/serving/jobs"
+    assert enqueued_logs[0]["status_code"] == 202
 
 
 def test_gateway_auth_rate_limit_and_upstream_503_fail_closed() -> None:

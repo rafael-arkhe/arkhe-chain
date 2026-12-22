@@ -76,6 +76,18 @@ from .contracts import (
     VoiceStreamEvent,
     validate_upstream_url,
 )
+from .observability import (
+    PROMETHEUS_CONTENT_TYPE,
+    ServingMetricsRegistry,
+    extract_or_create_traceparent,
+    get_current_traceparent,
+    get_current_tracestate,
+    inject_current_traceparent_headers,
+    inject_traceparent_headers,
+    log_event,
+    reset_trace_context,
+    set_trace_context,
+)
 
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
 _VISION_EXTRACT_DOMAIN_V1 = b"AKG:VISION:EXTRACT:v1\0"
@@ -943,7 +955,7 @@ class ArkheAskCitationVerifier:
             "evidence": [chunk.model_dump(exclude_none=True) for chunk in evidence],
             "claims": [claim.model_dump() for claim in claims],
         }
-        headers = {"X-Tenant-Id": tenant_id}
+        headers = inject_current_traceparent_headers({"X-Tenant-Id": tenant_id})
 
         close_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self._timeout_seconds)
@@ -1198,9 +1210,16 @@ class UpstreamInferenceProxy:
                     },
                 }
 
+            upstream_headers = inject_current_traceparent_headers({})
             try:
                 response = await stack.enter_async_context(
-                    client.stream("POST", url, json=payload, timeout=request.timeout_seconds)
+                    client.stream(
+                        "POST",
+                        url,
+                        json=payload,
+                        headers=upstream_headers or None,
+                        timeout=request.timeout_seconds,
+                    )
                 )
             except (httpx.HTTPError, TimeoutError) as exc:
                 raise UpstreamServingError(
@@ -1326,8 +1345,14 @@ class UpstreamInferenceProxy:
                     },
                 }
 
+            upstream_headers = inject_current_traceparent_headers({})
             try:
-                response = await client.post(url, json=payload, timeout=request.timeout_seconds)
+                response = await client.post(
+                    url,
+                    json=payload,
+                    headers=upstream_headers or None,
+                    timeout=request.timeout_seconds,
+                )
             except (httpx.HTTPError, TimeoutError) as exc:
                 raise UpstreamServingError(
                     f"{request.backend.value}_vision_unavailable",
@@ -1533,10 +1558,23 @@ class RedisJobQueue:
         self._redis_client = redis_asyncio.from_url(self._redis_url, decode_responses=True)
         return self._redis_client
 
+    @staticmethod
+    def _serialize_redis_record(record: AsyncJobRecord) -> str:
+        payload = record.model_dump(mode="json")
+        traceparent = get_current_traceparent()
+        if traceparent is not None:
+            payload["traceparent"] = traceparent
+            tracestate = get_current_tracestate()
+            if tracestate is not None:
+                payload["tracestate"] = tracestate
+        return json.dumps(payload, ensure_ascii=False)
+
     async def enqueue(self, job_request: AsyncInferenceJobRequest) -> AsyncJobRecord:
         client = self._get_redis()
         job_id = f"job-{uuid.uuid4().hex[:16]}"
         celery_task_id: str | None = None
+        traceparent = get_current_traceparent()
+        tracestate = get_current_tracestate()
         record = AsyncJobRecord(
             job_id=job_id,
             queue_name=job_request.queue_name,
@@ -1545,20 +1583,36 @@ class RedisJobQueue:
             model=job_request.request.model,
             tenant_id=job_request.request.tenant_id,
         )
+        queue_envelope: dict[str, Any] = {"job_id": job_id}
+        if traceparent is not None:
+            queue_envelope["traceparent"] = traceparent
+            if tracestate is not None:
+                queue_envelope["tracestate"] = tracestate
         try:
             await client.set(
                 f"{self._key_prefix}{job_id}",
-                record.model_dump_json(),
+                self._serialize_redis_record(record),
                 ex=self._ttl_seconds,
             )
-            await client.rpush(job_request.queue_name, job_id)
+            await client.rpush(
+                job_request.queue_name,
+                json.dumps(queue_envelope, ensure_ascii=False),
+            )
             if self._celery_dispatcher is not None:
+                celery_kwargs: dict[str, Any] = {
+                    "job_id": job_id,
+                    "payload": job_request.request.model_dump(mode="json"),
+                }
+                celery_headers: dict[str, str] = {}
+                if traceparent is not None:
+                    celery_kwargs["traceparent"] = traceparent
+                    inject_traceparent_headers(celery_headers, traceparent, tracestate)
+                    if tracestate is not None:
+                        celery_kwargs["tracestate"] = tracestate
                 task_result = self._celery_dispatcher(
                     self._celery_task_name,
-                    kwargs={
-                        "job_id": job_id,
-                        "payload": job_request.request.model_dump(mode="json"),
-                    },
+                    kwargs=celery_kwargs,
+                    headers=celery_headers,
                     queue=job_request.queue_name,
                     priority=job_request.priority,
                 )
@@ -1566,7 +1620,7 @@ class RedisJobQueue:
                 record = record.model_copy(update={"celery_task_id": celery_task_id})
                 await client.set(
                     f"{self._key_prefix}{job_id}",
-                    record.model_dump_json(),
+                    self._serialize_redis_record(record),
                     ex=self._ttl_seconds,
                 )
         except Exception as exc:
@@ -1587,6 +1641,11 @@ class RedisJobQueue:
             ) from exc
         if raw is None:
             return None
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed.pop("traceparent", None)
+            parsed.pop("tracestate", None)
+            return AsyncJobRecord.model_validate(parsed)
         return AsyncJobRecord.model_validate_json(raw)
 
     async def update(self, record: AsyncJobRecord) -> None:
@@ -1595,7 +1654,7 @@ class RedisJobQueue:
         try:
             await client.set(
                 f"{self._key_prefix}{record.job_id}",
-                updated.model_dump_json(),
+                self._serialize_redis_record(updated),
                 ex=self._ttl_seconds,
             )
         except Exception as exc:
@@ -1671,11 +1730,13 @@ class WhisperStreamingSttAdapter:
                         resp = await client.post(
                             f"{self._base_url}/v1/audio/transcriptions",
                             content=raw_chunk,
-                            headers={
-                                "Content-Type": mime_type,
-                                "X-Arkhe-Language": language,
-                                "X-Arkhe-Sample-Rate": str(sample_rate_hz),
-                            },
+                            headers=inject_current_traceparent_headers(
+                                {
+                                    "Content-Type": mime_type,
+                                    "X-Arkhe-Language": language,
+                                    "X-Arkhe-Sample-Rate": str(sample_rate_hz),
+                                }
+                            ),
                             timeout=self._timeout_seconds,
                         )
                     except (httpx.HTTPError, TimeoutError) as exc:
@@ -2211,6 +2272,7 @@ class PiperStreamingTtsAdapter:
                                 "language": language,
                                 "response_format": "pcm",
                             },
+                            headers=inject_current_traceparent_headers({}) or None,
                             timeout=self._timeout_seconds,
                         )
                     except (httpx.HTTPError, TimeoutError) as exc:
@@ -2450,7 +2512,7 @@ class _TenantQuotaGuard:
         if state.trace_level is TraceEscalationLevel.L5:
             self._record_rejection(tenant_id, "l5_containment_active", TraceEscalationLevel.L5)
             tripwires = [TripwireSignal.TW4, TripwireSignal.TW5]
-            ring6_path = [Ring6RecoveryStep.R6]
+            ring6_path: list[Ring6RecoveryStep] = [Ring6RecoveryStep.R6]
             self._record_v1_audit(
                 state,
                 tenant_id,
@@ -2519,7 +2581,7 @@ class _TenantQuotaGuard:
             state.consecutive_rejections += 1
             cut_max_tokens = min(requested_max_tokens, self._policy.l2_max_tokens_cap)
             tripwires = [TripwireSignal.TW5]
-            ring6_path: list[Ring6RecoveryStep] = []
+            ring6_path = []
             r8_fresh: bool | None = None
             r9_valid: bool | None = None
 
@@ -2998,6 +3060,100 @@ class _TenantQuotaGuard:
         return "\n".join(lines) + "\n"
 
 
+class _ObservabilityMiddleware:
+    """Middleware ASGI puro para propagação W3C Trace Context, logs JSON e métricas Prometheus."""
+
+    def __init__(self, app: Any, *, metrics: ServingMetricsRegistry) -> None:
+        self._app = app
+        self._metrics = metrics
+
+    @staticmethod
+    def _decode_scope_headers(scope: dict[str, Any]) -> dict[str, str]:
+        decoded: dict[str, str] = {}
+        for raw_key, raw_value in scope.get("headers", []):
+            key = raw_key.decode("latin-1").lower()
+            if key not in decoded:
+                decoded[key] = raw_value.decode("latin-1")
+        return decoded
+
+    @staticmethod
+    def _resolve_route_label(scope: dict[str, Any]) -> str:
+        route_obj = scope.get("route")
+        route_path = getattr(route_obj, "path", None)
+        if isinstance(route_path, str) and route_path:
+            return route_path
+        return str(scope.get("path", "/"))
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Any],
+        send: Callable[[dict[str, Any]], Any],
+    ) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in {"http", "websocket"}:
+            await self._app(scope, receive, send)
+            return
+
+        headers_map = self._decode_scope_headers(scope)
+        traceparent, tracestate = extract_or_create_traceparent(headers_map)
+        tokens = set_trace_context(traceparent, tracestate)
+        started = time.perf_counter()
+
+        if scope_type == "websocket":
+            try:
+                log_event("websocket_connected", route=str(scope.get("path", "/")))
+                await self._app(scope, receive, send)
+            finally:
+                duration_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                log_event(
+                    "websocket_closed",
+                    route=self._resolve_route_label(scope),
+                    duration_ms=duration_ms,
+                )
+                reset_trace_context(tokens)
+            return
+
+        status_code = 500
+
+        async def _wrapped_send(message: dict[str, Any]) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                raw_headers = list(message.get("headers", []))
+                filtered = [
+                    (k, v)
+                    for k, v in raw_headers
+                    if k.lower() not in {b"traceparent", b"tracestate"}
+                ]
+                filtered.append((b"traceparent", traceparent.encode("ascii")))
+                if tracestate:
+                    filtered.append((b"tracestate", tracestate.encode("latin-1")))
+                message = {**message, "headers": filtered}
+            await send(message)
+
+        try:
+            await self._app(scope, receive, _wrapped_send)
+        finally:
+            duration_seconds = time.perf_counter() - started
+            method = str(scope.get("method", "GET")).upper()
+            route = self._resolve_route_label(scope)
+            self._metrics.observe_request(
+                method=method,
+                route=route,
+                status_code=status_code,
+                duration_seconds=duration_seconds,
+            )
+            log_event(
+                "http_request",
+                method=method,
+                route=route,
+                status_code=status_code,
+                duration_ms=round(duration_seconds * 1000.0, 3),
+            )
+            reset_trace_context(tokens)
+
+
 def create_serving_gateway_app(
     config: GatewayConfig | None = None,
     *,
@@ -3006,6 +3162,7 @@ def create_serving_gateway_app(
     job_queue: AsyncJobQueueProtocol | None = None,
     stt_adapter: StreamingSttAdapter | None = None,
     tts_adapter: StreamingTtsAdapter | None = None,
+    metrics_registry: ServingMetricsRegistry | None = None,
     dlp_scanner: EgressDlpScanner | None = None,
     run_background_worker: bool = True,
 ) -> FastAPI:
@@ -3060,6 +3217,7 @@ def create_serving_gateway_app(
 
     active_dlp_scanner = dlp_scanner or EgressDlpScanner(cfg.egress_dlp_policy)
     quota_guard = _TenantQuotaGuard(cfg.to_tenant_budget_policy())
+    metrics = metrics_registry if metrics_registry is not None else ServingMetricsRegistry()
     background_tasks: set[asyncio.Task[Any]] = set()
 
     app = FastAPI(
@@ -3070,9 +3228,11 @@ def create_serving_gateway_app(
             "com fila assíncrona Redis/Celery e gate de citações fail-closed."
         ),
     )
+    app.state.metrics_registry = metrics
     app.state.dlp_scanner = active_dlp_scanner
     app.state.quota_guard = quota_guard
     app.state.tts_gate = tts_gate
+    app.add_middleware(_ObservabilityMiddleware, metrics=metrics)
 
     def _enforce_auth(authorization: str | None) -> None:
         token = (cfg.api_bearer_token or "").strip()
@@ -3203,10 +3363,19 @@ def create_serving_gateway_app(
             quota_guard.settle(reservation_id, answer, interrupted=interrupted)
 
     @app.get("/metrics", response_class=PlainTextResponse)
-    async def metrics() -> PlainTextResponse:
+    async def prometheus_metrics() -> PlainTextResponse:
+        parts = [
+            part.rstrip("\n")
+            for part in (
+                metrics.render_prometheus(),
+                quota_guard.render_prometheus_metrics(),
+            )
+            if part.strip()
+        ]
+        content = "\n".join(parts) + "\n" if parts else ""
         return PlainTextResponse(
-            content=quota_guard.render_prometheus_metrics(),
-            media_type="text/plain; version=0.0.4; charset=utf-8",
+            content=content,
+            media_type=PROMETHEUS_CONTENT_TYPE,
         )
 
     @app.get("/healthz")
@@ -3284,6 +3453,18 @@ def create_serving_gateway_app(
                 )
             except UpstreamServingError as exc:
                 refund_all = True
+                metrics.inc_upstream_error(
+                    backend=payload.backend.value,
+                    error_code=exc.error_code,
+                )
+                log_event(
+                    "upstream_error",
+                    level="ERROR",
+                    route="/v1/serving/stream",
+                    backend=payload.backend.value,
+                    error_code=exc.error_code,
+                    status_code=exc.http_status,
+                )
                 return JSONResponse(
                     status_code=exc.http_status,
                     content={
@@ -3399,6 +3580,18 @@ def create_serving_gateway_app(
         except UpstreamServingError as exc:
             await stack.aclose()
             quota_guard.settle(reservation_id, refund_all=True)
+            metrics.inc_upstream_error(
+                backend=payload.backend.value,
+                error_code=exc.error_code,
+            )
+            log_event(
+                "upstream_error",
+                level="ERROR",
+                route="/v1/serving/stream",
+                backend=payload.backend.value,
+                error_code=exc.error_code,
+                status_code=exc.http_status,
+            )
             return JSONResponse(
                 status_code=exc.http_status,
                 content={
@@ -3531,6 +3724,18 @@ def create_serving_gateway_app(
                         )
                     )
             except UpstreamServingError as exc:
+                metrics.inc_upstream_error(
+                    backend=payload.backend.value,
+                    error_code=exc.error_code,
+                )
+                log_event(
+                    "upstream_error",
+                    level="ERROR",
+                    route="/v1/serving/stream",
+                    backend=payload.backend.value,
+                    error_code=exc.error_code,
+                    status_code=exc.http_status,
+                )
                 yield _format_sse(
                     StreamEvent(
                         event=StreamEventType.ERROR,
@@ -3686,6 +3891,17 @@ def create_serving_gateway_app(
         except WebSocketDisconnect:
             return
         except UpstreamServingError as exc:
+            metrics.inc_upstream_error(
+                backend="websocket",
+                error_code=exc.error_code,
+            )
+            log_event(
+                "upstream_error",
+                level="ERROR",
+                route="/v1/serving/ws",
+                error_code=exc.error_code,
+                status_code=exc.http_status,
+            )
             err_event = StreamEvent(
                 event=StreamEventType.ERROR,
                 sequence=seq,
@@ -4310,6 +4526,14 @@ def create_serving_gateway_app(
             record = await active_queue.enqueue(effective_job_request)
         except QueueUnavailableError as exc:
             quota_guard.settle(reservation_id, refund_all=True)
+            metrics.inc_upstream_error(backend="redis", error_code=exc.error_code)
+            log_event(
+                "queue_error",
+                level="ERROR",
+                route="/v1/serving/jobs",
+                error_code=exc.error_code,
+                status_code=exc.http_status,
+            )
             return JSONResponse(
                 status_code=exc.http_status,
                 content={
@@ -4318,6 +4542,19 @@ def create_serving_gateway_app(
                     "fail_closed": True,
                 },
             )
+
+        metrics.inc_queue_enqueued(
+            queue_name=record.queue_name,
+            backend=record.backend.value,
+        )
+        log_event(
+            "job_enqueued",
+            route="/v1/serving/jobs",
+            status_code=202,
+            job_id=record.job_id,
+            queue_name=record.queue_name,
+            backend=record.backend.value,
+        )
 
         if run_background_worker and isinstance(active_queue, InMemoryJobQueue):
             task = asyncio.create_task(
@@ -4354,6 +4591,15 @@ def create_serving_gateway_app(
         try:
             record = await active_queue.get(job_id)
         except QueueUnavailableError as exc:
+            metrics.inc_upstream_error(backend="redis", error_code=exc.error_code)
+            log_event(
+                "queue_error",
+                level="ERROR",
+                route="/v1/serving/jobs/{job_id}",
+                job_id=job_id,
+                error_code=exc.error_code,
+                status_code=exc.http_status,
+            )
             return JSONResponse(
                 status_code=exc.http_status,
                 content={
@@ -4400,6 +4646,18 @@ def create_serving_gateway_app(
                 image_sha256=image_sha256,
             )
         except UpstreamServingError as exc:
+            metrics.inc_upstream_error(
+                backend=payload.backend.value,
+                error_code=exc.error_code,
+            )
+            log_event(
+                "upstream_error",
+                level="ERROR",
+                route="/v1/serving/vision/extract",
+                backend=payload.backend.value,
+                error_code=exc.error_code,
+                status_code=exc.http_status,
+            )
             return JSONResponse(
                 status_code=exc.http_status,
                 content={
