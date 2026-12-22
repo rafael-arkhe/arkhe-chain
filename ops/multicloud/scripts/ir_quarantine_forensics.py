@@ -43,13 +43,15 @@ QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class AlertTargetScope(str, Enum):
-    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes vs instância de runtime)."""
+    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, instância ou tenant)."""
 
     KUBERNETES_POD = "kubernetes_pod"
     RUNTIME_INSTANCE = "runtime_instance"
+    TENANT = "tenant"
 
 
 REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
@@ -184,6 +186,7 @@ class AlertContext:
     target_scope: AlertTargetScope = AlertTargetScope.KUBERNETES_POD
     instance: str = ""
     decision: str = ""
+    tenant_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -193,6 +196,7 @@ class AlertContext:
             "category": self.category,
             "target_scope": self.target_scope.value,
             "instance": self.instance,
+            "tenant_id": self.tenant_id,
             "k8s_ns_name": self.k8s_ns_name,
             "k8s_pod_name": self.k8s_pod_name,
             "startsAt": self.starts_at,
@@ -909,6 +913,21 @@ def _validate_instance_target(value: str) -> str:
     return cleaned
 
 
+def _validate_tenant_id(value: str) -> str:
+    """Valida fail-closed um identificador ``tenant_id`` contra injeção de caracteres."""
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or not _TENANT_ID_RE.match(cleaned)
+    ):
+        raise ValueError(
+            f"Campo 'tenant_id' inválido ou rejeitado contra injeção de caracteres: {value!r}."
+        )
+    return cleaned
+
+
 def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> AlertContext:
     """Normaliza payload Alertmanager (webhook ou plano) com validação fail-closed."""
     if not isinstance(payload, dict):
@@ -947,30 +966,41 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
     raw_instance = str(labels.get("instance", "")).strip()
+    raw_tenant_id = str(labels.get("tenant_id", "")).strip()
 
     if raw_ns or raw_pod:
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
         k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
         instance = _validate_instance_target(raw_instance) if raw_instance else ""
+        tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
         target_scope = AlertTargetScope.KUBERNETES_POD
     elif mode == "kubernetes":
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
         k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
         instance = ""
+        tenant_id = ""
         target_scope = AlertTargetScope.KUBERNETES_POD
     elif raw_instance:
         instance = _validate_instance_target(raw_instance)
+        tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
         k8s_ns = "local-runtime"
         k8s_pod = "arkhe-runtime-local"
         target_scope = AlertTargetScope.RUNTIME_INSTANCE
+    elif raw_tenant_id:
+        tenant_id = _validate_tenant_id(raw_tenant_id)
+        instance = ""
+        k8s_ns = "tenant-scope"
+        k8s_pod = "arkhe-tenant-scope"
+        target_scope = AlertTargetScope.TENANT
     elif mode == "runtime":
         instance = ""
+        tenant_id = ""
         k8s_ns = "local-runtime"
         k8s_pod = "arkhe-runtime-local"
         target_scope = AlertTargetScope.RUNTIME_INSTANCE
     else:
         raise ValueError(
-            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name') ou 'instance' válido."
+            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name'), 'instance' ou 'tenant_id' válido."
         )
 
     summary = redact_secrets(str(annotations.get("summary", payload.get("summary", ""))).strip())
@@ -992,6 +1022,7 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
         target_scope=target_scope,
         instance=instance,
         decision=decision,
+        tenant_id=tenant_id,
     )
 
 
