@@ -656,6 +656,7 @@ function EquipeContent() {
             setBulkImportStatus('');
           }
         }}
+        busy={busy}
         title="Convidar em lote"
         description="Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite concede governança."
         closeLabel="Fechar convite em lote"
@@ -1220,6 +1221,7 @@ function EquipeContent() {
                 setMemberDrawerSuccess('');
               }
             }}
+            busy={busy}
             title={selectedMember?.name ?? ''}
             headerExtra={
               selectedMember ? (

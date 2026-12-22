@@ -303,6 +303,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
         onOpenChange={open => {
           if (!open) closeActionDrawer();
         }}
+        busy={busy}
         eyebrow="DECISÃO ASSINADA DE CICLO DE VIDA"
         title={target?.name ?? ''}
         description={target?.email}
