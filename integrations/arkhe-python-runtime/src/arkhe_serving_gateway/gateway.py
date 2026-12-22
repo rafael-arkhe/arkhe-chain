@@ -10,6 +10,7 @@ import hmac
 import importlib
 import json
 import re
+import struct
 import time
 import uuid
 from collections import deque
@@ -36,6 +37,8 @@ from .contracts import (
     CitationVerificationResult,
     CitationVerifierProtocol,
     EvidenceChunk,
+    GroundedDocumentResult,
+    GroundedRegion,
     JobStatus,
     QueueUnavailableError,
     ServingBackend,
@@ -48,6 +51,9 @@ from .contracts import (
     TranscriptChunk,
     TtsAudioChunk,
     UpstreamServingError,
+    VisionExtractRequest,
+    VisionExtractResponse,
+    VisionPayloadError,
     VoiceClientFrame,
     VoiceEventType,
     VoiceSessionConfig,
@@ -56,6 +62,8 @@ from .contracts import (
 )
 
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
+_VISION_EXTRACT_DOMAIN_V1 = b"AKG:VISION:EXTRACT:v1\0"
+_VISION_SIGN_DOMAIN_V1 = b"AKG:VISION:SIGN:v1\0"
 _NEGATION_TOKENS = frozenset(
     {
         "not",
@@ -148,6 +156,11 @@ class GatewayConfig:
     celery_task_name: str = "arkhe_serving_gateway.run_inference_job"
     default_quantization: str | None = None
     default_max_context_tokens: int = 4096
+    max_vision_payload_bytes: int = 4 * 1024 * 1024
+    max_vision_width: int = 4096
+    max_vision_height: int = 4096
+    max_vision_pixels: int = 16_777_216
+    vision_signing_key: bytes | None = None
     max_barge_in_cancel_ms: float = 150.0
     max_audio_frame_bytes: int = 65_536
     whisper_base_url: str | None = None
@@ -212,6 +225,250 @@ def _compute_ask_proof_digest(
         return digest
 
     return str(domain_blake3_hex(_ASK_PROOF_DOMAIN_V2, bytes(buf)))
+
+
+def _parse_png_dimensions(raw: bytes) -> tuple[int, int]:
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
+        raise VisionPayloadError(
+            "invalid_image_header",
+            "Cabeçalho PNG inválido ou corrompido para o MIME declarado image/png.",
+            http_status=422,
+        )
+    width, height = struct.unpack(">II", raw[16:24])
+    return int(width), int(height)
+
+
+def _parse_jpeg_dimensions(raw: bytes) -> tuple[int, int]:
+    if len(raw) < 4 or raw[:2] != b"\xff\xd8":
+        raise VisionPayloadError(
+            "invalid_image_header",
+            "Cabeçalho JPEG inválido ou corrompido para o MIME declarado image/jpeg.",
+            http_status=422,
+        )
+    sof_markers = {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+    }
+    offset = 2
+    size = len(raw)
+    while offset < size:
+        if raw[offset] != 0xFF:
+            break
+        while offset < size and raw[offset] == 0xFF:
+            offset += 1
+        if offset >= size:
+            break
+        marker = raw[offset]
+        offset += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if offset + 2 > size:
+            break
+        seg_len = struct.unpack(">H", raw[offset : offset + 2])[0]
+        if seg_len < 2 or offset + seg_len > size:
+            break
+        if marker in sof_markers:
+            if offset + 7 > size:
+                break
+            height, width = struct.unpack(">HH", raw[offset + 3 : offset + 7])
+            return int(width), int(height)
+        offset += seg_len
+    raise VisionPayloadError(
+        "invalid_image_header",
+        "Marcador SOF de resolução ausente ou inválido na imagem JPEG.",
+        http_status=422,
+    )
+
+
+def _parse_webp_dimensions(raw: bytes) -> tuple[int, int]:
+    if len(raw) < 30 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        raise VisionPayloadError(
+            "invalid_image_header",
+            "Cabeçalho WebP inválido ou corrompido para o MIME declarado image/webp.",
+            http_status=422,
+        )
+    chunk_tag = raw[12:16]
+    if chunk_tag == b"VP8X":
+        width = 1 + int.from_bytes(raw[24:27], "little")
+        height = 1 + int.from_bytes(raw[27:30], "little")
+        return width, height
+    if chunk_tag == b"VP8L" and len(raw) >= 25 and raw[20] == 0x2F:
+        bits = int.from_bytes(raw[21:25], "little")
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+        return width, height
+    if chunk_tag == b"VP8 " and len(raw) >= 30 and raw[23:26] == b"\x9d\x01\x2a":
+        width = struct.unpack("<H", raw[26:28])[0] & 0x3FFF
+        height = struct.unpack("<H", raw[28:30])[0] & 0x3FFF
+        return int(width), int(height)
+    raise VisionPayloadError(
+        "invalid_image_header",
+        "Chunk de resolução WebP não suportado ou corrompido.",
+        http_status=422,
+    )
+
+
+def _decode_and_validate_vision_payload(
+    payload: VisionExtractRequest,
+    config: GatewayConfig,
+) -> tuple[bytes, str, int, int, str]:
+    """Decodifica Base64 e valida bytes, cabeçalho MIME, resolução e SHA-256 em modo fail-closed."""
+    cleaned_b64 = "".join(payload.image_base64.split())
+    if not cleaned_b64:
+        raise VisionPayloadError(
+            "empty_image_payload",
+            "Payload Base64 da imagem não pode ser vazio.",
+            http_status=422,
+        )
+
+    max_b64_chars = ((config.max_vision_payload_bytes + 2) // 3) * 4
+    if len(cleaned_b64) > max_b64_chars:
+        raise VisionPayloadError(
+            "payload_too_large",
+            (
+                f"Payload de imagem excede o limite máximo permitido de "
+                f"{config.max_vision_payload_bytes} bytes."
+            ),
+            http_status=413,
+        )
+
+    try:
+        raw = base64.b64decode(cleaned_b64, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise VisionPayloadError(
+            "invalid_base64",
+            f"Payload de imagem Base64 inválido: {exc}",
+            http_status=422,
+        ) from exc
+
+    if not raw:
+        raise VisionPayloadError(
+            "empty_image_payload",
+            "Imagem decodificada não pode ter 0 bytes.",
+            http_status=422,
+        )
+    if len(raw) > config.max_vision_payload_bytes:
+        raise VisionPayloadError(
+            "payload_too_large",
+            (
+                f"Imagem decodificada ({len(raw)} bytes) excede o limite de "
+                f"{config.max_vision_payload_bytes} bytes."
+            ),
+            http_status=413,
+        )
+
+    if payload.mime_type == "image/png":
+        width, height = _parse_png_dimensions(raw)
+    elif payload.mime_type == "image/jpeg":
+        width, height = _parse_jpeg_dimensions(raw)
+    elif payload.mime_type == "image/webp":
+        width, height = _parse_webp_dimensions(raw)
+    else:
+        raise VisionPayloadError(
+            "unsupported_mime_type",
+            f"Tipo MIME não suportado: {payload.mime_type!r}.",
+            http_status=422,
+        )
+
+    if width <= 0 or height <= 0:
+        raise VisionPayloadError(
+            "invalid_resolution",
+            f"Resolução inválida detectada no cabeçalho da imagem: {width}x{height}.",
+            http_status=422,
+        )
+    if (
+        width > config.max_vision_width
+        or height > config.max_vision_height
+        or (width * height) > config.max_vision_pixels
+    ):
+        raise VisionPayloadError(
+            "resolution_exceeded",
+            (
+                f"Resolução {width}x{height} excede o limite permitido "
+                f"({config.max_vision_width}x{config.max_vision_height}, "
+                f"máx {config.max_vision_pixels} pixels)."
+            ),
+            http_status=422,
+        )
+
+    image_sha256 = hashlib.sha256(raw).hexdigest()
+    if payload.expected_image_sha256 is not None and not hmac.compare_digest(
+        image_sha256, payload.expected_image_sha256
+    ):
+        raise VisionPayloadError(
+            "image_sha256_mismatch",
+            "Digest SHA-256 calculado dos bytes da imagem diverge de expected_image_sha256.",
+            http_status=422,
+        )
+
+    return raw, cleaned_b64, width, height, image_sha256
+
+
+def _seal_vision_result(
+    *,
+    tenant_id: str,
+    model: str,
+    backend: ServingBackend,
+    mime_type: str,
+    image_sha256: str,
+    width: int,
+    height: int,
+    extracted_text: str,
+    regions: list[GroundedRegion],
+    signing_key: bytes | None,
+) -> tuple[str, str, str]:
+    """Calcula `record_digest` e assinatura criptográfica vinculados ao `image_sha256`."""
+    buf = bytearray()
+
+    def _push(raw_bytes: bytes) -> None:
+        buf.extend(len(raw_bytes).to_bytes(8, "big"))
+        buf.extend(raw_bytes)
+
+    _push(tenant_id.encode("utf-8"))
+    _push(model.encode("utf-8"))
+    _push(backend.value.encode("utf-8"))
+    _push(mime_type.encode("utf-8"))
+    _push(image_sha256.encode("ascii"))
+    _push(f"{width}x{height}".encode("ascii"))
+    _push(extracted_text.encode("utf-8"))
+    for region in regions:
+        _push(region.region_id.encode("utf-8"))
+        _push(region.label.encode("utf-8"))
+        _push(region.text.encode("utf-8"))
+        _push(
+            f"{region.bbox[0]:.6f},{region.bbox[1]:.6f},{region.bbox[2]:.6f},{region.bbox[3]:.6f}".encode(
+                "ascii"
+            )
+        )
+        _push(f"{region.confidence:.6f}".encode("ascii"))
+        _push(region.image_sha256.encode("ascii"))
+
+    try:
+        arkhe_native = importlib.import_module("arkhe_native")
+        record_digest = str(arkhe_native.domain_blake3_hex(_VISION_EXTRACT_DOMAIN_V1, bytes(buf)))
+    except (ImportError, AttributeError):
+        record_digest = hashlib.blake2b(
+            _VISION_EXTRACT_DOMAIN_V1 + bytes(buf), digest_size=32
+        ).hexdigest()
+
+    if signing_key:
+        sig_input = (
+            _VISION_SIGN_DOMAIN_V1 + image_sha256.encode("ascii") + record_digest.encode("ascii")
+        )
+        signature = hmac.new(signing_key, sig_input, hashlib.sha256).hexdigest()
+        return record_digest, signature, "hmac-sha256"
+    return record_digest, record_digest, "blake3-domain-v1"
 
 
 class ArkheAskCitationVerifier:
@@ -575,6 +832,192 @@ class UpstreamInferenceProxy:
                 yield text
             if chunk.get("done") is True:
                 break
+
+    async def extract_vision(
+        self,
+        request: VisionExtractRequest,
+        *,
+        image_base64: str,
+        image_sha256: str,
+    ) -> tuple[str, list[GroundedRegion]]:
+        """Invoca backend VLM/OCR (vLLM ou Ollama vision) e ancora regiões ao `image_sha256`."""
+        close_client = self._client is None
+        client = self._client or httpx.AsyncClient(timeout=request.timeout_seconds)
+        try:
+            if request.backend is ServingBackend.VLLM:
+                url = f"{self._vllm_base_url}/v1/chat/completions"
+                payload: dict[str, Any] = {
+                    "model": request.model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": request.prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:{request.mime_type};base64,{image_base64}"
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                    "stream": False,
+                    "max_tokens": request.max_tokens,
+                    "temperature": request.temperature,
+                }
+            else:
+                url = f"{self._ollama_base_url}/api/chat"
+                payload = {
+                    "model": request.model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": request.prompt,
+                            "images": [image_base64],
+                        }
+                    ],
+                    "stream": False,
+                    "options": {
+                        "num_predict": request.max_tokens,
+                        "temperature": request.temperature,
+                    },
+                }
+
+            try:
+                response = await client.post(url, json=payload, timeout=request.timeout_seconds)
+            except (httpx.HTTPError, TimeoutError) as exc:
+                raise UpstreamServingError(
+                    f"{request.backend.value}_vision_unavailable",
+                    f"Runtime VLM/OCR {request.backend.value} indisponível: {exc}",
+                ) from exc
+
+            if response.status_code != 200:
+                raise UpstreamServingError(
+                    f"{request.backend.value}_vision_upstream_error",
+                    f"Runtime VLM/OCR {request.backend.value} retornou HTTP {response.status_code}.",
+                )
+
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise UpstreamServingError(
+                    f"{request.backend.value}_vision_malformed_response",
+                    f"Resposta JSON malformada do backend VLM/OCR: {exc}",
+                ) from exc
+
+            content = self._extract_vision_message_content(request.backend, body)
+            return self._parse_grounded_regions(content, image_sha256=image_sha256)
+        finally:
+            if close_client:
+                await client.aclose()
+
+    @staticmethod
+    def _extract_vision_message_content(backend: ServingBackend, body: Any) -> str:
+        if not isinstance(body, dict):
+            raise UpstreamServingError(
+                f"{backend.value}_vision_malformed_response",
+                "Payload de resposta do backend VLM/OCR não é um objeto JSON.",
+            )
+        if backend is ServingBackend.VLLM:
+            choices = body.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise UpstreamServingError(
+                    "vllm_vision_empty_response",
+                    "Backend vLLM vision retornou lista 'choices' vazia.",
+                )
+            message = choices[0].get("message") or {}
+            content = message.get("content") if isinstance(message, dict) else None
+            if content is None:
+                content = choices[0].get("text")
+        else:
+            message = body.get("message") or {}
+            content = message.get("content") if isinstance(message, dict) else None
+            if content is None:
+                content = body.get("response")
+
+        if not isinstance(content, str) or not content.strip():
+            raise UpstreamServingError(
+                f"{backend.value}_vision_empty_response",
+                f"Backend VLM/OCR {backend.value} retornou conteúdo textual vazio.",
+            )
+        return content.strip()
+
+    @staticmethod
+    def _parse_grounded_regions(
+        content: str,
+        *,
+        image_sha256: str,
+    ) -> tuple[str, list[GroundedRegion]]:
+        cleaned = content.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if len(lines) >= 3 and lines[-1].strip() == "```":
+                cleaned = "\n".join(lines[1:-1]).strip()
+
+        parsed: Any = None
+        if cleaned.startswith("{"):
+            try:
+                parsed = json.loads(cleaned)
+            except ValueError:
+                parsed = None
+
+        if isinstance(parsed, dict) and "regions" in parsed:
+            raw_regions = parsed.get("regions")
+            if not isinstance(raw_regions, list) or not raw_regions:
+                raise UpstreamServingError(
+                    "vision_ungrounded_response",
+                    "Backend VLM/OCR retornou 'regions' vazio; resposta sem ancoragem recusada.",
+                )
+            regions: list[GroundedRegion] = []
+            for idx, item in enumerate(raw_regions):
+                if not isinstance(item, dict):
+                    raise UpstreamServingError(
+                        "vision_malformed_region",
+                        f"Região #{idx} retornada pelo VLM/OCR não é um objeto válido.",
+                    )
+                raw_bbox = item.get("bbox")
+                if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+                    raise UpstreamServingError(
+                        "vision_malformed_region",
+                        f"Região #{idx} sem bbox de 4 coordenadas normalizadas.",
+                    )
+                try:
+                    bbox_tuple = (
+                        float(raw_bbox[0]),
+                        float(raw_bbox[1]),
+                        float(raw_bbox[2]),
+                        float(raw_bbox[3]),
+                    )
+                    region = GroundedRegion(
+                        region_id=str(item.get("region_id") or f"region-{idx}"),
+                        label=str(item.get("label") or "text"),
+                        text=str(item.get("text") or "").strip(),
+                        bbox=bbox_tuple,
+                        confidence=float(item.get("confidence", 1.0)),
+                        image_sha256=image_sha256,
+                    )
+                except (TypeError, ValueError, ValidationError) as exc:
+                    raise UpstreamServingError(
+                        "vision_malformed_region",
+                        f"Região #{idx} inválida retornada pelo VLM/OCR: {exc}",
+                    ) from exc
+                regions.append(region)
+
+            extracted_text = str(parsed.get("extracted_text") or parsed.get("text") or "").strip()
+            if not extracted_text:
+                extracted_text = "\n".join(r.text for r in regions)
+            return extracted_text, regions
+
+        fallback_region = GroundedRegion(
+            region_id="region-0",
+            label="document",
+            text=cleaned,
+            bbox=(0.0, 0.0, 1.0, 1.0),
+            confidence=1.0,
+            image_sha256=image_sha256,
+        )
+        return cleaned, [fallback_region]
 
 
 class InMemoryJobQueue:
@@ -2019,5 +2462,80 @@ def create_serving_gateway_app(
         if record is None or not hmac.compare_digest(record.tenant_id, tenant_id):
             raise HTTPException(status_code=404, detail="Job não encontrado.")
         return record
+
+    @app.post("/v1/serving/vision/extract", response_model=VisionExtractResponse)
+    async def extract_vision_document(
+        payload: VisionExtractRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Any:
+        _enforce_auth(authorization)
+        client_host = request.client.host if request.client else "local"
+        _enforce_rate_limit(f"{payload.tenant_id}:{client_host}")
+        started = time.perf_counter()
+
+        try:
+            raw_bytes, cleaned_b64, width, height, image_sha256 = (
+                _decode_and_validate_vision_payload(payload, cfg)
+            )
+        except VisionPayloadError as exc:
+            return JSONResponse(
+                status_code=exc.http_status,
+                content={
+                    "error": exc.error_code,
+                    "detail": exc.detail,
+                    "fail_closed": True,
+                },
+            )
+
+        try:
+            extracted_text, regions = await proxy.extract_vision(
+                payload,
+                image_base64=cleaned_b64,
+                image_sha256=image_sha256,
+            )
+        except UpstreamServingError as exc:
+            return JSONResponse(
+                status_code=exc.http_status,
+                content={
+                    "error": exc.error_code,
+                    "detail": exc.detail,
+                    "fail_closed": True,
+                },
+            )
+
+        record_digest, signature, signature_alg = _seal_vision_result(
+            tenant_id=payload.tenant_id,
+            model=payload.model,
+            backend=payload.backend,
+            mime_type=payload.mime_type,
+            image_sha256=image_sha256,
+            width=width,
+            height=height,
+            extracted_text=extracted_text,
+            regions=regions,
+            signing_key=cfg.vision_signing_key,
+        )
+        document_result = GroundedDocumentResult(
+            tenant_id=payload.tenant_id,
+            model=payload.model,
+            backend=payload.backend,
+            mime_type=payload.mime_type,
+            image_sha256=image_sha256,
+            width=width,
+            height=height,
+            payload_bytes=len(raw_bytes),
+            extracted_text=extracted_text,
+            regions=regions,
+            record_digest=record_digest,
+            signature=signature,
+            signature_alg=signature_alg,
+        )
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        return VisionExtractResponse(
+            result=document_result,
+            fail_closed=True,
+            latency_ms=latency_ms,
+        )
 
     return app
