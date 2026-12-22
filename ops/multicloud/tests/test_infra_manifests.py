@@ -39,6 +39,8 @@ ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql/src/pool.rs"
 CUSTODY_MAIN_RS = ROOT / "apps/arkhe-custody/src/main.rs"
+BUGBOUNTY_POSTGRES_RS = ROOT / "integration/arkhe-bugbounty/src/postgres.rs"
+ASK_MIGRATIONS_DIR = ROOT / "apps/arkhe-ask/migrations"
 
 COMPOSE_FILES = (
     ROOT / "docker-compose.yml",
@@ -705,6 +707,33 @@ class InfraManifestTests(unittest.TestCase):
             "PgPoolOptions::new()",
             custody_main_src,
             "apps/arkhe-custody/src/main.rs não deve duplicar PgPoolOptions::new(); usar arkhe_sql::pool::connect",
+        )
+
+        bugbounty_pg_src = BUGBOUNTY_POSTGRES_RS.read_text(encoding="utf-8")
+        self.assertIn(
+            "arkhe_sql::pool::PgPoolConfig",
+            bugbounty_pg_src,
+            "integration/arkhe-bugbounty/src/postgres.rs deve usar arkhe_sql::pool::PgPoolConfig (statement_cache_capacity=0)",
+        )
+        self.assertNotIn(
+            "PgPoolOptions::new()",
+            bugbounty_pg_src,
+            "integration/arkhe-bugbounty/src/postgres.rs não deve usar PgPoolOptions::new() direto; usar arkhe_sql::pool::PgPoolConfig",
+        )
+
+        # 10. Índice B-Tree CONCURRENTLY em ask_kafka_quarantine (expires_at) e purga em lotes (LIMIT 1000 / ctid)
+        ask_migrations_sql = "\n".join(
+            p.read_text(encoding="utf-8") for p in sorted(ASK_MIGRATIONS_DIR.glob("*.sql"))
+        )
+        self.assertRegex(
+            ask_migrations_sql,
+            r"CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+\w+\s+ON\s+ask_kafka_quarantine\s*\(\s*expires_at\s*\)",
+            "apps/arkhe-ask/migrations/ deve criar índice B-Tree CONCURRENTLY em ask_kafka_quarantine (expires_at)",
+        )
+        self.assertRegex(
+            ask_migrations_sql,
+            r"WITH\s+batch\s+AS\s*\(\s*SELECT\s+ctid\s+FROM\s+%I\.ask_kafka_quarantine\s+WHERE\s+expires_at\s*<=[\s\S]*?LIMIT\s+1000\s*\)",
+            "ask_quarantine_purge_expired deve paginar DELETE por lotes (LIMIT 1000 via ctid)",
         )
 
     def test_global_lb_cdn_cache_rules_and_purge_contract(self):

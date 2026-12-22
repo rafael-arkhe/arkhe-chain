@@ -260,7 +260,22 @@ $$ LANGUAGE plpgsql;
         self.assertEqual(unpaginated_files, {"20261218000011_proof_anchor_leaf_count.sql"})
 
     def test_repo_historical_allowlist_is_exact_and_clean(self) -> None:
+        self.assertEqual(
+            set(linter.DEFAULT_MIGRATION_DIRS),
+            {
+                "apps/arkhe-ask/migrations",
+                "storage/sql/migrations",
+                "apps/arkhe-custody/migrations",
+                "integration/arkhe-ritual/migrations",
+            },
+        )
         self.assertEqual(len(linter.HISTORICAL_ARKHE_ASK_MIGRATIONS), 16)
+        self.assertEqual(len(linter.HISTORICAL_ARKHE_CUSTODY_MIGRATIONS), 2)
+        self.assertEqual(len(linter.HISTORICAL_ARKHE_RITUAL_MIGRATIONS), 3)
+        self.assertNotIn(
+            "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
+            linter.HISTORICAL_MIGRATIONS_ALLOWLIST,
+        )
         for rel_path in linter.HISTORICAL_MIGRATIONS_ALLOWLIST:
             self.assertTrue(
                 (ROOT / rel_path).is_file(),
@@ -270,6 +285,10 @@ $$ LANGUAGE plpgsql;
         report = linter.run_lint(ROOT)
         self.assertEqual(report.status, "ok")
         self.assertEqual(report.violations, [])
+        self.assertIn(
+            "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
+            report.checked_files,
+        )
         payload = report.to_dict()
         self.assertEqual(payload["schema_version"], linter.SCHEMA_VERSION)
         # Garante serialização JSON limpa.
