@@ -12,12 +12,13 @@ import { MatIconModule } from '@angular/material/icon';
 import { ArkheLiveAnnouncerService } from '@arkhe/preflight-a11y';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { PipelineService } from '../services/pipeline.service';
+import { ArkheControlButtonDirective } from '../shared/accessible-control-button';
 import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
 @Component({
   selector: 'app-audio-player-bar',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleRangeSlider],
+  imports: [MatIconModule, AccessibleRangeSlider, ArkheControlButtonDirective],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-5 space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -37,9 +38,10 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <button
             #playAButton
             type="button"
+            appControlButton
             (click)="playA()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'A'"
-            class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 font-semibold transition disabled:opacity-50"
+            class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 font-semibold transition disabled:opacity-50"
             [title]="'Reproduzir melodia do Alvo A (' + targetA().title + ' - ' + targetA().artist + ' · ' + targetA().bpm + ' BPM)'"
           >
             <mat-icon class="text-base" [svgIcon]="audio.isPlaying() && audio.playingSide() === 'A' ? 'volume_up' : 'play_arrow'"></mat-icon>
@@ -50,9 +52,10 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <button
             #playBButton
             type="button"
+            appControlButton
             (click)="playB()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'B'"
-            class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold transition disabled:opacity-50"
+            class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold transition disabled:opacity-50"
             [title]="'Reproduzir melodia do Alvo B (' + targetB().title + ' - ' + targetB().artist + ' · ' + targetB().bpm + ' BPM)'"
           >
             <mat-icon class="text-base" [svgIcon]="audio.isPlaying() && audio.playingSide() === 'B' ? 'volume_up' : 'play_arrow'"></mat-icon>
@@ -63,9 +66,10 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <button
             #playBothButton
             type="button"
+            appControlButton
             (click)="playBoth()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'both'"
-            class="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border border-purple-500/40 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 font-bold transition shadow-lg shadow-purple-500/10 disabled:opacity-50"
+            class="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 font-bold transition shadow-lg shadow-purple-500/10 disabled:opacity-50"
             [title]="'Reproduzir ambos em estéreo simultâneo (Esquerda: ' + targetA().artist + ', Direita: ' + targetB().artist + ')'"
           >
             <mat-icon class="text-base" [svgIcon]="audio.isPlaying() && audio.playingSide() === 'both' ? 'graphic_eq' : 'compare_arrows'"></mat-icon>
@@ -76,9 +80,10 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <button
             #playTransposedButton
             type="button"
+            appControlButton
             (click)="playBothTransposed()"
             [disabled]="audio.isPlaying()"
-            class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-semibold transition disabled:opacity-50"
+            class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-semibold transition disabled:opacity-50"
             [title]="'Transpõe o Alvo A para a tonalidade do Alvo B para alinhamento auditivo direto sem deslocamento de escala'"
           >
             <mat-icon class="text-base" svgIcon="tune"></mat-icon>
@@ -90,8 +95,9 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             <button
               #stopButton
               type="button"
+              appControlButton
               (click)="stop()"
-              class="flex items-center space-x-1 px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition"
+              class="flex items-center space-x-1 px-3 py-2 rounded-xl border bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition"
             >
               <mat-icon class="text-base text-rose-400" svgIcon="stop"></mat-icon>
               <span>Parar</span>
@@ -132,18 +138,20 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             <span>{{ pipeline.isCustomSession() ? 'ANDAMENTOS:' : 'PRESETS:' }}</span>
             <button
               type="button"
+              appControlButton
               (click)="setBpm(targetA().bpm || 120)"
-              class="px-2 py-0.5 rounded border border-slate-700 hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
-              [class]="playbackBpm() === targetA().bpm ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'text-slate-300'"
+              class="px-2 py-0.5 rounded border hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
+              [class]="playbackBpm() === targetA().bpm ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/60' : 'text-slate-300'"
               [title]="targetA().bpm + ' BPM (' + targetA().title + ')'"
             >
               {{ targetA().bpm }} ({{ targetA().title.slice(0, 8) }}{{ targetA().title.length > 8 ? '...' : '' }})
             </button>
             <button
               type="button"
+              appControlButton
               (click)="setBpm(targetB().bpm || 116)"
-              class="px-2 py-0.5 rounded border border-slate-700 hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
-              [class]="playbackBpm() === targetB().bpm ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' : 'text-slate-300'"
+              class="px-2 py-0.5 rounded border hover:bg-slate-800 text-xs transition truncate max-w-[130px]"
+              [class]="playbackBpm() === targetB().bpm ? 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/60' : 'text-slate-300'"
               [title]="targetB().bpm + ' BPM (' + targetB().title + ')'"
             >
               {{ targetB().bpm }} ({{ targetB().title.slice(0, 8) }}{{ targetB().title.length > 8 ? '...' : '' }})

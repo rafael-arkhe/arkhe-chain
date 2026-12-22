@@ -23,6 +23,9 @@ export const CONTROL_BUTTON_A11Y_CONTRACT: ControlButtonA11yContract = {
  */
 @Directive({
   selector: '[appControlButton]',
+  host: {
+    class: 'melodic-control-border min-w-[24px] min-h-[24px]',
+  },
 })
 export class ArkheControlButtonDirective {
   readonly contract = CONTROL_BUTTON_A11Y_CONTRACT;
