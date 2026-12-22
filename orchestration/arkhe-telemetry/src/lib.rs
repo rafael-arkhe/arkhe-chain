@@ -683,6 +683,19 @@ pub fn current_traceparent() -> Option<String> {
     capture_context().remove("traceparent")
 }
 
+/// Retorna os cabeçalhos W3C (`traceparent` e opcionalmente `tracestate`) do span ativo.
+pub fn current_w3c_headers() -> Vec<(&'static str, String)> {
+    let mut context = capture_context();
+    let mut headers = Vec::with_capacity(2);
+    if let Some(traceparent) = context.remove("traceparent") {
+        headers.push(("traceparent", traceparent));
+    }
+    if let Some(tracestate) = context.remove("tracestate") {
+        headers.push(("tracestate", tracestate));
+    }
+    headers
+}
+
 #[cfg(feature = "http")]
 pub mod http {
     //! Axum middleware recording low-cardinality OTLP `http.server.request.duration` histograms
@@ -890,5 +903,58 @@ mod tests {
                 "valor inseguro deveria cair no fallback determinístico: {unsafe_val}"
             );
         }
+    }
+
+    #[test]
+    fn current_w3c_headers_extracts_traceparent_and_tracestate_from_active_span() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("w3c-headers-test")));
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(current_w3c_headers().is_empty());
+
+            let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+            let mut incoming = HashMap::new();
+            incoming.insert(
+                "traceparent".to_string(),
+                format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+            );
+            incoming.insert("tracestate".to_string(), "arkhe=telemetry-unit".to_string());
+
+            let span = tracing::info_span!("outbound.client");
+            restore_parent(&span, &incoming);
+            let headers = {
+                let _entered = span.enter();
+                current_w3c_headers()
+            };
+
+            let traceparent = headers
+                .iter()
+                .find(|(k, _)| *k == "traceparent")
+                .map(|(_, v)| v.as_str())
+                .expect("traceparent header must be present");
+            assert!(
+                traceparent.starts_with(&format!("00-{parent_trace_id}-")),
+                "unexpected traceparent: {traceparent}"
+            );
+            let tracestate = headers
+                .iter()
+                .find(|(k, _)| *k == "tracestate")
+                .map(|(_, v)| v.as_str())
+                .expect("tracestate header must be present");
+            assert_eq!(tracestate, "arkhe=telemetry-unit");
+        });
+
+        provider.shutdown().unwrap();
     }
 }

@@ -34,5 +34,9 @@ uuid.workspace = true
 arkhe-chain = { path = "../../kernel/arkhe-chain", features = ["test-utils"] }
 arkhe-supervisor = { workspace = true, features = ["http"] }
 http-body-util = "0.1"
+opentelemetry.workspace = true
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
 tower = { version = "0.5", features = ["util"] }
+tracing-opentelemetry.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "registry"] }

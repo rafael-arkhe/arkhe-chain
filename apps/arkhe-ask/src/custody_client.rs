@@ -90,18 +90,26 @@ impl HttpCustodyClient {
     }
 }
 
+fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    for (name, value) in arkhe_telemetry::current_w3c_headers() {
+        req = req.header(name, value);
+    }
+    req
+}
+
 #[async_trait]
 impl CustodyClient for HttpCustodyClient {
     async fn commit(&self, req: &CustodyCommitRequest) -> Result<CustodyCommitResponse, String> {
         let url = format!("{}/v1/custody/commit", self.base_url);
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.bearer_token)
-            .json(req)
-            .send()
-            .await
-            .map_err(|e| format!("custody commit HTTP error: {e}"))?;
+        let resp = apply_w3c_headers(
+            self.client
+                .post(&url)
+                .bearer_auth(&self.bearer_token)
+                .json(req),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("custody commit HTTP error: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -118,14 +126,15 @@ impl CustodyClient for HttpCustodyClient {
         receipt_id: &str,
     ) -> Result<Option<MultiRailCustodyBundle>, String> {
         let url = format!("{}/v1/custody/proofs/{receipt_id}", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.bearer_token)
-            .header("x-tenant-id", tenant_id)
-            .send()
-            .await
-            .map_err(|e| format!("custody proof lookup HTTP error: {e}"))?;
+        let resp = apply_w3c_headers(
+            self.client
+                .get(&url)
+                .bearer_auth(&self.bearer_token)
+                .header("x-tenant-id", tenant_id),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("custody proof lookup HTTP error: {e}"))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -150,15 +159,16 @@ impl CustodyClient for HttpCustodyClient {
             "{}/v1/custody/proofs/{receipt_id}/compensate",
             self.base_url
         );
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.bearer_token)
-            .header("x-tenant-id", tenant_id)
-            .json(req)
-            .send()
-            .await
-            .map_err(|e| format!("custody compensate HTTP error: {e}"))?;
+        let resp = apply_w3c_headers(
+            self.client
+                .post(&url)
+                .bearer_auth(&self.bearer_token)
+                .header("x-tenant-id", tenant_id)
+                .json(req),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("custody compensate HTTP error: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
