@@ -12,6 +12,12 @@ pub mod onnx_reranker;
 pub mod retrieval;
 pub mod vq_tokenv;
 
+pub use retrieval::{
+    rag_chaff_rejections_total, shannon_entropy_bits, ChaffGuardError, ChaffGuardReport,
+    ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy,
+    METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+};
+
 /// Prefixo padrão para tokens canário sintéticos do ecossistema Arkhe.
 pub const DEFAULT_CANARY_PREFIX: &str = "ARKHE_CANARY_";
 
@@ -717,12 +723,14 @@ pub struct RetrievalChunk {
     pub expected_digest: Digest32,
     pub source_ref: Digest32,
 }
-/// Executa recuperação autorizada aplicando política explícita de DLP/canário (`EgressDlpPolicy`).
-pub fn authorized_retrieval_with_policy<'a>(
+/// Recuperação autorizada aplicando simultaneamente a política anti-chaff por tenant
+/// (`TenantIngestionPolicy`) e a política de DLP/canário/Markdown (`EgressDlpPolicy`).
+pub fn authorized_retrieval_with_policies<'a>(
     tenant: &str,
     subject: &str,
     chunks: &'a [RetrievalChunk],
-    policy: &EgressDlpPolicy,
+    ingestion_policy: &TenantIngestionPolicy,
+    dlp_policy: &EgressDlpPolicy,
 ) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
     if tenant.trim().is_empty() || subject.trim().is_empty() {
         return Err("identity required");
@@ -737,15 +745,67 @@ pub fn authorized_retrieval_with_policy<'a>(
         {
             return Err("invalid retrieved chunk");
         }
-        if policy.scan_bytes(&chunk.content).is_err() {
+        if dlp_policy.scan_bytes(&chunk.content).is_err() {
             return Err("chunk blocked by DLP/canary policy");
         }
         result.push(chunk);
     }
-    if result.len() > 32 {
+    if result.len() > ingestion_policy.max_chunks_per_window {
+        let mut guard =
+            TenantChaffGuard::new(ingestion_policy.clone()).map_err(|_| "invalid chaff policy")?;
+        let texts: Vec<std::borrow::Cow<'_, str>> = result
+            .iter()
+            .map(|c| String::from_utf8_lossy(&c.content))
+            .collect();
+        let _ = guard.admit_texts(tenant, texts.iter().map(|s| s.as_ref()));
         return Err("retrieval budget exceeded");
     }
+    let mut guard =
+        TenantChaffGuard::new(ingestion_policy.clone()).map_err(|_| "invalid chaff policy")?;
+    let texts: Vec<std::borrow::Cow<'_, str>> = result
+        .iter()
+        .map(|c| String::from_utf8_lossy(&c.content))
+        .collect();
+    guard
+        .admit_texts(tenant, texts.iter().map(|s| s.as_ref()))
+        .map_err(|err| match err.reason {
+            ChaffRejectionReason::DuplicateFlood => "duplicate chunk flood rejected",
+            ChaffRejectionReason::NearDuplicateFlood => "near-duplicate chunk flood rejected",
+            ChaffRejectionReason::LowEntropyChaff => "low-entropy chaff chunk rejected",
+            ChaffRejectionReason::LowLexicalDensity => "low-density chaff chunk rejected",
+            ChaffRejectionReason::WindowQuotaExceeded => "retrieval budget exceeded",
+            ChaffRejectionReason::EmptyTenant => "identity required",
+            ChaffRejectionReason::InvalidPolicy => "invalid chaff policy",
+        })?;
     Ok(result)
+}
+
+/// Recuperação autorizada com guarda determinística anti-chaff, anti-duplicação e cota por tenant
+/// (mantendo a barreira padrão DLP/canário ativa).
+pub fn authorized_retrieval_with_policy<'a>(
+    tenant: &str,
+    subject: &str,
+    chunks: &'a [RetrievalChunk],
+    policy: &TenantIngestionPolicy,
+) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
+    authorized_retrieval_with_policies(tenant, subject, chunks, policy, &EgressDlpPolicy::default())
+}
+
+/// Executa recuperação autorizada aplicando política explícita de DLP/canário (`EgressDlpPolicy`)
+/// junto da guarda anti-chaff padrão.
+pub fn authorized_retrieval_with_dlp_policy<'a>(
+    tenant: &str,
+    subject: &str,
+    chunks: &'a [RetrievalChunk],
+    policy: &EgressDlpPolicy,
+) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
+    authorized_retrieval_with_policies(
+        tenant,
+        subject,
+        chunks,
+        &TenantIngestionPolicy::default(),
+        policy,
+    )
 }
 
 pub fn authorized_retrieval<'a>(
@@ -753,5 +813,11 @@ pub fn authorized_retrieval<'a>(
     subject: &str,
     chunks: &'a [RetrievalChunk],
 ) -> Result<Vec<&'a RetrievalChunk>, &'static str> {
-    authorized_retrieval_with_policy(tenant, subject, chunks, &EgressDlpPolicy::default())
+    authorized_retrieval_with_policies(
+        tenant,
+        subject,
+        chunks,
+        &TenantIngestionPolicy::default(),
+        &EgressDlpPolicy::default(),
+    )
 }

@@ -83,8 +83,7 @@ async fn run() -> Result<(), String> {
     )
     .await?;
     let bundle = if args.enqueue {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
+        let pool = arkhe_sql::pool::PgPoolConfig::from_env(1)
             .connect(&url)
             .await
             .map_err(|_| "preview queue database unavailable")?;

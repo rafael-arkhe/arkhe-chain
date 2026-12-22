@@ -14,7 +14,7 @@ use arkhe_core::{
     CanonicalEncode, Digest32,
 };
 use async_trait::async_trait;
-use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
+use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_COHORT_RESOLUTIONS: usize = 100_000;
@@ -32,10 +32,27 @@ pub struct PgWormGraph {
     calibration_delta_rows_loaded: std::sync::atomic::AtomicU64,
 }
 impl PgWormGraph {
+    /// Configuração canônica do pool de runtime compatível com PgBouncer (`poolMode: transaction`).
+    pub fn pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(5, std::time::Duration::from_secs(5))
+    }
+
+    /// Configuração canônica do pool lazy offline compatível com PgBouncer (`poolMode: transaction`).
+    pub fn lazy_pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(
+            1,
+            std::time::Duration::from_millis(100),
+        )
+    }
+
+    /// Configuração canônica do pool de migração compatível com PgBouncer (`poolMode: transaction`).
+    pub fn migrate_pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env(1)
+    }
+
     /// Deployment-only entry point. Runtime requests never run migrations.
     pub async fn migrate(url: &str) -> Result<(), String> {
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
+        let pool = Self::migrate_pool_config()
             .connect(url)
             .await
             .map_err(|e| e.to_string())?;
@@ -74,9 +91,7 @@ impl PgWormGraph {
         if tenant.trim().is_empty() {
             return Err("tenant is required".into());
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(std::time::Duration::from_millis(100))
+        let pool = Self::lazy_pool_config()
             .connect_lazy(url)
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -100,9 +115,7 @@ impl PgWormGraph {
         if stream_id.trim().is_empty() {
             return Err("stream is required".into());
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = Self::pool_config()
             .connect(url)
             .await
             .map_err(|e| e.to_string())?;
@@ -1536,5 +1549,34 @@ mod tests {
         assert!(unverified_parents(&[a, b], &[b, a]).is_empty());
         assert_eq!(unverified_parents(&[a, b, c, b], &[a, b]), vec![c]);
         assert_eq!(unverified_parents(&[c], &[a, b]), vec![c]);
+    }
+
+    #[tokio::test]
+    async fn pg_wormgraph_pool_config_disables_statement_cache_by_default() {
+        for cfg in [
+            PgWormGraph::pool_config(),
+            PgWormGraph::lazy_pool_config(),
+            PgWormGraph::migrate_pool_config(),
+        ] {
+            assert_eq!(cfg.statement_cache_capacity, 0);
+            let opts = cfg
+                .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+                .expect("PgConnectOptions válido");
+            assert!(
+                format!("{opts:?}").contains("statement_cache_capacity: 0"),
+                "PgWormGraph deve desabilitar statement_cache_capacity por padrão, obtido: {opts:?}"
+            );
+        }
+
+        let lazy = PgWormGraph::connect_lazy_unverified(
+            "postgres://arkhe:secret@127.0.0.1:6432/arkhe",
+            "tenant-pgbouncer",
+        )
+        .expect("connect_lazy_unverified deve construir pool válido");
+        let lazy_opts = format!("{:?}", lazy.pool.connect_options());
+        assert!(
+            lazy_opts.contains("statement_cache_capacity: 0"),
+            "connect_lazy_unverified deve aplicar statement_cache_capacity: 0 no pool, obtido: {lazy_opts}"
+        );
     }
 }

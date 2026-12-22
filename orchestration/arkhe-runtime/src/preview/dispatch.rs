@@ -31,13 +31,16 @@ pub enum Completion {
     Retry(String),
 }
 impl PreviewQueue {
+    /// Configuração canônica do pool compatível com PgBouncer (`poolMode: transaction`).
+    pub fn pool_config() -> arkhe_sql::pool::PgPoolConfig {
+        arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(6, std::time::Duration::from_secs(5))
+    }
+
     pub async fn connect(url: &str, tenant: &str) -> Result<Self, String> {
         if tenant.trim().is_empty() {
             return Err("tenant required".into());
         }
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(6)
-            .acquire_timeout(std::time::Duration::from_secs(5))
+        let pool = Self::pool_config()
             .connect(url)
             .await
             .map_err(|_| "preview database unavailable")?;
@@ -292,4 +295,22 @@ async fn event(
 }
 fn db(_: sqlx::Error) -> String {
     "preview dispatch database operation failed".into()
+}
+
+#[cfg(test)]
+mod pgbouncer_pool_tests {
+    use super::*;
+
+    #[test]
+    fn pg_pool_config_disables_statement_cache_for_pgbouncer() {
+        let cfg = PreviewQueue::pool_config();
+        assert_eq!(cfg.statement_cache_capacity, 0);
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+            .expect("PgConnectOptions válido");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PreviewQueue deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
+    }
 }

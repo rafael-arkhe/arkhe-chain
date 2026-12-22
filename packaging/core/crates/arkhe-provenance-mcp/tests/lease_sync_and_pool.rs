@@ -50,6 +50,35 @@ fn pg_pool_config_applies_safe_production_defaults_and_env_overrides() {
     assert_eq!(fallback, defaults);
 }
 
+#[tokio::test]
+async fn pg_pool_config_connect_options_disables_statement_cache_by_default() {
+    let cfg = PgPoolConfig::default();
+    let opts = cfg
+        .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+        .expect("PgConnectOptions válido");
+    assert!(
+        format!("{opts:?}").contains("statement_cache_capacity: 0"),
+        "PgPoolConfig::connect_options deve desabilitar statement_cache_capacity por padrão, obtido: {opts:?}"
+    );
+
+    let lazy_pool = cfg.build_options().connect_lazy_with(opts);
+    let pool_opts_debug = format!("{:?}", lazy_pool.connect_options());
+    assert!(
+        pool_opts_debug.contains("statement_cache_capacity: 0"),
+        "PgPool criado com connect_options deve manter statement_cache_capacity: 0, obtido: {pool_opts_debug}"
+    );
+
+    // Quando ARKHE_PG_TRANSACTION_POOLING=true, força 0 mesmo se houver override.
+    assert_eq!(
+        PgPoolConfig::resolve_statement_cache_capacity_with(|k| match k {
+            "ARKHE_PG_TRANSACTION_POOLING" => Some("true".to_string()),
+            "ARKHE_PG_STATEMENT_CACHE_CAPACITY" => Some("64".to_string()),
+            _ => None,
+        }),
+        0
+    );
+}
+
 #[test]
 fn lease_duration_always_exceeds_retry_policy_max_window() {
     let default_policy = RetryPolicy::default();
