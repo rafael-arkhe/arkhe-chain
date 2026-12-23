@@ -22,6 +22,48 @@ function isHealthProbeRoute(route) {
   return healthPattern.test(name) || healthPattern.test(path);
 }
 
+function findAllZeroHexSignatures(node, pathLabel = 'slo-budgets') {
+  const errors = [];
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => {
+      errors.push(...findAllZeroHexSignatures(item, `${pathLabel}[${idx}]`));
+    });
+    return errors;
+  }
+  if (!node || typeof node !== 'object') {
+    return errors;
+  }
+  for (const [key, val] of Object.entries(node)) {
+    const childPath = `${pathLabel}.${key}`;
+    if (typeof val === 'string' && /signature/i.test(key) && /^0+$/.test(val.trim())) {
+      errors.push(`${childPath}: assinatura hexadecimal zerada (${val.trim().length} zeros) proibida em slo-budgets.json`);
+    } else if (val && typeof val === 'object') {
+      errors.push(...findAllZeroHexSignatures(val, childPath));
+    }
+  }
+  return errors;
+}
+
+function validateSignedBodyRoutes(budgets) {
+  const errors = [];
+  errors.push(...findAllZeroHexSignatures(budgets));
+  const services = budgets?.services ?? {};
+  for (const [svcName, svc] of Object.entries(services)) {
+    const routes = Array.isArray(svc?.routes) ? svc.routes : [];
+    for (const route of routes) {
+      if (route?.requires_signed_body === true) {
+        if (typeof route.body_env !== 'string' || route.body_env.trim().length === 0) {
+          errors.push(`services.${svcName}.routes.${route.name || route.path}: requires_signed_body exige body_env não vazio`);
+        }
+        if (route.body !== undefined) {
+          errors.push(`services.${svcName}.routes.${route.name || route.path}: requires_signed_body não pode declarar body fixo hardcoded`);
+        }
+      }
+    }
+  }
+  return errors;
+}
+
 function validateSloBudgetsParity(budgets, blueprints) {
   const errors = [];
   if (!budgets || typeof budgets !== 'object') {
@@ -106,6 +148,7 @@ function validateSloBudgetsParity(budgets, blueprints) {
       errors.push(`profiles.${profile}.fail_on_missing_auth deve ser true (fail-closed) para impedir filtro silencioso de rotas autenticadas`);
     }
   }
+  errors.push(...validateSignedBodyRoutes(budgets));
   return errors;
 }
 
@@ -169,12 +212,24 @@ function loadK6SloScript(env, budgetsOverride = null, runtimeOptions = {}) {
 
   const requests = [];
   const checkResults = [];
+  const warnings = [];
   const statusByRoute = runtimeOptions.statusByRoute ?? {};
+  const virtualFiles = runtimeOptions.files ?? {};
   const sandbox = {
     __ENV: { ...env },
     __VU: runtimeOptions.vu ?? 1,
     __ITER: runtimeOptions.iterStart ?? 0,
+    console: {
+      warn: (...args) => {
+        warnings.push(args.map((arg) => String(arg)).join(' '));
+      },
+      log: () => {},
+      error: () => {},
+    },
     open: (relPath) => {
+      if (Object.prototype.hasOwnProperty.call(virtualFiles, relPath)) {
+        return virtualFiles[relPath];
+      }
       if (budgetsOverride !== null && relPath.endsWith('slo-budgets.json')) {
         return JSON.stringify(budgetsOverride);
       }
@@ -208,7 +263,7 @@ function loadK6SloScript(env, budgetsOverride = null, runtimeOptions = {}) {
     sandbox.__ITER += 1;
     return result;
   };
-  return { options: sandbox.__k6Exports.options, runSloIteration, requests, checkResults };
+  return { options: sandbox.__k6Exports.options, runSloIteration, requests, checkResults, warnings };
 }
 
 function resolveOpenApiRef(spec, schema) {
@@ -363,7 +418,33 @@ function validateServiceRoutesAgainstOpenApi(serviceName, serviceCfg, spec) {
 
     const reqBody = operation.requestBody;
     const jsonSchema = reqBody?.content?.['application/json']?.schema;
-    if (reqBody?.required === true && route.body === undefined) {
+    if (route.requires_signed_body === true) {
+      if (typeof route.body_env !== 'string' || route.body_env.trim().length === 0) {
+        errors.push(`${serviceName}.${route.name}: requires_signed_body exige body_env não vazio`);
+      }
+      if (route.body !== undefined) {
+        errors.push(`${serviceName}.${route.name}: requires_signed_body não pode declarar body fixo hardcoded`);
+        if (jsonSchema) {
+          errors.push(
+            ...validateValueAgainstOpenApiSchema(
+              route.body,
+              jsonSchema,
+              spec,
+              `${serviceName}.${route.name}.body`,
+            ),
+          );
+        }
+      } else if (route.body_schema_example !== undefined && jsonSchema) {
+        errors.push(
+          ...validateValueAgainstOpenApiSchema(
+            route.body_schema_example,
+            jsonSchema,
+            spec,
+            `${serviceName}.${route.name}.body_schema_example`,
+          ),
+        );
+      }
+    } else if (reqBody?.required === true && route.body === undefined) {
       errors.push(`${serviceName}.${route.name}: requestBody obrigatório ausente para ${method.toUpperCase()} ${route.path}`);
     } else if (route.body !== undefined && jsonSchema) {
       errors.push(
@@ -485,15 +566,31 @@ test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected
   assert.equal(assistantFallbackReq.params.headers.Origin, 'http://127.0.0.1:3003');
   assert.equal(assistantFallbackReq.params.headers.Authorization, undefined);
 
-  // Execução VM de http-slo.k6.js: arkhe-custody interpola ${VU}/${ITER} em Idempotency-Key e valida status 201.
+  // Execução VM de http-slo.k6.js: arkhe-custody interpola ${VU}/${ITER} em Idempotency-Key e valida status 201 com fixture assinada.
+  const signedCustodyFixture = {
+    ...custodyCommitRoute.body_schema_example,
+    snapshot_checkpoint: {
+      ...custodyCommitRoute.body_schema_example.snapshot_checkpoint,
+      key_id: 'default',
+      signature_hex: 'ab'.repeat(64),
+    },
+  };
   const custodyRun = loadK6SloScript(
     {
       TARGET_SERVICE: 'arkhe-custody',
       PROFILE: 'load',
       AUTH_TOKEN: 'token-custody-slo',
+      CUSTODY_COMMIT_BODY_FILE: '/virtual/custody-commit-signed.json',
     },
     null,
-    { vu: 3, iterStart: 0, statusByRoute: { commit: 201 } },
+    {
+      vu: 3,
+      iterStart: 0,
+      statusByRoute: { commit: 201 },
+      files: {
+        '/virtual/custody-commit-signed.json': JSON.stringify(signedCustodyFixture),
+      },
+    },
   );
   custodyRun.runSloIteration();
   custodyRun.runSloIteration();
@@ -507,6 +604,8 @@ test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected
     'iterações distintas de arkhe-custody devem gerar Idempotency-Key únicas',
   );
   assert.equal(commitReqs[0].params.headers.Authorization, 'Bearer token-custody-slo');
+  assert.equal(JSON.parse(commitReqs[0].payload).snapshot_checkpoint.key_id, 'default');
+  assert.equal(JSON.parse(commitReqs[0].payload).snapshot_checkpoint.signature_hex, 'ab'.repeat(64));
   assert.ok(
     custodyRun.checkResults.some((c) => c.label === 'arkhe-custody:commit status 201' && c.passed),
     'check de arkhe-custody:commit deve validar status 201',
@@ -581,6 +680,120 @@ test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e
   assert.deepEqual(
     swapGatewayRun.requests.map((req) => req.params.tags.route),
     ['health', 'public_keys', 'policy'],
+  );
+});
+
+test('scripts/load/http-slo.k6.js falha fechado sem fixture assinada para arkhe-custody e rejeita signature_hex zerada em slo-budgets.json', () => {
+  const budgets = JSON.parse(readFileSync(new URL('../../../scripts/load/slo-budgets.json', import.meta.url), 'utf8'));
+  const custodyCommitRoute = budgets.services['arkhe-custody'].routes.find((r) => r.path === '/v1/custody/commit');
+  assert.ok(custodyCommitRoute, 'arkhe-custody deve definir rota /v1/custody/commit');
+  assert.equal(custodyCommitRoute.requires_signed_body, true, 'arkhe-custody.commit deve declarar requires_signed_body: true');
+  assert.equal(custodyCommitRoute.body_env, 'CUSTODY_COMMIT_BODY_FILE', 'arkhe-custody.commit deve declarar body_env CUSTODY_COMMIT_BODY_FILE');
+  assert.equal(custodyCommitRoute.body, undefined, 'arkhe-custody.commit não pode embutir body hardcoded com assinatura falsa');
+  assert.equal(
+    custodyCommitRoute.body_schema_example?.snapshot_checkpoint?.key_id,
+    'default',
+    'exemplo de schema de arkhe-custody.commit deve usar key_id "default" alinhado a apps/arkhe-custody/src/main.rs',
+  );
+
+  // Contrato em slo-budgets.json não pode conter nenhuma assinatura hexadecimal zerada.
+  assert.deepEqual(validateSignedBodyRoutes(budgets), []);
+
+  // Regressão: assinatura all-zero em slo-budgets.json deve ser rejeitada.
+  const zeroSigBudgets = structuredClone(budgets);
+  zeroSigBudgets.services['arkhe-custody'].routes.find((r) => r.path === '/v1/custody/commit').body_schema_example.snapshot_checkpoint.signature_hex =
+    '0'.repeat(128);
+  assert.ok(
+    validateSignedBodyRoutes(zeroSigBudgets).some((err) => err.includes('assinatura hexadecimal zerada')),
+    'signature_hex all-zero em slo-budgets.json deve falhar na validação do contrato',
+  );
+
+  // Regressão: rota com requires_signed_body sem body_env deve ser rejeitada.
+  const missingBodyEnvBudgets = structuredClone(budgets);
+  delete missingBodyEnvBudgets.services['arkhe-custody'].routes.find((r) => r.path === '/v1/custody/commit').body_env;
+  assert.ok(
+    validateSignedBodyRoutes(missingBodyEnvBudgets).some((err) => err.includes('body_env')),
+    'rota requires_signed_body sem body_env deve falhar na validação do contrato',
+  );
+
+  // Fail-closed em load, stress e smoke+REQUIRE_AUTH_ROUTES=1 sem CUSTODY_COMMIT_BODY_FILE.
+  for (const envCase of [
+    { TARGET_SERVICE: 'arkhe-custody', PROFILE: 'load', AUTH_TOKEN: 'token-custody-slo' },
+    { TARGET_SERVICE: 'arkhe-custody', PROFILE: 'stress', AUTH_TOKEN: 'token-custody-slo' },
+    { TARGET_SERVICE: 'arkhe-custody', PROFILE: 'smoke', AUTH_TOKEN: 'token-custody-slo', REQUIRE_AUTH_ROUTES: '1' },
+  ]) {
+    assert.throws(
+      () => loadK6SloScript(envCase),
+      /FAIL_CLOSED[\s\S]*CUSTODY_COMMIT_BODY_FILE/,
+      `http-slo.k6.js deve falhar fechado (${envCase.PROFILE}) sem fixture assinada em CUSTODY_COMMIT_BODY_FILE`,
+    );
+  }
+
+  // Fail-closed se a fixture injetada contiver signature_hex zerada.
+  const zeroSigFixture = {
+    ...custodyCommitRoute.body_schema_example,
+    snapshot_checkpoint: {
+      ...custodyCommitRoute.body_schema_example.snapshot_checkpoint,
+      key_id: 'default',
+      signature_hex: '0'.repeat(128),
+    },
+  };
+  assert.throws(
+    () =>
+      loadK6SloScript({
+        TARGET_SERVICE: 'arkhe-custody',
+        PROFILE: 'load',
+        AUTH_TOKEN: 'token-custody-slo',
+        CUSTODY_COMMIT_BODY_FILE_JSON: JSON.stringify(zeroSigFixture),
+      }),
+    /FAIL_CLOSED[\s\S]*signature_hex|zerada/i,
+    'http-slo.k6.js deve rejeitar fixture injetada com signature_hex zerada',
+  );
+
+  // Em smoke sem fixture assinada, pular apenas a rota commit com aviso explícito, mantendo healthz e readyz ativos.
+  const smokeSkipRun = loadK6SloScript({
+    TARGET_SERVICE: 'arkhe-custody',
+    PROFILE: 'smoke',
+    AUTH_TOKEN: 'token-custody-slo',
+  });
+  smokeSkipRun.runSloIteration();
+  assert.deepEqual(
+    smokeSkipRun.requests.map((req) => req.params.tags.route),
+    ['healthz', 'readyz'],
+    'smoke sem CUSTODY_COMMIT_BODY_FILE deve manter healthz e readyz ativos e pular apenas commit',
+  );
+  assert.ok(
+    smokeSkipRun.warnings.some((msg) => msg.includes('commit') && msg.includes('CUSTODY_COMMIT_BODY_FILE')),
+    'smoke ao pular rota requires_signed_body deve emitir aviso explícito',
+  );
+
+  // Injeção via CUSTODY_COMMIT_BODY_FILE_JSON (inline JSON) no perfil load executa commit com payload assinado.
+  const validFixture = {
+    ...custodyCommitRoute.body_schema_example,
+    snapshot_checkpoint: {
+      ...custodyCommitRoute.body_schema_example.snapshot_checkpoint,
+      key_id: 'default',
+      signature_hex: 'cd'.repeat(64),
+    },
+  };
+  const inlineRun = loadK6SloScript(
+    {
+      TARGET_SERVICE: 'arkhe-custody',
+      PROFILE: 'load',
+      AUTH_TOKEN: 'token-custody-slo',
+      CUSTODY_COMMIT_BODY_FILE_JSON: JSON.stringify(validFixture),
+    },
+    null,
+    { vu: 2, iterStart: 4, statusByRoute: { commit: 201 } },
+  );
+  inlineRun.runSloIteration();
+  const inlineCommitReq = inlineRun.requests.find((req) => req.params.tags.route === 'commit');
+  assert.ok(inlineCommitReq, 'rota commit deve executar com CUSTODY_COMMIT_BODY_FILE_JSON');
+  assert.equal(inlineCommitReq.params.headers['Idempotency-Key'], 'slo-custody-2-4');
+  assert.equal(JSON.parse(inlineCommitReq.payload).snapshot_checkpoint.signature_hex, 'cd'.repeat(64));
+  assert.ok(
+    inlineRun.checkResults.some((c) => c.label === 'arkhe-custody:commit status 201' && c.passed),
+    'check de commit via CUSTODY_COMMIT_BODY_FILE_JSON deve validar status 201',
   );
 });
 
