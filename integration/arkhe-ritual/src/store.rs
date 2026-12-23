@@ -7,6 +7,64 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+/// Papel PostgreSQL de menor privilégio aplicado via `SET LOCAL ROLE` em uma transação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RitualRole {
+    /// Sessão de aplicação isolada por tenant (`app.tenant_id` obrigatório).
+    App,
+    /// Worker em segundo plano para despacho, entrega e reconciliação entre tenants.
+    Worker,
+    /// Operação administrativa de host (`ritual_control`, `ritual_policies`, `ritual_destination_keys`).
+    Admin,
+}
+
+impl RitualRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "arkhe_ritual_app",
+            Self::Worker => "arkhe_ritual_worker",
+            Self::Admin => "arkhe_ritual_admin",
+        }
+    }
+}
+
+/// Abre uma transação escopada com `SET LOCAL ROLE arkhe_ritual_app` e
+/// `set_config('app.tenant_id', $1, true)` para isolamento estrito por tenant sob FORCE RLS.
+pub async fn begin_tenant_tx<'a>(
+    pool: &'a PgPool,
+    tenant: Uuid,
+) -> Result<Transaction<'a, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL ROLE arkhe_ritual_app")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Abre uma transação escopada com `SET LOCAL ROLE arkhe_ritual_worker` para operações
+/// de despacho, entrega e reconciliação de efeitos.
+pub async fn begin_worker_tx<'a>(pool: &'a PgPool) -> Result<Transaction<'a, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL ROLE arkhe_ritual_worker")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Abre uma transação escopada com `SET LOCAL ROLE arkhe_ritual_admin` para mutações
+/// nas tabelas globais de controle do host.
+pub async fn begin_admin_tx<'a>(pool: &'a PgPool) -> Result<Transaction<'a, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL ROLE arkhe_ritual_admin")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 pub struct Store {
     pool: PgPool,
     gate: VerifyingKey,
