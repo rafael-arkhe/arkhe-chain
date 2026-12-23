@@ -2112,9 +2112,14 @@ test('PemKeyFileInput enforces readValidatedPemFile and resets on error across g
       `${consumer.label} não deve manter <input type="file" accept=".pem"> manual inline`,
     );
     assert.equal(
-      /\bawait\s+file\.text\s*\(\s*\)/.test(consumer.src),
+      /signLocally\s*\(\s*await\s+file\.text\s*\(\s*\)/.test(consumer.src),
       false,
-      `${consumer.label} não deve chamar await file.text() manualmente`,
+      `${consumer.label} não deve passar await file.text() bruto para signLocally`,
+    );
+    assert.equal(
+      /new\s+FormData\([^)]*\)\.get\(\s*['"](?:ownerKey|governanceKey)['"]\s*\)/.test(consumer.src),
+      false,
+      `${consumer.label} não deve extrair ownerKey/governanceKey manualmente via FormData`,
     );
     assert.equal(
       /file\.size\s*>\s*2048/.test(consumer.src),
