@@ -19,6 +19,10 @@ use crate::{
     providers::{validate_provider_url, ProviderAdapterRegistry},
     queue::{LeasedBrokerJob, UncertainJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
+    temporal_guard::{
+        is_med2_blocking_status, DefaultTemporalReconciliationGuard, TemporalGuardDecision,
+        TemporalReconciliationGuard,
+    },
 };
 use arkhe_barrier::MediatedGrant;
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
@@ -436,6 +440,13 @@ impl Ap2PaymentExecutor {
                 Ok(ProviderQueryOutcome::ConfirmedNotExecuted)
             }
             "pending" | "in_flight" | "processing" => Ok(ProviderQueryOutcome::StillPending),
+            other if is_med2_blocking_status(other) => Ok(ProviderQueryOutcome::Unresolvable {
+                reason: parsed.reason.unwrap_or_else(|| {
+                    format!(
+                        "FAIL_CLOSED: MED 2.0 status '{other}' no trilho '{network}' exige revisão manual"
+                    )
+                }),
+            }),
             other => Ok(ProviderQueryOutcome::Unresolvable {
                 reason: parsed.reason.unwrap_or_else(|| {
                     format!("unrecognized settlement rail status '{other}' for network '{network}'")
@@ -479,6 +490,20 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             return Err(
                 "FAIL_CLOSED: invalid verified payment execution payee or instrument".into(),
             );
+        }
+
+        // Substitui o replay cego de Idempotency-Key pela guarda temporal fail-closed
+        // antes de enviar qualquer POST ao trilho de liquidação.
+        let now_unix = unix_now_ns() / 1_000_000_000;
+        let guard = DefaultTemporalReconciliationGuard;
+        let ctx = guard.extract_context(&execution.network, &job.payload, now_unix);
+        match guard.evaluate_dispatch(&ctx) {
+            TemporalGuardDecision::Allow => {}
+            TemporalGuardDecision::RequireNewSingleUseAndCandidateAct { reason, .. }
+            | TemporalGuardDecision::EscalateMed2Hold { reason, .. }
+            | TemporalGuardDecision::DeferPixPost21h { reason, .. } => {
+                return Err(format!("FAIL_CLOSED: {reason}"));
+            }
         }
 
         let op_hex = job.operation_id.to_hex();
