@@ -423,8 +423,8 @@ export function RevisionComparator({ document }: { document: Document }) {
                   </caption>
                   <thead>
                     <tr>
-                      <th colSpan={3}>Revisão base (v{baseEntry.revision})</th>
-                      <th colSpan={3}>Revisão alvo (v{targetEntry.revision})</th>
+                      <th colSpan={3} scope="colgroup">Revisão base (v{baseEntry.revision})</th>
+                      <th colSpan={3} scope="colgroup">Revisão alvo (v{targetEntry.revision})</th>
                     </tr>
                   </thead>
                   <tbody>

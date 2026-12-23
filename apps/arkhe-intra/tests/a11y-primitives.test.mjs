@@ -78,10 +78,10 @@ test('PublicMain landmark wraps /verificar/pix without nesting <main> on arkhe-e
   const publicPix = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   assert.match(
     publicPix,
-    /<main id="conteudo" tabIndex=\{-1\}[^>]*>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/main>/,
-    '/verificar/pix <main id="conteudo"> must set tabIndex={-1} for programmatic skip-link focus (WCAG 2.2 SC 2.4.1)',
+    /<PublicMain\s+className="e02-page">[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/PublicMain>/,
+    '/verificar/pix must wrap content in <PublicMain className="e02-page"> for skip-link and programmatic focus (WCAG 2.2 SC 2.4.1)',
   );
-  assert.equal((publicPix.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
+  assert.equal((publicPix.match(/<main\b/g) || []).length, 0, '/verificar/pix must not render an ad-hoc <main> alongside PublicMain');
 
   const enterpriseRecibos = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/recibos/page.tsx'), 'utf8');
   assert.equal(enterpriseRecibos.includes('<main'), false, 'enterprise /recibos must not render its own <main>');
@@ -457,10 +457,10 @@ test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.
       skipHref: '#conteudo',
     },
     {
-      relPath: 'app/verificar/pix/page.tsx',
+      relPath: 'components/ui.tsx',
       tagName: 'main',
       id: 'conteudo',
-      skipHref: null,
+      skipHref: '#conteudo',
     },
     {
       relPath: 'app/registro/page.tsx',

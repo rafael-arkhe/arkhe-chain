@@ -9,6 +9,23 @@ export interface PublicMainProps {
   skipLabel?: string;
 }
 
+export function PublicMain({
+  children,
+  className = 'main-content',
+  skipLabel = 'Pular para o conteúdo',
+}: PublicMainProps) {
+  return (
+    <>
+      <a className="skip" href="#conteudo">
+        {skipLabel}
+      </a>
+      <main id="conteudo" tabIndex={-1} className={className}>
+        {children}
+      </main>
+    </>
+  );
+}
+
 export interface QueryPanelStateProps {
   isPending: boolean;
   isError: boolean;
@@ -75,7 +92,6 @@ export {
   LoadingCards,
   Notice,
   PageTitle,
-  PublicMain,
   TAU,
   TauBadge,
 } from '@arkhe/ui';
