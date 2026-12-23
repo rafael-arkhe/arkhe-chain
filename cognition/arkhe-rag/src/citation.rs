@@ -1229,7 +1229,6 @@ fn parse_model_proto(buf: &[u8]) -> Result<OnnxGraph, NliModelError> {
 }
 
 impl OnnxGraph {
-    #[allow(dead_code)]
     fn resolve_tensor<'a>(
         &'a self,
         activations: &'a HashMap<&'a str, Vec<f32>>,
@@ -1245,16 +1244,12 @@ impl OnnxGraph {
     }
 
     fn run_cross_encoder(&self, features: &[f32; 8]) -> Result<[f64; 3], NliModelError> {
-        let mut env: HashMap<String, Vec<f32>> = self
-            .initializers
-            .iter()
-            .map(|(k, t)| (k.clone(), t.data.clone()))
-            .collect();
-        env.insert("input".to_string(), features.to_vec());
+        let mut activations: HashMap<&str, Vec<f32>> = HashMap::with_capacity(self.nodes.len() + 1);
+        activations.insert("input", features.to_vec());
 
-        let mut last_output = String::new();
+        let mut last_output: Option<&str> = None;
         for node in &self.nodes {
-            let out_name = node.outputs.first().ok_or_else(|| {
+            let out_name = node.outputs.first().map(String::as_str).ok_or_else(|| {
                 NliModelError::InvalidOnnxFormat("node missing output name".into())
             })?;
             match node.op_type.as_str() {
@@ -1264,9 +1259,11 @@ impl OnnxGraph {
                             "Gemm requires at least 2 inputs".into(),
                         ));
                     }
-                    let x = env.get(&node.inputs[0]).ok_or_else(|| {
-                        NliModelError::InvalidOnnxFormat("missing Gemm input A".into())
-                    })?;
+                    let x = self
+                        .resolve_tensor(&activations, &node.inputs[0])
+                        .map_err(|_| {
+                            NliModelError::InvalidOnnxFormat("missing Gemm input A".into())
+                        })?;
                     let w_tensor = self.initializers.get(&node.inputs[1]).ok_or_else(|| {
                         NliModelError::InvalidOnnxFormat("missing Gemm weight B".into())
                     })?;
@@ -1283,35 +1280,46 @@ impl OnnxGraph {
                         }
                     }
                     if let Some(bias_name) = node.inputs.get(2) {
-                        if let Some(bias) = env.get(bias_name) {
+                        if let Ok(bias) = self.resolve_tensor(&activations, bias_name) {
                             for (slot, &bv) in out.iter_mut().zip(bias.iter()) {
                                 *slot += bv;
                             }
                         }
                     }
-                    env.insert(out_name.clone(), out);
+                    activations.insert(out_name, out);
                 }
                 "Relu" => {
-                    let x = env.get(&node.inputs[0]).ok_or_else(|| {
+                    let input_name = node.inputs.first().ok_or_else(|| {
                         NliModelError::InvalidOnnxFormat("missing Relu input".into())
                     })?;
-                    env.insert(out_name.clone(), x.iter().map(|&v| v.max(0.0)).collect());
+                    let x = self.resolve_tensor(&activations, input_name).map_err(|_| {
+                        NliModelError::InvalidOnnxFormat("missing Relu input".into())
+                    })?;
+                    let out = x.iter().map(|&v| v.max(0.0)).collect();
+                    activations.insert(out_name, out);
                 }
                 "Tanh" => {
-                    let x = env.get(&node.inputs[0]).ok_or_else(|| {
+                    let input_name = node.inputs.first().ok_or_else(|| {
                         NliModelError::InvalidOnnxFormat("missing Tanh input".into())
                     })?;
-                    env.insert(out_name.clone(), x.iter().map(|&v| v.tanh()).collect());
+                    let x = self.resolve_tensor(&activations, input_name).map_err(|_| {
+                        NliModelError::InvalidOnnxFormat("missing Tanh input".into())
+                    })?;
+                    let out = x.iter().map(|&v| v.tanh()).collect();
+                    activations.insert(out_name, out);
                 }
                 "Softmax" => {
-                    let x = env.get(&node.inputs[0]).ok_or_else(|| {
+                    let input_name = node.inputs.first().ok_or_else(|| {
+                        NliModelError::InvalidOnnxFormat("missing Softmax input".into())
+                    })?;
+                    let x = self.resolve_tensor(&activations, input_name).map_err(|_| {
                         NliModelError::InvalidOnnxFormat("missing Softmax input".into())
                     })?;
                     let max_v = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let exps: Vec<f32> = x.iter().map(|&v| (v - max_v).exp()).collect();
                     let sum: f32 = exps.iter().sum();
                     let probs = exps.into_iter().map(|e| e / sum).collect();
-                    env.insert(out_name.clone(), probs);
+                    activations.insert(out_name, probs);
                 }
                 other => {
                     return Err(NliModelError::InvalidOnnxFormat(format!(
@@ -1319,12 +1327,15 @@ impl OnnxGraph {
                     )));
                 }
             }
-            last_output = out_name.clone();
+            last_output = Some(out_name);
         }
 
-        let probs = env
-            .get(&last_output)
-            .ok_or_else(|| NliModelError::InvalidOnnxFormat("missing graph output".into()))?;
+        let probs = last_output
+            .ok_or_else(|| NliModelError::InvalidOnnxFormat("missing graph output".into()))
+            .and_then(|name| {
+                self.resolve_tensor(&activations, name)
+                    .map_err(|_| NliModelError::InvalidOnnxFormat("missing graph output".into()))
+            })?;
         if probs.len() != 3 || probs.iter().any(|p| !p.is_finite()) {
             return Err(NliModelError::InvalidOnnxFormat(
                 "ONNX NLI output must be 3 finite probabilities".into(),
@@ -1530,10 +1541,15 @@ impl CitationVerifier for NliEntailmentVerifier {
         self.prefilter.verify(claims, evidence)?;
 
         // 2. Local ONNX cross-encoder entailment verification.
+        let mut evidence_by_id: HashMap<&str, &Evidence<'_>> =
+            HashMap::with_capacity(evidence.len());
+        for chunk in evidence {
+            evidence_by_id.entry(chunk.id).or_insert(chunk);
+        }
         for claim in claims {
-            let chunk = evidence
-                .iter()
-                .find(|e| e.id == claim.evidence_id)
+            let chunk = evidence_by_id
+                .get(claim.evidence_id)
+                .copied()
                 .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
 
             let score = self.score_pair(chunk.text, claim.text).map_err(|_| {
