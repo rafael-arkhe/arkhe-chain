@@ -1555,23 +1555,85 @@ mod tests {
         );
     }
 
+    fn assert_valid_w3c_traceparent(raw: &str, expected_trace_id: &str) {
+        let parts: Vec<&str> = raw.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent deve ter 4 segmentos W3C (00-<32hex>-<16hex>-<2hex>), obtido: {raw}"
+        );
+        assert_eq!(parts[0], "00", "versão W3C inválida em traceparent: {raw}");
+        assert_eq!(
+            parts[1].len(),
+            32,
+            "trace_id deve ter 32 dígitos hexadecimais: {raw}"
+        );
+        assert!(
+            parts[1]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "trace_id deve ser hexadecimal minúsculo: {raw}"
+        );
+        assert_eq!(
+            parts[1], expected_trace_id,
+            "traceparent deve preservar o trace_id pai ativo: {raw}"
+        );
+        assert_eq!(
+            parts[2].len(),
+            16,
+            "parent_id deve ter 16 dígitos hexadecimais: {raw}"
+        );
+        assert!(
+            parts[2]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && parts[2].bytes().any(|b| b != b'0'),
+            "parent_id deve ser hexadecimal minúsculo não-nulo: {raw}"
+        );
+        assert_eq!(
+            parts[3].len(),
+            2,
+            "trace_flags deve ter 2 dígitos hexadecimais: {raw}"
+        );
+        assert!(
+            parts[3]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "trace_flags deve ser hexadecimal minúsculo: {raw}"
+        );
+    }
+
     #[tokio::test]
     async fn http_webhook_notifier_retries_transient_503_and_signs_payload() {
+        use std::collections::HashMap;
+        use tracing::Instrument as _;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-provenance-mcp-test", "info").await;
+            })
+            .await;
+
         #[derive(Clone)]
         struct CapturedWebhook {
             idempotency_key: String,
             signature: Option<String>,
+            traceparent: Option<String>,
+            tracestate: Option<String>,
             payload: QuotaAlertNotification,
         }
 
         #[derive(Clone)]
         struct HookState {
             attempts: Arc<AtomicUsize>,
+            attempt_traceparents: Arc<Mutex<Vec<Option<String>>>>,
             received: Arc<Mutex<Vec<CapturedWebhook>>>,
         }
 
         let hook_state = HookState {
             attempts: Arc::new(AtomicUsize::new(0)),
+            attempt_traceparents: Arc::new(Mutex::new(Vec::new())),
             received: Arc::new(Mutex::new(Vec::new())),
         };
         let app =
@@ -1582,6 +1644,18 @@ mod tests {
                         |State(st): State<HookState>,
                          headers: HeaderMap,
                          body: axum::body::Bytes| async move {
+                            let traceparent = headers
+                                .get("traceparent")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            let tracestate = headers
+                                .get("tracestate")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            st.attempt_traceparents
+                                .lock()
+                                .unwrap()
+                                .push(traceparent.clone());
                             let attempt = st.attempts.fetch_add(1, Ordering::SeqCst);
                             if attempt == 0 {
                                 return StatusCode::SERVICE_UNAVAILABLE;
@@ -1600,6 +1674,8 @@ mod tests {
                             st.received.lock().unwrap().push(CapturedWebhook {
                                 idempotency_key: idem,
                                 signature: sig,
+                                traceparent,
+                                tracestate,
                                 payload,
                             });
                             StatusCode::OK
@@ -1622,13 +1698,32 @@ mod tests {
         .with_signing_secret(Some("whsec_test_secret".to_string()))
         .with_allow_private_addrs_for_testing(true);
 
+        let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let mut incoming_trace = HashMap::new();
+        incoming_trace.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming_trace.insert("tracestate".to_string(), "arkhe=webhook-test".to_string());
+        let webhook_span = tracing::info_span!("test.meter_worker.webhook_delivery");
+        arkhe_telemetry::restore_parent(&webhook_span, &incoming_trace);
+
         let notif = sample_notification("webhook", &format!("http://{addr}/hook"));
         notifier
             .notify(&notif)
+            .instrument(webhook_span)
             .await
             .expect("webhook delivery succeeds after retry");
 
         assert_eq!(hook_state.attempts.load(Ordering::SeqCst), 2);
+        let attempt_tps = hook_state.attempt_traceparents.lock().unwrap();
+        assert_eq!(attempt_tps.len(), 2);
+        for (idx, tp) in attempt_tps.iter().enumerate() {
+            let received_tp = tp.as_deref().unwrap_or_else(|| {
+                panic!("tentativa {idx} do webhook deve enviar cabeçalho W3C traceparent")
+            });
+            assert_valid_w3c_traceparent(received_tp, parent_trace_id);
+        }
         let captured = hook_state.received.lock().unwrap();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].idempotency_key, notif.idempotency_key);
@@ -1637,6 +1732,16 @@ mod tests {
             .as_deref()
             .expect("X-Arkhe-Signature header");
         assert!(sig.starts_with("t=") && sig.contains(",v1="), "sig={sig}");
+        let tp = captured[0]
+            .traceparent
+            .as_deref()
+            .expect("cabeçalho W3C traceparent ausente na entrega de webhook");
+        assert_valid_w3c_traceparent(tp, parent_trace_id);
+        assert_eq!(
+            captured[0].tracestate.as_deref(),
+            Some("arkhe=webhook-test"),
+            "tracestate deve ser propagado no webhook"
+        );
         assert_eq!(captured[0].payload.tenant_id, "tenant-1");
         assert_eq!(captured[0].payload.threshold_percent, 80);
     }
