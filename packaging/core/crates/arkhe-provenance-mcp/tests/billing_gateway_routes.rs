@@ -635,6 +635,101 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
     assert_eq!(pix_sink.executed_e2e_ids().len(), 1);
 }
 
+#[test]
+fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
+    use arkhe_platform::{
+        ChargeCandidateAct, ChargeError, DeterministicChargeEngine, MeterOutcome, PspRail,
+        Ring6PolicyContext, SimulatedStripeSink, SingleUseChargeToken,
+    };
+    use arkhe_provenance_mcp::billing_api::{execute_cobrar_1_real_skeleton, LedgerMeterEvent};
+    use chrono::DateTime;
+
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let now = 1_766_600_000i64;
+    let tenant_id = "org-idempotencia-br";
+    let nonce = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let purpose_digest = "c".repeat(64);
+
+    let ledger = BillingLedger::new();
+    let engine = DeterministicChargeEngine::new(
+        verifying_key,
+        Ring6PolicyContext::cobrar_1_real_default(11, 5),
+    );
+    let sink = SimulatedStripeSink::new();
+    let act = ChargeCandidateAct::cobrar_1_real(
+        "act-cobrar-1-real-idempotente",
+        tenant_id,
+        PspRail::Stripe,
+        &purpose_digest,
+        11,
+        5,
+        now - 5,
+        None,
+    );
+    let token = SingleUseChargeToken::issue(
+        nonce,
+        &act,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+
+    // 1. Execução inicial registra exatamente 1 LedgerMeterEvent no BillingLedger.
+    let receipt = execute_cobrar_1_real_skeleton(&engine, &ledger, &act, &token, &sink, now)
+        .expect("execução inicial deve registrar LedgerMeterEvent idempotente");
+    assert_eq!(sink.executed_tx_ids().len(), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+
+    let window_start = DateTime::<Utc>::from_timestamp(now - 1, 0).unwrap();
+    let window_end = DateTime::<Utc>::from_timestamp(now + 1, 0).unwrap();
+    let events: Vec<LedgerMeterEvent> =
+        ledger.meter_events_in_window(tenant_id, window_start, window_end);
+    assert_eq!(events.len(), 1);
+
+    let recorded = &events[0];
+    let expected_recorded_at = DateTime::<Utc>::from_timestamp(now, 0).unwrap();
+    assert_eq!(recorded.tenant_id, tenant_id);
+    assert_eq!(recorded.seat, "walking-skeleton-stripe");
+    assert_eq!(recorded.idempotency_key, format!("single_use:{nonce}"));
+    assert_eq!(recorded.receipt_id, receipt.receipt_id);
+    assert_eq!(recorded.overall, "PASS");
+    assert_eq!(recorded.units, 1);
+    assert_eq!(recorded.recorded_at, expected_recorded_at);
+    assert_eq!(
+        recorded.stripe_usage_record_id.as_deref(),
+        Some(receipt.settlement.provider_tx_id.as_str())
+    );
+
+    // 2. Registro idempotente no BillingLedger retorna Replay sem duplicar unidades,
+    // enquanto conflito de receipt_id na mesma chave falha fechado.
+    let replay_outcome = ledger
+        .record_event(recorded.clone())
+        .expect("reenvio idêntico do LedgerMeterEvent deve ser idempotente");
+    assert_eq!(replay_outcome, MeterOutcome::Replay);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+
+    let mut conflicting = recorded.clone();
+    conflicting.receipt_id = "f".repeat(64);
+    assert!(
+        ledger.record_event(conflicting).is_err(),
+        "conflito de receipt_id para a mesma chave de idempotência deve falhar fechado"
+    );
+
+    // 3. Replay da chave SINGLE_USE em execute_cobrar_1_real_skeleton é rejeitado fail-closed.
+    let replay_err = execute_cobrar_1_real_skeleton(&engine, &ledger, &act, &token, &sink, now + 1)
+        .expect_err("replay da chave SINGLE_USE deve ser rejeitado");
+    assert_eq!(
+        replay_err,
+        ChargeError::SingleUseReplay {
+            nonce_hex: nonce.to_string(),
+        }
+    );
+    assert_eq!(sink.executed_tx_ids().len(), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+}
+
 fn invoke_external_v1_h5_verifier(receipt_json: &str) -> (bool, Value) {
     use std::io::Write;
     use std::path::PathBuf;
