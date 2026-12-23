@@ -106,7 +106,10 @@ def test_interference_transformer_rejects_vjp_or_attention_collapse(tmp_path: Pa
     )
     assert isinstance(diag_sat, it.TransformerStabilityDiagnostics)
     assert diag_sat.max_clipped_grad_norm <= 1.0 + 1e-4
-    assert diag_sat.max_abs_pre_softmax_logit > it.DEFAULT_STABILITY_THRESHOLDS.max_abs_pre_softmax_logit
+    assert (
+        diag_sat.max_abs_pre_softmax_logit
+        > it.DEFAULT_STABILITY_THRESHOLDS.max_abs_pre_softmax_logit
+    )
     assert diag_sat.min_attention_entropy < it.DEFAULT_STABILITY_THRESHOLDS.min_attention_entropy
     assert diag_sat.stable is False
     assert "ATTENTION_ENTROPY_COLLAPSE" in diag_sat.violation_codes
@@ -191,7 +194,9 @@ def test_healthy_run_emits_valid_ag8_neural_stability_summary(tmp_path: Path) ->
     assert diag.stable is True
     assert diag.violation_codes == ()
     assert diag.min_attention_entropy > it.DEFAULT_STABILITY_THRESHOLDS.min_attention_entropy
-    assert diag.max_abs_pre_softmax_logit < it.DEFAULT_STABILITY_THRESHOLDS.max_abs_pre_softmax_logit
+    assert (
+        diag.max_abs_pre_softmax_logit < it.DEFAULT_STABILITY_THRESHOLDS.max_abs_pre_softmax_logit
+    )
     assert diag.max_attn_vjp_norm > 0.0
     assert diag.max_membrane_vjp_norm > 0.0
     assert diag.max_vjp_attn_to_membrane_ratio > 0.0

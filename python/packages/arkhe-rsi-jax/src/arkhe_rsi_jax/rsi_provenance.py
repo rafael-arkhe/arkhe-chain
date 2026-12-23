@@ -640,10 +640,7 @@ def validate_neural_stability_summary_contract(
             f"({reported_thresholds.max_abs_pre_softmax_logit}) acima da política máxima "
             f"({policy.max_abs_pre_softmax_logit})"
         )
-    if (
-        reported_thresholds.max_vjp_attn_to_membrane_ratio
-        > policy.max_vjp_attn_to_membrane_ratio
-    ):
+    if reported_thresholds.max_vjp_attn_to_membrane_ratio > policy.max_vjp_attn_to_membrane_ratio:
         raise ValueError(
             f"{source}: thresholds.max_vjp_attn_to_membrane_ratio "
             f"({reported_thresholds.max_vjp_attn_to_membrane_ratio}) acima da política máxima "
