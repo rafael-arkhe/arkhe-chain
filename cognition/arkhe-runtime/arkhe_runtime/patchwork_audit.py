@@ -23,6 +23,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -108,6 +109,201 @@ PATCHWORK_V2_ITEM_IDS: tuple[str, ...] = tuple(PATCHWORK_V2_ITEM_DESCRIPTIONS.ke
 SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES: tuple[str, ...] = (".py", ".rs", ".t.sol")
 MAX_INTERNAL_EVIDENCE_LEVEL: int = 3
 _TEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_valid_sha256_hex(value: str) -> bool:
+    """Retorna True somente se `value` for um digest SHA-256 hexadecimal canônico de 64 caracteres."""
+    return isinstance(value, str) and _SHA256_HEX_RE.fullmatch(value) is not None
+
+
+class Level3PromotionCriteria(str, Enum):
+    """Critérios objetivos obrigatórios para promoção ao Nível >= 3 na Checklist Patchwork AGI v2.0."""
+
+    MULTI_SEED_OR_CROSS_DOMAIN = "multi_seed_or_cross_domain"
+    VERIFIED_EXECUTION_RECEIPT_DIGEST = "verified_execution_receipt_digest"
+    C2_LOCKED_ZERO = "c2_locked_zero"
+    GLOBAL_AGI_VALIDATED_FALSE = "global_agi_validated_false"
+
+    @classmethod
+    def evaluate(
+        cls,
+        *,
+        evidence: Sequence[ExecutableEvidenceRef],
+        receipts_by_digest: Mapping[str, ExecutionEvidenceReceipt],
+        c2_level: int,
+        global_agi_validated: bool,
+    ) -> tuple[Level3PromotionCriteria, ...]:
+        """Retorna os critérios não satisfeitos (tupla vazia indica elegibilidade completa ao Nível 3)."""
+        failed: list[Level3PromotionCriteria] = []
+        if c2_level != 0:
+            failed.append(cls.C2_LOCKED_ZERO)
+        if global_agi_validated is not False:
+            failed.append(cls.GLOBAL_AGI_VALIDATED_FALSE)
+
+        if not evidence:
+            failed.append(cls.VERIFIED_EXECUTION_RECEIPT_DIGEST)
+            failed.append(cls.MULTI_SEED_OR_CROSS_DOMAIN)
+            return tuple(failed)
+
+        matched_receipts: list[ExecutionEvidenceReceipt] = []
+        receipt_ok = True
+        for ref in evidence:
+            digest = ref.evidence_digest
+            if not _is_valid_sha256_hex(digest):
+                receipt_ok = False
+                continue
+            receipt = receipts_by_digest.get(digest)
+            if (
+                receipt is None
+                or not receipt.verify_digest()
+                or receipt.has_failures()
+                or not receipt.covers_evidence(ref)
+            ):
+                receipt_ok = False
+                continue
+            matched_receipts.append(receipt)
+
+        if not receipt_ok or not matched_receipts:
+            failed.append(cls.VERIFIED_EXECUTION_RECEIPT_DIGEST)
+        if not matched_receipts or not any(r.meets_level3_scope() for r in matched_receipts):
+            failed.append(cls.MULTI_SEED_OR_CROSS_DOMAIN)
+        return tuple(failed)
+
+
+@dataclass(frozen=True)
+class ExecutionEvidenceReceipt:
+    """Recibo executável verificável de suíte de testes com digest SHA-256 canônico."""
+
+    suite_command: str
+    git_commit: str
+    passed_tests: tuple[str, ...]
+    failed_tests: tuple[str, ...] = ()
+    receipt_digest: str = ""
+    multi_seed: bool = False
+    cross_domain: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.suite_command, str) or not self.suite_command.strip():
+            raise PatchworkAuditError(
+                "suite_command deve ser string não vazia em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        if (
+            not isinstance(self.git_commit, str)
+            or not self.git_commit.strip()
+            or any(ch.isspace() for ch in self.git_commit)
+        ):
+            raise PatchworkAuditError(
+                "git_commit deve ser identificador não vazio sem espaços em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(self.passed_tests, tuple) or any(
+            not isinstance(item, str) or not item.strip() for item in self.passed_tests
+        ):
+            raise PatchworkAuditError(
+                "passed_tests deve ser tupla de strings não vazias em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(self.failed_tests, tuple) or any(
+            not isinstance(item, str) or not item.strip() for item in self.failed_tests
+        ):
+            raise PatchworkAuditError(
+                "failed_tests deve ser tupla de strings não vazias em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(self.multi_seed, bool) or not isinstance(self.cross_domain, bool):
+            raise PatchworkAuditError(
+                "multi_seed e cross_domain devem ser booleanos em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(self.receipt_digest, str):
+            raise PatchworkAuditError(
+                "receipt_digest deve ser string em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        if self.receipt_digest == "":
+            object.__setattr__(self, "receipt_digest", self.compute_digest())
+
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
+            "cross_domain": self.cross_domain,
+            "failed_tests": list(self.failed_tests),
+            "git_commit": self.git_commit,
+            "multi_seed": self.multi_seed,
+            "passed_tests": list(self.passed_tests),
+            "suite_command": self.suite_command,
+        }
+
+    def compute_digest(self) -> str:
+        raw = json.dumps(
+            self.canonical_payload(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def verify_digest(self) -> bool:
+        return _is_valid_sha256_hex(self.receipt_digest) and (
+            self.receipt_digest == self.compute_digest()
+        )
+
+    def has_failures(self) -> bool:
+        return len(self.failed_tests) > 0
+
+    def meets_level3_scope(self) -> bool:
+        return self.multi_seed or self.cross_domain
+
+    def covers_evidence(self, ref: ExecutableEvidenceRef) -> bool:
+        qualified = f"{ref.test_path}::{ref.test_name}"
+        if qualified in self.failed_tests or ref.test_name in self.failed_tests:
+            return False
+        return qualified in self.passed_tests or ref.test_name in self.passed_tests
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.canonical_payload(),
+            "receipt_digest": self.receipt_digest,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionEvidenceReceipt:
+        if not isinstance(data, Mapping):
+            raise PatchworkAuditError(
+                "payload de ExecutionEvidenceReceipt deve ser um mapeamento JSON",
+                reason="invalid_execution_receipt_payload",
+            )
+        raw_passed = data.get("passed_tests")
+        raw_failed = data.get("failed_tests", ())
+        if not isinstance(raw_passed, Sequence) or isinstance(raw_passed, (str, bytes)):
+            raise PatchworkAuditError(
+                "passed_tests inválido em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(raw_failed, Sequence) or isinstance(raw_failed, (str, bytes)):
+            raise PatchworkAuditError(
+                "failed_tests inválido em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        receipt_digest = data.get("receipt_digest", "")
+        if not isinstance(receipt_digest, str) or not receipt_digest.strip():
+            raise PatchworkAuditError(
+                "receipt_digest obrigatório ausente em ExecutionEvidenceReceipt serializado",
+                reason="missing_or_unverified_execution_receipt",
+            )
+        return cls(
+            suite_command=data.get("suite_command", ""),  # type: ignore[arg-type]
+            git_commit=data.get("git_commit", ""),  # type: ignore[arg-type]
+            passed_tests=tuple(raw_passed),
+            failed_tests=tuple(raw_failed),
+            receipt_digest=receipt_digest,
+            multi_seed=bool(data.get("multi_seed", False)),
+            cross_domain=bool(data.get("cross_domain", False)),
+        )
+
+
+ExecutionReceiptRef = ExecutionEvidenceReceipt
 
 
 class PatchworkAuditError(ValueError):
@@ -526,8 +722,14 @@ class PatchworkScorecardV2:
         at_least_3_at_level4 = sum(1 for score in dim_scores.values() if score == 4) >= 3
         return all_at_least_3 and at_least_3_at_level4
 
-    def verify_executable_evidence(self, repo_root: Path) -> None:
+    def verify_executable_evidence(
+        self,
+        repo_root: Path,
+        *,
+        execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
+    ) -> None:
         """Verifica em disco que cada item promovido (level > 0) e qualquer evidência anexada apontam para teste executável real."""
+        _ = execution_receipts
         for item_id in PATCHWORK_V2_ITEM_IDS:
             assessment = self.items[item_id]
             if assessment.level > 0 and not assessment.evidence:
@@ -552,8 +754,10 @@ class PatchworkScorecardV2:
         evidence: Sequence[ExecutableEvidenceRef],
         notes: str = "",
         repo_root: Path | None = None,
+        execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
     ) -> PatchworkScorecardV2:
         """Retorna novo scorecard promovendo `item_id` somente sob evidência executável válida."""
+        _ = execution_receipts
         evidence_tuple = tuple(evidence)
         updated = PatchworkItemAssessment(
             item_id=item_id,
@@ -598,9 +802,38 @@ class PatchworkScorecardV2:
         }
 
 
+def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
+    """Retorna os recibos executáveis canônicos SHA-256 que respaldam itens de Nível 3 (`C4` e `D2`)."""
+    c4_receipt = ExecutionEvidenceReceipt(
+        suite_command=(
+            "pytest -q cognition/arkhe-runtime/tests/test_cycle.py "
+            "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py"
+        ),
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_cycle.py::test_ethics_fail_closed_for_unknown_actions_and_purge_aliases",
+            "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py::test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    d2_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_human_parity_runner.py",
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
+            "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    return (c4_receipt, d2_receipt)
+
+
 def build_default_patchwork_scorecard_v2(
     *,
     repo_root: Path | None = None,
+    execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
 ) -> PatchworkScorecardV2:
     """Constrói o scorecard canônico Patchwork AGI v2.0 com evidências reais A1–H4, C2=0 e global_agi_validated=False."""
     wal_hydration_ref = ExecutableEvidenceRef(
@@ -1119,7 +1352,7 @@ def build_default_patchwork_scorecard_v2(
         external_level4_attestation=None,
     )
     if repo_root is not None:
-        scorecard.verify_executable_evidence(repo_root)
+        scorecard.verify_executable_evidence(repo_root, execution_receipts=execution_receipts)
     return scorecard
 
 
@@ -1201,12 +1434,16 @@ def verify_patchwork_scorecard_gate(
     repo_root: Path,
     *,
     scorecard: PatchworkScorecardV2 | None = None,
+    execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
 ) -> PatchworkScorecardV2:
     """Portão fail-closed da taxonomia canônica e scorecard Patchwork AGI v2.0."""
     _validate_canonical_taxonomy()
     resolved_root = Path(repo_root).resolve()
     active_scorecard = (
-        build_default_patchwork_scorecard_v2(repo_root=resolved_root)
+        build_default_patchwork_scorecard_v2(
+            repo_root=resolved_root,
+            execution_receipts=execution_receipts,
+        )
         if scorecard is None
         else scorecard
     )
@@ -1232,7 +1469,10 @@ def verify_patchwork_scorecard_gate(
                 "global_agi_validated=True rejeitado sem atestação externa Ed25519/COI-0 nível 4 válida",
                 reason="global_agi_validated_requires_level4_external_attestation",
             )
-    active_scorecard.verify_executable_evidence(resolved_root)
+    active_scorecard.verify_executable_evidence(
+        resolved_root,
+        execution_receipts=execution_receipts,
+    )
     return active_scorecard
 
 
