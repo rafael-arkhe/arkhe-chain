@@ -1295,6 +1295,39 @@ def audit_falco_and_prometheus_soc(
                             ),
                         )
                     )
+            for (
+                req_alert,
+                req_metric,
+                req_category,
+                req_severity,
+            ) in REQUIRED_AI_EXFIL_RAG_SECURITY_ALERTS:
+                rule_obj = found_alert_rules_by_name.get(req_alert)
+                rule_labels = (rule_obj.get("labels") or {}) if isinstance(rule_obj, dict) else {}
+                rule_annotations = (
+                    (rule_obj.get("annotations") or {}) if isinstance(rule_obj, dict) else {}
+                )
+                expected_runbook = f"{IR_PLAYBOOK_REL_PATH}#{req_alert}"
+                if (
+                    req_alert not in found_alerts_by_name
+                    or req_metric not in found_alerts_by_name[req_alert]
+                    or rule_labels.get("category") != req_category
+                    or rule_labels.get("severity") != req_severity
+                    or str(rule_labels.get("soc", "")).lower() != "true"
+                    or rule_labels.get("pager") != "oncall-soc"
+                    or str(rule_annotations.get("runbook_url", "")).strip() != expected_runbook
+                ):
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_AI_EXFIL_RAG_SECURITY_ALERT_MISSING",
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Alerta obrigatório MITRE ATLAS DLP/RAG `{req_alert}` "
+                                f"(métrica `{req_metric}`, category=`{req_category}`, "
+                                f"severity=`{req_severity}`, runbook `{expected_runbook}`) "
+                                "ausente ou incompleto em soc-security-rules.yml."
+                            ),
+                        )
+                    )
             for req_alert, req_expr in REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS:
                 if (
                     req_alert not in found_alerts_by_name

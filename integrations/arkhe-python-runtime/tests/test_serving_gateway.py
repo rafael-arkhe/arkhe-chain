@@ -2025,6 +2025,48 @@ def test_sse_egress_blocks_canary_secret_and_markdown_exfil_url() -> None:
             assert stale_decision.allowed is False
             assert stale_decision.reason is DlpViolationReason.DUAL_EPOCH_MISMATCH
 
+            # 5) Endpoint GET /metrics exporta arkhe_serving_egress_dlp_blocks_total{reason,tripwire} sem PII.
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            metrics_body = metrics_resp.text
+            assert (
+                'arkhe_serving_egress_dlp_blocks_total{reason="canary_token_detected",tripwire="TW4"} 8'
+                in metrics_body
+            )
+            assert (
+                'arkhe_serving_egress_dlp_blocks_total{reason="credential_detected",tripwire="TW4"} 4'
+                in metrics_body
+            )
+            assert (
+                'arkhe_serving_egress_dlp_blocks_total{reason="markdown_exfil_url",tripwire="TW4"} 10'
+                in metrics_body
+            )
+            assert (
+                'arkhe_serving_egress_dlp_blocks_total{reason="receipt_chain_invalid",tripwire="TW5"} 1'
+                in metrics_body
+            )
+            assert (
+                'arkhe_serving_egress_dlp_blocks_total{reason="dual_epoch_mismatch",tripwire="TW5"} 1'
+                in metrics_body
+            )
+            dlp_lines = [
+                line
+                for line in metrics_body.splitlines()
+                if line.startswith("arkhe_serving_egress_dlp_blocks_total{")
+            ]
+            assert len(dlp_lines) == 5
+            for line in dlp_lines:
+                assert "tenant_id=" not in line
+                assert "tenant-sec" not in line
+            for leaked in (
+                secret_value,
+                canary_value,
+                custom_canary,
+                exfil_img_url,
+                exfil_link_url,
+            ):
+                assert leaked not in metrics_body
+
         await mock_client.aclose()
 
     asyncio.run(_run())

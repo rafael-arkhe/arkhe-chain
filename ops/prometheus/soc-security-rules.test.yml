@@ -527,3 +527,71 @@ tests:
       - eval_time: 6m
         alertname: ArkheSocArkheAskScrapeDown
         exp_alerts: []
+
+  # Cenário positivo: disparo dos alertas SOC de Exfiltração DLP e Violação de Collection no RAG (PB-IR-07)
+  - interval: 1m
+    input_series:
+      - series: 'arkhe_serving_egress_dlp_blocks_total{reason="canary_token_detected",tripwire="TW4"}'
+        values: '0 1 1 1 1 1 1'
+      - series: 'arkhe_rag_security_rejections_total'
+        values: '0 4 8 12 12 12 12'
+
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ArkheSocAiEgressDlpExfiltrationDetected
+        exp_alerts:
+          - exp_labels:
+              reason: canary_token_detected
+              tripwire: TW4
+              severity: critical
+              soc: "true"
+              siem: arkhe-serving-gateway
+              category: ai-exfiltration
+              pager: oncall-soc
+              mitre_atlas: AML.T0024
+              mitre_atlas_tactic: exfiltration
+            exp_annotations:
+              summary: "Exfiltração de IA bloqueada pelo DLP de egress (canary_token_detected / TW4)"
+              description: "O contador arkhe_serving_egress_dlp_blocks_total registrou >=1 bloqueio fail-closed (canário, credencial, URL Markdown exfiltrante ou recibo R0 inválido) via TW4 -> L5 nos últimos 5 minutos. Acionar contenção TRACE L2/L3/L5 (PB-IR-07) e preservar evidências FS -> R6 -> H5 + L5 + V1."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocAiEgressDlpExfiltrationDetected"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 5m
+        alertname: ArkheSocRagSecurityCollectionSpike
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              soc: "true"
+              siem: arkhe-rag
+              category: rag-collection-violation
+              pager: oncall-soc
+              mitre_atlas: AML.T0037
+              mitre_atlas_tactic: collection
+            exp_annotations:
+              summary: "Pico de rejeições de segurança/isolamento RAG (Collection)"
+              description: "O contador arkhe_rag_security_rejections_total registrou >=10 rejeições fail-closed de isolamento row-level (tenant, clearance, ACL, TTL ou tombstone LGPD) em 5 minutos. Executar triagem PB-IR-07, aplicar contenção TRACE L2/L3 (escalando para L5 em abuso persistente) e preservar trilha imutável FS -> H5 + V1."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocRagSecurityCollectionSpike"
+              mttd_slo: "15m"
+              mttr_slo: "2h"
+              mttd_target: "15m"
+              mttr_target: "2h"
+
+  # Cenário negativo: ausência de bloqueios DLP ou rejeições RAG abaixo do limiar não devem disparar
+  - interval: 1m
+    input_series:
+      - series: 'arkhe_serving_egress_dlp_blocks_total{reason="canary_token_detected",tripwire="TW4"}'
+        values: '0x8'
+      - series: 'arkhe_rag_security_rejections_total'
+        values: '0 2 4 6 6 6 6 6'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArkheSocAiEgressDlpExfiltrationDetected
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocRagSecurityCollectionSpike
+        exp_alerts: []

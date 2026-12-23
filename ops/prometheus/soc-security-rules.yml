@@ -266,6 +266,46 @@ groups:
           mttd_target: "15m"
           mttr_target: "2h"
 
+      - alert: ArkheSocAiEgressDlpExfiltrationDetected
+        expr: increase(arkhe_serving_egress_dlp_blocks_total[5m]) >= 1
+        for: 0m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: arkhe-serving-gateway
+          category: ai-exfiltration
+          pager: oncall-soc
+          mitre_atlas: AML.T0024
+          mitre_atlas_tactic: exfiltration
+        annotations:
+          summary: "Exfiltração de IA bloqueada pelo DLP de egress ({{ $labels.reason }} / {{ $labels.tripwire }})"
+          description: "O contador arkhe_serving_egress_dlp_blocks_total registrou >=1 bloqueio fail-closed (canário, credencial, URL Markdown exfiltrante ou recibo R0 inválido) via {{ $labels.tripwire }} -> L5 nos últimos 5 minutos. Acionar contenção TRACE L2/L3/L5 (PB-IR-07) e preservar evidências FS -> R6 -> H5 + L5 + V1."
+          runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocAiEgressDlpExfiltrationDetected"
+          mttd_slo: "5m"
+          mttr_slo: "30m"
+          mttd_target: "5m"
+          mttr_target: "30m"
+
+      - alert: ArkheSocRagSecurityCollectionSpike
+        expr: increase(arkhe_rag_security_rejections_total[5m]) >= 10
+        for: 1m
+        labels:
+          severity: warning
+          soc: "true"
+          siem: arkhe-rag
+          category: rag-collection-violation
+          pager: oncall-soc
+          mitre_atlas: AML.T0037
+          mitre_atlas_tactic: collection
+        annotations:
+          summary: "Pico de rejeições de segurança/isolamento RAG (Collection)"
+          description: "O contador arkhe_rag_security_rejections_total registrou >=10 rejeições fail-closed de isolamento row-level (tenant, clearance, ACL, TTL ou tombstone LGPD) em 5 minutos. Executar triagem PB-IR-07, aplicar contenção TRACE L2/L3 (escalando para L5 em abuso persistente) e preservar trilha imutável FS -> H5 + V1."
+          runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocRagSecurityCollectionSpike"
+          mttd_slo: "15m"
+          mttr_slo: "2h"
+          mttd_target: "15m"
+          mttr_target: "2h"
+
       - alert: ArkheSocAiGatewayScrapeDown
         expr: up{job="arkhe-serving-gateway"} == 0
         for: 2m

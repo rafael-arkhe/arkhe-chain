@@ -79,6 +79,10 @@ fn describe_ask_metrics() {
             arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
             "Total de rejeições fail-closed anti-chaff e anti-duplicação no RAG (MITRE ATLAS AML.T0043)"
         );
+        metrics::describe_counter!(
+            arkhe_rag::retrieval::METRIC_RAG_SECURITY_REJECTIONS_TOTAL,
+            "Total de rejeições fail-closed de segurança e isolamento row-level no RAG (MITRE ATLAS Collection)"
+        );
         metrics::gauge!("arkhe_kafka_consumer_halted").set(0.0);
     });
 }
@@ -205,7 +209,10 @@ pub fn sync_rag_chaff_rejections_metric() -> u64 {
 /// Sincroniza o contador atômico interno de rejeições de segurança/isolamento row-level do `arkhe-rag`
 /// (`arkhe_rag_security_rejections_total`) com o registro Prometheus antes da renderização de `/metrics`.
 pub fn sync_rag_security_rejections_metric() -> u64 {
-    arkhe_rag::retrieval::rag_security_rejections_total()
+    describe_ask_metrics();
+    let total = arkhe_rag::retrieval::rag_security_rejections_total();
+    metrics::counter!(arkhe_rag::retrieval::METRIC_RAG_SECURITY_REJECTIONS_TOTAL).absolute(total);
+    total
 }
 
 pub fn instrument(app: Router) -> Router {
@@ -214,6 +221,7 @@ pub fn instrument(app: Router) -> Router {
         "/metrics",
         get(|| async {
             let _ = sync_rag_chaff_rejections_metric();
+            let _ = sync_rag_security_rejections_metric();
             (
                 [(
                     axum::http::header::CONTENT_TYPE,
