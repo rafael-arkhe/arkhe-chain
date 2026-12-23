@@ -168,6 +168,7 @@ resource "aws_budgets_budget" "monthly" {
     values = [
       format("user:cost_center$%s", var.cost_center),
       format("user:environment$%s", var.environment),
+      format("user:module$%s", "evidence-storage"),
     ]
   }
 
