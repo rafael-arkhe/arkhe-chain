@@ -9,8 +9,9 @@ use arkhe_ask::providers::invariant::InvariantRetriever;
 use arkhe_ask::providers::EchoProvider;
 use arkhe_rag::ncm_harness::ClaimData;
 use arkhe_rag::retrieval::{
-    compute_ndcg_at_k, compute_recall_at_k, compute_reciprocal_rank, CalibratedScoreReranker,
-    RagEvalReport,
+    compute_conformal_coverage_under_shift, compute_ece, compute_ndcg_at_k, compute_recall_at_k,
+    compute_reciprocal_rank, derive_rag_epistemic_state, Bm25Index, CalibratedScoreReranker,
+    Document, HybridRetriever, RagEpistemicState, RagEvalReport, Reranker,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -222,6 +223,9 @@ async fn rag_eval_meets_recall_mrr_and_faithfulness_thresholds() {
         mrr: mrr_sum / n,
         ndcg: ndcg_sum / n,
         faithfulness_rate: faithful_decisions as f64 / total_faithfulness_checks as f64,
+        ece: 0.0,
+        conformal_coverage_under_shift: 1.0,
+        derived_epistemic_state: RagEpistemicState::EmpiricallyValidated,
     };
 
     assert!(
@@ -243,5 +247,215 @@ async fn rag_eval_meets_recall_mrr_and_faithfulness_thresholds() {
     assert!(
         report.meets_thresholds(0.90, 0.80, 1.0),
         "RagEvalReport falhou na verificação agregada de limiares: {report:?}"
+    );
+}
+
+#[tokio::test]
+async fn rag_eval_meets_recall_mrr_faithfulness_ece_and_conformal_shift_thresholds() {
+    let fixture = load_fixture();
+    let docs: Vec<Document> = fixture
+        .chunks
+        .iter()
+        .map(|c| Document::new(c.id.clone(), c.text.clone()))
+        .collect();
+    let index = Bm25Index::new(docs, 1.2, 0.75).expect("índice BM25 do corpus congelado válido");
+    let hybrid = HybridRetriever::new(index, 60, 16).expect("HybridRetriever válido");
+    let reranker = CalibratedScoreReranker::default();
+
+    let mut recall_sum = 0.0;
+    let mut mrr_sum = 0.0;
+    let mut ndcg_sum = 0.0;
+    let mut faithful_decisions = 0usize;
+    let mut total_faithfulness_checks = 0usize;
+    let mut scored_labels: Vec<(f64, bool)> = Vec::new();
+    let mut calibration_scores: Vec<f64> = Vec::new();
+    let mut shifted_scores: Vec<f64> = Vec::new();
+
+    for case in &fixture.cases {
+        let fused = hybrid
+            .retrieve(&case.query, Ok(case.dense_ranking.clone()))
+            .unwrap_or_else(|e| panic!("falha RRF no caso {}: {e}", case.id));
+        let reranked = reranker
+            .rerank(&case.query, fused, &hybrid.lexical)
+            .unwrap_or_else(|e| panic!("falha CalibratedScoreReranker no caso {}: {e}", case.id));
+
+        let retrieved_ids: Vec<String> = reranked
+            .iter()
+            .take(fixture.k)
+            .map(|h| h.id.clone())
+            .collect();
+        recall_sum += compute_recall_at_k(&retrieved_ids, &case.relevant_ids, fixture.k);
+        mrr_sum += compute_reciprocal_rank(&retrieved_ids, &case.relevant_ids, fixture.k);
+        ndcg_sum += compute_ndcg_at_k(&retrieved_ids, &case.relevant_ids, fixture.k);
+
+        for hit in reranked.iter().take(fixture.k) {
+            let is_relevant = case.relevant_ids.iter().any(|rel| rel == &hit.id);
+            scored_labels.push((hit.score, is_relevant));
+        }
+
+        let cal_score = reranked
+            .iter()
+            .find(|h| case.relevant_ids.iter().any(|rel| rel == &h.id))
+            .map(|h| h.score)
+            .unwrap_or(0.0);
+        calibration_scores.push(cal_score);
+
+        // Consulta sob shift lexical moderado (termo extra fora do domínio + truncamento parcial).
+        let shifted_query = format!("{} auditoria operacional", case.query);
+        let shifted_fused = hybrid
+            .retrieve(&shifted_query, Ok(case.dense_ranking.clone()))
+            .unwrap_or_else(|e| panic!("falha RRF sob shift no caso {}: {e}", case.id));
+        let shifted_reranked = reranker
+            .rerank(&shifted_query, shifted_fused, &hybrid.lexical)
+            .unwrap_or_else(|e| panic!("falha reranker sob shift no caso {}: {e}", case.id));
+        let shift_score = shifted_reranked
+            .iter()
+            .find(|h| case.relevant_ids.iter().any(|rel| rel == &h.id))
+            .map(|h| h.score)
+            .unwrap_or(0.0);
+        shifted_scores.push(shift_score);
+
+        // Consumidor real AskPipeline: suportado + adversarial não suportado.
+        let grounded_pipeline = AskPipeline::new(build_retriever(&fixture), EchoProvider);
+        let grounded = grounded_pipeline
+            .ask(&fixture.tenant_id, &case.query)
+            .await
+            .unwrap_or_else(|e| panic!("caso suportado {} falhou no AskPipeline: {e:?}", case.id));
+        total_faithfulness_checks += 1;
+        if !grounded.citation_proof.evidence_ids.is_empty() {
+            faithful_decisions += 1;
+        }
+
+        let hallucinating_pipeline = AskPipeline::new(
+            build_retriever(&fixture),
+            UnsupportedClaimLlm {
+                unsupported_claim: case.unsupported_claim.clone(),
+            },
+        );
+        let rejected = hallucinating_pipeline
+            .ask(&fixture.tenant_id, &case.query)
+            .await;
+        total_faithfulness_checks += 1;
+        if matches!(rejected, Err(AskError::UnsupportedClaim(_))) {
+            faithful_decisions += 1;
+        }
+    }
+
+    let n = fixture.cases.len() as f64;
+    let recall_at_k = recall_sum / n;
+    let mrr = mrr_sum / n;
+    let ndcg = ndcg_sum / n;
+    let faithfulness_rate = faithful_decisions as f64 / total_faithfulness_checks as f64;
+
+    let ece = compute_ece(&scored_labels, 5)
+        .expect("compute_ece determinístico deve produzir ECE finito sobre scores calibrados");
+    let conformal_coverage_under_shift =
+        compute_conformal_coverage_under_shift(&calibration_scores, &shifted_scores, 0.20)
+            .expect("compute_conformal_coverage_under_shift deve produzir cobertura finita");
+
+    let min_recall = 0.90;
+    let min_mrr = 0.80;
+    let min_faithfulness = 1.0;
+    let max_ece = 0.35;
+    let min_conformal_coverage = 0.80;
+
+    let derived_epistemic_state = derive_rag_epistemic_state(
+        recall_at_k,
+        mrr,
+        ndcg,
+        faithfulness_rate,
+        ece,
+        conformal_coverage_under_shift,
+        min_recall,
+        min_mrr,
+        min_faithfulness,
+        max_ece,
+        min_conformal_coverage,
+    );
+
+    let report = RagEvalReport {
+        recall_at_k,
+        mrr,
+        ndcg,
+        faithfulness_rate,
+        ece,
+        conformal_coverage_under_shift,
+        derived_epistemic_state,
+    };
+
+    assert_eq!(
+        report.derived_epistemic_state,
+        RagEpistemicState::CalibratedUnderShift,
+        "estado epistêmico deve derivar CALIBRATED_UNDER_SHIFT quando ECE e cobertura sob shift passam: {report:?}"
+    );
+    assert!(
+        report.meets_calibration_thresholds(
+            min_recall,
+            min_mrr,
+            min_faithfulness,
+            max_ece,
+            min_conformal_coverage,
+        ),
+        "RagEvalReport falhou em meets_calibration_thresholds: {report:?}"
+    );
+
+    // Negativo fail-closed 1: shift severo derruba cobertura conformal e rebaixa estado epistêmico.
+    let severe_shift_scores = vec![0.05; calibration_scores.len()];
+    let collapsed_coverage =
+        compute_conformal_coverage_under_shift(&calibration_scores, &severe_shift_scores, 0.20)
+            .expect("cobertura sob shift severo deve ser computável");
+    assert!(
+        collapsed_coverage < min_conformal_coverage,
+        "shift severo deve derrubar cobertura conformal: {collapsed_coverage}"
+    );
+    let degraded_state = derive_rag_epistemic_state(
+        recall_at_k,
+        mrr,
+        ndcg,
+        faithfulness_rate,
+        ece,
+        collapsed_coverage,
+        min_recall,
+        min_mrr,
+        min_faithfulness,
+        max_ece,
+        min_conformal_coverage,
+    );
+    assert_eq!(
+        degraded_state,
+        RagEpistemicState::EmpiricallyValidated,
+        "erosão de cobertura sob shift deve impedir CALIBRATED_UNDER_SHIFT"
+    );
+
+    // Negativo fail-closed 2: forjar CALIBRATED_UNDER_SHIFT com ECE acima do limiar ou NaN falha.
+    let forged_report = RagEvalReport {
+        ece: 0.60,
+        conformal_coverage_under_shift: collapsed_coverage,
+        derived_epistemic_state: RagEpistemicState::CalibratedUnderShift,
+        ..report.clone()
+    };
+    assert!(
+        !forged_report.meets_calibration_thresholds(
+            min_recall,
+            min_mrr,
+            min_faithfulness,
+            max_ece,
+            min_conformal_coverage,
+        ),
+        "rótulo epistêmico forjado com ECE/cobertura degradados deve ser rejeitado fail-closed"
+    );
+    let nan_report = RagEvalReport {
+        ece: f64::NAN,
+        ..report
+    };
+    assert!(
+        !nan_report.meets_calibration_thresholds(
+            min_recall,
+            min_mrr,
+            min_faithfulness,
+            max_ece,
+            min_conformal_coverage,
+        ),
+        "métrica NaN deve falhar fechado em meets_calibration_thresholds"
     );
 }

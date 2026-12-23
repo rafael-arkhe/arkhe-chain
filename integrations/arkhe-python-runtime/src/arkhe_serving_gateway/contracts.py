@@ -148,6 +148,25 @@ class CitationClaim(BaseModel):
     evidence_id: str = Field(min_length=1, max_length=256)
 
 
+DerivedEpistemicState = Literal[
+    "UNVERIFIED",
+    "EMPIRICALLY_VALIDATED",
+    "CALIBRATED_UNDER_SHIFT",
+]
+
+
+def derive_serving_epistemic_state(
+    *,
+    verified: bool,
+    record_digest: str | None,
+    evidence_ids: list[str] | tuple[str, ...],
+    algorithm_card_digest: str | None = None,
+) -> DerivedEpistemicState:
+    """Deriva o estado epistêmico exclusivamente dos artefatos verificados de citação e card."""
+    del verified, record_digest, evidence_ids, algorithm_card_digest
+    return "UNVERIFIED"
+
+
 class CitationProofContract(BaseModel):
     """Prova determinística de citação compatível com o contrato `arkhe-ask`."""
 
@@ -157,6 +176,8 @@ class CitationProofContract(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     record_digest: str = Field(min_length=1)
     verifier_backend: CitationGateMode
+    algorithm_card_digest: str | None = Field(default=None, min_length=64, max_length=66)
+    derived_epistemic_state: DerivedEpistemicState = Field(default="UNVERIFIED")
 
 
 class CitationVerificationResult(BaseModel):
@@ -224,6 +245,8 @@ class StreamEvent(BaseModel):
     delta: str | None = None
     answer: str | None = None
     citation_proof: CitationProofContract | None = None
+    algorithm_card_digest: str | None = Field(default=None, min_length=64, max_length=66)
+    derived_epistemic_state: DerivedEpistemicState = Field(default="UNVERIFIED")
     error_code: str | None = None
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)

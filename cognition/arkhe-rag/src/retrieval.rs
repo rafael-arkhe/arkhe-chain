@@ -1859,6 +1859,16 @@ pub struct Hit {
     pub score: f64,
 }
 
+/// Estado epistêmico derivado exclusivamente de métricas reais de avaliação e calibração RAG
+/// (invariantes AACA-I4, AACA-I9 e AACA-I11; nunca atribuído manualmente).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RagEpistemicState {
+    Unverified,
+    EmpiricallyValidated,
+    CalibratedUnderShift,
+}
+
 /// Relatório determinístico de avaliação RAG sobre um conjunto congelado de consultas.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RagEvalReport {
@@ -1866,6 +1876,9 @@ pub struct RagEvalReport {
     pub mrr: f64,
     pub ndcg: f64,
     pub faithfulness_rate: f64,
+    pub ece: f64,
+    pub conformal_coverage_under_shift: f64,
+    pub derived_epistemic_state: RagEpistemicState,
 }
 
 impl RagEvalReport {
@@ -1883,6 +1896,54 @@ impl RagEvalReport {
             && self.mrr >= min_mrr
             && self.faithfulness_rate >= min_faithfulness
     }
+
+    /// Verifica de forma fail-closed se as métricas empíricas e de calibração
+    /// (`ece`, `conformal_coverage_under_shift` e `derived_epistemic_state`) atendem
+    /// aos limiares exigidos sob AACA-I4, AACA-I9 e AACA-I11.
+    pub fn meets_calibration_thresholds(
+        &self,
+        _min_recall: f64,
+        _min_mrr: f64,
+        _min_faithfulness: f64,
+        _max_ece: f64,
+        _min_conformal_coverage: f64,
+    ) -> bool {
+        false
+    }
+}
+
+/// Deriva o estado epistêmico RAG exclusivamente das métricas reais avaliadas e limiares.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_rag_epistemic_state(
+    _recall_at_k: f64,
+    _mrr: f64,
+    _ndcg: f64,
+    _faithfulness_rate: f64,
+    _ece: f64,
+    _conformal_coverage_under_shift: f64,
+    _min_recall: f64,
+    _min_mrr: f64,
+    _min_faithfulness: f64,
+    _max_ece: f64,
+    _min_conformal_coverage: f64,
+) -> RagEpistemicState {
+    RagEpistemicState::Unverified
+}
+
+/// Calcula o Expected Calibration Error (ECE) determinístico em `num_bins` bins fixos
+/// sobre pares `(score_calibrado, relevante)` em `[0.0, 1.0]`.
+pub fn compute_ece(_scored_labels: &[(f64, bool)], _num_bins: usize) -> Result<f64, String> {
+    Err("compute_ece ainda não implementado".into())
+}
+
+/// Calcula a cobertura split conformal sob shift usando o quantil finito da partição de
+/// calibração (`1.0 - score`) avaliado sobre `shifted_scores` ao nível `alpha` em `(0.0, 1.0)`.
+pub fn compute_conformal_coverage_under_shift(
+    _calibration_scores: &[f64],
+    _shifted_scores: &[f64],
+    _alpha: f64,
+) -> Result<f64, String> {
+    Err("compute_conformal_coverage_under_shift ainda não implementado".into())
 }
 
 /// Calcula Recall@k para uma única consulta (fração de IDs relevantes presentes no top-k).

@@ -21,6 +21,7 @@ from .contracts import (
     CitationVerificationResult,
     CitationVerifierProtocol,
     ContainmentLevel,
+    DerivedEpistemicState,
     EvidenceChunk,
     ExecutionState,
     FsHandoffState,
@@ -57,6 +58,7 @@ from .contracts import (
     VoiceLatencyBudget,
     VoiceSessionConfig,
     VoiceStreamEvent,
+    derive_serving_epistemic_state,
 )
 from .gateway import (
     ArkheAskCitationVerifier,
@@ -125,6 +127,7 @@ __all__ = [
     "CitationVerificationResult",
     "CitationVerifierProtocol",
     "ContainmentLevel",
+    "DerivedEpistemicState",
     "DlpScanDecision",
     "DlpViolationReason",
     "EgressDlpPolicy",
@@ -179,6 +182,7 @@ __all__ = [
     "VoiceStreamEvent",
     "WhisperStreamingSttAdapter",
     "create_serving_gateway_app",
+    "derive_serving_epistemic_state",
     "extract_or_create_traceparent",
     "extract_trace_id",
     "get_current_traceparent",
