@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation, localcontext
 from enum import Enum
+from statistics import NormalDist
 from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
@@ -412,6 +413,41 @@ class AbExperimentSpec:
         object.__setattr__(self, "z_beta", z_b)
         object.__setattr__(self, "fixed_horizon_n", horizon_n)
 
+    @classmethod
+    def from_alpha_power(
+        cls,
+        *,
+        experiment_id: str,
+        baseline_rate: Decimal | float | int | str,
+        minimum_detectable_effect: Decimal | float | int | str,
+        alpha: Decimal | float | int | str = Decimal("0.05"),
+        power: Decimal | float | int | str = Decimal("0.80"),
+        fixed_horizon_n: int | None = None,
+        allow_peeking: bool = False,
+    ) -> AbExperimentSpec:
+        """Constrói `AbExperimentSpec` derivando `z_alpha` e `z_beta` a partir de `alpha`/`power`."""
+        z_alpha, z_beta = compute_z_scores_from_alpha_power(alpha=alpha, power=power)
+        required_n = compute_fixed_horizon_sample_size(
+            baseline_rate=baseline_rate,
+            minimum_detectable_effect=minimum_detectable_effect,
+            z_alpha=z_alpha,
+            z_beta=z_beta,
+        )
+        horizon = required_n if fixed_horizon_n is None else fixed_horizon_n
+        return cls(
+            experiment_id=experiment_id,
+            baseline_rate=_to_finite_decimal(baseline_rate, "baseline_rate", invariant="M-S16"),
+            minimum_detectable_effect=_to_finite_decimal(
+                minimum_detectable_effect,
+                "minimum_detectable_effect",
+                invariant="M-S16",
+            ),
+            z_alpha=z_alpha,
+            z_beta=z_beta,
+            fixed_horizon_n=horizon,
+            allow_peeking=allow_peeking,
+        )
+
 
 @dataclass(frozen=True)
 class AbExperimentObservation:
@@ -670,6 +706,32 @@ class UtmAttributionSanitizer:
                 reason="pii_detected_in_attribution",
                 invariant=result.violated_invariants[0] if result.violated_invariants else "M-S26",
             )
+
+
+def compute_z_scores_from_alpha_power(
+    *,
+    alpha: Decimal | float | int | str = Decimal("0.05"),
+    power: Decimal | float | int | str = Decimal("0.80"),
+) -> tuple[Decimal, Decimal]:
+    """Deriva `(z_alpha/2, z_beta)` a partir de `alpha` e `power`, rejeitando `power <= 0.5` (`M-S16`)."""
+    alpha_dec = _to_finite_decimal(alpha, "alpha", invariant="M-S16")
+    power_dec = _to_finite_decimal(power, "power", invariant="M-S16")
+    if not (Decimal(0) < alpha_dec < Decimal(1)):
+        raise GrowthCroGateError(
+            f"alpha deve estar em (0, 1); recebido {alpha_dec}.",
+            reason="invalid_alpha",
+            invariant="M-S16",
+        )
+    if not (Decimal("0.5") < power_dec < Decimal(1)):
+        raise GrowthCroGateError(
+            f"power deve estar em (0.5, 1) para garantir z_beta > 0; recebido {power_dec}.",
+            reason="invalid_power",
+            invariant="M-S16",
+        )
+    std_norm = NormalDist(mu=0.0, sigma=1.0)
+    z_alpha = Decimal(str(std_norm.inv_cdf(1.0 - float(alpha_dec) / 2.0)))
+    z_beta = Decimal(str(std_norm.inv_cdf(float(power_dec))))
+    return (z_alpha, z_beta)
 
 
 def compute_fixed_horizon_sample_size(
@@ -1457,6 +1519,7 @@ __all__ = [
     "UtmSanitizationResult",
     "VersionedInstrumentationSpec",
     "compute_fixed_horizon_sample_size",
+    "compute_z_scores_from_alpha_power",
     "get_revenue_gate_descriptor",
     "validate_discovery_icp",
     "validate_gtm_motion_declaration",
