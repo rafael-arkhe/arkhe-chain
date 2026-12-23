@@ -52,11 +52,11 @@ try:
     )
 except ImportError as exc:  # pragma: no cover - exercitado quando agi-core não está instalado
     raise ImportError(
-        "arkhe_runtime.agi_n1_copilot requer o pacote privado `agi-core==0.2.0` "
-        "de rafael-arkhe/quadratic-agi (instale via "
-        "`python3 -m pip install --no-deps --require-hashes --no-index "
-        "--find-links <wheelhouse> -r cognition/arkhe-runtime/requirements-agi-n1.lock` "
-        "e `arkhe-runtime[agi-n1]` para `eth-account`)."
+        "arkhe_runtime.agi_n1_copilot requer o pacote canônico `agi-core==0.2.0` de "
+        "`rafael-arkhe/quadratic-agi`, instalado exclusivamente via "
+        "`cognition/arkhe-runtime/requirements-agi-n1.lock` com "
+        "`--require-hashes --no-index --find-links <wheelhouse>` "
+        "(além do extra `arkhe-runtime[agi-n1]` para `eth-account`)."
     ) from exc
 
 AGI_N1_REASON_CODES: dict[str, str] = dict(REASON_CODE_LABELS)
