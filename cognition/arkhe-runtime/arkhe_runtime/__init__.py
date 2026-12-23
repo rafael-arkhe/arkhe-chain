@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imp
     M7GovernanceGate = None  # type: ignore[assignment,misc]
     RetrievedMemoryTaintGuard = None  # type: ignore[assignment,misc]
 
-from arkhe_runtime.aaca_gates import (
+from arkhe_runtime.ag1_ag3_ag4_gates import (
     AACA_SCHEMA_VERSION,
     AacaGateDecision,
     AacaGateError,
@@ -58,6 +58,31 @@ from arkhe_runtime.aaca_gates import (
     derive_epistemic_state,
     is_d_separated,
     validate_algorithm_card,
+)
+from arkhe_runtime.ag8_neural_rl_gate import (
+    AG8_DECISION_DIGEST_DOMAIN,
+    AG8_GATE_ID,
+    AG8_SCHEMA_VERSION,
+    DEFAULT_MIN_RL_PROBABILISTIC_SAFETY,
+    DEFAULT_MIN_RNN_RETENTION_ACCURACY,
+    DEFAULT_MIN_RNN_SEQUENCE_LENGTH,
+    DEFAULT_VANILLA_GAP_TOLERANCE,
+    Ag8AlgorithmFamily,
+    Ag8AlgorithmId,
+    Ag8EpistemicState,
+    Ag8GateError,
+    Ag8GateStatus,
+    Ag8GateVerdict,
+    Ag8ModelSubmission,
+    Ag8NeuralRlGate,
+    Ag8NeuralRlGateProtocol,
+    NeuralVerificationArtifact,
+    NeuralVerificationMethod,
+    RlPolicyVerification,
+    RlVerificationMode,
+    RnnLongSequenceMemoryReport,
+    RobustnessVanillaGapReport,
+    compute_ag8_decision_digest,
 )
 from arkhe_runtime.growth_cro_gates import (
     AbExperimentGate,
@@ -101,9 +126,32 @@ from arkhe_runtime.softspace2_phase0 import (
 
 __all__ = [
     "AACA_SCHEMA_VERSION",
+    "AG8_DECISION_DIGEST_DOMAIN",
+    "AG8_GATE_ID",
+    "AG8_SCHEMA_VERSION",
     "AacaGateDecision",
     "AacaGateError",
     "AacaGateStatus",
+    "DEFAULT_MIN_RL_PROBABILISTIC_SAFETY",
+    "DEFAULT_MIN_RNN_RETENTION_ACCURACY",
+    "DEFAULT_MIN_RNN_SEQUENCE_LENGTH",
+    "DEFAULT_VANILLA_GAP_TOLERANCE",
+    "Ag8AlgorithmFamily",
+    "Ag8AlgorithmId",
+    "Ag8EpistemicState",
+    "Ag8GateError",
+    "Ag8GateStatus",
+    "Ag8GateVerdict",
+    "Ag8ModelSubmission",
+    "Ag8NeuralRlGate",
+    "Ag8NeuralRlGateProtocol",
+    "NeuralVerificationArtifact",
+    "NeuralVerificationMethod",
+    "RlPolicyVerification",
+    "RlVerificationMode",
+    "RnnLongSequenceMemoryReport",
+    "RobustnessVanillaGapReport",
+    "compute_ag8_decision_digest",
     "AbExperimentGate",
     "AbExperimentObservation",
     "AbExperimentSpec",

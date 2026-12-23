@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import random
 
-from arkhe_runtime.aaca_gates import (
+from arkhe_runtime.ag1_ag3_ag4_gates import (
     AacaGateStatus,
     AdversarialTestSpec,
     Ag1LinearGate,

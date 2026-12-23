@@ -42,6 +42,22 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_NO_ADMISSION,
+    AacaCompetenceReceiptRef,
+    AacaOperationalSeamError,
+    ContainmentLevel,
+    DefaultSeamS5ActionGateBinder,
+    DefaultSeamS6EffectLedgerReconciler,
+    SeamS5ActionGateBinder,
+    SeamS5BindingVerdict,
+    SeamS6EffectLedgerReconciler,
+    SeamS6ReconciliationRecord,
+    max_containment_level,
+    validate_aaca_algorithm_id,
+    validate_aaca_digest_hex,
+    validate_containment_level,
+)
 from arkhe_runtime.agi_eval_protocol import BatteryVerdict, ProtocolVerdictStatus
 from arkhe_runtime.cognitive_candidate_pipeline import (
     CandidateCycleResult,
@@ -735,6 +751,9 @@ class OperationalEnvelope:
     valid_until: int
     manifest_digest: str
     dependency_root_digest: str
+    containment_level: ContainmentLevel | None = None
+    require_aaca_receipt: bool = False
+    aaca_algorithm_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.envelope_id, "envelope_id", error_cls=EnvelopeViolationError)
@@ -778,10 +797,34 @@ class OperationalEnvelope:
             "dependency_root_digest",
             error_cls=EnvelopeViolationError,
         )
+        if self.containment_level is not None:
+            try:
+                normalized_lvl = validate_containment_level(
+                    self.containment_level, field_name="containment_level"
+                )
+            except AacaOperationalSeamError as exc:
+                raise EnvelopeViolationError(
+                    str(exc),
+                    reason="invalid_containment_level",
+                    invariant=exc.invariant,
+                ) from exc
+            object.__setattr__(self, "containment_level", normalized_lvl)
+        if self.aaca_algorithm_id is not None:
+            try:
+                normalized_algo = validate_aaca_algorithm_id(
+                    self.aaca_algorithm_id, field_name="aaca_algorithm_id"
+                )
+            except AacaOperationalSeamError as exc:
+                raise EnvelopeViolationError(
+                    str(exc),
+                    reason="invalid_aaca_algorithm_id",
+                    invariant=exc.invariant,
+                ) from exc
+            object.__setattr__(self, "aaca_algorithm_id", normalized_algo)
 
     def envelope_digest(self) -> str:
         """Retorna o digest SHA-256 canônico deste envelope operacional."""
-        payload = {
+        payload: dict[str, Any] = {
             "allowed_actions": sorted(self.allowed_actions),
             "dependency_root_digest": self.dependency_root_digest,
             "envelope_id": self.envelope_id,
@@ -794,6 +837,12 @@ class OperationalEnvelope:
             "valid_from": self.valid_from,
             "valid_until": self.valid_until,
         }
+        if self.containment_level is not None:
+            payload["containment_level"] = self.containment_level
+        if self.require_aaca_receipt:
+            payload["require_aaca_receipt"] = True
+        if self.aaca_algorithm_id is not None:
+            payload["aaca_algorithm_id"] = self.aaca_algorithm_id
         return sha256_canonical(payload)
 
 
@@ -1570,6 +1619,8 @@ class EffectLedgerTransitionRecord:
     receipt_digest: str | None = None
     reason: str | None = None
     schema_version: str = EFFECT_LEDGER_SCHEMA_VERSION
+    algorithm_card_digest: str | None = None
+    gate_verdicts_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != EFFECT_LEDGER_SCHEMA_VERSION:
@@ -1596,6 +1647,31 @@ class EffectLedgerTransitionRecord:
             receipt_digest=self.receipt_digest,
             reason=self.reason,
         )
+        if (self.algorithm_card_digest is None) != (self.gate_verdicts_digest is None):
+            raise EffectLedgerTransitionError(
+                "Seam S6 exige algorithm_card_digest e gate_verdicts_digest em par "
+                "(ambos preenchidos ou ambos ausentes).",
+                reason="incomplete_aaca_transition_digests",
+                invariant="AACA-S6",
+            )
+        if self.algorithm_card_digest is not None and self.gate_verdicts_digest is not None:
+            try:
+                validate_aaca_digest_hex(
+                    self.algorithm_card_digest,
+                    field_name="algorithm_card_digest",
+                    invariant="AACA-S6",
+                )
+                validate_aaca_digest_hex(
+                    self.gate_verdicts_digest,
+                    field_name="gate_verdicts_digest",
+                    invariant="AACA-S6",
+                )
+            except AacaOperationalSeamError as exc:
+                raise EffectLedgerTransitionError(
+                    str(exc),
+                    reason="invalid_aaca_transition_digests",
+                    invariant="AACA-S6",
+                ) from exc
 
     def to_canonical_json(self) -> str:
         """Serializa o registro em JSON determinístico compatível com `effect_ledger.rs`."""
@@ -1609,6 +1685,21 @@ class EffectLedgerTransitionRecord:
             "to_state": self.to_state.value,
         }
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def to_aaca_provenance_dict(self) -> dict[str, Any]:
+        """Exporta envelope de auditoria Seam S6 vinculando a transição canônica aos digests AACA."""
+        return {
+            "algorithm_card_digest": self.algorithm_card_digest,
+            "canonical_transition_digest": self.canonical_digest_sha256(),
+            "fence": self.fence,
+            "from_state": self.from_state.value,
+            "gate_verdicts_digest": self.gate_verdicts_digest,
+            "operation_id": self.operation_id,
+            "reason": self.reason,
+            "receipt_digest": self.receipt_digest,
+            "schema_version": self.schema_version,
+            "to_state": self.to_state.value,
+        }
 
     def canonical_digest_sha256(self) -> str:
         """Calcula o digest SHA-256 com separador de domínio canônico do Effect Ledger v1."""
@@ -1994,6 +2085,9 @@ class OperationalActionRequest:
     requested_c2_level: int = 0
     transition_gate_preconditions: TransitionGatePreconditions | None = None
     non_shadow_authority_token: bool = False
+    aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
+    containment_level: ContainmentLevel | None = None
+    aaca_algorithm_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2014,6 +2108,8 @@ class ActionGateDecision:
     global_agi_validated: Literal[False] = False
     isoflop_gate_decision: IsoFlopGateDecision | None = None
     autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
+    aaca_receipt_ref: AacaCompetenceReceiptRef | None = None
+    aaca_binding_verdict: SeamS5BindingVerdict | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -3198,6 +3294,7 @@ class _PreparedOperationContext:
     actor_id: str
     environment: str
     envelope: OperationalEnvelope
+    aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
 
 
 class OperationalGovernanceController:
@@ -3217,6 +3314,9 @@ class OperationalGovernanceController:
         frontier_stability_requirement: FrontierStabilityRequirement | None = None,
         agi_to_asi_transition_gate: AgiToAsiTransitionGate | None = None,
         initial_autonomy_stage: AutonomyStage = AutonomyStage.ASI_0,
+        aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
+        aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
+        require_aaca_receipt: bool = False,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -3315,6 +3415,35 @@ class OperationalGovernanceController:
             if agi_to_asi_transition_gate is not None
             else AgiToAsiTransitionGate()
         )
+        if aaca_seam_s5_binder is not None and not isinstance(
+            aaca_seam_s5_binder, SeamS5ActionGateBinder
+        ):
+            raise OperationalGovernanceError(
+                "aaca_seam_s5_binder deve implementar o protocolo SeamS5ActionGateBinder.",
+                reason="invalid_aaca_seam_s5_binder",
+                invariant="AACA-S5",
+            )
+        if aaca_seam_s6_reconciler is not None and not isinstance(
+            aaca_seam_s6_reconciler, SeamS6EffectLedgerReconciler
+        ):
+            raise OperationalGovernanceError(
+                "aaca_seam_s6_reconciler deve implementar o protocolo SeamS6EffectLedgerReconciler.",
+                reason="invalid_aaca_seam_s6_reconciler",
+                invariant="AACA-S6",
+            )
+        self._aaca_seam_s5_binder: SeamS5ActionGateBinder = (
+            aaca_seam_s5_binder
+            if aaca_seam_s5_binder is not None
+            else DefaultSeamS5ActionGateBinder()
+        )
+        self._aaca_seam_s5_binder_explicit: bool = aaca_seam_s5_binder is not None
+        self._aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler = (
+            aaca_seam_s6_reconciler
+            if aaca_seam_s6_reconciler is not None
+            else DefaultSeamS6EffectLedgerReconciler()
+        )
+        self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
         self._revoked_token_ids: set[str] = set()
@@ -3356,6 +3485,11 @@ class OperationalGovernanceController:
     def recovery_records(self) -> tuple[RecoveryRecord, ...]:
         """Retorna o histórico imutável de recuperações verificáveis concluídas."""
         return tuple(self._recovery_records)
+
+    @property
+    def aaca_reconciliation_records(self) -> tuple[SeamS6ReconciliationRecord, ...]:
+        """Retorna o histórico imutável de reconciliações pós-efeito do Seam S6."""
+        return tuple(self._aaca_reconciliation_records)
 
     def operation_state(self, operation_id: str) -> EffectLedgerState:
         """Retorna o estado atual da operação no Effect Ledger."""
@@ -3416,6 +3550,8 @@ class OperationalGovernanceController:
             )
         from_state = self._operation_states[operation_id]
         next_fence = self._operation_fences.get(operation_id, 0) + 1
+        ctx = self._operations.get(operation_id)
+        aaca_receipt = ctx.aaca_competence_receipt if ctx is not None else None
         record = EffectLedgerTransitionRecord(
             operation_id=operation_id,
             from_state=from_state,
@@ -3424,11 +3560,98 @@ class OperationalGovernanceController:
             receipt_digest=receipt_digest,
             reason=reason,
             schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+            algorithm_card_digest=(
+                aaca_receipt.algorithm_card_digest if aaca_receipt is not None else None
+            ),
+            gate_verdicts_digest=(
+                aaca_receipt.gate_verdicts_digest if aaca_receipt is not None else None
+            ),
         )
         self._operation_states[operation_id] = to_state
         self._operation_fences[operation_id] = next_fence
         self._transitions.append(record)
         return record
+
+    def _enforce_aaca_seam_s5(
+        self,
+        request: OperationalActionRequest,
+    ) -> tuple[AacaCompetenceReceiptRef | None, SeamS5BindingVerdict | None]:
+        """Aplica o Seam S5 (`ActionGate` + Containment `L0–L5`) em modo fail-closed."""
+        action_lower = request.action.strip().lower()
+        scope_lower = request.scope.strip().lower()
+        requires_aaca = (
+            self._require_aaca_receipt
+            or self._aaca_seam_s5_binder_explicit
+            or request.envelope.require_aaca_receipt
+            or request.envelope.containment_level is not None
+            or request.envelope.aaca_algorithm_id is not None
+            or request.aaca_competence_receipt is not None
+            or request.containment_level is not None
+            or request.aaca_algorithm_id is not None
+            or "aaca" in action_lower
+            or "aaca" in scope_lower
+        )
+        if not requires_aaca:
+            return (None, None)
+
+        receipt_ref = request.aaca_competence_receipt
+        if not isinstance(receipt_ref, AacaCompetenceReceiptRef):
+            raise ActionGateRejectedError(
+                "Seam S5 (AACA): ação operacional exige AacaCompetenceReceiptRef válido "
+                "antes de autorizar execução.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+            )
+
+        requested_algo: str | None = None
+        if request.aaca_algorithm_id is not None:
+            try:
+                requested_algo = validate_aaca_algorithm_id(
+                    request.aaca_algorithm_id, field_name="aaca_algorithm_id"
+                )
+            except AacaOperationalSeamError as exc:
+                raise ActionGateRejectedError(
+                    f"Seam S5 (AACA): {exc}",
+                    reason=exc.reason,
+                    invariant="AACA-S5",
+                ) from exc
+        if request.envelope.aaca_algorithm_id is not None:
+            if requested_algo is not None and requested_algo != request.envelope.aaca_algorithm_id:
+                raise ActionGateRejectedError(
+                    "Seam S5 (AACA): aaca_algorithm_id da solicitação diverge do OperationalEnvelope.",
+                    reason="REJECTED_ALGORITHM_MISMATCH",
+                    invariant="AACA-S5",
+                )
+            requested_algo = request.envelope.aaca_algorithm_id
+
+        try:
+            requested_level = max_containment_level(
+                request.containment_level,
+                request.envelope.containment_level,
+                receipt_ref.required_containment_level,
+            )
+        except AacaOperationalSeamError as exc:
+            raise ActionGateRejectedError(
+                f"Seam S5 (AACA): {exc}",
+                reason=exc.reason,
+                invariant="AACA-S5",
+            ) from exc
+
+        verdict = self._aaca_seam_s5_binder.bind_action_gate(
+            receipt_ref,
+            requested_containment_level=requested_level,
+            algorithm_id=requested_algo,
+        )
+        if not verdict.admitted:
+            raise ActionGateRejectedError(
+                "Seam S5 (AACA): ação recusada em modo fail-closed "
+                f"(motivo={verdict.reason_code}, contenção={verdict.effective_containment_level}, "
+                f"epistemic_state={verdict.derived_epistemic_state}, "
+                f"mínimo={verdict.minimum_required_epistemic_state.value}).",
+                reason=verdict.reason_code,
+                invariant="AACA-S5",
+            )
+        return (receipt_ref, verdict)
 
     def _validate_envelope_against_request(
         self,
@@ -3696,6 +3919,7 @@ class OperationalGovernanceController:
 
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
+        aaca_receipt_ref, aaca_binding_verdict = self._enforce_aaca_seam_s5(request)
 
         effective_isoflop_forecast = (
             request.isoflop_forecast
@@ -3956,6 +4180,7 @@ class OperationalGovernanceController:
             actor_id=actor_id,
             environment=request.environment,
             envelope=request.envelope,
+            aaca_competence_receipt=aaca_receipt_ref,
         )
         self._operations[op_id] = ctx
         self._idempotency_to_operation[idem_key] = op_id
@@ -3975,6 +4200,8 @@ class OperationalGovernanceController:
             decided_at=decided_at,
             isoflop_gate_decision=isoflop_gate_decision,
             autonomy_transition_decision=autonomy_transition_decision,
+            aaca_receipt_ref=aaca_receipt_ref,
+            aaca_binding_verdict=aaca_binding_verdict,
         )
 
     def begin_execute(
@@ -4027,6 +4254,10 @@ class OperationalGovernanceController:
         expected_result_digest: str | None = None,
         compensate_on_failure: bool = False,
         now: int | None = None,
+        observed_algorithm_card_digest: str | None = None,
+        observed_gate_verdicts_digest: str | None = None,
+        algorithm_card_invalidated: bool = False,
+        invalidated_card_digests: frozenset[str] = frozenset(),
     ) -> EffectLedgerTransitionRecord:
         """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção."""
         if operation_id not in self._operations:
@@ -4046,6 +4277,31 @@ class OperationalGovernanceController:
             )
 
         observed_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        run_aaca_reconcile = (
+            ctx.aaca_competence_receipt is not None
+            or observed_algorithm_card_digest is not None
+            or observed_gate_verdicts_digest is not None
+            or algorithm_card_invalidated
+            or bool(invalidated_card_digests)
+        )
+        if run_aaca_reconcile:
+            reconciliation, _ = self.reconcile_aaca_effect(
+                operation_id,
+                observed_algorithm_card_digest=observed_algorithm_card_digest,
+                observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+                algorithm_card_invalidated=algorithm_card_invalidated,
+                invalidated_card_digests=invalidated_card_digests,
+                compensate_on_divergence=compensate_on_failure,
+                now=observed_at,
+            )
+            if not reconciliation.reconciled:
+                raise UnverifiedEffectConfirmationError(
+                    f"Seam S6 (AACA): Commit recusado por falha de reconciliação pós-efeito "
+                    f"({reconciliation.status.value}: {reconciliation.reason}).",
+                    reason=reconciliation.reason,
+                    invariant="AACA-S6",
+                )
+
         try:
             receipt_digest = verify_external_effect_receipt(
                 receipt,  # type: ignore[arg-type]
@@ -4092,6 +4348,61 @@ class OperationalGovernanceController:
             to_state=EffectLedgerState.COMMIT,
             receipt_digest=receipt_digest,
         )
+
+    def reconcile_aaca_effect(
+        self,
+        operation_id: str,
+        *,
+        observed_algorithm_card_digest: str | None = None,
+        observed_gate_verdicts_digest: str | None = None,
+        algorithm_card_invalidated: bool = False,
+        invalidated_card_digests: frozenset[str] = frozenset(),
+        compensate_on_divergence: bool = False,
+        now: int | None = None,
+    ) -> tuple[SeamS6ReconciliationRecord, EffectLedgerTransitionRecord | None]:
+        """Executa reconciliação pós-efeito Seam S6, disparando `Compensate`/`RECONCILIATION_REQUIRED` + `HOLD`."""
+        if operation_id not in self._operations:
+            raise EffectLedgerTransitionError(
+                f"Operação '{operation_id}' não registrada no Effect Ledger.",
+                reason="unknown_operation_id",
+            )
+        ctx = self._operations[operation_id]
+        current_state = self._operation_states[operation_id]
+        observed_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+
+        record = self._aaca_seam_s6_reconciler.reconcile_effect(
+            operation_id=operation_id,
+            expected_receipt_ref=ctx.aaca_competence_receipt,
+            observed_algorithm_card_digest=observed_algorithm_card_digest,
+            observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+            algorithm_card_invalidated=algorithm_card_invalidated,
+            invalidated_card_digests=invalidated_card_digests,
+            compensate_on_divergence=compensate_on_divergence,
+        )
+        self._aaca_reconciliation_records.append(record)
+
+        transition: EffectLedgerTransitionRecord | None = None
+        if not record.reconciled:
+            target_state = (
+                EffectLedgerState.COMPENSATE
+                if record.recommended_ledger_state == "Compensate"
+                else EffectLedgerState.RECONCILIATION_REQUIRED
+            )
+            if (current_state, target_state) in CANONICAL_EFFECT_TRANSITIONS:
+                transition = self._append_transition(
+                    operation_id=operation_id,
+                    to_state=target_state,
+                    reason=record.reason,
+                )
+            if record.requires_hold:
+                self._record_containment(
+                    trigger=ContainmentTrigger.DIGEST_MISMATCH,
+                    new_status=AuthorityStatus.HOLD,
+                    reason=record.reason,
+                    triggered_at=observed_at,
+                    affected_operation_ids=(operation_id,),
+                )
+        return (record, transition)
 
     def compensate_operation(
         self,
