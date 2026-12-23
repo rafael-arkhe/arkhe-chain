@@ -275,6 +275,8 @@ resource "azurerm_network_security_group" "workload_plane" {
     source_address_prefix      = "*"
     destination_address_prefix = "*"
   }
+
+  tags = local.finops_tags
 }
 
 resource "azurerm_network_security_group" "data_plane" {
@@ -341,6 +343,8 @@ resource "azurerm_network_security_group" "data_plane" {
     source_address_prefixes    = var.data_subnet_cidrs
     destination_address_prefix = "Internet"
   }
+
+  tags = local.finops_tags
 }
 
 resource "azurerm_subnet_network_security_group_association" "workload_plane" {
@@ -367,6 +371,8 @@ resource "azurerm_network_watcher_flow_log" "workload_plane" {
     enabled = true
     days    = 90
   }
+
+  tags = local.finops_tags
 }
 
 resource "azurerm_network_watcher_flow_log" "data_plane" {
@@ -383,6 +389,8 @@ resource "azurerm_network_watcher_flow_log" "data_plane" {
     enabled = true
     days    = 90
   }
+
+  tags = local.finops_tags
 }
 
 resource "azurerm_consumption_budget_resource_group" "monthly" {
@@ -403,6 +411,10 @@ resource "azurerm_consumption_budget_resource_group" "monthly" {
     tag {
       name   = "environment"
       values = [var.environment]
+    }
+    tag {
+      name   = "module"
+      values = ["azure-aks"]
     }
   }
 

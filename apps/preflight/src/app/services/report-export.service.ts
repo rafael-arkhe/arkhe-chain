@@ -4,6 +4,12 @@ import {AudioComparativeMetricsView} from '../models/tab-views.types';
 
 export type ReportExportFormat = 'json' | 'csv';
 
+export const DEFAULT_BLOB_REVOKE_DELAY_MS = 1000;
+
+export interface BlobDownloadOptions {
+  revokeDelayMs?: number;
+}
+
 export interface ReportExportContext {
   report: PreflightVerificationReport;
   ledger: ArkheLedger;
@@ -364,25 +370,44 @@ export class ReportExportService {
     window.print();
   }
 
+  downloadBlob(blob: Blob, fileName: string, options: BlobDownloadOptions = {}): void {
+    this.triggerRawBlobDownload(blob, fileName, options);
+  }
+
   private triggerBlobDownload(content: string, fileName: string, mimeType: string): void {
     if (typeof document === 'undefined' || typeof URL === 'undefined') {
       return;
     }
     const blob = new Blob([content], {type: mimeType});
-    this.triggerRawBlobDownload(blob, fileName);
+    this.downloadBlob(blob, fileName);
   }
 
-  private triggerRawBlobDownload(blob: Blob, fileName: string): void {
+  private triggerRawBlobDownload(
+    blob: Blob,
+    fileName: string,
+    options: BlobDownloadOptions = {},
+  ): void {
     if (typeof document === 'undefined' || typeof URL === 'undefined') {
       return;
     }
+    const delayMs =
+      typeof options.revokeDelayMs === 'number' &&
+      Number.isFinite(options.revokeDelayMs) &&
+      options.revokeDelayMs >= 0
+        ? options.revokeDelayMs
+        : DEFAULT_BLOB_REVOKE_DELAY_MS;
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
-    anchor.setAttribute('href', url);
-    anchor.setAttribute('download', fileName);
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
+    try {
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('download', fileName);
+      document.body.appendChild(anchor);
+      anchor.click();
+    } finally {
+      anchor.remove();
+      globalThis.setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, delayMs);
+    }
   }
 }

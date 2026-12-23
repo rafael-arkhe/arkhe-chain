@@ -440,8 +440,8 @@ async fn billing_put_alerts_rejects_unconfigured_email_and_private_webhook_urls(
 fn test_cobrar_1_real_simulated_sink_e2e() {
     use arkhe_platform::{
         ChargeCandidateAct, ChargeError, DeterministicChargeEngine, FinalitySinkState,
-        G0GateDecision, Med2DisputePolicy, PspRail, Ring6PolicyContext, Ring6Verdict,
-        SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink, SingleUseChargeToken,
+        G0GateDecision, Med2DisputePolicy, PricingGateDecision, PspRail, Ring6PolicyContext,
+        Ring6Verdict, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink, SingleUseChargeToken,
         RING6_CANONICAL_ESCALATION_PATH, V1_H5_RECONCILIATION_ROUTE, WALKING_SKELETON_AMOUNT_MINOR,
         WALKING_SKELETON_CURRENCY,
     };
@@ -459,6 +459,16 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
 
     // 1. Trilho Stripe simulado: "Cobrar R$ 1,00" (100 centavos BRL) com falha transitória inicial.
     let stripe_sink = SimulatedStripeSink::with_transient_failures(1);
+    let pricing_gate = PricingGateDecision::allowed(
+        "org-acme-br",
+        "starter",
+        "cohort-2026-q4-br",
+        "pb-2026-v1",
+        WALKING_SKELETON_CURRENCY,
+        WALKING_SKELETON_AMOUNT_MINOR,
+        false,
+        now - 5,
+    );
     let stripe_act = ChargeCandidateAct::cobrar_1_real(
         "act-cobrar-1-real-stripe",
         "org-acme-br",
@@ -467,6 +477,7 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         11,
         5,
         now - 5,
+        pricing_gate.clone(),
         None,
     );
     let stripe_nonce = "11111111111111111111111111111111";
@@ -567,6 +578,7 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         11,
         5,
         now + 3,
+        pricing_gate,
         Some(Med2DisputePolicy {
             mandate_id: "mandato-acme-br-001".to_string(),
             med2_enabled: true,
@@ -614,6 +626,7 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
     let mut over_cap_act = pix_act.clone();
     over_cap_act.act_id = "act-cobrar-over-cap".to_string();
     over_cap_act.amount_minor = 101;
+    over_cap_act.pricing_gate.authorized_amount_minor = 101;
     let over_cap_token = SingleUseChargeToken::issue(
         "33333333333333333333333333333333",
         &over_cap_act,
@@ -636,10 +649,272 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
 }
 
 #[test]
+fn test_cobrar_1_real_external_verifier_and_pricing_gate() {
+    use arkhe_platform::{
+        evaluate_pricing_gate, ChargeCandidateAct, ChargeError, CohortPricingPolicy,
+        DeterministicChargeEngine, ExternalVerificationVerdict, Med2DisputePolicy,
+        PricingBootConfig, PricingGateVerdict, PspRail, Ring6PolicyContext,
+        SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink, SingleUseChargeToken,
+        CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA, CHARGE_RECEIPT_V1_H5_SCHEMA,
+        WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
+    };
+    use arkhe_provenance_mcp::billing_api::execute_cobrar_1_real_skeleton;
+    use chrono::DateTime;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let now = 1_766_600_000i64;
+    let now_dt = DateTime::<Utc>::from_timestamp(now, 0).expect("timestamp válido");
+    let purpose_digest = "c".repeat(64);
+    let ledger = BillingLedger::new();
+
+    // 1. Configura política contínua de plano, coorte e grandfathering (saas_governance).
+    let mut plan_entitlements = BTreeMap::new();
+    plan_entitlements.insert(
+        "starter".to_string(),
+        BTreeSet::from(["core_charge".to_string()]),
+    );
+    let pricing_config = PricingBootConfig {
+        current_plan_entitlements: plan_entitlements,
+        cohort_policies: vec![CohortPricingPolicy {
+            cohort_id: "cohort-founders-2026-br".to_string(),
+            plan_tier: "starter".to_string(),
+            price_book_version: "pb-founders-2026-v1".to_string(),
+            currency: WALKING_SKELETON_CURRENCY.to_string(),
+            monthly_base_minor: WALKING_SKELETON_AMOUNT_MINOR,
+            unit_price_minor: WALKING_SKELETON_AMOUNT_MINOR,
+            grandfathered_features: BTreeSet::from(["pix_med2_zero_spread".to_string()]),
+        }],
+        grants: Vec::new(),
+        feature_flags: Vec::new(),
+    };
+
+    let engine = DeterministicChargeEngine::new(
+        verifying_key,
+        Ring6PolicyContext::cobrar_1_real_default(14, 6),
+    )
+    .with_pricing_config(pricing_config.clone());
+
+    // 2. Gate de preço/grandfathering rejeita fail-closed quando o plano diverge (sem tocar PSP).
+    let stripe_sink = SimulatedStripeSink::new();
+    let denied_gate = evaluate_pricing_gate(
+        &pricing_config,
+        "org-founders-br",
+        "cohort-founders-2026-br",
+        "enterprise",
+        WALKING_SKELETON_AMOUNT_MINOR,
+        WALKING_SKELETON_CURRENCY,
+        now_dt,
+    )
+    .expect("divergência de plano deve produzir PricingGateDecision::Denied");
+    assert_eq!(denied_gate.verdict, PricingGateVerdict::Denied);
+
+    let blocked_act = ChargeCandidateAct::cobrar_1_real(
+        "act-denied-pricing-01",
+        "org-founders-br",
+        PspRail::Stripe,
+        &purpose_digest,
+        14,
+        6,
+        now - 5,
+        denied_gate,
+        None,
+    );
+    let blocked_token = SingleUseChargeToken::issue(
+        "44444444444444444444444444444444",
+        &blocked_act,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+    let blocked_err = execute_cobrar_1_real_skeleton(
+        &engine,
+        &ledger,
+        &blocked_act,
+        &blocked_token,
+        &stripe_sink,
+        now,
+    )
+    .expect_err("cobrança recusada pelo gate de preço/grandfathering deve falhar fechado");
+    assert!(matches!(blocked_err, ChargeError::PricingGateRejected(_)));
+    assert!(stripe_sink.executed_tx_ids().is_empty());
+    assert_eq!(ledger.meter_event_count_for_tenant("org-founders-br"), 0);
+
+    // 3. Gate de preço/grandfathering autoriza R$ 1,00 e emite recibo V1/H5 nos dois trilhos.
+    let allowed_gate = evaluate_pricing_gate(
+        &pricing_config,
+        "org-founders-br",
+        "cohort-founders-2026-br",
+        "starter",
+        WALKING_SKELETON_AMOUNT_MINOR,
+        WALKING_SKELETON_CURRENCY,
+        now_dt,
+    )
+    .expect("coorte com grandfathering deve autorizar R$ 1,00");
+    assert_eq!(allowed_gate.verdict, PricingGateVerdict::Allowed);
+    assert!(allowed_gate.grandfathered);
+
+    let stripe_act = ChargeCandidateAct::cobrar_1_real(
+        "act-external-verify-stripe",
+        "org-founders-br",
+        PspRail::Stripe,
+        &purpose_digest,
+        14,
+        6,
+        now - 2,
+        allowed_gate.clone(),
+        None,
+    );
+    let stripe_token = SingleUseChargeToken::issue(
+        "55555555555555555555555555555555",
+        &stripe_act,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+    let stripe_receipt = execute_cobrar_1_real_skeleton(
+        &engine,
+        &ledger,
+        &stripe_act,
+        &stripe_token,
+        &stripe_sink,
+        now,
+    )
+    .expect("cobrança Stripe autorizada pelo gate deve emitir recibo V1/H5");
+    assert_eq!(stripe_receipt.schema, CHARGE_RECEIPT_V1_H5_SCHEMA);
+    assert!(stripe_receipt.pricing_gate.grandfathered);
+
+    let pix_sink = SimulatedPixAutomaticoMed2Sink::new();
+    let pix_act = ChargeCandidateAct::cobrar_1_real(
+        "act-external-verify-pix",
+        "org-founders-br",
+        PspRail::PixAutomaticoMed2,
+        &purpose_digest,
+        14,
+        6,
+        now - 1,
+        allowed_gate,
+        Some(Med2DisputePolicy {
+            mandate_id: "mandato-founders-br-001".to_string(),
+            med2_enabled: true,
+            dispute_window_hours: 1920,
+            max_auto_debit_minor: WALKING_SKELETON_AMOUNT_MINOR,
+        }),
+    );
+    let pix_token = SingleUseChargeToken::issue(
+        "66666666666666666666666666666666",
+        &pix_act,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+    let pix_receipt =
+        execute_cobrar_1_real_skeleton(&engine, &ledger, &pix_act, &pix_token, &pix_sink, now + 1)
+            .expect("cobrança Pix Automático/MED 2.0 autorizada deve emitir recibo V1/H5");
+
+    // 4. Invoca o verificador externo independente via subprocesso Python stdlib.
+    let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../scripts/verify_charge_receipt_v1_h5.py");
+    assert!(
+        verifier_script.is_file(),
+        "verificador externo ausente em {}",
+        verifier_script.display()
+    );
+
+    let run_verifier = |payload: &str| -> (i32, ExternalVerificationVerdict) {
+        let mut child = Command::new("python3")
+            .arg(&verifier_script)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("falha ao iniciar verificador externo python3");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(payload.as_bytes())
+            .expect("falha ao escrever JSON no stdin do verificador");
+        let output = child
+            .wait_with_output()
+            .expect("falha ao aguardar saída do verificador externo");
+        let exit_code = output.status.code().unwrap_or(-1);
+        let verdict: ExternalVerificationVerdict = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "verificador externo retornou saída não-JSON (exit={exit_code}, err={err}): stdout={}, stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+        (exit_code, verdict)
+    };
+
+    // 4a. Recibos válidos (Stripe e Pix Automático/MED 2.0) devem passar com exit code 0.
+    for receipt in [&stripe_receipt, &pix_receipt] {
+        let json_payload = serde_json::to_string(receipt).expect("serializar recibo V1/H5");
+        let (code, verdict) = run_verifier(&json_payload);
+        assert_eq!(
+            code, 0,
+            "verificador externo deve aprovar recibo válido: {verdict:?}"
+        );
+        assert_eq!(verdict.schema, CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA);
+        assert_eq!(verdict.status, "PASS");
+        assert!(verdict.errors.is_empty());
+        assert_eq!(
+            verdict.receipt_digest_sha256.as_deref(),
+            Some(receipt.receipt_digest_sha256.as_str())
+        );
+    }
+
+    // 4b. Recibo adulterado (valor alterado, pricing_gate negado ou v1_log_digest corrompido)
+    // deve falhar fechado com exit code != 0 e status FAIL_CLOSED.
+    let mut tampered_amount: Value = serde_json::to_value(&stripe_receipt).unwrap();
+    tampered_amount["amount_minor"] = json!(101);
+    let (code_amt, verdict_amt) = run_verifier(&tampered_amount.to_string());
+    assert_ne!(
+        code_amt, 0,
+        "verificador externo deve rejeitar amount_minor adulterado"
+    );
+    assert_eq!(verdict_amt.status, "FAIL_CLOSED");
+    assert!(!verdict_amt.errors.is_empty());
+
+    let mut tampered_gate: Value = serde_json::to_value(&pix_receipt).unwrap();
+    tampered_gate["pricing_gate"]["verdict"] = json!("denied");
+    tampered_gate["pricing_gate"]["denial_reason"] = json!("adulterado");
+    let (code_gate, verdict_gate) = run_verifier(&tampered_gate.to_string());
+    assert_ne!(
+        code_gate, 0,
+        "verificador externo deve rejeitar pricing_gate adulterado"
+    );
+    assert_eq!(verdict_gate.status, "FAIL_CLOSED");
+    assert!(!verdict_gate.errors.is_empty());
+
+    let mut tampered_v1: Value = serde_json::to_value(&pix_receipt).unwrap();
+    tampered_v1["v1_log_digest"] = json!("0".repeat(64));
+    let (code_v1, verdict_v1) = run_verifier(&tampered_v1.to_string());
+    assert_ne!(
+        code_v1, 0,
+        "verificador externo deve rejeitar v1_log_digest adulterado"
+    );
+    assert_eq!(verdict_v1.status, "FAIL_CLOSED");
+    assert!(!verdict_v1.errors.is_empty());
+}
+
+#[test]
 fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
     use arkhe_platform::{
-        ChargeCandidateAct, ChargeError, DeterministicChargeEngine, MeterOutcome, PspRail,
-        Ring6PolicyContext, SimulatedStripeSink, SingleUseChargeToken,
+        ChargeCandidateAct, ChargeError, DeterministicChargeEngine, MeterOutcome,
+        PricingGateDecision, PspRail, Ring6PolicyContext, SimulatedStripeSink,
+        SingleUseChargeToken, WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
     };
     use arkhe_provenance_mcp::billing_api::{execute_cobrar_1_real_skeleton, LedgerMeterEvent};
     use chrono::DateTime;
@@ -657,6 +932,16 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
         Ring6PolicyContext::cobrar_1_real_default(11, 5),
     );
     let sink = SimulatedStripeSink::new();
+    let pricing_gate = PricingGateDecision::allowed(
+        tenant_id,
+        "starter",
+        "cohort-2026-q4-br",
+        "pb-2026-v1",
+        WALKING_SKELETON_CURRENCY,
+        WALKING_SKELETON_AMOUNT_MINOR,
+        false,
+        now - 5,
+    );
     let act = ChargeCandidateAct::cobrar_1_real(
         "act-cobrar-1-real-idempotente",
         tenant_id,
@@ -665,6 +950,7 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
         11,
         5,
         now - 5,
+        pricing_gate,
         None,
     );
     let token = SingleUseChargeToken::issue(
@@ -778,9 +1064,10 @@ fn invoke_external_v1_h5_verifier(receipt_json: &str) -> (bool, Value) {
 #[test]
 fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
     use arkhe_platform::{
-        ChargeCandidateAct, DeterministicChargeEngine, Med2DisputePolicy, PspRail,
-        Ring6PolicyContext, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink,
-        SingleUseChargeToken, CHARGE_RECEIPT_V1_H5_SCHEMA, WALKING_SKELETON_AMOUNT_MINOR,
+        ChargeCandidateAct, DeterministicChargeEngine, Med2DisputePolicy, PricingGateDecision,
+        PspRail, Ring6PolicyContext, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink,
+        SingleUseChargeToken, CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA, CHARGE_RECEIPT_V1_H5_SCHEMA,
+        WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
     };
     use arkhe_provenance_mcp::billing_api::execute_cobrar_1_real_skeleton;
 
@@ -793,6 +1080,16 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
         verifying_key,
         Ring6PolicyContext::cobrar_1_real_default(12, 6),
     );
+    let pricing_gate = PricingGateDecision::allowed(
+        "org-acme-br",
+        "starter",
+        "cohort-2026-q4-br",
+        "pb-2026-v1",
+        WALKING_SKELETON_CURRENCY,
+        WALKING_SKELETON_AMOUNT_MINOR,
+        false,
+        now - 5,
+    );
 
     // 1. Emite recibo V1/H5 íntegro no trilho Stripe e valida aprovação no verificador externo.
     let stripe_sink = SimulatedStripeSink::new();
@@ -804,6 +1101,7 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
         12,
         6,
         now - 5,
+        pricing_gate.clone(),
         None,
     );
     let stripe_token = SingleUseChargeToken::issue(
@@ -832,25 +1130,16 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
     );
     assert_eq!(
         stripe_verdict["schema"],
-        "arkhe-charge-receipt-v1-h5-verifier-result/v1"
+        CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA
     );
     assert_eq!(
         stripe_verdict["receipt_schema"],
         CHARGE_RECEIPT_V1_H5_SCHEMA
     );
-    assert_eq!(stripe_verdict["ok"], true);
-    assert_eq!(stripe_verdict["verdict"], "VALID");
+    assert_eq!(stripe_verdict["status"], "PASS");
     assert_eq!(
         stripe_verdict["receipt_digest_sha256"],
         stripe_receipt.receipt_digest_sha256
-    );
-    assert_eq!(
-        stripe_verdict["v1_log_digest"],
-        stripe_receipt.v1_log_digest
-    );
-    assert_eq!(
-        stripe_verdict["h5_anchor_digest"],
-        stripe_receipt.h5_anchor_digest
     );
     assert_eq!(stripe_verdict["errors"], json!([]));
 
@@ -864,6 +1153,7 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
         12,
         6,
         now + 1,
+        pricing_gate,
         Some(Med2DisputePolicy {
             mandate_id: "mandato-verifier-001".to_string(),
             med2_enabled: true,
@@ -889,8 +1179,7 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
         pix_ok,
         "verificador externo deve aprovar recibo Pix Automático / MED 2.0 íntegro: {pix_verdict}"
     );
-    assert_eq!(pix_verdict["ok"], true);
-    assert_eq!(pix_verdict["verdict"], "VALID");
+    assert_eq!(pix_verdict["status"], "PASS");
     assert_eq!(
         pix_verdict["receipt_digest_sha256"],
         pix_receipt.receipt_digest_sha256
@@ -947,10 +1236,13 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
             !ok,
             "verificador externo deve falhar fechado para caso '{label}': {verdict}"
         );
-        assert_eq!(verdict["ok"], false, "esperado ok=false para '{label}'");
         assert_eq!(
-            verdict["verdict"], "FAIL_CLOSED",
-            "esperado verdict=FAIL_CLOSED para '{label}'"
+            verdict["schema"], CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA,
+            "schema de veredito inesperado para '{label}'"
+        );
+        assert_eq!(
+            verdict["status"], "FAIL_CLOSED",
+            "esperado status=FAIL_CLOSED para '{label}'"
         );
         let errors = verdict["errors"]
             .as_array()
@@ -966,4 +1258,13 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
             "todos os erros devem usar prefixo FAIL_CLOSED para '{label}': {errors:?}"
         );
     }
+
+    // 3h. Rejeição de chaves JSON duplicadas (evita key-smuggling).
+    let dup_key_payload = format!("{{\"amount_minor\":999,{}", &stripe_json[1..]);
+    let (dup_ok, dup_verdict) = invoke_external_v1_h5_verifier(&dup_key_payload);
+    assert!(
+        !dup_ok,
+        "verificador externo deve rejeitar chaves JSON duplicadas: {dup_verdict}"
+    );
+    assert_eq!(dup_verdict["status"], "FAIL_CLOSED");
 }
