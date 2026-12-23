@@ -52,6 +52,9 @@ async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(unix)'.dev-dependencies]
 arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
 
