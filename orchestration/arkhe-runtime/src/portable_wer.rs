@@ -152,7 +152,14 @@ impl WerSigner for KmsHsmSigner {
     }
 }
 
-fn validate_service_url(endpoint: &str) -> Result<()> {
+/// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP de provedores KMS/TSA e webhooks.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Timeout padrão de conexão TCP/TLS para egresso HTTP endurecido.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Valida a URL de egresso HTTP para serviços externos (KMS, TSA e webhooks governados).
+pub fn validate_service_url(endpoint: &str) -> Result<()> {
     if endpoint.starts_with("https://")
         || endpoint.starts_with("http://127.0.0.1")
         || endpoint.starts_with("http://localhost")

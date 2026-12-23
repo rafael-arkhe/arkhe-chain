@@ -14,6 +14,10 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
+pub use crate::portable_wer::{
+    validate_service_url, DEFAULT_HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
+};
+
 /// Host-configured target for a single allowlisted capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
