@@ -13,7 +13,7 @@ validate: verify-static check-contracts fmt
 	python3 tools/scripts/check_repo_hygiene.py
 	python3 scripts/check_pt_br_locale.py
 	python3 scripts/verify_spec_lock.py
-	node --test tests/seo-metadata.test.mjs
+	pnpm test:seo
 
 compile: validate
 	$(CARGO_COMPILE_CMD)
@@ -85,6 +85,7 @@ check-contracts:
 	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
+	npm run test:load:budgets
 
 fmt:
 	cargo fmt --all --check

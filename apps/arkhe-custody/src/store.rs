@@ -13,6 +13,20 @@ use tokio::sync::RwLock;
 pub trait CustodyStore: Send + Sync {
     async fn ping(&self) -> Result<(), CustodyError>;
     async fn insert_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError>;
+    async fn insert_bundle_with_idempotency(
+        &self,
+        bundle: &MultiRailCustodyBundle,
+        _idempotency_key: Option<&str>,
+    ) -> Result<(), CustodyError> {
+        self.insert_bundle(bundle).await
+    }
+    async fn get_by_idempotency_key(
+        &self,
+        _tenant_id: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<(String, MultiRailCustodyBundle)>, CustodyError> {
+        Ok(None)
+    }
     async fn get_bundle(
         &self,
         tenant_id: &str,
@@ -156,14 +170,30 @@ impl CustodyStore for PgCustodyStore {
     }
 
     async fn insert_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError> {
+        self.insert_bundle_with_idempotency(bundle, None).await
+    }
+
+    async fn insert_bundle_with_idempotency(
+        &self,
+        bundle: &MultiRailCustodyBundle,
+        idempotency_key: Option<&str>,
+    ) -> Result<(), CustodyError> {
         let tenant_id = bundle.snapshot_checkpoint.tenant_id.trim();
         if tenant_id.is_empty() {
             return Err(CustodyError::InvalidRequest(
                 "snapshot_checkpoint.tenant_id must be non-empty".into(),
             ));
         }
-        let bundle_json = serde_json::to_value(bundle)
+        let mut bundle_json = serde_json::to_value(bundle)
             .map_err(|e| CustodyError::Storage(format!("serialize bundle failed: {e}")))?;
+        if let Some(key) = idempotency_key {
+            if let Some(obj) = bundle_json.as_object_mut() {
+                obj.insert(
+                    "_idempotency_key".to_string(),
+                    serde_json::Value::String(key.to_string()),
+                );
+            }
+        }
         let rekor_log_index = bundle.rekor_witness.as_ref().map(|w| w.log_index as i64);
         let bitcoin_txid = bundle.bitcoin_anchor.as_ref().map(|a| a.txid.as_str());
         let bitcoin_confirmations = bundle
@@ -228,6 +258,62 @@ impl CustodyStore for PgCustodyStore {
             .map_err(|e| CustodyError::Storage(format!("commit custody insert tx failed: {e}")))?;
         self.register_sweep_tenant(tenant_id).await;
         Ok(())
+    }
+
+    async fn get_by_idempotency_key(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<(String, MultiRailCustodyBundle)>, CustodyError> {
+        let tenant_id = tenant_id.trim();
+        if tenant_id.is_empty() {
+            return Err(CustodyError::InvalidRequest(
+                "tenant_id must be non-empty".into(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(|e| {
+            CustodyError::Storage(format!("begin custody idempotency select tx failed: {e}"))
+        })?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CustodyError::Storage(format!("set app.tenant_id failed: {e}")))?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT commitment_digest_hex, bundle_json
+            FROM custody_records
+            WHERE tenant_id = $1
+              AND bundle_json->>'_idempotency_key' = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            CustodyError::Storage(format!("select custody idempotency record failed: {e}"))
+        })?;
+
+        tx.commit().await.map_err(|e| {
+            CustodyError::Storage(format!("commit custody idempotency select tx failed: {e}"))
+        })?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let commitment_digest_hex: String = row.try_get("commitment_digest_hex").map_err(|e| {
+            CustodyError::Storage(format!("decode commitment_digest_hex column failed: {e}"))
+        })?;
+        let bundle_json: serde_json::Value = row
+            .try_get("bundle_json")
+            .map_err(|e| CustodyError::Storage(format!("decode bundle_json column failed: {e}")))?;
+        let bundle: MultiRailCustodyBundle = serde_json::from_value(bundle_json)
+            .map_err(|e| CustodyError::Storage(format!("deserialize bundle failed: {e}")))?;
+        Ok(Some((commitment_digest_hex, bundle)))
     }
 
     async fn get_bundle(
@@ -393,6 +479,7 @@ impl CustodyStore for PgCustodyStore {
 #[derive(Debug, Default)]
 pub struct InMemoryCustodyStore {
     records: RwLock<HashMap<String, MultiRailCustodyBundle>>,
+    idempotency: RwLock<HashMap<(String, String), (String, String)>>,
 }
 
 impl InMemoryCustodyStore {
@@ -408,7 +495,45 @@ impl CustodyStore for InMemoryCustodyStore {
     }
 
     async fn insert_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError> {
+        self.insert_bundle_with_idempotency(bundle, None).await
+    }
+
+    async fn insert_bundle_with_idempotency(
+        &self,
+        bundle: &MultiRailCustodyBundle,
+        idempotency_key: Option<&str>,
+    ) -> Result<(), CustodyError> {
         let mut guard = self.records.write().await;
+        let mut idem_guard = self.idempotency.write().await;
+        if let Some(key) = idempotency_key {
+            let map_key = (
+                bundle.snapshot_checkpoint.tenant_id.clone(),
+                key.to_string(),
+            );
+            if let Some((existing_commitment, _)) = idem_guard.get(&map_key) {
+                if existing_commitment != &bundle.commitment_digest_hex {
+                    return Err(CustodyError::Conflict(
+                        "Idempotency-Key já utilizada com payload divergente".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            if guard.contains_key(&bundle.receipt_id) {
+                return Err(CustodyError::Storage(format!(
+                    "duplicate receipt_id {}",
+                    bundle.receipt_id
+                )));
+            }
+            guard.insert(bundle.receipt_id.clone(), bundle.clone());
+            idem_guard.insert(
+                map_key,
+                (
+                    bundle.commitment_digest_hex.clone(),
+                    bundle.receipt_id.clone(),
+                ),
+            );
+            return Ok(());
+        }
         if guard.contains_key(&bundle.receipt_id) {
             return Err(CustodyError::Storage(format!(
                 "duplicate receipt_id {}",
@@ -417,6 +542,28 @@ impl CustodyStore for InMemoryCustodyStore {
         }
         guard.insert(bundle.receipt_id.clone(), bundle.clone());
         Ok(())
+    }
+
+    async fn get_by_idempotency_key(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<(String, MultiRailCustodyBundle)>, CustodyError> {
+        let idem_guard = self.idempotency.read().await;
+        let Some((commitment_digest_hex, receipt_id)) =
+            idem_guard.get(&(tenant_id.to_string(), idempotency_key.to_string()))
+        else {
+            return Ok(None);
+        };
+        let records_guard = self.records.read().await;
+        let Some(bundle) = records_guard
+            .get(receipt_id)
+            .filter(|b| b.snapshot_checkpoint.tenant_id == tenant_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(Some((commitment_digest_hex.clone(), bundle)))
     }
 
     async fn get_bundle(

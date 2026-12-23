@@ -26,7 +26,13 @@ const {
   cleanupExpiredAuditExports,
   exportDirectory,
 } = await import('../lib/audit-exports.mjs');
-const { verifyBundle } = await import('../public/offline/verify.mjs');
+const {
+  verifyBundle,
+  parseOfflineJsonFile,
+  describeOfflineVerdictStatus,
+  OFFLINE_EVIDENCE_MAX_BYTES,
+  OFFLINE_TRUST_MAX_BYTES,
+} = await import('../public/offline/verify.mjs');
 
 const origin = 'http://127.0.0.1:3003';
 const cookies = {};
@@ -512,9 +518,121 @@ test('offline_verifier_returns_inconclusive_for_unsigned_or_untrusted_audit_bund
   assert.equal(revokedKeyResult.verdict, 'INCONCLUSIVE');
   assert.equal(revokedKeyResult.details[0]?.keyStatus, 'revoked');
 
-  // Offline UI guidance explains Ed25519 signature and independent trust.json for INCONCLUSIVE
+  // Offline UI delegates parsing and verdict status to pure helpers, guards #download, and provides #clear-trust
   const offlineAppSrc = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8');
-  assert.ok(offlineAppSrc.includes('INCONCLUSIVE'));
-  assert.ok(offlineAppSrc.includes('Ed25519'));
-  assert.ok(offlineAppSrc.includes('trust.json'));
+  const offlineHtmlSrc = readFileSync(resolve(cwd, 'public/offline/index.html'), 'utf8');
+  const offlineCssSrc = readFileSync(resolve(cwd, 'public/offline/style.css'), 'utf8');
+  assert.ok(offlineAppSrc.includes('parseOfflineJsonFile('), 'app.mjs must delegate JSON parsing to parseOfflineJsonFile');
+  assert.equal(offlineAppSrc.includes('JSON.parse('), false, 'app.mjs must not keep inline JSON.parse calls');
+  assert.ok(offlineAppSrc.includes('describeOfflineVerdictStatus('), 'app.mjs must delegate verdict status/guidance to describeOfflineVerdictStatus');
+  assert.match(offlineAppSrc, /#download['"]\)\.onclick[\s\S]*?if\s*\(!result\)\s*return;/, 'app.mjs must guard #download with if (!result) return;');
+  assert.ok(offlineAppSrc.includes('#clear-trust'), 'app.mjs must wire #clear-trust to clear optional #trust file');
+  assert.ok(offlineAppSrc.includes("trustInput.value = ''"), 'app.mjs must clear #trust input value on #clear-trust click');
+  assert.match(offlineHtmlSrc, /<button[^>]*id="clear-trust"[^>]*hidden[^>]*>Remover raiz<\/button>/, 'index.html must include hidden #clear-trust button "Remover raiz"');
+  assert.ok(offlineCssSrc.includes('button[hidden]{display:none}'), 'style.css must keep hidden buttons unrendered');
+
+  // Contract tests for parseOfflineJsonFile (missing, empty, oversized, invalid JSON per label, valid)
+  const makeMockFile = (content, sizeOverride) => ({
+    size: sizeOverride ?? Buffer.byteLength(content, 'utf8'),
+    text: async () => content,
+  });
+
+  await assert.rejects(
+    () => parseOfflineJsonFile(null, 'Pacote de evidência', OFFLINE_EVIDENCE_MAX_BYTES),
+    err => {
+      assert.match(err.message, /Pacote de evidência/);
+      assert.match(err.message, /nenhum arquivo/i);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => parseOfflineJsonFile(makeMockFile('', 0), 'Pacote de evidência', OFFLINE_EVIDENCE_MAX_BYTES),
+    err => {
+      assert.match(err.message, /Pacote de evidência/);
+      assert.match(err.message, /vazio/i);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => parseOfflineJsonFile(makeMockFile('   \n\t  ', 6), 'Raiz de confiança', OFFLINE_TRUST_MAX_BYTES),
+    err => {
+      assert.match(err.message, /Raiz de confiança/);
+      assert.match(err.message, /vazio/i);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => parseOfflineJsonFile(makeMockFile('{"ok":true}', OFFLINE_TRUST_MAX_BYTES + 1), 'Raiz de confiança', OFFLINE_TRUST_MAX_BYTES),
+    err => {
+      assert.match(err.message, /Raiz de confiança/);
+      assert.match(err.message, /limite de tamanho/i);
+      assert.match(err.message, /64 KiB/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => parseOfflineJsonFile(makeMockFile('{not-json'), 'Pacote de evidência', OFFLINE_EVIDENCE_MAX_BYTES),
+    err => {
+      assert.match(err.message, /Pacote de evidência/);
+      assert.match(err.message, /JSON inválido/i);
+      assert.equal(/SyntaxError|Unexpected token|Expected property/i.test(err.message), false);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => parseOfflineJsonFile(makeMockFile('not json at all'), 'Raiz de confiança', OFFLINE_TRUST_MAX_BYTES),
+    err => {
+      assert.match(err.message, /Raiz de confiança/);
+      assert.match(err.message, /JSON inválido/i);
+      assert.equal(/SyntaxError|Unexpected token/i.test(err.message), false);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => parseOfflineJsonFile(makeMockFile('[]'), 'Pacote de evidência', OFFLINE_EVIDENCE_MAX_BYTES),
+    err => {
+      assert.match(err.message, /Pacote de evidência/);
+      assert.match(err.message, /objeto válido/i);
+      return true;
+    },
+  );
+
+  const parsedEvidence = await parseOfflineJsonFile(
+    makeMockFile('{"format":"arkhe-intra/audit-bundle/v1"}'),
+    'Pacote de evidência',
+    OFFLINE_EVIDENCE_MAX_BYTES,
+  );
+  assert.equal(parsedEvidence.format, 'arkhe-intra/audit-bundle/v1');
+
+  // Contract tests for describeOfflineVerdictStatus (PASS, INCONCLUSIVE, FAIL, unknown)
+  const failStatus = describeOfflineVerdictStatus({ verdict: 'FAIL', signatures: 'FAIL' });
+  assert.equal(failStatus.state, 'error');
+  assert.match(failStatus.message, /falha criptográfica/i);
+  assert.match(failStatus.message, /FAIL/);
+  assert.equal(failStatus.guidance, null);
+
+  const passStatus = describeOfflineVerdictStatus({ verdict: 'PASS', signatures: 'PASS' });
+  assert.equal(passStatus.state, 'done');
+  assert.match(passStatus.message, /PASS/);
+  assert.equal(passStatus.guidance, null);
+
+  const inconclusiveSigStatus = describeOfflineVerdictStatus({ verdict: 'INCONCLUSIVE', signatures: 'INCONCLUSIVE' });
+  assert.equal(inconclusiveSigStatus.state, 'done');
+  assert.match(inconclusiveSigStatus.message, /INCONCLUSIVE/);
+  assert.ok(inconclusiveSigStatus.guidance?.includes('Ed25519'));
+  assert.ok(inconclusiveSigStatus.guidance?.includes('trust.json'));
+
+  const inconclusiveOtherStatus = describeOfflineVerdictStatus({ verdict: 'INCONCLUSIVE', signatures: 'PASS' });
+  assert.equal(inconclusiveOtherStatus.state, 'done');
+  assert.match(inconclusiveOtherStatus.message, /INCONCLUSIVE/);
+  assert.equal(inconclusiveOtherStatus.guidance, null);
+
+  const unknownStatus = describeOfflineVerdictStatus({ verdict: 'UNKNOWN' });
+  assert.equal(unknownStatus.state, 'error');
 });

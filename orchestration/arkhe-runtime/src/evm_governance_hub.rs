@@ -9,11 +9,40 @@
 //!   Solana `arkhe-verify`.
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use thiserror::Error;
+
+/// Timeout padrão de conexão HTTP para os clientes JSON-RPC EVM e Solana.
+pub const DEFAULT_EVM_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão de requisição HTTP para os clientes JSON-RPC EVM e Solana.
+pub const DEFAULT_EVM_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn build_hardened_http_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client, EvmHubError> {
+    if connect_timeout.is_zero() {
+        return Err(EvmHubError::InvalidInput(
+            "connect_timeout HTTP deve ser maior que zero".into(),
+        ));
+    }
+    if request_timeout.is_zero() {
+        return Err(EvmHubError::InvalidInput(
+            "request_timeout HTTP deve ser maior que zero".into(),
+        ));
+    }
+    Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .map_err(EvmHubError::Transport)
+}
 
 /// Identificador canônico do programa Solana `arkhe-verify` (`arkhe-solana/programs/arkhe-verify/src/lib.rs`).
 pub const ARKHE_VERIFY_PROGRAM_ID: &str = "85bCURXZaXqGuFG6iwAUVnjexm5FwNZwUj9odzUAJwaY";
@@ -166,14 +195,34 @@ pub struct EvmGovernanceHubClient {
 }
 
 impl EvmGovernanceHubClient {
-    /// Cria uma nova instância do cliente único apontando para `rpc_url` e os endereços do hub EVM.
-    pub fn new(rpc_url: impl Into<String>, addresses: EvmHubAddresses) -> Self {
-        Self {
+    /// Cria uma nova instância do cliente único apontando para `rpc_url` e os endereços do hub EVM,
+    /// com cliente HTTP endurecido (`Policy::none()` e timeouts explícitos).
+    pub fn new(
+        rpc_url: impl Into<String>,
+        addresses: EvmHubAddresses,
+    ) -> Result<Self, EvmHubError> {
+        Self::new_with_timeouts(
+            rpc_url,
+            addresses,
+            DEFAULT_EVM_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_EVM_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria uma nova instância do cliente único com timeouts HTTP explícitos e sem redirecionamentos.
+    pub fn new_with_timeouts(
+        rpc_url: impl Into<String>,
+        addresses: EvmHubAddresses,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, EvmHubError> {
+        let http = build_hardened_http_client(connect_timeout, request_timeout)?;
+        Ok(Self {
             rpc_url: rpc_url.into(),
             addresses,
-            http: Client::new(),
+            http,
             ood_reporter_sender: None,
-        }
+        })
     }
 
     /// Configura o remetente autorizado (`relayer` ou `authorizedIssuer`) utilizado ao invocar
@@ -197,15 +246,17 @@ impl EvmGovernanceHubClient {
             "method": method,
             "params": params,
         });
-        let resp: Value = self
-            .http
-            .post(&self.rpc_url)
-            .json(&payload)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let req = self.http.post(&self.rpc_url).json(&payload);
+        let resp: Value = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
@@ -578,15 +629,35 @@ pub struct SolanaMmrRelayer {
 }
 
 impl SolanaMmrRelayer {
-    /// Cria um novo relayer apontando para `solana_rpc_url` e o programa `arkhe-verify`.
-    pub fn new(solana_rpc_url: impl Into<String>, authority_pubkey: impl Into<String>) -> Self {
-        Self {
+    /// Cria um novo relayer apontando para `solana_rpc_url` e o programa `arkhe-verify`,
+    /// com cliente HTTP endurecido (`Policy::none()` e timeouts explícitos).
+    pub fn new(
+        solana_rpc_url: impl Into<String>,
+        authority_pubkey: impl Into<String>,
+    ) -> Result<Self, EvmHubError> {
+        Self::new_with_timeouts(
+            solana_rpc_url,
+            authority_pubkey,
+            DEFAULT_EVM_HTTP_CONNECT_TIMEOUT,
+            DEFAULT_EVM_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Cria um novo relayer Solana MMR com timeouts HTTP explícitos e sem redirecionamentos.
+    pub fn new_with_timeouts(
+        solana_rpc_url: impl Into<String>,
+        authority_pubkey: impl Into<String>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, EvmHubError> {
+        let http = build_hardened_http_client(connect_timeout, request_timeout)?;
+        Ok(Self {
             solana_rpc_url: solana_rpc_url.into(),
             program_id: ARKHE_VERIFY_PROGRAM_ID.to_string(),
             authority_pubkey: authority_pubkey.into(),
             last_relayed_leaf_count: 0,
-            http: Client::new(),
-        }
+            http,
+        })
     }
 
     /// Retorna a última contagem de folhas ancorada com sucesso na Solana.
@@ -779,7 +850,8 @@ mod tests {
 
     #[test]
     fn relayer_rejects_zero_root_and_non_monotonic_leaf_count() {
-        let mut relayer = SolanaMmrRelayer::new("http://127.0.0.1:8899", "Authority111111111111");
+        let mut relayer = SolanaMmrRelayer::new("http://127.0.0.1:8899", "Authority111111111111")
+            .expect("relayer HTTP endurecido deve inicializar");
         let zero_cp = MmrCheckpoint {
             root: [0u8; 32],
             leaf_count: 1,
@@ -850,5 +922,81 @@ mod tests {
         let stage_sel = arkhe_lease_distributor::keccak256_bytes(b"getPolicyStage(bytes32)");
         assert_eq!(SEL_REPORT_FLEET_OOD_SHIFT, hex::encode(&report_sel[..4]));
         assert_eq!(SEL_GET_POLICY_STAGE, hex::encode(&stage_sel[..4]));
+    }
+
+    #[test]
+    fn hardened_http_client_rejects_zero_timeouts() {
+        let addrs = EvmHubAddresses {
+            action_gate: String::new(),
+            safety_plane: String::new(),
+            aegis_policy_registry: "0x0000000000000000000000000000000000000001".into(),
+            model_registry: String::new(),
+            wavs_sgx_tee_verifier: String::new(),
+            receipt_anchor: String::new(),
+        };
+        assert!(matches!(
+            EvmGovernanceHubClient::new_with_timeouts(
+                "http://127.0.0.1:8545",
+                addrs.clone(),
+                Duration::ZERO,
+                Duration::from_secs(5),
+            ),
+            Err(EvmHubError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            EvmGovernanceHubClient::new_with_timeouts(
+                "http://127.0.0.1:8545",
+                addrs,
+                Duration::from_secs(5),
+                Duration::ZERO,
+            ),
+            Err(EvmHubError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            SolanaMmrRelayer::new_with_timeouts(
+                "http://127.0.0.1:8899",
+                "Authority111111111111",
+                Duration::ZERO,
+                Duration::from_secs(5),
+            ),
+            Err(EvmHubError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn evm_client_rejects_http_redirects_fail_closed() {
+        use axum::{http::StatusCode, response::Redirect, routing::post, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/", post(|| async { Redirect::temporary("/target") }))
+            .route("/target", post(|| async { (StatusCode::OK, "{}") }));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = EvmGovernanceHubClient::new(
+            format!("http://{addr}/"),
+            EvmHubAddresses {
+                action_gate: String::new(),
+                safety_plane: String::new(),
+                aegis_policy_registry: "0x0000000000000000000000000000000000000001".into(),
+                model_registry: String::new(),
+                wavs_sgx_tee_verifier: String::new(),
+                receipt_anchor: String::new(),
+            },
+        )
+        .expect("cliente endurecido deve inicializar");
+
+        let err = client
+            .chain_id()
+            .await
+            .expect_err("redirecionamento HTTP 307 deve falhar fechado com Policy::none()");
+        assert!(
+            matches!(err, EvmHubError::Transport(_)),
+            "esperado EvmHubError::Transport para redirect bloqueado, obtido: {err:?}"
+        );
+        handle.abort();
     }
 }

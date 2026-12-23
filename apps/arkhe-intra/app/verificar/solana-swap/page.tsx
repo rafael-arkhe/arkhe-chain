@@ -1,3 +1,4 @@
+import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { SolanaSwapVerifier } from '@/components/solana-swap-verifier';
 import { PageTitle } from '@/components/ui';
@@ -17,7 +18,9 @@ export default function Page() {
         eyebrow="SOLANA / 0x SWAP · AUTORIDADE RUST/WASM"
         title="Verificador de Swaps Solana (Evidências 1–3)"
       />
-      <SolanaSwapVerifier />
+      <Suspense fallback={<section className="panel pix-panel"><p role="status">Carregando verificador…</p></section>}>
+        <SolanaSwapVerifier />
+      </Suspense>
     </>
   );
 }

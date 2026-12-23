@@ -91,12 +91,21 @@ async fn only_verified_responses_are_journaled_and_storage_failure_withholds_ans
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/problem+json")
+    );
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"error":"proof_journal_unavailable"})
-    );
+    assert_eq!(body["status"], 503);
+    assert_eq!(body["code"], "proof_journal_unavailable");
+    assert_eq!(body["error"], "proof_journal_unavailable");
+    assert!(body["type"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(body["title"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(body["detail"].as_str().is_some_and(|v| !v.is_empty()));
 }
 
 fn event() -> VerifiedEvent {

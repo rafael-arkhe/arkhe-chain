@@ -362,6 +362,8 @@ pub struct CustodyService {
     anchor_sender: Option<mpsc::Sender<AnchorJob>>,
     /// Mapa de travas por `(tenant_id, receipt_id)` para serializar ancoragem concorrente e evitar transmissões duplicadas.
     anchoring_locks: AnchoringLockMap,
+    /// Mapa de travas por `(tenant_id, idempotency_key)` para serializar commits concorrentes com a mesma chave.
+    idempotency_locks: AnchoringLockMap,
 }
 
 impl CustodyService {
@@ -389,6 +391,7 @@ impl CustodyService {
             verify_tsa_on_commit: true,
             anchor_sender: None,
             anchoring_locks: Arc::new(Mutex::new(HashMap::new())),
+            idempotency_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -444,12 +447,40 @@ impl CustodyService {
         fresh
     }
 
+    async fn acquire_idempotency_lock(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+    ) -> Arc<Mutex<()>> {
+        let mut locks = self.idempotency_locks.lock().await;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let key = (tenant_id.to_string(), idempotency_key.to_string());
+        if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&fresh));
+        fresh
+    }
+
     /// Commits a digest-only request across snapshot checkpoint validation, KMS signing,
     /// RFC 3161 sealing + CRL/OCSP revocation collateral embedding, optional eager Rekor
     /// and Bitcoin anchoring, and PostgreSQL persistence.
     pub async fn commit(
         &self,
         req: CustodyCommitRequest,
+    ) -> Result<MultiRailCustodyBundle, CustodyError> {
+        self.commit_with_idempotency(req, None).await
+    }
+
+    /// Commits a digest-only request with optional persisted `Idempotency-Key` reconciliation:
+    /// - Replays deterministically when the same `(tenant_id, idempotency_key)` was already
+    ///   committed with the exact same `commitment_digest_hex`.
+    /// - Returns [`CustodyError::Conflict`] (`409 Conflict`) when reused with a different payload.
+    pub async fn commit_with_idempotency(
+        &self,
+        req: CustodyCommitRequest,
+        idempotency_key: Option<&str>,
     ) -> Result<MultiRailCustodyBundle, CustodyError> {
         let commitment = req.canonical_commitment_digest()?;
 
@@ -463,6 +494,34 @@ impl CustodyService {
             .verify(expected_tenant, &mmr_root, None, &self.snapshot_trust)
             .map_err(|e| CustodyError::SnapshotCheckpoint(e.to_string()))?;
 
+        let commitment_digest_hex = hex::encode(commitment);
+
+        let _idem_lock = if let Some(key) = idempotency_key {
+            let lock = self.acquire_idempotency_lock(expected_tenant, key).await;
+            Some(lock)
+        } else {
+            None
+        };
+        let _idem_guard = match _idem_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
+
+        if let Some(key) = idempotency_key {
+            if let Some((existing_commitment, existing_bundle)) = self
+                .store
+                .get_by_idempotency_key(expected_tenant, key)
+                .await?
+            {
+                if existing_commitment == commitment_digest_hex {
+                    return Ok(existing_bundle);
+                }
+                return Err(CustodyError::Conflict(
+                    "Idempotency-Key já utilizada com payload divergente".into(),
+                ));
+            }
+        }
+
         // Pre-check TSA trust anchors before launching any external rail request.
         if self.verify_tsa_on_commit && self.tsa_trust_anchors_der.is_empty() {
             return Err(CustodyError::Tsa(
@@ -470,7 +529,6 @@ impl CustodyService {
             ));
         }
 
-        let commitment_digest_hex = hex::encode(commitment);
         let rekor_started = AtomicBool::new(false);
         let bitcoin_started = AtomicBool::new(false);
 
@@ -595,7 +653,11 @@ impl CustodyService {
             compensation_tombstone: None,
         };
 
-        if let Err(err) = self.store.insert_bundle(&bundle).await {
+        if let Err(err) = self
+            .store
+            .insert_bundle_with_idempotency(&bundle, idempotency_key)
+            .await
+        {
             if bundle.rekor_witness.is_some() || bundle.bitcoin_anchor.is_some() {
                 let traceparent = arkhe_telemetry::current_traceparent().unwrap_or_default();
                 arkhe_observability::record_saga_compensation(
@@ -932,32 +994,135 @@ impl CustodyAppState {
     }
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: String,
+/// Media type canônico RFC 9457 para respostas de erro HTTP.
+pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
+
+/// Envelope único RFC 9457 (`application/problem+json`) sem vazamento de detalhes internos.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProblemDetails {
+    #[serde(rename = "type")]
+    pub problem_type: String,
+    pub title: String,
+    pub status: u16,
+    pub detail: String,
+    pub code: String,
+}
+
+impl ProblemDetails {
+    pub fn new(status: StatusCode, code: impl Into<String>, detail: impl Into<String>) -> Self {
+        let code_str = code.into();
+        let slug = code_str.to_ascii_lowercase().replace('_', "-");
+        Self {
+            problem_type: format!("urn:arkhe:problem:{slug}"),
+            title: status.canonical_reason().unwrap_or("Error").to_string(),
+            status: status.as_u16(),
+            detail: detail.into(),
+            code: code_str,
+        }
+    }
+}
+
+impl IntoResponse for ProblemDetails {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = serde_json::to_vec(&self).unwrap_or_else(|_| {
+            br#"{"type":"urn:arkhe:problem:internal","title":"Internal Server Error","status":500,"detail":"Internal error","code":"internal"}"#.to_vec()
+        });
+        let mut resp = (status, body).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+        );
+        resp
+    }
+}
+
+fn unauthorized_response() -> Response {
+    ProblemDetails::new(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Token Bearer ausente ou inválido.",
+    )
+    .into_response()
 }
 
 fn error_response(err: CustodyError) -> Response {
-    let status = match &err {
-        CustodyError::InvalidRequest(_) | CustodyError::SnapshotCheckpoint(_) => {
-            StatusCode::BAD_REQUEST
+    let problem = match err {
+        CustodyError::InvalidRequest(_) => ProblemDetails::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Requisição de custódia inválida.",
+        ),
+        CustodyError::SnapshotCheckpoint(_) => ProblemDetails::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_snapshot_checkpoint",
+            "Falha na verificação do checkpoint assinado de snapshot.",
+        ),
+        CustodyError::NotFound(_) => ProblemDetails::new(
+            StatusCode::NOT_FOUND,
+            "proof_not_found",
+            "Prova de custódia não encontrada para o tenant autenticado.",
+        ),
+        CustodyError::Conflict(_) => ProblemDetails::new(
+            StatusCode::CONFLICT,
+            "idempotency_key_conflict",
+            "Idempotency-Key já utilizada com payload divergente.",
+        ),
+        CustodyError::Verification(_) => ProblemDetails::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "verification_failed",
+            "Falha na verificação criptográfica offline da prova de custódia.",
+        ),
+        CustodyError::Kms(internal) => {
+            tracing::error!(error = %internal, "falha interna no trilho KMS de custódia");
+            ProblemDetails::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "kms_unavailable",
+                "Serviço de assinatura KMS temporariamente indisponível.",
+            )
         }
-        CustodyError::NotFound(_) => StatusCode::NOT_FOUND,
-        CustodyError::Verification(_) => StatusCode::UNPROCESSABLE_ENTITY,
-        CustodyError::Kms(_)
-        | CustodyError::Tsa(_)
-        | CustodyError::Revocation(_)
-        | CustodyError::Rekor(_)
-        | CustodyError::Bitcoin(_)
-        | CustodyError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        CustodyError::Tsa(internal) => {
+            tracing::error!(error = %internal, "falha interna no trilho RFC 3161 TSA de custódia");
+            ProblemDetails::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tsa_unavailable",
+                "Autoridade de carimbo de tempo RFC 3161 temporariamente indisponível.",
+            )
+        }
+        CustodyError::Revocation(internal) => {
+            tracing::error!(error = %internal, "falha interna ao capturar colateral de revogação CRL/OCSP");
+            ProblemDetails::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "revocation_unavailable",
+                "Serviço de colateral de revogação temporariamente indisponível.",
+            )
+        }
+        CustodyError::Rekor(internal) => {
+            tracing::error!(error = %internal, "falha interna no trilho Rekor de custódia");
+            ProblemDetails::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rekor_unavailable",
+                "Trilho de transparência Rekor temporariamente indisponível.",
+            )
+        }
+        CustodyError::Bitcoin(internal) => {
+            tracing::error!(error = %internal, "falha interna no trilho Bitcoin de custódia");
+            ProblemDetails::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "bitcoin_unavailable",
+                "Trilho de ancoragem Bitcoin temporariamente indisponível.",
+            )
+        }
+        CustodyError::Storage(internal) => {
+            tracing::error!(error = %internal, "falha interna no armazenamento durável de custódia");
+            ProblemDetails::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "Armazenamento de custódia temporariamente indisponível.",
+            )
+        }
     };
-    (
-        status,
-        Json(ErrorBody {
-            error: err.to_string(),
-        }),
-    )
-        .into_response()
+    problem.into_response()
 }
 
 /// Builds an `arkhe-health` registry probing PostgreSQL, KMS, RFC 3161 TSA, and draining state.
@@ -1035,20 +1200,42 @@ fn extract_tenant_header(headers: &HeaderMap) -> Result<String, CustodyError> {
         .ok_or_else(|| CustodyError::InvalidRequest("missing or empty x-tenant-id header".into()))
 }
 
+fn extract_idempotency_key_header(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let Some(raw) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let Ok(text) = raw.to_str() else {
+        return Err(ProblemDetails::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Cabeçalho Idempotency-Key deve conter caracteres ASCII válidos.",
+        )
+        .into_response());
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(ProblemDetails::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Cabeçalho Idempotency-Key deve ter entre 1 e 128 caracteres.",
+        )
+        .into_response());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 async fn commit_handler(
     State(state): State<Arc<CustodyAppState>>,
     headers: HeaderMap,
     Json(req): Json<CustodyCommitRequest>,
 ) -> Response {
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response();
     }
+    let idempotency_key = match extract_idempotency_key_header(&headers) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     if let Some(header_val) = headers.get("x-tenant-id") {
         let Some(header_tenant) = header_val
             .to_str()
@@ -1066,7 +1253,11 @@ async fn commit_handler(
             ));
         }
     }
-    match state.service.commit(req).await {
+    match state
+        .service
+        .commit_with_idempotency(req, idempotency_key.as_deref())
+        .await
+    {
         Ok(bundle) => {
             let receipt = CustodyCommitResponse::from(&bundle);
             (StatusCode::CREATED, Json(receipt)).into_response()
@@ -1081,13 +1272,7 @@ async fn get_proof_handler(
     Path(receipt_id): Path<String>,
 ) -> Response {
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response();
     }
     let tenant_id = match extract_tenant_header(&headers) {
         Ok(t) => t,
@@ -1106,13 +1291,7 @@ async fn anchor_proof_handler(
     Path(receipt_id): Path<String>,
 ) -> Response {
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response();
     }
     let tenant_id = match extract_tenant_header(&headers) {
         Ok(t) => t,
@@ -1131,13 +1310,7 @@ async fn compensate_proof_handler(
     Json(req): Json<CustodyCompensateRequest>,
 ) -> Response {
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response();
     }
     let tenant_id = match extract_tenant_header(&headers) {
         Ok(t) => t,

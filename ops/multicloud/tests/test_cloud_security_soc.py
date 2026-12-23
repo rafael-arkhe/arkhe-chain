@@ -315,6 +315,128 @@ def test_soc_rules_cover_ai_cost_harvesting_dos_and_rag_chaff() -> None:
             )
 
 
+def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
+    """Garante jobs de scrape AI/ATLAS, alertas de ponto cego e group_by com tenant_id no Alertmanager."""
+    assert set(soc.REQUIRED_AI_ATLAS_SCRAPE_JOBS) == {
+        "arkhe-serving-gateway",
+        "arkhe-ask",
+    }
+
+    prom_cfg = yaml.safe_load((PROMETHEUS / "prometheus.yml").read_text(encoding="utf-8"))
+    jobs_by_name = {
+        j["job_name"]: j
+        for j in (prom_cfg.get("scrape_configs") or [])
+        if isinstance(j, dict) and "job_name" in j
+    }
+    for job_name in soc.REQUIRED_AI_ATLAS_SCRAPE_JOBS:
+        assert job_name in jobs_by_name, (
+            f"Job obrigatório MITRE ATLAS `{job_name}` ausente em ops/prometheus/prometheus.yml."
+        )
+        assert jobs_by_name[job_name].get("metrics_path", "/metrics") == "/metrics"
+        targets = [
+            t
+            for cfg in (jobs_by_name[job_name].get("static_configs") or [])
+            if isinstance(cfg, dict)
+            for t in (cfg.get("targets") or [])
+        ]
+        assert targets, f"Job `{job_name}` deve declarar ao menos um target válido."
+
+    am_cfg = yaml.safe_load((PROMETHEUS / "alertmanager.yml").read_text(encoding="utf-8"))
+    soc_routes = soc._find_soc_routes(am_cfg["route"])
+    assert soc_routes, "Rota SOC dedicada ausente em ops/prometheus/alertmanager.yml."
+    assert any(
+        isinstance(r.get("group_by"), list) and "tenant_id" in r["group_by"] for r in soc_routes
+    ), "Rota SOC em ops/prometheus/alertmanager.yml deve incluir 'tenant_id' em group_by."
+
+    soc_doc = yaml.safe_load((PROMETHEUS / "soc-security-rules.yml").read_text(encoding="utf-8"))
+    alerts_by_name = {
+        r["alert"]: r
+        for g in (soc_doc.get("groups") or [])
+        if isinstance(g, dict)
+        for r in (g.get("rules") or [])
+        if isinstance(r, dict) and "alert" in r
+    }
+    for alert_name, expected_expr in soc.REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS:
+        assert alert_name in alerts_by_name, (
+            f"Alerta de ponto cego MITRE ATLAS `{alert_name}` ausente em soc-security-rules.yml."
+        )
+        assert alerts_by_name[alert_name].get("expr") == expected_expr
+        assert (alerts_by_name[alert_name].get("labels") or {}).get("category") == (
+            "telemetry-blindspot"
+        )
+
+    runbooks = ROOT / "ops/runbooks"
+
+    # Negativo 1: remover job arkhe-serving-gateway ou arkhe-ask deve falhar fail-closed
+    for dropped_job in soc.REQUIRED_AI_ATLAS_SCRAPE_JOBS:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            prom_path = prom_copy / "prometheus.yml"
+            mut_prom = yaml.safe_load(prom_path.read_text(encoding="utf-8"))
+            mut_prom["scrape_configs"] = [
+                j for j in mut_prom["scrape_configs"] if j.get("job_name") != dropped_job
+            ]
+            prom_path.write_text(yaml.safe_dump(mut_prom), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert "PROM_AI_ATLAS_SCRAPE_MISSING" in codes, (
+                f"Remover `{dropped_job}` deveria falhar com PROM_AI_ATLAS_SCRAPE_MISSING, "
+                f"obtido: {findings}"
+            )
+
+    # Negativo 2: remover tenant_id do group_by da rota SOC no Alertmanager deve falhar fail-closed
+    with tempfile.TemporaryDirectory() as tmp:
+        ops_tmp = Path(tmp) / "ops"
+        prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+        runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+        am_path = prom_copy / "alertmanager.yml"
+        mut_am = yaml.safe_load(am_path.read_text(encoding="utf-8"))
+        for route in soc._find_soc_routes(mut_am["route"]):
+            route["group_by"] = [g for g in (route.get("group_by") or []) if g != "tenant_id"]
+        am_path.write_text(yaml.safe_dump(mut_am), encoding="utf-8")
+
+        findings = soc.audit_falco_and_prometheus_soc(
+            prom_copy,
+            base=Path(tmp),
+            runbooks_dir=runbooks_copy,
+        )
+        codes = {f.code for f in findings}
+        assert "AM_SOC_TENANT_GROUP_BY_MISSING" in codes, (
+            f"Remover 'tenant_id' de group_by deveria falhar com AM_SOC_TENANT_GROUP_BY_MISSING, "
+            f"obtido: {findings}"
+        )
+
+    # Negativo 3: remover alerta de ponto cego MITRE ATLAS deve falhar fail-closed
+    for dropped_alert, _ in soc.REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            soc_path = prom_copy / "soc-security-rules.yml"
+            mut_soc = yaml.safe_load(soc_path.read_text(encoding="utf-8"))
+            for grp in mut_soc.get("groups", []):
+                grp["rules"] = [r for r in grp.get("rules", []) if r.get("alert") != dropped_alert]
+            soc_path.write_text(yaml.safe_dump(mut_soc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert "PROM_SOC_AI_ATLAS_BLINDSPOT_ALERT_MISSING" in codes, (
+                f"Remover `{dropped_alert}` deveria falhar com "
+                f"PROM_SOC_AI_ATLAS_BLINDSPOT_ALERT_MISSING, obtido: {findings}"
+            )
+
+
 def test_soc_indicator_removal_falco_and_alert_present() -> None:
     """Garante presença da cadeia Falco -> Prometheus -> Runbook PB-IR-06 para Indicator Removal."""
     falco_path = PROMETHEUS / "falco/arkhe-runtime-rules.yaml"
@@ -491,6 +613,9 @@ class CloudSecuritySocTests(unittest.TestCase):
 
     def test_pb_ir_05_loopback_scrape_and_blindspot_alerts_enforced(self) -> None:
         test_pb_ir_05_loopback_scrape_and_blindspot_alerts_enforced()
+
+    def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping(self) -> None:
+        test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping()
 
     def test_real_repository_passes_all_cloud_security_soc_checks(self) -> None:
         findings = soc.run_all_checks(ROOT, run_helm=True)

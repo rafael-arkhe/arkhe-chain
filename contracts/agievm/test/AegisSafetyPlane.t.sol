@@ -1077,7 +1077,18 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.approveRecoveryAction(attendantActionHash);
         vm.prank(warden2);
         safetyPlane.setAuthorizedAttendant(attendant, true);
-        safetyPlane.registerConsentScope(consentScope, true, uint64(block.timestamp + 3600), actionType);
+        uint64 consentExpiry = uint64(block.timestamp + 3600);
+        bytes32 consentActionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_REGISTER_CONSENT_SCOPE(),
+            keccak256(abi.encode(consentScope, true, consentExpiry, actionType)),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(consentActionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(consentActionHash);
+        vm.prank(warden2);
+        safetyPlane.registerConsentScope(consentScope, true, consentExpiry, actionType);
 
         // 1. Verifica projeção canônica `canPerformContainment` para cada papel e domínio.
         assertTrue(
@@ -1186,7 +1197,17 @@ contract AegisSafetyPlaneTest is Test {
 
         // 4. Warden tem superset de contenção em todos os três domínios.
         bytes32 consentScopeWarden = keccak256("consent-l7-warden-domain");
-        safetyPlane.registerConsentScope(consentScopeWarden, true, uint64(block.timestamp + 3600), actionType);
+        bytes32 consentWardenHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_REGISTER_CONSENT_SCOPE(),
+            keccak256(abi.encode(consentScopeWarden, true, consentExpiry, actionType)),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(consentWardenHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(consentWardenHash);
+        vm.prank(warden2);
+        safetyPlane.registerConsentScope(consentScopeWarden, true, consentExpiry, actionType);
         vm.startPrank(warden1);
         safetyPlane.placeProposalHold(proposalWarden, ReasonCodes.SAFETY_HOLD);
         safetyPlane.revokeConsentScope(consentScopeWarden);
@@ -1506,5 +1527,309 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden3);
         freshPlane.setModelAllowed(modelV2, true);
         assertTrue(freshPlane.allowedModels(modelV2));
+    }
+
+    function _approveQuorumOn(
+        SafetyPlane target,
+        bytes32 actionType,
+        bytes32 payloadHash,
+        address firstWarden,
+        address secondWarden
+    ) internal returns (bytes32 actionHash) {
+        actionHash = target.computeRecoveryActionHash(actionType, payloadHash, target.recoveryNonce());
+        vm.prank(firstWarden);
+        target.approveRecoveryAction(actionHash);
+        vm.prank(secondWarden);
+        target.approveRecoveryAction(actionHash);
+    }
+
+    /// @notice Garante que pós-bootstrap todas as 8 mutações residuais de orçamento/gás e consentimento LGPD/PII
+    ///         (`setWindowConfig`, `setModelWindowBudget`, `setDefaultMaxGas`, `setModelMaxGas`,
+    ///         `setStrictConsentRegistry`, `setProhibitedPiiScope`, `registerConsentScope` e `grantConsentScope`)
+    ///         exigem quórum 2-de-3 do `Warden Triumvirate`, bloqueiam bypass unilateral e replay, preservam
+    ///         revogação imediata por `Guardian GAMMA` e protegem o consumo real via `ActionGate`.
+    function testPostBootstrapConsentAndBudgetMutationsRequireTriumvirateQuorum() public {
+        SafetyPlane freshPlane = new SafetyPlane(policyRegistry);
+        bytes32 scopeV1 = keccak256("consent-lgpd-bootstrap-v1");
+        bytes32 scopeV2 = keccak256("consent-lgpd-post-bootstrap-v2");
+        bytes32 prohibitedScopeV1 = keccak256("pii-prohibited-v1");
+        bytes32 prohibitedScopeV2 = keccak256("pii-prohibited-v2");
+        bytes32 purposeChat = keccak256("action:chat:lgpd-quorum");
+        uint64 expiryV1 = uint64(block.timestamp + 3600);
+        uint64 expiryV2 = uint64(block.timestamp + 7200);
+
+        // 1. Pré-bootstrap (!triumvirateConfigured): admin configura todas as 7 funções unilateralmente.
+        freshPlane.setSignatureVerifier(verifier);
+        freshPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: true,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH_V1,
+                activatedAt: 0
+            })
+        );
+        freshPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
+        freshPlane.setModelAllowed(MODEL_ID, true);
+        freshPlane.setWindowConfig(60, 10);
+        freshPlane.setModelWindowBudget(MODEL_ID, 5);
+        freshPlane.setDefaultMaxGas(500_000);
+        freshPlane.setModelMaxGas(MODEL_ID, 300_000);
+        freshPlane.setStrictConsentRegistry(true);
+        freshPlane.setProhibitedPiiScope(prohibitedScopeV1, true);
+        freshPlane.registerConsentScope(scopeV1, true, expiryV1, purposeChat);
+
+        ActionGate freshGate = new ActionGate(freshPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        freshGate.setSeamS7(new SeamS7Stub());
+        freshPlane.setAuthorizedGate(address(freshGate));
+
+        // 2. Finaliza bootstrap configurando o Warden Triumvirate.
+        freshPlane.configureWardenTriumvirate(warden1, warden2, warden3);
+        assertTrue(freshPlane.triumvirateConfigured());
+
+        // 3a. setWindowConfig: admin reverte Unauthorized, 1 Warden reverte QuorumNotReached,
+        //     substituição de argumentos reverte, 2-de-3 sucede e replay reverte.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setWindowConfig(120, 1);
+
+        bytes32 windowHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_WINDOW_CONFIG(),
+            keccak256(abi.encode(uint64(120), uint256(1))),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        freshPlane.approveRecoveryAction(windowHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, windowHash, uint8(1), uint8(2)));
+        freshPlane.setWindowConfig(120, 1);
+
+        vm.prank(warden2);
+        freshPlane.approveRecoveryAction(windowHash);
+        // Substituição de argumentos deve falhar fechado (digest diferente).
+        bytes32 forgedWindowHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_WINDOW_CONFIG(),
+            keccak256(abi.encode(uint64(120), uint256(999))),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden2);
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, forgedWindowHash, uint8(0), uint8(2))
+        );
+        freshPlane.setWindowConfig(120, 999);
+
+        vm.prank(warden2);
+        freshPlane.setWindowConfig(120, 1);
+        assertEq(freshPlane.windowDuration(), 120);
+        assertEq(freshPlane.defaultWindowBudget(), 1);
+
+        // Replay imediato com o novo recoveryNonce deve reverter.
+        bytes32 replayWindowHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_WINDOW_CONFIG(),
+            keccak256(abi.encode(uint64(120), uint256(1))),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden2);
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, replayWindowHash, uint8(0), uint8(2))
+        );
+        freshPlane.setWindowConfig(120, 1);
+
+        // 3b. setModelWindowBudget: admin reverte, 1 Warden reverte, 2-de-3 sucede (define orçamento = 1).
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setModelWindowBudget(MODEL_ID, 1);
+        _approveQuorumOn(
+            freshPlane,
+            freshPlane.RECOVERY_SET_MODEL_WINDOW_BUDGET(),
+            keccak256(abi.encode(MODEL_ID, uint256(1))),
+            warden1,
+            warden3
+        );
+        vm.prank(warden3);
+        freshPlane.setModelWindowBudget(MODEL_ID, 1);
+        assertEq(freshPlane.modelWindowBudget(MODEL_ID), 1);
+
+        // 3c. setDefaultMaxGas: admin reverte, 1 Warden reverte, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setDefaultMaxGas(750_000);
+        _approveQuorumOn(
+            freshPlane,
+            freshPlane.RECOVERY_SET_DEFAULT_MAX_GAS(),
+            keccak256(abi.encode(uint256(750_000))),
+            warden2,
+            warden3
+        );
+        vm.prank(warden3);
+        freshPlane.setDefaultMaxGas(750_000);
+        assertEq(freshPlane.defaultMaxGas(), 750_000);
+
+        // 3d. setModelMaxGas: admin reverte, 1 Warden reverte, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setModelMaxGas(MODEL_ID, 450_000);
+        _approveQuorumOn(
+            freshPlane,
+            freshPlane.RECOVERY_SET_MODEL_MAX_GAS(),
+            keccak256(abi.encode(MODEL_ID, uint256(450_000))),
+            warden1,
+            warden2
+        );
+        vm.prank(warden1);
+        freshPlane.setModelMaxGas(MODEL_ID, 450_000);
+        assertEq(freshPlane.modelMaxGas(MODEL_ID), 450_000);
+
+        // 3e. setStrictConsentRegistry: admin reverte, 2-de-3 sucede (desliga e religa).
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setStrictConsentRegistry(false);
+        _approveQuorumOn(
+            freshPlane,
+            freshPlane.RECOVERY_SET_STRICT_CONSENT_REGISTRY(),
+            keccak256(abi.encode(false)),
+            warden1,
+            warden3
+        );
+        vm.prank(warden1);
+        freshPlane.setStrictConsentRegistry(false);
+        assertFalse(freshPlane.strictConsentRegistry());
+
+        _approveQuorumOn(
+            freshPlane, freshPlane.RECOVERY_SET_STRICT_CONSENT_REGISTRY(), keccak256(abi.encode(true)), warden2, warden3
+        );
+        vm.prank(warden2);
+        freshPlane.setStrictConsentRegistry(true);
+        assertTrue(freshPlane.strictConsentRegistry());
+
+        // 3f. setProhibitedPiiScope: admin reverte, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setProhibitedPiiScope(prohibitedScopeV2, true);
+        _approveQuorumOn(
+            freshPlane,
+            freshPlane.RECOVERY_SET_PROHIBITED_PII_SCOPE(),
+            keccak256(abi.encode(prohibitedScopeV2, true)),
+            warden1,
+            warden2
+        );
+        vm.prank(warden2);
+        freshPlane.setProhibitedPiiScope(prohibitedScopeV2, true);
+        assertTrue(freshPlane.prohibitedPiiScopes(prohibitedScopeV2));
+
+        // 3g. registerConsentScope: admin reverte, 2-de-3 sucede.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.registerConsentScope(scopeV2, true, expiryV2, purposeChat);
+        _approveQuorumOn(
+            freshPlane,
+            freshPlane.RECOVERY_REGISTER_CONSENT_SCOPE(),
+            keccak256(abi.encode(scopeV2, true, expiryV2, purposeChat)),
+            warden1,
+            warden3
+        );
+        vm.prank(warden3);
+        freshPlane.registerConsentScope(scopeV2, true, expiryV2, purposeChat);
+        assertTrue(freshPlane.isConsentScopeActive(scopeV2));
+
+        // 4. Assimetria de segurança LGPD: Guardian GAMMA revoga imediatamente (1-de-3 fail-closed),
+        //    mas reativar via grantConsentScope com 1 Warden ou admin reverte; exige quórum 2-de-3.
+        vm.prank(GUARDIAN_GAMMA);
+        freshPlane.revokeConsentScope(scopeV1);
+        assertFalse(freshPlane.isConsentScopeActive(scopeV1));
+
+        ISafetyPlane.ComplianceContext memory complianceCtx = ISafetyPlane.ComplianceContext({
+            consentScope: scopeV1,
+            piiCommitment: keccak256("pii-commit-sanitized"),
+            regulatoryTrailHash: keccak256("reg-trail-decree-13135"),
+            piiExposed: true,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
+        (bool complianceAllowed, bytes32 complianceReason, bytes32 vetoReason) = freshPlane.evaluateCompliance(
+            PROPOSAL_HASH, MODEL_ID, purposeChat, bytes("payload pseudonimizado sem cpf"), complianceCtx
+        );
+        assertFalse(complianceAllowed);
+        assertEq(complianceReason, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
+        assertEq(vetoReason, freshPlane.VETO_REASON_CONSENT_SCOPE_INVALID());
+
+        // Admin não pode chamar grantConsentScope.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.grantConsentScope(scopeV1, true, expiryV2, purposeChat);
+
+        // Apenas 1 Warden não pode reativar o consentScope revogado por Guardian GAMMA.
+        bytes32 grantHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_CONSENT_SCOPE(),
+            keccak256(abi.encode(scopeV1, true, expiryV2, purposeChat)),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        freshPlane.approveRecoveryAction(grantHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, grantHash, uint8(1), uint8(2)));
+        freshPlane.grantConsentScope(scopeV1, true, expiryV2, purposeChat);
+        assertFalse(freshPlane.isConsentScopeActive(scopeV1));
+
+        // Com 2-de-3 Wardens, grantConsentScope reativa o escopo e bloqueia replay.
+        vm.prank(warden2);
+        freshPlane.approveRecoveryAction(grantHash);
+        vm.prank(warden2);
+        freshPlane.grantConsentScope(scopeV1, true, expiryV2, purposeChat);
+        assertTrue(freshPlane.isConsentScopeActive(scopeV1));
+
+        bytes32 replayGrantHash = freshPlane.computeRecoveryActionHash(
+            freshPlane.RECOVERY_SET_CONSENT_SCOPE(),
+            keccak256(abi.encode(scopeV1, true, expiryV2, purposeChat)),
+            freshPlane.recoveryNonce()
+        );
+        vm.prank(warden2);
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, replayGrantHash, uint8(0), uint8(2))
+        );
+        freshPlane.grantConsentScope(scopeV1, true, expiryV2, purposeChat);
+
+        (complianceAllowed, complianceReason, vetoReason) = freshPlane.evaluateCompliance(
+            PROPOSAL_HASH, MODEL_ID, purposeChat, bytes("payload pseudonimizado sem cpf"), complianceCtx
+        );
+        assertTrue(complianceAllowed);
+        assertEq(complianceReason, ReasonCodes.APPROVED);
+        assertEq(vetoReason, bytes32(0));
+
+        // 5. Consumo real via ActionGate: orçamento = 1 definido por quórum é imposto por consumeActionBudget;
+        //    tentativa unilateral de admin elevar orçamento reverte e ActionGate permanece em REJECTED_RATE_LIMIT.
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 digest1 =
+            freshGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, freshPlane.currentPolicyEpoch().epochId);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(SIGNER_PK, digest1);
+        ActionGate.GateResult memory res1 = freshGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            abi.encodePacked(r1, s1, v1),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            freshPlane.currentPolicyEpoch().epochId
+        );
+        assertTrue(res1.approved);
+        assertEq(res1.reasonCode, ReasonCodes.APPROVED);
+
+        // Tentativa unilateral de bypass de rate limit por admin falha fechado.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setModelWindowBudget(MODEL_ID, 100);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.setWindowConfig(1, 100);
+
+        bytes32 digest2 =
+            freshGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, freshPlane.currentPolicyEpoch().epochId);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, digest2);
+        ActionGate.GateResult memory res2 = freshGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            2,
+            PROMPT,
+            abi.encodePacked(r2, s2, v2),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            freshPlane.currentPolicyEpoch().epochId
+        );
+        assertFalse(res2.approved);
+        assertEq(res2.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
     }
 }

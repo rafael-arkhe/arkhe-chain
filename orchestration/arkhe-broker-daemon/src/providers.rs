@@ -288,6 +288,11 @@ impl BrokerEffectExecutor for ProviderAdapterRegistry {
         if let Some(secret) = &adapter.bearer_secret {
             req = req.bearer_auth(secret);
         }
+        req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
 
         let resp = req.send().await.map_err(|e| {
             format!(
@@ -354,6 +359,11 @@ impl ProviderIdempotencyClient for ProviderAdapterRegistry {
         if let Some(secret) = &adapter.bearer_secret {
             req = req.bearer_auth(secret);
         }
+        req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
 
         let resp = req.send().await.map_err(|e| {
             format!(

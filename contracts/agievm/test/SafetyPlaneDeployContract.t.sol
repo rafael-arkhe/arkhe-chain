@@ -324,6 +324,8 @@ contract SafetyPlaneDeployContractTest is Test {
             _approveQuorum(prod, prod.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(gate))));
             vm.prank(warden2);
             prod.setAuthorizedGate(address(gate));
+            _approveQuorum(prod, prod.RECOVERY_SET_WINDOW_CONFIG(), keccak256(abi.encode(uint64(3600), uint256(10))));
+            vm.prank(warden2);
             prod.setWindowConfig(3600, 10);
             windowId = block.timestamp / prod.windowDuration();
         }

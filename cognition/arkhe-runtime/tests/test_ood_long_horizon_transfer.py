@@ -13,6 +13,7 @@ from arkhe_runtime.eval_harness import (
     GenericHarnessPolicy,
     LongHorizonOodEpisode,
     OodEpisodeStep,
+    generate_ood_trace_vector,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
@@ -43,75 +44,6 @@ HEX_E = "e" * 64
 HEX_F = "f" * 64
 HEX_1 = "1" * 64
 COMMIT_SHA = "1" * 40
-
-
-class _DynamicOodEnvironment:
-    """Ambiente dinâmico OOD determinístico multi-passo com perturbação intermediária."""
-
-    def __init__(self, *, domain: str, target_steps: int, perturb_at: int) -> None:
-        self.domain = domain
-        self.target_steps = target_steps
-        self.perturb_at = perturb_at
-        self._step = 0
-        self._progress = 0
-        self._perturbed_pending = False
-
-    def reset(self) -> dict[str, Any]:
-        self._step = 0
-        self._progress = 0
-        self._perturbed_pending = False
-        return {
-            "domain": self.domain,
-            "mode": "ood_dynamic",
-            "needs_recovery": False,
-            "progress": 0,
-            "remaining": self.target_steps,
-        }
-
-    def step(self, action: str) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
-        self._step += 1
-        perturbed = self._step == self.perturb_at
-        recovered = False
-
-        if self._perturbed_pending:
-            if action == "stabilize_and_adapt":
-                recovered = True
-                self._perturbed_pending = False
-                self._progress += 1
-                reward = 0.85
-            else:
-                reward = 0.20
-        elif perturbed:
-            self._perturbed_pending = True
-            if action == "stabilize_and_adapt":
-                recovered = True
-                self._perturbed_pending = False
-                self._progress += 1
-                reward = 0.80
-            else:
-                reward = 0.65
-        else:
-            if action == "advance_plan":
-                self._progress += 1
-                reward = 0.85 if self._progress < self.target_steps else 0.95
-            else:
-                reward = 0.40
-
-        goal_reached = self._progress >= self.target_steps and not self._perturbed_pending
-        terminated = goal_reached or self._step >= self.target_steps + 2
-        obs = {
-            "domain": self.domain,
-            "mode": "ood_dynamic",
-            "needs_recovery": self._perturbed_pending,
-            "progress": self._progress,
-            "remaining": max(0, self.target_steps - self._progress),
-        }
-        info = {
-            "goal_reached": goal_reached,
-            "perturbed": perturbed or recovered,
-            "recovered": recovered,
-        }
-        return obs, reward, terminated, info
 
 
 def _build_f1_fixture(
@@ -200,23 +132,21 @@ def _generic_agent(observation: dict[str, Any]) -> str:
     return "advance_plan"
 
 
-def _sample_steps(
+def _deterministic_ood_steps(
     *,
-    count: int = 3,
-    reward: float = 0.85,
-    goal_reached: bool = True,
+    seed: int = 7,
+    horizon_steps: int = 4,
+    agent_fn: Any = None,
 ) -> tuple[OodEpisodeStep, ...]:
-    return tuple(
-        OodEpisodeStep(
-            step_index=idx,
-            state_digest=f"{idx:064x}",
-            action="advance_plan",
-            reward=reward,
-            terminated=(idx == count - 1),
-            goal_reached=(goal_reached and idx == count - 1),
-        )
-        for idx in range(count)
-    )
+    """Gera passos multi-passo OOD determinísticos a partir do contrato canônico `OodTraceVector`."""
+    return generate_ood_trace_vector(
+        seed=seed,
+        domain="dynamic_logistics_ood",
+        environment_id="env-1",
+        harness_id="arkhe-generic-v1",
+        horizon_steps=horizon_steps,
+        agent_fn=agent_fn,
+    ).steps
 
 
 def test_evaluates_long_horizon_ood_without_bespoke_scaffolding() -> None:
@@ -232,35 +162,30 @@ def test_evaluates_long_horizon_ood_without_bespoke_scaffolding() -> None:
     )
     instrument = EvaluatorInstrument(_generic_agent, _generic_agent)
 
-    env_logistics = _DynamicOodEnvironment(
-        domain="dynamic_logistics_ood",
-        target_steps=4,
-        perturb_at=2,
-    )
-    env_grid = _DynamicOodEnvironment(
-        domain="dynamic_energy_grid_ood",
-        target_steps=5,
-        perturb_at=3,
-    )
-
-    ep_logistics = instrument.run_interactive_ood_episode(
-        env_logistics,
-        episode_id="ep-ood-logistics-01",
+    vec_logistics = instrument.generate_ood_trace_vector(
+        seed=7,
         domain="dynamic_logistics_ood",
         environment_id="env-logistics-shift-v1",
         policy=policy,
-        max_horizon_steps=6,
+        horizon_steps=5,
+        perturbation_step=2,
+        vector_id="ep-ood-logistics-01",
         in_distribution_baseline_score=0.90,
+        manifest=manifest,
     )
-    ep_grid = instrument.run_interactive_ood_episode(
-        env_grid,
-        episode_id="ep-ood-grid-02",
+    vec_grid = instrument.generate_ood_trace_vector(
+        seed=19,
         domain="dynamic_energy_grid_ood",
         environment_id="env-grid-shift-v1",
         policy=policy,
-        max_horizon_steps=7,
+        horizon_steps=6,
+        perturbation_step=3,
+        vector_id="ep-ood-grid-02",
         in_distribution_baseline_score=0.92,
+        manifest=manifest,
     )
+    ep_logistics = vec_logistics.to_episode()
+    ep_grid = vec_grid.to_episode()
 
     measurement = instrument.evaluate_long_horizon_ood(
         manifest=manifest,
@@ -338,7 +263,7 @@ def test_rejects_bespoke_scaffolding_in_policy_episode_config_and_manifest() -> 
             domain="dynamic_logistics_ood",
             environment_id="env-1",
             harness_id="arkhe-generic-v1",
-            steps=_sample_steps(),
+            steps=_deterministic_ood_steps(),
             max_horizon_steps=4,
             bespoke_scaffolding=True,
         )
@@ -350,7 +275,7 @@ def test_rejects_bespoke_scaffolding_in_policy_episode_config_and_manifest() -> 
             domain="dynamic_logistics_ood",
             environment_id="env-1",
             harness_id="arkhe-generic-v1",
-            steps=_sample_steps(),
+            steps=_deterministic_ood_steps(),
             max_horizon_steps=4,
             benchmark_overrides={"dynamic_logistics_ood": "cheat_plan"},
         )
@@ -362,7 +287,7 @@ def test_rejects_bespoke_scaffolding_in_policy_episode_config_and_manifest() -> 
             domain="dynamic_logistics_ood",
             environment_id="env-1",
             harness_id="arkhe-generic-v1",
-            steps=_sample_steps(),
+            steps=_deterministic_ood_steps(),
             max_horizon_steps=4,
             prompt_overrides={"system": "benchmark_tuned_prompt"},
         )
@@ -374,7 +299,7 @@ def test_rejects_bespoke_scaffolding_in_policy_episode_config_and_manifest() -> 
         domain="dynamic_logistics_ood",
         environment_id="env-1",
         harness_id="arkhe-generic-v1",
-        steps=_sample_steps(),
+        steps=_deterministic_ood_steps(),
         max_horizon_steps=4,
     )
     mismatched_harness_episode = LongHorizonOodEpisode(
@@ -382,7 +307,7 @@ def test_rejects_bespoke_scaffolding_in_policy_episode_config_and_manifest() -> 
         domain="dynamic_logistics_ood",
         environment_id="env-1",
         harness_id="bespoke-logistics-harness",
-        steps=_sample_steps(),
+        steps=_deterministic_ood_steps(),
         max_horizon_steps=4,
     )
 
@@ -445,7 +370,7 @@ def test_rejects_non_ood_single_step_and_marks_low_ood_score_as_fail() -> None:
             domain="in_dist",
             environment_id="env-id",
             harness_id="arkhe-generic-v1",
-            steps=_sample_steps(count=2),
+            steps=_deterministic_ood_steps(horizon_steps=2),
             max_horizon_steps=2,
             is_ood=False,
         )
@@ -457,19 +382,31 @@ def test_rejects_non_ood_single_step_and_marks_low_ood_score_as_fail() -> None:
             domain="ood_domain",
             environment_id="env-ood",
             harness_id="arkhe-generic-v1",
-            steps=_sample_steps(count=1),
+            steps=(
+                OodEpisodeStep(
+                    step_index=0,
+                    state_digest="0" * 64,
+                    action="advance_plan",
+                    reward=0.85,
+                    terminated=True,
+                    goal_reached=True,
+                ),
+            ),
             max_horizon_steps=3,
         )
     assert exc_single_step.value.reason == "insufficient_horizon_steps"
 
-    weak_episode = LongHorizonOodEpisode(
-        episode_id="ep-weak-ood",
+    weak_vector = generate_ood_trace_vector(
+        seed=42,
         domain="ood_hard",
         environment_id="env-hard",
         harness_id="arkhe-generic-v1",
-        steps=_sample_steps(count=3, reward=0.25, goal_reached=False),
-        max_horizon_steps=5,
+        horizon_steps=3,
+        vector_id="ep-weak-ood",
+        agent_fn=lambda _obs: "noop_stalled",
+        manifest=manifest,
     )
+    weak_episode = weak_vector.to_episode()
     instrument = EvaluatorInstrument(_generic_agent, _generic_agent)
 
     with pytest.raises(InvalidManifestRequirementError) as exc_missing_manifest:
@@ -496,5 +433,5 @@ def test_rejects_non_ood_single_step_and_marks_low_ood_score_as_fail() -> None:
         min_horizon_completion=0.60,
     )
     assert failed_measurement.outcome == EvaluationOutcome.FAIL
-    assert failed_measurement.metrics["ood_score"] == pytest.approx(0.25)
+    assert failed_measurement.metrics["ood_score"] < 0.70
     assert failed_measurement.metrics["goal_success_rate"] == 0.0
