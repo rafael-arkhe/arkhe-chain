@@ -1,7 +1,17 @@
-import { ChangeDetectionStrategy, Component, Signal, computed, input, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  Signal,
+  computed,
+  inject,
+  input,
+  signal,
+} from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { MelodicLabIconName } from '../icons/melodic-lab-icons';
 import { PipelineReport } from '../models/pipeline.model';
+import { createClipboardFeedbackController } from '../utils/clipboard-feedback';
 
 export type PreflightCheckTone = 'pending' | 'warning' | 'verified';
 
@@ -129,6 +139,7 @@ export function buildAudioPath(title: string, year: number | null): string {
   `,
 })
 export class PreflightVerificationCard {
+  private readonly clipboardFeedback = createClipboardFeedbackController(inject(DestroyRef));
   readonly report = input.required<PipelineReport>();
   readonly exportHash = input<string>('');
   readonly copiedCommand = signal<boolean>(false);
@@ -238,16 +249,20 @@ export class PreflightVerificationCard {
   }
 
   async copyCommand(): Promise<void> {
+    this.clipboardFeedback.cancel();
     try {
-      await navigator.clipboard.writeText(this.cliPreflightCommand());
+      await this.clipboardFeedback.writeText(this.cliPreflightCommand());
+      if (this.clipboardFeedback.isDestroyed()) return;
       this.copyError.set(false);
       this.copiedCommand.set(true);
       this.copyStatusMessage.set('Comando de auditoria copiado para a área de transferência.');
-      setTimeout(() => {
+      this.clipboardFeedback.schedule(() => {
         this.copiedCommand.set(false);
         this.copyStatusMessage.set('');
-      }, 2000);
+      });
     } catch {
+      this.clipboardFeedback.cancel();
+      if (this.clipboardFeedback.isDestroyed()) return;
       this.copiedCommand.set(false);
       this.copyError.set(true);
       this.copyStatusMessage.set('Erro ao copiar o comando de auditoria.');

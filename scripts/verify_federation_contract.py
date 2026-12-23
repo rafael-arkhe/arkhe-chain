@@ -530,6 +530,8 @@ class FederationProtoPinPolicy:
 REQUIRED_MESSAGES = [
     "message AcalEpistemicAttestation",
     "message AuthorityToken",
+    "message CommitCertificate",
+    "message WorkloadIdentityBinding",
     "message WorkIntent",
     "message CognitiveProposal",
     "message FormalVerdict",
@@ -544,6 +546,18 @@ REQUIRED_MESSAGES = [
     "message EffectVector",
     "message EmergentInvariantVerdict",
 ]
+
+REQUIRED_WORKLOAD_IDENTITY_BINDING_FIELDS = [
+    "string workload_id = 1;",
+    "bytes binary_sha256 = 2;",
+    "bytes trusted_base_manifest_digest = 3;",
+    "string compiler_version = 4;",
+]
+
+REQUIRED_WORKLOAD_IDENTITY_BINDING_MESSAGES: tuple[str, ...] = (
+    "CommitCertificate",
+    "CrossValidationAttestation",
+)
 
 REQUIRED_ACAL_ATTESTATION_FIELDS = [
     "string tau_label = 1;",
@@ -1084,6 +1098,53 @@ def check_proto_breaking_against_ref(
     }
 
 
+def validate_workload_identity_binding_contract(proto_content: str) -> list[str]:
+    """Valida em modo fail-closed a definição e o vínculo obrigatório de `WorkloadIdentityBinding` nas provas L9."""
+    errors: list[str] = []
+    stripped = _strip_proto_line_comments(proto_content)
+
+    binding_matches = re.findall(
+        r"\bmessage\s+WorkloadIdentityBinding\s*\{([^}]*)\}",
+        stripped,
+        flags=re.DOTALL,
+    )
+    if not binding_matches:
+        errors.append(
+            "missing required canonical message 'message WorkloadIdentityBinding' in federation.proto"
+        )
+    elif len(binding_matches) > 1:
+        errors.append("duplicate 'message WorkloadIdentityBinding' definition in federation.proto")
+    else:
+        binding_body = binding_matches[0]
+        for field in REQUIRED_WORKLOAD_IDENTITY_BINDING_FIELDS:
+            if field not in binding_body:
+                errors.append(
+                    f"missing required WorkloadIdentityBinding field '{field}' in federation.proto"
+                )
+
+    for msg_name in REQUIRED_WORKLOAD_IDENTITY_BINDING_MESSAGES:
+        msg_match = re.search(
+            rf"\bmessage\s+{re.escape(msg_name)}\s*\{{([^}}]*)\}}",
+            stripped,
+            flags=re.DOTALL,
+        )
+        if not msg_match:
+            errors.append(
+                f"missing required message '{msg_name}' for WorkloadIdentityBinding in federation.proto"
+            )
+            continue
+        if not re.search(
+            r"\bWorkloadIdentityBinding\s+workload_identity\s*=\s*\d+\s*;",
+            msg_match.group(1),
+        ):
+            errors.append(
+                f"message '{msg_name}' must embed required field "
+                "'WorkloadIdentityBinding workload_identity' in federation.proto"
+            )
+
+    return errors
+
+
 def validate_ood_hold_state_contract(
     proto_content: str,
     lib_rs_content: str | None = None,
@@ -1416,6 +1477,7 @@ def validate_federation_contract(
             chain_proto_lib_rs.read_text(encoding="utf-8") if chain_proto_lib_rs.is_file() else None
         )
         errors.extend(validate_ood_hold_state_contract(content, lib_rs_content))
+        errors.extend(validate_workload_identity_binding_contract(content))
 
     rule = harness_rule or HarnessContractParity()
     should_check_harness = enforce_harness_parity
@@ -1679,6 +1741,7 @@ def main(argv: list[str] | None = None) -> int:
         "required_services": len(REQUIRED_SERVICES),
         "ood_hold_state_variants": len(REQUIRED_OOD_HOLD_STATE_VARIANTS),
         "ood_hold_state_messages": len(REQUIRED_OOD_HOLD_STATE_MESSAGES),
+        "workload_identity_binding_messages": len(REQUIRED_WORKLOAD_IDENTITY_BINDING_MESSAGES),
         "duplicate_arkhe_protos": 0,
         "orphan_runtime_reference_removed": True,
         "compose_manifest": str(compose_path),

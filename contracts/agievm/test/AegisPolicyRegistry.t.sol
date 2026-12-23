@@ -8,6 +8,7 @@ interface Vm {
     function warp(uint256 newTimestamp) external;
     function prank(address msgSender) external;
     function expectRevert(bytes4 selector) external;
+    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter) external;
 }
 
 contract AegisPolicyRegistryTest {
@@ -338,5 +339,55 @@ contract AegisPolicyRegistryTest {
         vm.warp(scheduledAt2 + 48 hours + 1);
         (bool stillActive, bytes32 stillReason) = registry.verifySkill(skillId2, skillHash2);
         assert(stillActive && stillReason == ReasonCodes.APPROVED);
+    }
+
+    function testPostBootstrapIssuerAndReplicatorQuorumMutationsRequireGovernance() public {
+        address governance = address(0x607E);
+        address candidate = address(0xCAFE);
+        address attacker = address(0xBEEF);
+
+        // Após configurar governance, admin perde autoridade unilateral sobre emissores e quórum de replicação.
+        registry.setGovernance(governance);
+
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.setAuthorizedIssuer(candidate, true);
+
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.setMinReplicatorQuorum(3);
+
+        vm.prank(attacker);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.setAuthorizedIssuer(candidate, true);
+
+        vm.prank(attacker);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.setMinReplicatorQuorum(3);
+
+        assert(!registry.authorizedIssuers(candidate));
+        assert(registry.minReplicatorQuorum() == 2);
+
+        // Governance autoriza emissor e ajusta quórum com emissão dos eventos correspondentes.
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit AegisPolicyRegistry.IssuerAuthorizationUpdated(candidate, true);
+        vm.prank(governance);
+        registry.setAuthorizedIssuer(candidate, true);
+        assert(registry.authorizedIssuers(candidate));
+
+        vm.expectEmit(false, false, false, true, address(registry));
+        emit AegisPolicyRegistry.MinReplicatorQuorumUpdated(2, 3);
+        vm.prank(governance);
+        registry.setMinReplicatorQuorum(3);
+        assert(registry.minReplicatorQuorum() == 3);
+
+        // Admin também não pode revogar emissores após o bootstrap; apenas governance pode.
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.setAuthorizedIssuer(candidate, false);
+        assert(registry.authorizedIssuers(candidate));
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit AegisPolicyRegistry.IssuerAuthorizationUpdated(candidate, false);
+        vm.prank(governance);
+        registry.setAuthorizedIssuer(candidate, false);
+        assert(!registry.authorizedIssuers(candidate));
     }
 }

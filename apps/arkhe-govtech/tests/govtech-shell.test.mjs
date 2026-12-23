@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
+  GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
   GOVTECH_CASE_STATUSES,
@@ -18,6 +19,7 @@ import {
   parseGovTechTab,
   readGovSigningPem,
   readGovSourceDigest,
+  readGovVerifyBundle,
 } from '../lib/govtech-tabs.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -392,7 +394,7 @@ test('test_govtech_verify_file_input_resets_value_and_clears_stale_banners', () 
   const setErrorMatch = onChangeBody.match(/setError\(\s*['"]['"]\s*\)/);
   const setSuccessClearMatch = onChangeBody.match(/setSuccess\(\s*['"]['"]\s*\)/);
   const filesIdx = onChangeBody.indexOf('e.target.files');
-  const readFileIdx = onChangeBody.indexOf('f.text()');
+  const readFileIdx = onChangeBody.indexOf('readGovVerifyBundle(f)');
 
   assert.ok(
     setErrorMatch,
@@ -762,6 +764,199 @@ test('test_govtech_forms_disable_file_inputs_and_cancel_buttons_while_busy', () 
     govReviewSrc,
     /<input[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{busy\}[^>]*onChange=\{onKeyFileChange\}[^>]*\/>/,
     'GovReview deve desabilitar o input de chave privada .pem com disabled={busy}',
+  );
+});
+
+test('test_govtech_verify_bundle_rejects_malformed_json_in_ptbr', async () => {
+  assert.equal(GOV_MAX_BUNDLE_BYTES, 8 * 1024 * 1024);
+
+  // Objeto JSON válido é retornado integralmente
+  const sampleBundle = { version: 1, caseId: 'case-2026-001', events: [] };
+  const parsed = await readGovVerifyBundle({
+    size: 64,
+    text: async () => JSON.stringify(sampleBundle),
+  });
+  assert.deepEqual(parsed, sampleBundle);
+
+  // Arquivo acima de 8 MiB rejeita em pt-BR sem invocar file.text()
+  let textCalled = false;
+  await assert.rejects(
+    () =>
+      readGovVerifyBundle({
+        size: GOV_MAX_BUNDLE_BYTES + 1,
+        text: async () => {
+          textCalled = true;
+          return '{}';
+        },
+      }),
+    /Arquivo maior que 8 MiB\./,
+  );
+  assert.equal(textCalled, false, 'readGovVerifyBundle não deve ler arquivo acima de 8 MiB');
+
+  // JSON malformado rejeita de forma determinística em pt-BR (sem SyntaxError cru do motor)
+  for (const malformed of ['{invalido', '', '   ', '{"a": }']) {
+    await assert.rejects(
+      () =>
+        readGovVerifyBundle({
+          size: malformed.length,
+          text: async () => malformed,
+        }),
+      err => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Pacote JSON inválido\./);
+        assert.doesNotMatch(err.message, /Unexpected token|SyntaxError/i);
+        return true;
+      },
+    );
+  }
+
+  // Raiz não-objeto (null, array, primitivos) rejeita em pt-BR
+  for (const nonObject of ['null', '[]', '[1,2]', '42', '"texto"', 'true', 'false']) {
+    await assert.rejects(
+      () =>
+        readGovVerifyBundle({
+          size: nonObject.length,
+          text: async () => nonObject,
+        }),
+      /objeto na raiz/i,
+    );
+  }
+
+  // Erro de leitura de I/O é propagado sem mascaramento
+  await assert.rejects(
+    () =>
+      readGovVerifyBundle({
+        size: 16,
+        text: async () => {
+          throw new Error('Falha de leitura do disco');
+        },
+      }),
+    /Falha de leitura do disco/,
+  );
+
+  // Verificação de consumidor na aba verify de components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(
+    verifyStart !== -1 && queueStart > verifyStart,
+    "Aba 'verify' deve existir antes de 'queue' em components/govtech-app.tsx",
+  );
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  assert.match(
+    verifyTabSrc,
+    /readGovVerifyBundle\(\s*f\s*\)/,
+    'Aba verify deve delegar leitura e validação do pacote para readGovVerifyBundle(f)',
+  );
+  assert.doesNotMatch(
+    verifyTabSrc,
+    /8388608/,
+    'Aba verify não deve duplicar o limite inline 8388608',
+  );
+  assert.doesNotMatch(
+    verifyTabSrc,
+    /JSON\.parse\(\s*await\s+f\.text\(\)\s*\)/,
+    'Aba verify não deve manter JSON.parse(await f.text()) inline',
+  );
+});
+
+test('test_govtech_forms_disable_fields_while_busy', () => {
+  // 1. GovNewCase: todos os campos editáveis e botões de item devem respeitar busy
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
+  const newCaseStart = formsSrc.indexOf('export function GovNewCase');
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  assert.ok(
+    newCaseStart !== -1 && policyStart > newCaseStart,
+    'GovNewCase deve existir antes de GovPolicy em components/govtech-forms.tsx',
+  );
+  const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
+
+  assert.match(
+    govNewCaseSrc,
+    /<input[^>]*name="title"[^>]*disabled=\{busy\}[^>]*\/>/,
+    'GovNewCase deve desabilitar input title com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<input[^>]*name="reference"[^>]*disabled=\{busy\}[^>]*\/>/,
+    'GovNewCase deve desabilitar input reference com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<select[^>]*name="agency"[^>]*disabled=\{busy\}[^>]*>/,
+    'GovNewCase deve desabilitar select agency com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<select[^>]*value=\{kind\}[^>]*disabled=\{busy\}[^>]*>/,
+    'GovNewCase deve desabilitar select kind com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<textarea[^>]*name="body"[^>]*disabled=\{busy\}[^>]*\/>/,
+    'GovNewCase deve desabilitar textarea body com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<input[^<]*value=\{item\.label\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovNewCase deve desabilitar input de descrição do item com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<input[^<]*value=\{item\.amount\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovNewCase deve desabilitar input de valor do item com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<button[^<]*aria-label=\{`Remover item \$\{i \+ 1\}`\}[^<]*disabled=\{busy \|\| items\.length === 1\}[^<]*>/,
+    'GovNewCase deve desabilitar botão de remover item durante busy',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<button[^<]*disabled=\{busy \|\| items\.length >= 256\}[^<]*>[\s\S]*?Adicionar item<\/button>/,
+    'GovNewCase deve desabilitar botão de adicionar item durante busy',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<input[^<]*value=\{source\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovNewCase deve desabilitar input de digest SHA-256 da fonte com disabled={busy}',
+  );
+
+  // 2. Formulário de rejeição em components/govtech-app.tsx: textarea disabled={busy} e reset após sucesso
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const rejectFormMatch = appSrc.match(
+    /<form onSubmit=\{e => \{[\s\S]*?action\(c,\s*'reject',\s*\{\s*reason\s*\}\)[\s\S]*?<\/form>/,
+  );
+  assert.ok(rejectFormMatch, 'Formulário de rejeição deve existir em components/govtech-app.tsx');
+  const rejectFormSrc = rejectFormMatch[0];
+
+  assert.match(
+    rejectFormSrc,
+    /<textarea[^>]*name="reason"[^>]*disabled=\{busy\}[^>]*\/>/,
+    'Formulário de rejeição deve aplicar disabled={busy} no textarea reason',
+  );
+  assert.match(
+    rejectFormSrc,
+    /const form = e\.currentTarget;[\s\S]*await action\(c,\s*'reject',\s*\{\s*reason\s*\}\);\s*form\.reset\(\);/,
+    'Formulário de rejeição deve resetar o formulário após sucesso de action(c, "reject", ...)',
+  );
+
+  // 3. Aba verify em components/govtech-app.tsx: input file e input checkpoint disabled={busy}
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(verifyStart !== -1 && queueStart > verifyStart);
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  assert.match(
+    verifyTabSrc,
+    /<input[^>]*type="file"[^>]*disabled=\{busy\}[^>]*onChange=/,
+    'Aba verify deve aplicar disabled={busy} no <input type="file">',
+  );
+  assert.match(
+    verifyTabSrc,
+    /<input[^>]*value=\{checkpoint\}[^>]*disabled=\{busy\}[^>]*onChange=/,
+    'Aba verify deve aplicar disabled={busy} no <input value={checkpoint}>',
   );
 });
 

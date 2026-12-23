@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ApiError,
   api,
+  buildCertificateExportHref,
   buildInviteRegistrationLink,
   buildRecoveryLink,
   extractInviteTokenFromHash,
@@ -940,6 +941,22 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     assert.ok(
       ratio >= 3.0,
       `WCAG 2.2 SC 1.4.11: button.secondary border (${secondaryBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+
+  const fileSelectorBtnRule = rules.get('input::file-selector-button');
+  const fileSelectorBorderDecl =
+    fileSelectorBtnRule?.get('border-color') ?? fileSelectorBtnRule?.get('border');
+  assert.ok(
+    fileSelectorBorderDecl,
+    'input::file-selector-button must declare border-color or border',
+  );
+  const fileSelectorBorder = extractColor(fileSelectorBorderDecl);
+  for (const bg of ['#fbfcff', '#edf2fc']) {
+    const ratio = contrastRatio(fileSelectorBorder, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `WCAG 2.2 SC 1.4.11: input::file-selector-button border (${fileSelectorBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
     );
   }
 
@@ -2223,5 +2240,93 @@ test('test_desenvolvimento_and_avaliacoes_disable_pem_file_inputs_while_busy', (
     avalSrc,
     /<input[^>]*id="roleplay-n1-key"[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{disabled\}[^>]*\/>/,
     'app/avaliacoes/page.tsx deve desabilitar #roleplay-n1-key com disabled={disabled}',
+  );
+});
+
+test('Certificate: buildCertificateExportHref, download na .print-toolbar, CopyButton e retry no estado de erro', () => {
+  // 1. Contrato executável do helper puro buildCertificateExportHref(id)
+  assert.equal(
+    buildCertificateExportHref('doc-123'),
+    '/api/documents/doc-123/export',
+    'buildCertificateExportHref deve montar /api/documents/<id>/export para ID simples',
+  );
+  assert.equal(
+    buildCertificateExportHref('  doc/123?a=1&b=2#x  '),
+    '/api/documents/doc%2F123%3Fa%3D1%26b%3D2%23x/export',
+    'buildCertificateExportHref deve normalizar espaços e aplicar encodeURIComponent no ID',
+  );
+  assert.equal(
+    buildCertificateExportHref('   '),
+    '',
+    'buildCertificateExportHref deve retornar string vazia quando o ID estiver vazio',
+  );
+
+  // 2. Contrato no consumidor components/certificate.tsx
+  const certSrc = readFileSync(join(root, 'components/certificate.tsx'), 'utf8');
+
+  assert.match(
+    certSrc,
+    /import\s*\{[^}]*\bbuildCertificateExportHref\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/certificate.tsx deve importar buildCertificateExportHref de @/lib/client',
+  );
+  assert.match(
+    certSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]\.\/ui['"]/,
+    'components/certificate.tsx deve importar CopyButton de ./ui',
+  );
+
+  // Download direto do pacote JSON dentro da .print-toolbar usando buildCertificateExportHref(id)
+  const toolbarMatch = certSrc.match(/<div className="print-toolbar">([\s\S]*?)<\/div>\s*<article className="certificate">/);
+  assert.ok(toolbarMatch, 'components/certificate.tsx deve renderizar .print-toolbar antes de <article className="certificate">');
+  const toolbarHtml = toolbarMatch[1];
+  assert.match(
+    toolbarHtml,
+    /<a\b[^>]*href=\{buildCertificateExportHref\(id\)\}[^>]*\bdownload\b/,
+    '.print-toolbar deve conter link <a download> usando buildCertificateExportHref(id)',
+  );
+  assert.match(
+    toolbarHtml,
+    /<button\b[^>]*type="button"[^>]*onClick=\{\(\)\s*=>\s*window\.print\(\)\}/,
+    '.print-toolbar deve manter botão Imprimir / salvar PDF com type="button" explícito',
+  );
+
+  // CopyButton para id e result.digest (com classe de ocultação em @media print)
+  assert.match(
+    certSrc,
+    /<CopyButton\b[^>]*\bvalue=\{id\}/,
+    'components/certificate.tsx deve renderizar CopyButton para o Identificador (id)',
+  );
+  assert.match(
+    certSrc,
+    /<CopyButton\b[^>]*\bvalue=\{result\.digest\}/,
+    'components/certificate.tsx deve renderizar CopyButton para o Digest BLAKE3 (result.digest)',
+  );
+  assert.match(
+    certSrc,
+    /className="page-actions"[\s\S]*?<CopyButton\b[^>]*\bvalue=\{id\}/,
+    'CopyButton do Identificador deve estar oculto em @media print via classe .page-actions',
+  );
+  assert.match(
+    certSrc,
+    /className="page-actions"[\s\S]*?<CopyButton\b[^>]*\bvalue=\{result\.digest\}/,
+    'CopyButton do Digest BLAKE3 deve estar oculto em @media print via classe .page-actions',
+  );
+
+  // Botão "Tentar novamente" no estado de erro (!query.data) chamando query.refetch() com disabled={query.isFetching}
+  const errorBranchMatch = certSrc.match(/if\s*\(!query\.data\)\s*\{?([\s\S]*?)const result = query\.data;/);
+  assert.ok(errorBranchMatch, 'components/certificate.tsx deve tratar o estado de erro (!query.data)');
+  const errorBranch = errorBranchMatch[1];
+  assert.ok(errorBranch.includes('<Notice error>'), 'estado de erro deve renderizar <Notice error>');
+  assert.match(
+    errorBranch,
+    /<button\b[^>]*type="button"[^>]*disabled=\{query\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*(?:void\s+)?query\.refetch\(\)\}[\s\S]*?Tentar novamente/,
+    'estado de erro deve renderizar botão type="button" "Tentar novamente" com disabled={query.isFetching} chamando query.refetch()',
+  );
+
+  // Tabela de conferência preserva <th scope="col">
+  assert.equal(
+    (certSrc.match(/<th scope="col">/g) || []).length,
+    2,
+    'tabela de conferência deve preservar <th scope="col"> nas duas colunas',
   );
 });
