@@ -1244,6 +1244,7 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
         base_model_sha256: expected_digest,
         active_adapters: vec![adapter],
         memory_patch_guard_enabled: true,
+        aaca_binding: None,
     };
     let policy =
         ModelAttestationPolicy::with_expected_model_digest(expected_digest).expect("política");

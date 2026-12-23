@@ -114,6 +114,92 @@ pub enum ModelAttestationError {
         /// Motivo técnico da rejeição da assinatura.
         reason: String,
     },
+
+    /// Estado epistêmico `FORMALLY_VERIFIED` ou `PRODUCTION_CONTAINED` declarado sem prova formal.
+    #[error(
+        "FAIL_CLOSED: estado epistêmico FORMALLY_VERIFIED/PRODUCTION_CONTAINED exige formal_proof verificado (Seam S4 / AACA-I9)"
+    )]
+    MissingFormalProofForFormallyVerified,
+
+    /// O `artifact_hash` da prova formal diverge do `base_model_sha256` atestado.
+    #[error(
+        "FAIL_CLOSED: artifact_hash da prova formal diverge de base_model_sha256 (esperado={expected}, observado={actual})"
+    )]
+    FormalProofArtifactHashMismatch {
+        /// Resumo SHA-256 do modelo base atestado.
+        expected: String,
+        /// Resumo do artefato vinculado à prova formal.
+        actual: String,
+    },
+
+    /// A prova formal declarada contém `sorry` e não pode sustentar verificação formal.
+    #[error("FAIL_CLOSED: prova formal '{property_id}' contaminada por sorry (Seam S2 / AACA-I9)")]
+    TaintedFormalProofSorry {
+        /// Identificador da propriedade formal contaminada.
+        property_id: String,
+    },
+
+    /// A prova formal declarada possui `property_id` vazio.
+    #[error("FAIL_CLOSED: property_id vazio na prova formal AACA (Seam S2)")]
+    EmptyFormalProofPropertyId,
+
+    /// Um resumo obrigatório da prova formal (`assumptions_digest` ou `proof_digest`) é nulo.
+    #[error("FAIL_CLOSED: resumo nulo (Digest32::ZERO) em formal_proof.{field}")]
+    ZeroFormalProofDigest {
+        /// Nome do campo cujo resumo é nulo.
+        field: &'static str,
+    },
+}
+
+/// Estado epistêmico derivado exclusivamente de artefatos verificados (Seam S4 / `AACA-I9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AacaEpistemicState {
+    /// Hipótese sem validação empírica completa.
+    Hypothesis,
+    /// Validado empiricamente contra suíte de testes.
+    EmpiricallyTested,
+    /// Calibrado com ECE e cobertura conformal sob shift.
+    CalibratedUnderShift,
+    /// Formalmente verificado por prova sem `sorry` vinculada ao artefato.
+    FormallyVerified,
+    /// Contido em produção com prova formal e contenção verificada.
+    ProductionContained,
+}
+
+impl AacaEpistemicState {
+    /// Retorna `true` quando o estado epistêmico exige prova formal verificada (Seam S2/S4).
+    #[must_use]
+    pub const fn requires_formal_proof(self) -> bool {
+        matches!(self, Self::FormallyVerified | Self::ProductionContained)
+    }
+}
+
+/// Referência canônica de prova formal verificada (Seam S2) ancorada na atestação de modelo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AacaFormalProofRef {
+    /// Identificador lógico não vazio da propriedade formal verificada.
+    pub property_id: String,
+    /// Resumo canônico (32 bytes) das hipóteses/assumptions da prova formal.
+    pub assumptions_digest: Digest32,
+    /// Resumo (32 bytes) do artefato verificado (deve coincidir com `base_model_sha256`).
+    pub artifact_hash: Digest32,
+    /// Resumo canônico (32 bytes) do artefato de prova formal verificado.
+    pub proof_digest: Digest32,
+    /// Indica se a prova contém `sorry` (qualquer valor `true` falha fechado).
+    pub contains_sorry: bool,
+}
+
+/// Vínculo AACA (Seam S2 + Seam S4 / `AACA-I9`) ancorado no digest e quote TEE de [`ModelAttestation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AacaModelBinding {
+    /// Estado epistêmico derivado dos artefatos de verificação.
+    pub epistemic_state: AacaEpistemicState,
+    /// Prova formal verificada (obrigatória para `FORMALLY_VERIFIED` e `PRODUCTION_CONTAINED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_proof: Option<AacaFormalProofRef>,
 }
 
 /// Adaptador ativo (ex.: LoRA/PEFT) carregado sobre o modelo base, com assinatura Ed25519.
@@ -240,6 +326,9 @@ pub struct ModelAttestation {
     pub active_adapters: Vec<SignedModelAdapter>,
     /// Indica se a proteção contra patches de memória em tempo de execução está habilitada.
     pub memory_patch_guard_enabled: bool,
+    /// Vínculo opcional AACA (Seam S2 / Seam S4 / `AACA-I9`) ancorando `epistemic_state` e `formal_proof`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aaca_binding: Option<AacaModelBinding>,
 }
 
 impl ModelAttestation {
@@ -525,6 +614,7 @@ mod tests {
             base_model_sha256: base_digest,
             active_adapters: vec![adapter],
             memory_patch_guard_enabled: true,
+            aaca_binding: None,
         };
         let policy = ModelAttestationPolicy::with_expected_model_digest(base_digest)
             .expect("política válida")
@@ -544,6 +634,7 @@ mod tests {
             base_model_sha256: base_digest,
             active_adapters: vec![adapter],
             memory_patch_guard_enabled: true,
+            aaca_binding: None,
         };
         let mut flipped_guard = att.clone();
         flipped_guard.memory_patch_guard_enabled = false;
