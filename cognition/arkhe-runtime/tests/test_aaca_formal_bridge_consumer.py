@@ -273,6 +273,119 @@ def test_seam_s4_rejects_unlabeled_formal_claim_without_certificate() -> None:
     assert verdict.epistemic_state is AacaEpistemicState.REJECTED_UNLABELED_CLAIM
 
 
+def test_vacuous_attention_rl_and_empty_assumptions_certificates_fail_closed() -> None:
+    """Guardrail anti-vacuidade: certificados vacúos de atenção/RL ou Seam S2 falham fechados."""
+    base = _valid_formal_certificate()
+
+    # 1a. Envelope de atenção vacúo: value_max_abs = 0.0 < max(|0.1|, |0.9|) zera cota Lipschitz.
+    vacuous_attn_zero = replace(
+        base,
+        attention_envelope=replace(
+            base.attention_envelope,
+            value_max_abs=0.0,
+            output_lipschitz_radius=0.0,
+        ),
+    )
+    assert (
+        validate_aaca_formal_certificate(vacuous_attn_zero)
+        is AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    )
+    verdict_attn_zero = evaluate_robust_model_promotion(
+        RobustModelPromotionRequest(
+            model_id="robust-transformer-vacuous-attn",
+            is_robust_model=True,
+            vanilla_gap_report=_valid_vanilla_gap_report(vacuous_attn_zero),
+            formal_certificate=vacuous_attn_zero,
+        )
+    )
+    assert verdict_attn_zero.approved is False
+    assert verdict_attn_zero.status is AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+    assert verdict_attn_zero.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+
+    # 1b. Envelope de atenção subestimando magnitude (0.5 < 0.9).
+    vacuous_attn_below = replace(
+        base,
+        attention_envelope=replace(base.attention_envelope, value_max_abs=0.5),
+    )
+    assert (
+        validate_aaca_formal_certificate(vacuous_attn_below)
+        is AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    )
+
+    # 2a. Política RL com horizonte vacúo (horizon_steps == 0).
+    vacuous_rl_horizon = replace(
+        base,
+        rl_policy_bound=replace(
+            base.rl_policy_bound,
+            horizon_steps=0,
+            discounted_safety_bound=0.0,
+        ),
+    )
+    assert (
+        validate_aaca_formal_certificate(vacuous_rl_horizon)
+        is AacaLeanVerdictCode.ERR_AACA_RL_SAFETY_FLOOR
+    )
+    verdict_rl_horizon = evaluate_robust_model_promotion(
+        RobustModelPromotionRequest(
+            model_id="robust-rl-vacuous-horizon",
+            is_robust_model=True,
+            vanilla_gap_report=_valid_vanilla_gap_report(vacuous_rl_horizon),
+            formal_certificate=vacuous_rl_horizon,
+        )
+    )
+    assert verdict_rl_horizon.approved is False
+    assert verdict_rl_horizon.status is AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+    assert verdict_rl_horizon.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_RL_SAFETY_FLOOR
+
+    # 2b. Política RL com cota descontada negativa (discounted_safety_bound < 0.0).
+    vacuous_rl_negative = replace(
+        base,
+        rl_policy_bound=replace(base.rl_policy_bound, discounted_safety_bound=-1.0),
+    )
+    assert (
+        validate_aaca_formal_certificate(vacuous_rl_negative)
+        is AacaLeanVerdictCode.ERR_AACA_RL_SAFETY_FLOOR
+    )
+
+    # 3a. Seam S2: certificado sem premissas declaradas (`assumptions=()`).
+    empty_assumptions = replace(base, assumptions=())
+    assert (
+        validate_aaca_formal_certificate(empty_assumptions) is AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+    )
+    verdict_empty_assumptions = evaluate_robust_model_promotion(
+        RobustModelPromotionRequest(
+            model_id="robust-transformer-empty-assumptions",
+            is_robust_model=True,
+            vanilla_gap_report=_valid_vanilla_gap_report(empty_assumptions),
+            formal_certificate=empty_assumptions,
+        )
+    )
+    assert verdict_empty_assumptions.approved is False
+    assert verdict_empty_assumptions.status is AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+    assert verdict_empty_assumptions.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+
+    # 3b. Seam S2: premissa apenas com espaços em branco.
+    blank_assumptions = replace(base, assumptions=("   ",))
+    assert (
+        validate_aaca_formal_certificate(blank_assumptions) is AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+    )
+
+    # 3c. Seam S2: `artifact_hash` zerado ("0" * 64) rejeitado em modo fail-closed.
+    zero_hash_cert = replace(base, artifact_hash="0" * 64)
+    assert validate_aaca_formal_certificate(zero_hash_cert) is AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+    verdict_zero_hash = evaluate_robust_model_promotion(
+        RobustModelPromotionRequest(
+            model_id="robust-transformer-zero-hash",
+            is_robust_model=True,
+            vanilla_gap_report=_valid_vanilla_gap_report(zero_hash_cert),
+            formal_certificate=zero_hash_cert,
+        )
+    )
+    assert verdict_zero_hash.approved is False
+    assert verdict_zero_hash.status is AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+    assert verdict_zero_hash.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+
+
 def test_aaca_verdict_codes_match_lean_file_when_sibling_present() -> None:
     """Confirma sincronia entre `AACA_LEAN_VERDICT_CODES` e `AacaFormalVerification.lean`."""
     assert {int(code): code.name for code in AacaLeanVerdictCode} == AACA_LEAN_VERDICT_CODES

@@ -328,6 +328,10 @@ def validate_attention_envelope(spec: AttentionEnvelopeCertSpec) -> AacaLeanVerd
         return AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX
     if not (out_lo <= val_lo <= val_hi <= out_hi):
         return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    if val_max < max(abs(val_lo), abs(val_hi)) or spec.value_max_abs < max(
+        abs(spec.value_lower), abs(spec.value_upper)
+    ):
+        return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
     if out_lip * AACA_FIXED_POINT_SCALE < l1_pert * val_max:
         return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
     return AacaLeanVerdictCode.OK
@@ -354,6 +358,11 @@ def validate_rl_policy_safety(spec: RlPolicySafetyCertSpec) -> AacaLeanVerdictCo
         return AacaLeanVerdictCode.ERR_AACA_RL_KERNEL
     if expected_safety < safety_floor:
         return AacaLeanVerdictCode.ERR_AACA_RL_SAFETY_FLOOR
+    if (
+        spec.horizon_steps < AACA_MIN_RL_HORIZON_STEPS
+        or spec.discounted_safety_bound < AACA_MIN_RL_DISCOUNTED_SAFETY_BOUND
+    ):
+        return AacaLeanVerdictCode.ERR_AACA_RL_SAFETY_FLOOR
     geom_sum = sum(spec.discount_factor**k for k in range(spec.horizon_steps))
     if spec.discounted_safety_bound > spec.safety_floor * geom_sum + AACA_VANILLA_GAP_TOLERANCE:
         return AacaLeanVerdictCode.ERR_AACA_RL_SAFETY_FLOOR
@@ -372,7 +381,11 @@ def validate_aaca_formal_certificate(
         not isinstance(cert.property_id, str)
         or not cert.property_id.strip()
         or not _is_valid_hex64(cert.artifact_hash)
+        or cert.artifact_hash == AACA_ZERO_ARTIFACT_HASH
         or cert.lean_module != AACA_LEAN_MODULE_CANONICAL
+        or not isinstance(cert.assumptions, (tuple, list))
+        or len(cert.assumptions) < AACA_MIN_FORMAL_ASSUMPTIONS
+        or any(not isinstance(item, str) or not item.strip() for item in cert.assumptions)
     ):
         return AacaLeanVerdictCode.ERR_AACA_OVERFLOW
     vjp_code = validate_vjp_cert(cert.vjp_spec)
