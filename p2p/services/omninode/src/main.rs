@@ -1,11 +1,14 @@
+use arkhe_afir::ReplayPolicy;
 use arkhe_core::Digest32;
+use arkhe_crypto::MlDsa65PublicKey;
+use arkhe_inference_router::SemanticInferenceRouter;
 use arkhe_p2p_guard::{PeerAdmissionPolicy, StakeAdmissionConfig};
 use omninode_service::admission::{
     load_admission_snapshot_from_path, ReputationStakeAdmissionPolicy,
 };
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
-use omninode_service::server::OmniNodeServer;
+use omninode_service::server::{parse_trusted_afir_keys_hex, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
 use omninode_service::Multiaddr;
 use std::net::SocketAddr;
@@ -77,6 +80,16 @@ fn parse_require_admission_snapshot() -> Result<bool, String> {
         other => Err(format!(
             "OMNINODE_REQUIRE_ADMISSION_SNAPSHOT inválido ('{other}'): use true/false ou 1/0"
         )),
+    }
+}
+
+fn parse_trusted_afir_keys_from_env() -> Result<Vec<MlDsa65PublicKey>, String> {
+    match std::env::var("OMNINODE_TRUSTED_AFIR_KEYS_HEX") {
+        Ok(val) => parse_trusted_afir_keys_hex(&val),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("OMNINODE_TRUSTED_AFIR_KEYS_HEX contém bytes UTF-8 inválidos".to_string())
+        }
     }
 }
 
@@ -218,6 +231,21 @@ async fn main() {
         }
     };
 
+    let trusted_afir_keys = match parse_trusted_afir_keys_from_env() {
+        Ok(keys) => keys,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração OMNINODE_TRUSTED_AFIR_KEYS_HEX inválida (fail-closed)"
+            );
+            eprintln!("Erro de configuração no OmniNode: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let trusted_afir_keys_count = trusted_afir_keys.len();
+
     let admission_snapshot_path = parse_optional_env_path("OMNINODE_ADMISSION_SNAPSHOT_PATH");
     let admission_policy = if let Some(ref snapshot_path) = admission_snapshot_path {
         match load_admission_snapshot_from_path(snapshot_path, expected_reputation_root) {
@@ -267,10 +295,14 @@ async fn main() {
     };
 
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
-    let server = OmniNodeServer::new(
+    let router = SemanticInferenceRouter::new()
+        .with_trusted_afir_keys(trusted_afir_keys)
+        .with_replay_policy(ReplayPolicy::default());
+    let server = OmniNodeServer::with_router(
         storage,
         listen_addr.clone(),
         identity,
+        router,
         admission_policy_trait,
     );
     let health = OmniNodeHealthMonitor::with_admission_snapshot_check(
@@ -384,6 +416,7 @@ async fn main() {
         peer_id = %server.peer_id(),
         listen_addr = %listen_addr,
         storage_path = ?storage_path,
+        trusted_afir_keys = trusted_afir_keys_count,
         "Servidor OmniNode libp2p inicializado com identidade persistente"
     );
 
