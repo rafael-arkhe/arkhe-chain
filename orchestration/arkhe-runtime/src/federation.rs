@@ -37,8 +37,10 @@ use crate::federation_pool::{
 };
 use crate::federation_wal::normalize_peer_ids;
 pub use crate::federation_wal::{
-    derive_quarantine_ledger_path, quarantine_order_from_snapshot, quarantine_order_to_snapshot,
-    WalQuarantineLedgerStore,
+    derive_quarantine_ledger_path, derive_seam_s7_authority_wal_path,
+    quarantine_order_from_snapshot, quarantine_order_to_snapshot, SeamS7AuthorityStore,
+    SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord, WalQuarantineLedgerStore,
+    WalSeamS7AuthorityStore,
 };
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
@@ -198,7 +200,7 @@ pub struct FederationCoordinator {
     require_seam_s7_publisher: bool,
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
     seam_s7_prereg_refutation_hash: [u8; 32],
-    active_seam_s7_authorities: Mutex<Vec<PublishedSeamS7Authority>>,
+    seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore>,
     fleet_ood_reporter: Option<Arc<dyn FleetOodDemotionReporter>>,
     fleet_ood_policy_id: Option<[u8; 32]>,
     local_workload_identity: WorkloadIdentityBinding,
@@ -255,6 +257,28 @@ impl FederationCoordinator {
                         .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
                 )
             };
+        let seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore> =
+            if let Some(ref audit_path) = config.correlated_audit_path {
+                Arc::new(
+                    WalSeamS7AuthorityStore::open(derive_seam_s7_authority_wal_path(audit_path))
+                        .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
+                )
+            } else {
+                Arc::new(
+                    WalSeamS7AuthorityStore::open_ephemeral()
+                        .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
+                )
+            };
+        let rehydrated_seam_s7 = seam_s7_authority_store
+            .list_active()
+            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        if !rehydrated_seam_s7.is_empty() {
+            tracing::info!(
+                instance_id = %config.instance_id,
+                active_seam_s7_count = rehydrated_seam_s7.len(),
+                "autoridades Seam S7 ativas reidratadas do WAL durável no boot"
+            );
+        }
         let pending_on_boot = quarantine_ledger
             .pending_reconciliation_entries()
             .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
@@ -305,7 +329,7 @@ impl FederationCoordinator {
             require_seam_s7_publisher: false,
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
             seam_s7_prereg_refutation_hash: [0u8; 32],
-            active_seam_s7_authorities: Mutex::new(Vec::new()),
+            seam_s7_authority_store,
             fleet_ood_reporter: None,
             fleet_ood_policy_id: None,
             local_workload_identity,
@@ -490,12 +514,24 @@ impl FederationCoordinator {
         }
     }
 
+    /// Injeta um [`SeamS7AuthorityStore`] durável explícito para persistência de autoridades Seam S7.
+    #[must_use]
+    pub fn with_seam_s7_authority_store(mut self, store: Arc<dyn SeamS7AuthorityStore>) -> Self {
+        self.seam_s7_authority_store = store;
+        self
+    }
+
+    /// Retorna referência ao [`SeamS7AuthorityStore`] acoplado ao coordenador.
+    #[must_use]
+    pub fn seam_s7_authority_store(&self) -> &Arc<dyn SeamS7AuthorityStore> {
+        &self.seam_s7_authority_store
+    }
+
     /// Retorna cópia dos tokens `AuthorityToken` ativos atualmente ancorados no Seam S7.
     #[must_use]
     pub fn active_seam_s7_authorities(&self) -> Vec<PublishedSeamS7Authority> {
-        self.active_seam_s7_authorities
-            .lock()
-            .map(|g| g.clone())
+        self.seam_s7_authority_store
+            .list_active()
             .unwrap_or_default()
     }
 
@@ -532,7 +568,6 @@ impl FederationCoordinator {
             return Ok(Vec::new());
         };
 
-        let mut revoked_ids = Vec::new();
         let mut revoked_txs = Vec::new();
         let mut errors = Vec::new();
 
@@ -547,18 +582,23 @@ impl FederationCoordinator {
                 .await
             {
                 Ok(tx_hash) => {
-                    revoked_ids.push(token.token_id.clone());
-                    revoked_txs.push(tx_hash);
+                    let revoked_at_unix = current_unix_secs();
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
+                        &token.token_id,
+                        revoked_at_unix,
+                        &tx_hash,
+                    ) {
+                        errors.push(format!(
+                            "token={} (WAL revoke persist failed): {wal_err}",
+                            token.token_id
+                        ));
+                    } else {
+                        revoked_txs.push(tx_hash);
+                    }
                 }
                 Err(pub_err) => {
                     errors.push(format!("token={}: {pub_err}", token.token_id));
                 }
-            }
-        }
-
-        if !revoked_ids.is_empty() {
-            if let Ok(mut guard) = self.active_seam_s7_authorities.lock() {
-                guard.retain(|t| !revoked_ids.contains(&t.token_id));
             }
         }
 
@@ -642,7 +682,6 @@ impl FederationCoordinator {
             return Ok(Vec::new());
         };
 
-        let mut revoked_ids = Vec::new();
         let mut revoked_txs = Vec::new();
         let mut errors = Vec::new();
         for token in &matching {
@@ -656,15 +695,21 @@ impl FederationCoordinator {
                 .await
             {
                 Ok(tx_hash) => {
-                    revoked_ids.push(token.token_id.clone());
-                    revoked_txs.push(tx_hash);
+                    let revoked_at_unix = current_unix_secs();
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
+                        &token.token_id,
+                        revoked_at_unix,
+                        &tx_hash,
+                    ) {
+                        errors.push(format!(
+                            "token={} (WAL revoke persist failed): {wal_err}",
+                            token.token_id
+                        ));
+                    } else {
+                        revoked_txs.push(tx_hash);
+                    }
                 }
                 Err(pub_err) => errors.push(format!("token={}: {pub_err}", token.token_id)),
-            }
-        }
-        if !revoked_ids.is_empty() {
-            if let Ok(mut guard) = self.active_seam_s7_authorities.lock() {
-                guard.retain(|t| !revoked_ids.contains(&t.token_id));
             }
         }
         if !errors.is_empty() {
@@ -2379,19 +2424,35 @@ impl FederationCoordinator {
                 .await
             {
                 Ok(tx_hash) => {
-                    if let Ok(mut guard) = self.active_seam_s7_authorities.lock() {
-                        guard.push(PublishedSeamS7Authority {
-                            token_id: token_id.clone(),
-                            proposal_hash: proposal_digest,
-                            model_id: seam_s7_model_id,
-                            message_hash: intent_digest,
-                            signer_key: seam_s7_signer_key,
-                            commit_certificate_digest: commit_cert_digest,
-                            expires_at: seam_s7_expires_at,
-                            prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
-                            envelope: seam_s7_envelope.clone(),
-                            tx_hash: tx_hash.clone(),
-                        });
+                    let published = PublishedSeamS7Authority {
+                        token_id: token_id.clone(),
+                        proposal_hash: proposal_digest,
+                        model_id: seam_s7_model_id,
+                        message_hash: intent_digest,
+                        signer_key: seam_s7_signer_key,
+                        commit_certificate_digest: commit_cert_digest,
+                        expires_at: seam_s7_expires_at,
+                        prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
+                        envelope: seam_s7_envelope.clone(),
+                        tx_hash: tx_hash.clone(),
+                    };
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_published(published) {
+                        let err = FederationError::SeamS7PublicationFailed {
+                            reason: format!(
+                                "falha ao persistir AuthorityToken no WAL Seam S7: {wal_err}"
+                            ),
+                        };
+                        self.record_block(
+                            store,
+                            &correlation_id,
+                            intent_digest,
+                            policy.policy_digest,
+                            "seam_s7_publish",
+                            err.error_code(),
+                            &err.to_string(),
+                        )
+                        .await;
+                        return Err(err);
                     }
                     let _ = self
                         .emit_correlated_audit(
