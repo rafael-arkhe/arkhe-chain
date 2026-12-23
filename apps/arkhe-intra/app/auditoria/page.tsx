@@ -1020,6 +1020,7 @@ function AuditTrail() {
                           type="button"
                           className="button secondary"
                           aria-expanded={manualSignJobId === job.id}
+                          aria-controls={manualSignJobId === job.id ? `auditoria-sign-box-${job.id}` : undefined}
                           onClick={() => {
                             setExportError('');
                             setExportNotice('');
@@ -1055,7 +1056,7 @@ function AuditTrail() {
                     !job.expired &&
                     job.downloadable &&
                     job.signStatement ? (
-                      <div className="auditoria-sign-box">
+                      <div id={`auditoria-sign-box-${job.id}`} className="auditoria-sign-box">
                         <label className="auditoria-pem-field">
                           <span>Chave privada Ed25519 (.pem) — assinada localmente no navegador</span>
                           <input

@@ -1144,6 +1144,7 @@ function EquipeContent() {
                                 className="equipe-member-trigger"
                                 aria-haspopup="dialog"
                                 aria-expanded={isSelected}
+                                aria-controls={isSelected ? 'equipe-member-dialog' : undefined}
                                 onClick={event => {
                                   lastMemberTriggerRef.current = event.currentTarget;
                                   const memberRecoveryCount =

@@ -494,6 +494,79 @@ test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.
   }
 });
 
+test('Simple disclosures use native <details>/<summary> and stateful/modal controls bind aria-controls to matching ids (WCAG 2.2 SC 4.1.2 / 1.3.1)', () => {
+  // 1. arkhe-enterprise EvidenceDialog technical JSON disclosure uses native <details>/<summary>
+  const enterpriseDashboard = stripComments(
+    readFileSync(join(repoRoot, 'apps/arkhe-enterprise/components/enterprise-dashboard.tsx'), 'utf8'),
+  );
+  assert.equal(
+    /useState\s*\(\s*false\s*\)/.test(enterpriseDashboard) && /\bsetTechnical\b/.test(enterpriseDashboard),
+    false,
+    'enterprise-dashboard.tsx must remove manual technical toggle state in favor of native <details>/<summary>',
+  );
+  assert.equal(
+    enterpriseDashboard.includes('aria-expanded={technical}'),
+    false,
+    'enterprise-dashboard.tsx must not use manual aria-expanded={technical} on simple JSON disclosure',
+  );
+  assert.match(
+    enterpriseDashboard,
+    /<details\b[^>]*>[\s\S]*?<summary\b[^>]*className="ent-text-link"[^>]*>[\s\S]*?<\/summary>[\s\S]*?<pre\s+aria-label="Resultado da verificação">/,
+    'enterprise-dashboard.tsx must wrap technical JSON <pre> in native <details>/<summary className="ent-text-link">',
+  );
+
+  // 2. preflight C2paTabComponent assertions accordion uses native <details>/<summary> with preserved data-testid
+  const c2paTab = stripComments(
+    readFileSync(join(repoRoot, 'apps/preflight/src/app/components/c2pa-tab.component.ts'), 'utf8'),
+  );
+  assert.equal(
+    /\bassertionsExpanded[AB]\b/.test(c2paTab),
+    false,
+    'c2pa-tab.component.ts must remove manual assertionsExpandedA/B signals',
+  );
+  assert.equal(
+    c2paTab.includes('toggleAssertions('),
+    false,
+    'c2pa-tab.component.ts must remove manual toggleAssertions() handler',
+  );
+  assert.equal(
+    c2paTab.includes('[attr.aria-expanded]="card.assertionsExpanded"'),
+    false,
+    'c2pa-tab.component.ts must not use manual aria-expanded on assertions disclosure',
+  );
+  assert.match(
+    c2paTab,
+    /<details\b[^>]*>[\s\S]*?<summary\b[^>]*\[attr\.data-testid\]="'c2pa-assertions-toggle-' \+ card\.target"[^>]*>[\s\S]*?<\/summary>[\s\S]*?\[attr\.data-testid\]="'c2pa-assertions-list-' \+ card\.target"/,
+    'c2pa-tab.component.ts must render assertions disclosure with native <details>/<summary> preserving data-testid hooks',
+  );
+
+  // 3. arkhe-intra auditoria Ed25519 manual sign toggle binds aria-controls -> .auditoria-sign-box id
+  const auditoriaPage = stripComments(readFileSync(join(root, 'app/auditoria/page.tsx'), 'utf8'));
+  assert.match(
+    auditoriaPage,
+    /<button\b[^>]*aria-expanded=\{manualSignJobId === job\.id\}[^>]*aria-controls=\{manualSignJobId === job\.id \? `auditoria-sign-box-\$\{job\.id\}` : undefined\}/,
+    'auditoria/page.tsx sign toggle button must bind aria-controls to auditoria-sign-box-${job.id} when expanded',
+  );
+  assert.match(
+    auditoriaPage,
+    /<div\s+id=\{`auditoria-sign-box-\$\{job\.id\}`\}\s+className="auditoria-sign-box">/,
+    'auditoria/page.tsx .auditoria-sign-box must expose matching id={`auditoria-sign-box-${job.id}`}',
+  );
+
+  // 4. arkhe-intra equipe member row trigger binds aria-controls -> equipe-member-dialog
+  const equipePage = stripComments(readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8'));
+  assert.match(
+    equipePage,
+    /<button\b[^>]*className="equipe-member-trigger"[^>]*aria-haspopup="dialog"[^>]*aria-expanded=\{isSelected\}[^>]*aria-controls=\{isSelected \? 'equipe-member-dialog' : undefined\}/,
+    'equipe/page.tsx .equipe-member-trigger must bind aria-controls to equipe-member-dialog when selected',
+  );
+  assert.match(
+    equipePage,
+    /<SlideOverDialog[\s\S]*?id="equipe-member-dialog"/,
+    'equipe/page.tsx SlideOverDialog must expose id="equipe-member-dialog"',
+  );
+});
+
 function collectSourceFiles(dir, extensions) {
   const results = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
