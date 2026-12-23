@@ -302,6 +302,17 @@ class QueueUnavailableError(ServingGatewayError):
         super().__init__(error_code=error_code, detail=detail, http_status=503)
 
 
+class IdempotencyConflictError(ServingGatewayError):
+    """Erro 409 levantado quando a mesma chave de idempotência é reutilizada com payload divergente."""
+
+    def __init__(
+        self,
+        error_code: str = "idempotency_conflict",
+        detail: str = "Chave de idempotência já utilizada para este tenant com payload divergente.",
+    ) -> None:
+        super().__init__(error_code=error_code, detail=detail, http_status=409)
+
+
 class ExecutionState(str, Enum):
     """Estado de execução H5 <-> FS para prevenção de replay e consumo único de R0."""
 
