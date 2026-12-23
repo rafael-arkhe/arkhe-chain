@@ -96,6 +96,7 @@ REASON_BASE_MODEL_DIGEST_MISMATCH = "base_model_digest_mismatch"
 REASON_F1_DATASET_DIGEST_MISMATCH = "f1_dataset_digest_mismatch"
 REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH = "adapter_weights_sha256_mismatch"
 REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED = "finetuning_eval_contamination_detected"
+REASON_AIBOM_BYPASS_FORBIDDEN = "aibom_bypass_forbidden"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
@@ -1351,7 +1352,12 @@ class PretrainingModelRegistry:
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
-        """Promove adaptador SFT/QLoRA/DPO fail-closed vinculado a um modelo base pinado."""
+        """Promove adaptador SFT/QLoRA/DPO fail-closed vinculado a um modelo base pinado.
+
+        Contrato (`INV-ARKHE-09`, `A1/GOV3/GOV4`): `require_aibom=False` é proibido
+        (falha fechada com `reason="aibom_bypass_forbidden"`) e a validação offline
+        de `AibomDocument` (`H5 -> V2`) é incondicional.
+        """
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise ModelRegistryLifecycleError(
                 "actor_id obrigatório para promoção de adaptador no ModelRegistry.",
@@ -1663,6 +1669,7 @@ __all__ = [
     "QAT_SCHEME_LABEL",
     "QAT_WEIGHT_BITS",
     "REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH",
+    "REASON_AIBOM_BYPASS_FORBIDDEN",
     "REASON_BASE_MODEL_DIGEST_MISMATCH",
     "REASON_F1_DATASET_DIGEST_MISMATCH",
     "REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED",

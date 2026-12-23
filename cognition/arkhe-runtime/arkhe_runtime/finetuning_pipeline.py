@@ -81,6 +81,9 @@ FINETUNING_PROMOTION_INVARIANT = MODEL_ARTIFACT_INVARIANT
 
 DEFAULT_MIN_OOD_F6_SCORE: float = 0.70
 ALLOWED_RAY_BACKENDS: frozenset[str] = frozenset({"ray", "local"})
+REASON_MISSING_TOKENIZER_DIGEST = "missing_tokenizer_digest"
+REASON_MISSING_EVAL_CONTAMINATION_RATE = "missing_eval_contamination_rate_pct"
+REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED = "finetuning_eval_contamination_detected"
 
 
 class FineTuningPipelineError(ValueError):
@@ -244,7 +247,11 @@ def _normalize_metrics_map(metrics: Mapping[str, Any]) -> dict[str, float]:
 
 @dataclass(frozen=True)
 class FineTuningJobSpec:
-    """Especificação imutável e determinística de um job distribuído de Fine-Tuning (`SFT/QLoRA/DPO`)."""
+    """Especificação imutável e determinística de um job distribuído de Fine-Tuning (`SFT/QLoRA/DPO`).
+
+    Contrato (`INV-ARKHE-09`): `tokenizer_digest` é obrigatório e validado contra o
+    `base_manifest` em modo fail-closed (`reason="missing_tokenizer_digest"` se ausente).
+    """
 
     job_id: str
     method: FineTuningMethod | str
@@ -340,7 +347,11 @@ class FineTuningJobSpec:
 
 @dataclass(frozen=True)
 class OodF6EvaluationEvidence:
-    """Evidência independente de avaliação OOD F6 exigida antes da emissão do bundle de promoção."""
+    """Evidência independente de avaliação OOD F6 exigida antes da emissão do bundle de promoção.
+
+    Contrato (`INV-ARKHE-09`): exige `eval_contamination_rate_pct` medido explicitamente
+    nas suítes F2/F6 (`0.0` para elegibilidade; valores `> 0.0` ou ausentes falham fechado).
+    """
 
     f2_independent_eval_digest: str
     f6_assurance_verdict: AssuranceGateStatus
@@ -349,6 +360,7 @@ class OodF6EvaluationEvidence:
     retention_score: float
     ece: float
     external_replication_count: int = 1
+    eval_contamination_rate_pct: float | None = None
     global_agi_validated: bool = False
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -650,7 +662,12 @@ class FineTuningPipelineAdapter(Protocol):
         signer_id: str,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
-        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6."""
+        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
+
+        Contrato (`INV-ARKHE-09`): exige `spec.tokenizer_digest` explícito e idêntico ao
+        `base_manifest`, além de taxa de contaminação F2/F6 (`eval_contamination_rate_pct`)
+        medida e igual a `0.0` em `ood_evidence`.
+        """
         ...
 
 
@@ -808,7 +825,11 @@ class RayFineTuningPipeline:
         signer_id: str,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
-        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6."""
+        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
+
+        Contrato (`INV-ARKHE-09`): exige `spec.tokenizer_digest` explícito e taxa de
+        contaminação F2/F6 (`eval_contamination_rate_pct`) medida e igual a `0.0` em `ood_evidence`.
+        """
         if not isinstance(spec, FineTuningJobSpec):
             raise FineTuningPipelineError(
                 "run exige instância válida de FineTuningJobSpec.",
@@ -1785,6 +1806,9 @@ __all__ = [
     "FINETUNING_PROMOTION_BUNDLE_SCHEMA_VERSION",
     "FINETUNING_PROMOTION_INVARIANT",
     "FINETUNING_PROMOTION_SIGNATURE_DOMAIN",
+    "REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED",
+    "REASON_MISSING_EVAL_CONTAMINATION_RATE",
+    "REASON_MISSING_TOKENIZER_DIGEST",
     "FineTuningConfig",
     "FineTuningExecutionResult",
     "FineTuningJobSpec",
