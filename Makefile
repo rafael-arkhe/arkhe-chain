@@ -86,11 +86,13 @@ check-contracts:
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
 	npm run test:load:budgets
+	PYTHONPATH=cognition/arkhe-runtime:python/arkhe-attestation/src python3 -m arkhe_runtime.patchwork_audit --check
 
 fmt:
 	cargo fmt --all --check
 
 cognition-conformance:
+	PYTHONPATH=cognition/arkhe-runtime:python/arkhe-attestation/src python3 -m arkhe_runtime.patchwork_audit --check
 	python3 scripts/cognition_conformance.py
 
 verify-kernel:

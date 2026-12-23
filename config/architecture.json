@@ -832,6 +832,10 @@
     {
       "path": "work/arkhe-chain-devnet",
       "reason": "Pacote isolado de devnet com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
+    },
+    {
+      "path": "contracts/cosmwasm",
+      "reason": "Workspace Cargo dedicado para os 7 contratos CosmWasm (Juno) isolado do workspace raiz devido à dependência transitiva crypto-bigint 0.5.5 (RUSTSEC-2026-0387)."
     }
   ],
   "boundary_waivers": []

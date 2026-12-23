@@ -14,6 +14,7 @@
     "test": "ng test",
     "lint": "ng lint",
     "serve:ssr:app": "node dist/app/server/server.mjs",
+    "pretest:api": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/preflight-ui",
     "test:api": "node --experimental-strip-types --test tests/*.test.ts",
     "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source none"
   },
