@@ -57,11 +57,16 @@ pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
 };
 pub use saas_governance::{
-    resolve_effective_entitlements, validate_pricing_boot_config, CacPaybackInput,
-    CacPaybackReport, CohortPricingPolicy, ContributionMarginInput, EffectiveEntitlements,
-    ExpiringGrant, LtvCacInput, LtvCacReport, LtvMethod, MetricDefinitionVersion, MrrArrReport,
-    OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain, RetentionCohortInput, RetentionReport,
-    SaasGovernanceError, SaasMetricsRegistry, SAAS_GOVERNANCE_SCHEMA,
+    resolve_effective_entitlements, revenue_gate_descriptor, validate_discovery_icp,
+    validate_gtm_motion, validate_instrumentation_evolution, validate_mvp_kill_criteria,
+    validate_pricing_boot_config, validate_versioned_instrumentation, CacPaybackInput,
+    CacPaybackReport, CohortPricingPolicy, ContributionMarginInput, DiscoveryIcpSpec,
+    EffectiveEntitlements, ExpiringGrant, GtmMotionKind, GtmMotionSpec,
+    InstrumentationEvolutionSpec, LtvCacInput, LtvCacReport, LtvMethod, MetricDefinitionVersion,
+    MrrArrReport, MvpKillCriteriaSpec, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
+    RetentionCohortInput, RetentionReport, RevenueGateDescriptor, RevenueGateId,
+    SaasGovernanceError, SaasMetricsRegistry, VersionedInstrumentationSpec, REVENUE_GATE_CATALOG,
+    SAAS_GOVERNANCE_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";

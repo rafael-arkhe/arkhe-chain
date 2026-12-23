@@ -1,11 +1,15 @@
 """Contratos e portões fail-closed de Growth, Descoberta e CRO (F1, F4, F7, F8).
 
-Ancora os invariantes `M-S1`–`M-S4`, `M-S15`–`M-S18` e `M-S26`–`M-S28`:
+Ancora o catálogo canônico `RevenueGateId` (`S-G1`–`S-G15`) e os invariantes
+`M-S1`–`M-S10`, `M-S15`–`M-S18` e `M-S26`–`M-S28`:
+- `M-S1`–`M-S4`, `M-S18` (F1): portão ICP/PMF/PLG-SLG que bloqueia declaração de PMF
+  quando churn mensal >= 0,5%/mês (ou anual >= 6%/ano) e exige movimento GTM (`PLG` ou `SLG`);
+- `M-S5`, `M-S6` (F1): critério objetivo de kill/pivot de MVP e qualificação primária de ICP;
+- `M-S7`, `M-S8` (F7): declaração explícita de movimento GTM (`PLG`/`SLG`) e critérios de escala;
+- `M-S9`, `M-S10` (F8): instrumentação versionada com schema imutável e bloqueio de drift;
 - `M-S15` (F4): CAPI deduplicado por `event_id` determinístico + janela browser/server;
 - `M-S16`, `M-S17` (F7): experimento A/B com `z_alpha` ($z_{\\alpha/2}$), `z_beta` ($z_\\beta$)
   e tamanho amostral `fixed_horizon_n` pré-exigido, bloqueando peeking/parada antecipada;
-- `M-S1`–`M-S4`, `M-S18` (F1): portão ICP/PMF/PLG-SLG que bloqueia declaração de PMF
-  quando churn mensal >= 0,5%/mês (ou anual >= 6%/ano) e exige movimento GTM (`PLG` ou `SLG`);
 - `M-S26`–`M-S28` (F8): sanitização de PII em UTMs, URLs e metadados de atribuição.
 """
 
@@ -1144,6 +1148,281 @@ class PmfDiscoveryGate:
         )
 
 
+class RevenueGateId(str, Enum):
+    """Identificador canônico do catálogo de portões de receita SaaS (`S-G1`–`S-G15`)."""
+
+    SG1 = "S-G1"
+    SG2 = "S-G2"
+    SG3 = "S-G3"
+    SG4 = "S-G4"
+    SG5 = "S-G5"
+    SG6 = "S-G6"
+    SG7 = "S-G7"
+    SG8 = "S-G8"
+    SG9 = "S-G9"
+    SG10 = "S-G10"
+    SG11 = "S-G11"
+    SG12 = "S-G12"
+    SG13 = "S-G13"
+    SG14 = "S-G14"
+    SG15 = "S-G15"
+
+
+@dataclass(frozen=True)
+class RevenueGateDescriptor:
+    """Metadados canônicos de rastreabilidade de um portão `S-G1`–`S-G15`."""
+
+    gate_id: RevenueGateId
+    phase: str
+    title: str
+    invariants: tuple[str, ...]
+    canonical_module: str
+    consumer_test: str
+
+
+REVENUE_GATE_CATALOG: Mapping[RevenueGateId, RevenueGateDescriptor] = MappingProxyType(
+    {
+        RevenueGateId.SG1: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG1,
+            phase="F1",
+            title="Declaração de ICP e dor verificável",
+            invariants=("M-S1", "M-S2", "M-S6"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_pmf_gate_blocks_churn_above_05_pct_monthly",
+        ),
+        RevenueGateId.SG2: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG2,
+            phase="F1",
+            title="Critério objetivo de kill/pivot de MVP",
+            invariants=("M-S5",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_revenue_gates_sg1_sg15_and_ms5_ms10_fail_closed",
+        ),
+        RevenueGateId.SG3: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG3,
+            phase="F1",
+            title="Retenção e teto de churn para declaração de PMF",
+            invariants=("M-S3", "M-S4"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_pmf_gate_blocks_churn_above_05_pct_monthly",
+        ),
+        RevenueGateId.SG4: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG4,
+            phase="F2",
+            title="Registro versionado e imutável de definições de métricas SaaS",
+            invariants=("M-S11",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG5: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG5,
+            phase="F3",
+            title="Margem de contribuição líquida (PSP, impostos e inferência IA)",
+            invariants=("M-S12",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG6: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG6,
+            phase="F3",
+            title="Retenção GRR/NRR calculada em margem de contribuição",
+            invariants=("M-S13",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG7: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG7,
+            phase="F3",
+            title="LTV/CAC e CAC payback sem fórmula ingênua 1/churn",
+            invariants=("M-S14",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG8: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG8,
+            phase="F4",
+            title="Deduplicação CAPI por event_id determinístico browser/server",
+            invariants=("M-S15",),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_capi_dedup_by_deterministic_event_id",
+        ),
+        RevenueGateId.SG9: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG9,
+            phase="F5",
+            title="Grandfathering contínuo por coorte sem predicado de data",
+            invariants=("M-S19",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_grandfathering_continuous_cohort_vs_expiring_grant",
+        ),
+        RevenueGateId.SG10: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG10,
+            phase="F5",
+            title="Exceções pontuais via ExpiringGrant com expiração obrigatória",
+            invariants=("M-S20",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_grandfathering_continuous_cohort_vs_expiring_grant",
+        ),
+        RevenueGateId.SG11: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG11,
+            phase="F6",
+            title="Validação fail-closed de flags de pricing e grandfathering no boot",
+            invariants=("M-S21",),
+            canonical_module="packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+            consumer_test="packaging/core/crates/arkhe-provenance-mcp/tests/billing_gateway_routes.rs::test_boot_rejects_expired_pricing_flag_and_redundant_grandfathering",
+        ),
+        RevenueGateId.SG12: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG12,
+            phase="F7",
+            title="Movimento GTM PLG/SLG declarado e critérios de escala",
+            invariants=("M-S7", "M-S8", "M-S18"),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_revenue_gates_sg1_sg15_and_ms5_ms10_fail_closed",
+        ),
+        RevenueGateId.SG13: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG13,
+            phase="F7",
+            title="Experimento A/B com z_beta e Fixed Horizon anti-peeking",
+            invariants=("M-S16", "M-S17"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_ab_test_requires_z_beta_sample_size_and_rejects_peeking",
+        ),
+        RevenueGateId.SG14: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG14,
+            phase="F8",
+            title="Instrumentação versionada e bloqueio de drift de schema",
+            invariants=("M-S9", "M-S10"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_growth_gates_canonical_single_source",
+        ),
+        RevenueGateId.SG15: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG15,
+            phase="F8",
+            title="Sanitização fail-closed de PII em UTMs e atribuição",
+            invariants=("M-S26", "M-S27", "M-S28"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_utm_attribution_strips_pii",
+        ),
+    }
+)
+
+
+def get_revenue_gate_descriptor(gate_id: RevenueGateId) -> RevenueGateDescriptor:
+    """Retorna o descritor canônico de um portão `S-G1`–`S-G15`."""
+    if not isinstance(gate_id, RevenueGateId):
+        raise GrowthCroGateError(
+            f"gate_id inválido: esperado RevenueGateId, recebido {gate_id!r}.",
+            reason="invalid_revenue_gate_id",
+            invariant="S-G0",
+        )
+    return REVENUE_GATE_CATALOG[gate_id]
+
+
+@dataclass(frozen=True)
+class MvpKillCriteriaSpec:
+    """Contrato de critério objetivo de kill/pivot de MVP (`M-S5`, F1)."""
+
+    experiment_id: str
+    hypothesis: str
+    kill_metric_name: str
+    kill_threshold_bps: int
+    observed_metric_bps: int
+    evaluation_window_days: int
+    elapsed_days: int
+    kill_or_pivot_executed: bool = False
+
+
+@dataclass(frozen=True)
+class DiscoveryIcpSpec:
+    """Contrato de qualificação de ICP e evidência primária de descoberta (`M-S6`, F1)."""
+
+    icp_segment_id: str
+    problem_statement: str
+    primary_interviews_count: int
+    willingness_to_pay_evidence_count: int
+    min_primary_interviews: int = 5
+    min_willingness_to_pay_evidence: int = 3
+
+
+@dataclass(frozen=True)
+class GtmMotionDeclaration:
+    """Contrato de declaração explícita e escala PLG/SLG (`M-S7`, `M-S8`, F7)."""
+
+    motion: GtmMotion | None
+    self_serve_activation_enabled: bool
+    sales_playbook_ref: str | None
+    target_acv_minor: int
+    observed_cohort_size: int
+    observed_activation_rate_bps: int
+    min_cohort_size: int = 20
+    min_activation_rate_bps: int = 2_000
+
+
+@dataclass(frozen=True)
+class VersionedInstrumentationSpec:
+    """Contrato de instrumentação versionada com schema imutável (`M-S9`, F8)."""
+
+    event_name: str
+    schema_version: str
+    owner: str
+    required_fields: frozenset[str]
+    pii_scrubbed: bool = True
+
+
+def validate_mvp_kill_criteria(spec: MvpKillCriteriaSpec) -> None:
+    """Valida fail-closed o contrato `M-S5` (critério de kill/pivot de MVP)."""
+    del spec
+    raise GrowthCroGateError(
+        "validador M-S5 ainda não implementado (contrato de interface).",
+        reason="not_implemented_ms5",
+        invariant="M-S5",
+    )
+
+
+def validate_discovery_icp(spec: DiscoveryIcpSpec) -> None:
+    """Valida fail-closed o contrato `M-S6` (ICP e evidência primária de descoberta)."""
+    del spec
+    raise GrowthCroGateError(
+        "validador M-S6 ainda não implementado (contrato de interface).",
+        reason="not_implemented_ms6",
+        invariant="M-S6",
+    )
+
+
+def validate_gtm_motion_declaration(spec: GtmMotionDeclaration) -> None:
+    """Valida fail-closed os contratos `M-S7` e `M-S8` (PLG/SLG declarado e escala)."""
+    del spec
+    raise GrowthCroGateError(
+        "validador M-S7/M-S8 ainda não implementado (contrato de interface).",
+        reason="not_implemented_ms7_ms8",
+        invariant="M-S7",
+    )
+
+
+def validate_versioned_instrumentation(spec: VersionedInstrumentationSpec) -> None:
+    """Valida fail-closed o contrato `M-S9` (instrumentação versionada)."""
+    del spec
+    raise GrowthCroGateError(
+        "validador M-S9 ainda não implementado (contrato de interface).",
+        reason="not_implemented_ms9",
+        invariant="M-S9",
+    )
+
+
+def validate_instrumentation_evolution(
+    previous: VersionedInstrumentationSpec,
+    next_spec: VersionedInstrumentationSpec,
+    *,
+    breaking_change_approved: bool = False,
+) -> None:
+    """Valida fail-closed o contrato `M-S10` (evolução de schema sem drift silencioso)."""
+    del previous, next_spec, breaking_change_approved
+    raise GrowthCroGateError(
+        "validador M-S10 ainda não implementado (contrato de interface).",
+        reason="not_implemented_ms10",
+        invariant="M-S10",
+    )
+
+
 __all__ = [
     "CANONICAL_UTM_ALLOWED_KEYS",
     "CAPI_EVENT_ID_DOMAIN",
@@ -1152,6 +1431,7 @@ __all__ = [
     "GROWTH_CRO_GATES_SCHEMA_VERSION",
     "MAX_PMF_ANNUAL_CHURN_RATE",
     "MAX_PMF_MONTHLY_CHURN_RATE",
+    "REVENUE_GATE_CATALOG",
     "AbExperimentGate",
     "AbExperimentObservation",
     "AbExperimentSpec",
@@ -1162,13 +1442,25 @@ __all__ = [
     "CapiDeduplicationGate",
     "CapiEventEnvelope",
     "CapiSourceChannel",
+    "DiscoveryIcpSpec",
     "GrowthCroGateError",
     "GtmMotion",
+    "GtmMotionDeclaration",
+    "MvpKillCriteriaSpec",
     "PmfDiscoveryGate",
     "PmfGateEvidence",
     "PmfGateStatus",
     "PmfGateVerdict",
+    "RevenueGateDescriptor",
+    "RevenueGateId",
     "UtmAttributionSanitizer",
     "UtmSanitizationResult",
+    "VersionedInstrumentationSpec",
     "compute_fixed_horizon_sample_size",
+    "get_revenue_gate_descriptor",
+    "validate_discovery_icp",
+    "validate_gtm_motion_declaration",
+    "validate_instrumentation_evolution",
+    "validate_mvp_kill_criteria",
+    "validate_versioned_instrumentation",
 ]
