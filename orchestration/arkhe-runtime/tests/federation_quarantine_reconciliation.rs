@@ -1068,3 +1068,262 @@ async fn test_wal_quarantine_ledger_async_wrappers_persist_concurrently_without_
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_peer_failure() {
+    use arkhe_federation_proto::{
+        apply_server_resilience, sign_quarantine_ack, FederationQuarantineService,
+        FederationQuarantineServiceServer, NetworkQuarantineOrder, QuarantineAck,
+        DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION, DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+        DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status};
+
+    // 1. Verifica contrato canônico MtlsServerResilienceConfig aplicado em spawn_quarantine_grpc_server.
+    let resilience = FederationCoordinator::quarantine_server_resilience_config();
+    assert_eq!(
+        resilience.concurrency_limit_per_connection,
+        DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION
+    );
+    assert_eq!(
+        resilience.http2_keepalive_interval,
+        DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL
+    );
+    assert_eq!(
+        resilience.http2_keepalive_timeout,
+        DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT
+    );
+
+    struct FlakyQuarantinePeer {
+        peer_key: SigningKey,
+        remaining_unavailable: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl FederationQuarantineService for FlakyQuarantinePeer {
+        async fn report_coherence(
+            &self,
+            _request: Request<CoherenceReport>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            Err(Status::unimplemented("peer test stub"))
+        }
+
+        async fn propagate_quarantine(
+            &self,
+            request: Request<NetworkQuarantineOrder>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            loop {
+                let current = self.remaining_unavailable.load(Ordering::SeqCst);
+                if current == 0 {
+                    break;
+                }
+                if self
+                    .remaining_unavailable
+                    .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return Err(Status::unavailable("transient peer overload"));
+                }
+            }
+            let order = request.into_inner();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let mut ack = QuarantineAck {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: "hub-flaky".into(),
+                region_id: "eu-central-1".into(),
+                order_id: order.order_id,
+                quarantine_active: true,
+                acked_at_unix: now,
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
+            };
+            sign_quarantine_ack(&mut ack, &self.peer_key);
+            Ok(Response::new(ack))
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-pool-retry-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let pki = TestPki::new();
+    let mtls = pki.issue("runtime.arkhe.local");
+    let gateway_key = SigningKey::from_bytes(&[71u8; 32]);
+    let cognition_key = SigningKey::from_bytes(&[72u8; 32]);
+    let verifier_key = SigningKey::from_bytes(&[73u8; 32]);
+    let rt_key_a = SigningKey::from_bytes(&[74u8; 32]);
+    let flaky_peer_key = SigningKey::from_bytes(&[75u8; 32]);
+
+    // 2. Sobe peer mTLS efêmero com 1 falha transitória `Status::unavailable` seguida de sucesso.
+    let remaining_unavailable = Arc::new(AtomicUsize::new(1));
+    let peer_calls = Arc::new(AtomicUsize::new(0));
+    let peer_svc = FlakyQuarantinePeer {
+        peer_key: flaky_peer_key.clone(),
+        remaining_unavailable: Arc::clone(&remaining_unavailable),
+        calls: Arc::clone(&peer_calls),
+    };
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let (peer_shutdown_tx, mut peer_shutdown_rx) = tokio::sync::watch::channel(false);
+    let peer_builder = tonic::transport::Server::builder()
+        .tls_config(mtls.server_tls_config())
+        .unwrap();
+    let mut peer_builder = apply_server_resilience(peer_builder, &resilience).unwrap();
+    let peer_handle = tokio::spawn(async move {
+        let shutdown_fut = async move {
+            while !*peer_shutdown_rx.borrow() {
+                if peer_shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        let _ = peer_builder
+            .add_service(FederationQuarantineServiceServer::new(peer_svc))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(peer_listener), shutdown_fut)
+            .await;
+    });
+
+    // 3. Sobe coordenador `hub-a` com `spawn_quarantine_grpc_server` (aplicando MtlsServerResilienceConfig).
+    let audit_path_a = tmp_dir.join("hub_a_pool_retry_audit.ndjson");
+    let cfg_a = FederationConfig {
+        instance_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs: vec![build_peer_endpoint(
+            "hub-flaky",
+            "eu-central-1",
+            peer_addr,
+            &flaky_peer_key,
+            &verifier_key,
+            &cognition_key,
+        )],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), rt_key_a.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key_a.clone(),
+        mtls: mtls.clone(),
+        tenant_id: "tenant-l10-pool-retry".into(),
+        rpc_timeout: Duration::from_secs(2),
+        quarantine_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+        quarantine_allowed_peers: vec!["runtime.arkhe.local".into()],
+        correlated_audit_path: Some(audit_path_a.clone()),
+        emergent_policy_budget: EmergentPolicyBudget::default(),
+        seam_s7: None,
+        fleet_ood_reporter: None,
+    };
+    let coord_a = FederationCoordinator::try_new_production(cfg_a, None)
+        .expect("hub-a deve inicializar em modo produção");
+    let (shutdown_a_tx, shutdown_a_rx) = tokio::sync::watch::channel(false);
+    let (hub_a_addr, hub_a_handle) = coord_a
+        .spawn_quarantine_grpc_server(shutdown_a_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(coord_a.client_registry().handshake_count(), 0);
+
+    let channel_to_a = Endpoint::from_shared(format!("https://{hub_a_addr}"))
+        .unwrap()
+        .tls_config(mtls.client_tls_config("runtime.arkhe.local"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client_to_a = FederationQuarantineServiceClient::new(channel_to_a);
+
+    let make_report = |reason: &str| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut report = CoherenceReport {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-a".into(),
+            region_id: "us-east-1".into(),
+            instance_id: "inst-pool-retry".into(),
+            coherence_score_e6: 120_000,
+            threshold_e6: 750_000,
+            circuit_breaker_tripped: true,
+            reported_at_unix: now,
+            reason: reason.into(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: None,
+            ood_hold_state: OodHoldState::OodHold as i32,
+        };
+        sign_coherence_report(&mut report, &gateway_key);
+        report
+    };
+
+    // 4. Primeiro ciclo de fan-out: falha transitória na tentativa 0 + sucesso no retry 1,
+    // convergindo para `Commit` no primeiro ciclo com apenas 1 handshake mTLS em `client_registry`.
+    let ack1 = client_to_a
+        .report_coherence(make_report("transient_retry_cycle_1"))
+        .await
+        .expect("primeiro ciclo deve convergir após retry transitório")
+        .into_inner();
+    assert!(ack1.quarantine_active);
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(coord_a.client_registry().handshake_count(), 1);
+    assert_eq!(coord_a.client_registry().cached_channel_count(), 1);
+
+    let ledger_store =
+        WalQuarantineLedgerStore::open(derive_quarantine_ledger_path(&audit_path_a)).unwrap();
+    let entry1 = ledger_store
+        .get(&ack1.order_id)
+        .unwrap()
+        .expect("ordem 1 deve estar persistida no ledger");
+    assert_eq!(entry1.state, EffectLedgerState::Commit);
+    assert!(entry1.pending_peer_hub_ids.is_empty());
+    assert_eq!(entry1.acked_peer_hub_ids, vec!["hub-flaky".to_string()]);
+
+    // Saúde EWMA deve registrar a falha transitória seguida de recuperação limpa.
+    let snapshots = coord_a.hub_health_snapshots();
+    let flaky_health = snapshots
+        .iter()
+        .find(|s| s.hub_id == "hub-flaky")
+        .expect("hub-flaky deve constar no EwmaHubHealthTracker");
+    assert_eq!(flaky_health.total_failures, 1);
+    assert_eq!(flaky_health.total_successes, 1);
+    assert_eq!(flaky_health.consecutive_failures, 0);
+    assert!(!flaky_health.circuit_open);
+
+    // 5. Segundo ciclo de fan-out: reutiliza o canal mTLS persistente sem novo handshake.
+    let ack2 = client_to_a
+        .report_coherence(make_report("persistent_pool_reuse_cycle_2"))
+        .await
+        .expect("segundo ciclo deve reutilizar canal persistente")
+        .into_inner();
+    assert!(ack2.quarantine_active);
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        coord_a.client_registry().handshake_count(),
+        1,
+        "canal mTLS persistente deve ser reutilizado sem novo handshake"
+    );
+
+    let snapshots_after = coord_a.hub_health_snapshots();
+    let flaky_health_after = snapshots_after
+        .iter()
+        .find(|s| s.hub_id == "hub-flaky")
+        .unwrap();
+    assert_eq!(flaky_health_after.total_successes, 2);
+    assert_eq!(flaky_health_after.consecutive_failures, 0);
+
+    let _ = shutdown_a_tx.send(true);
+    let _ = peer_shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), hub_a_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), peer_handle).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
