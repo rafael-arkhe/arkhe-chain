@@ -1,10 +1,13 @@
+use arkhe_afir::ReplayPolicy;
 use arkhe_core::Digest32;
+use arkhe_inference_router::SemanticInferenceRouter;
 use arkhe_p2p_guard::{PeerAdmissionPolicy, StakeAdmissionConfig};
 use omninode_service::admission::{
     load_admission_snapshot_from_path, ReputationStakeAdmissionPolicy,
 };
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
+use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::OmniNodeServer;
 use omninode_service::storage::ChunkStorage;
 use omninode_service::Multiaddr;
@@ -266,11 +269,53 @@ async fn main() {
         ))
     };
 
+    let router_config_path = parse_optional_env_path("OMNINODE_ROUTER_CONFIG_PATH");
+    let router = if let Some(ref config_path) = router_config_path {
+        match OmniNodeRouterConfig::from_file(config_path) {
+            Ok(config) => {
+                let trusted_afir_keys_count = config.trusted_afir_keys().len();
+                let replay_policy = config.replay_policy().clone();
+                tracing::info!(
+                    service = "omninode",
+                    router_config_path = %config_path.display(),
+                    trusted_afir_keys_count,
+                    max_nonces_per_session = replay_policy.max_nonces_per_session,
+                    max_sessions = replay_policy.max_sessions,
+                    max_past_skew_secs = replay_policy.max_past_skew_secs,
+                    max_future_skew_secs = replay_policy.max_future_skew_secs,
+                    "Configuração do roteador de inferência carregada e validada com sucesso"
+                );
+                config.into_router()
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "omninode",
+                    router_config_path = %config_path.display(),
+                    error = %err,
+                    "Falha ao carregar configuração do roteador na inicialização (fail-closed)"
+                );
+                eprintln!(
+                    "Inicialização bloqueada (fail-closed): falha ao carregar configuração do roteador '{}': {err}",
+                    config_path.display()
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    } else {
+        tracing::warn!(
+            service = "omninode",
+            "OMNINODE_ROUTER_CONFIG_PATH não definido; roteador iniciado em modo fail-closed sem chaves AFiR confiáveis e com ReplayPolicy::default()"
+        );
+        SemanticInferenceRouter::new().with_replay_policy(ReplayPolicy::default())
+    };
+
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
-    let server = OmniNodeServer::new(
+    let server = OmniNodeServer::with_router(
         storage,
         listen_addr.clone(),
         identity,
+        router,
         admission_policy_trait,
     );
     let health = OmniNodeHealthMonitor::with_admission_snapshot_check(
