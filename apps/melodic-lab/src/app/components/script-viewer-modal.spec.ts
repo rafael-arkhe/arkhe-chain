@@ -28,6 +28,7 @@ const SAMPLE_PIPELINE_SCRIPT = [
 describe('ScriptViewerModal', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('disables function jump buttons while loading and ignores jump calls safely', async () => {
@@ -374,5 +375,135 @@ describe('ScriptViewerModal', () => {
     const alert = el.querySelector<HTMLElement>('[role="alert"]');
     expect(alert?.textContent).toContain('Não foi possível copiar o script');
     expect(document.activeElement).toBe(copyBtn);
+  });
+
+  it('cancels previous copy timer on consecutive clicks and on subsequent error', async () => {
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [
+        { provide: NativeDialogRef, useValue: { close: vi.fn() } },
+        { provide: ArkheLiveAnnouncerService, useValue: { announce: vi.fn(), clear: vi.fn() } },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+
+    await fixture.componentInstance.copyCode();
+    expect(fixture.componentInstance.copied()).toBe(true);
+
+    vi.advanceTimersByTime(1500);
+    const clearsBeforeSecondCopy = clearTimeoutSpy.mock.calls.length;
+    await fixture.componentInstance.copyCode();
+    expect(fixture.componentInstance.copied()).toBe(true);
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeSecondCopy);
+
+    vi.advanceTimersByTime(1000);
+    expect(fixture.componentInstance.copied()).toBe(true);
+
+    const clearsBeforeError = clearTimeoutSpy.mock.calls.length;
+    await fixture.componentInstance.copyCode();
+    expect(fixture.componentInstance.copied()).toBe(false);
+    expect(fixture.componentInstance.copyError()).toContain('Não foi possível copiar o script');
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeError);
+
+    vi.advanceTimersByTime(2000);
+    expect(fixture.componentInstance.copied()).toBe(false);
+  });
+
+  it('cancels pending copy timer on modal destroy before 2000ms', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [
+        { provide: NativeDialogRef, useValue: { close: vi.fn() } },
+        { provide: ArkheLiveAnnouncerService, useValue: { announce: vi.fn(), clear: vi.fn() } },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+
+    await fixture.componentInstance.copyCode();
+    expect(fixture.componentInstance.copied()).toBe(true);
+
+    vi.advanceTimersByTime(500);
+    const clearsBeforeDestroy = clearTimeoutSpy.mock.calls.length;
+    fixture.destroy();
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeDestroy);
+
+    vi.advanceTimersByTime(2000);
+    expect(fixture.componentInstance.copied()).toBe(true);
+  });
+
+  it('guards against missing navigator.clipboard.writeText without leaving active timers', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [
+        { provide: NativeDialogRef, useValue: { close: vi.fn() } },
+        { provide: ArkheLiveAnnouncerService, useValue: { announce: vi.fn(), clear: vi.fn() } },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+
+    setTimeoutSpy.mockClear();
+    await fixture.componentInstance.copyCode();
+    expect(fixture.componentInstance.copied()).toBe(false);
+    expect(fixture.componentInstance.copyError()).toContain('Não foi possível copiar o script');
+    expect(setTimeoutSpy.mock.calls.some(([, delay]) => delay === 2000)).toBe(false);
   });
 });

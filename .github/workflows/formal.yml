@@ -116,18 +116,18 @@ jobs:
           JAR="$HOME/.cache/arkhe-formal/tla2tools/tla2tools.jar"
           LOG="$PWD/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/sany-spec.log"
           : > "$LOG"
-          for spec in formal/spec/admit.tla formal/spec/decide.tla formal/spec/resume.tla formal/spec/ArkheSafetyLoop.tla; do
+          for spec in formal/spec/admit.tla formal/spec/decide.tla formal/spec/resume.tla formal/spec/ArkheSafetyLoop.tla formal/spec/Softspace2KvLifecycle.tla; do
             echo "=== SANY $spec ===" | tee -a "$LOG"
             java -cp "$JAR" tla2sany.SANY "$spec" 2>&1 | tee -a "$LOG"
           done
-      - name: Run TLC model checking on formal/spec/{admit,decide,resume,ArkheSafetyLoop}.tla
+      - name: Run TLC model checking on formal/spec/{admit,decide,resume,ArkheSafetyLoop,Softspace2KvLifecycle}.tla
         env:
           ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
         run: |
           set -euo pipefail
           mkdir -p "$ARKHE_EVIDENCE_DIR"
           JAR="$HOME/.cache/arkhe-formal/tla2tools/tla2tools.jar"
-          for spec in admit decide resume ArkheSafetyLoop; do
+          for spec in admit decide resume ArkheSafetyLoop Softspace2KvLifecycle; do
             LOG="$PWD/$ARKHE_EVIDENCE_DIR/tlc-${spec}.log"
             python3 scripts/record_gate.py "tlc-spec-${spec}" -- bash -euo pipefail -c "
               cd formal/spec

@@ -13,8 +13,8 @@ import { check, sleep } from 'k6';
  * - TARGET_SERVICE: arkhe-ask | arkhe-runtime | solana-swap-gateway | arkhe-intra | arkhe-custody | arkhe_serving_gateway (padrão: arkhe-ask)
  * - PROFILE: smoke | load | stress (padrão: smoke)
  * - BASE_URL: sobrescreve `default_base_url` do serviço selecionado
- * - AUTH_TOKEN: token Bearer obrigatório em perfis com `fail_on_missing_auth: true` (`load`/`stress`) ou com `REQUIRE_AUTH_ROUTES=1` para rotas `requires_auth: true` (opcional em `smoke`); também usado como fallback de `SESSION_COOKIE` em rotas `auth_mode: "session_cookie"`
- * - SESSION_COOKIE: valor do cookie `arkhe_session` para rotas com `auth_mode: "session_cookie"` (ex.: `arkhe-intra`)
+ * - AUTH_TOKEN: token Bearer obrigatório em perfis com `fail_on_missing_auth: true` (`load`/`stress`) ou com `REQUIRE_AUTH_ROUTES=1` para rotas `requires_auth: true` (opcional em `smoke`); também serve como fallback em rotas `auth_mode: "session_cookie"`
+ * - SESSION_COOKIE: valor do cookie `arkhe_session` para rotas `auth_mode: "session_cookie"` (ex.: `arkhe-intra`); quando ausente, faz fallback para `AUTH_TOKEN`
  * - REQUIRE_AUTH_ROUTES: defina `1` para exigir rotas autenticadas também em `smoke`
  */
 
@@ -53,11 +53,18 @@ const AUTH_TOKEN = (
 const SESSION_COOKIE = (__ENV.SESSION_COOKIE || '').trim();
 
 function resolveRouteCredential(route) {
-  if (route.auth_mode === 'session_cookie') {
+  if (route && route.auth_mode === 'session_cookie') {
     return SESSION_COOKIE || AUTH_TOKEN;
   }
   return AUTH_TOKEN;
 }
+
+function interpolateHeaderTemplate(value) {
+  const vu = typeof __VU !== 'undefined' ? String(__VU) : '1';
+  const iter = typeof __ITER !== 'undefined' ? String(__ITER) : '0';
+  return String(value).replace(/\$\{VU\}/g, vu).replace(/\$\{ITER\}/g, iter);
+}
+
 
 const REQUIRE_AUTH_ROUTES =
   String(__ENV.REQUIRE_AUTH_ROUTES || '').trim() === '1' ||
@@ -70,10 +77,12 @@ const missingAuthRoutes = routes.filter((route) => route.requires_auth && !resol
 
 if (missingAuthRoutes.length > 0 && REQUIRE_AUTH_ROUTES) {
   const missingNames = missingAuthRoutes.map((route) => route.name || route.path).join(', ');
+  const expectsSessionCookie = missingAuthRoutes.some((route) => route.auth_mode === 'session_cookie');
+  const credentialHint = expectsSessionCookie ? 'SESSION_COOKIE ou AUTH_TOKEN' : 'AUTH_TOKEN';
   throw new Error(
-    `FAIL_CLOSED: AUTH_TOKEN/SESSION_COOKIE ausente para rotas autenticadas obrigatórias de "${TARGET_SERVICE}" ` +
+    `FAIL_CLOSED: ${credentialHint} ausente para rotas autenticadas obrigatórias de "${TARGET_SERVICE}" ` +
       `no perfil "${PROFILE}" (${missingNames}); filtro silencioso bloqueado por fail_on_missing_auth. ` +
-      'Defina AUTH_TOKEN (ou SESSION_COOKIE para auth_mode=session_cookie) ou use PROFILE=smoke sem REQUIRE_AUTH_ROUTES=1.',
+      `Defina ${credentialHint} ou use PROFILE=smoke sem REQUIRE_AUTH_ROUTES=1.`,
   );
 }
 
@@ -110,18 +119,7 @@ export const options = {
   },
 };
 
-let fallbackIteration = 0;
-
-function interpolateHeaderTemplate(value, vuId, iterId) {
-  return String(value)
-    .replace(/\$\{VU\}/g, vuId)
-    .replace(/\$\{ITER\}/g, iterId);
-}
-
 export default function runSloIteration() {
-  const vuId = typeof __VU !== 'undefined' ? String(__VU) : '1';
-  const iterId = typeof __ITER !== 'undefined' ? String(__ITER) : String(fallbackIteration++);
-
   for (const route of activeRoutes) {
     const url = `${BASE_URL}${route.path}`;
     const headers = {
@@ -130,7 +128,7 @@ export default function runSloIteration() {
 
     if (route.headers && typeof route.headers === 'object') {
       for (const [headerName, headerValue] of Object.entries(route.headers)) {
-        headers[headerName] = interpolateHeaderTemplate(headerValue, vuId, iterId);
+        headers[headerName] = interpolateHeaderTemplate(headerValue);
       }
     }
 
@@ -139,16 +137,13 @@ export default function runSloIteration() {
       if (credential) {
         headers.Cookie = `arkhe_session=${credential}`;
       }
-      if (route.origin_header !== false) {
-        headers.Origin = BASE_URL;
-      }
-    } else {
-      if (route.origin_header === true) {
-        headers.Origin = BASE_URL;
-      }
-      if (AUTH_TOKEN) {
-        headers.Authorization = `Bearer ${AUTH_TOKEN}`;
-      }
+      headers.Origin = BASE_URL;
+    } else if (credential) {
+      headers.Authorization = `Bearer ${credential}`;
+    }
+
+    if (route.origin_header === true && !headers.Origin) {
+      headers.Origin = BASE_URL;
     }
 
     let payload = null;

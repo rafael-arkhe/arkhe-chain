@@ -2895,7 +2895,11 @@ pub mod broker;
 pub mod broker_sqlite;
 pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
+pub mod governed_checkpoint_store;
+#[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
+#[cfg(feature = "sqlite-activation")]
+pub mod governed_offline_verify;
 pub mod host_telemetry;
 #[cfg(feature = "sqlite-broker")]
 pub mod journal_sink;

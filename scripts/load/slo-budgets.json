@@ -182,7 +182,7 @@
           "path": "/v1/custody/commit",
           "requires_auth": true,
           "headers": {
-            "Idempotency-Key": "slo-probe-custody-${VU}-${ITER}"
+            "Idempotency-Key": "slo-custody-${VU}-${ITER}"
           },
           "body": {
             "query_digest_hex": "0101010101010101010101010101010101010101010101010101010101010101",
@@ -202,7 +202,7 @@
                 3, 3, 3, 3, 3, 3, 3, 3
               ],
               "leaf_count": 1,
-              "issued_at": 1700000000,
+              "issued_at": 1735689600,
               "key_id": "slo-probe-key-1",
               "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
             },
@@ -233,7 +233,7 @@
           "requires_auth": true,
           "body": {
             "tenant_id": "slo-probe",
-            "model": "arkhe-default",
+            "model": "arkhe-serving-slo-probe",
             "prompt": "Qual é o orçamento de latência p99 do ActionGate?",
             "max_tokens": 64
           },

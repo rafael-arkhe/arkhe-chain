@@ -12,8 +12,12 @@ use arkhe_platform::{
 };
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +32,9 @@ pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(60);
 
 /// Cap concurrent database operations to protect the 5-connection `PgPool`.
 pub const MAX_CONCURRENT_DB_OPS: usize = 2;
+
+/// Default maximum number of tenants discovered from PostgreSQL per quota alert evaluation pass.
+pub const DEFAULT_QUOTA_ALERT_DISCOVERY_LIMIT: i32 = 1000;
 
 static WORKER_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -620,29 +627,418 @@ pub struct QuotaAlertNotification {
     pub triggered_at: DateTime<Utc>,
 }
 
-/// Sink for quota threshold notifications (logging/webhook/email in production, mock in tests).
-pub trait AlertNotifier: Send + Sync {
-    fn notify(&self, notification: &QuotaAlertNotification);
+/// Error returned when delivering a quota alert notification fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertDeliveryError {
+    pub message: String,
+    pub retryable: bool,
 }
 
-/// Default notifier emitting structured audit log entries for quota alerts.
+impl AlertDeliveryError {
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    pub fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+}
+
+impl std::fmt::Display for AlertDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AlertDeliveryError {}
+
+/// Sink for quota threshold notifications (webhook/email relay in production, mock in tests).
+pub trait AlertNotifier: Send + Sync {
+    fn notify<'a>(
+        &'a self,
+        notification: &'a QuotaAlertNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AlertDeliveryError>> + Send + 'a>>;
+}
+
+/// Local-development and test notifier emitting structured audit log entries for quota alerts.
 #[derive(Debug, Default)]
 pub struct LoggingAlertNotifier;
 
 impl AlertNotifier for LoggingAlertNotifier {
-    fn notify(&self, notification: &QuotaAlertNotification) {
-        tracing::warn!(
-            idempotency_key = %notification.idempotency_key,
-            tenant_id = %notification.tenant_id,
-            cycle_key = %notification.cycle_key,
-            threshold_percent = notification.threshold_percent,
-            current_units = notification.current_units,
-            included_units = notification.included_units,
-            usage_percent = notification.usage_percent,
-            channel = %notification.channel,
-            destination = %notification.destination,
-            "quota alert threshold crossed"
-        );
+    fn notify<'a>(
+        &'a self,
+        notification: &'a QuotaAlertNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AlertDeliveryError>> + Send + 'a>> {
+        Box::pin(async move {
+            tracing::warn!(
+                idempotency_key = %notification.idempotency_key,
+                tenant_id = %notification.tenant_id,
+                cycle_key = %notification.cycle_key,
+                threshold_percent = notification.threshold_percent,
+                current_units = notification.current_units,
+                included_units = notification.included_units,
+                usage_percent = notification.usage_percent,
+                channel = %notification.channel,
+                destination = %notification.destination,
+                "quota alert threshold crossed"
+            );
+            Ok(())
+        })
+    }
+}
+
+/// Default per-attempt HTTP timeout for outbound quota alert webhooks.
+pub const DEFAULT_ALERT_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Returns `true` when `ip` belongs to a loopback, private, link-local,
+/// multicast, metadata, CGNAT, or otherwise non-public address range that must
+/// be blocked for outbound SSRF defense.
+pub fn is_forbidden_alert_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_alert_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let seg1 = v6.segments()[1];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // Unique local (fc00::/7, incl. AWS IMDSv2 IPv6 fd00:ec2::254)
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local (fe80::/10)
+                || (seg0 & 0xffc0) == 0xfec0 // Deprecated site-local (fec0::/10)
+                || (seg0 == 0x2001 && seg1 == 0x0db8) // Documentation (2001:db8::/32)
+        }
+    }
+}
+
+/// Statically validate a webhook destination URL before persisting or dispatching.
+/// Rejects non-HTTP(S) schemes, embedded credentials, literal private/loopback/metadata
+/// IPs, and reserved local/metadata hostnames.
+pub fn validate_webhook_url_static(raw: &str) -> Result<reqwest::Url, &'static str> {
+    let dest = raw.trim();
+    let parsed = reqwest::Url::parse(dest)
+        .map_err(|_| "valid http(s) URL destination is required for webhook alerts")?;
+    if !matches!(parsed.scheme(), "https" | "http") || !parsed.origin().is_tuple() {
+        return Err("webhook destination must use https or http with a valid host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("webhook destination must not embed credentials");
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or("webhook destination must include a valid host")?;
+    let host_unbracketed = raw_host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        if is_forbidden_alert_ip(ip) {
+            return Err(
+                "webhook destination must not target loopback, private, link-local, or metadata IPs",
+            );
+        }
+    } else {
+        let host = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty()
+            || host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+            || host == "metadata"
+            || host == "instance-data"
+            || host == "metadata.google.internal"
+        {
+            return Err(
+                "webhook destination must not target loopback, private, link-local, or metadata hosts",
+            );
+        }
+    }
+    Ok(parsed)
+}
+
+fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(secret);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
+
+/// Production asynchronous quota alert notifier dispatching JSON payloads over
+/// HTTP with post-DNS SSRF validation, bounded exponential retries (`RetryPolicy`),
+/// optional HMAC-SHA256 webhook signing, and optional email relay forwarding
+/// (`ARKHE_ALERT_EMAIL_RELAY_URL`).
+#[derive(Debug, Clone)]
+pub struct HttpWebhookAlertNotifier {
+    retry_policy: RetryPolicy,
+    timeout: Duration,
+    email_relay_url: Option<String>,
+    signing_secret: Option<String>,
+    allow_private_addrs_for_testing: bool,
+}
+
+impl Default for HttpWebhookAlertNotifier {
+    fn default() -> Self {
+        Self::new(RetryPolicy::default())
+    }
+}
+
+impl HttpWebhookAlertNotifier {
+    pub fn new(retry_policy: RetryPolicy) -> Self {
+        Self {
+            retry_policy,
+            timeout: DEFAULT_ALERT_WEBHOOK_TIMEOUT,
+            email_relay_url: None,
+            signing_secret: None,
+            allow_private_addrs_for_testing: false,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let email_relay_url = std::env::var("ARKHE_ALERT_EMAIL_RELAY_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let signing_secret = std::env::var("ARKHE_ALERT_WEBHOOK_SECRET")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Self::default()
+            .with_email_relay_url(email_relay_url)
+            .with_signing_secret(signing_secret)
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_email_relay_url(mut self, url: Option<String>) -> Self {
+        self.email_relay_url = url.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        self
+    }
+
+    pub fn with_signing_secret(mut self, secret: Option<String>) -> Self {
+        self.signing_secret = secret
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        self
+    }
+
+    /// Test-only escape hatch allowing loopback/private destinations (e.g. local
+    /// Axum mock servers in integration tests). Production code must keep this `false`.
+    pub fn with_allow_private_addrs_for_testing(mut self, allow: bool) -> Self {
+        self.allow_private_addrs_for_testing = allow;
+        self
+    }
+
+    async fn resolve_and_validate_target(
+        &self,
+        raw_url: &str,
+    ) -> Result<(reqwest::Url, String, Vec<SocketAddr>), AlertDeliveryError> {
+        let parsed = if self.allow_private_addrs_for_testing {
+            let u = reqwest::Url::parse(raw_url.trim()).map_err(|err| {
+                AlertDeliveryError::permanent(format!("invalid alert URL: {err}"))
+            })?;
+            if !matches!(u.scheme(), "https" | "http") || !u.origin().is_tuple() {
+                return Err(AlertDeliveryError::permanent(
+                    "alert destination must use http or https with a valid host",
+                ));
+            }
+            u
+        } else {
+            validate_webhook_url_static(raw_url).map_err(AlertDeliveryError::permanent)?
+        };
+
+        let host_str = parsed
+            .host_str()
+            .ok_or_else(|| AlertDeliveryError::permanent("alert URL missing host"))?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| AlertDeliveryError::permanent("alert URL missing port"))?;
+
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host_str.as_str(), port))
+            .await
+            .map_err(|err| {
+                AlertDeliveryError::retryable(format!(
+                    "DNS resolution failed for alert destination host '{host_str}': {err}"
+                ))
+            })?
+            .collect();
+
+        if addrs.is_empty() {
+            return Err(AlertDeliveryError::retryable(format!(
+                "DNS resolution returned no addresses for alert destination host '{host_str}'"
+            )));
+        }
+
+        if !self.allow_private_addrs_for_testing {
+            for addr in &addrs {
+                if is_forbidden_alert_ip(addr.ip()) {
+                    return Err(AlertDeliveryError::permanent(format!(
+                        "SSRF blocked: alert destination host '{host_str}' resolved to forbidden IP {}",
+                        addr.ip()
+                    )));
+                }
+            }
+        }
+
+        Ok((parsed, host_str, addrs))
+    }
+
+    async fn deliver_once(
+        &self,
+        target_url: &str,
+        notification: &QuotaAlertNotification,
+        body: &[u8],
+    ) -> Result<(), AlertDeliveryError> {
+        let (parsed, host_str, validated_addrs) =
+            self.resolve_and_validate_target(target_url).await?;
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(self.timeout)
+            .resolve_to_addrs(&host_str, &validated_addrs)
+            .build()
+            .map_err(|err| {
+                AlertDeliveryError::retryable(format!("failed to construct HTTP client: {err}"))
+            })?;
+
+        let timestamp = Utc::now().timestamp();
+        let mut req = client
+            .post(parsed)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("X-Arkhe-Event", "quota.threshold_crossed")
+            .header("X-Arkhe-Idempotency-Key", &notification.idempotency_key)
+            .header("X-Arkhe-Timestamp", timestamp.to_string())
+            .body(body.to_vec());
+
+        if let Some(secret) = &self.signing_secret {
+            let mut signed_payload = format!("{timestamp}.").into_bytes();
+            signed_payload.extend_from_slice(body);
+            let sig = hmac_sha256_hex(secret.as_bytes(), &signed_payload);
+            req = req.header("X-Arkhe-Signature", format!("t={timestamp},v1={sig}"));
+        }
+
+        let resp = req.send().await.map_err(|err| {
+            AlertDeliveryError::retryable(format!("alert HTTP request failed: {err}"))
+        })?;
+
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else if status.is_server_error()
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        {
+            Err(AlertDeliveryError::retryable(format!(
+                "alert endpoint returned transient HTTP {}",
+                status.as_u16()
+            )))
+        } else {
+            Err(AlertDeliveryError::permanent(format!(
+                "alert endpoint rejected delivery with HTTP {}",
+                status.as_u16()
+            )))
+        }
+    }
+}
+
+impl AlertNotifier for HttpWebhookAlertNotifier {
+    fn notify<'a>(
+        &'a self,
+        notification: &'a QuotaAlertNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AlertDeliveryError>> + Send + 'a>> {
+        Box::pin(async move {
+            let target_url = match notification.channel.as_str() {
+                "webhook" => notification.destination.as_str(),
+                "email" => match self.email_relay_url.as_deref() {
+                    Some(relay) => relay,
+                    None => {
+                        return Err(AlertDeliveryError::permanent(
+                            "email alert channel is not configured (ARKHE_ALERT_EMAIL_RELAY_URL is unset)",
+                        ));
+                    }
+                },
+                other => {
+                    return Err(AlertDeliveryError::permanent(format!(
+                        "unsupported alert channel '{other}'"
+                    )));
+                }
+            };
+
+            let body = serde_json::to_vec(notification).map_err(|err| {
+                AlertDeliveryError::permanent(format!(
+                    "failed to serialize quota alert payload: {err}"
+                ))
+            })?;
+
+            let max_attempts = self.retry_policy.max_attempts.max(1);
+            let mut attempt = 0u32;
+            loop {
+                match self.deliver_once(target_url, notification, &body).await {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        if !err.retryable || attempt + 1 >= max_attempts {
+                            return Err(err);
+                        }
+                        let delay = self.retry_policy.delay_for_attempt(attempt);
+                        tracing::warn!(
+                            idempotency_key = %notification.idempotency_key,
+                            tenant_id = %notification.tenant_id,
+                            channel = %notification.channel,
+                            attempt = attempt + 1,
+                            max_attempts,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "transient quota alert delivery failure; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                    }
+                }
+            }
+        })
     }
 }
 
@@ -747,6 +1143,7 @@ pub fn current_cycle_window(now: DateTime<Utc>) -> (String, DateTime<Utc>, DateT
 pub struct AlertEvalReport {
     pub tenants_checked: u64,
     pub alerts_triggered: u64,
+    pub alerts_failed: u64,
     pub alerts_skipped_idempotent: u64,
 }
 
@@ -788,6 +1185,28 @@ impl QuotaAlertEvaluator {
 
         let mut seen = std::collections::HashSet::new();
         let mut tenant_ids: Vec<String> = Vec::new();
+        if let Some(pool) = &self.pool {
+            match billing_api::pg_list_quota_alert_tenants(
+                pool,
+                DEFAULT_QUOTA_ALERT_DISCOVERY_LIMIT,
+            )
+            .await
+            {
+                Ok(pg_tenants) => {
+                    for tid in pg_tenants {
+                        if seen.insert(tid.clone()) {
+                            tenant_ids.push(tid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to discover quota alert tenants in postgres; falling back to in-memory stores"
+                    );
+                }
+            }
+        }
         for tid in self.alerts.list_tenants() {
             if seen.insert(tid.clone()) {
                 tenant_ids.push(tid);
@@ -995,11 +1414,27 @@ impl QuotaAlertEvaluator {
                         destination: rule.destination,
                         triggered_at: now,
                     };
-                    self.notifier.notify(&notification);
-                    self.metrics
-                        .quota_alerts_triggered
-                        .fetch_add(1, Ordering::Relaxed);
-                    report.alerts_triggered += 1;
+                    match self.notifier.notify(&notification).await {
+                        Ok(()) => {
+                            self.metrics
+                                .quota_alerts_triggered
+                                .fetch_add(1, Ordering::Relaxed);
+                            report.alerts_triggered += 1;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                idempotency_key = %notification.idempotency_key,
+                                tenant_id = %notification.tenant_id,
+                                channel = %notification.channel,
+                                error = %err,
+                                "failed to deliver quota alert notification"
+                            );
+                            self.metrics
+                                .quota_alerts_failed
+                                .fetch_add(1, Ordering::Relaxed);
+                            report.alerts_failed += 1;
+                        }
+                    }
                 } else {
                     report.alerts_skipped_idempotent += 1;
                 }
@@ -1025,10 +1460,11 @@ impl QuotaAlertEvaluator {
                 tokio::select! {
                     _ = ticker.tick() => {
                         let report = self.evaluate_once().await;
-                        if report.alerts_triggered > 0 {
+                        if report.alerts_triggered > 0 || report.alerts_failed > 0 {
                             tracing::info!(
                                 tenants_checked = report.tenants_checked,
                                 alerts_triggered = report.alerts_triggered,
+                                alerts_failed = report.alerts_failed,
                                 "completed quota alert evaluation pass"
                             );
                         }
@@ -1041,5 +1477,248 @@ impl QuotaAlertEvaluator {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::AtomicUsize;
+
+    fn sample_notification(channel: &str, destination: &str) -> QuotaAlertNotification {
+        QuotaAlertNotification {
+            idempotency_key: "quota:tenant-1:2026-12:80".to_string(),
+            tenant_id: "tenant-1".to_string(),
+            cycle_key: "2026-12".to_string(),
+            threshold_percent: 80,
+            current_units: 850,
+            included_units: 1000,
+            usage_percent: 85,
+            channel: channel.to_string(),
+            destination: destination.to_string(),
+            triggered_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn validate_webhook_url_static_blocks_ssrf_targets_and_allows_public_https() {
+        for blocked in [
+            "http://127.0.0.1:8080/hook",
+            "http://localhost:9000/hook",
+            "http://sub.localhost/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/hook",
+            "http://172.16.0.5/hook",
+            "http://192.168.1.10/hook",
+            "http://100.64.0.1/hook",
+            "http://0.0.0.0/hook",
+            "http://[::1]:8080/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[fe80::1]/hook",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://service.internal/hook",
+            "http://user:pass@hooks.example.com/alert",
+            "ftp://hooks.example.com/alert",
+        ] {
+            assert!(
+                validate_webhook_url_static(blocked).is_err(),
+                "expected SSRF URL '{blocked}' to be rejected"
+            );
+        }
+
+        assert!(validate_webhook_url_static("https://hooks.example.com/arkhe").is_ok());
+        assert!(validate_webhook_url_static("https://93.184.216.34/webhook").is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_webhook_notifier_blocks_loopback_by_default_and_unconfigured_email() {
+        let notifier = HttpWebhookAlertNotifier::new(RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        });
+
+        let loopback = sample_notification("webhook", "http://127.0.0.1:9/hook");
+        let err = notifier.notify(&loopback).await.unwrap_err();
+        assert!(!err.retryable, "SSRF rejection must be permanent: {err}");
+
+        let email = sample_notification("email", "ops@example.com");
+        let email_err = notifier.notify(&email).await.unwrap_err();
+        assert!(
+            !email_err.retryable && email_err.message.contains("ARKHE_ALERT_EMAIL_RELAY_URL"),
+            "unexpected email error: {email_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_webhook_notifier_retries_transient_503_and_signs_payload() {
+        #[derive(Clone)]
+        struct CapturedWebhook {
+            idempotency_key: String,
+            signature: Option<String>,
+            payload: QuotaAlertNotification,
+        }
+
+        #[derive(Clone)]
+        struct HookState {
+            attempts: Arc<AtomicUsize>,
+            received: Arc<Mutex<Vec<CapturedWebhook>>>,
+        }
+
+        let hook_state = HookState {
+            attempts: Arc::new(AtomicUsize::new(0)),
+            received: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app =
+            Router::new()
+                .route(
+                    "/hook",
+                    post(
+                        |State(st): State<HookState>,
+                         headers: HeaderMap,
+                         body: axum::body::Bytes| async move {
+                            let attempt = st.attempts.fetch_add(1, Ordering::SeqCst);
+                            if attempt == 0 {
+                                return StatusCode::SERVICE_UNAVAILABLE;
+                            }
+                            let idem = headers
+                                .get("x-arkhe-idempotency-key")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let sig = headers
+                                .get("x-arkhe-signature")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            let payload: QuotaAlertNotification =
+                                serde_json::from_slice(&body).expect("valid JSON notification");
+                            st.received.lock().unwrap().push(CapturedWebhook {
+                                idempotency_key: idem,
+                                signature: sig,
+                                payload,
+                            });
+                            StatusCode::OK
+                        },
+                    ),
+                )
+                .with_state(hook_state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let notifier = HttpWebhookAlertNotifier::new(RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        })
+        .with_signing_secret(Some("whsec_test_secret".to_string()))
+        .with_allow_private_addrs_for_testing(true);
+
+        let notif = sample_notification("webhook", &format!("http://{addr}/hook"));
+        notifier
+            .notify(&notif)
+            .await
+            .expect("webhook delivery succeeds after retry");
+
+        assert_eq!(hook_state.attempts.load(Ordering::SeqCst), 2);
+        let captured = hook_state.received.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].idempotency_key, notif.idempotency_key);
+        let sig = captured[0]
+            .signature
+            .as_deref()
+            .expect("X-Arkhe-Signature header");
+        assert!(sig.starts_with("t=") && sig.contains(",v1="), "sig={sig}");
+        assert_eq!(captured[0].payload.tenant_id, "tenant-1");
+        assert_eq!(captured[0].payload.threshold_percent, 80);
+    }
+
+    #[tokio::test]
+    async fn evaluator_increments_failed_metric_on_terminal_delivery_error() {
+        let app = Router::new().route("/fail", post(|| async { StatusCode::BAD_REQUEST }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let ledger = Arc::new(BillingLedger::new());
+        let now = Utc::now();
+        ledger
+            .upsert_account(arkhe_platform::TenantBillingAccount {
+                tenant_id: "tenant-fail".into(),
+                stripe_customer_id: "cus_fail".into(),
+                stripe_subscription_id: Some("sub_fail".into()),
+                plan_tier: "starter".into(),
+                status: "active".into(),
+                updated_at: now,
+            })
+            .unwrap();
+        for i in 0..2 {
+            ledger
+                .record_event(arkhe_platform::LedgerMeterEvent {
+                    tenant_id: "tenant-fail".into(),
+                    seat: "seat-1".into(),
+                    idempotency_key: format!("ev-fail-{i}"),
+                    receipt_id: format!("{:064x}", 100 + i),
+                    overall: "PASS".into(),
+                    units: 1,
+                    recorded_at: now,
+                    stripe_usage_record_id: None,
+                })
+                .unwrap();
+        }
+
+        let alerts = Arc::new(QuotaAlertStore::new());
+        alerts.set_rules(
+            "tenant-fail",
+            vec![QuotaAlertRule {
+                threshold_percent: 80,
+                enabled: true,
+                channel: "webhook".into(),
+                destination: format!("http://{addr}/fail"),
+                last_triggered_cycle: None,
+                last_triggered_at: None,
+            }],
+        );
+
+        let mut plans =
+            arkhe_platform::commercial_plans("USD", String::new(), String::new(), String::new());
+        for plan in &mut plans {
+            if plan.plan_tier == "starter" {
+                plan.included_units = 2;
+            }
+        }
+
+        let notifier = Arc::new(
+            HttpWebhookAlertNotifier::new(RetryPolicy {
+                max_attempts: 2,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(5),
+            })
+            .with_allow_private_addrs_for_testing(true),
+        );
+        let metrics = Arc::new(MetricsRegistry::default());
+        let evaluator =
+            QuotaAlertEvaluator::new(None, ledger, plans, alerts, notifier, Arc::clone(&metrics));
+
+        let report = evaluator.evaluate_at(now).await;
+        assert_eq!(report.tenants_checked, 1);
+        assert_eq!(report.alerts_triggered, 0);
+        assert_eq!(report.alerts_failed, 1);
+        assert_eq!(metrics.quota_alerts_failed.load(Ordering::Relaxed), 1);
+        let prom = metrics.render_prometheus();
+        assert!(
+            prom.contains("arkhe_billing_quota_alerts_failed_total 1"),
+            "missing failed alerts metric in prometheus output:\n{prom}"
+        );
     }
 }
