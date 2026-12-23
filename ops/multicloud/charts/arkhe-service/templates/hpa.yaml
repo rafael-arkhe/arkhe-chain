@@ -19,6 +19,7 @@
     {{- $stabilizationWindow = int .Values.autoscaling.scaleDownStabilizationWindowSeconds -}}
   {{- end -}}
 {{- end }}
+{{- $strategy := default "deployment" (.Values.rollout | default dict).strategy -}}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -27,8 +28,13 @@ metadata:
     app.kubernetes.io/name: {{ $name }}
 spec:
   scaleTargetRef:
+    {{- if or (eq $strategy "canary") (eq $strategy "blueGreen") }}
+    apiVersion: argoproj.io/v1alpha1
+    kind: Rollout
+    {{- else }}
     apiVersion: apps/v1
     kind: Deployment
+    {{- end }}
     name: {{ $name }}
   minReplicas: {{ $minReplicas }}
   maxReplicas: {{ $maxReplicas }}
