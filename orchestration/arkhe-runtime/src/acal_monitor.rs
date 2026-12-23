@@ -1780,7 +1780,16 @@ impl AcalMonitorService {
         telemetry
     }
 
-    /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`.
+    /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`
+    /// e pré-registra as séries OOD Prometheus (`arkhe_acal_ood_distance` e `arkhe_acal_ood_hold_total`)
+    /// para o serviço `arkhe-runtime` na inicialização do servidor.
+    ///
+    /// **Contrato epistêmico (`τ`):** enquanto nenhuma avaliação real de [`Self::evaluate_ood_regime`]
+    /// tiver ocorrido (`regime_shift.is_none()`), `arkhe_acal_ood_distance` é inicializado em estado
+    /// neutro (`f64::NAN` / não avaliado) — jamais fingindo `0.0` validado — e `arkhe_acal_ood_hold_total`
+    /// é pré-registrado sem alterar contagens existentes (`increment(0)`). Este pré-registro desbloqueia
+    /// apenas o scrape Prometheus em `GET /metrics` e não ativa a proteção fail-closed de OOD `HOLD`
+    /// em `POST /v1/work` até que `evaluate_ood_regime` seja conectado ao fluxo HTTP.
     pub fn sync_ablation_metrics(&self) {
         let snap = self.snapshot_shared();
         record_acal_ablation_state(
