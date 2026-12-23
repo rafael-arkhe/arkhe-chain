@@ -617,3 +617,93 @@ test('validatePemChainDraft valida contagem de blocos, ordem leaf -> intermediá
     ['ac-inter2.pem'],
   );
 });
+
+test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evita fetch em PEM inválido e acumula intermediários', () => {
+  const source = readFileSync(join(root, 'components/enterprise-representation.tsx'), 'utf8');
+
+  // Lógica legada inline substituída pelo contrato puro validatePemChainDraft.
+  assert.equal(
+    source.includes("includes('-----BEGIN CERTIFICATE-----')"),
+    false,
+    'enterprise-representation.tsx must delete legacy inline BEGIN CERTIFICATE check',
+  );
+  assert.equal(
+    source.includes('onSelect={selected => setIntermediateFiles(selected)}'),
+    false,
+    'enterprise-representation.tsx must not overwrite intermediateFiles on new selections',
+  );
+
+  // Acúmulo cumulativo de intermediários e card visual de pré-validação (blocos, ordem, prontidão).
+  assert.match(
+    source,
+    /setIntermediateFiles\(values => mergeIntermediateFiles\(values, selected\)\)/,
+    'enterprise-representation.tsx must accumulate intermediates via mergeIntermediateFiles',
+  );
+  assert.match(
+    source,
+    /const pemChain = validatePemChainDraft\(pemDraft\);/,
+    'enterprise-representation.tsx must derive pemChain via validatePemChainDraft',
+  );
+  assert.match(
+    source,
+    /Pré-validação da cadeia PEM/,
+    'enterprise-representation.tsx must render the PEM chain pre-validation card',
+  );
+  assert.match(
+    source,
+    /Blocos PEM detectados/,
+    'enterprise-representation.tsx must display PEM block count in the summary card',
+  );
+  assert.match(
+    source,
+    /Ordem \(leaf → intermediários\)/,
+    'enterprise-representation.tsx must display leaf -> intermediates order in the summary card',
+  );
+
+  // Gate pré-challenge: botão desabilitado até pemChain.ready e validação executada antes de challenge.
+  assert.match(
+    source,
+    /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
+    'Challenge submit button must stay disabled until pemChain.ready is true',
+  );
+  const validateIdx = source.indexOf('const validatedChain = validatePemChainDraft(');
+  const challengeIdx = source.indexOf("'enterprise/representation/challenge'");
+  assert.ok(validateIdx !== -1, 'record() must validate PEM chain via validatePemChainDraft');
+  assert.ok(challengeIdx !== -1, 'record() must request enterprise/representation/challenge');
+  assert.ok(
+    validateIdx < challengeIdx,
+    'PEM chain validation must execute before calling enterprise/representation/challenge (zero fetch on invalid PEM)',
+  );
+
+  // Simulação de consumidor: zero chamadas fetch quando PEM é inválido e preservação cumulativa de intermediários.
+  let fetchCalls = 0;
+  const invokeChallengeIfReady = draft => {
+    const check = validatePemChainDraft(draft);
+    if (!check.ready) return { blocked: true, check };
+    fetchCalls += 1;
+    return { blocked: false, check };
+  };
+
+  const invalidOutcome = invokeChallengeIfReady({
+    leaf: { name: 'quebrado.pem', sizeBytes: 24, pem: 'NAO-E-UM-PEM' },
+    intermediates: [],
+  });
+  assert.equal(invalidOutcome.blocked, true);
+  assert.equal(fetchCalls, 0);
+
+  const leafPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+  const inter1Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8B\n-----END CERTIFICATE-----';
+  const inter2Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8C\n-----END CERTIFICATE-----';
+
+  let accumulated = mergeIntermediateFiles([], [{ name: 'inter-1.pem', size: inter1Pem.length, pem: inter1Pem }]);
+  accumulated = mergeIntermediateFiles(accumulated, [{ name: 'inter-2.pem', size: inter2Pem.length, pem: inter2Pem }]);
+  assert.equal(accumulated.length, 2);
+
+  const validOutcome = invokeChallengeIfReady({
+    leaf: { name: 'leaf.pem', sizeBytes: leafPem.length, pem: leafPem },
+    intermediates: accumulated.map(item => ({ name: item.name, sizeBytes: item.size, pem: item.pem })),
+  });
+  assert.equal(validOutcome.blocked, false);
+  assert.equal(validOutcome.check.blockCount, 3);
+  assert.equal(fetchCalls, 1);
+});
