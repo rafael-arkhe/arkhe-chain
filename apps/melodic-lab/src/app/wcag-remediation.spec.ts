@@ -284,7 +284,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       new Response('def smith_waterman():\n  pass', { status: 200 }),
     );
     await TestBed.configureTestingModule({
-      imports: [App, Header, MelodicContourD3, ScriptViewerModal, CustomBenchmarkModal],
+      imports: [App, Header, MelodicContourD3, ScriptViewerModal, CustomBenchmarkModal, YoutubeMusicExplorer],
       providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
     }).compileComponents();
 
@@ -328,10 +328,27 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(scriptBtn!.className).not.toContain('border-slate-800');
     expect(scriptBtn!.className).not.toContain('border-slate-700');
 
-    const reportBtn = Array.from(headerEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('Relatório e Hashes'),
+    const reportBtn =
+      Array.from(headerEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes('Relatório e Hashes'),
+      ) ?? null;
+    expectAccessibleAmberControlBorder(reportBtn, 'Header Relatório e Hashes');
+
+    // YoutubeMusicExplorer pop-up blocked fallback link
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    const ytFixture = TestBed.createComponent(YoutubeMusicExplorer);
+    ytFixture.detectChanges();
+    ytFixture.componentInstance.onSearchEnter();
+    ytFixture.detectChanges();
+    const ytEl = ytFixture.nativeElement as HTMLElement;
+    const ytFallbackLink =
+      Array.from(ytEl.querySelectorAll<HTMLAnchorElement>('a')).find((a) =>
+        a.textContent?.includes('Abrir busca no YT Music'),
+      ) ?? null;
+    expectAccessibleAmberControlBorder(
+      ytFallbackLink,
+      'YoutubeMusicExplorer Abrir busca no YT Music',
     );
-    expectAccessibleAmberControlBorder(reportBtn ?? null, 'Header Relatório e Hashes');
 
     // MelodicContourD3 mode toggle group and toggle buttons
     const contourFixture = TestBed.createComponent(MelodicContourD3);

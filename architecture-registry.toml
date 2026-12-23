@@ -187,6 +187,14 @@ license = "Apache-2.0 OR MIT"
 layer = "orchestration"
 description = "Runtime unificado de orquestração das camadas da AGI"
 
+[reserved_crates.arkhe-runtime-client]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "orchestration/arkhe-runtime-client"
+min_rev = "0ab953ea3eb65d562481aa754d805a3b1a571de2"
+license = "Apache-2.0 OR MIT"
+layer = "orchestration"
+description = "SDK cliente compartilhado e contratos tipados para o arkhe-runtime (inclui verificação delegada com TTL <= 300s, desvio de relógio <= 30s e claims obrigatórios)"
+
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
