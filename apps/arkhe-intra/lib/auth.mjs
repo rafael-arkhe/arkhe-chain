@@ -1,13 +1,32 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, scrypt, timingSafeEqual, createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import { local } from './paths.mjs';
 import { cloneAccount, indexOwners, initialRoleHistory, replayAccountLifecycle } from './account-state.mjs';
 import { db } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
+const scryptAsync = promisify(scrypt);
 const accountCache = new WeakMap();
+const SWEEP_INTERVAL_MS = 60_000;
+const lastSweepByConnection = new WeakMap();
+
+function sweepExpiredIfDue(connection, kind, now) {
+  let state = lastSweepByConnection.get(connection);
+  if (!state) {
+    state = { loginAttempts: 0, sessions: 0 };
+    lastSweepByConnection.set(connection, state);
+  }
+  if (now - state[kind] < SWEEP_INTERVAL_MS) return;
+  state[kind] = now;
+  if (kind === 'loginAttempts') {
+    connection.prepare('DELETE FROM login_attempts WHERE until_ms <= ?').run(now);
+  } else {
+    connection.prepare('DELETE FROM sessions WHERE expires <= ?').run(now);
+  }
+}
 
 function sameFileStat(a, b) {
   return a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.size === b.size && a.ino === b.ino;
@@ -113,22 +132,36 @@ export function accounts() {
 export async function login(email, password) {
   const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
   const subject = hash('login:' + normalizedEmail);
-  db().prepare('DELETE FROM login_attempts WHERE until_ms <= ?').run(Date.now());
-  const attempts = db().prepare('SELECT * FROM login_attempts WHERE subject=?').get(subject);
-  if (attempts && attempts.until_ms > Date.now() && attempts.count >= 10) throw Object.assign(new Error('Muitas tentativas. Aguarde 15 minutos.'), { status: 429 });
+  const connection = db();
+  const now = Date.now();
+  sweepExpiredIfDue(connection, 'loginAttempts', now);
+  const attempts = connection.prepare('SELECT * FROM login_attempts WHERE subject=?').get(subject);
+  if (attempts && attempts.until_ms > now && attempts.count >= 10) throw Object.assign(new Error('Muitas tentativas. Aguarde 15 minutos.'), { status: 429 });
   const user = loadAccountSnapshot().byEmail.get(normalizedEmail);
-  const actual = scryptSync(typeof password === 'string' ? password : '', user?.salt || 'invalid-account', 64);
+  const actual = await scryptAsync(typeof password === 'string' ? password : '', user?.salt || 'invalid-account', 64);
   const expected = user ? Buffer.from(user.passwordHash, 'hex') : Buffer.alloc(64);
-  if (!user || user.revoked || !timingSafeEqual(actual, expected)) {
-    const count = attempts && attempts.until_ms > Date.now() ? attempts.count + 1 : 1;
-    db().prepare('INSERT OR REPLACE INTO login_attempts VALUES(?,?,?)').run(subject, count, Date.now() + 900000);
+  const latestUser = user ? loadAccountSnapshot().byEmail.get(normalizedEmail) : null;
+  const activeMatch = Boolean(
+    user &&
+    latestUser &&
+    latestUser.id === user.id &&
+    !latestUser.revoked &&
+    latestUser.passwordHash === user.passwordHash &&
+    timingSafeEqual(actual, expected),
+  );
+  if (!activeMatch) {
+    const failNow = Date.now();
+    connection.prepare(
+      'INSERT INTO login_attempts(subject, count, until_ms) VALUES(?, 1, ?) ON CONFLICT(subject) DO UPDATE SET count = CASE WHEN login_attempts.until_ms > ? THEN login_attempts.count + 1 ELSE 1 END, until_ms = excluded.until_ms',
+    ).run(subject, failNow + 900000, failNow);
     throw Object.assign(new Error('E-mail ou senha inválidos.'), { status: 401 });
   }
-  db().prepare('DELETE FROM login_attempts WHERE subject=?').run(subject);
-  db().prepare('DELETE FROM sessions WHERE expires <= ?').run(Date.now());
+  const successNow = Date.now();
+  connection.prepare('DELETE FROM login_attempts WHERE subject=?').run(subject);
+  sweepExpiredIfDue(connection, 'sessions', successNow);
   const token = randomBytes(32).toString('hex');
-  db().prepare('INSERT INTO sessions VALUES(?,?,?)').run(hash(token), user.id, Date.now() + 28800000);
-  return { token, user: publicUser(user) };
+  connection.prepare('INSERT INTO sessions VALUES(?,?,?)').run(hash(token), latestUser.id, successNow + 28800000);
+  return { token, user: publicUser(latestUser) };
 }
 export function publicUser(user) { return { id: user.id, name: user.name, email: user.email, role: user.role, publicKey: user.publicKey }; }
 export function session(token) {

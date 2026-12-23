@@ -177,7 +177,7 @@ test('GET /api/dashboard supports mode=status, bounded limit, and rejects invali
   const { handle } = await import('../lib/http.mjs');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const { token } = login(ownerCred.email, ownerCred.password);
+  const { token } = await login(ownerCred.email, ownerCred.password);
 
   async function getDashboard(query = '') {
     const url = 'http://127.0.0.1:3003/api/dashboard' + query;

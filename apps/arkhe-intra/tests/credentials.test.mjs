@@ -99,7 +99,7 @@ test('credential registration: invitation, proof of possession and signed activa
     assert.equal((await request('credentials/trust', { user: 'author' })).status, 403);
     const duplicateKeyInvite = await invite('another-identity@example.test');
     assert.equal((await request('registration', { method: 'POST', data: await submission(duplicateKeyInvite) })).status, 409);
-    const reloaded = execFileSync(process.execPath, ['--input-type=module', '-e', "import {login} from './lib/auth.mjs'; const result=login(process.env.ARKHE_TEST_EMAIL,process.env.ARKHE_TEST_PASSWORD); if(result.user.role!=='author') process.exit(2); console.log('PASS persisted signed credential');"], {
+    const reloaded = execFileSync(process.execPath, ['--input-type=module', '-e', "import {login} from './lib/auth.mjs'; const result=await login(process.env.ARKHE_TEST_EMAIL,process.env.ARKHE_TEST_PASSWORD); if(result.user.role!=='author') process.exit(2); console.log('PASS persisted signed credential');"], {
       cwd, env: { ...process.env, ARKHE_TEST_EMAIL: invitation.email, ARKHE_TEST_PASSWORD: password }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     });
     assert.match(reloaded, /PASS persisted signed credential/);

@@ -27,10 +27,10 @@ test('failed logins for one account do not block another account', async () => {
   execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {env:process.env,stdio:'pipe'});
   const {login}=await import('../lib/auth.mjs');
   const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
-  for(let i=0;i<10;i++) assert.throws(()=>login('author@arkhe.local','synthetic-wrong'));
-  assert.throws(()=>login('author@arkhe.local','synthetic-wrong'), error=>error.status===429);
+  for(let i=0;i<10;i++) await assert.rejects(()=>login('author@arkhe.local','synthetic-wrong'));
+  await assert.rejects(()=>login('author@arkhe.local','synthetic-wrong'), error=>error.status===429);
   const other=credentials.find(c=>c.email==='owner@arkhe.local');
-  assert.equal(login(other.email,other.password).user.role,'owner');
+  assert.equal((await login(other.email,other.password)).user.role,'owner');
 });
 test('HTTP denies cross-author draft read, export, verification, listing and global audit', async () => {
   const {writeFileSync}=await import('node:fs');
@@ -44,7 +44,7 @@ test('HTTP denies cross-author draft read, export, verification, listing and glo
   const credential=credentials.find(c=>c.email==='author@arkhe.local');
   // Clear the prior test's lock for its synthetic account only.
   const {db}=await import('../lib/store.mjs');db().exec('DELETE FROM login_attempts');
-  const first=login(credential.email,credential.password), second=login('second@arkhe.local',credential.password);
+  const first=await login(credential.email,credential.password), second=await login('second@arkhe.local',credential.password);
   const {handle}=await import('../lib/http.mjs');
   async function call(path,token,method='GET',data) {
     return handle(new Request('http://127.0.0.1:3003/api/'+path,{method,headers:{Origin:'http://127.0.0.1:3003','Content-Type':'application/json',Cookie:'arkhe_session='+token},...(data?{body:JSON.stringify(data)}:{})}),path.split('/'));
@@ -118,7 +118,7 @@ test('DAST HTTP: auth and authorization fail-closed on protected and owner-only 
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
-  const authorSession = login(authorCred.email, authorCred.password);
+  const authorSession = await login(authorCred.email, authorCred.password);
 
   await withRealIntraHttpServer(async baseUrl => {
     // 1. Sem credenciais ou com cookie forjado -> 401 fail-closed
@@ -173,7 +173,7 @@ test('DAST HTTP: SSRF protection rejects internal, loopback, metadata and non-HT
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   const prevTenant = process.env.ARKHE_BILLING_TENANT_ID;
   process.env.ARKHE_BILLING_TENANT_ID = 'tenant-dast-test';
@@ -255,7 +255,7 @@ test('DAST HTTP: input validation rejects traversal, SQL/command/template inject
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   await withRealIntraHttpServer(async baseUrl => {
     const authHeaders = {
@@ -370,7 +370,7 @@ test('solana-swap rejects metadata, plaintext non-loopback, and credentialed gat
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   const prevUrl = process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
   const prevToken = process.env.ARKHE_SOLANA_SWAP_TOKEN;
@@ -457,7 +457,7 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   let redirectedHit = false;
   const upstreamServer = createServer((req, res) => {

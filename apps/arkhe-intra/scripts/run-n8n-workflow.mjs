@@ -47,9 +47,9 @@ async function writeFixtures() {
   const credentials = JSON.parse(readFileSync(join(data, 'credentials.json'), 'utf8'));
   const password = role => credentials.find(row => row.email === `${role}@arkhe.local`).password;
   const pem = role => readFileSync(join(data, `${role}.private.pem`));
-  const author = login('author@arkhe.local', password('author')).user;
-  const reviewer = login('reviewer@arkhe.local', password('reviewer')).user;
-  const owner = login('owner@arkhe.local', password('owner')).user;
+  const author = (await login('author@arkhe.local', password('author'))).user;
+  const reviewer = (await login('reviewer@arkhe.local', password('reviewer'))).user;
+  const owner = (await login('owner@arkhe.local', password('owner'))).user;
   const created = createDocument(author, {
     title: 'Minuta sintética',
     department: 'Piloto',

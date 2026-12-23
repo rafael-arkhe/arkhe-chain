@@ -208,7 +208,7 @@ async function dispatch(request, segments = []) {
     if (path === 'login' && method === 'POST') {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');
-      const result = login(data.email, data.password);
+      const result = await login(data.email, data.password);
       return json(result.user, 200, { 'Set-Cookie': `arkhe_session=${result.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${cookieDomainAttr()}${origin().startsWith('https:') ? '; Secure' : ''}` });
     }
     const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
