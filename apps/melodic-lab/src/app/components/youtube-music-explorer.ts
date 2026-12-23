@@ -66,6 +66,43 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
         </button>
       </div>
 
+      @if (blockedSearchUrl(); as fallbackUrl) {
+        <div
+          role="status"
+          aria-live="polite"
+          class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div class="flex items-start gap-2">
+            <mat-icon class="text-amber-400 text-base shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning_amber"></mat-icon>
+            <p class="leading-relaxed">
+              O navegador bloqueou o pop-up de busca automática. Abra o link alternativo abaixo no YouTube Music:
+            </p>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <a
+              [href]="fallbackUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-mono text-xs font-bold border border-amber-500/30 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            >
+              <span>Abrir busca no YT Music</span>
+              <mat-icon class="text-xs" aria-hidden="true" svgIcon="open_in_new"></mat-icon>
+            </a>
+
+            <button
+              type="button"
+              (click)="dismissBlockedSearchNotice()"
+              aria-label="Dispensar aviso de pop-up bloqueado"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 font-mono text-xs transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            >
+              <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
+              <span>Dispensar</span>
+            </button>
+          </div>
+        </div>
+      }
+
       <!-- Dual Cards: Real Recordings Comparison -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
         <!-- Target A Card -->
@@ -263,10 +300,19 @@ export class YoutubeMusicExplorer {
   }
 
   openCustomSearch(): void {
-    const raw = this.searchQuery().trim() || `${this.targetA().artist} ${this.targetA().title} vs ${this.targetB().artist} ${this.targetB().title}`;
+    const raw =
+      this.searchQuery().trim() ||
+      `${this.targetA().artist} ${this.targetA().title} vs ${this.targetB().artist} ${this.targetB().title}`;
     const query = encodeURIComponent(raw);
-    if (query) {
-      window.open(`https://music.youtube.com/search?q=${query}`, '_blank');
+    if (!query) {
+      return;
     }
+    const url = `https://music.youtube.com/search?q=${query}`;
+    const popup = window.open(url, '_blank', 'noopener,noreferrer');
+    if (popup === null) {
+      this.blockedSearchUrl.set(url);
+      return;
+    }
+    this.blockedSearchUrl.set(null);
   }
 }
