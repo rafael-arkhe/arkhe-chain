@@ -646,9 +646,9 @@ class InfraManifestTests(unittest.TestCase):
         by_kind = {doc.get("kind"): doc for doc in docs}
         self.assertEqual(set(by_kind.keys()), {"Cluster", "ScheduledBackup", "Pooler"})
 
-        # 2. Cluster CNPG com imagem PG16 + pgvector pinada por @sha256:, archive_timeout 60s e PITR via barmanObjectStore (S3)
+        # 2. Cluster CNPG com imagem PG16 + pgvector/pgvecto.rs pinada por @sha256:, archive_timeout 60s e PITR via barmanObjectStore (S3)
         pgvector_pg16_re = re.compile(
-            r"^(?:.+pgvector.*:16(?:\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
+            r"^(?:.+pgvecto(?:r|\.rs).*:16(?:\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
         )
         pinned_digest_re = re.compile(r"@sha256:[a-f0-9]{64}$")
         cluster = by_kind["Cluster"]
@@ -659,7 +659,7 @@ class InfraManifestTests(unittest.TestCase):
         self.assertRegex(
             cluster_image,
             pgvector_pg16_re,
-            f"Cluster CNPG deve usar imagem PG16 com pgvector (obtido: {cluster_image!r})",
+            f"Cluster CNPG deve usar imagem PG16 com pgvector/pgvecto.rs (obtido: {cluster_image!r})",
         )
         self.assertRegex(
             cluster_image,
@@ -801,6 +801,37 @@ class InfraManifestTests(unittest.TestCase):
                 drops,
                 f"postgres-ha.yaml Pooler container {container.get('name')!r} deve descartar capabilities [ALL]",
             )
+
+        pooler_containers = pooler_spec.get("template", {}).get("spec", {}).get("containers", [])
+        pgbouncer_containers = [
+            c for c in pooler_containers if isinstance(c, dict) and c.get("name") == "pgbouncer"
+        ]
+        self.assertEqual(
+            len(pgbouncer_containers),
+            1,
+            "Pooler CNPG em cluster-and-pooler.yaml deve declarar container pgbouncer",
+        )
+        pgbouncer_sc = pgbouncer_containers[0].get("securityContext", {})
+        self.assertIs(
+            pgbouncer_sc.get("runAsNonRoot"),
+            True,
+            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.runAsNonRoot=true",
+        )
+        self.assertIs(
+            pgbouncer_sc.get("allowPrivilegeEscalation"),
+            False,
+            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.allowPrivilegeEscalation=false",
+        )
+        self.assertIs(
+            pgbouncer_sc.get("readOnlyRootFilesystem"),
+            True,
+            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.readOnlyRootFilesystem=true",
+        )
+        self.assertIn(
+            "ALL",
+            [str(c).upper() for c in pgbouncer_sc.get("capabilities", {}).get("drop", [])],
+            "Pooler pgbouncer em cluster-and-pooler.yaml deve descartar capabilities.drop: [ALL]",
+        )
 
         # 5. Overlay Azure Blob PITR via azureCredentials
         azure_overlay = yaml.safe_load(CNPG_AZURE_OVERLAY.read_text(encoding="utf-8"))
@@ -1005,6 +1036,95 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual(
             pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
             {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
+        )
+
+        # 11b. Endurecimento equivalente em packaging/core/deploy/cloud/postgres-ha.yaml
+        cloud_pg_ha = ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"
+        self.assertTrue(
+            cloud_pg_ha.is_file(), f"Manifesto ausente: {cloud_pg_ha.relative_to(ROOT)}"
+        )
+        cloud_pg_docs = [
+            doc
+            for doc in yaml.safe_load_all(cloud_pg_ha.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        cloud_pg_by_kind = {doc.get("kind"): doc for doc in cloud_pg_docs}
+        cloud_cluster_spec = cloud_pg_by_kind["Cluster"].get("spec", {})
+        cloud_cluster_image = str(cloud_cluster_spec.get("imageName", ""))
+        self.assertRegex(
+            cloud_cluster_image,
+            pinned_digest_re,
+            f"Cluster CNPG em postgres-ha.yaml deve pinar spec.imageName por @sha256: (obtido: {cloud_cluster_image!r})",
+        )
+        cloud_affinity = cloud_cluster_spec.get("affinity", {})
+        self.assertIs(
+            cloud_affinity.get("enablePodAntiAffinity"),
+            True,
+            "Cluster CNPG em postgres-ha.yaml deve habilitar affinity.enablePodAntiAffinity=true",
+        )
+        self.assertEqual(
+            cloud_affinity.get("topologyKey"),
+            "topology.kubernetes.io/zone",
+            "Cluster CNPG em postgres-ha.yaml deve usar topologyKey=topology.kubernetes.io/zone",
+        )
+        self.assertEqual(
+            cloud_affinity.get("podAntiAffinityType"),
+            "required",
+            "Cluster CNPG em postgres-ha.yaml deve exigir podAntiAffinityType=required",
+        )
+        cloud_pooler_pod_spec = (
+            cloud_pg_by_kind["Pooler"].get("spec", {}).get("template", {}).get("spec", {})
+        )
+        cloud_pooler_zone_spread = [
+            c
+            for c in cloud_pooler_pod_spec.get("topologySpreadConstraints", [])
+            if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
+        ]
+        self.assertEqual(
+            len(cloud_pooler_zone_spread),
+            1,
+            "Pooler CNPG em postgres-ha.yaml deve declarar topologySpreadConstraints por zona",
+        )
+        self.assertEqual(cloud_pooler_zone_spread[0].get("maxSkew"), 1)
+        self.assertEqual(
+            cloud_pooler_zone_spread[0].get("whenUnsatisfiable"),
+            "DoNotSchedule",
+            "Pooler CNPG em postgres-ha.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
+        )
+        self.assertEqual(
+            cloud_pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
+            {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
+        )
+        cloud_pgb_containers = [
+            c
+            for c in cloud_pooler_pod_spec.get("containers", [])
+            if isinstance(c, dict) and c.get("name") == "pgbouncer"
+        ]
+        self.assertEqual(
+            len(cloud_pgb_containers),
+            1,
+            "Pooler CNPG em postgres-ha.yaml deve declarar container pgbouncer",
+        )
+        cloud_pgb_sc = cloud_pgb_containers[0].get("securityContext", {})
+        self.assertIs(
+            cloud_pgb_sc.get("runAsNonRoot"),
+            True,
+            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.runAsNonRoot=true",
+        )
+        self.assertIs(
+            cloud_pgb_sc.get("allowPrivilegeEscalation"),
+            False,
+            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.allowPrivilegeEscalation=false",
+        )
+        self.assertIs(
+            cloud_pgb_sc.get("readOnlyRootFilesystem"),
+            True,
+            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.readOnlyRootFilesystem=true",
+        )
+        self.assertIn(
+            "ALL",
+            [str(c).upper() for c in cloud_pgb_sc.get("capabilities", {}).get("drop", [])],
+            "Pooler pgbouncer em postgres-ha.yaml deve descartar capabilities.drop: [ALL]",
         )
 
         # 12. Chart arkhe-service: DoNotSchedule em AWS/Azure e ScheduleAnyway no default/dev
@@ -2053,10 +2173,10 @@ class InfraManifestTests(unittest.TestCase):
             "RayCluster",
             "headGroupSpec",
             "workerGroupSpecs",
-            "Cluster",
-            "Pooler",
             "postgresql.cnpg.io/",
+            "Cluster",
             "imageName",
+            "Pooler",
             "runAsNonRoot",
             "readOnlyRootFilesystem",
             "allowPrivilegeEscalation",
@@ -2440,6 +2560,65 @@ class InfraManifestTests(unittest.TestCase):
                 f"conftest deve reportar violação de digest @sha256: no worker do RayCluster:\n{ray_bad_output}",
             )
 
+            # Caso positivo CloudNativePG (Cluster + Pooler)
+            valid_cnpg = tmp_path / "valid-cnpg.yaml"
+            valid_cnpg.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: postgresql.cnpg.io/v1",
+                        "kind: Cluster",
+                        "metadata:",
+                        "  name: arkhe-pg-ok",
+                        "spec:",
+                        "  instances: 3",
+                        "  imageName: ghcr.io/cloudnative-pg/postgresql:16.4@sha256:" + "a" * 64,
+                        "---",
+                        "apiVersion: postgresql.cnpg.io/v1",
+                        "kind: Pooler",
+                        "metadata:",
+                        "  name: arkhe-pg-pooler-ok",
+                        "spec:",
+                        "  cluster:",
+                        "    name: arkhe-pg-ok",
+                        "  instances: 2",
+                        "  type: rw",
+                        "  template:",
+                        "    spec:",
+                        "      containers:",
+                        "        - name: pgbouncer",
+                        "          securityContext:",
+                        "            runAsNonRoot: true",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            cnpg_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_cnpg),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                cnpg_ok.returncode,
+                0,
+                f"conftest test (kubernetes) rejeitou CNPG Cluster/Pooler conforme:\n{cnpg_ok.stdout}\n{cnpg_ok.stderr}",
+            )
+
             # Manifestos reais em packaging/core/deploy/cloud/ e ops/multicloud/gitops/cnpg/ devem passar conftest em modo fail-closed
             cloud_targets = [
                 str(CNPG_MANIFESTS),
@@ -2523,6 +2702,7 @@ class InfraManifestTests(unittest.TestCase):
             )
             cnpg_bad_output = cnpg_bad.stdout + cnpg_bad.stderr
             for expected_msg in (
+                "imageName",
                 "@sha256:",
                 "runAsNonRoot",
                 "readOnlyRootFilesystem",

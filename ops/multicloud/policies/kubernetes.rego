@@ -150,10 +150,10 @@ deny contains msg if {
 	img := object.get(container, "image", "")
 	img != ""
 	not regex.match("@sha256:[a-f0-9]{64}$", img)
-	msg := sprintf("Pooler/%s container %q deve usar imagem pinada por digest imutável @sha256:<64-hex> (obtido: %q)", [input.metadata.name, container.name, img])
+	msg := sprintf("%s/%s container %q deve usar imagem pinada por digest imutável @sha256:<64-hex> (obtido: %q)", [input.kind, input.metadata.name, container.name, img])
 }
 
-# --- 5. CRDs CloudNativePG (Cluster e Pooler) ---
+# --- 5. Endurecimento de CRDs CloudNativePG (Cluster e Pooler) ---
 
 deny contains msg if {
 	is_cnpg_cluster

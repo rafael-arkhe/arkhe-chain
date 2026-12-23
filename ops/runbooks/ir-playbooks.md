@@ -271,3 +271,27 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **5. Pós-Incidente:**
   1. Conduza revisão *blameless* em até 48h úteis, documentando a janela de exposição de evidências e eventuais lacunas de trilha de auditoria.
   2. Reforce montagens *append-only* / envio contínuo remoto de logs e valide a cadeia completa com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
+
+---
+
+## ArkheSocFalcoDiscoveryDetected
+
+- **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
+- **Metas:** `MTTD <= 15m` | `Contenção Automática <= 15m (900s)` | `MTTR Completo <= 2h`
+- **Regra Falco / Alerta:** `Arkhe Cloud Metadata or K8s Discovery` (`increase(falco_events_total{rule="Arkhe Cloud Metadata or K8s Discovery"}[5m]) >= 1`, `for: 0m`)
+- **Categoria:** `discovery` (MITRE ATLAS: `Discovery` — IMDS `169.254.169.254` / `fd00:ec2::254`, API Kubernetes e enumeração de endpoints de modelos)
+- **1. Triagem:**
+  1. Inspecione o evento Falco para `k8s_ns_name`, `k8s_pod_name`, `container`, `connection=%fd.name`, `proc=%proc.name` e `cmdline=%proc.cmdline`.
+  2. Identifique se houve tentativa de acesso ao serviço de metadados de instância (`169.254.169.254` / `fd00:ec2::254`, `/latest/meta-data`, `/metadata/instance`) ou enumeração não autorizada da API Kubernetes (`6443`, `/api/v1/namespaces`) e endpoints de modelos (`/v1/models`).
+  3. Se houver correlação com leitura de segredos (`ArkheSocFalcoSensitiveSecretRead`), shell em container (`ArkheSocFalcoShellInContainer`) ou remoção de indicadores (`ArkheSocIndicatorRemovalDetected`), promova imediatamente para **SEV-1**.
+- **2. Contenção / Quarentena:**
+  1. Confirme que a `NetworkPolicy` *default-deny* e o bloqueio de IMDSv1 (`http_put_response_hop_limit=1` / IMDSv2 obrigatório) impediram a obtenção de credenciais temporárias de nuvem.
+  2. Se a origem for não autorizada ou persistente, aplique quarentena ao pod via `ops/multicloud/scripts/ir_quarantine_forensics.py` (`arkhe.io/quarantine=true`, `NetworkPolicy` `ingress: []`/`egress: []` e remoção de `app.kubernetes.io/name-`) sem destruir o pod antes da coleta forense.
+- **3. Coleta Forense:**
+  1. Preserve eventos Falco, logs de auditoria da API Kubernetes (`kubectl-audit` / CloudTrail / AKS Audit), VPC/NSG Flow Logs e snapshot de processos/sockets do pod.
+  2. Gere e valide o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle`.
+- **4. Erradicação / Rotação:**
+  1. Caso haja qualquer indício de resposta bem-sucedida do IMDS ou da API Kubernetes, revogue e rotacione imediatamente credenciais IAM/IRSA/Workload Identity e tokens de ServiceAccount associados ao pod/nó.
+  2. Restaure o workload a partir de imagem assinada verificada com `automountServiceAccountToken: false` quando o acesso à API Kubernetes não for requerido.
+- **5. Pós-Incidente:**
+  1. Endureça regras de egress da `NetworkPolicy` bloqueando explicitamente `169.254.169.254/32` e `fd00:ec2::254/128`, revise RBAC do ServiceAccount e valide conformidade com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
