@@ -112,6 +112,10 @@ SELECT tenant_id, threshold_percent, channel, destination, \
        last_triggered_cycle, last_triggered_at, plan_tier, current_units \
 FROM arkhe_batch_eval_quota_alerts($1, $2, $3)";
 
+pub const SQL_LIST_QUOTA_ALERT_TENANTS: &str = "\
+SELECT tenant_id \
+FROM arkhe_list_quota_alert_tenants($1)";
+
 pub const SQL_SELECT_UNSENT_METER_EVENTS: &str = "\
 SELECT tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at, stripe_usage_record_id \
 FROM billing_meter_events \
@@ -1667,6 +1671,19 @@ pub async fn pg_batch_get_tenant_entitlements(
         }
     }
     Ok(out)
+}
+
+/// Discover distinct `tenant_id`s with enabled `billing_quota_alerts` rules
+/// using the controlled `SECURITY DEFINER` function `arkhe_list_quota_alert_tenants`.
+pub async fn pg_list_quota_alert_tenants(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows = sqlx::query(SQL_LIST_QUOTA_ALERT_TENANTS)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(|r| r.get("tenant_id")).collect())
 }
 
 /// Batch-fetch enabled quota alert rules, plan tiers, and summed cycle usage totals
