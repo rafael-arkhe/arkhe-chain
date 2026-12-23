@@ -718,6 +718,96 @@ class SourceManifestMetadataTests(unittest.TestCase):
                 )
             self.assertIn("ed25519_mislabeled_as_pqc", str(ctx.exception))
 
+    def test_prunes_ephemeral_caches_and_verifies_clean(self) -> None:
+        test_source_manifest_prunes_ephemeral_caches_and_verifies_clean()
+
+
+def test_source_manifest_prunes_ephemeral_caches_and_verifies_clean() -> None:
+    """Teste consumidor (SS-I18 / OD-18): ignora caches efêmeros no manifesto e verifica limpo."""
+    import contextlib
+    import io
+    import shutil
+
+    import source_manifest as sm
+
+    with tempfile.TemporaryDirectory() as td:
+        workspace = Path(td) / "workspace"
+        workspace.mkdir(parents=True)
+        (workspace / "README.md").write_text("# Raiz canônica\n", encoding="utf-8")
+        nested_pkg = workspace / "subpkg"
+        nested_pkg.mkdir(parents=True)
+        (nested_pkg / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        cache_dirs = [
+            workspace / ".pytest_cache" / "v" / "cache",
+            workspace / ".ruff_cache" / "0.17.6",
+            workspace / ".mypy_cache" / "3.12",
+            workspace / ".hypothesis" / "examples",
+            workspace / "arkhe_demo.egg-info",
+            nested_pkg / ".pytest_cache",
+            nested_pkg / "nested_demo.egg-info",
+        ]
+        for cache_dir in cache_dirs:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "ephemeral.txt").write_text("cache efêmero\n", encoding="utf-8")
+
+        assert sm.is_pruned_dir(".pytest_cache") is True
+        assert sm.is_pruned_dir(".ruff_cache") is True
+        assert sm.is_pruned_dir(".mypy_cache") is True
+        assert sm.is_pruned_dir(".hypothesis") is True
+        assert sm.is_pruned_dir("arkhe_demo.egg-info") is True
+        assert sm.is_pruned_dir("subpkg") is False
+
+        meta_file = Path(td) / "metadata.json"
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            sm.main(
+                [
+                    "--root",
+                    str(workspace),
+                    "--write",
+                    "--emit-metadata",
+                    str(meta_file),
+                ]
+            )
+
+        manifest_lines = (workspace / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
+        manifest_paths = [line.split("  ", 1)[1] for line in manifest_lines]
+        assert manifest_paths == ["README.md", "subpkg/module.py"]
+        for forbidden in (
+            ".pytest_cache",
+            ".ruff_cache",
+            ".mypy_cache",
+            ".hypothesis",
+            ".egg-info",
+        ):
+            assert not any(forbidden in entry for entry in manifest_paths), manifest_paths
+
+        payload = json.loads(meta_file.read_text(encoding="utf-8"))
+        assert payload["signature_label"] == "CLASSICAL_ED25519"
+        assert payload["algorithm"] == "ed25519"
+        assert payload["claimed_pqc"] is False
+
+        # Simula um git clone limpo removendo os caches efêmeros e revalidando o manifesto.
+        for top_cache in (
+            workspace / ".pytest_cache",
+            workspace / ".ruff_cache",
+            workspace / ".mypy_cache",
+            workspace / ".hypothesis",
+            workspace / "arkhe_demo.egg-info",
+            nested_pkg / ".pytest_cache",
+            nested_pkg / "nested_demo.egg-info",
+        ):
+            shutil.rmtree(top_cache)
+
+        verify_stdout = io.StringIO()
+        verify_stderr = io.StringIO()
+        with contextlib.redirect_stdout(verify_stdout), contextlib.redirect_stderr(verify_stderr):
+            sm.main(["--root", str(workspace), "--emit-metadata"])
+        verified_payload = json.loads(verify_stdout.getvalue())
+        assert verified_payload == payload
+
 
 if __name__ == "__main__":
     unittest.main()
