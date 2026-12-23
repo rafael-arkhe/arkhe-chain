@@ -529,6 +529,7 @@ class ManifestSignatureMetadata:
     signature_hex: str | None = None
     pubkey_hex: str | None = None
     manifest_digest_sha256: str | None = None
+    fips204_context: str | None = None
 
 
 @dataclass(frozen=True)
@@ -565,7 +566,9 @@ class TamperEvidentManifestCheck:
             return None, False, tuple(reasons)
 
         algo = _normalize_algorithm(metadata.algorithm)
-        if algo in _CLASSICAL_ED25519_ALIASES:
+        if algo.startswith("ml-dsa") and algo.endswith("-eth"):
+            reasons.append("forbidden_ml_dsa_eth_variant")
+        elif algo in _CLASSICAL_ED25519_ALIASES:
             if label.is_pqc or metadata.claimed_pqc:
                 reasons.append("ed25519_mislabeled_as_pqc")
         elif algo in _PQC_ML_DSA_ALIASES:
@@ -576,6 +579,14 @@ class TamperEvidentManifestCheck:
                 reasons.append("algorithm_signature_label_mismatch")
         else:
             reasons.append("unknown_signature_algorithm")
+
+        if (
+            label is CryptoSignatureLabel.PQC_FIPS_204_ML_DSA
+            and metadata.fips204_context is not None
+        ):
+            ctx_bytes = metadata.fips204_context.encode("utf-8")
+            if not metadata.fips204_context.strip() or len(ctx_bytes) > 255:
+                reasons.append("invalid_fips204_context")
 
         if label is CryptoSignatureLabel.CLASSICAL_ED25519 and metadata.claimed_pqc:
             if "ed25519_mislabeled_as_pqc" not in reasons:
