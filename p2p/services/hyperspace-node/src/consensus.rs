@@ -1098,6 +1098,11 @@ impl MysticetiConsensusEngine {
                     ));
                 }
             }
+            if !snapshot.committee.is_empty() && snapshot.committee != explicit {
+                return Err(ConsensusStateError::Persistence(
+                    KeystoreError::CommitteeMismatch { node_id }.to_string(),
+                ));
+            }
             state_store.save_committee(&explicit)?;
             explicit
         } else if !snapshot.committee.is_empty() {
