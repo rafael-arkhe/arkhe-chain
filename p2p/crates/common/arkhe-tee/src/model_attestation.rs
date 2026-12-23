@@ -348,6 +348,35 @@ impl ModelAttestation {
             update_len_prefixed(&mut hasher, adapter.signer_pubkey_hex.trim().as_bytes());
             update_len_prefixed(&mut hasher, adapter.signature_hex.trim().as_bytes());
         }
+        match &self.aaca_binding {
+            Some(binding) => {
+                hasher.update([1u8]);
+                let state_tag: u8 = match binding.epistemic_state {
+                    AacaEpistemicState::Hypothesis => 1,
+                    AacaEpistemicState::EmpiricallyTested => 2,
+                    AacaEpistemicState::CalibratedUnderShift => 3,
+                    AacaEpistemicState::FormallyVerified => 4,
+                    AacaEpistemicState::ProductionContained => 5,
+                };
+                hasher.update([state_tag]);
+                match &binding.formal_proof {
+                    Some(proof) => {
+                        hasher.update([1u8]);
+                        update_len_prefixed(&mut hasher, proof.property_id.trim().as_bytes());
+                        update_len_prefixed(&mut hasher, proof.assumptions_digest.as_bytes());
+                        update_len_prefixed(&mut hasher, proof.artifact_hash.as_bytes());
+                        update_len_prefixed(&mut hasher, proof.proof_digest.as_bytes());
+                        hasher.update([u8::from(proof.contains_sorry)]);
+                    }
+                    None => {
+                        hasher.update([0u8]);
+                    }
+                }
+            }
+            None => {
+                hasher.update([0u8]);
+            }
+        }
         let out: [u8; 32] = hasher.finalize().into();
         Digest32::from(out)
     }
@@ -393,6 +422,41 @@ impl ModelAttestation {
                 });
             }
             adapter.verify_signature(self.base_model_sha256, &trusted_signers)?;
+        }
+
+        if let Some(binding) = &self.aaca_binding {
+            match &binding.formal_proof {
+                Some(proof) => {
+                    if proof.property_id.trim().is_empty() {
+                        return Err(ModelAttestationError::EmptyFormalProofPropertyId);
+                    }
+                    if proof.assumptions_digest.is_zero() {
+                        return Err(ModelAttestationError::ZeroFormalProofDigest {
+                            field: "assumptions_digest",
+                        });
+                    }
+                    if proof.proof_digest.is_zero() {
+                        return Err(ModelAttestationError::ZeroFormalProofDigest {
+                            field: "proof_digest",
+                        });
+                    }
+                    if proof.contains_sorry {
+                        return Err(ModelAttestationError::TaintedFormalProofSorry {
+                            property_id: proof.property_id.clone(),
+                        });
+                    }
+                    if proof.artifact_hash != self.base_model_sha256 {
+                        return Err(ModelAttestationError::FormalProofArtifactHashMismatch {
+                            expected: self.base_model_sha256.to_hex(),
+                            actual: proof.artifact_hash.to_hex(),
+                        });
+                    }
+                }
+                None if binding.epistemic_state.requires_formal_proof() => {
+                    return Err(ModelAttestationError::MissingFormalProofForFormallyVerified);
+                }
+                None => {}
+            }
         }
 
         Ok(())
@@ -643,5 +707,29 @@ mod tests {
         let mut flipped_base = att.clone();
         flipped_base.base_model_sha256 = sample_digest(0x99);
         assert_ne!(att.digest(), flipped_base.digest());
+
+        let mut with_aaca = att.clone();
+        with_aaca.aaca_binding = Some(AacaModelBinding {
+            epistemic_state: AacaEpistemicState::FormallyVerified,
+            formal_proof: Some(AacaFormalProofRef {
+                property_id: "A19.vjp_bounds".into(),
+                assumptions_digest: sample_digest(0x44),
+                artifact_hash: base_digest,
+                proof_digest: sample_digest(0x55),
+                contains_sorry: false,
+            }),
+        });
+        assert_ne!(att.digest(), with_aaca.digest());
+
+        let mut mutated_proof = with_aaca.clone();
+        mutated_proof
+            .aaca_binding
+            .as_mut()
+            .unwrap()
+            .formal_proof
+            .as_mut()
+            .unwrap()
+            .proof_digest = sample_digest(0x66);
+        assert_ne!(with_aaca.digest(), mutated_proof.digest());
     }
 }

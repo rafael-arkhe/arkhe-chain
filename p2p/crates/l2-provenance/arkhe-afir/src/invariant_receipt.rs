@@ -445,18 +445,81 @@ pub enum AacaReceiptError {
 
 /// Valida fail-closed um [`AacaEvidenceBinding`] antes de emitir ou aceitar um recibo AFiR.
 pub fn validate_aaca_evidence_binding(
-    _binding: &AacaEvidenceBinding,
+    binding: &AacaEvidenceBinding,
 ) -> Result<(), AacaReceiptError> {
-    unimplemented!("contrato AACA S2/S4 pendente de implementação")
+    if binding.artifact_hash == [0u8; 32] {
+        return Err(AacaReceiptError::ZeroArtifactHash);
+    }
+
+    match &binding.formal_proof {
+        Some(proof) => {
+            if proof.property_id.trim().is_empty() {
+                return Err(AacaReceiptError::EmptyPropertyId);
+            }
+            if proof.assumptions_digest == [0u8; 32] {
+                return Err(AacaReceiptError::ZeroAssumptionsDigest);
+            }
+            if proof.proof_digest == [0u8; 32] {
+                return Err(AacaReceiptError::ZeroProofDigest);
+            }
+            if proof.contains_sorry {
+                return Err(AacaReceiptError::TaintedFormalProofSorry {
+                    property_id: proof.property_id.clone(),
+                });
+            }
+            if proof.artifact_hash != binding.artifact_hash {
+                return Err(AacaReceiptError::FormalProofArtifactHashMismatch {
+                    expected: hex::encode(binding.artifact_hash),
+                    actual: hex::encode(proof.artifact_hash),
+                });
+            }
+        }
+        None if binding.epistemic_state.requires_formal_proof() => {
+            return Err(AacaReceiptError::MissingFormalProofForFormallyVerified);
+        }
+        None => {}
+    }
+
+    Ok(())
 }
 
 /// Calcula o `inference_root` canônico (domínio `AFIR:AACA:ROOT:v1\0`) que vincula
 /// `worker_record_digest` e [`AacaEvidenceBinding`] no payload assinado por ML-DSA-65.
 pub fn compute_aaca_inference_root(
-    _worker_record_digest: &[u8; 32],
-    _binding: &AacaEvidenceBinding,
+    worker_record_digest: &[u8; 32],
+    binding: &AacaEvidenceBinding,
 ) -> Digest32 {
-    unimplemented!("contrato AACA S2/S4 pendente de implementação")
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AFIR_AACA_ROOT_DOMAIN);
+    hasher.update(worker_record_digest);
+    hasher.update(&binding.artifact_hash);
+
+    let state_tag: u8 = match binding.epistemic_state {
+        AacaEpistemicState::Hypothesis => 1,
+        AacaEpistemicState::EmpiricallyTested => 2,
+        AacaEpistemicState::CalibratedUnderShift => 3,
+        AacaEpistemicState::FormallyVerified => 4,
+        AacaEpistemicState::ProductionContained => 5,
+    };
+    hasher.update(&[state_tag]);
+
+    match &binding.formal_proof {
+        Some(proof) => {
+            hasher.update(&[1u8]);
+            let trimmed_prop = proof.property_id.trim();
+            hasher.update(&(trimmed_prop.len() as u32).to_be_bytes());
+            hasher.update(trimmed_prop.as_bytes());
+            hasher.update(&proof.assumptions_digest);
+            hasher.update(&proof.artifact_hash);
+            hasher.update(&proof.proof_digest);
+            hasher.update(&[u8::from(proof.contains_sorry)]);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+
+    Digest32(*hasher.finalize().as_bytes())
 }
 
 impl AfirSigner {
@@ -465,15 +528,34 @@ impl AfirSigner {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_aaca_bound_receipt(
         &self,
-        _session_id: &str,
-        _sequence_number: u64,
-        _timestamp: u64,
-        _nonce: [u8; 16],
-        _model_weights_cid: &str,
-        _worker_record: &WorkerExecutionRecord,
-        _aaca_binding: &AacaEvidenceBinding,
+        session_id: &str,
+        sequence_number: u64,
+        timestamp: u64,
+        nonce: [u8; 16],
+        model_weights_cid: &str,
+        worker_record: &WorkerExecutionRecord,
+        aaca_binding: &AacaEvidenceBinding,
     ) -> Result<AacaBoundAfirReceipt, AacaReceiptError> {
-        unimplemented!("contrato AACA S2/S4 pendente de implementação")
+        validate_aaca_evidence_binding(aaca_binding)?;
+
+        let worker_record_digest = *blake3::hash(&worker_record.canonical_bytes()).as_bytes();
+        let inference_root = compute_aaca_inference_root(&worker_record_digest, aaca_binding);
+        let receipt = self.issue_receipt(
+            session_id,
+            sequence_number,
+            timestamp,
+            nonce,
+            model_weights_cid,
+            Digest32(worker_record.input_digest.0),
+            Digest32(worker_record.output_digest.0),
+            inference_root,
+        )?;
+
+        Ok(AacaBoundAfirReceipt {
+            receipt,
+            worker_record_digest,
+            aaca_binding: aaca_binding.clone(),
+        })
     }
 }
 
@@ -481,9 +563,16 @@ impl AfirVerifier {
     /// Verifica offline a assinatura ML-DSA-65 do recibo AFiR, a validade fail-closed do
     /// [`AacaEvidenceBinding`] e a correspondência exata do `inference_root`.
     pub fn verify_aaca_bound_receipt(
-        _bound: &AacaBoundAfirReceipt,
-        _trusted_keys: &[MlDsa65PublicKey],
+        bound: &AacaBoundAfirReceipt,
+        trusted_keys: &[MlDsa65PublicKey],
     ) -> Result<(), AacaReceiptError> {
-        unimplemented!("contrato AACA S2/S4 pendente de implementação")
+        Self::verify_offline(&bound.receipt, trusted_keys)?;
+        validate_aaca_evidence_binding(&bound.aaca_binding)?;
+        let expected_root =
+            compute_aaca_inference_root(&bound.worker_record_digest, &bound.aaca_binding);
+        if bound.receipt.inference_root != expected_root {
+            return Err(AacaReceiptError::BindingMismatch);
+        }
+        Ok(())
     }
 }
