@@ -15,6 +15,20 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+from arkhe_runtime.aaca_algorithm_card import (
+    REASON_UNTESTED_MECHANISM,
+    AdversarialMechanismTest,
+    AlgorithmCardV1,
+    build_canonical_competence_graph,
+)
+from arkhe_runtime.aaca_gates import (
+    AacaEpistemicState,
+    AacaGateId,
+    AacaGateVerdict,
+    GateEvidenceBundle,
+    derive_epistemic_state,
+    sign_gate_evidence,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
     PRETRAINING_1B_PLUS_VOCAB_RANGE,
@@ -24,6 +38,7 @@ from arkhe_runtime.experiment_contract import (
     CodeIdentity,
     ContaminationFilterSpec,
     DatasetIdentity,
+    DependencyGraph,
     EnvironmentIdentity,
     ExperimentManifest,
     FrozenBpeTokenizerSpec,
@@ -36,6 +51,10 @@ from arkhe_runtime.experiment_contract import (
     TokenizerFertilityReport,
 )
 from arkhe_runtime.independent_assurance import (
+    REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+    REASON_INVALID_NEURAL_ALGORITHM_ID,
+    REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     AssuranceGateStatus,
     PretrainingPromotionBundle,
     PretrainingPromotionGate,
@@ -111,6 +130,73 @@ def _flip_hex_char(hex_str: str) -> str:
     return replacement + hex_str[1:]
 
 
+def _make_valid_neural_algorithm_card(algorithm_id: str = "A21") -> AlgorithmCardV1:
+    base_card = build_canonical_competence_graph().card_by_id(algorithm_id)
+    return replace(base_card, evidence_digests=(F2_INDEPENDENT_EVAL_DIGEST,))
+
+
+def _make_valid_aaca_gate_evidence_bundle(
+    priv_hex: str,
+    *,
+    algorithm_id: str = "A21",
+    evaluated_at: int = FIXED_NOW - 10,
+    expires_at: int = FIXED_NOW + 10_000,
+    raw_payload: dict[str, object] | None = None,
+) -> GateEvidenceBundle:
+    dep_graph = DependencyGraph(
+        model_digest=F1_EXPERIMENT_HASH,
+        code_digest=DATASET_MANIFEST_BLAKE3,
+        prompt_config_digest=SHARD_REPORT_DIGEST,
+        dataset_seed_digest=TOKENIZER_DIGEST,
+        environment_digest=F2_INDEPENDENT_EVAL_DIGEST,
+        evaluator_digest=V0_FORMAL_ANCHOR_DIGEST,
+    )
+    g8_evidence = sign_gate_evidence(
+        evidence_id=f"ev-a-g8-{algorithm_id.lower()}",
+        algorithm_id=algorithm_id,
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_graph.root_digest(),
+        artifact_digest=F2_INDEPENDENT_EVAL_DIGEST,
+        metrics={"ood_score": 0.86, "ece": 0.03},
+        evaluated_at=evaluated_at,
+        expires_at=expires_at,
+        evaluator_id="independent-aaca-evaluator-01",
+        executor_id="arkhe-training-executor-01",
+        evaluator_private_key_hex=priv_hex,
+        provenance="verified_artifact",
+    )
+    return GateEvidenceBundle(
+        algorithm_id=algorithm_id,
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G8: g8_evidence},
+        raw_payload=raw_payload or {},
+    )
+
+
+def _make_valid_aaca_bundle_and_derivation(
+    priv_hex: str,
+    key_registry: EvaluatorKeyRegistry,
+    *,
+    algorithm_id: str = "A21",
+    now: int = FIXED_NOW + 20,
+    raw_payload: dict[str, object] | None = None,
+) -> tuple[AlgorithmCardV1, GateEvidenceBundle, str, str]:
+    card = _make_valid_neural_algorithm_card(algorithm_id)
+    gate_bundle = _make_valid_aaca_gate_evidence_bundle(
+        priv_hex,
+        algorithm_id=algorithm_id,
+        raw_payload=raw_payload,
+    )
+    derivation = derive_epistemic_state(
+        gate_bundle,
+        key_registry=key_registry,
+        now=now,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    return card, gate_bundle, derivation.epistemic_state.value, derivation.derivation_digest
+
+
 def _make_valid_promotion_bundle(
     weights_sha256: str,
     *,
@@ -118,7 +204,13 @@ def _make_valid_promotion_bundle(
     mup_evidence_digest: str,
     tokenizer_digest: str = TOKENIZER_DIGEST,
     f1_experiment_hash: str = F1_EXPERIMENT_HASH,
+    algorithm_card: AlgorithmCardV1 | None = None,
+    derived_epistemic_state: str = AacaEpistemicState.EMPIRICALLY_TESTED.value,
+    epistemic_derivation_digest: str = "f" * 64,
 ) -> PretrainingPromotionBundle:
+    card = (
+        algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
+    )
     return PretrainingPromotionBundle(
         f1_experiment_hash=f1_experiment_hash,
         isoflop_forecast_id="isoflop-w3-1b-001",
@@ -130,6 +222,10 @@ def _make_valid_promotion_bundle(
         shard_report_digest=shard_report_digest,
         mup_evidence_digest=mup_evidence_digest,
         tokenizer_digest=tokenizer_digest,
+        algorithm_card_digest=card.canonical_digest(),
+        algorithm_id=card.algorithm_id,
+        derived_epistemic_state=derived_epistemic_state,
+        epistemic_derivation_digest=epistemic_derivation_digest,
         global_agi_validated=False,
     )
 
@@ -365,10 +461,18 @@ def test_model_registry_pin_promote_resolve_happy_path() -> None:
     assert exc_unpromoted.value.reason == "model_not_promoted"
     assert exc_unpromoted.value.invariant == MODEL_ARTIFACT_INVARIANT
 
+    aaca_card, aaca_gate_bundle, aaca_state, aaca_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
     bundle = _make_valid_promotion_bundle(
         artifact_1b.weights_sha256,
         shard_report_digest=artifact_1b.manifest.shard_report_digest,
         mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=aaca_card,
+        derived_epistemic_state=aaca_state,
+        epistemic_derivation_digest=aaca_deriv_digest,
     )
     promo_record = registry.promote(
         model_id,
@@ -377,11 +481,15 @@ def test_model_registry_pin_promote_resolve_happy_path() -> None:
         weights_bytes=artifact_1b.weights_bytes,
         expected_manifest=artifact_1b.manifest,
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
         now=FIXED_NOW + 20,
     )
     assert promo_record.model_id == model_id
     assert promo_record.weights_sha256 == artifact_1b.weights_sha256
     assert promo_record.global_agi_validated is False
+    assert promo_record.algorithm_card_digest == aaca_card.canonical_digest()
+    assert promo_record.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
     assert registry.active_model_id == model_id
 
     resolved_by_id = registry.resolve(
@@ -548,18 +656,28 @@ def test_fail_closed_pin_promote_resolve_reject_tampered_weights_sha256() -> Non
     assert exc_promote.value.reason == "weights_sha256_integrity_mismatch"
 
     # Promote íntegro
+    aaca_card, aaca_gate_bundle, aaca_state, aaca_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 15
+        )
+    )
     registry.promote(
         artifact_1b.manifest.model_id,
         promotion_bundle=_make_valid_promotion_bundle(
             artifact_1b.weights_sha256,
             shard_report_digest=artifact_1b.manifest.shard_report_digest,
             mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            algorithm_card=aaca_card,
+            derived_epistemic_state=aaca_state,
+            epistemic_derivation_digest=aaca_deriv_digest,
         ),
         actor_id="promoter-01",
         weights_bytes=artifact_1b.weights_bytes,
         aibom_document=_make_valid_aibom_document(
             artifact_1b.manifest.model_id, artifact_1b.weights_sha256
         ),
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
         now=FIXED_NOW + 15,
     )
 
@@ -625,6 +743,11 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
     )
 
     # 2. Bundle apenas com métricas de pré-treino e sem F2/F6 -> bloqueado pelo PretrainingPromotionGate
+    aaca_card, aaca_gate_bundle, aaca_state, aaca_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 10
+        )
+    )
     pretrain_only_bundle = PretrainingPromotionBundle(
         f1_experiment_hash=F1_EXPERIMENT_HASH,
         isoflop_forecast_id="isoflop-w3-1b-002",
@@ -634,6 +757,10 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         external_replication_count=0,
         evidence_metrics={"cross_entropy_loss": 1.05, "perplexity": 2.86},
         tokenizer_digest=artifact_1b.manifest.tokenizer_digest,
+        algorithm_card_digest=aaca_card.canonical_digest(),
+        algorithm_id=aaca_card.algorithm_id,
+        derived_epistemic_state=aaca_state,
+        epistemic_derivation_digest=aaca_deriv_digest,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -642,6 +769,8 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
             promotion_bundle=pretrain_only_bundle,
             actor_id="promoter-01",
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
             now=FIXED_NOW + 10,
         )
     assert "pretraining_only_metrics_rejected" in exc_gate_ce.value.reasons
@@ -651,6 +780,9 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         _flip_hex_char(artifact_1b.weights_sha256),
         shard_report_digest=artifact_1b.manifest.shard_report_digest,
         mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=aaca_card,
+        derived_epistemic_state=aaca_state,
+        epistemic_derivation_digest=aaca_deriv_digest,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_hash:
         registry.promote(
@@ -658,6 +790,8 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
             promotion_bundle=mismatched_bundle,
             actor_id="promoter-01",
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
             now=FIXED_NOW + 20,
         )
     assert "weights_sha256_mismatch" in exc_gate_hash.value.reasons
@@ -1022,12 +1156,20 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
     assert "tokenizer_digest_mismatch" in mismatch_tok_decision.reasons
 
     # 5. Controle positivo: tokenizer_digest igual a f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256 -> promovido
+    aaca_card, aaca_gate_bundle, aaca_state, aaca_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
     matching_bundle = _make_valid_promotion_bundle(
         artifact_1b.weights_sha256,
         shard_report_digest=artifact_1b.manifest.shard_report_digest,
         mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
         f1_experiment_hash=matching_f1_manifest.artifact_digest(),
         tokenizer_digest=TOKENIZER_DIGEST,
+        algorithm_card=aaca_card,
+        derived_epistemic_state=aaca_state,
+        epistemic_derivation_digest=aaca_deriv_digest,
     )
     assert matching_bundle.canonical_payload()["tokenizer_digest"] == TOKENIZER_DIGEST
     promo_record = registry.promote(
@@ -1037,6 +1179,8 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
         weights_bytes=artifact_1b.weights_bytes,
         f1_manifest=matching_f1_manifest,
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
         now=FIXED_NOW + 20,
     )
     assert promo_record.model_id == model_id
@@ -1108,6 +1252,11 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         now=FIXED_NOW + 1,
     )
 
+    aaca_card, aaca_gate_bundle, aaca_state, aaca_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 7
+        )
+    )
     ref_metrics = {"ood_score": 0.84, "retention_score": 0.97, "ece": 0.0}
     bundle_1ulp = PretrainingPromotionBundle(
         f1_experiment_hash=f1_manifest.artifact_digest(),
@@ -1124,6 +1273,10 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         shard_report_digest=artifact_1b.manifest.shard_report_digest,
         mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
         tokenizer_digest=TOKENIZER_DIGEST,
+        algorithm_card_digest=aaca_card.canonical_digest(),
+        algorithm_id=aaca_card.algorithm_id,
+        derived_epistemic_state=aaca_state,
+        epistemic_derivation_digest=aaca_deriv_digest,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -1149,6 +1302,8 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
             weights_bytes=artifact_1b.weights_bytes,
             f1_manifest=f1_manifest,
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
             gate_kwargs={"reference_metrics": ref_metrics},
             now=FIXED_NOW + 5,
         )
@@ -1181,6 +1336,8 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         weights_bytes=artifact_1b.weights_bytes,
         f1_manifest=f1_manifest,
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
         gate_kwargs={"reference_metrics": ref_metrics},
         now=FIXED_NOW + 7,
     )
@@ -1369,12 +1526,22 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
         assert run_1.final_loss < run_1.initial_loss
 
         valid_aibom = _make_valid_aibom_document(run_1.artifact.adapter_id, run_1.adapter_sha256)
+        aaca_card = _make_valid_neural_algorithm_card("A22")
+        aaca_gate_bundle = _make_valid_aaca_gate_evidence_bundle(priv_hex, algorithm_id="A22")
+        aaca_derivation = derive_epistemic_state(
+            aaca_gate_bundle,
+            key_registry=key_registry,
+            now=FIXED_NOW + 5 + idx,
+            required_gates=(AacaGateId.A_G8,),
+        )
         unsigned_valid_bundle = build_finetuning_promotion_bundle(
             run_1,
             f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
             f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
             external_replication_count=1,
             ood_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.025},
+            algorithm_card=aaca_card,
+            epistemic_derivation=aaca_derivation,
         )
         valid_bundle = sign_finetuning_promotion_bundle(
             unsigned_valid_bundle,
@@ -1403,6 +1570,8 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 actor_id="governance-promoter-ft",
                 adapter_bytes=run_1.adapter_bytes,
                 aibom_document=valid_aibom,
+                algorithm_card=aaca_card,
+                gate_evidence_bundle=aaca_gate_bundle,
                 now=FIXED_NOW + 10 + idx,
             )
         assert "missing_ood_f6_evidence" in exc_no_ood.value.reasons
@@ -1423,6 +1592,8 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 actor_id="governance-promoter-ft",
                 adapter_bytes=run_1.adapter_bytes,
                 aibom_document=valid_aibom,
+                algorithm_card=aaca_card,
+                gate_evidence_bundle=aaca_gate_bundle,
                 now=FIXED_NOW + 20 + idx,
             )
         assert "finetuning_eval_contamination_detected" in exc_bundle_contam.value.reasons
@@ -1497,6 +1668,8 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
             actor_id="governance-promoter-ft",
             adapter_bytes=run_1.adapter_bytes,
             aibom_document=valid_aibom,
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
             now=FIXED_NOW + 70 + idx,
         )
         assert promoted.adapter_id == run_1.artifact.adapter_id
@@ -1507,6 +1680,8 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
         assert promoted.adapter_sha256 == run_1.adapter_sha256
         assert promoted.global_agi_validated is False
         assert promoted.aibom_digest == valid_aibom.compute_aibom_digest()
+        assert promoted.algorithm_card_digest == aaca_card.canonical_digest()
+        assert promoted.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
 
         resolved_adapter = registry.resolve_finetuned_adapter(
             run_1.artifact.adapter_id,
@@ -1603,6 +1778,14 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
         eval_texts_by_suite=eval_suites,
     )
 
+    aaca_card = _make_valid_neural_algorithm_card("A22")
+    aaca_gate_bundle = _make_valid_aaca_gate_evidence_bundle(priv_hex, algorithm_id="A22")
+    aaca_derivation = derive_epistemic_state(
+        aaca_gate_bundle,
+        key_registry=key_registry,
+        now=FIXED_NOW + 5,
+        required_gates=(AacaGateId.A_G8,),
+    )
     unsigned_bundle = build_finetuning_promotion_bundle(
         run_result,
         f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
@@ -1610,6 +1793,8 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
         external_replication_count=1,
         ood_metrics={"ood_score": 0.89, "retention_score": 0.98, "ece": 0.02},
         mlflow_run_id="mlflow-run-qlora-aibom-001",
+        algorithm_card=aaca_card,
+        epistemic_derivation=aaca_derivation,
     )
     signed_bundle = sign_finetuning_promotion_bundle(
         unsigned_bundle,
@@ -1750,6 +1935,8 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
         actor_id="governance-promoter-aibom",
         adapter_bytes=run_result.adapter_bytes,
         aibom_document=valid_aibom,
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
         now=FIXED_NOW + 20,
     )
     assert promoted.adapter_id == run_result.artifact.adapter_id
@@ -2075,6 +2262,15 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             global_agi_validated=False,
         )
 
+        aaca_card = _make_valid_neural_algorithm_card("A22")
+        aaca_gate_bundle = _make_valid_aaca_gate_evidence_bundle(priv_hex, algorithm_id="A22")
+        aaca_derivation = derive_epistemic_state(
+            aaca_gate_bundle,
+            key_registry=key_registry,
+            now=FIXED_NOW + 20,
+            required_gates=(AacaGateId.A_G8,),
+        )
+
         for method in (FineTuningMethod.SFT, FineTuningMethod.QLORA, FineTuningMethod.DPO):
             method_slug = method.value.lower()
             spec = replace(
@@ -2091,6 +2287,8 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 signing_private_key_hex=priv_hex,
                 signer_id="arkhe-ft-worker-01",
                 recorded_at=FIXED_NOW + 20,
+                algorithm_card=aaca_card,
+                epistemic_derivation=aaca_derivation,
             )
             assert result.promotion_bundle.signature_hex is not None
             assert result.promotion_bundle.signer_public_key_hex == pub_hex
@@ -2098,6 +2296,16 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             assert result.promotion_bundle.f1_dataset_digest == f1_corpus_sha256
             assert result.promotion_bundle.tokenizer_digest == TOKENIZER_DIGEST
             assert result.promotion_bundle.dvc_manifest_sha256 == dvc_manifest_sha256
+            assert result.promotion_bundle.algorithm_card_digest == aaca_card.canonical_digest()
+            assert result.promotion_bundle.algorithm_id == aaca_card.algorithm_id
+            assert (
+                result.promotion_bundle.derived_epistemic_state
+                == AacaEpistemicState.EMPIRICALLY_TESTED.value
+            )
+            assert (
+                result.promotion_bundle.epistemic_derivation_digest
+                == aaca_derivation.derivation_digest
+            )
             assert result.promotion_bundle.global_agi_validated is False
             assert len(result.shard_losses) == 2
 
@@ -2192,6 +2400,8 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 aibom_document=_make_valid_aibom_document(
                     result.manifest.model_id, result.weights_sha256
                 ),
+                algorithm_card=aaca_card,
+                gate_evidence_bundle=aaca_gate_bundle,
                 expected_dvc_manifest_sha256=dvc_manifest_sha256,
                 now=FIXED_NOW + 30,
             )
@@ -2465,17 +2675,417 @@ def test_aibom_and_immutable_revision_required_for_promotion(
     )
     assert verified_digest == generated_raw["aibom_digest"]
 
+    aaca_card, aaca_gate_bundle, aaca_state, aaca_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
     promo = registry.promote(
         model_id,
-        promotion_bundle=bundle,
+        promotion_bundle=replace(
+            bundle,
+            algorithm_card_digest=aaca_card.canonical_digest(),
+            algorithm_id=aaca_card.algorithm_id,
+            derived_epistemic_state=aaca_state,
+            epistemic_derivation_digest=aaca_deriv_digest,
+        ),
         actor_id="aibom-promoter-01",
         weights_bytes=artifact_1b.weights_bytes,
         aibom_document=generated_aibom,
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
         now=FIXED_NOW + 20,
     )
     assert promo.model_id == model_id
     assert promo.aibom_digest == verified_digest
+    assert promo.algorithm_card_digest == aaca_card.canonical_digest()
+    assert promo.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
     assert registry.active_model_id == model_id
     resolved = registry.resolve(model_id, weights_bytes=artifact_1b.weights_bytes)
     assert resolved.verified is True
     assert resolved.promotion_record.aibom_digest == verified_digest
+
+
+def test_promote_rejects_missing_algorithm_card_or_self_declared_epistemic_state() -> None:
+    """Teste consumidor obrigatório: promote() rejeita fail-closed AlgorithmCard v1 ausente/inválido ou epistemic_state auto-declarado/HYPOTHESIS/UNVERIFIED."""
+    import inspect
+
+    sig = inspect.signature(PretrainingModelRegistry.promote)
+    assert "require_algorithm_card" not in sig.parameters
+    assert "skip_algorithm_card" not in sig.parameters
+    assert "allow_self_declared_epistemic_state" not in sig.parameters
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-aaca-promo",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-aaca-01",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    model_id = artifact_1b.manifest.model_id
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="aaca-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
+    valid_aibom = _make_valid_aibom_document(model_id, artifact_1b.weights_sha256)
+    valid_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=valid_card,
+        derived_epistemic_state=valid_state,
+        epistemic_derivation_digest=valid_deriv_digest,
+    )
+
+    # 1. Ausência de AlgorithmCard v1 -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_card:
+        registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=None,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 10,
+        )
+    assert exc_missing_card.value.reason == REASON_MISSING_ALGORITHM_CARD_V1
+    assert registry.active_model_id is None
+
+    # 2. AlgorithmCard v1 sem adversarial_test.mechanism_removed -> bloqueado fail-closed (Seam S1)
+    untested_card = replace(
+        valid_card,
+        adversarial_test=AdversarialMechanismTest(
+            test_name="test_a21_missing_mechanism",
+            mechanism_removed="   ",
+            expected_failure="Colapso de atenção causal",
+        ),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_untested:
+        registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=untested_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_untested.value.reason == REASON_UNTESTED_MECHANISM
+
+    # 3. AlgorithmCard v1 com problem_class ou inductive_bias vazio -> bloqueado fail-closed
+    for bad_card in (
+        replace(valid_card, problem_class="  "),
+        replace(valid_card, inductive_bias=""),
+    ):
+        with pytest.raises(ModelRegistryLifecycleError):
+            registry.promote(
+                model_id,
+                promotion_bundle=valid_bundle,
+                actor_id="aaca-promoter-01",
+                weights_bytes=artifact_1b.weights_bytes,
+                aibom_document=valid_aibom,
+                algorithm_card=bad_card,
+                gate_evidence_bundle=valid_gate_bundle,
+                now=FIXED_NOW + 12,
+            )
+
+    # 4. AlgorithmCard v1 em estado UNVERIFIED (sem evidências empíricas nem prova formal) -> bloqueado
+    unverified_card = build_canonical_competence_graph().card_by_id("A21")
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unverified_card:
+        registry.promote(
+            model_id,
+            promotion_bundle=replace(
+                valid_bundle, algorithm_card_digest=unverified_card.canonical_digest()
+            ),
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=unverified_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 13,
+        )
+    assert exc_unverified_card.value.reason == REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE
+
+    # 5. Divergência entre algorithm_card.canonical_digest() e promotion_bundle.algorithm_card_digest -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_digest_mismatch:
+        registry.promote(
+            model_id,
+            promotion_bundle=replace(
+                valid_bundle, algorithm_card_digest=_flip_hex_char(valid_card.canonical_digest())
+            ),
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 14,
+        )
+    assert exc_digest_mismatch.value.reason == REASON_ALGORITHM_CARD_DIGEST_MISMATCH
+
+    # 6. Ausência de gate_evidence_bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_gate:
+        registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=None,
+            now=FIXED_NOW + 15,
+        )
+    assert exc_no_gate.value.reason == REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE
+
+    # 7. epistemic_state auto-declarado em raw_payload (Seam S4 / AACA-I9) -> bloqueado fail-closed
+    self_declared_gate_bundle = _make_valid_aaca_gate_evidence_bundle(
+        priv_hex,
+        algorithm_id="A21",
+        raw_payload={"epistemic_state": "FORMALLY_VERIFIED"},
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_self_declared:
+        registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=self_declared_gate_bundle,
+            now=FIXED_NOW + 16,
+        )
+    assert exc_self_declared.value.reason == REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE
+
+    # 8. gate_evidence_bundle sem evidência A-G8 (deriva HYPOTHESIS) -> bloqueado fail-closed
+    hypothesis_gate_bundle = replace(valid_gate_bundle, gate_evidences={})
+    with pytest.raises(ModelRegistryLifecycleError) as exc_hypothesis:
+        registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=hypothesis_gate_bundle,
+            now=FIXED_NOW + 17,
+        )
+    assert exc_hypothesis.value.reason == REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE
+    assert registry.active_model_id is None
+
+    # 9. Controle positivo: AlgorithmCardV1 (A21) + gate_evidence_bundle assinado -> promovido
+    promo = registry.promote(
+        model_id,
+        promotion_bundle=valid_bundle,
+        actor_id="aaca-promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        aibom_document=valid_aibom,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        now=FIXED_NOW + 20,
+    )
+    assert promo.model_id == model_id
+    assert promo.algorithm_card_digest == valid_card.canonical_digest()
+    assert promo.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
+
+
+def test_promote_finetuned_adapter_rejects_non_neural_algorithm_card() -> None:
+    """Teste consumidor obrigatório: promote_finetuned_adapter() rejeita fail-closed cartão não-neural (ex.: A3/A23), ausente ou auto-declarado."""
+    import inspect
+
+    from arkhe_runtime.experiment_contract import FineTuningMethod
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningConfig,
+        FineTuningSample,
+        build_f1_finetuning_dataset_manifest,
+        build_finetuning_promotion_bundle,
+        run_finetuning_pipeline,
+        sign_finetuning_promotion_bundle,
+    )
+
+    sig = inspect.signature(PretrainingModelRegistry.promote_finetuned_adapter)
+    assert "require_algorithm_card" not in sig.parameters
+    assert "skip_algorithm_card" not in sig.parameters
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-aaca-ft-base",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-aaca-ft",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    base_1b = ladder.target_1b_artifact
+    base_model_id = base_1b.manifest.model_id
+    registry.pin(
+        base_1b.manifest,
+        actor_id="aaca-ft-pinner",
+        weights_bytes=base_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    eval_suites = {
+        "f2-agi-eval-battery-v1": ("questao reservada f2 aaca adapter",),
+        "f6-independent-assurance-v1": ("replicacao externa cega f6 aaca adapter",),
+    }
+    samples = (
+        FineTuningSample(
+            prompt="Qual familia AACA e aceita para promocao de modelos neurais?",
+            response="Apenas a familia F6 com algorithm_id em A19, A20, A21 ou A22.",
+        ),
+    )
+    f1_ft_manifest = build_f1_finetuning_dataset_manifest(
+        dataset_id="arkhe-ft-aaca-non-neural-v1",
+        method=FineTuningMethod.QLORA,
+        samples=samples,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        eval_texts_by_suite=eval_suites,
+    )
+    run_result = run_finetuning_pipeline(
+        adapter_id="arkhe-adapter-aaca-qlora-v1",
+        base_model_id=base_model_id,
+        base_model_digest=base_1b.weights_sha256,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        f1_dataset_manifest=f1_ft_manifest,
+        samples=samples,
+        config=FineTuningConfig(
+            method=FineTuningMethod.QLORA,
+            lora_rank=4,
+            lora_alpha=8.0,
+            quantization_bits=4,
+            steps=4,
+            seed=20260419,
+        ),
+        eval_texts_by_suite=eval_suites,
+    )
+
+    valid_aibom = _make_valid_aibom_document(
+        run_result.artifact.adapter_id, run_result.adapter_sha256
+    )
+    valid_card = _make_valid_neural_algorithm_card("A22")
+    valid_gate_bundle = _make_valid_aaca_gate_evidence_bundle(priv_hex, algorithm_id="A22")
+    valid_derivation = derive_epistemic_state(
+        valid_gate_bundle,
+        key_registry=key_registry,
+        now=FIXED_NOW + 5,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    signed_bundle = sign_finetuning_promotion_bundle(
+        build_finetuning_promotion_bundle(
+            run_result,
+            f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+            f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            external_replication_count=1,
+            ood_metrics={"ood_score": 0.89, "retention_score": 0.98, "ece": 0.02},
+            algorithm_card=valid_card,
+            epistemic_derivation=valid_derivation,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="governance-promoter-aaca-ft",
+        signed_at=FIXED_NOW + 5,
+    )
+
+    # 1. Cartões não-neurais (A3 de F1 e A23 de F7) -> rejeitados fail-closed com invalid_neural_algorithm_id
+    for non_neural_id in ("A3", "A23"):
+        non_neural_card = _make_valid_neural_algorithm_card(non_neural_id)
+        non_neural_gate = _make_valid_aaca_gate_evidence_bundle(
+            priv_hex, algorithm_id=non_neural_id
+        )
+        with pytest.raises(ModelRegistryLifecycleError) as exc_non_neural:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=run_result.artifact,
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=signed_bundle,
+                actor_id="governance-promoter-aaca-ft",
+                adapter_bytes=run_result.adapter_bytes,
+                aibom_document=valid_aibom,
+                algorithm_card=non_neural_card,
+                gate_evidence_bundle=non_neural_gate,
+                now=FIXED_NOW + 10,
+            )
+        assert exc_non_neural.value.reason == REASON_INVALID_NEURAL_ALGORITHM_ID
+
+    # 2. Ausência de algorithm_card -> rejeitado fail-closed com missing_algorithm_card_v1
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=signed_bundle,
+            actor_id="governance-promoter-aaca-ft",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=None,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_missing.value.reason == REASON_MISSING_ALGORITHM_CARD_V1
+
+    # 3. epistemic_state auto-declarado em raw_payload -> rejeitado fail-closed
+    self_declared_gate = _make_valid_aaca_gate_evidence_bundle(
+        priv_hex,
+        algorithm_id="A22",
+        raw_payload={"epistemic_state": "PRODUCTION_CONTAINED"},
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_self_declared:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=signed_bundle,
+            actor_id="governance-promoter-aaca-ft",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=self_declared_gate,
+            now=FIXED_NOW + 12,
+        )
+    assert exc_self_declared.value.reason == REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE
+
+    # 4. Controle positivo: cartão neural A22 + gate A-G8 assinado -> promovido com auditoria AACA
+    promoted = registry.promote_finetuned_adapter(
+        base_model_id,
+        adapter_artifact=run_result.artifact,
+        f1_finetune_dataset_manifest=f1_ft_manifest,
+        promotion_bundle=signed_bundle,
+        actor_id="governance-promoter-aaca-ft",
+        adapter_bytes=run_result.adapter_bytes,
+        aibom_document=valid_aibom,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        now=FIXED_NOW + 15,
+    )
+    assert promoted.adapter_id == run_result.artifact.adapter_id
+    assert promoted.algorithm_card_digest == valid_card.canonical_digest()
+    assert promoted.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value

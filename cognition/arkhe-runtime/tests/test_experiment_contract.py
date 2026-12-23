@@ -1939,6 +1939,10 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             shard_report_digest=shard_report.report_digest,
             mup_evidence_digest=measured_mup_spec.evidence_digest,
             tokenizer_digest=tok_spec.frozen_sha256,
+            algorithm_card_digest=HEX_A,
+            algorithm_id="A21",
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest=HEX_B,
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)

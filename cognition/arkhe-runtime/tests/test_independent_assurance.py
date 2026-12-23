@@ -1224,6 +1224,10 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         shard_report_digest=_hex64("5"),
         mup_evidence_digest=_hex64("6"),
         tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -1463,6 +1467,10 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             shard_report_digest=shard_report_digest,
             mup_evidence_digest=mup_evidence_digest,
             tokenizer_digest=tokenizer_digest,
+            algorithm_card_digest=_hex64("a"),
+            algorithm_id="A21",
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest=_hex64("b"),
             global_agi_validated=False,
         )
 
@@ -1855,6 +1863,10 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         shard_report_digest=shard_report_self_declared.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
         tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
         global_agi_validated=False,
     )
     dec_self_declared = gate.evaluate(
@@ -1956,6 +1968,10 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         shard_report_digest=shard_report_measured.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
         tokenizer_digest=measured_tokenizer.frozen_sha256,
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
         global_agi_validated=False,
     )
     dec_measured = gate.enforce(
@@ -3004,6 +3020,10 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         shard_report_digest=shard_digest,
         mup_evidence_digest=mup_digest,
         tokenizer_digest=tokenizer_digest,
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -3588,3 +3608,169 @@ def test_independent_assurance_enforces_m7_governance_gate_evidence_ladder():
     assert (
         approved_decision.metadata["m7_governance"]["effective_state"] == "INDEPENDENTLY_REPRODUCED"
     )
+
+
+def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
+    """Teste consumidor obrigatório: PretrainingPromotionGate bloqueia AlgorithmCard ausente, não-neural ou epistemic_state UNVERIFIED/HYPOTHESIS/auto-declarado."""
+    from arkhe_runtime.independent_assurance import (
+        REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+        REASON_INVALID_NEURAL_ALGORITHM_ID,
+        REASON_MISSING_ALGORITHM_CARD_V1,
+        REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-aaca-epistemic-check",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-aaca-epistemic-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-aaca-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.40,
+        confidence_interval=(1.32, 1.48),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    card_digest = _hex64("a")
+    derivation_digest = _hex64("b")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=card_digest,
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=derivation_digest,
+        global_agi_validated=False,
+    )
+
+    # 1. Ausência de algorithm_card_digest -> bloqueado fail-closed
+    missing_card_bundle = replace(valid_bundle, algorithm_card_digest=None)
+    dec_missing_card = gate.evaluate(
+        missing_card_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_missing_card.eligible is False
+    assert REASON_MISSING_ALGORITHM_CARD_V1 in dec_missing_card.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_missing:
+        gate.enforce(
+            missing_card_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=fx["manifest"],
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+    assert REASON_MISSING_ALGORITHM_CARD_V1 in exc_missing.value.reasons
+
+    # 2. algorithm_id fora da família neural F6 (A19-A22) ou vazio -> bloqueado fail-closed
+    for bad_algo_id, expected_reason in (
+        ("A3", REASON_INVALID_NEURAL_ALGORITHM_ID),
+        ("A18", REASON_INVALID_NEURAL_ALGORITHM_ID),
+        ("A23", REASON_INVALID_NEURAL_ALGORITHM_ID),
+        ("", REASON_MISSING_ALGORITHM_CARD_V1),
+    ):
+        bad_algo_bundle = replace(valid_bundle, algorithm_id=bad_algo_id)
+        dec_bad_algo = gate.evaluate(
+            bad_algo_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=fx["manifest"],
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_bad_algo.eligible is False
+        assert expected_reason in dec_bad_algo.reasons
+
+    # 3. epistemic_state UNVERIFIED, HYPOTHESIS, auto-declarado ou sem epistemic_derivation_digest -> bloqueado
+    for bad_state in ("UNVERIFIED", "HYPOTHESIS", "SELF_DECLARED", "", None):
+        bad_state_bundle = replace(valid_bundle, derived_epistemic_state=bad_state)
+        dec_bad_state = gate.evaluate(
+            bad_state_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=fx["manifest"],
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_bad_state.eligible is False
+        assert REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE in dec_bad_state.reasons
+
+    missing_derivation_bundle = replace(valid_bundle, epistemic_derivation_digest=None)
+    dec_no_deriv = gate.evaluate(
+        missing_derivation_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_no_deriv.eligible is False
+    assert REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE in dec_no_deriv.reasons
+
+    # 4. Divergência de algorithm_card_digest contra expected_algorithm_card_digest -> bloqueado
+    dec_mismatch = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_algorithm_card_digest=_hex64("f"),
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_mismatch.eligible is False
+    assert REASON_ALGORITHM_CARD_DIGEST_MISMATCH in dec_mismatch.reasons
+
+    # 5. Controle positivo: cartão neural A21 + epistemic_state derivado + derivation_digest -> aprovado
+    dec_ok = gate.enforce(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_algorithm_card_digest=card_digest,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.global_agi_validated is False
