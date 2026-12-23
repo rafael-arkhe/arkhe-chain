@@ -285,6 +285,16 @@ pub trait AnchorPersistence: Send + Sync {
     }
 }
 
+/// Linha JSONL tipada de registro de âncora gravada por [`FileAnchorStore`].
+#[allow(dead_code)]
+#[derive(Debug, Serialize)]
+struct AnchorRecordLine<'a> {
+    record_hash: &'a str,
+    mmr_root: &'a str,
+    leaf_index: usize,
+    anchor_ref: &'a str,
+}
+
 /// Persistência de âncora em arquivo dedicado fora do banco SQLite WAL.
 #[derive(Debug, Clone)]
 pub struct FileAnchorStore {
