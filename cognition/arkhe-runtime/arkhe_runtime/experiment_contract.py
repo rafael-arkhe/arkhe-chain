@@ -681,6 +681,19 @@ def _jcs_encode_number(value: int | float) -> str:
     return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
 
 
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (UTF-8 -> NFC -> JCS)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ExperimentContractError(
+            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}",
+            reason="invalid_jcs_utf8_string",
+            invariant="F0-I03",
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
 def _jcs_encode_value(value: Any) -> str:
     """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) com semântica fechada.
 
@@ -697,22 +710,29 @@ def _jcs_encode_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return _jcs_encode_number(value)
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
     if isinstance(value, Mapping):
-        str_keys: list[str] = []
-        for key in value:
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
             if not isinstance(key, str):
                 raise ExperimentContractError(
                     f"Chave de objeto JCS deve ser string: {key!r}",
                     reason="invalid_jcs_object_key",
                     invariant="F0-I03",
                 )
-            str_keys.append(key)
-        sorted_keys = sorted(str_keys, key=lambda k: k.encode("utf-16-be"))
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise ExperimentContractError(
+                    f"Colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
+                    invariant="F0-I03",
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
         members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(value[k])}"
+            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(normalized_items[k])}"
             for k in sorted_keys
         ]
         return "{" + ",".join(members) + "}"
