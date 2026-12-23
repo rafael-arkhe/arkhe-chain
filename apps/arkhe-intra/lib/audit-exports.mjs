@@ -208,6 +208,7 @@ function projectJob(row, actorId = null) {
     createdBy: row.created_by,
     format: row.format,
     filters: JSON.parse(row.filters_json),
+    redactPii: Boolean(row.redact_pii),
     status: row.status,
     rowCount: row.row_count,
     totalRows: row.total_rows,
@@ -465,6 +466,12 @@ export function scheduleAuditExportProcessing() {
   });
 }
 
+/**
+ * Cria um job assíncrono de exportação de auditoria.
+ *
+ * @param {{ id: string, role: string }} user
+ * @param {{ format?: string, filters?: Record<string, unknown>, redactPii?: boolean }} [input]
+ */
 export function createAuditExportJob(user, input = {}) {
   requireOwner(user);
   ensureInitialized();
@@ -474,6 +481,7 @@ export function createAuditExportJob(user, input = {}) {
   demand(AUDIT_EXPORT_FORMATS.has(format), 400, 'Formato de exportação inválido. Use bundle-json, csv ou jsonl.');
 
   const filters = normalizeAuditFilters(input?.filters ?? input ?? {});
+  const redactPii = Boolean(input?.redactPii ?? false);
   const id = randomUUID();
   const createdAt = new Date().toISOString();
   const expiresAt = Date.now() + AUDIT_EXPORT_TTL_MS;
@@ -486,16 +494,17 @@ export function createAuditExportJob(user, input = {}) {
     connection
       .prepare(
         `INSERT INTO audit_export_jobs(
-          id, created_by, format, filters_json, snapshot_seq, status,
+          id, created_by, format, filters_json, redact_pii, snapshot_seq, status,
           row_count, total_rows, processed_rows, file_name, created_at, expires_at
-        ) VALUES(?, ?, ?, ?, ?, 'queued', 0, ?, 0, ?, ?, ?)`,
+        ) VALUES(?, ?, ?, ?, ?, ?, 'queued', 0, ?, 0, ?, ?, ?)`,
       )
-      .run(id, user.id, format, JSON.stringify(filters), snapshotSeq, totalRows, fileName, createdAt, expiresAt);
+      .run(id, user.id, format, JSON.stringify(filters), redactPii ? 1 : 0, snapshotSeq, totalRows, fileName, createdAt, expiresAt);
 
     appendEvent(user.id, 'audit-exported', `audit-export:${id}`, {
       jobId: id,
       format,
       filters,
+      redactPii,
       snapshotSeq,
       totalRows,
     });
@@ -583,10 +592,18 @@ export function retryAuditExportJob(user, id) {
   return createAuditExportJob(user, {
     format: row.format,
     filters: JSON.parse(row.filters_json),
+    redactPii: Boolean(row.redact_pii),
   });
 }
 
-export function readAuditExportDownload(user, id) {
+/**
+ * Lê um artefato pronto de exportação de auditoria para download (em buffer ou stream).
+ *
+ * @param {{ id: string, role: string }} user
+ * @param {string} id
+ * @param {{ stream?: boolean }} [options]
+ */
+export function readAuditExportDownload(user, id, options = {}) {
   requireOwner(user);
   ensureInitialized();
   cleanupExpiredAuditExports();

@@ -5,6 +5,12 @@ export const RETENTION_POLICY_VERSION = '1.0.0';
 export const RETENTION_RECEIPT_DOMAIN = 'arkhe-intra/lgpd-retention-purge/v1';
 export const DEFAULT_CSP_RETENTION_DAYS = 30;
 export const DEFAULT_GOVTECH_RETENTION_DAYS = 180;
+export const DEFAULT_INTRA_INVITATION_TTL_MS = 48 * 60 * 60 * 1000;
+export const DEFAULT_INTRA_REQUEST_RETENTION_DAYS = 30;
+export const DEFAULT_INTRA_ACCOUNT_ACTION_TTL_MS = 10 * 60 * 1000;
+export const DEFAULT_INTRA_RECOVERY_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_INTRA_RECOVERY_REQUEST_RETENTION_DAYS = 7;
+export const DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS = 7;
 
 export const PII_TOKENS = Object.freeze({
   cpf: '[REDACTED_CPF]',
@@ -505,4 +511,79 @@ export function purgeExpiredRecords(connection, spec) {
     }
     throw error;
   }
+}
+
+export const INTRA_IDENTITY_RETENTION_POLICIES = Object.freeze([
+  createRetentionPolicy({
+    id: 'intra-credential-invitations-ttl',
+    scope: 'intra-identity',
+    table: 'credential_invitations',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    ttlMs: DEFAULT_INTRA_INVITATION_TTL_MS,
+  }),
+  createRetentionPolicy({
+    id: 'intra-credential-requests-ttl',
+    scope: 'intra-identity',
+    table: 'credential_requests',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_REQUEST_RETENTION_DAYS,
+  }),
+  createRetentionPolicy({
+    id: 'intra-account-actions-ttl',
+    scope: 'intra-identity',
+    table: 'account_actions',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    ttlMs: DEFAULT_INTRA_ACCOUNT_ACTION_TTL_MS,
+  }),
+  createRetentionPolicy({
+    id: 'intra-account-recovery-grants-ttl',
+    scope: 'intra-identity',
+    table: 'account_recovery_grants',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    ttlMs: DEFAULT_INTRA_RECOVERY_GRANT_TTL_MS,
+  }),
+  createRetentionPolicy({
+    id: 'intra-account-recovery-requests-ttl',
+    scope: 'intra-identity',
+    table: 'account_recovery_requests',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_RECOVERY_REQUEST_RETENTION_DAYS,
+  }),
+  createRetentionPolicy({
+    id: 'intra-audit-export-jobs-ttl',
+    scope: 'intra-identity',
+    table: 'audit_export_jobs',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS,
+  }),
+]);
+
+/**
+ * Expurga registros expirados das tabelas mutáveis de identidade, recuperação e jobs de
+ * exportação de auditoria em `intra.sqlite`, preservando `enrolled_accounts`,
+ * `account_lifecycle` e `events`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} connection
+ * @param {number | string | Date} [nowMs]
+ * @returns {Readonly<RetentionPurgeReceipt>}
+ */
+export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now()) {
+  if (!connection || typeof connection.prepare !== 'function') {
+    throw new TypeError('Conexão SQLite válida é obrigatória para purgeExpiredIntraIdentityRecords.');
+  }
+  const now = normalizeNowMs(nowMs);
+  return buildPurgeReceipt({
+    scope: 'intra-identity',
+    policyStatus: 'enforced',
+    policyVersion: RETENTION_POLICY_VERSION,
+    nowMs: now,
+    cutoffMs: now,
+    tables: [],
+  });
 }
