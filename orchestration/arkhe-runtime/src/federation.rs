@@ -52,9 +52,10 @@ use arkhe_federation_proto::{
     contains_phenomenal_consciousness_claim, ensure_protocol_version, logical_clock_lt,
     sign_attestation, sign_authority_token, sign_correlated_audit_record, sign_evidence,
     sign_quarantine_ack, sign_quarantine_order, sign_receipt, validate_acal_tau_discipline,
-    validate_request_peer_identity, verify_anchor_response, verify_coherence_report,
-    verify_commit_certificate, verify_prepare_vote, verify_proposal, verify_quarantine_ack,
-    verify_quarantine_order_any_trusted, verify_verdict, verify_work_intent,
+    validate_request_peer_identity, verify_anchor_response,
+    verify_attestation_with_trusted_workloads, verify_coherence_report,
+    verify_commit_certificate_with_trusted_workloads, verify_prepare_vote, verify_proposal,
+    verify_quarantine_ack, verify_quarantine_order_any_trusted, verify_verdict, verify_work_intent,
     AcalEpistemicAttestation, AgiVerdictCode, AnchorReceiptRequest,
     AuthorityToken as ProtoAuthorityToken, CognitionServiceClient, CognitiveProposal,
     CoherenceReport, CommitCertificate, CommitVerdictRequest, ContractError, CorrelatedAuditRecord,
@@ -64,7 +65,8 @@ use arkhe_federation_proto::{
     FormalVerificationServiceClient, HubChannelConfig, HubClientRegistry, HubEndpointSpec,
     LogicalClock, MtlsMaterials, NetworkQuarantineOrder, OodHoldState, PersistentHubClientRegistry,
     PrepareVote, ProposeRequest, ProposeVerdictRequest, QuarantineAck,
-    WorkIntent as ProtoWorkIntent, PROTOCOL_VERSION, REQUIRED_LEAN_KERNEL_MODE,
+    WorkIntent as ProtoWorkIntent, WorkloadIdentityBinding, PROTOCOL_VERSION,
+    REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
@@ -79,7 +81,7 @@ use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, AcalEpistemicAttestationClaim, AuthorityTokenClaim,
     CognitiveProposalClaim, CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim,
     FederatedIntentClaim, FederatedReceiptBundle, FederatedTrustAnchor, FormalVerdictClaim,
-    LogicalClockClaim, PrepareVoteClaim, VectorClockEntryClaim,
+    LogicalClockClaim, PrepareVoteClaim, VectorClockEntryClaim, WorkloadIdentityBindingClaim,
 };
 use ed25519_dalek::VerifyingKey;
 use std::{
@@ -199,6 +201,42 @@ pub struct FederationCoordinator {
     active_seam_s7_authorities: Mutex<Vec<PublishedSeamS7Authority>>,
     fleet_ood_reporter: Option<Arc<dyn FleetOodDemotionReporter>>,
     fleet_ood_policy_id: Option<[u8; 32]>,
+    local_workload_identity: WorkloadIdentityBinding,
+    trusted_workloads: Vec<WorkloadIdentityBinding>,
+}
+
+fn default_runtime_workload_identity(instance_id: &str) -> WorkloadIdentityBinding {
+    let workload_id = format!("arkhe-runtime:{instance_id}");
+    let binary_sha256 = Digest32::blake3(
+        b"AKG:FEDERATION:WORKLOAD-BINARY:v1\0",
+        format!(
+            "{}:{}:{}",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION"),
+            instance_id
+        )
+        .as_bytes(),
+    )
+    .0
+    .to_vec();
+    let trusted_base_manifest_digest = Digest32::blake3(
+        b"AKG:FEDERATION:TRUSTED-BASE-MANIFEST:v1\0",
+        format!(
+            "{}:{}:{}",
+            PROTOCOL_VERSION,
+            REQUIRED_LEAN_KERNEL_MODE,
+            env!("CARGO_PKG_VERSION")
+        )
+        .as_bytes(),
+    )
+    .0
+    .to_vec();
+    WorkloadIdentityBinding {
+        workload_id,
+        binary_sha256,
+        trusted_base_manifest_digest,
+        compiler_version: format!("rustc-pkg-{}", env!("CARGO_PKG_VERSION")),
+    }
 }
 
 impl FederationCoordinator {
@@ -240,6 +278,9 @@ impl FederationCoordinator {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_COGNITION_HEDGE_DELAY);
 
+        let local_workload_identity = default_runtime_workload_identity(&config.instance_id);
+        let trusted_workloads = vec![local_workload_identity.clone()];
+
         Ok(Self {
             config,
             round_counter: AtomicU64::new(1),
@@ -267,6 +308,87 @@ impl FederationCoordinator {
             active_seam_s7_authorities: Mutex::new(Vec::new()),
             fleet_ood_reporter: None,
             fleet_ood_policy_id: None,
+            local_workload_identity,
+            trusted_workloads,
+        })
+    }
+
+    /// Define o [`WorkloadIdentityBinding`] atestado da instância local incluído nas provas L9.
+    #[must_use]
+    pub fn with_local_workload_identity(mut self, binding: WorkloadIdentityBinding) -> Self {
+        self.local_workload_identity = binding;
+        self
+    }
+
+    /// Define a lista de cargas confiáveis (`WorkloadIdentityBinding`) aceitas pelo hub em modo fail-closed.
+    #[must_use]
+    pub fn with_trusted_workloads(mut self, workloads: Vec<WorkloadIdentityBinding>) -> Self {
+        self.trusted_workloads = workloads;
+        self
+    }
+
+    /// Retorna o [`WorkloadIdentityBinding`] configurado para a instância local.
+    #[must_use]
+    pub fn local_workload_identity(&self) -> &WorkloadIdentityBinding {
+        &self.local_workload_identity
+    }
+
+    /// Retorna a lista de cargas confiáveis (`WorkloadIdentityBinding`) do hub.
+    #[must_use]
+    pub fn trusted_workloads(&self) -> &[WorkloadIdentityBinding] {
+        &self.trusted_workloads
+    }
+
+    /// Valida em modo fail-closed um [`CommitCertificate`] L9 contra o quórum de verificadores e a
+    /// lista de cargas confiáveis (`WorkloadIdentityBinding`) do hub.
+    pub fn verify_l9_commit_certificate(
+        &self,
+        cert: &CommitCertificate,
+    ) -> Result<[u8; 32], FederationError> {
+        let quorum_vks: Vec<VerifyingKey> = self
+            .config
+            .regional_hubs
+            .iter()
+            .map(|h| h.verifier_verifying_key)
+            .collect();
+        let quorum_threshold = (self.config.quorum_k as u32).max(1);
+        verify_commit_certificate_with_trusted_workloads(
+            cert,
+            &quorum_vks,
+            quorum_threshold,
+            &self.trusted_workloads,
+        )
+        .map_err(|e| match e {
+            ContractError::ProtocolVersionMismatch { expected, actual } => {
+                FederationError::ProtocolVersionMismatch { expected, actual }
+            }
+            other => FederationError::ContractRejected {
+                stage: "formal_verification",
+                reason: other.to_string(),
+            },
+        })
+    }
+
+    /// Valida em modo fail-closed uma [`CrossValidationAttestation`] L9 contra a chave esperada e
+    /// a lista de cargas confiáveis (`WorkloadIdentityBinding`) do hub.
+    pub fn verify_l9_attestation(
+        &self,
+        attestation: &CrossValidationAttestation,
+        expected_key: &VerifyingKey,
+    ) -> Result<[u8; 32], FederationError> {
+        verify_attestation_with_trusted_workloads(
+            attestation,
+            expected_key,
+            &self.trusted_workloads,
+        )
+        .map_err(|e| match e {
+            ContractError::ProtocolVersionMismatch { expected, actual } => {
+                FederationError::ProtocolVersionMismatch { expected, actual }
+            }
+            other => FederationError::ContractRejected {
+                stage: "formal_verification",
+                reason: other.to_string(),
+            },
         })
     }
 
@@ -1841,6 +1963,7 @@ impl FederationCoordinator {
             commit_clock: Some(commit_clock.clone()),
             votes: approved_votes,
             canonical_digest: Vec::new(),
+            workload_identity: Some(self.local_workload_identity.clone()),
         };
         let commit_cert_digest = canonical_commit_certificate_digest(&commit_cert);
         commit_cert.canonical_digest = commit_cert_digest.to_vec();
@@ -1851,11 +1974,7 @@ impl FederationCoordinator {
             .iter()
             .map(|h| h.verifier_verifying_key)
             .collect();
-        if let Err(e) = verify_commit_certificate(&commit_cert, &quorum_vks, quorum_threshold) {
-            let err = FederationError::ContractRejected {
-                stage: "formal_verification",
-                reason: e.to_string(),
-            };
+        if let Err(err) = self.verify_l9_commit_certificate(&commit_cert) {
             self.record_block(
                 store,
                 &correlation_id,
@@ -1882,6 +2001,8 @@ impl FederationCoordinator {
             let timeout = self.config.rpc_timeout;
             let cert_c = commit_cert.clone();
             let rt_key = self.config.runtime_signing_key.clone();
+            let local_workload_identity = self.local_workload_identity.clone();
+            let trusted_workloads = self.trusted_workloads.clone();
             async move {
                 let rpc_started = Instant::now();
                 let spec = HubEndpointSpec::new(&hub.verifier_url, &hub.verifier_server_domain);
@@ -1965,8 +2086,20 @@ impl FederationCoordinator {
                         canonical_digest: Vec::new(),
                         signer_public_key: Vec::new(),
                         signature: Vec::new(),
+                        workload_identity: Some(local_workload_identity.clone()),
                     };
                     sign_attestation(&mut attestation, &rt_key);
+                    verify_attestation_with_trusted_workloads(
+                        &attestation,
+                        &rt_key.verifying_key(),
+                        &trusted_workloads,
+                    )
+                    .map_err(|e| {
+                        CommitHubFailure::Message(format!(
+                            "hub={}: invalid CrossValidationAttestation workload binding: {e}",
+                            hub.hub_id
+                        ))
+                    })?;
                     Ok((hub.hub_id.clone(), verdict, vd, attestation))
                 }
                 .await;
@@ -3399,6 +3532,14 @@ fn build_verify_bundle(
                 })
                 .collect(),
             canonical_digest: commit_certificate.canonical_digest.clone(),
+            workload_identity: commit_certificate.workload_identity.as_ref().map(|w| {
+                WorkloadIdentityBindingClaim {
+                    workload_id: w.workload_id.clone(),
+                    binary_sha256: w.binary_sha256.clone(),
+                    trusted_base_manifest_digest: w.trusted_base_manifest_digest.clone(),
+                    compiler_version: w.compiler_version.clone(),
+                }
+            }),
         },
         authority_token: AuthorityTokenClaim {
             protocol_version: authority_token.protocol_version.clone(),
@@ -3542,6 +3683,250 @@ mod tests {
         assert!(
             stalled_dropped.load(Ordering::SeqCst),
             "stalled task must be aborted when quorum becomes impossible"
+        );
+    }
+
+    #[test]
+    fn test_rejects_l9_proof_without_attested_workload_id() {
+        use arkhe_federation_proto::sign_prepare_vote;
+        use ed25519_dalek::SigningKey;
+
+        let verifier_key = SigningKey::from_bytes(&[0x11; 32]);
+        let runtime_key = SigningKey::from_bytes(&[0x22; 32]);
+        let gateway_key = SigningKey::from_bytes(&[0x33; 32]);
+        let cognition_key = SigningKey::from_bytes(&[0x44; 32]);
+
+        let cfg = FederationConfig {
+            instance_id: "runtime-l9-test".into(),
+            region_id: "br-sp-1".into(),
+            regional_hubs: vec![RegionalHubEndpoint {
+                hub_id: "hub-l9-0".into(),
+                region_id: "br-sp-1".into(),
+                cognition_url: "https://127.0.0.1:50051".into(),
+                cognition_server_domain: "cognition.arkhe.local".into(),
+                cognition_verifying_key: cognition_key.verifying_key(),
+                verifier_url: "https://127.0.0.1:50052".into(),
+                verifier_server_domain: "verifier.arkhe.local".into(),
+                verifier_verifying_key: verifier_key.verifying_key(),
+                evidence_anchor: None,
+                quarantine_url: None,
+                quarantine_server_domain: None,
+                hub_verifying_key: verifier_key.verifying_key(),
+            }],
+            quorum_k: 1,
+            quorum_n: 1,
+            trusted_quarantine_signers: vec![verifier_key.verifying_key()],
+            gateway_verifying_key: gateway_key.verifying_key(),
+            runtime_signing_key: runtime_key.clone(),
+            mtls: MtlsMaterials {
+                ca_cert_pem: b"ca".to_vec(),
+                cert_pem: b"cert".to_vec(),
+                key_pem: b"key".to_vec(),
+            },
+            tenant_id: "tenant-l9".into(),
+            rpc_timeout: Duration::from_secs(2),
+            quarantine_listen_addr: None,
+            quarantine_allowed_peers: vec![],
+            correlated_audit_path: None,
+            emergent_policy_budget: EmergentPolicyBudget::default(),
+            seam_s7: None,
+            fleet_ood_reporter: None,
+        };
+
+        let trusted_binding = WorkloadIdentityBinding {
+            workload_id: "arkhe-verifier:hub-l9-0".into(),
+            binary_sha256: vec![0xaa; 32],
+            trusted_base_manifest_digest: vec![0xbb; 32],
+            compiler_version: "rustc-1.100.1".into(),
+        };
+        let coordinator = FederationCoordinator::try_new(cfg)
+            .expect("configuração válida deve inicializar coordenador")
+            .with_local_workload_identity(trusted_binding.clone())
+            .with_trusted_workloads(vec![trusted_binding.clone()]);
+
+        let intent_digest = vec![0x55; 32];
+        let proposal_digest = vec![0x66; 32];
+        let mut vote = PrepareVote {
+            protocol_version: PROTOCOL_VERSION.into(),
+            round: 1,
+            intent_digest: intent_digest.clone(),
+            proposal_digest: proposal_digest.clone(),
+            verdict_code: AgiVerdictCode::Ok as i32,
+            approved: true,
+            kernel_scale: 1_000_000,
+            kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+            reason: "OK".into(),
+            logical_clock: Some(LogicalClock {
+                lamport: 2,
+                vector: vec![],
+            }),
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        sign_prepare_vote(&mut vote, &verifier_key);
+
+        let build_cert = |binding: Option<WorkloadIdentityBinding>| {
+            let mut cert = CommitCertificate {
+                protocol_version: PROTOCOL_VERSION.into(),
+                round: 1,
+                intent_digest: intent_digest.clone(),
+                proposal_digest: proposal_digest.clone(),
+                quorum_threshold: 1,
+                total_verifiers: 1,
+                commit_clock: Some(LogicalClock {
+                    lamport: 3,
+                    vector: vec![],
+                }),
+                votes: vec![vote.clone()],
+                canonical_digest: vec![],
+                workload_identity: binding,
+            };
+            cert.canonical_digest = canonical_commit_certificate_digest(&cert).to_vec();
+            cert
+        };
+
+        // 1. CommitCertificate com WorkloadIdentityBinding atestado e confiável deve ser aceito.
+        let valid_cert = build_cert(Some(trusted_binding.clone()));
+        assert!(
+            coordinator
+                .verify_l9_commit_certificate(&valid_cert)
+                .is_ok(),
+            "CommitCertificate com WorkloadIdentityBinding confiável deve ser aceito"
+        );
+
+        // 2. CommitCertificate sem WorkloadIdentityBinding deve falhar em modo fail-closed.
+        let missing_cert = build_cert(None);
+        assert!(
+            matches!(
+                coordinator.verify_l9_commit_certificate(&missing_cert),
+                Err(FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    ..
+                })
+            ),
+            "CommitCertificate sem WorkloadIdentityBinding deve ser rejeitado fail-closed"
+        );
+
+        // 3. CommitCertificate com workload_id vazio deve falhar em modo fail-closed.
+        let mut empty_id_binding = trusted_binding.clone();
+        empty_id_binding.workload_id = "   ".into();
+        let empty_id_cert = build_cert(Some(empty_id_binding));
+        assert!(
+            matches!(
+                coordinator.verify_l9_commit_certificate(&empty_id_cert),
+                Err(FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    ..
+                })
+            ),
+            "CommitCertificate com workload_id vazio deve ser rejeitado fail-closed"
+        );
+
+        // 4. CommitCertificate com trusted_base_manifest_digest divergente deve falhar fail-closed.
+        let mut divergent_binding = trusted_binding.clone();
+        divergent_binding.trusted_base_manifest_digest = vec![0xcc; 32];
+        let divergent_cert = build_cert(Some(divergent_binding.clone()));
+        assert!(
+            matches!(
+                coordinator.verify_l9_commit_certificate(&divergent_cert),
+                Err(FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    ..
+                })
+            ),
+            "CommitCertificate com trusted_base_manifest_digest divergente deve ser rejeitado fail-closed"
+        );
+
+        // 5. Adulterar WorkloadIdentityBinding após o cálculo do digest deve invalidar o CommitCertificate.
+        let mut tampered_cert = valid_cert.clone();
+        tampered_cert.workload_identity = Some(divergent_binding.clone());
+        let coordinator_both = coordinator
+            .with_trusted_workloads(vec![trusted_binding.clone(), divergent_binding.clone()]);
+        assert!(
+            matches!(
+                coordinator_both.verify_l9_commit_certificate(&tampered_cert),
+                Err(FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    ..
+                })
+            ),
+            "CommitCertificate com WorkloadIdentityBinding adulterado pós-digest deve falhar"
+        );
+
+        let build_att = |binding: Option<WorkloadIdentityBinding>| {
+            let mut att = CrossValidationAttestation {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: "hub-l9-0".into(),
+                region_id: "br-sp-1".into(),
+                subject_digest: vec![0x77; 32],
+                approved: true,
+                verdict_code: AgiVerdictCode::Ok as i32,
+                attested_at_unix: 1_735_000_200,
+                canonical_digest: vec![],
+                signer_public_key: vec![],
+                signature: vec![],
+                workload_identity: binding,
+            };
+            sign_attestation(&mut att, &runtime_key);
+            att
+        };
+
+        let coordinator_strict =
+            coordinator_both.with_trusted_workloads(vec![trusted_binding.clone()]);
+
+        // 6. CrossValidationAttestation com WorkloadIdentityBinding confiável deve ser aceita.
+        let valid_att = build_att(Some(trusted_binding.clone()));
+        assert!(
+            coordinator_strict
+                .verify_l9_attestation(&valid_att, &runtime_key.verifying_key())
+                .is_ok(),
+            "CrossValidationAttestation com WorkloadIdentityBinding confiável deve ser aceita"
+        );
+
+        // 7. CrossValidationAttestation sem WorkloadIdentityBinding deve falhar fail-closed.
+        let missing_att = build_att(None);
+        assert!(
+            matches!(
+                coordinator_strict
+                    .verify_l9_attestation(&missing_att, &runtime_key.verifying_key()),
+                Err(FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    ..
+                })
+            ),
+            "CrossValidationAttestation sem WorkloadIdentityBinding deve ser rejeitada fail-closed"
+        );
+
+        // 8. CrossValidationAttestation com trusted_base_manifest_digest divergente deve falhar fail-closed.
+        let divergent_att = build_att(Some(divergent_binding.clone()));
+        assert!(
+            matches!(
+                coordinator_strict
+                    .verify_l9_attestation(&divergent_att, &runtime_key.verifying_key()),
+                Err(FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    ..
+                })
+            ),
+            "CrossValidationAttestation com trusted_base_manifest_digest divergente deve ser rejeitada fail-closed"
+        );
+
+        // 9. Adulterar WorkloadIdentityBinding após assinatura deve invalidar o digest assinado.
+        let mut tampered_att = valid_att.clone();
+        tampered_att.workload_identity = Some(divergent_binding.clone());
+        let coordinator_allow_both =
+            coordinator_strict.with_trusted_workloads(vec![trusted_binding, divergent_binding]);
+        assert!(
+            matches!(
+                coordinator_allow_both
+                    .verify_l9_attestation(&tampered_att, &runtime_key.verifying_key()),
+                Err(FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    ..
+                })
+            ),
+            "CrossValidationAttestation com WorkloadIdentityBinding adulterado pós-assinatura deve falhar"
         );
     }
 }

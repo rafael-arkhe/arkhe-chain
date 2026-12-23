@@ -326,3 +326,112 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
     'Botão Verificar localmente deve permanecer desabilitado quando !receipt || !normalizeHexPublicKey(key)',
   );
 });
+
+test('test_pix_receipt_file_size_and_export_filename_contract', async () => {
+  const {
+    PIX_RECEIPT_MAX_BYTES,
+    validatePixReceiptFileSize,
+    buildPixVerificationExportFilename,
+  } = await import('../lib/client.ts');
+
+  assert.equal(PIX_RECEIPT_MAX_BYTES, 32768);
+
+  assert.deepEqual(validatePixReceiptFileSize(1), { ok: true });
+  assert.deepEqual(validatePixReceiptFileSize(32768), { ok: true });
+
+  const oversized = validatePixReceiptFileSize(32769);
+  assert.equal(oversized.ok, false);
+  assert.match(oversized.error, /32 KiB/);
+
+  const empty = validatePixReceiptFileSize(0);
+  assert.equal(empty.ok, false);
+
+  const negative = validatePixReceiptFileSize(-1);
+  assert.equal(negative.ok, false);
+
+  const nonFinite = validatePixReceiptFileSize(Number.NaN);
+  assert.equal(nonFinite.ok, false);
+
+  // Nome de arquivo determinístico e sanitizado
+  assert.equal(buildPixVerificationExportFilename(null), 'laudo-pix.json');
+  assert.equal(buildPixVerificationExportFilename(undefined), 'laudo-pix.json');
+  assert.equal(buildPixVerificationExportFilename({}), 'laudo-pix.json');
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: 'signature_valid_synthetic' }),
+    'laudo-pix-signature_valid_synthetic.json',
+  );
+  assert.equal(
+    buildPixVerificationExportFilename({ decision: 'SETTLEMENT_CONFIRMED' }),
+    'laudo-pix-settlement_confirmed.json',
+  );
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: '../../etc/passwd?x=1' }),
+    'laudo-pix-etc-passwd-x-1.json',
+  );
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: '///...///' }),
+    'laudo-pix.json',
+  );
+  const longToken = 'a'.repeat(120);
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: longToken }),
+    `laudo-pix-${'a'.repeat(64)}.json`,
+  );
+});
+
+test('test_pix_verifier_supports_json_upload_clear_copy_and_export', () => {
+  const verifierSource = readFileSync(new URL('../components/pix-verifier.tsx', import.meta.url), 'utf8');
+
+  // Upload .json com accept correto, disabled={busy}, reset de event.target.value e validação de tamanho
+  assert.match(
+    verifierSource,
+    /import\s*\{[^}]*\bvalidatePixReceiptFileSize\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar validatePixReceiptFileSize de ../lib/client',
+  );
+  assert.match(
+    verifierSource,
+    /<input[\s\S]*?type="file"[\s\S]*?accept="application\/json,\.json"[\s\S]*?disabled=\{busy\}[\s\S]*?onChange=\{[\s\S]*?event\.target\.value\s*=\s*''[\s\S]*?\}/,
+    'PixVerifier deve oferecer <input type="file" accept="application/json,.json" disabled={busy}> resetando event.target.value no onChange',
+  );
+
+  // Reutilização de CopyButton sobre o JSON serializado do resultado
+  assert.match(
+    verifierSource,
+    /import\s*\{\s*CopyButton\s*\}\s*from\s*['"]\.\/copy-button['"]/,
+    'PixVerifier deve reutilizar CopyButton de ./copy-button',
+  );
+  assert.match(
+    verifierSource,
+    /<CopyButton[\s\S]*?value=\{formattedResult\}/,
+    'PixVerifier deve passar o JSON serializado do resultado para CopyButton',
+  );
+
+  // Download .json usando buildPixVerificationExportFilename e revogação de Object URL
+  assert.match(
+    verifierSource,
+    /import\s*\{[^}]*\bbuildPixVerificationExportFilename\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar buildPixVerificationExportFilename de ../lib/client',
+  );
+  assert.match(
+    verifierSource,
+    /buildPixVerificationExportFilename\(result\)/,
+    'Download JSON deve derivar o nome do arquivo via buildPixVerificationExportFilename(result)',
+  );
+  assert.match(
+    verifierSource,
+    /URL\.revokeObjectURL\(/,
+    'Download JSON deve revogar o Object URL após disparo do download',
+  );
+
+  // Botão "Limpar" limpando recibo, chave, resultado e erro
+  assert.match(
+    verifierSource,
+    /function\s+clearAll\(\)\s*\{[\s\S]*?setReceipt\(''\)[\s\S]*?setKey\(''\)[\s\S]*?reset\(\)/,
+    'PixVerifier deve definir clearAll() limpando recibo, chave, resultado e erro',
+  );
+  assert.match(
+    verifierSource,
+    /<button[^>]*onClick=\{clearAll\}[^>]*>Limpar<\/button>/,
+    'PixVerifier deve renderizar botão "Limpar" conectado a clearAll',
+  );
+});

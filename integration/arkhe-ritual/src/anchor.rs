@@ -760,7 +760,7 @@ pub async fn persist_receipt_leaf(
     effect: Hash,
     audit_key: &VerifyingKey,
 ) -> Result<PersistedReceiptLeaf> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::store::begin_tenant_tx(pool, tenant).await?;
     sqlx::query(
         "INSERT INTO ritual_tenant_mmr_state(tenant) VALUES($1) ON CONFLICT(tenant) DO NOTHING",
     )
