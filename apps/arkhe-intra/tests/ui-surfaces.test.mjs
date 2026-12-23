@@ -2432,6 +2432,161 @@ test('unauthenticated Shell preserves pathname and search in /login?next= redire
   );
 });
 
+test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:1) e SC 4.1.2 (aria-pressed)', () => {
+  const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
+  const parseBlockVars = (source, selectorPattern) => {
+    const map = {};
+    for (const match of source.matchAll(selectorPattern)) {
+      for (const [, name, value] of match[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+        map[name.trim()] = value.trim();
+      }
+    }
+    return map;
+  };
+  const resolveTokenHex = (tokens, name, depth = 0) => {
+    assert.ok(depth < 10, `referência circular de token CSS ao resolver ${name}`);
+    const raw = tokens[name];
+    assert.ok(raw, `token CSS ausente: ${name} em packages/tokens/dist/tokens.css`);
+    const varRef = raw.match(/^var\((--[a-z0-9-]+)\)$/i);
+    if (varRef) return resolveTokenHex(tokens, varRef[1], depth + 1);
+    assert.match(raw, /^#[0-9a-f]{6}$/i, `esperado valor hex para ${name}, obtido ${raw}`);
+    return raw.toLowerCase();
+  };
+  const relativeLuminance = (hex) => {
+    const channels = [1, 3, 5].map((i) => {
+      const s = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const contrastRatio = (a, b) => {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+
+  const darkTokens = parseBlockVars(tokensCss, /(?:^|\n):root\s*\{([^}]+)\}/g);
+  const lightTokens = {
+    ...darkTokens,
+    ...parseBlockVars(tokensCss, /\[data-theme="light"\]\s*\{([^}]+)\}/g),
+  };
+
+  const lightInputBorder = resolveTokenHex(lightTokens, '--arkhe-input-border');
+  const lightPrimary = resolveTokenHex(lightTokens, '--arkhe-primary');
+  const lightPassBorder = resolveTokenHex(lightTokens, '--arkhe-pass-border');
+
+  assert.ok(
+    contrastRatio(lightInputBorder, '#ffffff') >= 3.0,
+    `--arkhe-input-border (${lightInputBorder}) sobre #ffffff deve atingir >= 3:1 (SC 1.4.11)`,
+  );
+  assert.ok(
+    contrastRatio(lightPrimary, '#f8fbff') >= 3.0,
+    `--arkhe-primary (${lightPrimary}) sobre #f8fbff deve atingir >= 3:1 (SC 1.4.11)`,
+  );
+  assert.ok(
+    contrastRatio(lightPassBorder, '#f5fcf8') >= 3.0,
+    `--arkhe-pass-border (${lightPassBorder}) sobre #f5fcf8 deve atingir >= 3:1 (SC 1.4.11)`,
+  );
+
+  // 1. apps/arkhe-intra/app/credentials.css (SC 1.4.11)
+  const credentialsCss = readFileSync(join(root, 'app/credentials.css'), 'utf8');
+
+  const keyChoiceRule = credentialsCss.match(/\.key-choice button\{([^}]+)\}/);
+  assert.ok(keyChoiceRule, 'credentials.css deve declarar a regra .key-choice button');
+  assert.match(
+    keyChoiceRule[1],
+    /border:\s*1px solid var\(--arkhe-input-border\)/,
+    '.key-choice button deve usar border: 1px solid var(--arkhe-input-border) (>= 3:1)',
+  );
+  assert.equal(
+    keyChoiceRule[1].includes('var(--arkhe-border)'),
+    false,
+    '.key-choice button não deve usar var(--arkhe-border) (< 3:1)',
+  );
+
+  const requestItemRule = credentialsCss.match(/\.credential-request-item\{([^}]+)\}/);
+  assert.ok(requestItemRule, 'credentials.css deve declarar a regra .credential-request-item');
+  assert.match(
+    requestItemRule[1],
+    /border:\s*1px solid var\(--arkhe-input-border\)/,
+    '.credential-request-item deve usar border: 1px solid var(--arkhe-input-border) (>= 3:1)',
+  );
+  assert.equal(
+    requestItemRule[1].includes('var(--arkhe-border)'),
+    false,
+    '.credential-request-item não deve usar var(--arkhe-border) (< 3:1)',
+  );
+
+  const onboardingLinkRule = credentialsCss.match(/\.onboarding-checklist li a\{([^}]+)\}/);
+  assert.ok(onboardingLinkRule, 'credentials.css deve declarar .onboarding-checklist li a');
+  assert.match(
+    onboardingLinkRule[1],
+    /border:\s*1px solid var\(--arkhe-input-border\)/,
+    '.onboarding-checklist li a deve usar border: 1px solid var(--arkhe-input-border) (>= 3:1)',
+  );
+  assert.equal(
+    /#e1e7f0/i.test(onboardingLinkRule[1]),
+    false,
+    '.onboarding-checklist li a não deve usar hex hardcoded #e1e7f0 (< 3:1)',
+  );
+
+  const onboardingHoverRule = credentialsCss.match(/\.onboarding-checklist li a:hover\{([^}]+)\}/);
+  assert.ok(onboardingHoverRule, 'credentials.css deve declarar .onboarding-checklist li a:hover');
+  assert.match(
+    onboardingHoverRule[1],
+    /border-color:\s*var\(--arkhe-primary\)/,
+    '.onboarding-checklist li a:hover deve usar border-color: var(--arkhe-primary) (>= 3:1)',
+  );
+  assert.equal(
+    /#93c5fd/i.test(onboardingHoverRule[1]),
+    false,
+    '.onboarding-checklist li a:hover não deve usar hex hardcoded #93c5fd (< 3:1)',
+  );
+
+  const onboardingDoneRule = credentialsCss.match(/\.onboarding-checklist li\.is-done a\{([^}]+)\}/);
+  assert.ok(onboardingDoneRule, 'credentials.css deve declarar .onboarding-checklist li.is-done a');
+  assert.match(
+    onboardingDoneRule[1],
+    /border-color:\s*var\(--arkhe-pass-border\)/,
+    '.onboarding-checklist li.is-done a deve usar border-color: var(--arkhe-pass-border) (>= 3:1)',
+  );
+  assert.equal(
+    /#cce5d7/i.test(onboardingDoneRule[1]),
+    false,
+    '.onboarding-checklist li.is-done a não deve usar hex hardcoded #cce5d7 (< 3:1)',
+  );
+
+  // 2. apps/arkhe-intra/public/offline/style.css (SC 1.4.11)
+  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+  const detailsRule = offlineCss.match(/\}details\{([^}]+)\}/);
+  assert.ok(detailsRule, 'public/offline/style.css deve declarar a regra details');
+  const detailsBorderMatch = detailsRule[1].match(/border:\s*1px solid (#[0-9a-f]{6})/i);
+  assert.ok(detailsBorderMatch, 'details em public/offline/style.css deve definir border: 1px solid <hex>');
+  const detailsBorderHex = detailsBorderMatch[1].toLowerCase();
+  assert.equal(
+    detailsBorderHex,
+    '#64748b',
+    'details em public/offline/style.css deve usar border: 1px solid #64748b (>= 3:1)',
+  );
+  assert.equal(
+    /#e3eaf4/i.test(detailsRule[1]),
+    false,
+    'details em public/offline/style.css não deve usar #e3eaf4 (< 3:1)',
+  );
+  assert.ok(
+    contrastRatio(detailsBorderHex, '#ffffff') >= 3.0 && contrastRatio(detailsBorderHex, '#f9fbfe') >= 3.0,
+    `borda de details (${detailsBorderHex}) deve atingir >= 3:1 sobre #ffffff e #f9fbfe (SC 1.4.11)`,
+  );
+
+  // 3. apps/arkhe-intra/app/credenciais/page.tsx (SC 4.1.2)
+  const credenciaisPage = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assert.match(
+    credenciaisPage,
+    /<button\b[^>]*type="button"[^>]*aria-pressed=\{selected === row\.id\}[^>]*className=\{\s*'credential-request-item ' \+ \(selected === row\.id \? 'selected' : ''\)\s*\}/,
+    'botão .credential-request-item em app/credenciais/page.tsx deve declarar aria-pressed={selected === row.id} (SC 4.1.2)',
+  );
+});
+
 function loadCanonicalTokenThemes() {
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
   const parseBlockVars = (source, selectorPattern) => {
