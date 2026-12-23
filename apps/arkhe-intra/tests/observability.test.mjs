@@ -511,6 +511,21 @@ test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected
     custodyRun.checkResults.some((c) => c.label === 'arkhe-custody:commit status 201' && c.passed),
     'check de arkhe-custody:commit deve validar status 201',
   );
+
+  // Execução VM de http-slo.k6.js: arkhe_serving_gateway envia ServingStreamRequest válido.
+  const servingRun = loadK6SloScript({
+    TARGET_SERVICE: 'arkhe_serving_gateway',
+    PROFILE: 'load',
+    AUTH_TOKEN: 'token-serving-slo',
+  });
+  servingRun.runSloIteration();
+  const servingReq = servingRun.requests.find((r) => r.params.tags.route === 'serving_stream');
+  assert.ok(servingReq, 'rota serving_stream deve ser executada com AUTH_TOKEN');
+  const parsedServingPayload = JSON.parse(servingReq.payload);
+  assert.equal(parsedServingPayload.tenant_id, 'slo-probe');
+  assert.equal(parsedServingPayload.model, 'arkhe-serving-slo-probe');
+  assert.equal(typeof parsedServingPayload.prompt, 'string');
+  assert.equal(parsedServingPayload.query, undefined);
 });
 
 test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e stress quando há rotas requires_auth', () => {

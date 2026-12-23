@@ -65,6 +65,7 @@ function interpolateHeaderTemplate(value) {
   return String(value).replace(/\$\{VU\}/g, vu).replace(/\$\{ITER\}/g, iter);
 }
 
+
 const REQUIRE_AUTH_ROUTES =
   String(__ENV.REQUIRE_AUTH_ROUTES || '').trim() === '1' ||
   String(__ENV.REQUIRE_AUTH_ROUTES || '').trim().toLowerCase() === 'true' ||
