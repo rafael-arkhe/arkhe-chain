@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "formal" / "proof" / "detinfer"))
 
+import check_eu_ai_act_gpai as ceag  # noqa: E402
 import check_formal_lockfile as cfl  # noqa: E402
+import check_nist_ai_rmf_matrix as nist_rmf  # noqa: E402
 import check_python_undefined_names as cpun  # noqa: E402
 import generate_release_policies as grp  # noqa: E402
 import release_governance_contract as rgc  # noqa: E402
@@ -185,11 +187,13 @@ class GovernanceCliSmokeTests(unittest.TestCase):
     """Fail-closed CLI smoke tests so duplicate argparse flags or broken entrypoints fail immediately."""
 
     CLI_SCRIPTS = (
+        "scripts/check_eu_ai_act_gpai.py",
         "scripts/check_release_gates.py",
         "scripts/check_architecture_registry.py",
         "scripts/check_python_undefined_names.py",
         "scripts/sync_constitutional_invariants.py",
         "scripts/check_ci_ignored_tests.py",
+        "scripts/check_nist_ai_rmf_matrix.py",
         "tools/scripts/check_repo_hygiene.py",
     )
 
@@ -211,9 +215,11 @@ class GovernanceCliSmokeTests(unittest.TestCase):
 
     def test_release_gates_and_invariants_check_cli_exit_zero(self) -> None:
         for cmd in (
+            [sys.executable, str(ROOT / "scripts/check_eu_ai_act_gpai.py"), "--check"],
             [sys.executable, str(ROOT / "scripts/check_release_gates.py"), "--check"],
             [sys.executable, str(ROOT / "scripts/sync_constitutional_invariants.py"), "--check"],
             [sys.executable, str(ROOT / "scripts/check_ci_ignored_tests.py")],
+            [sys.executable, str(ROOT / "scripts/check_nist_ai_rmf_matrix.py")],
             [sys.executable, str(ROOT / "tools/scripts/check_repo_hygiene.py")],
         ):
             with self.subTest(cmd=cmd[1:]):
@@ -229,6 +235,205 @@ class GovernanceCliSmokeTests(unittest.TestCase):
                     0,
                     msg=f"{cmd} failed (rc={proc.returncode}): {proc.stdout}\n{proc.stderr}",
                 )
+
+
+class EuAiActGpaiComplianceTests(unittest.TestCase):
+    """Testes de contrato, consumidor e casos negativos fail-closed do pacote EU AI Act GPAI."""
+
+    def test_schema_contract_declares_required_art53_and_art55_sections(self) -> None:
+        self.assertEqual(ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION, "arkhe.eu-ai-act.gpai-compliance.v1")
+        required = set(ceag.EU_AI_ACT_GPAI_SCHEMA["required"])
+        self.assertTrue(
+            {
+                "art_53_1_a_b_technical_dossier",
+                "art_53_1_c_d_training_data_and_copyright",
+                "art_55_systemic_risk_mitigation",
+                "governance_integration",
+            }.issubset(required)
+        )
+        self.assertIn("compute_budget_flops", ceag.REQUIRED_ART_53_1_A_B_FIELDS)
+        self.assertIn("tdm_opt_out_policy", ceag.REQUIRED_ART_53_1_C_D_FIELDS)
+        self.assertIn("f1_sha256_manifests", ceag.REQUIRED_ART_53_1_C_D_FIELDS)
+        self.assertIn("lgpd_m6_retention", ceag.REQUIRED_ART_53_1_C_D_FIELDS)
+        for field in (
+            "trace_l0_l5",
+            "action_gate_g0_g6",
+            "ring_0_6",
+            "mitre_atlas_redteam",
+            "incident_response",
+        ):
+            self.assertIn(field, ceag.REQUIRED_ART_55_FIELDS)
+
+    def test_real_eu_ai_act_gpai_package_passes_validator_and_cli_json(self) -> None:
+        violations, summary = ceag.validate_package_file(
+            Path(ceag.DEFAULT_PACKAGE_REL),
+            repo_root=ROOT,
+        )
+        self.assertEqual(
+            violations,
+            [],
+            msg=f"Pacote EU AI Act GPAI real falhou na validação: {violations}",
+        )
+        self.assertGreater(summary["checked_paths"], 10)
+
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_eu_ai_act_gpai.py"), "--check", "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["violation_count"], 0)
+        self.assertGreater(report["checked_paths"], 10)
+
+    def test_fails_closed_when_required_field_or_artifact_path_is_removed_or_corrupted(
+        self,
+    ) -> None:
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        self.assertTrue(package_path.is_file(), msg=f"Pacote ausente: {package_path}")
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+
+        # 1. Remoção de campo obrigatório (Art. 53(1)(a)/(b) compute_budget_flops)
+        missing_field = json.loads(json.dumps(base_payload))
+        missing_field["art_53_1_a_b_technical_dossier"].pop("compute_budget_flops")
+        v_missing = ceag.validate_package_structure(missing_field, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_MISSING_REQUIRED_FIELD and "compute_budget_flops" in v.field
+                for v in v_missing
+            ),
+            msg=v_missing,
+        )
+
+        # 2. Remoção de seção obrigatória de Art. 55 (mitre_atlas_redteam)
+        missing_art55 = json.loads(json.dumps(base_payload))
+        missing_art55["art_55_systemic_risk_mitigation"].pop("mitre_atlas_redteam")
+        v_art55 = ceag.validate_package_structure(missing_art55, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_MISSING_REQUIRED_FIELD and "mitre_atlas_redteam" in v.field
+                for v in v_art55
+            ),
+            msg=v_art55,
+        )
+
+        # 3. Caminho de artefato corrompido / inexistente
+        broken_path = json.loads(json.dumps(base_payload))
+        broken_path["art_53_1_c_d_training_data_and_copyright"]["artifacts"][0] = (
+            "docs/compliance/NON_EXISTENT_ARTIFACT.json"
+        )
+        v_broken = ceag.validate_package_structure(broken_path, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_REFERENCED_PATH_MISSING
+                and v.path == "docs/compliance/NON_EXISTENT_ARTIFACT.json"
+                for v in v_broken
+            ),
+            msg=v_broken,
+        )
+
+        # 4. Tentativa de path traversal bloqueada fail-closed
+        traversal = json.loads(json.dumps(base_payload))
+        traversal["art_55_systemic_risk_mitigation"]["scripts"][0] = "../etc/passwd"
+        v_trav = ceag.validate_package_structure(traversal, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_PATH_TRAVERSAL for v in v_trav),
+            msg=v_trav,
+        )
+
+        # 5. Arquivo ausente e JSON corrompido via CLI/file API
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            v_absent, _ = ceag.validate_package_file(td_path / "absent.json", repo_root=ROOT)
+            self.assertEqual([v.code for v in v_absent], [ceag.ERR_PACKAGE_MISSING])
+
+            bad_json = td_path / "corrupt.json"
+            bad_json.write_text("{not-valid-json", encoding="utf-8")
+            v_bad_json, _ = ceag.validate_package_file(bad_json, repo_root=ROOT)
+            self.assertEqual([v.code for v in v_bad_json], [ceag.ERR_INVALID_JSON])
+
+
+class NistAiRmfMatrixTests(unittest.TestCase):
+    """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""
+
+    def test_schema_contract_declares_required_functions_and_ai_600_1_risks(self) -> None:
+        self.assertEqual(nist_rmf.REQUIRED_RMF_FUNCTIONS, ("Govern", "Map", "Measure", "Manage"))
+        self.assertEqual(
+            set(nist_rmf.REQUIRED_AI_600_1_RISKS),
+            {
+                "cbrn",
+                "confabulation",
+                "information_security",
+                "data_privacy_lgpd",
+                "dangerous_content_toxicity",
+                "supply_chain_aibom",
+                "incident_response",
+            },
+        )
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_nist_ai_rmf_matrix.py"), "--print-schema"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        schema = json.loads(proc.stdout)
+        self.assertEqual(schema["properties"]["schema_version"]["const"], nist_rmf.SCHEMA_VERSION)
+
+    def test_real_repository_matrix_passes_fail_closed_validation(self) -> None:
+        matrix_path = ROOT / nist_rmf.DEFAULT_MATRIX_REL
+        self.assertTrue(matrix_path.is_file(), msg=f"Matriz ausente: {matrix_path}")
+        violations = nist_rmf.validate_matrix_file(matrix_path, ROOT)
+        self.assertEqual(
+            violations,
+            [],
+            msg="\n".join(v.format_annotation() for v in violations),
+        )
+
+    def test_fails_closed_when_required_rmf_function_is_deleted(self) -> None:
+        payload = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        payload["nist_ai_rmf_1_0"].pop("Manage", None)
+        violations = nist_rmf.validate_matrix_payload(payload, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_RMF_FUNCTION_MISSING for v in violations),
+            msg=violations,
+        )
+
+    def test_fails_closed_when_required_ai_600_1_risk_is_deleted(self) -> None:
+        payload = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        payload["nist_ai_600_1_genai_profile"].pop("cbrn", None)
+        violations = nist_rmf.validate_matrix_payload(payload, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_AI_600_1_RISK_MISSING for v in violations),
+            msg=violations,
+        )
+
+    def test_fails_closed_when_local_artifact_does_not_exist_or_traverses(self) -> None:
+        payload = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        payload["nist_ai_rmf_1_0"]["Govern"][0]["local_artifacts"].append(
+            "docs/compliance/artefato-inexistente-sentinel.md"
+        )
+        violations = nist_rmf.validate_matrix_payload(payload, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_LOCAL_ARTIFACT_MISSING for v in violations),
+            msg=violations,
+        )
+
+        payload_traversal = json.loads(
+            (ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8")
+        )
+        payload_traversal["nist_ai_600_1_genai_profile"]["supply_chain_aibom"][
+            "local_artifacts"
+        ].append("../fora-do-repo.txt")
+        violations_traversal = nist_rmf.validate_matrix_payload(payload_traversal, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_PATH_TRAVERSAL for v in violations_traversal),
+            msg=violations_traversal,
+        )
 
 
 if __name__ == "__main__":

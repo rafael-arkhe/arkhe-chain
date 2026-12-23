@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   PROFILE_PREFERENCE_STORAGE_KEY,
+  describeEvidenceVerdict,
   filterEnterpriseProfiles,
   formatProfileStatusNote,
   persistProfilePreference,
@@ -415,5 +416,82 @@ test('test_enterprise_dashboard_reflects_verified_representation_basis', () => {
     dashboardSource,
     /data\.profile\?\.representation_basis\?\.powers_verified/,
     'enterprise-dashboard.tsx must preserve conditional derivation on representation_basis?.powers_verified',
+  );
+});
+
+test('Arkhe Enterprise EvidenceDialog separates PASS, FAIL, and INCONCLUSIVE verdicts with ent-alert and role="alert"', () => {
+  const passVerdict = describeEvidenceVerdict('PASS');
+  assert.equal(passVerdict.tone, 'positive');
+  assert.equal(passVerdict.className, 'ent-positive');
+  assert.equal(passVerdict.role, undefined);
+  assert.equal(passVerdict.title, 'Verificações concluídas');
+  assert.match(passVerdict.description, /critérios de conteúdo, estado, assinaturas e recibo/i);
+
+  const failVerdict = describeEvidenceVerdict('FAIL');
+  assert.equal(failVerdict.tone, 'error');
+  assert.equal(failVerdict.className, 'ent-alert');
+  assert.equal(failVerdict.role, 'alert');
+  assert.equal(failVerdict.title, 'Falha na verificação');
+  assert.match(failVerdict.description, /critérios criptográficos ou estruturais falharam/i);
+  assert.doesNotMatch(
+    failVerdict.description,
+    /inconclusiv/i,
+    'FAIL verdict description must never describe a failure as inconclusive',
+  );
+  assert.deepEqual(describeEvidenceVerdict(' fail '), failVerdict);
+  assert.deepEqual(describeEvidenceVerdict(' pass '), passVerdict);
+
+  for (const raw of ['INCONCLUSIVE', undefined, null, '', 'UNKNOWN']) {
+    const neutralVerdict = describeEvidenceVerdict(raw);
+    assert.equal(neutralVerdict.tone, 'neutral');
+    assert.equal(neutralVerdict.className, undefined);
+    assert.equal(neutralVerdict.role, 'status');
+    assert.equal(neutralVerdict.title, 'Verificação inconclusiva');
+    assert.match(
+      neutralVerdict.description,
+      /Um resultado inconclusivo não comprova a validade da evidência\./,
+    );
+  }
+
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*describeEvidenceVerdict[\s\S]*\}/,
+    'enterprise-dashboard.tsx must export describeEvidenceVerdict',
+  );
+
+  const dialogSection = dashboardSource.slice(
+    dashboardSource.indexOf('function EvidenceDialog'),
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+  assert.match(
+    dialogSection,
+    /describeEvidenceVerdict\(/,
+    'EvidenceDialog must derive verdict presentation via describeEvidenceVerdict',
+  );
+  assert.match(
+    dialogSection,
+    /role=\{verdict\.role\}/,
+    'EvidenceDialog must expose role={verdict.role} so FAIL renders role="alert" and INCONCLUSIVE renders role="status"',
+  );
+  assert.match(
+    dialogSection,
+    /verdict\.tone === 'error'[\s\S]*ent-alert/,
+    'EvidenceDialog must apply ent-alert styling when verdict.tone === "error"',
+  );
+  assert.match(
+    dialogSection,
+    /verdict\.tone === 'positive'/,
+    'EvidenceDialog must apply positive styling only when verdict.tone === "positive"',
+  );
+  assert.equal(
+    dialogSection.includes("query.data?.verdict === 'PASS'"),
+    false,
+    'EvidenceDialog must not retain the legacy nested verdict ternaries',
+  );
+  assert.equal(
+    dialogSection.includes('Um resultado inconclusivo não comprova a validade da evidência.'),
+    false,
+    'EvidenceDialog must not hardcode inconclusive copy across FAIL and INCONCLUSIVE branches',
   );
 });

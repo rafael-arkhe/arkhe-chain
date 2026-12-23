@@ -249,3 +249,22 @@
   font-size: 14px;
   color: var(--arkhe-on-surface);
 }
+
+/* Semântica visual de veredito PASS | FAIL | INCONCLUSIVE em EvidenceDialog */
+.ent-proof-verdict > strong {
+  display: block;
+  font-size: 18px;
+  margin: 8px 0;
+}
+
+.ent-proof-verdict.ent-alert {
+  margin: 8px 0 12px;
+}
+
+.ent-proof-verdict.ent-alert > strong {
+  margin-top: 0;
+}
+
+.ent-proof-verdict.ent-alert > p {
+  margin-bottom: 0;
+}

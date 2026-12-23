@@ -4717,6 +4717,145 @@ async fn wrap_with_guard_and_evaluate_reject_transactions_exceeding_1232_bytes()
 }
 
 #[tokio::test]
+async fn immutable_object_and_policy_return_etag_and_304_on_if_none_match() {
+    let tmp = TestTempDir::new("etag-policy");
+    let sc = TestScenario::new();
+    let policy = sc.policy.clone();
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let state = open_gateway(&tmp.db_path(), policy, keys, clock);
+    let expected_policy_digest = state.policy_digest_hex();
+    let app = router(Arc::clone(&state));
+
+    // 1. GET /v1/solana/swap/policy -> ETag baseado em policyDigest + Cache-Control público revalidável.
+    let policy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/solana/swap/policy")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy_resp.status(), StatusCode::OK);
+    let policy_etag = policy_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
+        .expect("GET /v1/solana/swap/policy deve emitir header ETag");
+    assert_eq!(policy_etag, format!("\"{expected_policy_digest}\""));
+    assert_eq!(
+        policy_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=60, must-revalidate")
+    );
+
+    // If-None-Match correspondente -> 304 Not Modified sem corpo.
+    let policy_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/solana/swap/policy")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("if-none-match", &policy_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        policy_304
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(policy_etag.as_str())
+    );
+    assert_eq!(
+        policy_304
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=60, must-revalidate")
+    );
+    assert!(to_bytes(policy_304.into_body(), 1024)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 2. GET /v1/solana/swap/public-keys -> ETag forte SHA-256 + Cache-Control público revalidável + 304.
+    let pk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/solana/swap/public-keys")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pk_resp.status(), StatusCode::OK);
+    let pk_etag = pk_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
+        .expect("GET /v1/solana/swap/public-keys deve emitir header ETag");
+    assert!(pk_etag.starts_with('"') && pk_etag.ends_with('"') && pk_etag.len() == 66);
+    assert_eq!(
+        pk_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=60, must-revalidate")
+    );
+
+    let pk_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/solana/swap/public-keys")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("if-none-match", format!("\"stale\", {pk_etag}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pk_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(to_bytes(pk_304.into_body(), 1024).await.unwrap().is_empty());
+
+    // If-None-Match divergente -> 200 OK com corpo completo.
+    let pk_miss = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/solana/swap/public-keys")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("if-none-match", "\"00000000000000000000000000000000\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pk_miss.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn swap_errors_return_rfc9457_and_openapi_declares_idempotency_key() {
     // 0. OpenAPI 3.1 declara ProblemDetails (application/problem+json) e header Idempotency-Key.
     let openapi_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

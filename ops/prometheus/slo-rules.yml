@@ -507,6 +507,70 @@ groups:
           description: "O arkhe-serving-gateway registrou >=5 falhas em arkhe_serving_upstream_errors_total nos últimos 5m para backend={{ $labels.backend }} e error_code={{ $labels.error_code }}."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheservinggatewayupstreamerrorsspike"
 
+  - name: arkhe_provenance_mcp_durability_rules
+    interval: 30s
+    rules:
+      # Bloqueio fail-closed (HTTP 503) por falha de publicação no broker de metering
+      - alert: ArkheProvenanceMeterPublishErrors
+        expr: increase(arkhe_meter_publish_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: provenance-mcp-meter-publish
+          service: arkhe-provenance-mcp
+          service_name: arkhe-provenance-mcp
+          pager: oncall-sre
+        annotations:
+          summary: "Falha de publicação no broker de metering causando bloqueio 503 fail-closed no arkhe-provenance-mcp"
+          description: "O arkhe-provenance-mcp registrou erros em arkhe_meter_publish_errors_total nos últimos 5m (sustentado por >1m), bloqueando verificações com HTTP 503 (BILLING_BROKER_UNAVAILABLE) para evitar uso não faturado."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancemeterpublisherrors"
+
+      # Spill local ativo durante indisponibilidade sustentada do broker de metering
+      - alert: ArkheProvenanceMeterSpillActive
+        expr: increase(arkhe_meter_events_spilled_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          slo: provenance-mcp-meter-spill
+          service: arkhe-provenance-mcp
+          service_name: arkhe-provenance-mcp
+          pager: oncall-sre
+        annotations:
+          summary: "Spill local de eventos de metering ativo no arkhe-provenance-mcp (> 5m)"
+          description: "O arkhe-provenance-mcp desviou eventos de metering para o buffer local limitado (arkhe_meter_events_spilled_total) por >5m devido a queda ou degradação sustentada do broker de eventos."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancemeterspillactive"
+
+      # Falhas recorrentes na sincronização de faturamento Stripe
+      - alert: ArkheProvenanceBillingSyncFailed
+        expr: increase(arkhe_billing_meter_sync_total{status="failed"}[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          slo: provenance-mcp-billing-sync
+          service: arkhe-provenance-mcp
+          service_name: arkhe-provenance-mcp
+          pager: oncall-sre
+        annotations:
+          summary: "Falhas recorrentes no sync de faturamento Stripe do arkhe-provenance-mcp"
+          description: "O worker de metering do arkhe-provenance-mcp acumulou >=3 falhas em arkhe_billing_meter_sync_total{status=\"failed\"} nos últimos 15m (sustentado por >5m)."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancebillingsyncfailed"
+
+      # Indisponibilidade de escrita de observações no PostgreSQL
+      - alert: ArkheProvenancePostgresObservationsUnavailable
+        expr: increase(arkhe_postgres_observations_total{status="unavailable"}[5m]) >= 3
+        for: 2m
+        labels:
+          severity: critical
+          slo: provenance-mcp-postgres-observations
+          service: arkhe-provenance-mcp
+          service_name: arkhe-provenance-mcp
+          pager: oncall-sre
+        annotations:
+          summary: "Indisponibilidade de escrita de observações no PostgreSQL pelo arkhe-provenance-mcp"
+          description: "O arkhe-provenance-mcp registrou >=3 falhas em arkhe_postgres_observations_total{status=\"unavailable\"} nos últimos 5m (sustentado por >2m), comprometendo a persistência durável de observações."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancepostgresobservationsunavailable"
+
+
 
 
 

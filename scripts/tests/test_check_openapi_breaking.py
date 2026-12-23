@@ -23,6 +23,9 @@ CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PRECOMMIT_CONFIG_PATH = REPO_ROOT / ".pre-commit-config.yaml"
 ASK_SPEC_REL = "apps/arkhe-ask/openapi.json"
 CUSTODY_SPEC_REL = "apps/arkhe-custody/openapi.json"
+RUNTIME_SPEC_REL = "orchestration/arkhe-runtime/openapi.json"
+SOLANA_SWAP_SPEC_REL = "orchestration/arkhe-runtime/config/solana-swap-openapi.json"
+RUNTIME_HTTP_ROUTES_PATH = REPO_ROOT / "orchestration/arkhe-runtime/src/http_routes.rs"
 SERVING_SPEC_REL = "integrations/arkhe-python-runtime/openapi.json"
 
 if str(SCRIPTS_DIR) not in sys.path:
@@ -56,7 +59,13 @@ def _load_real_spec(relpath: str) -> dict[str, Any]:
 def _init_openapi_git_fixture(tmp_root: Path) -> tuple[Path, str]:
     """Cria um repositório git temporário com as especificações OpenAPI reais como baseline."""
     repo_dir = tmp_root / "arkhe-chain"
-    for rel in (ASK_SPEC_REL, CUSTODY_SPEC_REL, SERVING_SPEC_REL):
+    for rel in (
+        ASK_SPEC_REL,
+        CUSTODY_SPEC_REL,
+        RUNTIME_SPEC_REL,
+        SOLANA_SWAP_SPEC_REL,
+        SERVING_SPEC_REL,
+    ):
         dst = repo_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dst)
@@ -133,6 +142,49 @@ def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
             f"esperava {openapi_gate.CODE_REQUEST_REQUIRED_FIELD_ADDED} para {CUSTODY_SPEC_REL}, "
             f"obtido: {payload_fail}"
         )
+
+
+def test_default_specs_include_runtime_and_solana_swap() -> None:
+    """Falha se `arkhe-runtime/openapi.json` ou `solana-swap-openapi.json` sair do gate padrão."""
+    assert RUNTIME_SPEC_REL in openapi_gate.DEFAULT_OPENAPI_SPECS, (
+        f"{RUNTIME_SPEC_REL} deve estar registrado em DEFAULT_OPENAPI_SPECS"
+    )
+    assert SOLANA_SWAP_SPEC_REL in openapi_gate.DEFAULT_OPENAPI_SPECS, (
+        f"{SOLANA_SWAP_SPEC_REL} deve estar registrado em DEFAULT_OPENAPI_SPECS"
+    )
+
+    runtime_doc = _load_real_spec(RUNTIME_SPEC_REL)
+    assert runtime_doc["openapi"] == "3.1.0"
+    routes_src = RUNTIME_HTTP_ROUTES_PATH.read_text(encoding="utf-8")
+    declared_routes = re.findall(r'\.route\("([^"]+)"', routes_src)
+    assert len(declared_routes) == 20, (
+        f"esperadas 20 rotas core em http_routes.rs, encontradas {len(declared_routes)}"
+    )
+    missing_routes = [route for route in declared_routes if route not in runtime_doc["paths"]]
+    assert not missing_routes, (
+        f"rotas de http_routes.rs ausentes em {RUNTIME_SPEC_REL}: {missing_routes}"
+    )
+
+    for immutable_route in (
+        "/evidence/{digest}",
+        "/v1/evidence/{digest}",
+        "/objects/{kind}/{digest}",
+        "/v1/objects/{kind}/{digest}",
+    ):
+        get_op = runtime_doc["paths"][immutable_route]["get"]
+        resp_200 = get_op["responses"]["200"]
+        assert "ETag" in resp_200.get("headers", {}), (
+            f"{immutable_route} deve documentar header ETag na resposta 200"
+        )
+        assert "Cache-Control" in resp_200.get("headers", {}), (
+            f"{immutable_route} deve documentar header Cache-Control na resposta 200"
+        )
+        assert "304" in get_op["responses"], (
+            f"{immutable_route} deve documentar resposta 304 Not Modified"
+        )
+
+    solana_doc = _load_real_spec(SOLANA_SWAP_SPEC_REL)
+    assert solana_doc["openapi"] == "3.1.0"
 
 
 def _extract_yaml_job_block(workflow_text: str, job_id: str) -> str | None:
@@ -246,6 +298,9 @@ def test_openapi_breaking_gate_wired_in_ci_and_precommit() -> None:
 
 class CheckOpenApiBreakingTest(unittest.TestCase):
     """Testes unitários e de integração do verificador de compatibilidade OpenAPI 3.1."""
+
+    def test_default_specs_include_runtime_and_solana_swap(self) -> None:
+        test_default_specs_include_runtime_and_solana_swap()
 
     def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field(self) -> None:
         test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()

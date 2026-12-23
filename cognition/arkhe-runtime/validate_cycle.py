@@ -48,7 +48,7 @@ def _show(title: str, report: dict) -> None:
 
 
 def main() -> None:
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     print("=== CICLO COGNITIVO ===\n")
     _show("nominal", cycle.step(NOMINAL))
     _show(

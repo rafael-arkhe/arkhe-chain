@@ -2697,10 +2697,11 @@ async fn read(
     Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Path(hash): Path<String>,
-) -> Result<Json<EvidenceEnvelope>, ApiError> {
+) -> Result<Response, ApiError> {
     let locale = resolve_locale(&headers);
     auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ, locale)?;
-    s.store
+    let envelope = s
+        .store
         .get(digest(&hash, locale)?)
         .await
         .map_err(|_| {
@@ -2711,7 +2712,6 @@ async fn read(
                 "http.error.EVIDENCE_STORE_UNAVAILABLE",
             )
         })?
-        .map(Json)
         .ok_or_else(|| {
             HttpApiError::new(
                 StatusCode::NOT_FOUND,
@@ -2719,7 +2719,21 @@ async fn read(
                 "EVIDENCE_NOT_FOUND",
                 "http.error.EVIDENCE_NOT_FOUND",
             )
-        })
+        })?;
+    http_routes::conditional_json_response(
+        &headers,
+        None,
+        http_routes::CACHE_CONTROL_IMMUTABLE,
+        &envelope,
+    )
+    .map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "EVIDENCE_SERIALIZATION_FAILED",
+            "http.error.EVIDENCE_STORE_UNAVAILABLE",
+        )
+    })
 }
 
 async fn object(
@@ -2727,7 +2741,7 @@ async fn object(
     Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Path((kind, hash)): Path<(String, String)>,
-) -> Result<Vec<u8>, ApiError> {
+) -> Result<Response, ApiError> {
     let locale = resolve_locale(&headers);
     auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ, locale)?;
     if !matches!(
@@ -2745,7 +2759,8 @@ async fn object(
             "http.error.OBJECT_TYPE_NOT_FOUND",
         ));
     }
-    s.store
+    let bytes = s
+        .store
         .canonical_object(&kind, digest(&hash, locale)?)
         .await
         .map_err(|_| {
@@ -2763,7 +2778,15 @@ async fn object(
                 "OBJECT_NOT_FOUND",
                 "http.error.OBJECT_NOT_FOUND",
             )
-        })
+        })?;
+    let etag = http_routes::strong_etag_from_bytes(&bytes);
+    Ok(http_routes::conditional_response(
+        &headers,
+        &etag,
+        http_routes::CACHE_CONTROL_IMMUTABLE,
+        "application/octet-stream",
+        bytes,
+    ))
 }
 
 #[derive(Deserialize)]

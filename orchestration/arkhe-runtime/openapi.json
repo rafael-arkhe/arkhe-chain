@@ -1,0 +1,1088 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Arkhe Runtime Core HTTP API",
+    "version": "1.0.0",
+    "description": "Contrato OpenAPI 3.1 das 20 rotas core do arkhe-runtime (saúde, submissão governada de trabalho, evidências e objetos canônicos imutáveis com ETag/Cache-Control/304, retenção, calibração, adaptador de borda e orquestração cognitiva)."
+  },
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getRuntimeHealthLegacy",
+        "deprecated": true,
+        "summary": "Alias legado de verificação de saúde do runtime e do armazenamento de evidências",
+        "responses": {
+          "200": {
+            "description": "Runtime e armazenamento de evidências operacionais",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/work": {
+      "post": {
+        "operationId": "submitWorkLegacy",
+        "deprecated": true,
+        "summary": "Alias legado para submissão governada de WorkIntent ao pipeline canônico",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposedWorkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado da avaliação formal, contenção e commit de evidência",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkSubmissionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/evidence/{digest}": {
+      "get": {
+        "operationId": "getEvidenceByDigestLegacy",
+        "deprecated": true,
+        "summary": "Alias legado para leitura imutável de EvidenceEnvelope por digest hexadecimal",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DigestHexPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatchHeaderParam"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Envelope de evidência imutável identificado por digest",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/StrongETagHeader"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/ImmutableCacheControlHeader"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceEnvelope"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModifiedImmutable"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFoundError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/objects/{kind}/{digest}": {
+      "get": {
+        "operationId": "getCanonicalObjectLegacy",
+        "deprecated": true,
+        "summary": "Alias legado para leitura imutável de bytes canônicos de objeto por tipo e digest",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ObjectKindPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/DigestHexPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatchHeaderParam"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bytes canônicos imutáveis do objeto",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/StrongETagHeader"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/ImmutableCacheControlHeader"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModifiedImmutable"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFoundError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "operationId": "getRuntimeHealth",
+        "summary": "Verifica saúde do runtime e conectividade do armazenamento de evidências",
+        "responses": {
+          "200": {
+            "description": "Runtime e armazenamento de evidências operacionais",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/v1/work": {
+      "post": {
+        "operationId": "submitWork",
+        "summary": "Submete um ProposedWork ao pipeline canônico de verificação formal, contenção e commit de evidência",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposedWorkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado da avaliação formal, contenção e commit de evidência",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkSubmissionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/v1/evidence/{digest}": {
+      "get": {
+        "operationId": "getEvidenceByDigest",
+        "summary": "Recupera um EvidenceEnvelope imutável por digest hexadecimal com ETag forte e suporte a If-None-Match",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DigestHexPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatchHeaderParam"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Envelope de evidência imutável identificado por digest",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/StrongETagHeader"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/ImmutableCacheControlHeader"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceEnvelope"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModifiedImmutable"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFoundError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/v1/objects/{kind}/{digest}": {
+      "get": {
+        "operationId": "getCanonicalObject",
+        "summary": "Recupera os bytes canônicos imutáveis de um objeto por tipo e digest com ETag forte e suporte a If-None-Match",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ObjectKindPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/DigestHexPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatchHeaderParam"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bytes canônicos imutáveis do objeto",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/StrongETagHeader"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/ImmutableCacheControlHeader"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModifiedImmutable"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFoundError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/v1/retention": {
+      "get": {
+        "operationId": "getRetentionPolicy",
+        "summary": "Retorna a política de retenção ativa e o modo de armazenamento append-only do runtime",
+        "responses": {
+          "200": {
+            "description": "Política de retenção e metadados de modo append-only",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionPolicyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        }
+      }
+    },
+    "/v1/calibration/predictions": {
+      "post": {
+        "operationId": "submitCalibrationPrediction",
+        "summary": "Registra uma predição calibrada para projeção de coorte",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CalibrationPredictionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Predição registrada com digest de evidência",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          }
+        }
+      }
+    },
+    "/v1/calibration/outcomes": {
+      "post": {
+        "operationId": "submitCalibrationOutcome",
+        "summary": "Registra um desfecho observado para reconciliação de calibração",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CalibrationOutcomeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Desfecho registrado com digest de evidência",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          }
+        }
+      }
+    },
+    "/v1/calibration/pairs": {
+      "post": {
+        "operationId": "submitCalibrationPair",
+        "summary": "Registra atomicamente um par predição/desfecho para calibração",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CalibrationPairRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Par de calibração registrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          }
+        }
+      }
+    },
+    "/v1/calibration/cohorts/{cohort}/snapshot": {
+      "get": {
+        "operationId": "getCalibrationCohortSnapshot",
+        "summary": "Consulta o snapshot materializado de calibração de uma coorte",
+        "parameters": [
+          {
+            "name": "cohort",
+            "in": "path",
+            "required": true,
+            "description": "Identificador ou digest hexadecimal da coorte",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot de calibração da coorte",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFoundError"
+          }
+        }
+      }
+    },
+    "/v1/calibration/assess": {
+      "post": {
+        "operationId": "assessCalibration",
+        "summary": "Avalia o relatório de calibração e veredito epistêmico de uma coorte",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenericJsonObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Avaliação de calibração da coorte",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        }
+      }
+    },
+    "/v1/work/simple": {
+      "post": {
+        "operationId": "submitSimpleWork",
+        "summary": "Adaptador de borda que traduz prompt/capacidade em ProposedWork canônico sem contornar verificação formal",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimpleWorkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado da execução governada com campos normalizados de borda",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkSubmissionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/v1/cognition/handoff": {
+      "post": {
+        "operationId": "submitCognitionHandoff",
+        "summary": "Ingere assincronamente um WorkerExecutionRecord ou envelope RSI no grafo de evidências sob contenção",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenericJsonObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Registro cognitivo admitido e comprometido no armazenamento de evidências",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableError"
+          }
+        }
+      }
+    },
+    "/v1/cognition/simulate": {
+      "post": {
+        "operationId": "cognitionSimulate",
+        "summary": "Executa simulação contrafactual determinística no motor cognitivo autenticado",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenericJsonObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado da simulação cognitiva",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          }
+        }
+      }
+    },
+    "/v1/cognition/plan": {
+      "post": {
+        "operationId": "cognitionPlan",
+        "summary": "Gera plano determinístico governado no motor cognitivo autenticado",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenericJsonObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Plano cognitivo governado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          }
+        }
+      }
+    },
+    "/v1/cognition/shadow-rsi": {
+      "post": {
+        "operationId": "cognitionShadowRsi",
+        "summary": "Avalia proposta shadow-RSI com verificação criptográfica de avaliador confiável",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenericJsonObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Veredito da avaliação shadow-RSI",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          }
+        }
+      }
+    },
+    "/v1/cognition/rag/ground": {
+      "post": {
+        "operationId": "cognitionRagGround",
+        "summary": "Aterra consulta RAG determinística com evidência verificável no motor cognitivo",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenericJsonObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado aterrado do motor RAG cognitivo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericJsonObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestError"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Token delegado HMAC-SHA256 com escopos explícitos (ou token estático somente quando explicitamente habilitado em dev)."
+      }
+    },
+    "parameters": {
+      "DigestHexPathParam": {
+        "name": "digest",
+        "in": "path",
+        "required": true,
+        "description": "Digest criptográfico de 32 bytes codificado em 64 caracteres hexadecimais",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        }
+      },
+      "ObjectKindPathParam": {
+        "name": "kind",
+        "in": "path",
+        "required": true,
+        "description": "Tipo canônico do objeto imutável",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "WorkIntent",
+            "WorkerExecutionRecord",
+            "CalibrationPrediction",
+            "CalibrationOutcome",
+            "CalibrationReport"
+          ]
+        }
+      },
+      "IfNoneMatchHeaderParam": {
+        "name": "If-None-Match",
+        "in": "header",
+        "required": false,
+        "description": "Entity-tag condicional (RFC 9110 §13.1.2) para revalidação sem corpo (HTTP 304 Not Modified)",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "headers": {
+      "StrongETagHeader": {
+        "description": "ETag forte entre aspas baseado no digest SHA-256 da representação imutável",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ImmutableCacheControlHeader": {
+        "description": "Política de cache privado imutável para artefatos endereçados por digest",
+        "schema": {
+          "type": "string",
+          "const": "private, max-age=31536000, immutable"
+        }
+      }
+    },
+    "responses": {
+      "NotModifiedImmutable": {
+        "description": "Not Modified — representação inalterada para o ETag informado em If-None-Match",
+        "headers": {
+          "ETag": {
+            "$ref": "#/components/headers/StrongETagHeader"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/ImmutableCacheControlHeader"
+          }
+        }
+      },
+      "BadRequestError": {
+        "description": "Requisição inválida",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpApiError"
+            }
+          }
+        }
+      },
+      "UnauthorizedError": {
+        "description": "Autenticação ausente ou inválida",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpApiError"
+            }
+          }
+        }
+      },
+      "ForbiddenError": {
+        "description": "Escopo insuficiente, contenção rejeitada ou verificação formal negada",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpApiError"
+            }
+          }
+        }
+      },
+      "NotFoundError": {
+        "description": "Recurso não encontrado",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpApiError"
+            }
+          }
+        }
+      },
+      "ServiceUnavailableError": {
+        "description": "Armazenamento de evidências ou dependência crítica indisponível",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpApiError"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "HealthStatusResponse": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "RetentionPolicyResponse": {
+        "type": "object",
+        "required": [
+          "policy",
+          "storage_mode",
+          "automatic_deletion",
+          "external_archive_configured",
+          "operational_retention_evidence"
+        ],
+        "properties": {
+          "policy": {
+            "type": "object"
+          },
+          "storage_mode": {
+            "type": "string"
+          },
+          "automatic_deletion": {
+            "type": "boolean"
+          },
+          "external_archive_configured": {
+            "type": "boolean"
+          },
+          "operational_retention_evidence": {
+            "type": "string"
+          }
+        }
+      },
+      "ProposedWorkRequest": {
+        "type": "object",
+        "required": ["intent"],
+        "properties": {
+          "intent": {
+            "type": "object"
+          },
+          "worker_record": {
+            "type": ["object", "null"]
+          },
+          "telemetry": {
+            "type": ["object", "null"]
+          },
+          "telemetry_attestation": {
+            "type": ["object", "null"]
+          },
+          "review_decision": {
+            "type": ["object", "null"]
+          },
+          "human_review": {
+            "type": ["object", "null"]
+          },
+          "required_channels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "payload": {
+            "type": ["object", "array", "string", "number", "boolean", "null"]
+          },
+          "closed_mandate_hex": {
+            "type": ["string", "null"]
+          },
+          "authenticated_nonce_hex": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "SimpleWorkRequest": {
+        "type": "object",
+        "required": ["prompt", "capability"],
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "capability": {
+            "type": "string"
+          },
+          "trust_anchor": {
+            "type": ["string", "null"]
+          },
+          "telemetry": {
+            "type": ["object", "null"]
+          },
+          "telemetry_attestation": {
+            "type": ["object", "null"]
+          },
+          "worker_record": {
+            "type": ["object", "null"]
+          },
+          "review_decision": {
+            "type": ["object", "null"]
+          },
+          "human_review": {
+            "type": ["object", "null"]
+          }
+        }
+      },
+      "WorkSubmissionResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "record_hash": {
+            "type": "string"
+          },
+          "formal_verdict": {
+            "type": "string"
+          }
+        }
+      },
+      "EvidenceEnvelope": {
+        "type": "object",
+        "required": [
+          "record_hash",
+          "kind",
+          "subject",
+          "payload_digest",
+          "causal_parents"
+        ],
+        "properties": {
+          "record_hash": {
+            "type": ["array", "string"]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "subject": {
+            "type": ["array", "string"]
+          },
+          "payload_digest": {
+            "type": ["array", "string"]
+          },
+          "policy_digest": {
+            "type": ["array", "string", "null"]
+          },
+          "causal_parents": {
+            "type": "array",
+            "items": {
+              "type": ["array", "string"]
+            }
+          }
+        }
+      },
+      "CalibrationPredictionRequest": {
+        "type": "object"
+      },
+      "CalibrationOutcomeRequest": {
+        "type": "object"
+      },
+      "CalibrationPairRequest": {
+        "type": "object"
+      },
+      "GenericJsonObject": {
+        "type": "object"
+      },
+      "HttpApiError": {
+        "type": "object",
+        "required": ["code", "error", "message"],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

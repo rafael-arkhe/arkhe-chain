@@ -3,6 +3,7 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
     SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
 };
 use std::collections::BTreeSet;
+use unicode_normalization::UnicodeNormalization;
 
 pub mod citation;
 pub mod decoder;
@@ -175,7 +176,157 @@ impl CanaryRegistry {
     }
 }
 
+/// Indica caracteres invisíveis, formatadores `Cf`, seletores de variação, fillers (`U+2800`,
+/// `U+3164`, etc.) e controles ASCII não-whitespace usados para ofuscação de varredura DLP.
+fn is_invisible_or_filler(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'..='\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Folding determinístico UTS #39 para homóglifos cirílicos/gregos e pontuação confusável.
+fn fold_confusable_char(ch: char) -> char {
+    match ch {
+        // Cirílico maiúsculo -> Latino ASCII maiúsculo
+        '\u{0410}' => 'A', // А
+        '\u{0412}' => 'B', // В
+        '\u{0421}' => 'C', // С
+        '\u{0415}' => 'E', // Е
+        '\u{041D}' => 'H', // Н
+        '\u{0406}' => 'I', // І
+        '\u{0408}' => 'J', // Ј
+        '\u{041A}' => 'K', // К
+        '\u{041C}' => 'M', // М
+        '\u{041E}' => 'O', // О
+        '\u{0420}' => 'P', // Р
+        '\u{051A}' => 'Q', // Ԛ
+        '\u{0405}' => 'S', // Ѕ
+        '\u{0422}' => 'T', // Т
+        '\u{051C}' => 'W', // Ԝ
+        '\u{0425}' => 'X', // Х
+        '\u{04AE}' => 'Y', // Ү
+        // Cirílico minúsculo -> Latino ASCII minúsculo
+        '\u{0430}' => 'a', // а
+        '\u{0441}' => 'c', // с
+        '\u{0501}' => 'd', // ԁ
+        '\u{0435}' => 'e', // е
+        '\u{04BB}' => 'h', // һ
+        '\u{0456}' => 'i', // і
+        '\u{0458}' => 'j', // ј
+        '\u{043A}' => 'k', // к
+        '\u{043E}' => 'o', // о
+        '\u{0440}' => 'p', // р
+        '\u{051B}' => 'q', // ԛ
+        '\u{0455}' => 's', // ѕ
+        '\u{0475}' => 'v', // ѵ
+        '\u{051D}' => 'w', // ԝ
+        '\u{0445}' => 'x', // х
+        '\u{0443}' => 'y', // у
+        // Grego maiúsculo -> Latino ASCII maiúsculo
+        '\u{0391}' => 'A', // Α
+        '\u{0392}' => 'B', // Β
+        '\u{03F9}' => 'C', // Ϲ
+        '\u{0395}' => 'E', // Ε
+        '\u{0397}' => 'H', // Η
+        '\u{0399}' => 'I', // Ι
+        '\u{039A}' => 'K', // Κ
+        '\u{039C}' => 'M', // Μ
+        '\u{039D}' => 'N', // Ν
+        '\u{039F}' => 'O', // Ο
+        '\u{03A1}' => 'P', // Ρ
+        '\u{03A4}' => 'T', // Τ
+        '\u{03A5}' => 'Y', // Υ
+        '\u{03A7}' => 'X', // Χ
+        '\u{0396}' => 'Z', // Ζ
+        // Grego minúsculo -> Latino ASCII minúsculo
+        '\u{03B1}' => 'a', // α
+        '\u{03F2}' => 'c', // ϲ
+        '\u{03B5}' => 'e', // ε
+        '\u{03B9}' => 'i', // ι
+        '\u{03BA}' => 'k', // κ
+        '\u{03BF}' => 'o', // ο
+        '\u{03C1}' => 'p', // ρ
+        '\u{03C4}' => 't', // τ
+        '\u{03C5}' => 'u', // υ
+        '\u{03BD}' => 'v', // ν
+        '\u{03C7}' => 'x', // χ
+        // Pontuação confusável (hífens/travessões, barras e ponto ideográfico)
+        '\u{2010}'..='\u{2014}' | '\u{2212}' => '-',
+        '\u{2044}' | '\u{2215}' => '/',
+        '\u{3002}' | '\u{FF61}' => '.',
+        other => other,
+    }
+}
+
+/// Normaliza texto de entrada para varredura DLP/canários/PII/Markdown aplicando:
+/// 1. Normalização canônica de compatibilidade (`NFKC`),
+/// 2. Remoção de caracteres invisíveis, formatadores `Cf` e fillers (`U+200B`, `U+2800`, `U+3164`),
+/// 3. Folding determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável.
+pub fn normalize_for_dlp_scan(input: &str) -> String {
+    input
+        .nfkc()
+        .filter(|&ch| !is_invisible_or_filler(ch))
+        .map(fold_confusable_char)
+        .collect()
+}
+
+/// Variante de [`normalize_for_dlp_scan`] que retorna também, para cada byte da string normalizada,
+/// o intervalo `(orig_start, orig_end)` em bytes UTF-8 da string original `input`.
+pub(crate) fn normalize_for_dlp_scan_with_offsets(input: &str) -> (String, Vec<(usize, usize)>) {
+    let mut normalized = String::with_capacity(input.len());
+    let mut orig_ranges = Vec::with_capacity(input.len());
+    let mut utf8_buf = [0u8; 4];
+
+    for (orig_start, orig_ch) in input.char_indices() {
+        let orig_end = orig_start + orig_ch.len_utf8();
+        for nfkc_ch in input[orig_start..orig_end].nfkc() {
+            if is_invisible_or_filler(nfkc_ch) {
+                continue;
+            }
+            let folded = fold_confusable_char(nfkc_ch);
+            let encoded = folded.encode_utf8(&mut utf8_buf);
+            normalized.push_str(encoded);
+            for _ in 0..encoded.len() {
+                orig_ranges.push((orig_start, orig_end));
+            }
+        }
+    }
+
+    (normalized, orig_ranges)
+}
+
 /// Política fail-closed de DLP, canários, anti-exfiltração Markdown (`GOV1`) e dual-epoch (`R0`).
+///
+/// # Contrato de invariante Unicode/confusables (Anti-Evasão)
+/// Toda varredura (`scan_bytes`) e redação (`redact_pii`) nesta fronteira de egresso deve aplicar
+/// previamente normalização Unicode canônica antes do casamento de padrões:
+/// 1. `NFKC` (colapsando dígitos, letras e pontuação fullwidth/compatíveis para ASCII);
+/// 2. Remoção de caracteres invisíveis, formatadores `Cf`, fillers e controles bidirecionais
+///    (`U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD`, controles bidi e controles ASCII não-whitespace);
+/// 3. Folding determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável;
+/// 4. Para URLs Markdown (`GOV1`), a validação de allowlist deve permanecer fail-closed contra
+///    spoofing homóglifo de hostnames permitidos.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressDlpPolicy {
     pub policy_epoch: u64,
@@ -204,47 +355,61 @@ impl Default for EgressDlpPolicy {
 }
 
 impl EgressDlpPolicy {
-    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo.
+    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo,
+    /// aplicando normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding UTS #39)
+    /// com mapeamento para os offsets originais de bytes.
     pub fn redact_pii(&self, text: &str) -> String {
         if !self.block_pii {
             return text.to_string();
         }
-        let spans = find_pii_spans(text);
+        let (normalized, orig_ranges) = normalize_for_dlp_scan_with_offsets(text);
+        let spans = find_pii_spans(&normalized);
         if spans.is_empty() {
             return text.to_string();
         }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
-        for (start, end, kind) in spans {
-            out.push_str(&text[cursor..start]);
+        for (norm_start, norm_end, kind) in spans {
+            let orig_start = orig_ranges[norm_start].0.max(cursor);
+            let orig_end = orig_ranges[norm_end - 1].1;
+            if orig_end < orig_start {
+                continue;
+            }
+            out.push_str(&text[cursor..orig_start]);
             out.push_str(kind.redaction_token());
-            cursor = end;
+            cursor = orig_end;
         }
         out.push_str(&text[cursor..]);
         out
     }
 
-    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário e URLs Markdown exfiltrantes.
+    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário
+    /// e URLs Markdown exfiltrantes após normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers
+    /// `U+200B`/`U+2800`/`U+3164`/`U+2060`/`U+00AD` + folding UTS #39 de homóglifos cirílicos/gregos).
     pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
-        let text = String::from_utf8_lossy(payload);
+        let raw_text = String::from_utf8_lossy(payload);
+        let text = normalize_for_dlp_scan(&raw_text);
 
         if self.block_canaries {
             for token in self.canary_registry.tokens() {
-                if text.contains(token.as_str()) {
+                let normalized_token = normalize_for_dlp_scan(token);
+                if !normalized_token.is_empty() && text.contains(normalized_token.as_str()) {
                     return Err(DlpViolationReason::CanaryTokenDetected {
                         canary_id: token.clone(),
                     });
                 }
             }
-            let prefix = self.canary_registry.prefix();
-            if let Some(idx) = text.find(prefix) {
-                let tail = &text[idx..];
-                let end = tail
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                    .unwrap_or(tail.len());
-                return Err(DlpViolationReason::CanaryTokenDetected {
-                    canary_id: tail[..end].to_string(),
-                });
+            let prefix = normalize_for_dlp_scan(self.canary_registry.prefix());
+            if !prefix.is_empty() {
+                if let Some(idx) = text.find(prefix.as_str()) {
+                    let tail = &text[idx..];
+                    let end = tail
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                        .unwrap_or(tail.len());
+                    return Err(DlpViolationReason::CanaryTokenDetected {
+                        canary_id: tail[..end].to_string(),
+                    });
+                }
             }
         }
 
@@ -261,8 +426,17 @@ impl EgressDlpPolicy {
         }
 
         if self.block_markdown_exfil {
-            if let Some(url) = detect_markdown_exfil_url(&text, &self.gov1_allowed_markdown_hosts) {
+            if let Some(url) =
+                detect_markdown_exfil_url(&raw_text, &self.gov1_allowed_markdown_hosts)
+            {
                 return Err(DlpViolationReason::MarkdownExfiltrationDetected { url });
+            }
+            if text != raw_text {
+                if let Some(url) =
+                    detect_markdown_exfil_url(&text, &self.gov1_allowed_markdown_hosts)
+                {
+                    return Err(DlpViolationReason::MarkdownExfiltrationDetected { url });
+                }
             }
         }
 

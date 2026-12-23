@@ -266,7 +266,7 @@ test('Pix API gates, live gateway settlement verification and tenant isolation',
 });
 
 test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_hex_key', async () => {
-  const { normalizeHexPublicKey } = await import('../lib/client.ts');
+  const { classifyPixOutcome, normalizeHexPublicKey } = await import('../lib/client.ts');
 
   // 1. Contrato puro normalizeHexPublicKey: remove espaços nas bordas e normaliza hex para minúsculo
   const upperHex64 = 'A1B2C3D4'.repeat(8);
@@ -287,28 +287,83 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
     'normalizeHexPublicKey deve preservar chave hex minúscula já normalizada',
   );
 
-  // 2. Consumidor components/pix-verifier.tsx: severidade semântica de erro e normalização da chave pública
+  // 2. Contrato puro classifyPixOutcome: decisões do gateway ao vivo e fallback fail-closed
+  const confirmed = classifyPixOutcome({
+    decision: 'SETTLEMENT_CONFIRMED',
+    paymentConfirmed: true,
+    onboardingEligible: true,
+  });
+  assert.equal(confirmed.isError, false, 'SETTLEMENT_CONFIRMED deve classificar como não-erro');
+  assert.match(confirmed.message, /liquidação/i);
+  assert.match(confirmed.message, /KYA/i);
+
+  const confirmedByFlag = classifyPixOutcome({ paymentConfirmed: true });
+  assert.equal(confirmedByFlag.isError, false, 'paymentConfirmed=true deve classificar como não-erro');
+  assert.match(confirmedByFlag.message, /KYA/i);
+
+  for (const decision of ['REJECT_REFUNDED', 'REJECT_SETTLEMENT_UNVERIFIED', 'REJECT_TENANT_MISMATCH']) {
+    const rejected = classifyPixOutcome({ decision, paymentConfirmed: false });
+    assert.equal(rejected.isError, true, `${decision} deve classificar como erro (Notice error=true)`);
+    assert.match(rejected.message, /rejeitad/i);
+    assert.ok(rejected.message.includes(decision), `mensagem de rejeição deve incluir o código ${decision}`);
+  }
+
+  // Precedência fail-closed: REJECT_* prevalece mesmo se paymentConfirmed vier verdadeiro
+  const conflictingReject = classifyPixOutcome({ decision: 'REJECT_REFUNDED', paymentConfirmed: true });
+  assert.equal(conflictingReject.isError, true, 'REJECT_* deve prevalecer de forma fail-closed');
+  assert.ok(conflictingReject.message.includes('REJECT_REFUNDED'));
+
+  const synthetic = classifyPixOutcome({ verdict: 'signature_valid_synthetic' });
+  assert.equal(synthetic.isError, false, 'signature_valid_synthetic deve classificar como não-erro');
+  assert.match(synthetic.message, /synthetic-poc/i);
+  assert.match(synthetic.message, /KYA não confirmados/i);
+
+  for (const negative of [
+    { verdict: 'signature_invalid' },
+    { decision: 'UNKNOWN_DECISION' },
+    {},
+    null,
+    undefined,
+  ]) {
+    assert.deepEqual(
+      classifyPixOutcome(negative),
+      { isError: true, message: 'Não verificável.' },
+      'qualquer outro resultado deve falhar fechado como Não verificável.',
+    );
+  }
+
+  // 3. Consumidor components/pix-verifier.tsx: classificação por classifyPixOutcome e normalização da chave pública
   const verifierSource = readFileSync(new URL('../components/pix-verifier.tsx', import.meta.url), 'utf8');
 
   assert.match(
     verifierSource,
-    /import\s*\{[^}]*\bnormalizeHexPublicKey\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
-    'PixVerifier deve importar normalizeHexPublicKey de ../lib/client',
+    /import\s*\{[^}]*\bclassifyPixOutcome\b[^}]*\bnormalizeHexPublicKey\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar classifyPixOutcome e normalizeHexPublicKey de ../lib/client',
+  );
+  assert.doesNotMatch(
+    verifierSource,
+    /isNegativeOutcome|!result\?\.decision/,
+    'PixVerifier não deve usar a heurística antiga isNegativeOutcome = !positive && !result?.decision',
   );
   assert.match(
     verifierSource,
-    /const\s+isNegativeOutcome\s*=\s*!positive\s*&&\s*!result\?\.decision\s*;/,
-    'PixVerifier deve calcular explicitamente isNegativeOutcome = !positive && !result?.decision',
+    /const\s+outcome\s*=\s*result\s*\?\s*classifyPixOutcome\(result\)\s*:\s*null\s*;/,
+    'PixVerifier deve classificar o resultado usando classifyPixOutcome(result)',
   );
   assert.match(
     verifierSource,
-    /<Notice\s+error=\{isNegativeOutcome\}>/,
-    "PixVerifier deve renderizar <Notice error={isNegativeOutcome}> para atribuir estilo de erro e role='alert' a 'Não verificável.'",
+    /<Notice\s+error=\{outcome\.isError\}>\{outcome\.message\}<\/Notice>/,
+    "PixVerifier deve renderizar <Notice error={outcome.isError}>{outcome.message}</Notice> para atribuir erro e role='alert' a decisões REJECT_* e 'Não verificável.'",
   );
   assert.doesNotMatch(
     verifierSource,
     /<Notice>\{positive\?/,
     'PixVerifier não deve renderizar resultado criptográfico em <Notice> neutro sem prop error',
+  );
+  assert.doesNotMatch(
+    verifierSource,
+    /<h2>Assinatura do recibo · synthetic-poc<\/h2>/,
+    'PixVerifier não deve rotular incondicionalmente o fluxo Enterprise como synthetic-poc',
   );
   assert.match(
     verifierSource,
@@ -324,5 +379,135 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
     verifierSource,
     /disabled=\{busy\s*\|\|\s*!receipt\s*\|\|\s*!normalizeHexPublicKey\(key\)\}[\s\S]{0,80}>Verificar localmente<\/button>/,
     'Botão Verificar localmente deve permanecer desabilitado quando !receipt || !normalizeHexPublicKey(key)',
+  );
+
+  // 4. Copy de apps/arkhe-enterprise/app/recibos/page.tsx alinhada ao contrato live-gateway com tenantIsolation ENFORCED
+  const enterpriseRecibosSource = readFileSync(
+    new URL('../../arkhe-enterprise/app/recibos/page.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    enterpriseRecibosSource,
+    /Sem arquivo de recibos ou isolamento multi-tenant|Avaliação não ativa onboarding/i,
+    '/recibos no Enterprise não deve contradizer tenantIsolation ENFORCED nem onboardingEligible do backend',
+  );
+  assert.match(
+    enterpriseRecibosSource,
+    /isolamento multi-tenant/i,
+    '/recibos no Enterprise deve documentar o isolamento multi-tenant aplicado',
+  );
+  assert.match(
+    enterpriseRecibosSource,
+    /liquidação Pix/i,
+    '/recibos no Enterprise deve documentar a verificação de liquidação Pix pela política do operador',
+  );
+});
+
+test('test_pix_receipt_file_size_and_export_filename_contract', async () => {
+  const {
+    PIX_RECEIPT_MAX_BYTES,
+    validatePixReceiptFileSize,
+    buildPixVerificationExportFilename,
+  } = await import('../lib/client.ts');
+
+  assert.equal(PIX_RECEIPT_MAX_BYTES, 32768);
+
+  assert.deepEqual(validatePixReceiptFileSize(1), { ok: true });
+  assert.deepEqual(validatePixReceiptFileSize(32768), { ok: true });
+
+  const oversized = validatePixReceiptFileSize(32769);
+  assert.equal(oversized.ok, false);
+  assert.match(oversized.error, /32 KiB/);
+
+  const empty = validatePixReceiptFileSize(0);
+  assert.equal(empty.ok, false);
+
+  const negative = validatePixReceiptFileSize(-1);
+  assert.equal(negative.ok, false);
+
+  const nonFinite = validatePixReceiptFileSize(Number.NaN);
+  assert.equal(nonFinite.ok, false);
+
+  // Nome de arquivo determinístico e sanitizado
+  assert.equal(buildPixVerificationExportFilename(null), 'laudo-pix.json');
+  assert.equal(buildPixVerificationExportFilename(undefined), 'laudo-pix.json');
+  assert.equal(buildPixVerificationExportFilename({}), 'laudo-pix.json');
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: 'signature_valid_synthetic' }),
+    'laudo-pix-signature_valid_synthetic.json',
+  );
+  assert.equal(
+    buildPixVerificationExportFilename({ decision: 'SETTLEMENT_CONFIRMED' }),
+    'laudo-pix-settlement_confirmed.json',
+  );
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: '../../etc/passwd?x=1' }),
+    'laudo-pix-etc-passwd-x-1.json',
+  );
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: '///...///' }),
+    'laudo-pix.json',
+  );
+  const longToken = 'a'.repeat(120);
+  assert.equal(
+    buildPixVerificationExportFilename({ verdict: longToken }),
+    `laudo-pix-${'a'.repeat(64)}.json`,
+  );
+});
+
+test('test_pix_verifier_supports_json_upload_clear_copy_and_export', () => {
+  const verifierSource = readFileSync(new URL('../components/pix-verifier.tsx', import.meta.url), 'utf8');
+
+  // Upload .json com accept correto, disabled={busy}, reset de event.target.value e validação de tamanho
+  assert.match(
+    verifierSource,
+    /import\s*\{[^}]*\bvalidatePixReceiptFileSize\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar validatePixReceiptFileSize de ../lib/client',
+  );
+  assert.match(
+    verifierSource,
+    /<input[\s\S]*?type="file"[\s\S]*?accept="application\/json,\.json"[\s\S]*?disabled=\{busy\}[\s\S]*?onChange=\{[\s\S]*?event\.target\.value\s*=\s*''[\s\S]*?\}/,
+    'PixVerifier deve oferecer <input type="file" accept="application/json,.json" disabled={busy}> resetando event.target.value no onChange',
+  );
+
+  // Reutilização de CopyButton sobre o JSON serializado do resultado
+  assert.match(
+    verifierSource,
+    /import\s*\{\s*CopyButton\s*\}\s*from\s*['"]\.\/copy-button['"]/,
+    'PixVerifier deve reutilizar CopyButton de ./copy-button',
+  );
+  assert.match(
+    verifierSource,
+    /<CopyButton[\s\S]*?value=\{formattedResult\}/,
+    'PixVerifier deve passar o JSON serializado do resultado para CopyButton',
+  );
+
+  // Download .json usando buildPixVerificationExportFilename e revogação de Object URL
+  assert.match(
+    verifierSource,
+    /import\s*\{[^}]*\bbuildPixVerificationExportFilename\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar buildPixVerificationExportFilename de ../lib/client',
+  );
+  assert.match(
+    verifierSource,
+    /buildPixVerificationExportFilename\(result\)/,
+    'Download JSON deve derivar o nome do arquivo via buildPixVerificationExportFilename(result)',
+  );
+  assert.match(
+    verifierSource,
+    /URL\.revokeObjectURL\(/,
+    'Download JSON deve revogar o Object URL após disparo do download',
+  );
+
+  // Botão "Limpar" limpando recibo, chave, resultado e erro
+  assert.match(
+    verifierSource,
+    /function\s+clearAll\(\)\s*\{[\s\S]*?setReceipt\(''\)[\s\S]*?setKey\(''\)[\s\S]*?reset\(\)/,
+    'PixVerifier deve definir clearAll() limpando recibo, chave, resultado e erro',
+  );
+  assert.match(
+    verifierSource,
+    /<button[^>]*onClick=\{clearAll\}[^>]*>Limpar<\/button>/,
+    'PixVerifier deve renderizar botão "Limpar" conectado a clearAll',
   );
 });

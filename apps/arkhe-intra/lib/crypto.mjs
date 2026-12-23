@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { createPublicKey, verify } from 'node:crypto';
 import { resolve } from 'node:path';
 import { root } from './paths.mjs';
-import { blake3Hex } from './pix-gateway-client.mjs';
+import { blake3Hex, createBlake3Hasher } from './pix-gateway-client.mjs';
 const require = createRequire(import.meta.url);
 let verifier;
 export function digest(bytes) {
@@ -14,6 +14,9 @@ export function digest(bytes) {
     }
   }
   return verifier ? verifier.blake3_hex(Buffer.from(bytes)) : blake3Hex(Buffer.from(bytes));
+}
+export function createDigestHasher() {
+  return createBlake3Hasher();
 }
 // Versioned application envelope; not an AKG identity or a canonical CBOR WER.
 export function contentBytes(document) {

@@ -260,7 +260,8 @@ def bind_service(
     shadow_evaluator: ShadowEvaluator | None = None,
 ) -> BrokerService:
     effective_cycle = cycle or AgenticCognitiveCycle(
-        shadow_evaluator=shadow_evaluator or build_shadow_evaluator_from_env()
+        shadow_evaluator=shadow_evaluator or build_shadow_evaluator_from_env(),
+        allow_simulation_fallback=True,
     )
     service = BrokerService(
         port,

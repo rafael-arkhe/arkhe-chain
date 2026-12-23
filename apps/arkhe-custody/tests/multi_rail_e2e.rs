@@ -1997,7 +1997,7 @@ async fn contract_openapi_parity() {
     let parsed_commit: CustodyCommitResponse = serde_json::from_value(commit_body_json)
         .expect("consumer CustodyCommitResponse deserialization");
 
-    // 3. GET /v1/custody/proofs/{receipt_id} -> 200 MultiRailCustodyBundle
+    // 3. GET /v1/custody/proofs/{receipt_id} -> 200 MultiRailCustodyBundle + ETag/Cache-Control
     let get_resp = app
         .clone()
         .oneshot(
@@ -2010,6 +2010,23 @@ async fn contract_openapi_parity() {
         .await
         .unwrap();
     assert_eq!(get_resp.status(), StatusCode::OK);
+    let custody_etag = get_resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
+        .expect("GET /v1/custody/proofs/{receipt_id} deve emitir header ETag forte");
+    assert!(
+        custody_etag.starts_with('"') && custody_etag.ends_with('"') && custody_etag.len() == 66,
+        "ETag deve ser SHA-256 hexadecimal entre aspas, obtido: {custody_etag}"
+    );
+    assert_eq!(
+        get_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
     let proof_json: Value =
         serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_custody_response_schema(
@@ -2022,6 +2039,42 @@ async fn contract_openapi_parity() {
     let parsed_bundle: MultiRailCustodyBundle = serde_json::from_value(proof_json)
         .expect("consumer MultiRailCustodyBundle deserialization");
     assert_eq!(parsed_bundle.receipt_id, parsed_commit.receipt_id);
+
+    // 3b. Revalidação condicional com If-None-Match -> 304 Not Modified sem corpo.
+    let get_304 = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v1/custody/proofs/{}", parsed_commit.receipt_id))
+                .header(header::AUTHORIZATION, "Bearer custody-contract-token")
+                .header("x-tenant-id", &commit_req.snapshot_checkpoint.tenant_id)
+                .header(header::IF_NONE_MATCH, &custody_etag)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        get_304
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(custody_etag.as_str())
+    );
+    assert_eq!(
+        get_304
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert!(get_304
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
 
     // 4. GET /v1/custody/proofs/missing -> 404 ProblemDetails (application/problem+json)
     let miss_resp = app

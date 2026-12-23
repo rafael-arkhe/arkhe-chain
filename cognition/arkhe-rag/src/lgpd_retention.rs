@@ -188,6 +188,13 @@ impl PiiRedactionReceipt {
 }
 
 /// Contrato de sanitização determinística de PII brasileira em texto de documento RAG.
+///
+/// # Contrato de invariante Unicode/confusables (Anti-Evasão)
+/// Implementações conformes devem aplicar normalização Unicode canônica (`NFKC` + remoção de
+/// caracteres invisíveis/fillers como `U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD` + folding
+/// determinístico UTS #39 de homóglifos cirílicos/gregos) com mapeamento fiel aos offsets de bytes
+/// originais antes de detectar e redigir CPF, CNPJ, e-mail e telefone, preservando verbatim o texto
+/// não-PII.
 pub trait PiiSanitizer: Send + Sync {
     /// Sanitiza `input` substituindo PII conforme a política ativa e retorna o texto redigido
     /// acompanhado do recibo estruturado [`PiiRedactionReceipt`].
@@ -196,55 +203,71 @@ pub trait PiiSanitizer: Send + Sync {
 
 impl PiiSanitizer for PiiRedactionPolicy {
     fn redact_text(&self, input: &str) -> (String, PiiRedactionReceipt) {
-        let bytes = input.as_bytes();
+        let (normalized, orig_ranges) = crate::normalize_for_dlp_scan_with_offsets(input);
+        let bytes = normalized.as_bytes();
         let mut out = String::with_capacity(input.len());
         let mut receipt = PiiRedactionReceipt::default();
-        let mut i = 0;
+        let mut orig_cursor = 0usize;
+        let mut i = 0usize;
 
         while i < bytes.len() {
             if bytes[i].is_ascii() {
-                if self.redact_cnpj {
-                    if let Some(len) = match_formatted_cnpj(bytes, i) {
-                        out.push_str(REDACTED_CNPJ_PLACEHOLDER);
-                        receipt.cnpj_redacted += 1;
-                        i += len;
-                        continue;
-                    }
+                let matched = if self.redact_cnpj {
+                    match_formatted_cnpj(bytes, i).map(|len| (len, REDACTED_CNPJ_PLACEHOLDER, 0u8))
+                } else {
+                    None
                 }
-                if self.redact_cpf {
-                    if let Some(len) = match_cpf(bytes, i) {
-                        out.push_str(REDACTED_CPF_PLACEHOLDER);
-                        receipt.cpf_redacted += 1;
-                        i += len;
-                        continue;
+                .or_else(|| {
+                    if self.redact_cpf {
+                        match_cpf(bytes, i).map(|len| (len, REDACTED_CPF_PLACEHOLDER, 1u8))
+                    } else {
+                        None
                     }
-                }
-                if self.redact_email {
-                    if let Some(len) = match_email(bytes, i) {
-                        out.push_str(REDACTED_EMAIL_PLACEHOLDER);
-                        receipt.email_redacted += 1;
-                        i += len;
-                        continue;
+                })
+                .or_else(|| {
+                    if self.redact_email {
+                        match_email(bytes, i).map(|len| (len, REDACTED_EMAIL_PLACEHOLDER, 2u8))
+                    } else {
+                        None
                     }
-                }
-                if self.redact_phone {
-                    if let Some(len) = match_brazilian_phone(bytes, i) {
-                        out.push_str(REDACTED_PHONE_PLACEHOLDER);
-                        receipt.phone_redacted += 1;
-                        i += len;
-                        continue;
+                })
+                .or_else(|| {
+                    if self.redact_phone {
+                        match_brazilian_phone(bytes, i)
+                            .map(|len| (len, REDACTED_PHONE_PLACEHOLDER, 3u8))
+                    } else {
+                        None
                     }
+                });
+
+                if let Some((len, placeholder, kind)) = matched {
+                    let norm_end = i + len;
+                    let orig_start = orig_ranges[i].0.max(orig_cursor);
+                    let orig_end = orig_ranges[norm_end - 1].1;
+                    if orig_end >= orig_start {
+                        out.push_str(&input[orig_cursor..orig_start]);
+                        out.push_str(placeholder);
+                        orig_cursor = orig_end;
+                        match kind {
+                            0 => receipt.cnpj_redacted += 1,
+                            1 => receipt.cpf_redacted += 1,
+                            2 => receipt.email_redacted += 1,
+                            _ => receipt.phone_redacted += 1,
+                        }
+                    }
+                    i = norm_end;
+                    continue;
                 }
             }
 
-            if let Some(ch) = input[i..].chars().next() {
-                out.push(ch);
+            if let Some(ch) = normalized[i..].chars().next() {
                 i += ch.len_utf8();
             } else {
                 break;
             }
         }
 
+        out.push_str(&input[orig_cursor..]);
         (out, receipt)
     }
 }

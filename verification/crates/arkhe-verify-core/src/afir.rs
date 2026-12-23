@@ -316,6 +316,42 @@ mod tests {
             serde_json::from_str(AFIR_VECTORS_JSON).expect("afir_mldsa65_v1.json parses");
         assert_eq!(doc["domain"], "afir_mldsa65");
         assert_eq!(doc["algorithm"], "ML-DSA-65");
+        assert_eq!(
+            doc["generator"].as_str(),
+            Some("arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs"),
+            "afir_mldsa65_v1.json deve referenciar o gerador canônico Rust (não scripts/generate_afir_vectors.py)"
+        );
+
+        let active_contexts = doc["active_contexts"]
+            .as_array()
+            .expect("active_contexts array");
+        assert_eq!(
+            active_contexts.len(),
+            Fips204Context::ALL.len(),
+            "afir_mldsa65_v1.json deve declarar exatamente os {} contextos FIPS-204 canônicos",
+            Fips204Context::ALL.len()
+        );
+        for (idx, expected_ctx) in Fips204Context::ALL.iter().enumerate() {
+            let entry = &active_contexts[idx];
+            let expected_bytes = expected_ctx.as_bytes();
+            let expected_ascii = std::str::from_utf8(expected_bytes).expect("ASCII FIPS-204");
+            let expected_hex = hex::encode(expected_bytes);
+            assert_eq!(
+                entry["ascii"].as_str(),
+                Some(expected_ascii),
+                "active_contexts[{idx}].ascii divergente"
+            );
+            assert_eq!(
+                entry["fips204_context_hex"].as_str(),
+                Some(expected_hex.as_str()),
+                "active_contexts[{idx}].fips204_context_hex divergente"
+            );
+            assert_eq!(
+                entry["length_bytes"].as_u64(),
+                Some(expected_bytes.len() as u64),
+                "active_contexts[{idx}].length_bytes divergente"
+            );
+        }
 
         let vectors = doc["vectors"].as_array().expect("vectors array");
         assert!(

@@ -484,4 +484,86 @@ describe('ReportExportView', () => {
     expect(exported.similarity.melodic.decision).toBe('above_threshold');
     expect(exported.report_hash).toMatch(/^[0-9a-f]{64}$/);
   });
+
+  it('disables saved report download button while download is in progress', async () => {
+    const savedEntries = [
+      { id: 'rep-1', title: 'Análise Um', generated_at: '2026-01-01T00:00:00Z' },
+      { id: 'rep-2', title: 'Análise Dois', generated_at: '2026-01-02T00:00:00Z' },
+    ];
+    let resolveDownload!: (value: Response) => void;
+    const downloadPromise = new Promise<Response>((resolve) => {
+      resolveDownload = resolve;
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(savedEntries), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockReturnValueOnce(downloadPromise);
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:saved-report');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    await TestBed.configureTestingModule({
+      imports: [ReportExportView],
+      providers: [provideMelodicLabIcons()],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ReportExportView);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.history()).toEqual(savedEntries);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const getDownloadButtons = (): HTMLButtonElement[] =>
+      Array.from(el.querySelectorAll<HTMLButtonElement>('button')).filter((btn) => {
+        const text = btn.textContent?.trim() ?? '';
+        return text === 'Baixar análise salva' || text === 'Baixando…';
+      });
+
+    const [firstBtn, secondBtn] = getDownloadButtons();
+    expect(firstBtn).toBeTruthy();
+    expect(secondBtn).toBeTruthy();
+    expect(firstBtn.disabled).toBe(false);
+    expect(firstBtn.classList.contains('disabled:opacity-50')).toBe(true);
+    expect(firstBtn.classList.contains('disabled:cursor-not-allowed')).toBe(true);
+
+    firstBtn.click();
+    fixture.detectChanges();
+
+    expect(firstBtn.disabled).toBe(true);
+    expect(firstBtn.textContent?.trim()).toBe('Baixando…');
+    expect(secondBtn.disabled).toBe(false);
+    expect(secondBtn.textContent?.trim()).toBe('Baixar análise salva');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenLastCalledWith('/api/reports/rep-1');
+
+    firstBtn.click();
+    fixture.detectChanges();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    resolveDownload(
+      new Response(JSON.stringify({ id: 'rep-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.store.downloadingId()).toBeNull();
+    });
+    fixture.detectChanges();
+
+    expect(firstBtn.disabled).toBe(false);
+    expect(firstBtn.textContent?.trim()).toBe('Baixar análise salva');
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    const statusBanner = el.querySelector<HTMLElement>('app-async-status-banner [role="status"]');
+    expect(statusBanner?.textContent).toContain('Análise salva baixada.');
+  });
 });

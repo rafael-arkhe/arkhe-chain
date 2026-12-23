@@ -20,6 +20,7 @@ import { AccessibleSelect, AccessibleTextInput } from './shared/accessible-form-
 import { AsyncStatusBanner, DeferredPanelError } from './shared/async-state-primitives';
 import {
   WCAG_TOKEN_CONTRACT,
+  expectAccessibleAmberControlBorder,
   expectContrastTokenClasses,
   expectMelodicControlBorder,
   expectMinTargetSizeClasses,
@@ -283,7 +284,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       new Response('def smith_waterman():\n  pass', { status: 200 }),
     );
     await TestBed.configureTestingModule({
-      imports: [App, Header, MelodicContourD3, ScriptViewerModal, CustomBenchmarkModal],
+      imports: [App, Header, MelodicContourD3, ScriptViewerModal, CustomBenchmarkModal, YoutubeMusicExplorer],
       providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
     }).compileComponents();
 
@@ -315,7 +316,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       expect(card.className).not.toContain('border-slate-700');
     }
 
-    // Header arkhe_pipeline.py button
+    // Header arkhe_pipeline.py and Relatório e Hashes buttons
     const headerFixture = TestBed.createComponent(Header);
     headerFixture.detectChanges();
     const headerEl = headerFixture.nativeElement as HTMLElement;
@@ -326,6 +327,28 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(scriptBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(scriptBtn!.className).not.toContain('border-slate-800');
     expect(scriptBtn!.className).not.toContain('border-slate-700');
+
+    const reportBtn =
+      Array.from(headerEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes('Relatório e Hashes'),
+      ) ?? null;
+    expectAccessibleAmberControlBorder(reportBtn, 'Header Relatório e Hashes');
+
+    // YoutubeMusicExplorer pop-up blocked fallback link
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    const ytFixture = TestBed.createComponent(YoutubeMusicExplorer);
+    ytFixture.detectChanges();
+    ytFixture.componentInstance.onSearchEnter();
+    ytFixture.detectChanges();
+    const ytEl = ytFixture.nativeElement as HTMLElement;
+    const ytFallbackLink =
+      Array.from(ytEl.querySelectorAll<HTMLAnchorElement>('a')).find((a) =>
+        a.textContent?.includes('Abrir busca no YT Music'),
+      ) ?? null;
+    expectAccessibleAmberControlBorder(
+      ytFallbackLink,
+      'YoutubeMusicExplorer Abrir busca no YT Music',
+    );
 
     // MelodicContourD3 mode toggle group and toggle buttons
     const contourFixture = TestBed.createComponent(MelodicContourD3);
