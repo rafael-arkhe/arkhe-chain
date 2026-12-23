@@ -81,12 +81,9 @@ impl AllowlistedCapabilitiesConfig {
                 url, timeout_ms, ..
             } = &entry.target
             {
-                if !(url.starts_with("https://") || url.starts_with("http://")) {
-                    return Err(format!(
-                        "capability {:?} url must start with http:// or https://",
-                        entry.intent_type
-                    ));
-                }
+                validate_webhook_url(url).map_err(|reason| {
+                    format!("capability {:?} url invalid: {reason}", entry.intent_type)
+                })?;
                 if *timeout_ms == 0 || *timeout_ms > 300_000 {
                     return Err(format!(
                         "capability {:?} timeout_ms must be between 1 and 300000",
@@ -118,9 +115,7 @@ pub struct AllowlistedCapabilityExecutor {
 impl AllowlistedCapabilityExecutor {
     pub fn new(config: AllowlistedCapabilitiesConfig) -> Result<Self, String> {
         config.validate()?;
-        let http_client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| format!("failed to build webhook http client: {e}"))?;
+        let http_client = build_webhook_http_client()?;
         Ok(Self {
             config,
             agi_gate: AgiGateBinding::embedded_wasm(),
@@ -245,6 +240,82 @@ impl arkhe_kernel::broker::CapabilityExecutor for AllowlistedCapabilityExecutor 
     }
 }
 
+fn validate_webhook_url(url: &str) -> Result<(), String> {
+    if url.is_empty() || url.trim() != url || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("must be a valid URL without control chars".into());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| "malformed URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not contain embedded credentials".into());
+    }
+    let Some(host_str) = parsed.host_str() else {
+        return Err("must include a valid host".into());
+    };
+    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err("must include a valid host".into());
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+            let is_loopback = host_lower == "localhost"
+                || ip_candidate
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| match ip {
+                        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                        std::net::IpAddr::V6(v6) => {
+                            v6.is_loopback()
+                                || v6
+                                    .to_ipv4_mapped()
+                                    .is_some_and(|mapped| mapped.is_loopback())
+                        }
+                    });
+            if is_loopback {
+                Ok(())
+            } else {
+                Err("must use https:// or loopback http://".into())
+            }
+        }
+        _ => Err("must use https:// or loopback http://".into()),
+    }
+}
+
+fn build_webhook_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build webhook http client: {e}"))
+}
+
+async fn read_bounded_webhook_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!(
+            "upstream capability response exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("upstream capability response read failed: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "upstream capability response exceeds maximum allowed size of {max_bytes} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn dispatch_http_webhook_async(
     client: &reqwest::Client,
     url: &str,
@@ -277,10 +348,7 @@ async fn dispatch_http_webhook_async(
         .await
         .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
     let status = resp.status();
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("upstream capability response read failed: {e}"))?;
+    let body = read_bounded_webhook_response(resp, MAX_WEBHOOK_RESPONSE_BYTES).await?;
     if !status.is_success() {
         return Err(format!(
             "upstream capability returned HTTP {}: {}",
@@ -288,7 +356,7 @@ async fn dispatch_http_webhook_async(
             String::from_utf8_lossy(&body)
         ));
     }
-    Ok(body.to_vec())
+    Ok(body)
 }
 
 fn dispatch_http_webhook(
@@ -312,9 +380,7 @@ fn dispatch_http_webhook(
             .build()
             .map_err(|e| format!("failed to build webhook runtime: {e}"))?;
         rt.block_on(async move {
-            let client = reqwest::Client::builder()
-                .build()
-                .map_err(|e| format!("failed to build webhook http client: {e}"))?;
+            let client = build_webhook_http_client()?;
             dispatch_http_webhook_async(
                 &client,
                 &url,
