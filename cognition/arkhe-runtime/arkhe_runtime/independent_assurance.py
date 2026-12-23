@@ -36,7 +36,18 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from arkhe_runtime.softspace2_governance import (
+        EvidenceArtifact,
+        EvidenceState,
+        M7GateDecision,
+        M7GovernanceGate,
+        ManifestSignatureMetadata,
+        RetrievedMemoryRecord,
+    )
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -5110,6 +5121,7 @@ class AGIValidationGate:
         criteria: ExternalCriteriaSpec | None = None,
         contamination_guard: ContaminationGuardCheck | None = None,
         independence_audit: ReplicatorIndependenceAudit | None = None,
+        m7_governance_gate: M7GovernanceGate | None = None,
     ) -> None:
         self._gate_id = _require_non_empty_str(gate_id, "gate_id")
         self._external_key_registry = external_key_registry
@@ -5119,6 +5131,7 @@ class AGIValidationGate:
         )
         self._contamination_guard = contamination_guard or ContaminationGuardCheck()
         self._independence_audit = independence_audit or ReplicatorIndependenceAudit()
+        self._m7_governance_gate = m7_governance_gate
 
     @property
     def gate_id(self) -> str:
@@ -5127,6 +5140,37 @@ class AGIValidationGate:
     @property
     def criteria(self) -> ExternalCriteriaSpec:
         return self._criteria
+
+    @property
+    def m7_governance_gate(self) -> M7GovernanceGate | None:
+        return self._m7_governance_gate
+
+    def promote_evidence(
+        self,
+        target_state: EvidenceState,
+        *,
+        artifact: EvidenceArtifact | None = None,
+        memory_records: Sequence[RetrievedMemoryRecord] = (),
+        manifest_root: Path | None = None,
+        manifest_path: Path | None = None,
+        manifest_signature: ManifestSignatureMetadata | None = None,
+        raise_on_failure: bool = True,
+        m7_governance_gate: M7GovernanceGate | None = None,
+    ) -> M7GateDecision:
+        """Valida promoção na escada de evidência via `M7GovernanceGate`."""
+        gate = m7_governance_gate or self._m7_governance_gate
+        if gate is None:
+            gate = _resolve_m7_governance_gate(None)
+            self._m7_governance_gate = gate
+        return gate.promote(
+            target_state,
+            artifact=artifact,
+            memory_records=memory_records,
+            manifest_root=manifest_root,
+            manifest_path=manifest_path,
+            manifest_signature=manifest_signature,
+            raise_on_failure=raise_on_failure,
+        )
 
     def _build_decision(
         self,
@@ -5198,6 +5242,9 @@ class AGIValidationGate:
         contamination_input: EvalSubmissionContaminationInput | None = None,
         outcome_observations: Sequence[AssuranceOutcomeObservation | AssuranceOutcomeClass] = (),
         temporal_prereg_proof: TemporalPreregProof | None = None,
+        claimed_evidence_state: EvidenceState | None = None,
+        evidence_artifacts: Mapping[EvidenceState, EvidenceArtifact] | None = None,
+        m7_governance_gate: M7GovernanceGate | None = None,
     ) -> ValidationGateDecision:
         """Executa a avaliação fail-closed F6 sobre o pacote F1–F5 e atestações externas."""
         effective_now = int(time.time()) if now is None else now
@@ -5378,6 +5425,21 @@ class AGIValidationGate:
             ):
                 failure_reasons.append("silent_failure_rate_exceeded")
 
+        # 4c. Validação da escada de evidência M7 (`SPECIFIED..INDEPENDENTLY_REPRODUCED`)
+        m7_metadata: dict[str, Any] = {}
+        if claimed_evidence_state is not None:
+            resolved_m7 = _resolve_m7_governance_gate(
+                m7_governance_gate if m7_governance_gate is not None else self._m7_governance_gate
+            )
+            m7_decision = resolved_m7.evaluate_claim(
+                claimed_evidence_state,
+                artifacts=evidence_artifacts,
+            )
+            m7_metadata["m7_governance"] = _serialize_m7_decision(m7_decision)
+            if not m7_decision.allowed or m7_decision.demoted:
+                failure_reasons.append(f"m7_evidence_demoted:{m7_decision.effective_state.value}")
+                failure_reasons.extend(m7_decision.reasons)
+
         # 5. Decisão fail-closed por prioridade (FAILED -> INCONCLUSIVE -> NOT_DEMONSTRATED -> VERIFIED)
         if failure_reasons:
             return self._build_decision(
@@ -5389,6 +5451,7 @@ class AGIValidationGate:
                 divergence_report=divergence_report,
                 reasons=failure_reasons,
                 evaluated_at=effective_now,
+                metadata=m7_metadata,
                 outcome_report=outcome_report,
             )
 
@@ -5402,6 +5465,7 @@ class AGIValidationGate:
                 divergence_report=divergence_report,
                 reasons=inconclusive_reasons,
                 evaluated_at=effective_now,
+                metadata=m7_metadata,
                 outcome_report=outcome_report,
             )
 
@@ -5422,6 +5486,7 @@ class AGIValidationGate:
                 divergence_report=divergence_report,
                 reasons=not_demonstrated_reasons,
                 evaluated_at=effective_now,
+                metadata=m7_metadata,
                 outcome_report=outcome_report,
             )
 
@@ -5438,7 +5503,7 @@ class AGIValidationGate:
                 divergence_report=divergence_report,
                 reasons=("external_real_agi_demonstration_not_satisfied",),
                 evaluated_at=effective_now,
-                metadata={"requested_global_agi_claim": True},
+                metadata={"requested_global_agi_claim": True, **m7_metadata},
                 outcome_report=outcome_report,
             )
 
@@ -5453,7 +5518,7 @@ class AGIValidationGate:
                 "independent_assurance_verified_in_protocol_scope_global_agi_not_demonstrated",
             ),
             evaluated_at=effective_now,
-            metadata={"declared_scope": self._criteria.declared_scope},
+            metadata={"declared_scope": self._criteria.declared_scope, **m7_metadata},
             outcome_report=outcome_report,
         )
 
@@ -5503,6 +5568,30 @@ def _is_zero_bytes32_hex(value: str | None) -> bool:
     return value is None or value == "0x" + ("0" * 64)
 
 
+def _resolve_m7_governance_gate(gate: M7GovernanceGate | None) -> M7GovernanceGate:
+    """Resolve `M7GovernanceGate` sob demanda evitando importação circular."""
+    if gate is not None:
+        return gate
+    from arkhe_runtime.softspace2_governance import M7GovernanceGate
+
+    return M7GovernanceGate()
+
+
+def _serialize_m7_decision(decision: M7GateDecision) -> dict[str, Any]:
+    return {
+        "allowed": bool(decision.allowed),
+        "previous_state": decision.previous_state.value,
+        "requested_state": decision.requested_state.value,
+        "effective_state": decision.effective_state.value,
+        "demoted": bool(decision.demoted),
+        "reasons": list(decision.reasons),
+        "invariants": list(decision.invariants),
+        "mitigations": list(decision.mitigations),
+        "receipt_digest": decision.receipt_digest,
+        "schema_version": decision.schema_version,
+    }
+
+
 def evaluate_model_promotion_assurance_gate(
     *,
     model_id: str,
@@ -5511,6 +5600,9 @@ def evaluate_model_promotion_assurance_gate(
     bundle: AssuranceEvidenceBundle | None = None,
     claimed_metrics: Mapping[str, Any] | None = None,
     requested_global_agi_claim: bool = False,
+    m7_governance_gate: M7GovernanceGate | None = None,
+    claimed_evidence_state: EvidenceState | None = None,
+    evidence_artifacts: Mapping[EvidenceState, EvidenceArtifact] | None = None,
 ) -> ModelPromotionAssuranceBinding:
     """Avalia fail-closed se uma promoção de modelo possui `assuranceBundleHash` F6 válido.
 
@@ -5569,6 +5661,16 @@ def evaluate_model_promotion_assurance_gate(
         if _is_zero_bytes32_hex(bundle_hex) or bundle_hex != norm_bundle_hash:
             reasons.append("assurance_bundle_hash_mismatch")
 
+    if claimed_evidence_state is not None:
+        resolved_m7 = _resolve_m7_governance_gate(m7_governance_gate)
+        m7_decision = resolved_m7.evaluate_claim(
+            claimed_evidence_state,
+            artifacts=evidence_artifacts,
+        )
+        if not m7_decision.allowed or m7_decision.demoted:
+            reasons.append(f"m7_evidence_demoted:{m7_decision.effective_state.value}")
+            reasons.extend(m7_decision.reasons)
+
     if reasons:
         blocked_status = (
             AssuranceGateStatus.FAILED
@@ -5579,6 +5681,7 @@ def evaluate_model_promotion_assurance_gate(
                     "invalid_global_agi_validated_flag",
                     "assurance_bundle_hash_mismatch",
                 )
+                or r.startswith("m7_evidence_demoted:")
                 for r in reasons
             )
             else decision.status

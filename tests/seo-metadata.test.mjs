@@ -98,13 +98,18 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   const config = JSON.parse(readFileSync(lhciPath, 'utf8'));
   const urls = config?.ci?.collect?.url;
   assert.ok(Array.isArray(urls), 'ci.collect.url deve ser um array de URLs');
+  assert.equal(
+    config?.ci?.collect?.startServerCommand,
+    undefined,
+    '.lighthouserc.json não deve depender de startServerCommand único; a coleta hermética por alvo é orquestrada por scripts/run_lhci.mjs',
+  );
 
   const requiredTargets = [
-    { label: 'site/', url: 'http://127.0.0.1:4173/arkhe-chain/' },
-    { label: 'arkhe-intra', url: 'http://127.0.0.1:3003/' },
-    { label: 'arkhe-enterprise', url: 'http://127.0.0.1:3004/' },
-    { label: 'arkhe-govtech', url: 'http://127.0.0.1:3012/' },
-    { label: 'melodic-lab', url: 'http://127.0.0.1:3001/' },
+    { name: 'site', label: 'site/', url: 'http://127.0.0.1:4173/arkhe-chain/' },
+    { name: 'arkhe-intra', label: 'arkhe-intra', url: 'http://127.0.0.1:3003/' },
+    { name: 'arkhe-enterprise', label: 'arkhe-enterprise', url: 'http://127.0.0.1:3004/' },
+    { name: 'arkhe-govtech', label: 'arkhe-govtech', url: 'http://127.0.0.1:3012/' },
+    { name: 'melodic-lab', label: 'melodic-lab', url: 'http://127.0.0.1:3001/' },
   ];
 
   for (const target of requiredTargets) {
@@ -113,12 +118,6 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
       `.lighthouserc.json deve cobrir ${target.label} (${target.url}) em ci.collect.url`,
     );
   }
-
-  assert.equal(
-    config?.ci?.collect?.startServerCommand,
-    undefined,
-    '.lighthouserc.json não deve depender de startServerCommand único para múltiplos alvos; a orquestração hermética deve ficar em scripts/run_lhci.mjs',
-  );
 
   const pkgPath = path.join(ROOT_DIR, 'package.json');
   assert.ok(existsSync(pkgPath), 'package.json ausente na raiz');
@@ -130,10 +129,10 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   assert.equal(
     typeof lhciVersion,
     'string',
-    'package.json deve declarar @lhci/cli em devDependencies',
+    'package.json deve declarar "@lhci/cli" em devDependencies',
   );
   assert.match(
-    lhciVersion,
+    lhciVersion.trim(),
     EXACT_SEMVER_RE,
     `package.json devDependencies["@lhci/cli"] deve estar pinado em versão exata (atual: ${lhciVersion})`,
   );
@@ -161,7 +160,7 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   );
 
   const runnerPath = path.join(ROOT_DIR, 'scripts', 'run_lhci.mjs');
-  assert.ok(existsSync(runnerPath), 'scripts/run_lhci.mjs ausente');
+  assert.ok(existsSync(runnerPath), 'scripts/run_lhci.mjs ausente na raiz');
 
   const listTargets = spawnSync(process.execPath, [runnerPath, '--list-targets'], {
     cwd: ROOT_DIR,
@@ -176,10 +175,10 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  for (const name of ['site', 'arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech', 'melodic-lab']) {
+  for (const target of requiredTargets) {
     assert.ok(
-      declaredTargets.includes(name),
-      `scripts/run_lhci.mjs deve suportar --target=${name} (alvos retornados: ${declaredTargets.join(', ')})`,
+      declaredTargets.includes(target.name),
+      `scripts/run_lhci.mjs deve suportar --target=${target.name} (alvos retornados: ${declaredTargets.join(', ')})`,
     );
   }
 
@@ -192,7 +191,6 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
     0,
     'scripts/run_lhci.mjs deve falhar fechado quando --target é desconhecido',
   );
-
   const makefilePath = path.join(ROOT_DIR, 'Makefile');
   assert.ok(existsSync(makefilePath), 'Makefile ausente na raiz');
   const makefile = readFileSync(makefilePath, 'utf8');

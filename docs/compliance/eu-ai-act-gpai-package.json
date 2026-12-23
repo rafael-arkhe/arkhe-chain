@@ -1,0 +1,220 @@
+{
+  "schema_version": "arkhe.eu-ai-act.gpai-compliance.v1",
+  "package_id": "arkhe-chain-eu-ai-act-gpai-2026",
+  "regulation": "Regulamento (UE) 2024/1689 — EU AI Act (Modelos GPAI — Art. 53 e Art. 55)",
+  "epistemic_scope": {
+    "status": "TECHNICAL_EVIDENCE_ONLY",
+    "legal_certification_claimed": false,
+    "statement": "Este pacote consolida evidências técnicas, contratos, manifestos e testes verificáveis no repositório rafael-arkhe/arkhe-chain para suporte à conformidade com o EU AI Act (Art. 53 e Art. 55). Não substitui parecer jurídico, avaliação de aplicabilidade territorial nem certificação regulatória formal."
+  },
+  "art_53_1_a_b_technical_dossier": {
+    "article_ref": "EU AI Act Art. 53(1)(a) e Art. 53(1)(b) — Anexo XI e Anexo XII",
+    "architecture": {
+      "family": "Transformer causal com GQA, QK-Norm, RoPE, parametrização μP e QAT 1.58-bit/BitLLM",
+      "precision_and_quantization": "Pesos ternários absmean {-1, 0, +1} com STE e acumuladores mestres de alta precisão conforme pretraining_arch_contract.py",
+      "manifest_contract": "arkhe.w3.model-artifact-manifest.v1 (INV-ARKHE-09, assinatura Ed25519 e rejeição fail-closed de aliases mutáveis)"
+    },
+    "parameter_scale_ladder": {
+      "tiers": ["10M", "100M", "1B"],
+      "transfer_protocol": "Escada local-first 10M -> 100M -> 1B validada por coordinate check μP antes de promoção no ModelRegistry"
+    },
+    "pretraining_isoflop": {
+      "methodology": "Ajuste de curvas IsoFLOP pré-registradas com verificação de erro máximo de previsão e bloqueio fail-closed em F4",
+      "scaling_modules": [
+        "cognition/arkhe-runtime/arkhe_runtime/pretraining_pipeline.py",
+        "cognition/arkhe-runtime/arkhe_runtime/pretraining_arch_contract.py",
+        "cognition/arkhe-runtime/arkhe_runtime/pretraining_mup_runner.py",
+        "cognition/arkhe-runtime/arkhe_runtime/mup_coordinate_check.py",
+        "cognition/arkhe-runtime/arkhe_runtime/isoflop_scaling_fitter.py",
+        "cognition/arkhe-runtime/arkhe_runtime/isoflop_proxy_runner.py"
+      ]
+    },
+    "compute_budget_flops": {
+      "eu_art_51_systemic_risk_threshold_flops": 1e+25,
+      "declared_local_ladder_ceiling_flops": 1.2e+20,
+      "threshold_status": "BELOW_1E25_LOCAL_LADDER_WITH_PROACTIVE_ART55_CONTROLS",
+      "accounting_notes": "Orçamento computacional medido por degrau na escada 10M -> 100M -> 1B via IsoFLOP; controles do Art. 55 mantidos de forma preventiva e auditável."
+    },
+    "usage_limits": {
+      "intended_use": "Raciocínio assistido, verificação de proveniência, RAG autorizado e governança operacional sob supervisão humana e limites de envelope",
+      "prohibited_and_gated_uses": "RAG privado bloqueado por padrão (privateRagEnabled=false em config/ai-security.json); proibido uso autônomo sem ActionGate ou em decisões de alto risco (RH, crédito, saúde) sem revisão jurídica específica",
+      "operational_bounds": "Capacidade != Autoridade (F0-I07); fronteira epistêmica global_agi_validated=False (NOT_DEMONSTRATED)"
+    },
+    "empirical_evaluation": {
+      "protocol": "Protocolo empírico falsificável com suíte de 50 cenários, replicação independente e recibos assinados",
+      "verification_entrypoint": "scripts/cognition_conformance.py"
+    },
+    "artifacts": [
+      "cognition/arkhe-runtime/arkhe_runtime/pretraining_pipeline.py",
+      "cognition/arkhe-runtime/arkhe_runtime/pretraining_arch_contract.py",
+      "cognition/arkhe-runtime/arkhe_runtime/pretraining_mup_runner.py",
+      "cognition/arkhe-runtime/arkhe_runtime/mup_coordinate_check.py",
+      "cognition/arkhe-runtime/arkhe_runtime/isoflop_scaling_fitter.py",
+      "cognition/arkhe-runtime/arkhe_runtime/isoflop_proxy_runner.py",
+      "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py",
+      "cognition/arkhe-runtime/arkhe_runtime/agi_eval_protocol.py",
+      "cognition/arkhe-runtime/arkhe_runtime/eval_harness/agent_suite_50.py",
+      "cognition/arkhe-runtime/arkhe_runtime/independent_assurance.py",
+      "docs/AGI-OBSERVATORY-F0-BASELINE.md",
+      "docs/CAPABILITY-EVALUATION.md"
+    ],
+    "scripts": [
+      "scripts/cognition_conformance.py",
+      "scripts/verify_cognition_benchmarks.py",
+      "scripts/check_ai_release.py"
+    ],
+    "tests": [
+      "cognition/arkhe-runtime/tests/test_experiment_contract.py",
+      "cognition/arkhe-runtime/tests/test_independent_assurance.py",
+      "cognition/arkhe-runtime/tests/test_eval_harness_instrument.py",
+      "scripts/tests/test_verify_cognition_benchmarks.py"
+    ]
+  },
+  "art_53_1_c_d_training_data_and_copyright": {
+    "article_ref": "EU AI Act Art. 53(1)(c) e Art. 53(1)(d) — Copyright/TDM e Resumo Público de Dados",
+    "public_training_data_summary": {
+      "scope": "Datasets curados com manifestos F1 versionados por hash criptográfico (SHA-256/BLAKE3), registro de fontes, idioma (incluindo pt-BR) e verificação de descontaminação por n-gramas bloqueados",
+      "provenance_binding": "Cada shard e corpus é fixado em manifesto F1 imutável (corpus_sha256, frozen_sha256, blocked_ngrams_index_sha256) antes da ingestão no pipeline"
+    },
+    "copyright_tdm_compliance": {
+      "directive_alignment": "Diretiva (UE) 2019/790 (CDSM) Art. 4(3) — respeito a reservas de direitos legíveis por máquina (robots.txt, TDM-Reservation, metadados de licença)",
+      "license_policy_enforcement": "Política de licenciamento e verificação de metadados integrada em governance/arkhe-governance/src/license_policy.rs e scripts/source_manifest.py"
+    },
+    "tdm_opt_out_policy": {
+      "mechanism": "Bloqueio pré-ingestão de domínios/fontes com reserva TDM explícita e exclusão lógica imediata por documento ou titular via tombstones determinísticos",
+      "enforcement_mode": "FAIL_CLOSED",
+      "audit_trail": "Hashes SHA-256 de manifestos F1 e registros de eliminação lógica auditáveis sem exposição de PII"
+    },
+    "f1_sha256_manifests": {
+      "root_manifest": "MANIFEST.sha256",
+      "manifest_generator": "scripts/source_manifest.py",
+      "f1_contract_module": "cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py",
+      "artifact_pinning_module": "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py"
+    },
+    "lgpd_m6_retention": {
+      "rag_retention_and_tombstones": "cognition/arkhe-rag/src/lgpd_retention.rs",
+      "wormgraph_retention_policy": "evidence/arkhe-wormgraph/src/retention.rs",
+      "regulatory_alignment_doc": "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+      "pii_redaction_and_tombstone_rule": "Redação determinística de CPF/CNPJ/e-mail/telefone, expiração fail-closed por expires_at_ms e eliminação lógica por doc_id/subject_id (LGPD Art. 18, VI); pisos de guarda em RetentionPolicy (366d total / 92d imediato) com automatic_deletion=false declarado explicitamente"
+    },
+    "artifacts": [
+      "MANIFEST.sha256",
+      "cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py",
+      "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py",
+      "cognition/arkhe-rag/src/lgpd_retention.rs",
+      "evidence/arkhe-wormgraph/src/retention.rs",
+      "governance/arkhe-governance/src/license_policy.rs",
+      "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+      "docs/SOURCE-TRACEABILITY.md"
+    ],
+    "scripts": [
+      "scripts/source_manifest.py",
+      "scripts/regulatory_f0_f1_checks.py"
+    ],
+    "tests": [
+      "cognition/arkhe-runtime/tests/test_experiment_contract.py",
+      "cognition/arkhe-runtime/tests/test_experiment_contract_golden.py",
+      "cognition/arkhe-rag/tests/hybrid_retrieval.rs"
+    ]
+  },
+  "art_55_systemic_risk_mitigation": {
+    "article_ref": "EU AI Act Art. 55(1)(a)–(d) — Avaliação, Mitigação, Resposta a Incidentes e Cibersegurança de Risco Sistêmico",
+    "systemic_risk_classification": {
+      "status": "PROACTIVE_MITIGATION_ARCHITECTURE",
+      "rationale": "Mesmo com a escada local-first abaixo de 10^25 FLOPs, os controles técnicos de mitigação de risco sistêmico do Art. 55 são enforçados de forma determinística e fail-closed em código e contratos."
+    },
+    "trace_l0_l5": {
+      "summary": "Escalonamento graduado TRACE L0–L5 acoplado à governança operacional F5, Effect Ledger (Prepare -> Execute -> Commit | Compensate | RECONCILIATION_REQUIRED) e parada de emergência (L4 -> L5 / emergency.halt=true)",
+      "modules": [
+        "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+        "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
+        "ops/runbooks/ir-playbooks.md"
+      ]
+    },
+    "action_gate_g0_g6": {
+      "summary": "Pipeline fail-closed ActionGate (G0 OpenAC+ identidade -> Seam S6 -> G1–G6 validação, orçamento SafetyPlane e consumo atômico de nullifier) impedindo execução em qualquer rejeição ou indeterminação",
+      "contracts_and_clients": [
+        "contracts/agievm/src/ActionGate.sol",
+        "contracts/agievm/src/SafetyPlane.sol",
+        "cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py"
+      ]
+    },
+    "ring_0_6": {
+      "summary": "Arquitetura de defesa em profundidade Ring 0–6 com caminho canônico de escalonamento L4 -> RING 6 (R1–R9), cadeia FS -> R6 -> H5 + L5 + V1, threat models STRIDE verificados em CI e matriz Zero-Trust/PKI/PQC",
+      "references": [
+        "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py",
+        "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+        "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+        "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md",
+        "docs/SECURITY-MODEL.md"
+      ]
+    },
+    "mitre_atlas_redteam": {
+      "summary": "Red-teaming adversarial contínuo e noturno alinhado ao MITRE ATLAS, firewall de prompt, corpus adversarial RAG e promoção controlada de achados com verificação SOC/Falco",
+      "runners_and_corpora": [
+        "scripts/behavioral_redteam.py",
+        "scripts/nightly_redteam.py",
+        "scripts/promote_redteam_finding.py",
+        "scripts/prompt_firewall.py",
+        "cognition/arkhe-rag/tests/adversarial.rs",
+        "ops/multicloud/scripts/check_cloud_security_soc.py"
+      ]
+    },
+    "incident_response": {
+      "summary": "Playbooks versionados SEV-1/SEV-2/SEV-3 com contenção automática fail-closed (NetworkPolicy deny-all, quarentena L10, emergency.halt=true), preservação forense com SHA-256, regras Falco/Prometheus e ensaio de recuperação",
+      "runbooks_and_controls": [
+        "ops/runbooks/ir-playbooks.md",
+        "ops/multicloud/scripts/ir_quarantine_forensics.py",
+        "ops/prometheus/soc-security-rules.yml",
+        "ops/prometheus/falco/arkhe-runtime-rules.yaml",
+        "scripts/security_recovery_drill.py"
+      ]
+    },
+    "artifacts": [
+      "contracts/agievm/src/ActionGate.sol",
+      "contracts/agievm/src/SafetyPlane.sol",
+      "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+      "cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py",
+      "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
+      "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py",
+      "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md",
+      "ops/runbooks/ir-playbooks.md",
+      "ops/prometheus/soc-security-rules.yml",
+      "ops/prometheus/falco/arkhe-runtime-rules.yaml"
+    ],
+    "scripts": [
+      "scripts/behavioral_redteam.py",
+      "scripts/nightly_redteam.py",
+      "scripts/promote_redteam_finding.py",
+      "scripts/prompt_firewall.py",
+      "scripts/security_recovery_drill.py",
+      "ops/multicloud/scripts/ir_quarantine_forensics.py",
+      "ops/multicloud/scripts/check_cloud_security_soc.py",
+      "ops/multicloud/scripts/check_stride_threat_models.py"
+    ],
+    "tests": [
+      "contracts/agievm/test/ActionGate.t.sol",
+      "cognition/arkhe-runtime/tests/test_operational_governance.py",
+      "cognition/arkhe-runtime/tests/test_action_gate_client.py",
+      "cognition/arkhe-rag/tests/adversarial.rs",
+      "scripts/tests/test_behavioral_redteam.py",
+      "ops/multicloud/tests/test_cloud_security_soc.py",
+      "ops/multicloud/tests/test_ir_tabletop_chaos.py"
+    ]
+  },
+  "governance_integration": {
+    "compliance_model_card": "governance/arkhe-governance/src/compliance_card.rs",
+    "regulatory_alignment": "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+    "artifacts": [
+      "governance/arkhe-governance/src/compliance_card.rs",
+      "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+      "docs/AI-SECURITY-CONTROLS.md"
+    ],
+    "tests": [
+      "governance/arkhe-governance/tests/compliance_model_card.rs",
+      "scripts/tests/test_governance_meta_gate.py"
+    ]
+  }
+}

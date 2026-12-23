@@ -441,3 +441,38 @@ def test_access_and_promote_detect_payload_tampering_fail_closed() -> None:
     ctrl._warm_entries[warm_block_id.block_id].buffer[0] ^= 0xFF
     with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I3.*TM-05"):
         ctrl.promote_block(warm_block_id, security_context=ctx)
+
+
+def test_kv_lifecycle_phase0_closure_gate_binds_normative_contract() -> None:
+    """Garante que `Phase0ClosureGate` consome diretamente o contrato normativo selado `OD-01`–`OD-25`."""
+    from arkhe_runtime.softspace2_phase0 import (
+        ContractFreezeStatus,
+        Phase0FreezeEvaluator,
+        default_contract_path,
+        load_phase0_contract_decisions,
+    )
+
+    decisions = load_phase0_contract_decisions(default_contract_path())
+    frozen_eval = Phase0FreezeEvaluator().require_frozen(decisions)
+    assert frozen_eval.contract_status is ContractFreezeStatus.FROZEN
+    assert frozen_eval.freeze_manifest_sha256 is not None
+
+    closure_gate = Phase0ClosureGate(
+        closed_decisions=frozenset(frozen_eval.closed_decisions),
+        closure_manifest_sha256=frozen_eval.freeze_manifest_sha256,
+    )
+    closure_gate.validate()
+
+    ctx = _tenant_ctx("tenant-phase0-contract")
+    controller = Softspace2KvLifecycleController(
+        phase0_gate=closure_gate,
+        budget=_budget_27b_4bit(),
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=20261222,
+    )
+    payload = b"N" * 512
+    blk = _make_block("blk-normative", tenant_id="tenant-phase0-contract", epoch=1, payload=payload)
+    record = controller.allocate_block(blk, payload=payload, security_context=ctx)
+    assert record.tier is KvTier.HOT
+    assert controller.verify_invariants().passed is True

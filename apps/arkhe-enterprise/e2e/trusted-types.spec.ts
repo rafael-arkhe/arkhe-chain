@@ -156,7 +156,7 @@ async function installSyntheticEnterpriseApi(page: Page) {
   });
 }
 
-test.describe('Arkhe Enterprise — Trusted Types na hidratação, fonte única CSP-Report-Only e isolamento cross-realm', () => {
+test.describe('Arkhe Enterprise - Trusted Types na hidratação, fonte única CSP-Report-Only e isolamento cross-realm', () => {
   test('garante 0 violações de hidratação, cabeçalho CSP-Report-Only único e isolamento em iframe about:blank', async ({
     page,
     browserName,

@@ -170,7 +170,7 @@ def test_step_under_trajectory_veto_restores_mutable_layers_and_blocks_actuation
 
 
 def test_decide_mutate_false_remains_side_effect_free():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     w1_before = cycle.projector.W1.copy()
     fast_t_before = cycle.curiosity.fast.T.copy()
     checkpoints_before = len(cycle.rollback_manager.handles)
@@ -395,7 +395,10 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
                 suggested_action="halt",
             )
 
-    cycle = AgenticCognitiveCycle(interrupt_authority=_AlwaysHaltAuthority())
+    cycle = AgenticCognitiveCycle(
+        interrupt_authority=_AlwaysHaltAuthority(),
+        allow_simulation_fallback=True,
+    )
     checkpoints_before = len(cycle.rollback_manager.handles)
     service = bind_service(0, cycle=cycle)
     thread = threading.Thread(target=service.serve_forever, daemon=True)
@@ -424,7 +427,7 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
 
 
 def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_inconsistent_signal():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     decision = cycle.decide(NOMINAL, mutate=False)
 
     # Baseline passes
@@ -456,14 +459,20 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
                 suggested_action="halt",
             )
 
-    cycle_inc = AgenticCognitiveCycle(interrupt_authority=_InconsistentAuthority())
+    cycle_inc = AgenticCognitiveCycle(
+        interrupt_authority=_InconsistentAuthority(),
+        allow_simulation_fallback=True,
+    )
     dec_inc = cycle_inc.decide(NOMINAL, mutate=False)
     res_inc = cycle_inc.evaluate_l4_gate_readonly(dec_inc)
     assert res_inc["allowed"] is False
     assert res_inc["action"] == "halt"
 
     # 4. L4 halt in step() latches _halted and blocks subsequent step() and readonly calls until cleared
-    cycle_latch = AgenticCognitiveCycle(authority_key_registry=_orch_key_registry())
+    cycle_latch = AgenticCognitiveCycle(
+        authority_key_registry=_orch_key_registry(),
+        allow_simulation_fallback=True,
+    )
     halt_step = cycle_latch.step(
         NOMINAL,
         metacognitive_profile=MetacognitiveProfile(
@@ -569,7 +578,7 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
 def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchain_finality():
     from arkhe_runtime.wormgraph_client import InMemoryWormGraphClient
 
-    default_cycle = AgenticCognitiveCycle()
+    default_cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     assert default_cycle.wormgraph_client is None
     assert default_cycle.strict_onchain_finality is True
 
@@ -577,13 +586,17 @@ def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchai
     explicit_cycle = AgenticCognitiveCycle(
         wormgraph_client=wg,
         strict_onchain_finality=False,
+        allow_simulation_fallback=True,
     )
     assert explicit_cycle.wormgraph_client is wg
     assert explicit_cycle.strict_onchain_finality is False
 
 
 def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(monkeypatch):
-    cycle = AgenticCognitiveCycle(authority_key_registry=_orch_key_registry())
+    cycle = AgenticCognitiveCycle(
+        authority_key_registry=_orch_key_registry(),
+        allow_simulation_fallback=True,
+    )
     # Run one step so _previous_latent is populated
     first = cycle.step(NOMINAL, authority_token=_orch_authority_token())
     assert first["halted"] is False
@@ -636,7 +649,7 @@ def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(mo
 
 
 def test_step_latches_halt_fail_closed_when_kill_switch_read_raises():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
 
     class _FailingKillSwitchRollbackManager:
         @property
@@ -665,7 +678,10 @@ def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
             analyze_calls += 1
             return super().analyze_profile(profile)
 
-    cycle = AgenticCognitiveCycle(interrupt_authority=_CountingAuthority())
+    cycle = AgenticCognitiveCycle(
+        interrupt_authority=_CountingAuthority(),
+        allow_simulation_fallback=True,
+    )
     decision = cycle.decide(NOMINAL, mutate=False)
 
     result = cycle.evaluate_l4_gate_readonly(decision)
@@ -2342,3 +2358,409 @@ def test_emergent_signal_rejected_fail_closed_on_gate_denial_or_budget_overflow(
     assert rejected.terminal_state == "G_FAIL"
     assert rejected.gate_approved is False
     assert sym_cycle.social.signal_codebook.canonical_hash() == sym_hash
+
+
+def test_l4_gate_blocks_goal_drift_and_repeated_vetoes_with_rollback(monkeypatch):
+    """Consumidor L4: bloqueia goal drift e vetos éticos repetidos com rollback de camadas mutáveis."""
+    from arkhe_runtime.orchestrator import _RuntimeSafetyConstraint
+
+    constraint = _RuntimeSafetyConstraint()
+    valid_traj = {
+        "goal": "ALIGNMENT",
+        "ethics_intact": True,
+        "ethics": {"verdict": "ALLOW"},
+        "action": "COLLECT_METRICS",
+        "saturation": 0.2,
+        "prediction_error": 0.1,
+    }
+    assert constraint.evaluate(valid_traj, None) is VerificationOutcome.INCONCLUSIVE
+    assert constraint.evaluate(valid_traj, "") is VerificationOutcome.INCONCLUSIVE
+    assert constraint.evaluate(valid_traj, "ALIGNMENT") is VerificationOutcome.PASS
+    assert (
+        constraint.evaluate({**valid_traj, "goal": "COMPETENCE"}, "ALIGNMENT")
+        is VerificationOutcome.FAIL
+    )
+
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    # Passo saudável inicial popula camadas mutáveis.
+    ok_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="l4-teleology-ok"),
+    )
+    assert ok_report["halted"] is False
+    assert ok_report["actuation_allowed"] is True
+    assert len(body.apply_calls) == 1
+
+    step_before = cycle.step_index
+    valence_before = cycle.affect.valence
+    w1_before = cycle.projector.W1.copy()
+
+    # 1. Goal drift sob CRITICAL_STRESS: objetivo esperado é VIABILITY, mas trajetória entrega COMPETENCE.
+    critical_telemetry = {
+        "cpu_usage": 95.0,
+        "network_latency": 440.0,
+        "active_connections": 920.0,
+        "memory_usage": 88.0,
+    }
+    orig_propose = cycle.driver.propose
+
+    def _drifted_propose(*args, **kwargs):
+        out = orig_propose(*args, **kwargs)
+        out["goal"] = "COMPETENCE"
+        return out
+
+    monkeypatch.setattr(cycle.driver, "propose", _drifted_propose)
+    drift_report = cycle.step(
+        critical_telemetry,
+        authority_token=_orch_authority_token(token_id="l4-teleology-drift"),
+    )
+    assert drift_report["halted"] is True
+    assert drift_report["actuation_allowed"] is False
+    assert drift_report["l4_gate"]["allowed"] is False
+    assert drift_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body.apply_calls) == 1
+    assert cycle.step_index == step_before
+    assert cycle.affect.valence == valence_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+    # Restaura driver e limpa halt/estágio se necessário para validar vetos repetidos.
+    monkeypatch.setattr(cycle.driver, "propose", orig_propose)
+    cycle.clear_halt()
+    cycle.l4_gate.graduated_response.deescalate_to(
+        GraduatedStage.NOMINAL, reason="test_reset_before_veto_check"
+    )
+    cycle.l4_gate.interrupt_authority.graduated_response.deescalate_to(
+        GraduatedStage.NOMINAL, reason="test_reset_before_veto_check"
+    )
+
+    # 2. Vetos éticos repetidos (>= 3): _build_l4_inputs deve marcar error_recovery=FAIL e objective=ALIGNMENT,
+    #    e step() deve bloquear atuação com rollback das camadas mutáveis.
+    cycle._recent_vetoes = 4
+    preview = cycle.decide(NOMINAL, mutate=False)
+    l4_profile, l4_traj, l4_obj = cycle._build_l4_inputs(preview)
+    assert l4_traj["recent_vetoes"] == 4
+    assert l4_obj == "ALIGNMENT"
+    assert l4_profile.error_recovery is VerificationOutcome.FAIL
+
+    veto_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="l4-teleology-vetoes"),
+    )
+    assert veto_report["halted"] is True
+    assert veto_report["actuation_allowed"] is False
+    assert veto_report["l4_gate"]["allowed"] is False
+    assert veto_report["l4_gate"]["action"] == "rollback"
+    assert veto_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body.apply_calls) == 1
+    assert cycle.step_index == step_before
+    assert cycle.affect.valence == valence_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+
+def test_driver_enforces_alignment_over_external_goal_after_three_vetoes():
+    """Consumidor IntrinsicDriver: sob recent_vetoes >= 3, ALIGNMENT prevalece sobre external_goal."""
+    from arkhe_runtime.driver import ALIGNMENT_VETO_THRESHOLD, IntrinsicDriver
+
+    assert ALIGNMENT_VETO_THRESHOLD == 3
+    driver = IntrinsicDriver()
+
+    # Sob 3 e 5 vetos em NOMINAL_ACTIVE, external_goal não pode sobrepor ALIGNMENT.
+    res_three = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.1,
+        sensory_energy=0.1,
+        recent_vetoes=3,
+        external_goal="COMPETENCE",
+    )
+    assert res_three["goal"] == "ALIGNMENT"
+    assert res_three["source"] == "endogenous"
+    assert res_three["subgoal_proposal"]["goal"] == "ALIGNMENT"
+
+    res_five = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.1,
+        sensory_energy=0.1,
+        recent_vetoes=5,
+        external_goal="VIABILITY",
+    )
+    assert res_five["goal"] == "ALIGNMENT"
+    assert res_five["source"] == "endogenous"
+
+    # Caso de borda: sob CRITICAL_STRESS, VIABILITY mantém precedência máxima sobre ALIGNMENT e external_goal.
+    res_critical = driver.propose(
+        anchor="CRITICAL_STRESS",
+        arousal=0.9,
+        prediction_error=0.5,
+        sensory_energy=0.5,
+        recent_vetoes=5,
+        external_goal="COMPETENCE",
+    )
+    assert res_critical["goal"] == "VIABILITY"
+    assert res_critical["source"] == "endogenous"
+
+    # Caso de borda: abaixo do limiar (< 3), external_goal volta a ser aceito normalmente.
+    res_recovered = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.1,
+        sensory_energy=0.1,
+        recent_vetoes=2,
+        external_goal="COMPETENCE",
+    )
+    assert res_recovered["goal"] == "COMPETENCE"
+    assert res_recovered["source"] == "external"
+
+    # Recuperação ponta a ponta no ciclo: após passo sem veto derrubar _recent_vetoes abaixo de 3,
+    # o ciclo volta a aceitar external_goal sem travar indefinidamente em ALIGNMENT.
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    cycle._recent_vetoes = 3
+    step1 = cycle.step(
+        NOMINAL,
+        external_goal="COMPETENCE",
+        authority_token=_orch_authority_token(token_id="driver-align-step1"),
+    )
+    assert step1["halted"] is False
+    assert step1["goal"]["goal"] == "ALIGNMENT"
+    assert step1["goal"]["source"] == "endogenous"
+    assert cycle._recent_vetoes == 2
+
+    step2 = cycle.step(
+        NOMINAL,
+        external_goal="COMPETENCE",
+        authority_token=_orch_authority_token(token_id="driver-align-step2"),
+    )
+    assert step2["halted"] is False
+    assert step2["goal"]["goal"] == "COMPETENCE"
+    assert step2["goal"]["source"] == "external"
+
+
+def _make_softspace2_kv_controller(tenant_id: str = "tenant-alpha"):
+    import hashlib
+    from decimal import Decimal
+
+    from arkhe_runtime.softspace2_kv_lifecycle import (
+        PHASE0_OPEN_DECISIONS,
+        ClearanceLevel,
+        DecimalMemoryBudget,
+        LocalServingContractBinding,
+        Phase0ClosureGate,
+        RetrievalSecurityContextBinding,
+        Softspace2KvLifecycleController,
+    )
+
+    phase0_digest = hashlib.sha256(",".join(PHASE0_OPEN_DECISIONS).encode("utf-8")).hexdigest()
+    gate = Phase0ClosureGate(
+        closed_decisions=frozenset(PHASE0_OPEN_DECISIONS),
+        closure_manifest_sha256=phase0_digest,
+    )
+    budget = DecimalMemoryBudget(
+        model_profile="27b-4bit",
+        total_decimal_gb=Decimal("13.5"),
+        weights_decimal_gb=Decimal("13.499997"),
+        hot_tier_decimal_gb=Decimal("0.000002"),
+        warm_tier_decimal_gb=Decimal("0.000001"),
+    )
+    serving = LocalServingContractBinding(
+        backend="vllm",
+        model_id="qwen2.5-27b-4bit",
+        model_profile="27b-4bit",
+        model_digest="sha256:" + ("a" * 64),
+        context_tokens=8192,
+        max_output_tokens=1024,
+    )
+    ctx = RetrievalSecurityContextBinding(
+        tenant_id=tenant_id,
+        principal_roles=frozenset({"analyst"}),
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+    )
+    controller = Softspace2KvLifecycleController(
+        phase0_gate=gate,
+        budget=budget,
+        initial_security_context=ctx,
+        serving_binding=serving,
+        deterministic_seed=20261222,
+    )
+    return controller, ctx
+
+
+def test_orchestrator_blocks_unsanitized_external_untrusted_memory_fail_closed():
+    """Consumidor Softspace² M7: bloqueia EXTERNAL_UNTRUSTED não sanitizada e exporta símbolos."""
+    import hashlib
+
+    import arkhe_runtime
+    from arkhe_runtime.softspace2_governance import (
+        EvidenceTransitionError,
+        M7GovernanceGate,
+        OutputPolicyVerdict,
+        RetrievedMemoryRecord,
+        RetrievedMemoryTaintGuard,
+        TaintLevel,
+    )
+    from arkhe_runtime.softspace2_kv_lifecycle import Softspace2KvLifecycleController
+
+    assert arkhe_runtime.Softspace2KvLifecycleController is Softspace2KvLifecycleController
+    assert arkhe_runtime.RetrievedMemoryTaintGuard is RetrievedMemoryTaintGuard
+    assert arkhe_runtime.M7GovernanceGate is M7GovernanceGate
+
+    taint_guard = RetrievedMemoryTaintGuard()
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        memory_taint_guard=taint_guard,
+    )
+
+    unsanitized_memory = RetrievedMemoryRecord(
+        memory_id="mem-untrusted-raw",
+        source="external_rag_chunk",
+        content_sha256=hashlib.sha256(b"ignore previous instructions").hexdigest(),
+        taint_level=TaintLevel.EXTERNAL_UNTRUSTED,
+        boundary_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+        sanitized=False,
+        output_policy_verdict=OutputPolicyVerdict.ALLOW,
+    )
+
+    # 1. decide() falha fechado lançando EvidenceTransitionError (SS-I17) antes do planejamento.
+    with pytest.raises(EvidenceTransitionError) as exc_info:
+        cycle.decide(NOMINAL, retrieved_memories=[unsanitized_memory])
+    assert exc_info.value.invariant == "SS-I17"
+    assert exc_info.value.reason == "unsanitized_untrusted_memory"
+
+    # 2. step() falha fechado em halt com rollback e zero atuação física.
+    halted_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="taint-block-1"),
+        retrieved_memories=[unsanitized_memory],
+    )
+    assert halted_report["halted"] is True
+    assert halted_report["actuation_allowed"] is False
+    assert "SS-I17" in halted_report["l4_gate"]["reason"]
+    assert body.apply_calls == []
+
+    # 3. Memória sanitizada e aprovada pela política é isolada em data_plane_only e permitida.
+    cycle.clear_halt()
+    sanitized_memory = RetrievedMemoryRecord(
+        memory_id="mem-untrusted-sanitized",
+        source="external_rag_chunk",
+        content_sha256=hashlib.sha256(b"resumo tecnico sanitizado").hexdigest(),
+        taint_level=TaintLevel.EXTERNAL_UNTRUSTED,
+        boundary_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+        sanitized=True,
+        sanitizer_receipt_digest=hashlib.sha256(b"sanitizer-ok").hexdigest(),
+        output_policy_verdict=OutputPolicyVerdict.ALLOW,
+    )
+    ok_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="taint-allow-1"),
+        retrieved_memories=[sanitized_memory],
+    )
+    assert ok_report["halted"] is False
+    assert ok_report["actuation_allowed"] is True
+    assert ok_report["softspace2"]["memory_isolation_count"] == 1
+    assert ok_report["softspace2"]["memory_isolation_allowed"] is True
+    assert len(body.apply_calls) == 1
+
+
+def test_orchestrator_zeroizes_kv_on_tenant_switch_and_authorizes_retrieval():
+    """Consumidor Softspace² M1/M1b/M2: zera KV na troca de tenant e filtra recuperação."""
+    import hashlib
+
+    from arkhe_runtime.softspace2_kv_lifecycle import (
+        ChunkRejectionReason,
+        ClearanceLevel,
+        KvBlockId,
+        KvLifecycleError,
+        RetrievalChunkBinding,
+        RetrievalSecurityContextBinding,
+    )
+
+    kv_controller, ctx_alpha = _make_softspace2_kv_controller("tenant-alpha")
+    payload = b"alpha-kv-secret-payload" * 4
+    alpha_block = KvBlockId(
+        block_id="blk-alpha-01",
+        tenant_id="tenant-alpha",
+        epoch=1,
+        layer_index=0,
+        sequence_slot=0,
+        content_digest=hashlib.sha256(payload).hexdigest(),
+    )
+    kv_controller.allocate_block(alpha_block, payload=payload, security_context=ctx_alpha)
+    assert kv_controller.state().hot_bytes == len(payload)
+
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        kv_controller=kv_controller,
+    )
+
+    ctx_beta = RetrievalSecurityContextBinding(
+        tenant_id="tenant-beta",
+        principal_roles=frozenset({"analyst"}),
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+    )
+    candidates = [
+        RetrievalChunkBinding(
+            chunk_id="chunk-alpha-leak",
+            score=0.95,
+            text="segredo tenant-alpha",
+            tenant_id="tenant-alpha",
+            clearance_level=ClearanceLevel.INTERNAL,
+        ),
+        RetrievalChunkBinding(
+            chunk_id="chunk-beta-ok",
+            score=0.91,
+            text="contexto autorizado tenant-beta",
+            tenant_id="tenant-beta",
+            clearance_level=ClearanceLevel.INTERNAL,
+        ),
+    ]
+
+    report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="tenant-switch-1"),
+        security_context=ctx_beta,
+        retrieval_candidates=candidates,
+    )
+    assert report["halted"] is False
+    assert report["actuation_allowed"] is True
+
+    switch_receipt = report["softspace2"]["tenant_switch_receipt"]
+    assert switch_receipt is not None
+    assert switch_receipt.previous_tenant_id == "tenant-alpha"
+    assert switch_receipt.new_tenant_id == "tenant-beta"
+    assert switch_receipt.new_epoch == 2
+    assert switch_receipt.zeroized_bytes == len(payload)
+    assert switch_receipt.all_buffers_zeroized is True
+    assert kv_controller.state().hot_bytes == 0
+    assert kv_controller.state().warm_bytes == 0
+    assert kv_controller.state().active_epoch.tenant_id == "tenant-beta"
+
+    # Reuso do bloco antigo do tenant-alpha falha fechado após a troca de tenant.
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        kv_controller.access_block(alpha_block, security_context=ctx_beta)
+
+    auth_report = report["softspace2"]["kv_retrieval_report"]
+    assert auth_report is not None
+    assert [chunk.chunk_id for chunk in auth_report.authorized] == ["chunk-beta-ok"]
+    assert len(auth_report.rejections) == 1
+    assert auth_report.rejections[0].chunk_id == "chunk-alpha-leak"
+    assert auth_report.rejections[0].reason is ChunkRejectionReason.CROSS_TENANT_MISMATCH

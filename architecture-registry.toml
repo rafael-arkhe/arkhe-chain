@@ -187,6 +187,14 @@ license = "Apache-2.0 OR MIT"
 layer = "orchestration"
 description = "Runtime unificado de orquestração das camadas da AGI"
 
+[reserved_crates.arkhe-runtime-client]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "orchestration/arkhe-runtime-client"
+min_rev = "0ab953ea3eb65d562481aa754d805a3b1a571de2"
+license = "Apache-2.0 OR MIT"
+layer = "orchestration"
+description = "SDK cliente compartilhado e contratos tipados para o arkhe-runtime (inclui verificação delegada com TTL <= 300s, desvio de relógio <= 30s e claims obrigatórios)"
+
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
@@ -505,6 +513,31 @@ modules = [
     "pretraining_arch_contract.py",
 ]
 description = "Camada canônica de avaliação empírica F1–F6 em cognition/arkhe-runtime/arkhe_runtime/ (experiment_contract, agi_eval_protocol, cognitive_candidate_pipeline, isoflop_scaling_fitter, independent_assurance e pretraining_arch_contract)"
+
+[reserved_python_modules.softspace2_core_contract]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "cognition/arkhe-runtime/arkhe_runtime"
+kind = "python"
+layer = "cognition_contracts"
+modules = [
+    "softspace2_phase0.py",
+    "softspace2_kv_lifecycle.py",
+    "softspace2_governance.py",
+]
+description = "Contratos executáveis canônicos Softspace² (Phase 0 OD-01..OD-25, ciclo de vida KV M1/M1b/M2 e governança M7) vinculados a docs/contracts/SOFTSPACE2-CORE-CONTRACT.md"
+
+# --- Contratos normativos canônicos em pt-BR (ADR-021) ---
+
+[normative_contracts.SOFTSPACE2-CORE-CONTRACT]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "docs/contracts/SOFTSPACE2-CORE-CONTRACT.md"
+version = "v2.2.0-draft"
+locale = "pt-BR"
+adr = "docs/adr/ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md"
+evaluator_module = "cognition/arkhe-runtime/arkhe_runtime/softspace2_phase0.py"
+open_decisions_count = 25
+sha256 = "d3e4e9205bda3aa67633b024d1170c4dc11039122f41021d2d65ee00201fa1b2"
+description = "Contrato normativo central Softspace² (Phase 0, OD-01..OD-25) em pt-BR (ADR-021), selado em MANIFEST.sha256"
 
 # --- Regra fechada do harness canônico único (SingleHarnessRule, fail-closed) ---
 

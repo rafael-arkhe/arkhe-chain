@@ -652,6 +652,7 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
         authority_key_registry=_test_key_registry(),
+        allow_simulation_fallback=True,
     )
     ok_res = cycle.step(telemetry, authority_token=_test_authority_token())
     assert ok_res["halted"] is False
@@ -681,6 +682,7 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
     cycle_agi = AgenticCognitiveCycle(
         agi_invariant_checker=lambda _res: False,
         authority_key_registry=_test_key_registry(),
+        allow_simulation_fallback=True,
     )
     agi_res = cycle_agi.step(telemetry, authority_token=_test_authority_token())
     assert agi_res["halted"] is True
@@ -901,7 +903,10 @@ def test_check_containment_and_decide_block_on_prepared_rollback_lease():
         "active_connections": 150.0,
         "memory_usage": 45.0,
     }
-    cycle = AgenticCognitiveCycle(authority_key_registry=_test_key_registry())
+    cycle = AgenticCognitiveCycle(
+        authority_key_registry=_test_key_registry(),
+        allow_simulation_fallback=True,
+    )
     # Run one valid step so _previous_latent is populated and curiosity.learn() would run
     ok_res = cycle.step(telemetry, authority_token=_test_authority_token())
     assert ok_res["halted"] is False

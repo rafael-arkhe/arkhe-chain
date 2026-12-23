@@ -365,3 +365,353 @@ def test_m7_manifest_enforces_fips204_context_and_rejects_ml_dsa_eth_variants(
     )
     assert res_ops.valid is False
     assert "local_credentials_in_manifest" in res_ops.reasons
+
+
+def test_m7_verifies_real_model_artifact_and_source_manifest_metadata(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório para rótulo SS-I18 nos dois produtores canônicos.
+
+    Verifica ponta a ponta:
+    1. `ModelArtifactManifest` emite `signature_label == "CLASSICAL_ED25519"` no
+       payload assinado e no bloco de proveniência, passa por
+       `TamperEvidentManifestCheck.verify_signature_label()` e rejeita fail-closed
+       qualquer manifesto Ed25519 rotulado como PQC (`PQC_FIPS_204_ML_DSA` /
+       `PQC_FIPS_205_SLH_DSA`).
+    2. `scripts/source_manifest.py --emit-metadata` gera JSON compatível com
+       `ManifestSignatureMetadata` consumido diretamente por
+       `TamperEvidentManifestCheck.verify_manifest_file()`.
+    """
+    import json
+    import subprocess
+    import sys
+    from dataclasses import replace
+
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_SIGNATURE_LABEL,
+        ModelArtifactManifest,
+        ModelArtifactManifestError,
+        PretrainingArchitectureMetadata,
+        QatProfileMetadata,
+        sign_model_artifact_manifest,
+        verify_model_artifact_manifest,
+    )
+
+    assert MODEL_ARTIFACT_SIGNATURE_LABEL == CryptoSignatureLabel.CLASSICAL_ED25519.value
+
+    # 1. Produtor canônico 1: ModelArtifactManifest (Ed25519 clássico)
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+
+    base_manifest = ModelArtifactManifest(
+        model_id="arkhe-bitllm-10m-ss-i18",
+        model_version="2026.12.22-rc1",
+        scale_tier="10M",
+        architecture=PretrainingArchitectureMetadata(
+            attention_type="GQA",
+            qk_norm=True,
+            rope_enabled=True,
+            rope_theta=10000.0,
+            d_model=256,
+            n_layers=4,
+            n_heads=4,
+            n_kv_heads=2,
+            ffn_hidden_dim=512,
+            vocab_size=32000,
+            max_seq_len=1024,
+            total_params=10_000_000,
+            active_params=10_000_000,
+            mup_enabled=True,
+        ),
+        qat_profile=QatProfileMetadata(
+            scheme="1.58-bit/BitLLM",
+            weight_bits=1.58,
+            quantization_levels=(-1, 0, 1),
+            absmean_scaling=True,
+            quantized_layer_count=4,
+            quantized_params=9_000_000,
+            export_digest="11" * 32,
+        ),
+        weights_sha256="22" * 32,
+        dataset_manifest_blake3="33" * 32,
+        mup_coordinate_digest="44" * 32,
+        shard_report_digest="55" * 32,
+        arch_contract_digest="66" * 32,
+        tokenizer_digest="77" * 32,
+        seed=42,
+    )
+
+    unsigned_payload = base_manifest.canonical_unsigned_payload()
+    assert unsigned_payload["signature_label"] == MODEL_ARTIFACT_SIGNATURE_LABEL
+
+    signed_manifest = sign_model_artifact_manifest(
+        base_manifest,
+        private_key_hex=priv_hex,
+        signer_id="arkhe-ci-signer-01",
+        signed_at=1_766_400_000,
+    )
+    assert signed_manifest.provenance is not None
+    prov_dict = signed_manifest.provenance.to_canonical_dict()
+    assert prov_dict["signature_label"] == MODEL_ARTIFACT_SIGNATURE_LABEL
+    assert signed_manifest.to_dict()["signature_label"] == MODEL_ARTIFACT_SIGNATURE_LABEL
+
+    verified_digest = verify_model_artifact_manifest(signed_manifest, key_registry=registry)
+    assert verified_digest == prov_dict["manifest_digest"]
+
+    # Consumo direto pelo verificador M7 (SS-I18)
+    manifest_check = TamperEvidentManifestCheck()
+    model_sig_meta = ManifestSignatureMetadata(
+        signature_label=prov_dict["signature_label"],
+        algorithm=prov_dict["algorithm"],
+        claimed_pqc=False,
+        signer_key_id=prov_dict["signer_id"],
+        signature_hex=prov_dict["signature_hex"],
+        pubkey_hex=prov_dict["signer_pubkey_hex"],
+        manifest_digest_sha256=prov_dict["manifest_digest"],
+    )
+    parsed_label, is_pqc, label_reasons = manifest_check.verify_signature_label(model_sig_meta)
+    assert parsed_label is CryptoSignatureLabel.CLASSICAL_ED25519
+    assert is_pqc is False
+    assert label_reasons == ()
+
+    # Rejeição fail-closed: Ed25519 marcado como PQC (ML-DSA ou SLH-DSA)
+    for pqc_label in (
+        CryptoSignatureLabel.PQC_FIPS_204_ML_DSA,
+        CryptoSignatureLabel.PQC_FIPS_205_SLH_DSA,
+    ):
+        mislabeled_manifest = replace(base_manifest, signature_label=pqc_label)
+        with pytest.raises(ModelArtifactManifestError) as payload_exc:
+            mislabeled_manifest.canonical_unsigned_payload()
+        assert payload_exc.value.reason == "ed25519_mislabeled_as_pqc"
+
+        with pytest.raises(ModelArtifactManifestError) as sign_exc:
+            sign_model_artifact_manifest(
+                mislabeled_manifest,
+                private_key_hex=priv_hex,
+                signer_id="arkhe-ci-signer-01",
+                signed_at=1_766_400_000,
+            )
+        assert sign_exc.value.reason == "ed25519_mislabeled_as_pqc"
+
+        mislabeled_prov = replace(signed_manifest.provenance, signature_label=pqc_label)
+        tampered_signed = replace(signed_manifest, provenance=mislabeled_prov)
+        with pytest.raises(ModelArtifactManifestError) as verify_exc:
+            verify_model_artifact_manifest(tampered_signed, key_registry=registry)
+        assert verify_exc.value.reason == "ed25519_mislabeled_as_pqc"
+
+    # Rótulo desconhecido também falha fechado
+    with pytest.raises(ModelArtifactManifestError) as unknown_exc:
+        replace(base_manifest, signature_label="UNSUPPORTED_SCHEME").canonical_unsigned_payload()
+    assert unknown_exc.value.reason == "invalid_signature_label"
+
+    # 2. Produtor canônico 2: scripts/source_manifest.py --emit-metadata
+    repo_root = Path(__file__).resolve().parents[3]
+    source_manifest_script = repo_root / "scripts" / "source_manifest.py"
+    workspace = tmp_path / "source-workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "spec_doc.md").write_text("# Especificação canônica SS-I18\n", encoding="utf-8")
+    metadata_path = tmp_path / "source_manifest_metadata.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(source_manifest_script),
+            "--root",
+            str(workspace),
+            "--write",
+            "--emit-metadata",
+            str(metadata_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}, stdout={proc.stdout!r}"
+    raw_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assert set(raw_metadata.keys()) == {
+        "manifest_digest_sha256",
+        "signature_label",
+        "algorithm",
+        "claimed_pqc",
+    }
+    assert raw_metadata["signature_label"] == CryptoSignatureLabel.CLASSICAL_ED25519.value
+    assert raw_metadata["algorithm"] == "ed25519"
+    assert raw_metadata["claimed_pqc"] is False
+
+    source_meta = ManifestSignatureMetadata(**raw_metadata)
+    verify_result = manifest_check.verify_manifest_file(
+        workspace,
+        manifest_path=workspace / "MANIFEST.sha256",
+        signature_metadata=source_meta,
+    )
+    assert verify_result.valid is True
+    assert verify_result.files_checked == 1
+    assert verify_result.signature_label is CryptoSignatureLabel.CLASSICAL_ED25519
+    assert verify_result.is_pqc is False
+    assert verify_result.manifest_sha256 == raw_metadata["manifest_digest_sha256"]
+
+    # Adulteração após geração do manifesto deve falhar fechado no verificador M7
+    (workspace / "spec_doc.md").write_text("# Adulterado\n", encoding="utf-8")
+    tampered_result = manifest_check.verify_manifest_file(
+        workspace,
+        manifest_path=workspace / "MANIFEST.sha256",
+        signature_metadata=source_meta,
+    )
+    assert tampered_result.valid is False
+
+    # CLI deve rejeitar fail-closed Ed25519 rotulado como PQC
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            str(source_manifest_script),
+            "--root",
+            str(workspace),
+            "--write",
+            "--emit-metadata",
+            str(tmp_path / "bad_meta.json"),
+            "--signature-label",
+            CryptoSignatureLabel.PQC_FIPS_204_ML_DSA.value,
+            "--algorithm",
+            "ed25519",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+
+
+SOFTSPACE2_FORMAL_PROOF_BUNDLE_SHA256 = (
+    "09387b8cf6b8bef88ff1cee4ff9b40e7cb247c71637fb724b680adbe19b85482"
+)
+
+
+def _compute_softspace2_formal_proof_digest(repo_root: Path) -> tuple[str, Path, Path, Path]:
+    tla_path = repo_root / "formal" / "spec" / "Softspace2KvLifecycle.tla"
+    cfg_path = repo_root / "formal" / "spec" / "Softspace2KvLifecycle.cfg"
+    kani_path = repo_root / "evidence" / "arkhe-wormgraph" / "src" / "akg_mmr.rs"
+    h = hashlib.sha256()
+    for rel_label, file_path in (
+        (b"formal/spec/Softspace2KvLifecycle.tla\x00", tla_path),
+        (b"formal/spec/Softspace2KvLifecycle.cfg\x00", cfg_path),
+    ):
+        h.update(rel_label)
+        h.update(file_path.read_bytes())
+    return h.hexdigest(), tla_path, cfg_path, kani_path
+
+
+def test_m7_governance_promotes_softspace2_to_verified_anchored_in_formal_proofs(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório (SS-I19/SS-I20): promove Softspace² a VERIFIED
+    ancorado no digest reproduzível das provas formais TLA+ e Kani.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    proof_digest, tla_path, cfg_path, kani_path = _compute_softspace2_formal_proof_digest(repo_root)
+
+    assert tla_path.is_file(), "especificação TLA+ Softspace2KvLifecycle.tla ausente"
+    assert cfg_path.is_file(), "configuração TLC Softspace2KvLifecycle.cfg ausente"
+    assert kani_path.is_file(), "módulo akg_mmr.rs ausente"
+
+    tla_src = tla_path.read_text(encoding="utf-8")
+    cfg_src = cfg_path.read_text(encoding="utf-8")
+    kani_src = kani_path.read_text(encoding="utf-8")
+
+    # Exige transições completas da máquina de estados KV e invariantes no modelo TLA+/TLC.
+    for required_tla_token in (
+        "AllocateHot",
+        "PageOutToWarm",
+        "PromoteToHot",
+        "EvictBlock",
+        "ZeroizeEvictedBlock",
+        "SwitchTenant",
+        "DecimalBudgetInvariant",
+        "TenantEpochIsolation",
+        "NoCrossTenantLeakage",
+        "ZeroizedCleanInvariant",
+    ):
+        assert required_tla_token in tla_src, f"símbolo TLA+ ausente: {required_tla_token}"
+
+    for required_cfg_inv in (
+        "INVARIANT DecimalBudgetInvariant",
+        "INVARIANT TenantEpochIsolation",
+        "INVARIANT NoCrossTenantLeakage",
+        "INVARIANT ZeroizedCleanInvariant",
+    ):
+        assert required_cfg_inv in cfg_src, f"invariante TLC ausente no .cfg: {required_cfg_inv}"
+
+    # Exige harness Kani implementado (não stub) provando imutabilidade MMR sob RetractionEvent (OD-23).
+    assert "#[kani::proof]" in kani_src
+    assert "fn retraction_event_preserves_mmr_leaf_prefix_and_increments_len()" in kani_src
+    assert "len_before + 1" in kani_src
+    assert "unimplemented!" not in kani_src
+
+    # Ancora no digest reproduzível fixado das especificações TLA+/TLC.
+    assert proof_digest == SOFTSPACE2_FORMAL_PROOF_BUNDLE_SHA256
+
+    # Monta manifesto SHA-256 selado contendo os arquivos formais verificados.
+    sealed_root = tmp_path / "softspace2-formal-evidence"
+    sealed_root.mkdir(parents=True, exist_ok=True)
+    for src in (tla_path, cfg_path):
+        (sealed_root / src.name).write_bytes(src.read_bytes())
+    manifest_lines = [
+        f"{_sha256_hex((sealed_root / name).read_bytes())}  {name}"
+        for name in ("Softspace2KvLifecycle.tla", "Softspace2KvLifecycle.cfg")
+    ]
+    manifest_path = sealed_root / "MANIFEST.sha256"
+    manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    manifest_digest = _sha256_hex(manifest_path.read_bytes())
+
+    pqc_meta = ManifestSignatureMetadata(
+        signature_label=CryptoSignatureLabel.PQC_FIPS_204_ML_DSA,
+        algorithm="ML-DSA-65",
+        claimed_pqc=True,
+        signature_hex="ef" * 3309,
+        manifest_digest_sha256=manifest_digest,
+        fips204_context="arkhe-softspace2-formal-v1",
+    )
+
+    gate = M7GovernanceGate()
+    stage_commands = (
+        (
+            EvidenceState.SOURCE_CHECKED,
+            "git rev-parse HEAD && sha256sum formal/spec/Softspace2KvLifecycle.tla formal/spec/Softspace2KvLifecycle.cfg",
+        ),
+        (
+            EvidenceState.IMPLEMENTED,
+            "cargo check --locked -p arkhe-wormgraph --tests",
+        ),
+        (
+            EvidenceState.TESTED,
+            "cargo test --locked -p arkhe-wormgraph --test mmr_append_only_retraction",
+        ),
+        (
+            EvidenceState.VERIFIED,
+            "java -cp tla2tools.jar tlc2.TLC -config formal/spec/Softspace2KvLifecycle.cfg formal/spec/Softspace2KvLifecycle.tla && cargo kani -p arkhe-wormgraph",
+        ),
+    )
+    for stage, cmd in stage_commands:
+        artifact = EvidenceArtifact(
+            artifact_id=f"softspace2-formal-{stage.value.lower()}",
+            stage=stage,
+            reproducible_command=cmd,
+            artifact_sha256=(
+                proof_digest
+                if stage is EvidenceState.VERIFIED
+                else _sha256_hex(f"{stage.value}:{proof_digest}".encode())
+            ),
+        )
+        decision = gate.promote(
+            stage,
+            artifact=artifact,
+            manifest_root=sealed_root,
+            manifest_path=manifest_path,
+            manifest_signature=pqc_meta,
+        )
+        assert decision.allowed is True
+        assert decision.demoted is False
+        assert decision.effective_state is stage
+
+    assert gate.state is EvidenceState.VERIFIED
+    assert gate.artifacts_by_stage[EvidenceState.VERIFIED].artifact_sha256 == proof_digest

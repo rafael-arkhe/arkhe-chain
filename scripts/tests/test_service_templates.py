@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import py_compile
 import re
 import shutil
@@ -535,7 +536,8 @@ class ServiceTemplatesTests(unittest.TestCase):
         """Falha imediatamente se algum dos 7 estágios ou sua ordem fail-closed for removida."""
         makefile_path = REPO_ROOT / "Makefile"
         self.assertTrue(makefile_path.is_file(), "Makefile deve existir na raiz de arkhe-chain")
-        phony, targets = _parse_makefile(makefile_path.read_text(encoding="utf-8"))
+        makefile_content = makefile_path.read_text(encoding="utf-8")
+        phony, targets = _parse_makefile(makefile_content)
 
         expected_stages = (
             "validate",
@@ -571,11 +573,47 @@ class ServiceTemplatesTests(unittest.TestCase):
                 f"(atual: {prereqs})",
             )
 
+        self.assertRegex(
+            makefile_content,
+            r"(?m)^RELEASE_TIER\s*\?=\s*commercial_ga\s*$",
+            "Makefile deve declarar `RELEASE_TIER ?= commercial_ga` como padrão fail-closed",
+        )
+
         _, deploy_recipe = targets["deploy"]
-        self.assertIn(
+        self.assertNotIn(
             "RELEASE_LEDGER_VERIFIED",
             deploy_recipe,
-            "`deploy` deve exigir portão fail-closed `RELEASE_LEDGER_VERIFIED=1`",
+            "`deploy` não pode aceitar bypass booleano auto-declarado `RELEASE_LEDGER_VERIFIED`",
+        )
+        self.assertIn(
+            "scripts/verify_release_evidence.py",
+            deploy_recipe,
+            "`deploy` deve invocar `scripts/verify_release_evidence.py` para validar o release ledger",
+        )
+        self.assertIn(
+            "--evaluate-release-train",
+            deploy_recipe,
+            "`deploy` deve executar `verify_release_evidence.py --evaluate-release-train` em modo fail-closed",
+        )
+        self.assertIn(
+            "--tier",
+            deploy_recipe,
+            "`deploy` deve repassar `--tier` (`commercial_ga` ou `technical_preview`) ao verificador",
+        )
+        self.assertIn(
+            "RELEASE_TIER",
+            deploy_recipe,
+            "`deploy` deve repassar `--tier` a partir de `RELEASE_TIER`",
+        )
+        self.assertIn(
+            "DEPLOY_CONFIRM",
+            deploy_recipe,
+            "`deploy` deve preservar o portão `DEPLOY_CONFIRM=1`",
+        )
+        self.assertIn(
+            "git tag -v",
+            deploy_recipe,
+            "`deploy` deve preservar a verificação de tag assinada `git tag -v`",
         )
         self.assertIn(
             "FAIL_CLOSED",
@@ -732,6 +770,89 @@ class ServiceTemplatesTests(unittest.TestCase):
                 "`make deploy` sem DEPLOY_CONFIRM=1 deve falhar em modo fail-closed",
             )
             self.assertIn("fail-closed", fail_closed_deploy.stderr.lower())
+
+    def test_makefile_deploy_fails_closed_when_release_evidence_ledger_unverified(
+        self,
+    ) -> None:
+        """Falha imediatamente se `deploy` não executar verify_release_evidence.py em modo fail-closed."""
+        make_bin = shutil.which("make")
+        self.assertIsNotNone(
+            make_bin,
+            "Binário `make` é obrigatório para validar o portão fail-closed de `deploy`",
+        )
+        assert make_bin is not None
+
+        env_with_legacy_bypass = {**os.environ, "RELEASE_LEDGER_VERIFIED": "1"}
+        cases = (
+            (
+                "commercial_ga",
+                [
+                    make_bin,
+                    "-f",
+                    str(MAKEFILE_PATH),
+                    "-o",
+                    "verify",
+                    "deploy",
+                    "DEPLOY_CONFIRM=1",
+                    "RELEASE_TIER=commercial_ga",
+                    "RELEASE_TAG=v0.0.0",
+                ],
+                None,
+            ),
+            (
+                "commercial_ga_with_legacy_env_bypass",
+                [
+                    make_bin,
+                    "-f",
+                    str(MAKEFILE_PATH),
+                    "-o",
+                    "verify",
+                    "deploy",
+                    "DEPLOY_CONFIRM=1",
+                    "RELEASE_LEDGER_VERIFIED=1",
+                    "RELEASE_TIER=commercial_ga",
+                    "RELEASE_TAG=v0.0.0",
+                ],
+                env_with_legacy_bypass,
+            ),
+            (
+                "technical_preview",
+                [
+                    make_bin,
+                    "-f",
+                    str(MAKEFILE_PATH),
+                    "-o",
+                    "verify",
+                    "deploy",
+                    "DEPLOY_CONFIRM=1",
+                    "RELEASE_TIER=technical_preview",
+                    "RELEASE_TAG=v0.0.0",
+                ],
+                env_with_legacy_bypass,
+            ),
+        )
+        for label, cmd, env in cases:
+            with self.subTest(case=label):
+                result = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(
+                    result.returncode,
+                    0,
+                    f"`make deploy` ({label}) deve falhar fechado sem bundles em evidence/release-ledger/",
+                )
+                combined_output = f"{result.stdout}\n{result.stderr}"
+                self.assertIn(
+                    "RELEASE_GATE_MISSING_M1",
+                    combined_output,
+                    f"`make deploy` ({label}) deve emitir RELEASE_GATE_MISSING_M1 via "
+                    f"scripts/verify_release_evidence.py; saída obtida:\n{combined_output}",
+                )
 
 
 if __name__ == "__main__":

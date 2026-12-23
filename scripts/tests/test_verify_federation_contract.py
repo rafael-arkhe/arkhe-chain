@@ -28,6 +28,17 @@ _OOD_HOLD_MESSAGES = {
     "message CoherenceReport": "message CoherenceReport { OodHoldState ood_hold_state = 14; }",
     "message NetworkQuarantineOrder": "message NetworkQuarantineOrder { OodHoldState ood_hold_state = 14; }",
     "message QuarantineAck": "message QuarantineAck { OodHoldState ood_hold_state = 9; }",
+    "message WorkloadIdentityBinding": (
+        "message WorkloadIdentityBinding { "
+        + " ".join(contract.REQUIRED_WORKLOAD_IDENTITY_BINDING_FIELDS)
+        + " }"
+    ),
+    "message CommitCertificate": (
+        "message CommitCertificate { WorkloadIdentityBinding workload_identity = 10; }"
+    ),
+    "message CrossValidationAttestation": (
+        "message CrossValidationAttestation { WorkloadIdentityBinding workload_identity = 11; }"
+    ),
 }
 
 CANONICAL_PROTO_FIXTURE = "\n".join(
@@ -644,6 +655,56 @@ class VerifyFederationContractTest(unittest.TestCase):
             rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
             self.assertEqual(rc, 1)
             self.assertIn(contract.CANONICAL_CHAIN_REPO_URL, stderr)
+
+    def test_workload_identity_binding_required_in_l9_proofs(self) -> None:
+        """Valida rejeição fail-closed quando WorkloadIdentityBinding ou seu vínculo nas provas L9 é omitido."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            arkhe_dir, chain_dir = _prepare_federation_fixture(tmp_root)
+            proto_path = chain_dir / PROTO_REL
+            original_proto = proto_path.read_text(encoding="utf-8")
+
+            # 1. Contrato canônico real deve passar reportando as 2 provas L9 vinculadas.
+            rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+            self.assertEqual(rc, 0, msg=stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["workload_identity_binding_messages"], 2)
+
+            # 2. Omitir `message WorkloadIdentityBinding` deve falhar em modo fail-closed.
+            without_msg = re.sub(
+                r"message\s+WorkloadIdentityBinding\s*\{[^}]*\}",
+                "",
+                original_proto,
+                count=1,
+                flags=re.DOTALL,
+            )
+            self.assertNotEqual(without_msg, original_proto)
+            proto_path.write_text(without_msg, encoding="utf-8")
+            rc, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("WorkloadIdentityBinding", stderr)
+
+            # 3. Omitir qualquer campo obrigatório de `WorkloadIdentityBinding` deve falhar.
+            for field_decl in contract.REQUIRED_WORKLOAD_IDENTITY_BINDING_FIELDS:
+                missing_field = original_proto.replace(field_decl, "", 1)
+                self.assertNotEqual(missing_field, original_proto)
+                proto_path.write_text(missing_field, encoding="utf-8")
+                rc, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+                self.assertNotEqual(rc, 0)
+                self.assertIn(field_decl, stderr)
+
+            # 4. Omitir o campo `workload_identity` em CommitCertificate ou CrossValidationAttestation deve falhar.
+            for embed_decl in (
+                "WorkloadIdentityBinding workload_identity = 10;",
+                "WorkloadIdentityBinding workload_identity = 11;",
+            ):
+                missing_embed = original_proto.replace(embed_decl, "", 1)
+                self.assertNotEqual(missing_embed, original_proto)
+                proto_path.write_text(missing_embed, encoding="utf-8")
+                rc, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+                self.assertNotEqual(rc, 0)
+                self.assertIn("WorkloadIdentityBinding workload_identity", stderr)
 
 
 if __name__ == "__main__":

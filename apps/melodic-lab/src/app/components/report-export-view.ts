@@ -58,7 +58,7 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
         @for (entry of store.history(); track entry.id) {
           <div class="flex flex-wrap items-center justify-between gap-3 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-slate-300">
             <span>{{ entry.title }} · {{ entry.generated_at }}</span>
-            <button type="button" (click)="store.downloadSaved(entry.id)" class="text-amber-300 hover:text-amber-200 underline cursor-pointer">Baixar análise salva</button>
+            <button type="button" (click)="store.downloadSaved(entry.id)" [disabled]="store.downloadingId() === entry.id" class="text-amber-300 hover:text-amber-200 underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">{{ store.downloadingId() === entry.id ? 'Baixando…' : 'Baixar análise salva' }}</button>
           </div>
         } @empty {
           @if (!store.historyError() && !store.loadingHistory()) {

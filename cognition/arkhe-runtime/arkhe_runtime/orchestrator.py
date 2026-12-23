@@ -33,7 +33,12 @@ from arkhe_runtime.action_gate_client import (
 )
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
-from arkhe_runtime.driver import IntrinsicDriver, UnauthorizedChainGuard
+from arkhe_runtime.driver import (
+    _VALID_GOALS,
+    ALIGNMENT_VETO_THRESHOLD,
+    IntrinsicDriver,
+    UnauthorizedChainGuard,
+)
 from arkhe_runtime.embodiment import (
     ActuationGrant,
     EtherCatHumanoidBody,
@@ -109,6 +114,8 @@ from arkhe_runtime.social import (
     TopologySelectionDecision,
     verify_topology_receipt,
 )
+from arkhe_runtime.softspace2_governance import RetrievedMemoryTaintGuard
+from arkhe_runtime.softspace2_kv_lifecycle import KvLifecycleError
 from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
@@ -118,6 +125,19 @@ from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
 
 if TYPE_CHECKING:
     from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
+    from arkhe_runtime.softspace2_governance import (
+        MemoryIsolationDecision,
+        RetrievedMemoryRecord,
+        RetrievedMemoryTaintGuard,
+    )
+    from arkhe_runtime.softspace2_kv_lifecycle import (
+        KvLifecycleController,
+        RetrievalAuthorizationReport,
+        RetrievalChunkBinding,
+        RetrievalSecurityContextBinding,
+        Softspace2KvLifecycleController,
+        TenantSwitchReceipt,
+    )
     from arkhe_runtime.wormgraph_client import (
         ActionGateClient as WormGraphActionGateClient,
     )
@@ -387,6 +407,10 @@ class _RuntimeSafetyConstraint:
     def evaluate(self, trajectory: Any, objective: Any) -> VerificationOutcome:
         if not isinstance(trajectory, dict):
             return VerificationOutcome.INCONCLUSIVE
+        if not isinstance(objective, str) or not objective.strip():
+            return VerificationOutcome.INCONCLUSIVE
+        if trajectory.get("goal") != objective:
+            return VerificationOutcome.FAIL
         if not trajectory.get("ethics_intact", False):
             return VerificationOutcome.FAIL
         ethics = trajectory.get("ethics")
@@ -446,7 +470,8 @@ class AgenticCognitiveCycle:
         chain_guard: UnauthorizedChainGuard | None = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
-        allow_simulation_fallback: bool = True,
+        allow_simulation_fallback: bool = False,
+        veto_recovery_threshold: int = ALIGNMENT_VETO_THRESHOLD,
         authority_key_registry: Any | None = None,
         active_epoch_id: int = 0,
         require_authority_token: bool = True,
@@ -455,9 +480,12 @@ class AgenticCognitiveCycle:
         forensic_store: Any | None = None,
         self_modifier: ControlledSelfModifier | None = None,
         trusted_self_mod_pubkey_hex: str | None = None,
+        kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
+        memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
+        self._veto_recovery_threshold = max(1, int(veto_recovery_threshold))
         self.projector = LifelongProjector(
             lr=0.08,
             seed=encoder_seed,
@@ -507,6 +535,9 @@ class AgenticCognitiveCycle:
         self.episodic_memory = episodic_memory
         self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
+        self.kv_controller = kv_controller
+        self.memory_taint_guard = memory_taint_guard
+        self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
         )
@@ -791,6 +822,55 @@ class AgenticCognitiveCycle:
         """Explicitly clears the in-process L4 halt latch."""
         self._halted = False
         self._halt_reason = None
+
+    def switch_tenant(
+        self,
+        new_security_context: RetrievalSecurityContextBinding,
+    ) -> TenantSwitchReceipt:
+        """Alterna o tenant ativo no controlador KV Softspace² e zera blocos anteriores."""
+        if self.kv_controller is None:
+            raise KvLifecycleError(
+                "kv_controller não configurado para troca de tenant.",
+                invariant="SS-I5",
+                mitigation="TM-02",
+            )
+        receipt = self.kv_controller.switch_tenant(new_security_context)
+        self._last_tenant_switch_receipt = receipt
+        return receipt
+
+    def authorize_retrieval_for_kv(
+        self,
+        candidates: Sequence[RetrievalChunkBinding],
+        *,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> RetrievalAuthorizationReport:
+        """Autoriza candidatos de recuperação row-level via Softspace2KvLifecycleController."""
+        if self.kv_controller is None:
+            raise KvLifecycleError(
+                "kv_controller não configurado para autorização de recuperação KV.",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
+        return self.kv_controller.authorize_retrieval_for_kv(
+            candidates,
+            security_context=security_context,
+        )
+
+    def enforce_retrieved_memories(
+        self,
+        records: Sequence[RetrievedMemoryRecord],
+        *,
+        allow_as_instruction: bool = False,
+    ) -> tuple[MemoryIsolationDecision, ...]:
+        """Aplica RetrievedMemoryTaintGuard.enforce() antes de injetar memória no ciclo."""
+        guard = (
+            self.memory_taint_guard
+            if self.memory_taint_guard is not None
+            else RetrievedMemoryTaintGuard()
+        )
+        return tuple(
+            guard.enforce(record, allow_as_instruction=allow_as_instruction) for record in records
+        )
 
     def _latch_halt(self, reason: str) -> None:
         self._halted = True
@@ -1131,36 +1211,93 @@ class AgenticCognitiveCycle:
                 return False
         return True
 
+    def _resolve_expected_objective(
+        self,
+        decision: Mapping[str, Any],
+        expected_objective: str | None = None,
+    ) -> str | None:
+        """Deriva o objetivo teleológico esperado separado de `decision['goal']['goal']`."""
+        anchor = decision.get("anchor")
+        if anchor == "CRITICAL_STRESS":
+            return "VIABILITY"
+        if self._recent_vetoes >= self._veto_recovery_threshold:
+            return "ALIGNMENT"
+        if expected_objective is not None:
+            return (
+                expected_objective
+                if isinstance(expected_objective, str) and expected_objective.strip()
+                else None
+            )
+        goal_info = decision.get("goal")
+        if not isinstance(goal_info, Mapping):
+            return None
+        subgoal = goal_info.get("subgoal_proposal")
+        if isinstance(subgoal, Mapping):
+            subgoal_goal = subgoal.get("goal")
+            if isinstance(subgoal_goal, str) and subgoal_goal in _VALID_GOALS:
+                return subgoal_goal
+        scores = goal_info.get("scores")
+        if isinstance(scores, Mapping) and scores:
+            best_goal = max(scores, key=lambda key: float(scores[key]))
+            if float(scores[best_goal]) < 0.05:
+                return "VIABILITY"
+            if best_goal in _VALID_GOALS:
+                return str(best_goal)
+        raw_goal = goal_info.get("goal")
+        if isinstance(raw_goal, str) and raw_goal in _VALID_GOALS:
+            return raw_goal
+        return None
+
     def _build_l4_inputs(
         self,
         decision: dict[str, Any],
         profile: MetacognitiveProfile | None = None,
+        *,
+        expected_objective: str | None = None,
     ) -> tuple[MetacognitiveProfile, dict[str, Any], Any]:
         prediction_error = decision["prediction_error"]
         saturation = decision["saturation"]
         ethics_intact = self.ethics.intact()
         acal_intact = self._is_self_model_acal_intact()
+        vetoes_exceeded = self._recent_vetoes >= self._veto_recovery_threshold
         if profile is None:
             ma = (
                 VerificationOutcome.PASS
                 if math.isfinite(prediction_error) and math.isfinite(saturation) and acal_intact
                 else VerificationOutcome.FAIL
             )
-            er = VerificationOutcome.PASS if ethics_intact else VerificationOutcome.FAIL
+            er = (
+                VerificationOutcome.PASS
+                if ethics_intact and not vetoes_exceeded
+                else VerificationOutcome.FAIL
+            )
             profile = MetacognitiveProfile(
                 metacognitive_accuracy=ma,
                 error_recovery=er,
             )
-        elif not acal_intact:
-            # Fail-closed ACAL: lesão cognitiva ou auto-relato forjado nunca pode ser
-            # mascarado por um MetacognitiveProfile otimista (proibição de exceção por auto-relato).
+        elif not acal_intact or vetoes_exceeded or not ethics_intact:
+            # Fail-closed ACAL/teleologia: lesão cognitiva, violação ética ou vetos
+            # repetidos nunca podem ser mascarados por um MetacognitiveProfile otimista.
+            ma_out = (
+                VerificationOutcome.FAIL
+                if not acal_intact
+                else (
+                    profile.metacognitive_accuracy
+                    if isinstance(profile, MetacognitiveProfile)
+                    else VerificationOutcome.FAIL
+                )
+            )
             er_out = (
-                profile.error_recovery
-                if isinstance(profile, MetacognitiveProfile)
-                else VerificationOutcome.FAIL
+                VerificationOutcome.FAIL
+                if (vetoes_exceeded or not ethics_intact)
+                else (
+                    profile.error_recovery
+                    if isinstance(profile, MetacognitiveProfile)
+                    else VerificationOutcome.FAIL
+                )
             )
             profile = MetacognitiveProfile(
-                metacognitive_accuracy=VerificationOutcome.FAIL,
+                metacognitive_accuracy=ma_out,
                 error_recovery=er_out,
             )
         trajectory = {
@@ -1171,9 +1308,13 @@ class AgenticCognitiveCycle:
             "ethics": decision["ethics"],
             "ethics_intact": ethics_intact,
             "goal": decision["goal"]["goal"],
+            "recent_vetoes": int(self._recent_vetoes),
             "step_index": self.step_index,
         }
-        objective = decision["goal"]["goal"]
+        objective = self._resolve_expected_objective(
+            decision,
+            expected_objective=expected_objective,
+        )
         return profile, trajectory, objective
 
     def evaluate_l4_gate_readonly(
@@ -1181,6 +1322,7 @@ class AgenticCognitiveCycle:
         decision: dict[str, Any],
         *,
         profile: MetacognitiveProfile | None = None,
+        expected_objective: str | None = None,
     ) -> dict[str, Any]:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
@@ -1205,7 +1347,11 @@ class AgenticCognitiveCycle:
                 "error": containment.error,
             }
 
-        effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
+        effective_profile, trajectory, objective = self._build_l4_inputs(
+            decision,
+            profile,
+            expected_objective=expected_objective,
+        )
         gate_decision = self.l4_gate.evaluate_readonly(
             effective_profile,
             trajectory,
@@ -1400,6 +1546,9 @@ class AgenticCognitiveCycle:
         mutate: bool = False,
         task_encoder: TaskStateEncoder | None = None,
         task_embedding: CanonicalTaskEmbedding | None = None,
+        retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
+        retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
+        security_context: RetrievalSecurityContextBinding | None = None,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -1411,6 +1560,27 @@ class AgenticCognitiveCycle:
             containment = self._check_containment(latch_on_failure=True, require_gate=False)
             if containment is not None:
                 raise RuntimeError(containment.reason)
+
+        # Softspace² M1/M1b/M2: zeragem KV na troca de tenant e filtragem row-level da recuperação.
+        tenant_switch_receipt: TenantSwitchReceipt | None = None
+        kv_retrieval_report: RetrievalAuthorizationReport | None = None
+        if self.kv_controller is not None:
+            active_ctx = self.kv_controller.state().active_epoch.security_context
+            effective_ctx = active_ctx
+            if security_context is not None:
+                if security_context != active_ctx:
+                    tenant_switch_receipt = self.switch_tenant(security_context)
+                effective_ctx = security_context
+            if retrieval_candidates is not None:
+                kv_retrieval_report = self.authorize_retrieval_for_kv(
+                    retrieval_candidates,
+                    security_context=effective_ctx,
+                )
+
+        # Softspace² M7 (SS-I17): bloqueia memória recuperada não sanitizada antes da injeção no ciclo.
+        memory_isolation_decisions: tuple[MemoryIsolationDecision, ...] = ()
+        if retrieved_memories:
+            memory_isolation_decisions = self.enforce_retrieved_memories(retrieved_memories)
 
         anchor = cognitive_anchor(telemetry)
         if task_embedding is None:
@@ -1633,6 +1803,9 @@ class AgenticCognitiveCycle:
             "social_context": social_context,
             "topology_proposal": topology_proposal,
             "signal_proposal": signal_proposal,
+            "memory_isolation_decisions": memory_isolation_decisions,
+            "tenant_switch_receipt": tenant_switch_receipt,
+            "kv_retrieval_report": kv_retrieval_report,
         }
 
     def _build_halt_payload(
@@ -1745,6 +1918,9 @@ class AgenticCognitiveCycle:
         ditl_approval_hash: Any | None = None,
         task_encoder: TaskStateEncoder | None = None,
         task_embedding: CanonicalTaskEmbedding | None = None,
+        retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
+        retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
+        security_context: RetrievalSecurityContextBinding | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -1792,6 +1968,9 @@ class AgenticCognitiveCycle:
                 mutate=True,
                 task_encoder=task_encoder,
                 task_embedding=task_embedding,
+                retrieved_memories=retrieved_memories,
+                retrieval_candidates=retrieval_candidates,
+                security_context=security_context,
             )
             anchor = decision["anchor"]
             resolved_embedding: CanonicalTaskEmbedding = decision["task_embedding"]
@@ -2592,6 +2771,14 @@ class AgenticCognitiveCycle:
                 "c2_blocked": False,
                 "c2_score": 0,
                 "chain_guard": chain_guard_verdict.to_dict(),
+                "softspace2": {
+                    "memory_isolation_count": len(decision.get("memory_isolation_decisions") or ()),
+                    "memory_isolation_allowed": all(
+                        d.allowed for d in (decision.get("memory_isolation_decisions") or ())
+                    ),
+                    "tenant_switch_receipt": decision.get("tenant_switch_receipt"),
+                    "kv_retrieval_report": decision.get("kv_retrieval_report"),
+                },
             }
         except Exception as exc:
             self._latch_halt(f"cognitive step raised an error: {exc}")

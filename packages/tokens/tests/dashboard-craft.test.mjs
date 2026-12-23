@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1137,4 +1137,155 @@ test('governança de CI e ratchet: slop_baseline.json zera G1/G4 em preflight/me
     /\bpnpm --filter @arkhe\/melodic-lab run build\b/,
     '.github/workflows/melodic-lab-ci.yml deve invocar `pnpm --filter @arkhe/melodic-lab run build`',
   );
+});
+
+test('slop-gate.mjs ignora arquivos de teste (e2e/, tests/, __tests__/, *.spec.*, *.test.*) mantendo detecção estrita em código de UI', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-ignore-tests-'));
+
+  try {
+    for (const relDir of ['e2e', 'tests', '__tests__', 'app', 'components', 'src', 'public']) {
+      mkdirSync(join(fixtureDir, relDir), { recursive: true });
+    }
+
+    // Arquivos de teste com travessão e classe banida opacity-40 devem ser ignorados
+    writeFileSync(
+      join(fixtureDir, 'e2e/trusted-types.spec.ts'),
+      'export const title = "Suite E2E — opacity-40 deve ser ignorado";\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'tests/unit.test.ts'),
+      'export const msg = "Teste unitário — opacity-40";\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, '__tests__/helper.tsx'),
+      'export const Helper = () => <span className="opacity-40">Fixture — auxiliar</span>;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'components/card.spec.tsx'),
+      'export const CardSpec = () => <p className="opacity-40">Spec colocalizada — teste</p>;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'src/format.test.ts'),
+      'export const note = "Teste colocalizado — opacity-40";\n',
+      'utf8',
+    );
+
+    // Código de UI limpo em app/, components/, src/ e public/
+    writeFileSync(
+      join(fixtureDir, 'app/page.tsx'),
+      'export default function Page() { return <main>Painel limpo</main>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'components/card.tsx'),
+      'export function Card() { return <section>Cartão limpo</section>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'src/view.tsx'),
+      'export function View() { return <article>Visão limpa</article>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'public/styles.css'),
+      '.clean-ui { font-size: 14px; padding: 8px; }\n',
+      'utf8',
+    );
+
+    const fixtureBaselinePath = join(fixtureDir, 'slop_baseline.json');
+    const fixtureBaseline = {
+      commit: 'fixture',
+      target: fixtureDir,
+      note: 'Baseline zerado para validar exclusão de arquivos de teste no slop-gate.mjs',
+      targets: {
+        [fixtureDir]: {
+          commit: 'fixture',
+          metrics: {
+            dtcg_banned_palette_inventory: 0,
+            dtcg_banned_semantic_refs: 0,
+            app_banned_palette_hits: 0,
+            hardcoded: 0,
+            distinct_uncontracted_hex: 0,
+            micro_text: 0,
+            dim_text: 0,
+            gradient_text: 0,
+            radius_scales_max: 0,
+            off_scale_spacing: 0,
+            transition_all: 0,
+            layout_animations: 0,
+            interactive_divs: 0,
+            focus_removed: 0,
+            competing_libs: 0,
+            sparkles: 0,
+            em_dashes: 0,
+            arrow_labels: 0,
+          },
+        },
+      },
+    };
+    writeFileSync(fixtureBaselinePath, JSON.stringify(fixtureBaseline, null, 2) + '\n', 'utf8');
+
+    // (1) Somente arquivos de teste têm em_dashes/opacity-40 -> deve passar com 0 ocorrências
+    const cleanRes = spawnSync(
+      process.execPath,
+      [slopGateScript, `--target=${fixtureDir}`, `--baseline=${fixtureBaselinePath}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      cleanRes.status,
+      0,
+      `slop-gate.mjs deve ignorar arquivos de teste (e2e/, tests/, __tests__/, *.spec.*, *.test.*); stdout=${cleanRes.stdout} stderr=${cleanRes.stderr}`,
+    );
+    assert.match(cleanRes.stdout, /em_dashes:\s*0\b/, 'em_dashes deve permanecer 0 quando só há ocorrências em arquivos de teste');
+    assert.match(cleanRes.stdout, /dim_text:\s*0\b/, 'dim_text deve permanecer 0 quando só há opacity-40 em arquivos de teste');
+
+    // (2) Regressões reais em código de UI (app/, components/, src/, public/) devem continuar falhando
+    writeFileSync(
+      join(fixtureDir, 'app/page.tsx'),
+      'export default function Page() { return <main className="opacity-40">Painel — regressão</main>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'components/card.tsx'),
+      'export function Card() { return <section>Cartão — regressão</section>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'src/view.tsx'),
+      'export function View() { return <article className="opacity-40">Visão</article>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'public/styles.css'),
+      '.regressed-ui { color: #fe01dc; font-size: 14px; padding: 8px; }\n',
+      'utf8',
+    );
+
+    const uiRegRes = spawnSync(
+      process.execPath,
+      [slopGateScript, `--target=${fixtureDir}`, `--baseline=${fixtureBaselinePath}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(
+      uiRegRes.status,
+      0,
+      `slop-gate.mjs deve bloquear regressões reais em app/, components/, src/ e public/; stdout=${uiRegRes.stdout} stderr=${uiRegRes.stderr}`,
+    );
+    assert.match(
+      `${uiRegRes.stdout}\n${uiRegRes.stderr}`,
+      /REJECTED_RATCHET_REGRESSION/,
+      'Regressão em código de UI deve reportar REJECTED_RATCHET_REGRESSION',
+    );
+    assert.match(uiRegRes.stdout, /em_dashes:\s*2\b/, 'Deve contabilizar em_dashes em app/ e components/ (2 arquivos)');
+    assert.match(uiRegRes.stdout, /dim_text:\s*2\b/, 'Deve contabilizar opacity-40 em app/ e src/ (2 arquivos)');
+    assert.match(uiRegRes.stdout, /hardcoded:\s*1\b/, 'Deve contabilizar cor hardcoded em public/styles.css (1 ocorrência)');
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
 });

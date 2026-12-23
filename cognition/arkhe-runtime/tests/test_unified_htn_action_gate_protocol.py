@@ -55,11 +55,38 @@ def _tx_hash(seed: int) -> str:
 
 def test_default_instantiation_succeeds_without_errors() -> None:
     planner = HierarchicalPlanner()
-    cycle = AgenticCognitiveCycle(require_authority_token=False)
+    cycle = AgenticCognitiveCycle(
+        require_authority_token=False,
+        allow_simulation_fallback=True,
+    )
     report = cycle.step(NOMINAL)
     assert planner is not None
     assert report["halted"] is False
     assert report["plan"]["selected_action"] is not None
+
+
+def test_default_agentic_cycle_fails_closed_without_ethercat_bridge() -> None:
+    """Consumidor fail-closed: construtor padrão falha fechado sem ponte EtherCAT e exige opt-in explícito."""
+    from unittest import mock
+
+    import pytest
+    from arkhe_runtime import embodiment as emb_mod
+    from arkhe_runtime.embodiment import EtherCatTransportError
+
+    with mock.patch.object(emb_mod, "_discover_bridge_library", return_value=None):
+        with pytest.raises(EtherCatTransportError):
+            AgenticCognitiveCycle()
+
+        explicit_fallback = AgenticCognitiveCycle(allow_simulation_fallback=True)
+        assert isinstance(explicit_fallback.body, (emb_mod.EtherCatHumanoidBody, SimulatedBody))
+        assert explicit_fallback.allow_simulation_fallback is True
+        if isinstance(explicit_fallback.body, emb_mod.EtherCatHumanoidBody):
+            assert explicit_fallback.body.backend == "in-memory-fallback"
+            assert explicit_fallback.body.transport_mode == "simulation"
+
+        explicit_body = AgenticCognitiveCycle(body=SimulatedBody())
+        assert isinstance(explicit_body.body, SimulatedBody)
+        assert explicit_body.allow_simulation_fallback is False
 
 
 def test_default_body_fails_closed_when_simulation_fallback_disabled_and_socket_missing() -> None:

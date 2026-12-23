@@ -27,6 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -1272,6 +1273,28 @@ async fn commit_handler(
     }
 }
 
+const CACHE_CONTROL_IMMUTABLE: &str = "private, max-age=31536000, immutable";
+
+fn if_none_match_matches(headers: &HeaderMap, strong_etag: &str) -> bool {
+    let target = strong_etag.trim();
+    for value in headers.get_all(axum::http::header::IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let trimmed = candidate.trim();
+            if trimmed == "*" {
+                return true;
+            }
+            let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+            if normalized == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn get_proof_handler(
     State(state): State<Arc<CustodyAppState>>,
     headers: HeaderMap,
@@ -1285,7 +1308,32 @@ async fn get_proof_handler(
         Err(err) => return error_response(err),
     };
     match state.service.get_proof(&tenant_id, &receipt_id).await {
-        Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
+        Ok(Some(bundle)) => {
+            let body = match serde_json::to_vec(&bundle) {
+                Ok(bytes) => bytes,
+                Err(err) => return error_response(CustodyError::Storage(err.to_string())),
+            };
+            let etag = format!("\"{}\"", hex::encode(Sha256::digest(&body)));
+            let mut resp = if if_none_match_matches(&headers, &etag) {
+                (StatusCode::NOT_MODIFIED, axum::body::Body::empty()).into_response()
+            } else {
+                let mut ok = (StatusCode::OK, body).into_response();
+                ok.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                );
+                ok
+            };
+            if let Ok(etag_val) = axum::http::HeaderValue::from_str(&etag) {
+                resp.headers_mut()
+                    .insert(axum::http::header::ETAG, etag_val);
+            }
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static(CACHE_CONTROL_IMMUTABLE),
+            );
+            resp
+        }
         Ok(None) => error_response(CustodyError::NotFound(receipt_id)),
         Err(err) => error_response(err),
     }
