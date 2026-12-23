@@ -23,6 +23,7 @@ CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PRECOMMIT_CONFIG_PATH = REPO_ROOT / ".pre-commit-config.yaml"
 ASK_SPEC_REL = "apps/arkhe-ask/openapi.json"
 CUSTODY_SPEC_REL = "apps/arkhe-custody/openapi.json"
+SERVING_SPEC_REL = "integrations/arkhe-python-runtime/openapi.json"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -55,7 +56,7 @@ def _load_real_spec(relpath: str) -> dict[str, Any]:
 def _init_openapi_git_fixture(tmp_root: Path) -> tuple[Path, str]:
     """Cria um repositório git temporário com as especificações OpenAPI reais como baseline."""
     repo_dir = tmp_root / "arkhe-chain"
-    for rel in (ASK_SPEC_REL, CUSTODY_SPEC_REL):
+    for rel in (ASK_SPEC_REL, CUSTODY_SPEC_REL, SERVING_SPEC_REL):
         dst = repo_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dst)
@@ -99,7 +100,7 @@ def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
         payload_ok = json.loads(stdout_ok)
         assert payload_ok["schema_version"] == "arkhe-openapi-breaking-v1"
         assert payload_ok["status"] == "ok"
-        assert payload_ok["specs_checked"] == 2
+        assert payload_ok["specs_checked"] == len(openapi_gate.DEFAULT_OPENAPI_SPECS)
         assert payload_ok["breaking_changes"] == []
 
         # 3. Remover rota em `arkhe-ask` + adicionar campo obrigatório em request de `arkhe-custody`
@@ -413,8 +414,42 @@ class CheckOpenApiBreakingTest(unittest.TestCase):
         payload = json.loads(stdout)
         self.assertEqual(payload["schema_version"], openapi_gate.OPENAPI_BREAKING_SCHEMA_VERSION)
         self.assertEqual(payload["status"], "ok")
-        self.assertEqual(payload["specs_checked"], 2)
+        self.assertEqual(payload["specs_checked"], len(openapi_gate.DEFAULT_OPENAPI_SPECS))
         self.assertEqual(payload["breaking_changes"], [])
+
+    def test_default_specs_include_serving_gateway(self) -> None:
+        self.assertIn(SERVING_SPEC_REL, openapi_gate.DEFAULT_OPENAPI_SPECS)
+        spec_path = REPO_ROOT / SERVING_SPEC_REL
+        self.assertTrue(spec_path.is_file(), msg=f"spec ausente em {spec_path}")
+        spec_doc = _load_real_spec(SERVING_SPEC_REL)
+        self.assertTrue(str(spec_doc.get("openapi", "")).startswith("3.1."))
+        self.assertIn("/v1/serving/jobs", spec_doc.get("paths", {}))
+        self.assertIn(
+            "ProblemDetails",
+            spec_doc.get("components", {}).get("schemas", {}),
+        )
+        jobs_post = spec_doc["paths"]["/v1/serving/jobs"]["post"]
+        params = jobs_post.get("parameters", [])
+        self.assertTrue(
+            any(
+                p.get("in") == "header" and str(p.get("name", "")).lower() == "idempotency-key"
+                for p in params
+            ),
+            msg=f"POST /v1/serving/jobs deve declarar header Idempotency-Key: {params}",
+        )
+        conflict_resp = jobs_post.get("responses", {}).get("409", {})
+        self.assertEqual(
+            conflict_resp.get("content", {})
+            .get("application/problem+json", {})
+            .get("schema", {})
+            .get("$ref"),
+            "#/components/schemas/ProblemDetails",
+        )
+
+
+def test_default_specs_include_serving_gateway() -> None:
+    """Função de nível de módulo para compatibilidade com pytest/unittest."""
+    CheckOpenApiBreakingTest("test_default_specs_include_serving_gateway").run()
 
 
 class TestCheckOpenApiBreaking(unittest.TestCase):

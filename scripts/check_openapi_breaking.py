@@ -24,6 +24,7 @@ BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 DEFAULT_OPENAPI_SPECS: tuple[str, ...] = (
     "apps/arkhe-ask/openapi.json",
     "apps/arkhe-custody/openapi.json",
+    "integrations/arkhe-python-runtime/openapi.json",
 )
 
 HTTP_METHODS: tuple[str, ...] = (
@@ -820,15 +821,21 @@ def check_openapi_breaking_against_ref(
             check=False,
         )
         if show_proc.returncode != 0:
-            hard_failure = True
-            all_diffs.append(
-                OpenApiBreakingDiff(
-                    code=CODE_INVALID_BASE_REF,
-                    spec=spec_rel,
-                    symbol=f"{base_ref}:{spec_rel}",
-                    detail=f"falha ao ler {base_ref}:{spec_rel}: {show_proc.stderr.strip()}",
+            # Novo contrato OpenAPI ainda ausente em `base_ref`: valida o JSON atual como baseline aditivo.
+            try:
+                _parse_openapi_json(head_file.read_text(encoding="utf-8"), spec_rel)
+            except (json.JSONDecodeError, ValueError) as exc:
+                hard_failure = True
+                all_diffs.append(
+                    OpenApiBreakingDiff(
+                        code=CODE_SPEC_INVALID,
+                        spec=spec_rel,
+                        symbol=spec_rel,
+                        detail=f"falha ao analisar OpenAPI JSON em `{spec_rel}`: {exc}",
+                    )
                 )
-            )
+                continue
+            specs_meta.append({"path": spec_rel, "sha256": _sha256_file(head_file)})
             continue
 
         try:
