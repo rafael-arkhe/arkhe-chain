@@ -29,6 +29,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from arkhe_runtime.aaca_algorithm_card import (
+    EPISTEMIC_STATE_RANK as _CANONICAL_EPISTEMIC_STATE_RANK,
+)
+from arkhe_runtime.aaca_algorithm_card import (
+    AdmissionGateId,
+    AlgorithmCardV1,
+    EpistemicState,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     DependencyGraph,
@@ -64,18 +72,9 @@ _ALLOWED_PROVENANCES: frozenset[str] = frozenset(
 )
 
 
-class AacaGateId(str, Enum):
-    """Identificadores canônicos dos nove gates de admissão algorítmica AACA (`A-G0..A-G8`)."""
-
-    A_G0 = "A-G0"
-    A_G1 = "A-G1"
-    A_G2 = "A-G2"
-    A_G3 = "A-G3"
-    A_G4 = "A-G4"
-    A_G5 = "A-G5"
-    A_G6 = "A-G6"
-    A_G7 = "A-G7"
-    A_G8 = "A-G8"
+# Aliases explícitos de compatibilidade apontando para a fonte única canônica
+# em `arkhe_runtime.aaca_algorithm_card` (sem redefinição duplicada).
+AacaGateId = AdmissionGateId
 
 
 class AacaGateVerdict(str, Enum):
@@ -86,32 +85,27 @@ class AacaGateVerdict(str, Enum):
     NOT_EVALUATED = "NOT_EVALUATED"
 
 
-class AacaEpistemicState(str, Enum):
-    """Estado epistêmico derivado exclusivamente de artefatos verificados (Seam S4 / AACA-I9)."""
+AacaEpistemicState = EpistemicState
 
-    HYPOTHESIS = "HYPOTHESIS"
-    EMPIRICALLY_TESTED = "EMPIRICALLY_TESTED"
-    CALIBRATED_UNDER_SHIFT = "CALIBRATED_UNDER_SHIFT"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-    PRODUCTION_CONTAINED = "PRODUCTION_CONTAINED"
-
-
-_EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
-    AacaEpistemicState.HYPOTHESIS: 0,
-    AacaEpistemicState.EMPIRICALLY_TESTED: 1,
-    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: 2,
-    AacaEpistemicState.FORMALLY_VERIFIED: 3,
-    AacaEpistemicState.PRODUCTION_CONTAINED: 4,
-}
+_EPISTEMIC_STATE_RANK: Mapping[EpistemicState, int] = _CANONICAL_EPISTEMIC_STATE_RANK
 
 # Mapeamento alinhado à disciplina `τ` de `AcalEpistemic.lean`:
 # `CONFIRMADO` só é emitido em `PRODUCTION_CONTAINED` com atestação de hardware.
-_TAU_LABEL_BY_STATE: Mapping[AacaEpistemicState, str] = {
-    AacaEpistemicState.HYPOTHESIS: "HIPÓTESE",
-    AacaEpistemicState.EMPIRICALLY_TESTED: "DERIVADO",
-    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: "REPORTADO",
-    AacaEpistemicState.FORMALLY_VERIFIED: "DERIVADO",
-    AacaEpistemicState.PRODUCTION_CONTAINED: "CONFIRMADO",
+_TAU_LABEL_BY_STATE: Mapping[EpistemicState, str] = {
+    EpistemicState.UNVERIFIED: "HIPÓTESE",
+    EpistemicState.HYPOTHESIS: "HIPÓTESE",
+    EpistemicState.NOT_DEMONSTRATED: "HIPÓTESE",
+    EpistemicState.REJECTED: "HIPÓTESE",
+    EpistemicState.EMPIRICALLY_TESTED: "DERIVADO",
+    EpistemicState.EMPIRICALLY_MEASURED: "DERIVADO",
+    EpistemicState.EMPIRICALLY_VALIDATED: "DERIVADO",
+    EpistemicState.EMPIRICALLY_CALIBRATED: "REPORTADO",
+    EpistemicState.CALIBRATED_UNDER_SHIFT: "REPORTADO",
+    EpistemicState.EMPIRICALLY_BOUNDED: "DERIVADO",
+    EpistemicState.BOUNDED_VERIFIED: "DERIVADO",
+    EpistemicState.PROBABILISTICALLY_VERIFIED: "DERIVADO",
+    EpistemicState.FORMALLY_VERIFIED: "DERIVADO",
+    EpistemicState.PRODUCTION_CONTAINED: "CONFIRMADO",
 }
 
 
@@ -515,6 +509,7 @@ class GateEvidenceBundle:
     containment_receipt: ContainmentReceipt | None = None
     invalidation_tasks: tuple[TaskRecord, ...] = ()
     raw_payload: Mapping[str, Any] = field(default_factory=dict)
+    algorithm_card: AlgorithmCardV1 | None = None
 
 
 @dataclass(frozen=True)

@@ -23,6 +23,15 @@ except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imp
     M7GovernanceGate = None  # type: ignore[assignment,misc]
     RetrievedMemoryTaintGuard = None  # type: ignore[assignment,misc]
 
+from arkhe_runtime.aaca_algorithm_card import (
+    AdmissionGateId,
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+    VanillaGapReport,
+)
+
 try:
     from arkhe_runtime.aaca_gates_ag5_ag7 import (
         AACA_GATES_AG5_AG7_SCHEMA_VERSION,
@@ -38,7 +47,6 @@ try:
         Ag7UnsupervisedEvidence,
         AlgorithmCard,
         EceConformalShiftReport,
-        EpistemicState,
         GateAG5Protocol,
         GateAG5TreeEnsembles,
         GateAG6MarginSvm,
@@ -145,6 +153,7 @@ __all__ = [
     "AacaGateId",
     "AacaGateStatus",
     "AacaGateVerdict",
+    "AdmissionGateId",
     "Ag8AlgorithmFamily",
     "Ag8AlgorithmId",
     "Ag8EpistemicState",
@@ -154,12 +163,16 @@ __all__ = [
     "Ag8ModelSubmission",
     "Ag8NeuralRlGate",
     "Ag8NeuralRlGateProtocol",
+    "AlgorithmCardError",
+    "AlgorithmCardV1",
+    "AlgorithmFamily",
     "NeuralVerificationArtifact",
     "NeuralVerificationMethod",
     "RlPolicyVerification",
     "RlVerificationMode",
     "RnnLongSequenceMemoryReport",
     "RobustnessVanillaGapReport",
+    "VanillaGapReport",
     "compute_ag8_decision_digest",
     "AbExperimentGate",
     "AbExperimentObservation",

@@ -27,6 +27,14 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_algorithm_card import (
+    EPISTEMIC_STATE_RANK as _CANONICAL_EPISTEMIC_STATE_RANK,
+)
+from arkhe_runtime.aaca_algorithm_card import (
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    EpistemicState,
+)
 from arkhe_runtime.aaca_gates import (
     AacaEpistemicState as GateAacaEpistemicState,
 )
@@ -82,65 +90,49 @@ class AacaOperationalSeamError(ValueError):
         self.invariant = invariant
 
 
-class AacaEpistemicState(str, Enum):
-    """Estado epistêmico derivado de artefato na Arquitetura AACA (invariante AACA-I9)."""
+# Alias explícito apontando para a fonte única canônica em `aaca_algorithm_card`.
+AacaEpistemicState = EpistemicState
 
-    UNVERIFIED = "UNVERIFIED"
-    EMPIRICALLY_TESTED = "EMPIRICALLY_TESTED"
-    EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
-    BOUNDED_VERIFIED = "BOUNDED_VERIFIED"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
+_EPISTEMIC_STATE_RANK: Mapping[EpistemicState, int] = _CANONICAL_EPISTEMIC_STATE_RANK
 
-    @property
-    def rank(self) -> int:
-        """Retorna a ordem estrita de força epistêmica (`0..4`)."""
-        return _EPISTEMIC_STATE_RANK[self]
+_EPISTEMIC_STATE_BY_NAME: Mapping[str, EpistemicState] = {
+    state.value: state for state in EpistemicState
+}
 
-    @classmethod
-    def parse(cls, value: AacaEpistemicState | str) -> AacaEpistemicState:
-        """Normaliza `AacaEpistemicState` em modo estritamente fail-closed."""
-        if isinstance(value, cls):
-            return value
-        if isinstance(value, str):
-            normalized = value.strip().upper()
-            if normalized in _EPISTEMIC_STATE_BY_NAME:
-                return _EPISTEMIC_STATE_BY_NAME[normalized]
+GATE_TO_OPERATIONAL_EPISTEMIC_STATE: Mapping[EpistemicState, EpistemicState] = MappingProxyType(
+    {
+        EpistemicState.UNVERIFIED: EpistemicState.UNVERIFIED,
+        EpistemicState.HYPOTHESIS: EpistemicState.UNVERIFIED,
+        EpistemicState.NOT_DEMONSTRATED: EpistemicState.UNVERIFIED,
+        EpistemicState.REJECTED: EpistemicState.UNVERIFIED,
+        EpistemicState.EMPIRICALLY_TESTED: EpistemicState.EMPIRICALLY_TESTED,
+        EpistemicState.EMPIRICALLY_MEASURED: EpistemicState.EMPIRICALLY_TESTED,
+        EpistemicState.EMPIRICALLY_VALIDATED: EpistemicState.EMPIRICALLY_TESTED,
+        EpistemicState.EMPIRICALLY_CALIBRATED: EpistemicState.EMPIRICALLY_CALIBRATED,
+        EpistemicState.CALIBRATED_UNDER_SHIFT: EpistemicState.EMPIRICALLY_CALIBRATED,
+        EpistemicState.EMPIRICALLY_BOUNDED: EpistemicState.BOUNDED_VERIFIED,
+        EpistemicState.BOUNDED_VERIFIED: EpistemicState.BOUNDED_VERIFIED,
+        EpistemicState.PROBABILISTICALLY_VERIFIED: EpistemicState.BOUNDED_VERIFIED,
+        EpistemicState.FORMALLY_VERIFIED: EpistemicState.FORMALLY_VERIFIED,
+        EpistemicState.PRODUCTION_CONTAINED: EpistemicState.FORMALLY_VERIFIED,
+    }
+)
+
+_GATE_EPISTEMIC_STATE_BY_NAME: Mapping[str, EpistemicState] = MappingProxyType(
+    {state.value: state for state in GateAacaEpistemicState}
+)
+
+
+def _parse_operational_epistemic_state(value: EpistemicState | str) -> EpistemicState:
+    """Normaliza `EpistemicState` convertendo falhas para `AacaOperationalSeamError`."""
+    try:
+        return EpistemicState.parse(value)
+    except AlgorithmCardError as exc:
         raise AacaOperationalSeamError(
             f"Estado epistêmico AACA inválido: {value!r}.",
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant="AACA-I9",
-        )
-
-
-_EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
-    AacaEpistemicState.UNVERIFIED: 0,
-    AacaEpistemicState.EMPIRICALLY_TESTED: 1,
-    AacaEpistemicState.EMPIRICALLY_CALIBRATED: 2,
-    AacaEpistemicState.BOUNDED_VERIFIED: 3,
-    AacaEpistemicState.FORMALLY_VERIFIED: 4,
-}
-
-_EPISTEMIC_STATE_BY_NAME: Mapping[str, AacaEpistemicState] = {
-    state.value: state for state in AacaEpistemicState
-}
-
-GATE_TO_OPERATIONAL_EPISTEMIC_STATE: Mapping[GateAacaEpistemicState, AacaEpistemicState] = (
-    MappingProxyType(
-        {
-            GateAacaEpistemicState.HYPOTHESIS: AacaEpistemicState.UNVERIFIED,
-            GateAacaEpistemicState.EMPIRICALLY_TESTED: AacaEpistemicState.EMPIRICALLY_TESTED,
-            GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT: (
-                AacaEpistemicState.EMPIRICALLY_CALIBRATED
-            ),
-            GateAacaEpistemicState.FORMALLY_VERIFIED: AacaEpistemicState.FORMALLY_VERIFIED,
-            GateAacaEpistemicState.PRODUCTION_CONTAINED: AacaEpistemicState.FORMALLY_VERIFIED,
-        }
-    )
-)
-
-_GATE_EPISTEMIC_STATE_BY_NAME: Mapping[str, GateAacaEpistemicState] = MappingProxyType(
-    {state.value: state for state in GateAacaEpistemicState}
-)
+        ) from exc
 
 MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL: Mapping[ContainmentLevel, AacaEpistemicState] = {
     "L0": AacaEpistemicState.EMPIRICALLY_TESTED,
@@ -251,11 +243,11 @@ def max_containment_level(*levels: ContainmentLevel | None) -> ContainmentLevel:
 
 
 def epistemic_state_satisfies_containment(
-    derived_epistemic_state: AacaEpistemicState | str,
+    derived_epistemic_state: EpistemicState | str,
     containment_level: ContainmentLevel,
 ) -> bool:
     """Verifica se o `epistemic_state` derivado satisfaz o piso mínimo do nível `L0–L5`."""
-    state = AacaEpistemicState.parse(derived_epistemic_state)
+    state = _parse_operational_epistemic_state(derived_epistemic_state)
     level = validate_containment_level(containment_level)
     minimum = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[level]
     return state.rank >= minimum.rank
@@ -287,7 +279,7 @@ class AacaCompetenceReceiptRef:
             self.gate_verdicts_digest,
             field_name="gate_verdicts_digest",
         )
-        parsed_state = AacaEpistemicState.parse(self.derived_epistemic_state)
+        parsed_state = _parse_operational_epistemic_state(self.derived_epistemic_state)
         parsed_level = validate_containment_level(
             self.required_containment_level,
             field_name="required_containment_level",
@@ -354,29 +346,49 @@ class AacaCompetenceReceiptRef:
         cls,
         derivation: EpistemicStateDerivation,
         *,
-        algorithm_card_digest: str,
+        algorithm_card_digest: str | None = None,
         required_containment_level: ContainmentLevel,
         gate_verdicts_digest: str | None = None,
         algorithm_id: str | None = None,
         gate_id: str | None = None,
         signed_finality_receipt_digest: str | None = None,
         bridge: EpistemicStateBridgeProtocol | None = None,
+        algorithm_card: AlgorithmCardV1 | None = None,
     ) -> AacaCompetenceReceiptRef:
         """Constrói `AacaCompetenceReceiptRef` a partir de `EpistemicStateDerivation` (Seam S4 -> S5)."""
         active_bridge = _resolve_epistemic_state_bridge(bridge)
         translated_state = active_bridge.translate_derivation(derivation)
+        resolved_card_digest = (
+            algorithm_card_digest
+            if algorithm_card_digest is not None
+            else (algorithm_card.canonical_digest() if algorithm_card is not None else "")
+        )
+        resolved_algo_id = (
+            algorithm_id
+            if algorithm_id is not None
+            else (
+                algorithm_card.algorithm_id.value
+                if algorithm_card is not None and isinstance(algorithm_card.algorithm_id, Enum)
+                else (algorithm_card.algorithm_id if algorithm_card is not None else None)
+            )
+        )
+        resolved_gate_id = (
+            gate_id
+            if gate_id is not None
+            else (algorithm_card.admission_gate.value if algorithm_card is not None else None)
+        )
         verdicts_digest = (
             gate_verdicts_digest
             if gate_verdicts_digest is not None
             else derivation.derivation_digest
         )
         return cls(
-            algorithm_card_digest=algorithm_card_digest,
+            algorithm_card_digest=resolved_card_digest,
             gate_verdicts_digest=verdicts_digest,
             derived_epistemic_state=translated_state,
             required_containment_level=required_containment_level,
-            algorithm_id=algorithm_id,
-            gate_id=gate_id,
+            algorithm_id=resolved_algo_id,
+            gate_id=resolved_gate_id,
             signed_finality_receipt_digest=signed_finality_receipt_digest,
         )
 

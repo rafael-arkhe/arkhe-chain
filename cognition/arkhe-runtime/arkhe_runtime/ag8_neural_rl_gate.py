@@ -24,6 +24,13 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_algorithm_card import (
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    EpistemicState,
+    VanillaGapReport,
+)
+
 AG8_SCHEMA_VERSION = "arkhe.aaca.ag8-neural-rl-gate.v1"
 AG8_GATE_ID = "A-G8"
 AG8_DECISION_DIGEST_DOMAIN = "ARKHE:AACA:A-G8:DECISION:v1"
@@ -36,12 +43,9 @@ DEFAULT_MIN_RL_PROBABILISTIC_SAFETY = Decimal("0.95")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-class Ag8GateError(ValueError):
-    """Erro fail-closed em contratos ou validação de entrada do gate `A-G8`."""
-
-    def __init__(self, message: str, *, reason: str = "invalid_ag8_contract") -> None:
-        super().__init__(message)
-        self.reason = reason
+# Alias explícito para `AlgorithmCardError` garantindo compatibilidade fail-closed
+# com validações da fonte única canônica (`VanillaGapReport` em `aaca_algorithm_card`).
+Ag8GateError = AlgorithmCardError
 
 
 class Ag8AlgorithmId(str, Enum):
@@ -80,14 +84,8 @@ class RlVerificationMode(str, Enum):
     PROBABILISTIC_MULTI_STEP = "PROBABILISTIC_MULTI_STEP"
 
 
-class Ag8EpistemicState(str, Enum):
-    """Estado epistêmico derivado exclusivamente de artefatos verificados (`AACA-I9`)."""
-
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-    PROBABILISTICALLY_VERIFIED = "PROBABILISTICALLY_VERIFIED"
-    EMPIRICALLY_BOUNDED = "EMPIRICALLY_BOUNDED"
-    UNVERIFIED = "UNVERIFIED"
-    REJECTED = "REJECTED"
+# Alias explícito apontando para a fonte única canônica em `aaca_algorithm_card`.
+Ag8EpistemicState = EpistemicState
 
 
 class Ag8GateStatus(str, Enum):
@@ -217,76 +215,9 @@ class NeuralVerificationArtifact:
             )
 
 
-@dataclass(frozen=True)
-class RobustnessVanillaGapReport:
-    """Relatório explícito de `vanilla_gap` para modelos robustos (`A20` CNN, `AACA-I5`).
-
-    Registra a diferença `robust_clean_accuracy - vanilla_clean_accuracy` (tipicamente
-    negativa, ex.: `-0.077` a `-0.295` em proporção ou `-7.7` a `-29.5 pp`) para impedir
-    a omissão do custo de robustez sobre dados limpos.
-    """
-
-    vanilla_clean_accuracy: Decimal
-    robust_clean_accuracy: Decimal
-    robust_adversarial_accuracy: Decimal
-    vanilla_gap: Decimal
-    perturbation_norm: str
-    perturbation_epsilon: Decimal
-    benchmark_name: str
-    evaluated_samples: int
-    explicitly_reported: bool = True
-
-    def __post_init__(self) -> None:
-        v_clean = _coerce_decimal(
-            self.vanilla_clean_accuracy,
-            field_name="vanilla_clean_accuracy",
-        )
-        r_clean = _coerce_decimal(
-            self.robust_clean_accuracy,
-            field_name="robust_clean_accuracy",
-        )
-        r_adv = _coerce_decimal(
-            self.robust_adversarial_accuracy,
-            field_name="robust_adversarial_accuracy",
-        )
-        v_gap = _coerce_decimal(self.vanilla_gap, field_name="vanilla_gap")
-        eps = _coerce_decimal(self.perturbation_epsilon, field_name="perturbation_epsilon")
-
-        for metric_name, metric_val in (
-            ("vanilla_clean_accuracy", v_clean),
-            ("robust_clean_accuracy", r_clean),
-            ("robust_adversarial_accuracy", r_adv),
-        ):
-            if metric_val < Decimal("0") or metric_val > Decimal("1"):
-                raise Ag8GateError(
-                    f"Campo '{metric_name}' deve estar no intervalo [0, 1].",
-                    reason=f"out_of_range_{metric_name}",
-                )
-        if eps <= Decimal("0"):
-            raise Ag8GateError(
-                "perturbation_epsilon deve ser estritamente positivo.",
-                reason="invalid_perturbation_epsilon",
-            )
-        if isinstance(self.evaluated_samples, bool) or self.evaluated_samples <= 0:
-            raise Ag8GateError(
-                "evaluated_samples deve ser um inteiro estritamente positivo.",
-                reason="invalid_evaluated_samples",
-            )
-        if not isinstance(self.explicitly_reported, bool):
-            raise Ag8GateError(
-                "explicitly_reported deve ser booleano.",
-                reason="invalid_explicitly_reported",
-            )
-        norm = _require_non_empty_text(self.perturbation_norm, field_name="perturbation_norm")
-        bench = _require_non_empty_text(self.benchmark_name, field_name="benchmark_name")
-
-        object.__setattr__(self, "vanilla_clean_accuracy", v_clean)
-        object.__setattr__(self, "robust_clean_accuracy", r_clean)
-        object.__setattr__(self, "robust_adversarial_accuracy", r_adv)
-        object.__setattr__(self, "vanilla_gap", v_gap)
-        object.__setattr__(self, "perturbation_epsilon", eps)
-        object.__setattr__(self, "perturbation_norm", norm)
-        object.__setattr__(self, "benchmark_name", bench)
+# Alias explícito apontando para a fonte única canônica `VanillaGapReport`
+# em `arkhe_runtime.aaca_algorithm_card` (sem redefinição duplicada).
+RobustnessVanillaGapReport = VanillaGapReport
 
 
 @dataclass(frozen=True)
@@ -427,6 +358,7 @@ class Ag8ModelSubmission:
     rl_verification: RlPolicyVerification | None = None
     claimed_epistemic_state: Ag8EpistemicState | None = None
     inferred_from_gate: str | None = None
+    algorithm_card: AlgorithmCardV1 | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.algorithm_id, Ag8AlgorithmId):

@@ -635,10 +635,16 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         is AacaEpistemicState.BOUNDED_VERIFIED
     )
 
-    # Sem a ponte adaptadora, `AacaEpistemicState.parse` continua rejeitando estados de `aaca_gates`.
-    with pytest.raises(AacaOperationalSeamError) as exc_direct:
+    # Após unificação canônica, `aaca_gates.AacaEpistemicState` e `aaca_operational_seams.AacaEpistemicState`
+    # compartilham o mesmo enum único `EpistemicState` (`aaca_algorithm_card.py`), mantendo fail-closed
+    # para entradas desconhecidas.
+    assert GateAacaEpistemicState is AacaEpistemicState
+    assert (
         AacaEpistemicState.parse(GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT)
-    assert exc_direct.value.reason == REASON_REJECTED_NO_ADMISSION
+        is AacaEpistemicState.CALIBRATED_UNDER_SHIFT
+    )
+    with pytest.raises(ValueError):
+        AacaEpistemicState.parse("ESTADO_DESCONHECIDO_INVALIDO")
 
     # 2. Fail-closed para valores desconhecidos, tipos inválidos e enums incompatíveis.
     class _UnrelatedEpistemicEnum(str, Enum):
@@ -935,3 +941,314 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         fixture_l0["controller"].prepare_action(req_l0_rejected, now=NOW)
     assert exc_l0.value.reason == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
     assert exc_l0.value.invariant == "AACA-S5"
+
+
+def test_aaca_e2e_s1_to_s6_single_algorithm_card_v1_without_conversion() -> None:
+    """Teste ponta a ponta S1→S6 passando uma única instância `AlgorithmCardV1` sem conversão."""
+    from decimal import Decimal
+
+    from arkhe_runtime.aaca_algorithm_card import (
+        AdmissionGateId,
+        AdversarialMechanismTest,
+        AlgorithmCardV1,
+        AlgorithmFamily,
+        EpistemicState,
+        ImpossibilityBound,
+        ImpossibilityBoundKind,
+        VanillaGapReport,
+    )
+    from arkhe_runtime.aaca_algorithm_card import (
+        validate_algorithm_card as validate_canonical_card,
+    )
+    from arkhe_runtime.aaca_formal_bridge import (
+        AACA_LEAN_MODULE_CANONICAL,
+        AacaFormalCertificate,
+        AacaPromotionStatus,
+        AttentionEnvelopeCertSpec,
+        RlPolicySafetyCertSpec,
+        RobustModelPromotionRequest,
+        VjpCertSpec,
+        compute_formal_cert_digest,
+        evaluate_robust_model_promotion,
+    )
+    from arkhe_runtime.aaca_formal_bridge import (
+        AacaEpistemicState as FormalBridgeEpistemicState,
+    )
+    from arkhe_runtime.aaca_formal_bridge import (
+        VanillaGapReport as FormalBridgeVanillaGapReport,
+    )
+    from arkhe_runtime.aaca_gates_ag5_ag7 import (
+        AacaGateId as Ag5GateId,
+    )
+    from arkhe_runtime.aaca_gates_ag5_ag7 import (
+        AacaGateStatus,
+        Ag5TreeEvidence,
+        EceConformalShiftReport,
+        GateAG5TreeEnsembles,
+    )
+    from arkhe_runtime.aaca_gates_ag5_ag7 import (
+        AlgorithmCard as Ag5AlgorithmCard,
+    )
+    from arkhe_runtime.aaca_gates_ag5_ag7 import (
+        EpistemicState as Ag5EpistemicState,
+    )
+    from arkhe_runtime.aaca_operational_seams import (
+        DefaultSeamS5ActionGateBinder,
+        DefaultSeamS6EffectLedgerReconciler,
+        SeamS6ReconciliationStatus,
+    )
+    from arkhe_runtime.ag8_neural_rl_gate import (
+        Ag8AlgorithmId,
+        Ag8EpistemicState,
+        Ag8GateStatus,
+        Ag8ModelSubmission,
+        Ag8NeuralRlGate,
+        NeuralVerificationArtifact,
+        NeuralVerificationMethod,
+        RobustnessVanillaGapReport,
+    )
+
+    # 1. Identidade de classe única entre todos os módulos AACA (sem duplicação/conversão).
+    assert GateAacaEpistemicState is EpistemicState
+    assert Ag5EpistemicState is EpistemicState
+    assert FormalBridgeEpistemicState is EpistemicState
+    assert AacaEpistemicState is EpistemicState
+    assert Ag8EpistemicState is EpistemicState
+    assert Ag5AlgorithmCard is AlgorithmCardV1
+    assert AacaGateId is AdmissionGateId
+    assert Ag5GateId is AdmissionGateId
+    assert FormalBridgeVanillaGapReport is VanillaGapReport
+    assert RobustnessVanillaGapReport is VanillaGapReport
+
+    # 2. Instância única canônica de `AlgorithmCardV1` (Plano A / Seam S1).
+    card = AlgorithmCardV1(
+        algorithm_id="A12",
+        family=AlgorithmFamily.F3_TREES_ENSEMBLES,
+        admission_gate=AdmissionGateId.A_G5,
+        invariant_statement="Margem de boosting limitada e cobertura conformal preservada sob shift",
+        invariant_derivation=(
+            "Regularização L2 nos pesos de folha + calibração conformal pós-treino "
+            "mantém cobertura empírica >= 1 - alpha sob covariate shift."
+        ),
+        failure_modes=(
+            "Erosão de cobertura conformal sob shift covariável severo",
+            "Overfitting por explosão de pesos de amostra em ruído de rótulo",
+        ),
+        adversarial_test=AdversarialMechanismTest(
+            test_name="adv-a12-s1-conformal",
+            mechanism_removed="recalibracao_conformal_pos_shift",
+            expected_failure="cobertura_conformal_cai_abaixo_do_alvo",
+        ),
+        impossibility_bound=ImpossibilityBound(
+            kind=ImpossibilityBoundKind.PAC,
+            statement="Erro de generalização limitado por O(sqrt((d log n + log(1/delta)) / n))",
+            sample_complexity_condition="n >= 256 para delta = 0.05 e epsilon = 0.05",
+            min_samples_n=256,
+            observed_samples_n=1024,
+        ),
+        problem_class="classificacao_tabular_com_covariate_shift",
+        inductive_bias="arvores_aditivas_eixo_alinhadas_com_regularizacao_l2",
+        formal_proof_ref="lean://AacaFormalVerification/a12_conformal_shift",
+    )
+    validated_card = validate_canonical_card(card)
+    assert validated_card is card
+    card_digest = card.canonical_digest()
+
+    # 3. Seam S1 -> Gate A-G5 consome a mesma instância `card` diretamente (sem conversão).
+    ag5_verdict = GateAG5TreeEnsembles().evaluate(
+        card,
+        Ag5TreeEvidence(
+            ece_conformal_shift=EceConformalShiftReport(
+                ece_in_domain=0.02,
+                ece_under_shift=0.04,
+                conformal_target_coverage=0.90,
+                conformal_observed_coverage=0.91,
+                shift_magnitude=0.25,
+                n_calibration=512,
+                n_shifted=512,
+            ),
+        ),
+    )
+    assert ag5_verdict.approved is True
+    assert ag5_verdict.status is AacaGateStatus.APPROVED
+    assert ag5_verdict.epistemic_state is EpistemicState.FORMALLY_VERIFIED
+
+    # 4. Seam S2 -> Ponte formal Lean 4 + Gate A-G8 consomem o mesmo `card` e `VanillaGapReport` canônico.
+    cert = AacaFormalCertificate(
+        property_id="aaca.s2.vjp_attn_rl.v1",
+        artifact_hash=_hex64("7"),
+        lean_module=AACA_LEAN_MODULE_CANONICAL,
+        vjp_spec=VjpCertSpec(
+            cotangent_norm=1.0,
+            affine_spectral_norm=0.9,
+            activation_lipschitz=1.0,
+            vjp_norm_bound=1.0,
+        ),
+        attention_envelope=AttentionEnvelopeCertSpec(
+            value_lower=0.1,
+            value_upper=0.9,
+            value_max_abs=0.9,
+            simplex_sum=1.0,
+            simplex_l1_perturbation=0.05,
+            output_lower=0.1,
+            output_upper=0.9,
+            output_lipschitz_radius=0.1,
+        ),
+        rl_policy_bound=RlPolicySafetyCertSpec(
+            kernel_sum=1.0,
+            safety_floor=0.90,
+            discount_factor=0.90,
+            expected_step_safety=0.95,
+            horizon_steps=3,
+            discounted_safety_bound=2.40,
+        ),
+        assumptions=("bounded_input_domain", "exact_fixed_point_scale_1e6"),
+    )
+    cert_digest = compute_formal_cert_digest(cert)
+    shared_vanilla_gap = VanillaGapReport(
+        vanilla_clean_accuracy=Decimal("0.92"),
+        robust_clean_accuracy=Decimal("0.84"),
+        robust_adversarial_accuracy=Decimal("0.78"),
+        vanilla_gap=Decimal("-0.08"),
+        perturbation_norm="Linf",
+        perturbation_epsilon=Decimal("0.03137"),
+        benchmark_name="cifar10-robust-s2",
+        evaluated_samples=1000,
+        verified_formal_cert_digest=cert_digest,
+    )
+    formal_verdict = evaluate_robust_model_promotion(
+        RobustModelPromotionRequest(
+            model_id="aaca-s1-s6-model-v1",
+            is_robust_model=True,
+            vanilla_gap_report=shared_vanilla_gap,
+            formal_certificate=cert,
+            claimed_epistemic_state=EpistemicState.FORMALLY_VERIFIED,
+            algorithm_card=card,
+        ),
+        raise_on_reject=True,
+    )
+    assert formal_verdict.approved is True
+    assert formal_verdict.status is AacaPromotionStatus.APPROVED
+    assert formal_verdict.epistemic_state is EpistemicState.FORMALLY_VERIFIED
+
+    ag8_verdict = Ag8NeuralRlGate().evaluate(
+        Ag8ModelSubmission(
+            algorithm_id=Ag8AlgorithmId.A20_CNN,
+            model_id="aaca-s1-s6-model-v1",
+            is_robust_model=True,
+            clean_accuracy=Decimal("0.84"),
+            verification_artifact=NeuralVerificationArtifact(
+                method=NeuralVerificationMethod.CROWN_LIRPA,
+                property_id="aaca.s2.cnn.robustness.v1",
+                assumptions=("linf_eps_8_255",),
+                artifact_hash=_hex64("8"),
+                verifier_version="crown-lirpa-0.6.0",
+                verified=True,
+                formal_proof_ref="lean://AacaFormalVerification/cnn_bound",
+                crown_lirpa_epsilon=Decimal("0.03137"),
+            ),
+            vanilla_gap_report=shared_vanilla_gap,
+            algorithm_card=card,
+        )
+    )
+    assert ag8_verdict.admitted is True
+    assert ag8_verdict.status is Ag8GateStatus.ADMITTED
+    assert ag8_verdict.derived_epistemic_state is EpistemicState.FORMALLY_VERIFIED
+
+    # 5. Seams S3/S4 -> Derivação de `epistemic_state` em `aaca_gates` com a mesma instância `card`.
+    fixture = _make_governance_fixture(containment_level="L4", aaca_algorithm_id="A12")
+    dep_graph = fixture["manifest"].dependency_graph()
+    dep_root = dep_graph.root_digest()
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    proof_priv, proof_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub, proof_pub])
+
+    signed_ag5 = sign_gate_evidence(
+        evidence_id="ev-s1-s6-ag5",
+        algorithm_id=card.algorithm_id,
+        gate_id=card.admission_gate,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=card_digest,
+        metrics={"ece_under_shift": 0.04, "conformal_observed_coverage": 0.91},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-evaluator-s4",
+        executor_id="runtime-executor-s4",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+    )
+    signed_proof = sign_formal_proof_artifact(
+        proof_id="proof-s1-s6-a12",
+        property_id=cert.property_id,
+        assumptions=cert.assumptions,
+        artifact_hash=cert.artifact_hash,
+        verifier_tool="lean4",
+        dependency_root_digest=dep_root,
+        contains_sorry=False,
+        verified_at=NOW - 5,
+        verifier_private_key_hex=proof_priv,
+        expires_at=NOW + 600,
+    )
+    s3_calibration = CalibrationEvidence(
+        ece=0.04,
+        max_ece=0.10,
+        conformal_coverage=0.91,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        dependency_root_digest=dep_root,
+        artifact_digest=card_digest,
+    )
+    s4_derivation = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id=card.algorithm_id,
+            dependency_graph=dep_graph,
+            gate_evidences={card.admission_gate: signed_ag5},
+            calibration=s3_calibration,
+            formal_proof=signed_proof,
+            algorithm_card=card,
+        ),
+        key_registry=key_registry,
+        now=NOW,
+    )
+    assert s4_derivation.epistemic_state is EpistemicState.FORMALLY_VERIFIED
+
+    # 6. Seam S5 -> Vinculação ao ActionGate consumindo `card` diretamente.
+    receipt_ref = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_derivation,
+        algorithm_card=card,
+        required_containment_level="L4",
+    )
+    assert receipt_ref.algorithm_card_digest == card_digest
+    assert receipt_ref.algorithm_id == "A12"
+    assert receipt_ref.gate_id == "A-G5"
+    assert receipt_ref.derived_epistemic_state is EpistemicState.FORMALLY_VERIFIED
+
+    s5_verdict = DefaultSeamS5ActionGateBinder().bind_action_gate(
+        receipt_ref,
+        requested_containment_level="L4",
+        algorithm_id=card.algorithm_id,
+    )
+    assert s5_verdict.admitted is True
+
+    # 7. Seam S6 -> Reconciliação pós-efeito no Effect Ledger com o digest da mesma instância `card`.
+    reconciler = DefaultSeamS6EffectLedgerReconciler()
+    s6_ok = reconciler.reconcile_effect(
+        operation_id="op-s1-s6-e2e",
+        expected_receipt_ref=receipt_ref,
+        observed_algorithm_card_digest=card_digest,
+        observed_gate_verdicts_digest=s4_derivation.derivation_digest,
+    )
+    assert s6_ok.reconciled is True
+    assert s6_ok.status is SeamS6ReconciliationStatus.RECONCILED
+
+    # Divergência de digest do cartão deve disparar falha fechada (HOLD / RECONCILIATION_REQUIRED).
+    s6_divergent = reconciler.reconcile_effect(
+        operation_id="op-s1-s6-e2e-tampered",
+        expected_receipt_ref=receipt_ref,
+        observed_algorithm_card_digest=_hex64("9"),
+        observed_gate_verdicts_digest=s4_derivation.derivation_digest,
+    )
+    assert s6_divergent.reconciled is False
+    assert s6_divergent.requires_hold is True
+    assert s6_divergent.status is SeamS6ReconciliationStatus.DIGEST_DIVERGENCE
+

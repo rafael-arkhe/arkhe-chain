@@ -26,6 +26,7 @@ from arkhe_runtime.aaca_formal_bridge import (
     AacaFormalBridge,
     AacaFormalBridgeError,
     AacaFormalBridgeProtocol,
+    AacaFormalBridgeRejectionStatus,
     AacaFormalCertificate,
     AacaLeanVerdictCode,
     AacaPromotionStatus,
@@ -103,7 +104,11 @@ def test_robust_model_promotion_fails_closed_without_vanilla_gap_and_lean_cert()
     assert verdict_no_report.approved is False
     assert verdict_no_report.status is AacaPromotionStatus.REJECTED_MISSING_VANILLA_GAP
     assert verdict_no_report.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING
-    assert verdict_no_report.epistemic_state is AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP
+    assert verdict_no_report.epistemic_state is AacaEpistemicState.UNVERIFIED
+    assert (
+        verdict_no_report.rejection_status
+        is AacaFormalBridgeRejectionStatus.REJECTED_MISSING_VANILLA_GAP
+    )
 
     with pytest.raises(AacaFormalBridgeError) as exc_info:
         bridge.evaluate_robust_model_promotion(req_no_report, raise_on_reject=True)
@@ -136,7 +141,11 @@ def test_robust_model_promotion_fails_closed_without_vanilla_gap_and_lean_cert()
     verdict_no_cert = evaluate_robust_model_promotion(req_no_cert)
     assert verdict_no_cert.approved is False
     assert verdict_no_cert.status is AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
-    assert verdict_no_cert.epistemic_state is AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT
+    assert verdict_no_cert.epistemic_state is AacaEpistemicState.UNVERIFIED
+    assert (
+        verdict_no_cert.rejection_status
+        is AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT
+    )
 
     # Caso 4: modelo robusto com certificado Lean inválido (violação VJP).
     bad_vjp_cert = replace(
@@ -270,7 +279,11 @@ def test_seam_s4_rejects_unlabeled_formal_claim_without_certificate() -> None:
     verdict = evaluate_robust_model_promotion(req)
     assert verdict.approved is False
     assert verdict.status is AacaPromotionStatus.REJECTED_UNLABELED_CLAIM
-    assert verdict.epistemic_state is AacaEpistemicState.REJECTED_UNLABELED_CLAIM
+    assert verdict.epistemic_state is AacaEpistemicState.UNVERIFIED
+    assert (
+        verdict.rejection_status
+        is AacaFormalBridgeRejectionStatus.REJECTED_UNLABELED_CLAIM
+    )
 
 
 def test_aaca_verdict_codes_match_lean_file_when_sibling_present() -> None:

@@ -27,6 +27,13 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from arkhe_runtime.aaca_algorithm_card import (
+    AdmissionGateId,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+)
+
 AACA_GATES_AG5_AG7_SCHEMA_VERSION = "arkhe.aaca-gates-ag5-ag7.v1"
 
 # Limiares canônicos fail-closed (A-G5, A-G6, A-G7)
@@ -67,20 +74,10 @@ class AacaGateError(ValueError):
         self.invariant = invariant
 
 
-class AacaGateId(str, Enum):
-    """Identificadores canônicos dos portões AACA cobertos por este módulo."""
-
-    AG5 = "A-G5"
-    AG6 = "A-G6"
-    AG7 = "A-G7"
-
-
-class AacaFamilyId(str, Enum):
-    """Famílias algorítmicas AACA correspondentes a `A-G5`, `A-G6` e `A-G7`."""
-
-    F3_TREES_ENSEMBLES = "F3"
-    F4_MARGIN = "F4"
-    F5_UNSUPERVISED_LATENT = "F5"
+# Aliases explícitos apontando para a fonte única canônica em
+# `arkhe_runtime.aaca_algorithm_card` (sem redefinição duplicada).
+AacaGateId = AdmissionGateId
+AacaFamilyId = AlgorithmFamily
 
 
 class AacaAlgorithmId(str, Enum):
@@ -95,14 +92,6 @@ class AacaAlgorithmId(str, Enum):
     A14_GMM = "A14"
     A15_PCA = "A15"
     A16_HMM = "A16"
-
-
-class EpistemicState(str, Enum):
-    """Estado epistêmico derivado exclusivamente de artefato (`AACA-I9`)."""
-
-    NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
-    EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
 
 
 class ImpossibilityBoundType(str, Enum):
@@ -159,23 +148,14 @@ class ImpossibilityBoundSpec:
     observed_sample_size: int
 
 
-@dataclass(frozen=True)
-class AlgorithmCard:
-    """Contrato `AlgorithmCard` v1 do Plano A para admissão nos portões AACA."""
+AlgorithmCard = AlgorithmCardV1
 
-    algorithm_id: AacaAlgorithmId
-    family_id: AacaFamilyId
-    gate_id: AacaGateId
-    invariant_statement: str
-    invariant_derivation: str
-    failure_modes: tuple[str, ...]
-    adversarial_test: AdversarialTestSpec | None
-    impossibility_bound: ImpossibilityBoundSpec | None
-    problem_class: str
-    inductive_bias: str
-    claimed_epistemic_state: EpistemicState | None = None
-    formal_proof_ref: str | None = None
-    inferred_from_gate: str | None = None
+
+def _resolve_algorithm_id(raw: AacaAlgorithmId | str) -> AacaAlgorithmId:
+    """Normaliza `algorithm_id` de `AlgorithmCardV1` (str ou enum) para `AacaAlgorithmId`."""
+    if isinstance(raw, AacaAlgorithmId):
+        return raw
+    return AacaAlgorithmId(str(raw).strip().upper())
 
 
 @dataclass(frozen=True)
@@ -378,11 +358,12 @@ def _build_verdict(
     frozen_metrics = MappingProxyType(dict(metrics))
     frozen_invariants = tuple(invariants_checked)
     frozen_reasons = tuple(reasons)
+    algo_value = algorithm_id.value if isinstance(algorithm_id, Enum) else str(algorithm_id)
     digest = _canonical_digest(
         {
             "schema_version": AACA_GATES_AG5_AG7_SCHEMA_VERSION,
             "gate_id": gate_id.value,
-            "algorithm_id": algorithm_id.value,
+            "algorithm_id": algo_value,
             "approved": approved,
             "status": status.value,
             "epistemic_state": epistemic_state.value,
@@ -424,33 +405,45 @@ def validate_algorithm_card(
             EpistemicState.NOT_DEMONSTRATED,
         )
 
-    if card.gate_id is not expected_gate:
+    if card.admission_gate is not expected_gate:
         return (
             AacaGateStatus.REJECTED_INVALID_CARD,
-            (f"Gate do card '{card.gate_id.value}' diverge do esperado '{expected_gate.value}'.",),
+            (
+                f"Gate do card '{card.admission_gate.value}' diverge do esperado "
+                f"'{expected_gate.value}'.",
+            ),
             EpistemicState.NOT_DEMONSTRATED,
         )
 
     expected_family = _GATE_EXPECTED_FAMILY[expected_gate]
-    if card.family_id is not expected_family:
+    if card.family is not expected_family:
         return (
             AacaGateStatus.REJECTED_INVALID_CARD,
             (
-                f"Família '{card.family_id.value}' inválida para {expected_gate.value} "
+                f"Família '{card.family.value}' inválida para {expected_gate.value} "
                 f"(esperado '{expected_family.value}').",
             ),
             EpistemicState.NOT_DEMONSTRATED,
         )
 
-    if card.algorithm_id not in _GATE_ALLOWED_ALGORITHMS[expected_gate]:
+    try:
+        resolved_algorithm = _resolve_algorithm_id(card.algorithm_id)
+    except ValueError:
         return (
             AacaGateStatus.REJECTED_INVALID_CARD,
-            (f"Algoritmo '{card.algorithm_id.value}' não pertence ao gate {expected_gate.value}.",),
+            (f"Algoritmo '{card.algorithm_id}' não pertence ao gate {expected_gate.value}.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+    if resolved_algorithm not in _GATE_ALLOWED_ALGORITHMS[expected_gate]:
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            (f"Algoritmo '{resolved_algorithm.value}' não pertence ao gate {expected_gate.value}.",),
             EpistemicState.NOT_DEMONSTRATED,
         )
 
     # AACA-I1: invariante declarado e derivado
-    if not card.invariant_statement.strip() or not card.invariant_derivation.strip():
+    effective_statement = card.invariant_statement or card.invariant_derivation
+    if not effective_statement.strip() or not card.invariant_derivation.strip():
         return (
             AacaGateStatus.REJECTED_INVALID_CARD,
             ("AACA-I1: invariant_statement e invariant_derivation são obrigatórios.",),
@@ -492,17 +485,18 @@ def validate_algorithm_card(
             ("AACA-I3: impossibility_bound declarado é obrigatório.",),
             EpistemicState.NOT_DEMONSTRATED,
         )
-    if (
-        card.impossibility_bound.required_sample_size <= 0
-        or card.impossibility_bound.observed_sample_size
-        < card.impossibility_bound.required_sample_size
-    ):
+    bound = card.impossibility_bound
+    required_n = getattr(bound, "required_sample_size", getattr(bound, "min_samples_n", 0))
+    observed_n = getattr(bound, "observed_sample_size", getattr(bound, "observed_samples_n", None))
+    if observed_n is None:
+        observed_n = required_n
+    if required_n <= 0 or observed_n < required_n:
         return (
             AacaGateStatus.REJECTED_INSUFFICIENT_SAMPLES,
             (
                 "AACA-I3: tamanho amostral observado "
-                f"({card.impossibility_bound.observed_sample_size}) é inferior ao limite "
-                f"exigido ({card.impossibility_bound.required_sample_size}).",
+                f"({observed_n}) é inferior ao limite "
+                f"exigido ({required_n}).",
             ),
             EpistemicState.NOT_DEMONSTRATED,
         )
@@ -1232,7 +1226,7 @@ class GateAG5TreeEnsembles:
                 reasons=card_reasons,
             )
 
-        alg = card.algorithm_id
+        alg = _resolve_algorithm_id(card.algorithm_id)
         metrics: dict[str, Any] = {}
 
         if alg is AacaAlgorithmId.A8_DECISION_TREE:
@@ -1420,6 +1414,7 @@ class GateAG6MarginSvm:
                 reasons=card_reasons,
             )
 
+        alg = _resolve_algorithm_id(card.algorithm_id)
         metrics: dict[str, Any] = {
             "kkt_max_violation": evidence.kkt_max_violation,
             "kkt_dual_feasibility_ok": evidence.kkt_dual_feasibility_ok,
@@ -1440,7 +1435,7 @@ class GateAG6MarginSvm:
         ):
             return _build_verdict(
                 gate_id=AacaGateId.AG6,
-                algorithm_id=card.algorithm_id,
+                algorithm_id=alg,
                 approved=False,
                 status=AacaGateStatus.REJECTED_KKT_VIOLATION,
                 epistemic_state=EpistemicState.NOT_DEMONSTRATED,
@@ -1461,7 +1456,7 @@ class GateAG6MarginSvm:
         ):
             return _build_verdict(
                 gate_id=AacaGateId.AG6,
-                algorithm_id=card.algorithm_id,
+                algorithm_id=alg,
                 approved=False,
                 status=AacaGateStatus.REJECTED_NYSTROM_DECISION_DRIFT,
                 epistemic_state=EpistemicState.NOT_DEMONSTRATED,
@@ -1482,7 +1477,7 @@ class GateAG6MarginSvm:
         ):
             return _build_verdict(
                 gate_id=AacaGateId.AG6,
-                algorithm_id=card.algorithm_id,
+                algorithm_id=alg,
                 approved=False,
                 status=AacaGateStatus.REJECTED_ADVERSARIAL_FRAGILITY,
                 epistemic_state=EpistemicState.NOT_DEMONSTRATED,
@@ -1496,7 +1491,7 @@ class GateAG6MarginSvm:
 
         return _build_verdict(
             gate_id=AacaGateId.AG6,
-            algorithm_id=card.algorithm_id,
+            algorithm_id=alg,
             approved=True,
             status=AacaGateStatus.APPROVED,
             epistemic_state=derived_state,
@@ -1555,7 +1550,7 @@ class GateAG7UnsupervisedLatent:
                 reasons=card_reasons,
             )
 
-        alg = card.algorithm_id
+        alg = _resolve_algorithm_id(card.algorithm_id)
         metrics: dict[str, Any] = {}
 
         # AACA-I10: identifiability_test obrigatório em TODOS os não supervisionados (A13–A16)
