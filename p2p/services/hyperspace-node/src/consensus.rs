@@ -991,6 +991,25 @@ impl MysticetiConsensusEngine {
         key_provider: Arc<dyn ValidatorKeyProvider>,
         transport_key_provider: Arc<dyn TransportKeyProvider>,
     ) -> Result<Self, ConsensusStateError> {
+        Self::open_with_key_providers_and_validators(
+            node_id,
+            state_path,
+            key_provider,
+            transport_key_provider,
+            None,
+        )
+    }
+
+    /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path` com provedores
+    /// externos para a chave ML-DSA-65 de validador, chave Ed25519 de transporte P2P e comitê
+    /// opcional de validadores L1 (`validators`).
+    pub fn open_with_key_providers_and_validators(
+        node_id: String,
+        state_path: impl AsRef<Path>,
+        key_provider: Arc<dyn ValidatorKeyProvider>,
+        transport_key_provider: Arc<dyn TransportKeyProvider>,
+        validators: Option<BTreeMap<String, MlDsa65PublicKey>>,
+    ) -> Result<Self, ConsensusStateError> {
         let store = Arc::new(SqliteConsensusStateStore::open(state_path)?);
         let signing_key = transport_key_provider
             .load_or_create_transport_key(&node_id)
@@ -999,7 +1018,7 @@ impl MysticetiConsensusEngine {
             node_id,
             signing_key,
             AfirReplayPolicy::default(),
-            None,
+            validators,
             store,
             key_provider,
         )
