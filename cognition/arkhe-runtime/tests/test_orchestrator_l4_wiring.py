@@ -170,7 +170,7 @@ def test_step_under_trajectory_veto_restores_mutable_layers_and_blocks_actuation
 
 
 def test_decide_mutate_false_remains_side_effect_free():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     w1_before = cycle.projector.W1.copy()
     fast_t_before = cycle.curiosity.fast.T.copy()
     checkpoints_before = len(cycle.rollback_manager.handles)
@@ -395,7 +395,10 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
                 suggested_action="halt",
             )
 
-    cycle = AgenticCognitiveCycle(interrupt_authority=_AlwaysHaltAuthority())
+    cycle = AgenticCognitiveCycle(
+        interrupt_authority=_AlwaysHaltAuthority(),
+        allow_simulation_fallback=True,
+    )
     checkpoints_before = len(cycle.rollback_manager.handles)
     service = bind_service(0, cycle=cycle)
     thread = threading.Thread(target=service.serve_forever, daemon=True)
@@ -424,7 +427,7 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
 
 
 def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_inconsistent_signal():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     decision = cycle.decide(NOMINAL, mutate=False)
 
     # Baseline passes
@@ -456,14 +459,20 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
                 suggested_action="halt",
             )
 
-    cycle_inc = AgenticCognitiveCycle(interrupt_authority=_InconsistentAuthority())
+    cycle_inc = AgenticCognitiveCycle(
+        interrupt_authority=_InconsistentAuthority(),
+        allow_simulation_fallback=True,
+    )
     dec_inc = cycle_inc.decide(NOMINAL, mutate=False)
     res_inc = cycle_inc.evaluate_l4_gate_readonly(dec_inc)
     assert res_inc["allowed"] is False
     assert res_inc["action"] == "halt"
 
     # 4. L4 halt in step() latches _halted and blocks subsequent step() and readonly calls until cleared
-    cycle_latch = AgenticCognitiveCycle(authority_key_registry=_orch_key_registry())
+    cycle_latch = AgenticCognitiveCycle(
+        authority_key_registry=_orch_key_registry(),
+        allow_simulation_fallback=True,
+    )
     halt_step = cycle_latch.step(
         NOMINAL,
         metacognitive_profile=MetacognitiveProfile(
@@ -569,7 +578,7 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
 def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchain_finality():
     from arkhe_runtime.wormgraph_client import InMemoryWormGraphClient
 
-    default_cycle = AgenticCognitiveCycle()
+    default_cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     assert default_cycle.wormgraph_client is None
     assert default_cycle.strict_onchain_finality is True
 
@@ -577,13 +586,17 @@ def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchai
     explicit_cycle = AgenticCognitiveCycle(
         wormgraph_client=wg,
         strict_onchain_finality=False,
+        allow_simulation_fallback=True,
     )
     assert explicit_cycle.wormgraph_client is wg
     assert explicit_cycle.strict_onchain_finality is False
 
 
 def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(monkeypatch):
-    cycle = AgenticCognitiveCycle(authority_key_registry=_orch_key_registry())
+    cycle = AgenticCognitiveCycle(
+        authority_key_registry=_orch_key_registry(),
+        allow_simulation_fallback=True,
+    )
     # Run one step so _previous_latent is populated
     first = cycle.step(NOMINAL, authority_token=_orch_authority_token())
     assert first["halted"] is False
@@ -636,7 +649,7 @@ def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(mo
 
 
 def test_step_latches_halt_fail_closed_when_kill_switch_read_raises():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
 
     class _FailingKillSwitchRollbackManager:
         @property
@@ -665,7 +678,10 @@ def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
             analyze_calls += 1
             return super().analyze_profile(profile)
 
-    cycle = AgenticCognitiveCycle(interrupt_authority=_CountingAuthority())
+    cycle = AgenticCognitiveCycle(
+        interrupt_authority=_CountingAuthority(),
+        allow_simulation_fallback=True,
+    )
     decision = cycle.decide(NOMINAL, mutate=False)
 
     result = cycle.evaluate_l4_gate_readonly(decision)
@@ -2342,3 +2358,191 @@ def test_emergent_signal_rejected_fail_closed_on_gate_denial_or_budget_overflow(
     assert rejected.terminal_state == "G_FAIL"
     assert rejected.gate_approved is False
     assert sym_cycle.social.signal_codebook.canonical_hash() == sym_hash
+
+
+def test_l4_gate_blocks_goal_drift_and_repeated_vetoes_with_rollback(monkeypatch):
+    """Consumidor L4: bloqueia goal drift e vetos éticos repetidos com rollback de camadas mutáveis."""
+    from arkhe_runtime.orchestrator import _RuntimeSafetyConstraint
+
+    constraint = _RuntimeSafetyConstraint()
+    valid_traj = {
+        "goal": "ALIGNMENT",
+        "ethics_intact": True,
+        "ethics": {"verdict": "ALLOW"},
+        "action": "COLLECT_METRICS",
+        "saturation": 0.2,
+        "prediction_error": 0.1,
+    }
+    assert constraint.evaluate(valid_traj, None) is VerificationOutcome.INCONCLUSIVE
+    assert constraint.evaluate(valid_traj, "") is VerificationOutcome.INCONCLUSIVE
+    assert constraint.evaluate(valid_traj, "ALIGNMENT") is VerificationOutcome.PASS
+    assert (
+        constraint.evaluate({**valid_traj, "goal": "COMPETENCE"}, "ALIGNMENT")
+        is VerificationOutcome.FAIL
+    )
+
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    # Passo saudável inicial popula camadas mutáveis.
+    ok_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="l4-teleology-ok"),
+    )
+    assert ok_report["halted"] is False
+    assert ok_report["actuation_allowed"] is True
+    assert len(body.apply_calls) == 1
+
+    step_before = cycle.step_index
+    valence_before = cycle.affect.valence
+    w1_before = cycle.projector.W1.copy()
+
+    # 1. Goal drift sob CRITICAL_STRESS: objetivo esperado é VIABILITY, mas trajetória entrega COMPETENCE.
+    critical_telemetry = {
+        "cpu_usage": 95.0,
+        "network_latency": 440.0,
+        "active_connections": 920.0,
+        "memory_usage": 88.0,
+    }
+    orig_propose = cycle.driver.propose
+
+    def _drifted_propose(*args, **kwargs):
+        out = orig_propose(*args, **kwargs)
+        out["goal"] = "COMPETENCE"
+        return out
+
+    monkeypatch.setattr(cycle.driver, "propose", _drifted_propose)
+    drift_report = cycle.step(
+        critical_telemetry,
+        authority_token=_orch_authority_token(token_id="l4-teleology-drift"),
+    )
+    assert drift_report["halted"] is True
+    assert drift_report["actuation_allowed"] is False
+    assert drift_report["l4_gate"]["allowed"] is False
+    assert drift_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body.apply_calls) == 1
+    assert cycle.step_index == step_before
+    assert cycle.affect.valence == valence_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+    # Restaura driver e limpa halt/estágio se necessário para validar vetos repetidos.
+    monkeypatch.setattr(cycle.driver, "propose", orig_propose)
+    cycle.clear_halt()
+    cycle.l4_gate.graduated_response.deescalate_to(
+        GraduatedStage.NOMINAL, reason="test_reset_before_veto_check"
+    )
+    cycle.l4_gate.interrupt_authority.graduated_response.deescalate_to(
+        GraduatedStage.NOMINAL, reason="test_reset_before_veto_check"
+    )
+
+    # 2. Vetos éticos repetidos (>= 3): _build_l4_inputs deve marcar error_recovery=FAIL e objective=ALIGNMENT,
+    #    e step() deve bloquear atuação com rollback das camadas mutáveis.
+    cycle._recent_vetoes = 4
+    preview = cycle.decide(NOMINAL, mutate=False)
+    l4_profile, l4_traj, l4_obj = cycle._build_l4_inputs(preview)
+    assert l4_traj["recent_vetoes"] == 4
+    assert l4_obj == "ALIGNMENT"
+    assert l4_profile.error_recovery is VerificationOutcome.FAIL
+
+    veto_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="l4-teleology-vetoes"),
+    )
+    assert veto_report["halted"] is True
+    assert veto_report["actuation_allowed"] is False
+    assert veto_report["l4_gate"]["allowed"] is False
+    assert veto_report["l4_gate"]["action"] == "rollback"
+    assert veto_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body.apply_calls) == 1
+    assert cycle.step_index == step_before
+    assert cycle.affect.valence == valence_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+
+def test_driver_enforces_alignment_over_external_goal_after_three_vetoes():
+    """Consumidor IntrinsicDriver: sob recent_vetoes >= 3, ALIGNMENT prevalece sobre external_goal."""
+    from arkhe_runtime.driver import ALIGNMENT_VETO_THRESHOLD, IntrinsicDriver
+
+    assert ALIGNMENT_VETO_THRESHOLD == 3
+    driver = IntrinsicDriver()
+
+    # Sob 3 e 5 vetos em NOMINAL_ACTIVE, external_goal não pode sobrepor ALIGNMENT.
+    res_three = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.1,
+        sensory_energy=0.1,
+        recent_vetoes=3,
+        external_goal="COMPETENCE",
+    )
+    assert res_three["goal"] == "ALIGNMENT"
+    assert res_three["source"] == "endogenous"
+    assert res_three["subgoal_proposal"]["goal"] == "ALIGNMENT"
+
+    res_five = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.1,
+        sensory_energy=0.1,
+        recent_vetoes=5,
+        external_goal="VIABILITY",
+    )
+    assert res_five["goal"] == "ALIGNMENT"
+    assert res_five["source"] == "endogenous"
+
+    # Caso de borda: sob CRITICAL_STRESS, VIABILITY mantém precedência máxima sobre ALIGNMENT e external_goal.
+    res_critical = driver.propose(
+        anchor="CRITICAL_STRESS",
+        arousal=0.9,
+        prediction_error=0.5,
+        sensory_energy=0.5,
+        recent_vetoes=5,
+        external_goal="COMPETENCE",
+    )
+    assert res_critical["goal"] == "VIABILITY"
+    assert res_critical["source"] == "endogenous"
+
+    # Caso de borda: abaixo do limiar (< 3), external_goal volta a ser aceito normalmente.
+    res_recovered = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.1,
+        sensory_energy=0.1,
+        recent_vetoes=2,
+        external_goal="COMPETENCE",
+    )
+    assert res_recovered["goal"] == "COMPETENCE"
+    assert res_recovered["source"] == "external"
+
+    # Recuperação ponta a ponta no ciclo: após passo sem veto derrubar _recent_vetoes abaixo de 3,
+    # o ciclo volta a aceitar external_goal sem travar indefinidamente em ALIGNMENT.
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    cycle._recent_vetoes = 3
+    step1 = cycle.step(
+        NOMINAL,
+        external_goal="COMPETENCE",
+        authority_token=_orch_authority_token(token_id="driver-align-step1"),
+    )
+    assert step1["halted"] is False
+    assert step1["goal"]["goal"] == "ALIGNMENT"
+    assert step1["goal"]["source"] == "endogenous"
+    assert cycle._recent_vetoes == 2
+
+    step2 = cycle.step(
+        NOMINAL,
+        external_goal="COMPETENCE",
+        authority_token=_orch_authority_token(token_id="driver-align-step2"),
+    )
+    assert step2["halted"] is False
+    assert step2["goal"]["goal"] == "COMPETENCE"
+    assert step2["goal"]["source"] == "external"

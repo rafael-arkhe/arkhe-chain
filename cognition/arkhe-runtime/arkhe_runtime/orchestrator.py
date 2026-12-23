@@ -34,8 +34,8 @@ from arkhe_runtime.action_gate_client import (
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import (
-    ALIGNMENT_VETO_THRESHOLD,
     _VALID_GOALS,
+    ALIGNMENT_VETO_THRESHOLD,
     IntrinsicDriver,
     UnauthorizedChainGuard,
 )

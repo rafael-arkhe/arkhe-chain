@@ -26,7 +26,7 @@ class BrokerServiceTests(unittest.TestCase):
         log = logging.getLogger("arkhe.broker")
         log.setLevel(logging.INFO)
         log.addHandler(handler)
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
         before = cycle.projector.W1.copy()
         service = bind_service(0, cycle=cycle)
         thread = threading.Thread(target=service.serve_forever, daemon=True)
@@ -88,7 +88,7 @@ class BrokerServiceTests(unittest.TestCase):
             log.removeHandler(handler)
 
     def test_advisory_goal_override_requires_valid_bearer_token(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
         service = bind_service(0, cycle=cycle, goal_token="local-secret-token")
         thread = threading.Thread(target=service.serve_forever, daemon=True)
         thread.start()
