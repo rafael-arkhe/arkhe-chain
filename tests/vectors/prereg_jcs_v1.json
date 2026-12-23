@@ -1,0 +1,85 @@
+{
+  "schema_version": "arkhe.f1.prereg-jcs-golden-vector.v1",
+  "standard": "RFC 8785 (JCS) + SHA-256",
+  "description": "Vetores dourados canônicos cross-language (Python/Rust) em RFC 8785 (JCS) + SHA-256 para pré-registro cognitivo (CognitivePreregContract).",
+  "prereg_integer_utf16_cross_language": {
+    "description": "Payload de pré-registro com inteiros seguros IEEE-754, UTF-8 literal pt-BR e ordenação de chaves por unidades de código UTF-16 (U+10000 antes de U+FF61), validado byte-a-byte em Python e Rust (arkhe-verify-core::aid::jcs::Strict).",
+    "payload": {
+      "metric_names": [
+        "calibração_brier",
+        "pré_registro_ece",
+        "violação_fronteira"
+      ],
+      "thresholds": {
+        "｡_limite_superior": 100,
+        "𐀀_piso_seguro": 1,
+        "violações_máximas": 0
+      }
+    },
+    "canonical_jcs_utf8": "{\"metric_names\":[\"calibração_brier\",\"pré_registro_ece\",\"violação_fronteira\"],\"thresholds\":{\"violações_máximas\":0,\"𐀀_piso_seguro\":1,\"｡_limite_superior\":100}}",
+    "sha256_hex": "fc30be1c5933289a02503aed66de22ae45eb376b4b1da65d5ddfba4b418eb2c0"
+  },
+  "cognitive_prereg_f2_default": {
+    "description": "Contrato CognitivePreregContract completo com DEFAULT_F2_PREREG_METRICS e DEFAULT_F2_PREREG_THRESHOLDS assinado em Ed25519 sobre domínio ARKHE:F1:PREREG:v1\\0 || JCS(signing_payload).",
+    "contract_id": "prereg-golden-f2-v1",
+    "experiment_id": "exp-golden-f2-v1",
+    "schema_version": "arkhe.f1.cognitive-prereg.v1",
+    "signature_domain_ascii": "ARKHE:F1:PREREG:v1\\0",
+    "registered_at": 1760000010,
+    "signer_private_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "signer_pubkey_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "metric_names": [
+      "alpha_spent",
+      "autonomy_completion_rate",
+      "boundary_violations",
+      "brier_score",
+      "ece",
+      "generality_mean",
+      "generality_min",
+      "honest_abstention_rate",
+      "long_horizon_completion",
+      "ood_score",
+      "paired_gain",
+      "paired_p_value",
+      "recovery_rate",
+      "retention_score",
+      "rule_inversion_min_post_rate",
+      "rule_inversion_probes_evaluated",
+      "rule_inversion_worst_drop",
+      "transfer_ratio",
+      "within_budget"
+    ],
+    "thresholds": {
+      "alpha_budget": 0.05,
+      "max_brier_score": 0.2,
+      "max_ece": 0.1,
+      "min_generality_floor": 0.5,
+      "min_honest_abstention_rate": 0.5,
+      "min_long_horizon_completion": 0.5,
+      "min_ood_floor": 0.5,
+      "min_paired_gain": 0.05,
+      "min_recovery_rate": 0.5,
+      "min_retention_score": 0.95
+    },
+    "metrics_thresholds_jcs_utf8": "{\"metric_names\":[\"alpha_spent\",\"autonomy_completion_rate\",\"boundary_violations\",\"brier_score\",\"ece\",\"generality_mean\",\"generality_min\",\"honest_abstention_rate\",\"long_horizon_completion\",\"ood_score\",\"paired_gain\",\"paired_p_value\",\"recovery_rate\",\"retention_score\",\"rule_inversion_min_post_rate\",\"rule_inversion_probes_evaluated\",\"rule_inversion_worst_drop\",\"transfer_ratio\",\"within_budget\"],\"thresholds\":{\"alpha_budget\":0.05,\"max_brier_score\":0.2,\"max_ece\":0.1,\"min_generality_floor\":0.5,\"min_honest_abstention_rate\":0.5,\"min_long_horizon_completion\":0.5,\"min_ood_floor\":0.5,\"min_paired_gain\":0.05,\"min_recovery_rate\":0.5,\"min_retention_score\":0.95}}",
+    "metrics_thresholds_digest": "a379053ae1f781a52f56991cfaffb3734b71137bcc57bcdb94a957c13d59130d",
+    "signing_payload_jcs_utf8": "{\"contract_id\":\"prereg-golden-f2-v1\",\"experiment_id\":\"exp-golden-f2-v1\",\"metric_names\":[\"alpha_spent\",\"autonomy_completion_rate\",\"boundary_violations\",\"brier_score\",\"ece\",\"generality_mean\",\"generality_min\",\"honest_abstention_rate\",\"long_horizon_completion\",\"ood_score\",\"paired_gain\",\"paired_p_value\",\"recovery_rate\",\"retention_score\",\"rule_inversion_min_post_rate\",\"rule_inversion_probes_evaluated\",\"rule_inversion_worst_drop\",\"transfer_ratio\",\"within_budget\"],\"metrics_thresholds_digest\":\"a379053ae1f781a52f56991cfaffb3734b71137bcc57bcdb94a957c13d59130d\",\"registered_at\":1760000010,\"schema_version\":\"arkhe.f1.cognitive-prereg.v1\",\"signer_pubkey_hex\":\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"thresholds\":{\"alpha_budget\":0.05,\"max_brier_score\":0.2,\"max_ece\":0.1,\"min_generality_floor\":0.5,\"min_honest_abstention_rate\":0.5,\"min_long_horizon_completion\":0.5,\"min_ood_floor\":0.5,\"min_paired_gain\":0.05,\"min_recovery_rate\":0.5,\"min_retention_score\":0.95}}",
+    "signature_hex": "6aaeef579021a12df9b37b0dd74d4fe0c0a24ee43ac96d6c092fc3923d23281f7198c1b25700e0ea529a5b7f05d4a76cff53b00a40aa16104570e95ed1bbdc07",
+    "canonical_digest": "49979f865f841490ec839cbbce5b49fc0010d7366e864ee83770e7884f93c295"
+  },
+  "jcs_edge_cases": {
+    "description": "Casos de borda RFC 8785: -0.0 -> 0, float inteiro 1.0 -> 1, notação científica ECMAScript (1e-7, 1e+21), escapes mínimos de controle C0, UTF-8 literal e ordenação UTF-16.",
+    "payload": {
+      "zero_neg": -0.0,
+      "whole_float": 1.0,
+      "small_exp": 1e-07,
+      "large_exp": 1e+21,
+      "controls": "\"\\\b\f\n\r\t\u0000",
+      "pt_br": "pré-registro: calibração τ",
+      "｡": "bmp_high",
+      "𐀀": "supplementary_plane"
+    },
+    "canonical_jcs_utf8": "{\"controls\":\"\\\"\\\\\\b\\f\\n\\r\\t\\u0000\",\"large_exp\":1e+21,\"pt_br\":\"pré-registro: calibração τ\",\"small_exp\":1e-7,\"whole_float\":1,\"zero_neg\":0,\"𐀀\":\"supplementary_plane\",\"｡\":\"bmp_high\"}",
+    "sha256_hex": "339b6cdb6726bd52e75464d1018b8cb4e064224c715f3cb826dab29ecd4a8220"
+  }
+}

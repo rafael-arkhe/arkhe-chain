@@ -38,6 +38,6 @@ pub enum CustodyError {
     Verification(String),
     #[error("not found: {0}")]
     NotFound(String),
-    #[error("idempotency conflict: {0}")]
-    IdempotencyConflict(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }

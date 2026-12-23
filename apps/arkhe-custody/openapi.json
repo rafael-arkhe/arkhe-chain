@@ -29,7 +29,7 @@
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Optional client-generated idempotency key (1-128 ASCII printable non-whitespace characters) scoped per tenant to prevent duplicate KMS/TSA/Rekor/Bitcoin fan-out on retries.",
+            "description": "Optional client-generated idempotency key (1..=128 ASCII printable non-whitespace chars) enabling deterministic persisted replay and 409 Conflict detection on payload mismatch.",
             "schema": {
               "type": "string",
               "minLength": 1,
@@ -79,7 +79,7 @@
             }
           },
           "409": {
-            "description": "Idempotency-Key already used with a different commitment payload",
+            "description": "Idempotency-Key already persisted for this tenant with a different commitment payload",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -99,7 +99,7 @@
             }
           },
           "503": {
-            "description": "External KMS, TSA, revocation, anchoring rail, or storage dependency unavailable",
+            "description": "External KMS, TSA, revocation, storage, or anchoring rail unavailable",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -380,19 +380,6 @@
         "type": "object",
         "additionalProperties": false
       },
-      "ProblemDetails": {
-        "type": "object",
-        "required": ["type", "title", "status", "detail", "code"],
-        "properties": {
-          "type": { "type": "string", "format": "uri" },
-          "title": { "type": "string" },
-          "status": { "type": "integer", "minimum": 400, "maximum": 599 },
-          "detail": { "type": "string" },
-          "code": { "type": "string" },
-          "instance": { "type": "string" }
-        },
-        "additionalProperties": false
-      },
       "SignedSnapshotCheckpoint": {
         "type": "object",
         "required": [
@@ -406,17 +393,38 @@
           "signature_hex"
         ],
         "properties": {
-          "version": { "type": "integer", "minimum": 0 },
-          "tenant_id": { "type": "string" },
-          "snapshot_id": { "type": "string" },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "snapshot_id": {
+            "type": "string"
+          },
           "mmr_root": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
           },
-          "leaf_count": { "type": "integer", "minimum": 0 },
-          "issued_at": { "type": "integer", "minimum": 0 },
-          "key_id": { "type": "string" },
-          "signature_hex": { "type": "string" }
+          "leaf_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "issued_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "signature_hex": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
@@ -430,15 +438,30 @@
           "snapshot_checkpoint"
         ],
         "properties": {
-          "query_digest_hex": { "type": "string" },
-          "answer_digest_hex": { "type": "string" },
+          "query_digest_hex": {
+            "type": "string"
+          },
+          "answer_digest_hex": {
+            "type": "string"
+          },
           "evidence_ids": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "mmr_root_hex": { "type": "string" },
-          "snapshot_checkpoint": { "$ref": "#/components/schemas/SignedSnapshotCheckpoint" },
-          "tenant_id": { "type": ["string", "null"] }
+          "mmr_root_hex": {
+            "type": "string"
+          },
+          "snapshot_checkpoint": {
+            "$ref": "#/components/schemas/SignedSnapshotCheckpoint"
+          },
+          "tenant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "CustodyCommitResponse": {
@@ -450,32 +473,66 @@
           "tsa_sealed"
         ],
         "properties": {
-          "receipt_id": { "type": "string" },
-          "commitment_digest_hex": { "type": "string" },
-          "created_at_unix": { "type": "integer" },
-          "tsa_sealed": { "type": "boolean" },
-          "rekor_log_index": { "type": ["integer", "null"] },
-          "bitcoin_txid": { "type": ["string", "null"] },
-          "bitcoin_confirmations": { "type": ["integer", "null"] }
+          "receipt_id": {
+            "type": "string"
+          },
+          "commitment_digest_hex": {
+            "type": "string"
+          },
+          "created_at_unix": {
+            "type": "integer"
+          },
+          "tsa_sealed": {
+            "type": "boolean"
+          },
+          "rekor_log_index": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bitcoin_txid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bitcoin_confirmations": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
         },
         "additionalProperties": false
       },
       "RevocationCollateral": {
         "type": "object",
-        "required": ["crls_der_b64", "captured_at_unix"],
+        "required": [
+          "crls_der_b64",
+          "captured_at_unix"
+        ],
         "properties": {
           "crls_der_b64": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
           "ocsp_responses_der_b64": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "captured_at_unix": { "type": "integer" },
+          "captured_at_unix": {
+            "type": "integer"
+          },
           "source_urls": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -502,25 +559,54 @@
           "kms_key_id"
         ],
         "properties": {
-          "saga_id": { "type": "string" },
-          "receipt_id": { "type": "string" },
-          "stage": { "type": "string" },
-          "reason": { "type": "string" },
-          "recorded_at_unix": { "type": "integer" },
-          "tombstone_digest_hex": { "type": "string" },
-          "kms_signature_b64": { "type": "string" },
-          "kms_key_id": { "type": "string" }
+          "saga_id": {
+            "type": "string"
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "recorded_at_unix": {
+            "type": "integer"
+          },
+          "tombstone_digest_hex": {
+            "type": "string"
+          },
+          "kms_signature_b64": {
+            "type": "string"
+          },
+          "kms_key_id": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "BitcoinAnchorReceipt": {
         "type": "object",
-        "required": ["txid", "op_return_hex", "broadcast", "proof"],
+        "required": [
+          "txid",
+          "op_return_hex",
+          "broadcast",
+          "proof"
+        ],
         "properties": {
-          "txid": { "type": "string" },
-          "op_return_hex": { "type": "string" },
-          "broadcast": { "type": "boolean" },
-          "proof": { "type": "object" }
+          "txid": {
+            "type": "string"
+          },
+          "op_return_hex": {
+            "type": "string"
+          },
+          "broadcast": {
+            "type": "boolean"
+          },
+          "proof": {
+            "type": "object"
+          }
         }
       },
       "MultiRailCustodyBundle": {
@@ -540,61 +626,165 @@
           "revocation_collateral"
         ],
         "properties": {
-          "version": { "type": "integer", "minimum": 1 },
-          "receipt_id": { "type": "string" },
-          "created_at_unix": { "type": "integer" },
-          "commitment_digest_hex": { "type": "string" },
-          "query_digest_hex": { "type": "string" },
-          "answer_digest_hex": { "type": "string" },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "created_at_unix": {
+            "type": "integer"
+          },
+          "commitment_digest_hex": {
+            "type": "string"
+          },
+          "query_digest_hex": {
+            "type": "string"
+          },
+          "answer_digest_hex": {
+            "type": "string"
+          },
           "evidence_ids": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "snapshot_checkpoint": { "$ref": "#/components/schemas/SignedSnapshotCheckpoint" },
-          "kms_signature_b64": { "type": "string" },
-          "kms_key_id": { "type": "string" },
-          "rfc3161_token_der_b64": { "type": "string" },
-          "revocation_collateral": { "$ref": "#/components/schemas/RevocationCollateral" },
-          "rekor_witness": { "type": ["object", "null"] },
+          "snapshot_checkpoint": {
+            "$ref": "#/components/schemas/SignedSnapshotCheckpoint"
+          },
+          "kms_signature_b64": {
+            "type": "string"
+          },
+          "kms_key_id": {
+            "type": "string"
+          },
+          "rfc3161_token_der_b64": {
+            "type": "string"
+          },
+          "revocation_collateral": {
+            "$ref": "#/components/schemas/RevocationCollateral"
+          },
+          "rekor_witness": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "bitcoin_anchor": {
             "anyOf": [
-              { "$ref": "#/components/schemas/BitcoinAnchorReceipt" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/BitcoinAnchorReceipt"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "saga_status": {
             "anyOf": [
-              { "$ref": "#/components/schemas/CustodySagaStatus" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/CustodySagaStatus"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "compensation_tombstone": {
             "anyOf": [
-              { "$ref": "#/components/schemas/CompensationTombstone" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/CompensationTombstone"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         }
       },
       "CustodyCompensateRequest": {
         "type": "object",
-        "required": ["saga_id", "stage", "reason"],
+        "required": [
+          "saga_id",
+          "stage",
+          "reason"
+        ],
         "properties": {
-          "saga_id": { "type": "string" },
-          "stage": { "type": "string" },
-          "reason": { "type": "string" }
+          "saga_id": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "CustodyCompensateResponse": {
         "type": "object",
-        "required": ["receipt_id", "saga_id", "saga_status", "already_compensated", "tombstone"],
+        "required": [
+          "receipt_id",
+          "saga_id",
+          "saga_status",
+          "already_compensated",
+          "tombstone"
+        ],
         "properties": {
-          "receipt_id": { "type": "string" },
-          "saga_id": { "type": "string" },
-          "saga_status": { "$ref": "#/components/schemas/CustodySagaStatus" },
-          "already_compensated": { "type": "boolean" },
-          "tombstone": { "$ref": "#/components/schemas/CompensationTombstone" }
+          "receipt_id": {
+            "type": "string"
+          },
+          "saga_id": {
+            "type": "string"
+          },
+          "saga_status": {
+            "$ref": "#/components/schemas/CustodySagaStatus"
+          },
+          "already_compensated": {
+            "type": "boolean"
+          },
+          "tombstone": {
+            "$ref": "#/components/schemas/CompensationTombstone"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "RFC 9457 problem type URI identifying the error category"
+          },
+          "title": {
+            "type": "string",
+            "description": "Short, human-readable summary of the problem type"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "HTTP status code generated by the origin server"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Sanitized, human-readable explanation specific to this occurrence (never leaks internal stack traces or SQL/KMS errors)"
+          },
+          "code": {
+            "type": "string",
+            "description": "Stable machine-readable Arkhe error code"
+          }
         },
         "additionalProperties": false
       }

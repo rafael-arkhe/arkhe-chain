@@ -7,24 +7,37 @@ use arkhe_anchor_gateway::{
     PROXY_HMAC_TS_HEADER,
 };
 use arkhe_verify_core::anchor_attestation::{AnchorAttestation, AnchorChain, AnchorTrustPolicy};
+use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
+use tracing::Instrument;
 
-async fn spawn_mock_rpc<F>(handler: F) -> String
+async fn spawn_mock_rpc_with_headers<F>(handler: F) -> (String, Arc<Mutex<Vec<Option<String>>>>)
 where
     F: Fn(Value) -> Value + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
+    let traceparents = Arc::new(Mutex::new(Vec::new()));
+    let tp_clone = Arc::clone(&traceparents);
     let app = Router::new().route(
         "/",
-        post(move |Json(req): Json<Value>| {
+        post(move |headers: HeaderMap, Json(req): Json<Value>| {
             let h = Arc::clone(&handler);
-            async move { Json(h(req)) }
+            let tp = Arc::clone(&tp_clone);
+            async move {
+                let header = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                tp.lock().unwrap().push(header);
+                Json(h(req))
+            }
         }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -32,7 +45,14 @@ where
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), traceparents)
+}
+
+async fn spawn_mock_rpc<F>(handler: F) -> String
+where
+    F: Fn(Value) -> Value + Send + Sync + 'static,
+{
+    spawn_mock_rpc_with_headers(handler).await.0
 }
 
 fn build_gateway(
@@ -167,6 +187,13 @@ async fn bitcoin_regtest_quorum_emits_verified_attestation_and_rejects_disagreem
 
 #[tokio::test]
 async fn ethereum_anvil_quorum_enforces_finalized_block_and_emits_attestation() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-anchor-gateway-test", "info").await;
+        })
+        .await;
+
     let tx_hash = format!("0x{}", "aa".repeat(32));
     let block_hash = format!("0x{}", "bb".repeat(32));
     let state_root = format!("0x{}", "cc".repeat(32));
@@ -175,7 +202,7 @@ async fn ethereum_anvil_quorum_enforces_finalized_block_and_emits_attestation() 
         let tx_hash = tx_hash.clone();
         let block_hash = block_hash.clone();
         let state_root = state_root.clone();
-        spawn_mock_rpc(move |req| {
+        spawn_mock_rpc_with_headers(move |req| {
             let method = req.get("method").and_then(Value::as_str).unwrap_or("");
             match method {
                 "eth_sendRawTransaction" => json!({"jsonrpc":"2.0","id":1,"result": tx_hash}),
@@ -199,9 +226,18 @@ async fn ethereum_anvil_quorum_enforces_finalized_block_and_emits_attestation() 
         })
     };
 
-    let rpc1 = make_eth_rpc("0x65").await;
-    let rpc2 = make_eth_rpc("0x66").await;
+    let (rpc1, rpc1_traceparents) = make_eth_rpc("0x65").await;
+    let (rpc2, rpc2_traceparents) = make_eth_rpc("0x66").await;
     let (gateway, policy) = build_gateway(vec![], vec![rpc1, rpc2], vec![]);
+
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    let anchor_span = tracing::info_span!("test.anchor_gateway.ethereum_quorum");
+    arkhe_telemetry::restore_parent(&anchor_span, &incoming_trace);
 
     let att = gateway
         .anchor(AnchorRequest {
@@ -214,15 +250,33 @@ async fn ethereum_anvil_quorum_enforces_finalized_block_and_emits_attestation() 
                 storage_slot: None,
             }),
         })
+        .instrument(anchor_span)
         .await
         .expect("ethereum anchor");
     assert_eq!(att.chain, AnchorChain::Ethereum);
     assert_eq!(att.finalized_block_height, 0x64);
     att.verify(&policy).expect("offline verify");
 
+    for (label, observed) in [("rpc1", &rpc1_traceparents), ("rpc2", &rpc2_traceparents)] {
+        let headers = observed.lock().unwrap();
+        assert!(
+            !headers.is_empty(),
+            "{label} deve ter recebido ao menos uma chamada JSON-RPC"
+        );
+        for tp in headers.iter() {
+            let received = tp.as_deref().unwrap_or_else(|| {
+                panic!("{label} deve receber cabeçalho W3C traceparent em todas as chamadas RPC")
+            });
+            assert!(
+                received.starts_with(&format!("00-{parent_trace_id}-")),
+                "traceparent em {label} deve preservar o trace_id pai, obtido: {received}"
+            );
+        }
+    }
+
     // Non-finalized block (block 0x64 > finalized 0x60) must fail closed.
-    let unfin1 = make_eth_rpc("0x60").await;
-    let unfin2 = make_eth_rpc("0x60").await;
+    let (unfin1, _) = make_eth_rpc("0x60").await;
+    let (unfin2, _) = make_eth_rpc("0x60").await;
     let (unfin_gw, _) = build_gateway(vec![], vec![unfin1, unfin2], vec![]);
     let err = unfin_gw
         .anchor(AnchorRequest {

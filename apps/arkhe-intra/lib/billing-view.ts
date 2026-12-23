@@ -356,3 +356,196 @@ export function formatInvoicesCsv(invoices: readonly BillingInvoiceRecord[]): st
 
   return rows.join('\r\n');
 }
+
+export type BillingGranularity = 'daily' | 'monthly';
+
+export type BillingCheckoutReturnStatus = 'success' | 'canceled';
+
+export interface BillingViewQuery {
+  cycle: string;
+  granularity: BillingGranularity;
+  status: InvoiceFilterStatus;
+  q: string;
+  billing: BillingCheckoutReturnStatus | null;
+}
+
+export type BillingSearchParamsInput =
+  | { get(name: string): string | null; toString(): string }
+  | string
+  | null
+  | undefined;
+
+export interface ParseBillingViewQueryOptions {
+  defaultCycle?: string;
+  allowedCycles?: readonly string[];
+}
+
+export interface BuildBillingViewQueryOptions {
+  defaultCycle?: string;
+}
+
+const BILLING_CYCLE_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+const VALID_INVOICE_FILTER_STATUSES = new Set<InvoiceFilterStatus>([
+  'all',
+  'paid',
+  'open',
+  'uncollectible',
+  'void',
+]);
+
+function toUrlSearchParams(input: BillingSearchParamsInput): URLSearchParams {
+  if (!input) return new URLSearchParams();
+  if (typeof input === 'string') {
+    return new URLSearchParams(input.startsWith('?') ? input.slice(1) : input);
+  }
+  return new URLSearchParams(input.toString());
+}
+
+function normalizeBillingCheckoutReturnStatus(
+  raw: string | null | undefined,
+): BillingCheckoutReturnStatus | null {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (normalized === 'success' || normalized === 'canceled') {
+    return normalized;
+  }
+  return null;
+}
+
+function normalizeBillingCycle(
+  raw: string | null | undefined,
+  allowedCycles?: readonly string[],
+): string | null {
+  const normalized = (raw ?? '').trim();
+  if (!BILLING_CYCLE_RE.test(normalized)) return null;
+  if (allowedCycles && allowedCycles.length > 0 && !allowedCycles.includes(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+export function parseBillingViewQuery(
+  searchParams: BillingSearchParamsInput,
+  options?: ParseBillingViewQueryOptions,
+): BillingViewQuery {
+  const params = toUrlSearchParams(searchParams);
+  const fallbackCycle =
+    normalizeBillingCycle(options?.defaultCycle) ??
+    normalizeBillingCycle(options?.allowedCycles?.[0]) ??
+    '';
+
+  const cycle = normalizeBillingCycle(params.get('cycle'), options?.allowedCycles) ?? fallbackCycle;
+
+  const rawGranularity = (params.get('granularity') ?? '').trim().toLowerCase();
+  const granularity: BillingGranularity = rawGranularity === 'monthly' ? 'monthly' : 'daily';
+
+  const rawStatus = (params.get('status') ?? '').trim().toLowerCase() as InvoiceFilterStatus;
+  const status: InvoiceFilterStatus = VALID_INVOICE_FILTER_STATUSES.has(rawStatus)
+    ? rawStatus
+    : 'all';
+
+  const q = (params.get('q') ?? '').trim();
+  const billing = normalizeBillingCheckoutReturnStatus(params.get('billing'));
+
+  return {
+    cycle,
+    granularity,
+    status,
+    q,
+    billing,
+  };
+}
+
+export function buildBillingViewQuery(
+  state: Partial<Omit<BillingViewQuery, 'billing'>> & {
+    billing?: BillingCheckoutReturnStatus | null;
+  },
+  existingParams?: BillingSearchParamsInput,
+  options?: BuildBillingViewQueryOptions,
+): string {
+  const params = toUrlSearchParams(existingParams);
+
+  params.delete('cycle');
+  params.delete('granularity');
+  params.delete('status');
+  params.delete('q');
+
+  const defaultCycle = normalizeBillingCycle(options?.defaultCycle) ?? '';
+  const normalizedCycle = normalizeBillingCycle(state.cycle);
+  if (normalizedCycle && normalizedCycle !== defaultCycle) {
+    params.set('cycle', normalizedCycle);
+  }
+
+  const rawGranularity = (state.granularity ?? '').trim().toLowerCase();
+  if (rawGranularity === 'monthly') {
+    params.set('granularity', 'monthly');
+  }
+
+  const rawStatus = (state.status ?? '').trim().toLowerCase() as InvoiceFilterStatus;
+  if (rawStatus !== 'all' && VALID_INVOICE_FILTER_STATUSES.has(rawStatus)) {
+    params.set('status', rawStatus);
+  }
+
+  const normalizedQuery = (state.q ?? '').trim();
+  if (normalizedQuery.length > 0) {
+    params.set('q', normalizedQuery);
+  }
+
+  if (state.billing === null) {
+    params.delete('billing');
+  } else if (state.billing === 'success' || state.billing === 'canceled') {
+    params.set('billing', state.billing);
+  } else {
+    const existingBilling = normalizeBillingCheckoutReturnStatus(params.get('billing'));
+    if (existingBilling) {
+      params.set('billing', existingBilling);
+    } else {
+      params.delete('billing');
+    }
+  }
+
+  return params.toString();
+}
+
+export type PortalOpenResult = 'opened' | 'blocked' | 'invalid';
+
+export type ExternalPortalOpener = (
+  url: string,
+  target: string,
+  features: string,
+) => unknown;
+
+export function openExternalPortalUrl(
+  url: string,
+  openFn?: ExternalPortalOpener,
+): PortalOpenResult {
+  const trimmed = typeof url === 'string' ? url.trim() : '';
+  if (!trimmed) return 'invalid';
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return 'invalid';
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return 'invalid';
+  }
+
+  const opener: ExternalPortalOpener | undefined =
+    openFn ??
+    (typeof window !== 'undefined' && typeof window.open === 'function'
+      ? (targetUrl, target, features) => window.open(targetUrl, target, features)
+      : undefined);
+
+  if (!opener) return 'blocked';
+
+  try {
+    const handle = opener(parsed.toString(), '_blank', 'noopener,noreferrer');
+    return handle ? 'opened' : 'blocked';
+  } catch {
+    return 'blocked';
+  }
+}
+
