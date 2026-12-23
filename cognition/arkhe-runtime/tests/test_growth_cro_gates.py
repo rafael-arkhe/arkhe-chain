@@ -1,0 +1,408 @@
+"""Testes consumidores e negativos dos gates de Growth, Descoberta e CRO (F1, F4, F7, F8).
+
+Cobre os invariantes `M-S1`–`M-S4`, `M-S15`–`M-S18` e `M-S26`–`M-S28`:
+- `test_capi_dedup_by_deterministic_event_id` (`M-S15`);
+- `test_ab_test_requires_z_beta_sample_size_and_rejects_peeking` (`M-S16`, `M-S17`);
+- `test_pmf_gate_blocks_churn_above_05_pct_monthly` (`M-S1`–`M-S4`, `M-S18`);
+- `test_utm_attribution_strips_pii` (`M-S26`–`M-S28`).
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+from arkhe_runtime.growth_cro_gates import (
+    MAX_PMF_ANNUAL_CHURN_RATE,
+    MAX_PMF_MONTHLY_CHURN_RATE,
+    AbExperimentGate,
+    AbExperimentObservation,
+    AbExperimentSpec,
+    AbGateStatus,
+    CapiDeduplicationGate,
+    CapiDedupStatus,
+    CapiEventEnvelope,
+    CapiSourceChannel,
+    GrowthCroGateError,
+    GtmMotion,
+    PmfDiscoveryGate,
+    PmfGateEvidence,
+    PmfGateStatus,
+    UtmAttributionSanitizer,
+    compute_fixed_horizon_sample_size,
+)
+
+
+def test_capi_dedup_by_deterministic_event_id() -> None:
+    """M-S15: browser e server com mesmo event_id determinístico deduplicam na janela."""
+    gate = CapiDeduplicationGate()
+    tx_key = "checkout-order-2026-0001"
+    expected_id = CapiEventEnvelope.compute_deterministic_event_id("Purchase", tx_key)
+
+    # Determinismo estrito entre chamadas e normalização de caixa/espaço
+    assert expected_id == CapiEventEnvelope.compute_deterministic_event_id(
+        "  purchase  ",
+        f"  {tx_key}  ",
+    )
+    assert len(expected_id) == 64
+
+    browser_event = CapiEventEnvelope.from_canonical(
+        event_name="Purchase",
+        source_channel=CapiSourceChannel.BROWSER,
+        event_time_utc=1_766_000_000,
+        session_or_transaction_key=tx_key,
+        dedup_window_seconds=3_600,
+        payload_metadata={"utm_source": "linkedin", "utm_campaign": "q4_enterprise"},
+    )
+    server_event = CapiEventEnvelope.from_canonical(
+        event_name="Purchase",
+        source_channel=CapiSourceChannel.SERVER,
+        event_time_utc=1_766_000_045,
+        session_or_transaction_key=tx_key,
+        dedup_window_seconds=3_600,
+        payload_metadata={"utm_source": "linkedin", "utm_campaign": "q4_enterprise"},
+    )
+    assert browser_event.event_id == server_event.event_id == expected_id
+
+    first = gate.ingest(browser_event)
+    assert first.accepted is True
+    assert first.deduplicated is False
+    assert first.status is CapiDedupStatus.ACCEPTED_PRIMARY
+    assert first.unique_event_count == 1
+
+    # Evento server complementar dentro da janela é deduplicado sem dupla contagem
+    second = gate.ingest(server_event)
+    assert second.accepted is True
+    assert second.deduplicated is True
+    assert second.status is CapiDedupStatus.DEDUPLICATED_WITHIN_WINDOW
+    assert second.unique_event_count == 1
+    assert gate.unique_event_count == 1
+
+    # Replay fora da janela de deduplicação falha fechado
+    late_replay = CapiEventEnvelope.from_canonical(
+        event_name="Purchase",
+        source_channel=CapiSourceChannel.SERVER,
+        event_time_utc=1_766_005_000,
+        session_or_transaction_key=tx_key,
+        dedup_window_seconds=3_600,
+    )
+    rejected_late = gate.ingest(late_replay)
+    assert rejected_late.accepted is False
+    assert rejected_late.deduplicated is False
+    assert rejected_late.status is CapiDedupStatus.REJECTED_OUTSIDE_DEDUP_WINDOW
+    assert gate.unique_event_count == 1
+
+    # event_id aleatório/não determinístico ou vazio é rejeitado fail-closed
+    forged_event = CapiEventEnvelope(
+        event_name="Purchase",
+        source_channel=CapiSourceChannel.BROWSER,
+        event_time_utc=1_766_000_010,
+        session_or_transaction_key="checkout-order-2026-0002",
+        event_id="random-non-deterministic-uuid-1234",
+    )
+    rejected_forged = gate.ingest(forged_event)
+    assert rejected_forged.accepted is False
+    assert rejected_forged.status is CapiDedupStatus.REJECTED_NON_DETERMINISTIC_EVENT_ID
+    assert gate.unique_event_count == 1
+
+
+def test_capi_gate_rejects_pii_in_payload_metadata() -> None:
+    """M-S15 + M-S26: CAPI rejeita metadados contaminados por PII."""
+    gate = CapiDeduplicationGate()
+    tainted = CapiEventEnvelope.from_canonical(
+        event_name="Lead",
+        source_channel=CapiSourceChannel.SERVER,
+        event_time_utc=1_766_001_000,
+        session_or_transaction_key="lead-2026-99",
+        payload_metadata={"utm_source": "ads", "email": "ceo@cliente.com.br"},
+    )
+    verdict = gate.ingest(tainted)
+    assert verdict.accepted is False
+    assert verdict.status is CapiDedupStatus.REJECTED_PII_IN_PAYLOAD
+    assert gate.unique_event_count == 0
+
+
+def test_ab_test_requires_z_beta_sample_size_and_rejects_peeking() -> None:
+    """M-S16/M-S17: exige tamanho amostral com z_beta e bloqueia peeking/parada antecipada."""
+    gate = AbExperimentGate()
+    baseline = Decimal("0.10")
+    mde = Decimal("0.02")
+    z_alpha = Decimal("1.96")
+    z_beta = Decimal("0.8416")  # poder estatístico de 80%
+
+    required_n = compute_fixed_horizon_sample_size(baseline, mde, z_alpha, z_beta)
+    assert required_n > 3_500
+
+    # 1. Rejeita z_beta ausente/zerado (sem poder estatístico)
+    with pytest.raises(GrowthCroGateError) as exc_info:
+        compute_fixed_horizon_sample_size(baseline, mde, z_alpha, Decimal("0"))
+    assert exc_info.value.invariant == "M-S16"
+
+    spec_no_power = AbExperimentSpec(
+        experiment_id="exp-cro-checkout-01",
+        baseline_rate=baseline,
+        minimum_detectable_effect=mde,
+        z_alpha=z_alpha,
+        z_beta=Decimal("0"),
+        fixed_horizon_n=required_n,
+    )
+    obs_full = AbExperimentObservation(
+        experiment_id="exp-cro-checkout-01",
+        control_n=required_n,
+        treatment_n=required_n,
+        control_conversions=int(required_n * Decimal("0.10")),
+        treatment_conversions=int(required_n * Decimal("0.125")),
+    )
+    verdict_no_power = gate.evaluate(spec_no_power, obs_full)
+    assert verdict_no_power.passed is False
+    assert verdict_no_power.status is AbGateStatus.REJECTED_INVALID_SPEC
+    assert "M-S16" in verdict_no_power.violated_invariants
+
+    # 2. Rejeita fixed_horizon_n subdimensionado (ex.: calculado sem z_beta)
+    underpowered_spec = AbExperimentSpec(
+        experiment_id="exp-cro-checkout-01",
+        baseline_rate=baseline,
+        minimum_detectable_effect=mde,
+        z_alpha=z_alpha,
+        z_beta=z_beta,
+        fixed_horizon_n=required_n - 1,
+    )
+    verdict_underpowered = gate.evaluate(underpowered_spec, obs_full)
+    assert verdict_underpowered.passed is False
+    assert verdict_underpowered.status is AbGateStatus.REJECTED_UNDERPOWERED_SAMPLE_SIZE
+    assert "M-S16" in verdict_underpowered.violated_invariants
+
+    # 3. Rejeita peeking explícito (allow_peeking=True ou interim_look_count > 0)
+    valid_spec = AbExperimentSpec(
+        experiment_id="exp-cro-checkout-01",
+        baseline_rate=baseline,
+        minimum_detectable_effect=mde,
+        z_alpha=z_alpha,
+        z_beta=z_beta,
+        fixed_horizon_n=required_n,
+        allow_peeking=False,
+    )
+    peeking_spec = AbExperimentSpec(
+        experiment_id="exp-cro-checkout-01",
+        baseline_rate=baseline,
+        minimum_detectable_effect=mde,
+        z_alpha=z_alpha,
+        z_beta=z_beta,
+        fixed_horizon_n=required_n,
+        allow_peeking=True,
+    )
+    verdict_allow_peek = gate.evaluate(peeking_spec, obs_full)
+    assert verdict_allow_peek.passed is False
+    assert verdict_allow_peek.status is AbGateStatus.REJECTED_PEEKING_OR_EARLY_STOP
+    assert "M-S17" in verdict_allow_peek.violated_invariants
+
+    obs_interim_peek = AbExperimentObservation(
+        experiment_id="exp-cro-checkout-01",
+        control_n=required_n,
+        treatment_n=required_n,
+        control_conversions=int(required_n * Decimal("0.10")),
+        treatment_conversions=int(required_n * Decimal("0.125")),
+        interim_look_count=1,
+    )
+    verdict_interim = gate.evaluate(valid_spec, obs_interim_peek)
+    assert verdict_interim.passed is False
+    assert verdict_interim.status is AbGateStatus.REJECTED_PEEKING_OR_EARLY_STOP
+
+    # 4. Rejeita parada antecipada antes do horizonte fixo
+    obs_early = AbExperimentObservation(
+        experiment_id="exp-cro-checkout-01",
+        control_n=required_n // 2,
+        treatment_n=required_n // 2,
+        control_conversions=150,
+        treatment_conversions=250,
+        early_stop_requested=True,
+    )
+    verdict_early_stop = gate.evaluate(valid_spec, obs_early)
+    assert verdict_early_stop.passed is False
+    assert verdict_early_stop.status is AbGateStatus.REJECTED_PEEKING_OR_EARLY_STOP
+
+    obs_incomplete = AbExperimentObservation(
+        experiment_id="exp-cro-checkout-01",
+        control_n=required_n - 10,
+        treatment_n=required_n,
+        control_conversions=300,
+        treatment_conversions=400,
+    )
+    verdict_incomplete = gate.evaluate(valid_spec, obs_incomplete)
+    assert verdict_incomplete.passed is False
+    assert verdict_incomplete.status is AbGateStatus.REJECTED_HORIZON_NOT_REACHED
+    assert "M-S17" in verdict_incomplete.violated_invariants
+
+    # 5. Aprova quando fixed_horizon_n >= required_n, sem peeking e horizonte atingido
+    verdict_ok = gate.evaluate(valid_spec, obs_full)
+    assert verdict_ok.passed is True
+    assert verdict_ok.status is AbGateStatus.APPROVED_FIXED_HORIZON
+    assert verdict_ok.required_n_per_variant == required_n
+    assert verdict_ok.z_statistic is not None and verdict_ok.z_statistic > Decimal("0")
+
+
+def test_pmf_gate_blocks_churn_above_05_pct_monthly() -> None:
+    """M-S1..M-S4, M-S18: bloqueia PMF com churn mensal >= 0,5% (anual >= 6%) e exige PLG/SLG."""
+    gate = PmfDiscoveryGate()
+
+    # 1. Bloqueio no limite exato: churn mensal == 0,5% (0.005)
+    at_boundary = PmfGateEvidence(
+        icp_segment_id="ai-native-enterprise-vendor",
+        icp_pain_evidence_count=10,
+        gtm_motion=GtmMotion.SLG,
+        monthly_churn_rate=MAX_PMF_MONTHLY_CHURN_RATE,  # 0.005 = 0.5%/mês
+        annual_churn_rate=Decimal("0.0584"),
+        active_cohort_months=6,
+        cohort_customer_count=40,
+    )
+    verdict_boundary = gate.evaluate(at_boundary)
+    assert verdict_boundary.passed is False
+    assert verdict_boundary.pmf_allowed is False
+    assert verdict_boundary.status is PmfGateStatus.REJECTED_CHURN_ABOVE_PMF_THRESHOLD
+    assert "M-S3" in verdict_boundary.violated_invariants
+
+    # 2. Bloqueio acima do limite mensal (0,8%/mês) e anual (9,2%/ano)
+    high_churn = PmfGateEvidence(
+        icp_segment_id="ai-native-enterprise-vendor",
+        icp_pain_evidence_count=10,
+        gtm_motion=GtmMotion.PLG,
+        monthly_churn_rate=Decimal("0.008"),
+        annual_churn_rate=Decimal("0.092"),
+        active_cohort_months=6,
+        cohort_customer_count=50,
+    )
+    verdict_high = gate.evaluate(high_churn)
+    assert verdict_high.passed is False
+    assert verdict_high.pmf_allowed is False
+    assert verdict_high.status is PmfGateStatus.REJECTED_CHURN_ABOVE_PMF_THRESHOLD
+    assert "M-S3" in verdict_high.violated_invariants
+    assert "M-S4" in verdict_high.violated_invariants
+
+    # 3. Bloqueio quando churn anual >= 6% mesmo com mensal < 0,5%
+    high_annual = PmfGateEvidence(
+        icp_segment_id="ai-native-enterprise-vendor",
+        icp_pain_evidence_count=10,
+        gtm_motion=GtmMotion.SLG,
+        monthly_churn_rate=Decimal("0.004"),
+        annual_churn_rate=MAX_PMF_ANNUAL_CHURN_RATE,  # 0.06 = 6%/ano
+        active_cohort_months=12,
+        cohort_customer_count=50,
+    )
+    verdict_annual = gate.evaluate(high_annual)
+    assert verdict_annual.passed is False
+    assert verdict_annual.pmf_allowed is False
+    assert verdict_annual.status is PmfGateStatus.REJECTED_CHURN_ABOVE_PMF_THRESHOLD
+    assert "M-S4" in verdict_annual.violated_invariants
+
+    # 4. Bloqueio quando movimento GTM (PLG vs SLG) não é declarado (`M-S18`)
+    missing_gtm = PmfGateEvidence(
+        icp_segment_id="ai-native-enterprise-vendor",
+        icp_pain_evidence_count=10,
+        gtm_motion=None,
+        monthly_churn_rate=Decimal("0.003"),
+        annual_churn_rate=Decimal("0.036"),
+        active_cohort_months=6,
+        cohort_customer_count=40,
+    )
+    verdict_missing_gtm = gate.evaluate(missing_gtm)
+    assert verdict_missing_gtm.passed is False
+    assert verdict_missing_gtm.pmf_allowed is False
+    assert verdict_missing_gtm.status is PmfGateStatus.REJECTED_MISSING_GTM_MOTION
+    assert "M-S18" in verdict_missing_gtm.violated_invariants
+
+    # 5. Bloqueio sem declaração de ICP (`M-S1`) ou evidência insuficiente (`M-S2`)
+    missing_icp = PmfGateEvidence(
+        icp_segment_id="   ",
+        icp_pain_evidence_count=10,
+        gtm_motion=GtmMotion.PLG,
+        monthly_churn_rate=Decimal("0.003"),
+        annual_churn_rate=Decimal("0.036"),
+        active_cohort_months=6,
+        cohort_customer_count=40,
+    )
+    assert gate.evaluate(missing_icp).status is PmfGateStatus.REJECTED_MISSING_ICP_DECLARATION
+
+    weak_discovery = PmfGateEvidence(
+        icp_segment_id="ai-native-enterprise-vendor",
+        icp_pain_evidence_count=2,
+        gtm_motion=GtmMotion.PLG,
+        monthly_churn_rate=Decimal("0.003"),
+        annual_churn_rate=Decimal("0.036"),
+        active_cohort_months=6,
+        cohort_customer_count=40,
+    )
+    assert (
+        gate.evaluate(weak_discovery).status
+        is PmfGateStatus.REJECTED_INSUFFICIENT_DISCOVERY_EVIDENCE
+    )
+
+    # 6. Aprovação com ICP, evidência, PLG/SLG e churn estritamente abaixo dos tetos
+    healthy = PmfGateEvidence(
+        icp_segment_id="ai-native-enterprise-vendor",
+        icp_pain_evidence_count=10,
+        gtm_motion=GtmMotion.SLG,
+        monthly_churn_rate=Decimal("0.004"),
+        annual_churn_rate=Decimal("0.047"),
+        active_cohort_months=6,
+        cohort_customer_count=40,
+    )
+    verdict_ok = gate.evaluate(healthy)
+    assert verdict_ok.passed is True
+    assert verdict_ok.pmf_allowed is True
+    assert verdict_ok.status is PmfGateStatus.APPROVED_PMF_GATE
+    assert verdict_ok.gtm_motion is GtmMotion.SLG
+
+
+def test_utm_attribution_strips_pii() -> None:
+    """M-S26..M-S28: sanitiza PII em parâmetros UTM, valores codificados e URLs."""
+    sanitizer = UtmAttributionSanitizer()
+
+    tainted_params = {
+        "utm_source": "google",
+        "utm_medium": "cpc",
+        "utm_campaign": "q4_2026_enterprise",
+        "utm_term": "joao.silva@empresa.com.br",
+        "utm_content": "cpf_123.456.789-01",
+        "email": "maria@cliente.org",
+        "telefone": "+55 11 98765-4321",
+        "cpf": "12345678901",
+        "ip_address": "192.168.10.42",
+    }
+
+    result = sanitizer.sanitize_params(tainted_params)
+    assert result.pii_detected is True
+    assert dict(result.sanitized_params) == {
+        "utm_source": "google",
+        "utm_medium": "cpc",
+        "utm_campaign": "q4_2026_enterprise",
+    }
+    for key in ("utm_term", "utm_content", "email", "telefone", "cpf", "ip_address"):
+        assert key in result.stripped_keys
+        assert key not in result.sanitized_params
+
+    # assert_no_pii falha fechado quando há PII e passa para UTMs limpos
+    with pytest.raises(GrowthCroGateError) as exc_info:
+        sanitizer.assert_no_pii(tainted_params)
+    assert exc_info.value.reason == "pii_detected_in_attribution"
+    sanitizer.assert_no_pii(result.sanitized_params)
+
+    # Sanitização de URL com PII percent-encoded (inclusive dupla codificação) e fragmento
+    tainted_url = (
+        "https://arkhe.computer/demo"
+        "?utm_source=linkedin"
+        "&utm_campaign=launch_2026"
+        "&utm_term=contato%2540empresa.com.br"
+        "&utm_content=tel_%2B55%2011%2098765-4321"
+        "&email=lead%40acme.io"
+        "#cpf=123.456.789-01"
+    )
+    url_result = sanitizer.sanitize_url(tainted_url)
+    assert url_result.pii_detected is True
+    assert url_result.sanitized_url == (
+        "https://arkhe.computer/demo?utm_campaign=launch_2026&utm_source=linkedin"
+    )
+    assert "empresa.com.br" not in (url_result.sanitized_url or "")
+    assert "acme.io" not in (url_result.sanitized_url or "")
+    assert "123.456.789-01" not in (url_result.sanitized_url or "")
+    assert "98765-4321" not in (url_result.sanitized_url or "")
+    assert "#fragment" in url_result.stripped_keys

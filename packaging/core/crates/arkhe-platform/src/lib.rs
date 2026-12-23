@@ -19,6 +19,7 @@ pub mod broker;
 pub mod cloud_auth;
 pub mod customer_sla;
 pub mod ring6_reconciliation;
+pub mod saas_governance;
 pub mod telemetry;
 
 pub use billing::{
@@ -52,6 +53,13 @@ pub use ring6_reconciliation::{
     GateReentryTarget, MultiSinkSplitPolicy, PixReconciliationEvent, PixReconciliationOutcome,
     Ring6Error, Ring6Reconciler, SinkAllocation, StripeAttemptRecord, StripeRetryDecision,
     BRT_UTC_OFFSET_SECS, PIX_AUTOMATICO_CUTOFF_HOUR_BRT, STRIPE_IDEMPOTENCY_WINDOW_SECS,
+};
+pub use saas_governance::{
+    resolve_effective_entitlements, validate_pricing_boot_config, CacPaybackInput,
+    CacPaybackReport, CohortPricingPolicy, ContributionMarginInput, EffectiveEntitlements,
+    ExpiringGrant, LtvCacInput, LtvCacReport, LtvMethod, MetricDefinitionVersion, MrrArrReport,
+    OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain, RetentionCohortInput, RetentionReport,
+    SaasGovernanceError, SaasMetricsRegistry, SAAS_GOVERNANCE_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";

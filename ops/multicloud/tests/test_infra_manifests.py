@@ -646,9 +646,10 @@ class InfraManifestTests(unittest.TestCase):
         by_kind = {doc.get("kind"): doc for doc in docs}
         self.assertEqual(set(by_kind.keys()), {"Cluster", "ScheduledBackup", "Pooler"})
 
-        # 2. Cluster CNPG com imagem PG16 + pgvector/pgvecto.rs pinada por @sha256:, archive_timeout 60s e PITR via barmanObjectStore (S3)
+        # 2. Cluster CNPG com imagem PG16 com extensão pgvector >= 0.8 pinada por @sha256: (proibindo pgvecto.rs),
+        # archive_timeout 60s e PITR via barmanObjectStore (S3)
         pgvector_pg16_re = re.compile(
-            r"^(?:.+pgvecto(?:r|\.rs).*:16(?:\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
+            r"^(?:.+pgvector.*:16(?:\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?|ghcr\.io/cloudnative-pg/postgresql:16\.[0-9]+)@sha256:[a-f0-9]{64}$"
         )
         pinned_digest_re = re.compile(r"@sha256:[a-f0-9]{64}$")
         cluster = by_kind["Cluster"]
@@ -656,10 +657,15 @@ class InfraManifestTests(unittest.TestCase):
         cluster_spec = cluster.get("spec", {})
         self.assertGreaterEqual(cluster_spec.get("instances", 0), 2)
         cluster_image = str(cluster_spec.get("imageName", ""))
+        self.assertNotIn(
+            "pgvecto.rs",
+            cluster_image,
+            f"Cluster CNPG não pode usar imagem incompatível pgvecto.rs (obtido: {cluster_image!r})",
+        )
         self.assertRegex(
             cluster_image,
             pgvector_pg16_re,
-            f"Cluster CNPG deve usar imagem PG16 com pgvector/pgvecto.rs (obtido: {cluster_image!r})",
+            f"Cluster CNPG deve usar imagem PG16 com pgvector pinada por @sha256: (obtido: {cluster_image!r})",
         )
         self.assertRegex(
             cluster_image,
@@ -702,8 +708,18 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual(pooler_spec.get("type"), "rw")
         pgbouncer = pooler_spec.get("pgbouncer", {})
         self.assertEqual(pgbouncer.get("poolMode"), "transaction")
-        self.assertIn("max_client_conn", pgbouncer.get("parameters", {}))
-        self.assertIn("default_pool_size", pgbouncer.get("parameters", {}))
+        pgb_params = pgbouncer.get("parameters", {})
+        self.assertIn("max_client_conn", pgb_params)
+        self.assertIn("default_pool_size", pgb_params)
+        ignore_params = {
+            item.strip()
+            for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
+            if item.strip()
+        }
+        self.assertTrue(
+            {"extra_float_digits", "options"}.issubset(ignore_params),
+            f"Pooler CNPG deve ignorar extra_float_digits e options em ignore_startup_parameters (obtido: {ignore_params!r})",
+        )
         pooler_containers = pooler_spec.get("template", {}).get("spec", {}).get("containers", [])
         self.assertGreater(
             len(pooler_containers),
@@ -901,10 +917,26 @@ class InfraManifestTests(unittest.TestCase):
         )
         values = yaml.safe_load(ARKHE_SERVICE_VALUES.read_text(encoding="utf-8"))
         self.assertFalse(values["cnpg"]["enabled"])
+        values_cnpg_image = str(values["cnpg"].get("imageName", ""))
+        self.assertNotIn(
+            "pgvecto.rs",
+            values_cnpg_image,
+            f"values.yaml cnpg.imageName não pode usar pgvecto.rs (obtido: {values_cnpg_image!r})",
+        )
         self.assertRegex(
-            str(values["cnpg"].get("imageName", "")),
+            values_cnpg_image,
             pgvector_pg16_re,
-            "values.yaml cnpg.imageName deve usar imagem PG16 com pgvector",
+            f"values.yaml cnpg.imageName deve usar imagem PG16 com pgvector pinada por @sha256: (obtido: {values_cnpg_image!r})",
+        )
+        self.assertRegex(
+            values_cnpg_image,
+            pinned_digest_re,
+            f"values.yaml cnpg.imageName deve pinar digest @sha256:<64-hex> (obtido: {values_cnpg_image!r})",
+        )
+        self.assertEqual(
+            values_cnpg_image,
+            cluster_image,
+            "values.yaml cnpg.imageName deve estar alinhado com cluster-and-pooler.yaml spec.imageName",
         )
         self.assertEqual(
             values["cnpg"].get("postgresql", {}).get("parameters", {}).get("archive_timeout"),
@@ -913,7 +945,7 @@ class InfraManifestTests(unittest.TestCase):
         )
         self.assertEqual(values["cnpg"]["pooler"]["poolMode"], "transaction")
 
-        # Validação negativa fail-closed no schema CNPG (rejeita imagem sem pgvector e archive_timeout != 60s)
+        # Validação negativa fail-closed no schema CNPG (rejeita imagem sem digest/pgvector, pgvecto.rs e archive_timeout != 60s)
         valid_cnpg_enabled = {
             **values["cnpg"],
             "enabled": True,
@@ -923,14 +955,19 @@ class InfraManifestTests(unittest.TestCase):
             },
         }
         jsonschema.validate(instance=valid_cnpg_enabled, schema=cnpg_schema)
-        with self.assertRaises(jsonschema.ValidationError):
-            jsonschema.validate(
-                instance={
-                    **valid_cnpg_enabled,
-                    "imageName": "ghcr.io/cloudnative-pg/postgresql:16.4",
-                },
-                schema=cnpg_schema,
-            )
+        for rejected_image in (
+            "ghcr.io/cloudnative-pg/postgresql:16.4",
+            "ghcr.io/tensorchord/cloudnative-pgvector:16.4-0.8.0",
+            "ghcr.io/tensorchord/cloudnative-pgvecto.rs:16.4-v0.3.0@sha256:bd3abf7655156c2c3822f640a9c39fd2f3eaccc8e61947ef1bb1b21efb04fdb6",
+        ):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(
+                    instance={
+                        **valid_cnpg_enabled,
+                        "imageName": rejected_image,
+                    },
+                    schema=cnpg_schema,
+                )
         with self.assertRaises(jsonschema.ValidationError):
             jsonschema.validate(
                 instance={
