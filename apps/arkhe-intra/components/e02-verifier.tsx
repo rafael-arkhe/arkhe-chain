@@ -4,7 +4,7 @@ import { Cpu, FileJson, Play, ShieldAlert, ShieldCheck, WifiOff } from 'lucide-r
 import { createReactI18n } from '@arkhe/i18n-pt-br/react';
 import e02Catalog from '@arkhe/i18n-pt-br/catalogs/e02';
 import { api } from '@/lib/client';
-import { verifyE02Browser } from '@/lib/e02-browser.mjs';
+import { validateE02UploadFile, verifyE02Browser } from '@/lib/e02-browser.mjs';
 import type { E02VerifierWasm } from '@/lib/e02-browser.mjs';
 import { Digest, Notice } from './ui';
 
@@ -53,12 +53,31 @@ export function E02Verifier() {
   const [busy, setBusy] = useState(false);
   const ready = Boolean(texts.dataset && texts.ref && texts.anchor);
 
+  function clearSlotOnError(key: SlotKey, message: string) {
+    setIsDemo(Object.entries(names).some(([slot, name]) => slot !== key && name.endsWith('(demo)')));
+    setTexts((current) => ({ ...current, [key]: '' }));
+    setNames((current) => ({ ...current, [key]: '' }));
+    setResult(null);
+    setDialogOpen(false);
+    setError(message);
+  }
+
   async function load(key: SlotKey, file: File) {
-    if (file.size > 262144) {
-      setError(t('error.fileTooLarge'));
+    const validation = validateE02UploadFile(file);
+    if (!validation.ok) {
+      clearSlotOnError(
+        key,
+        validation.reason === 'empty' ? t('error.fileEmpty') : t('error.fileTooLarge'),
+      );
       return;
     }
-    const text = await file.text();
+    let text: string;
+    try {
+      text = await file.text();
+    } catch {
+      clearSlotOnError(key, t('error.fileReadFailed'));
+      return;
+    }
     setIsDemo(Object.entries(names).some(([slot, name]) => slot !== key && name.endsWith('(demo)')));
     setTexts((current) => ({ ...current, [key]: text }));
     setNames((current) => ({ ...current, [key]: file.name }));
@@ -145,7 +164,7 @@ export function E02Verifier() {
     link.href = url;
     link.download = 'laudo-e02.json';
     link.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   return (
