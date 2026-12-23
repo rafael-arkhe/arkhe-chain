@@ -117,6 +117,14 @@ contract SafetyPlane is ISafetyPlaneV3 {
     bytes32 public constant RECOVERY_SET_HEARTBEAT_RELAYER = keccak256("SET_HEARTBEAT_RELAYER");
     bytes32 public constant RECOVERY_SET_AUTHORIZED_ATTENDANT = keccak256("SET_AUTHORIZED_ATTENDANT");
     bytes32 public constant RECOVERY_SET_MODEL_ALLOWED = keccak256("SET_MODEL_ALLOWED");
+    bytes32 public constant RECOVERY_SET_WINDOW_CONFIG = keccak256("SET_WINDOW_CONFIG");
+    bytes32 public constant RECOVERY_SET_MODEL_WINDOW_BUDGET = keccak256("SET_MODEL_WINDOW_BUDGET");
+    bytes32 public constant RECOVERY_SET_DEFAULT_MAX_GAS = keccak256("SET_DEFAULT_MAX_GAS");
+    bytes32 public constant RECOVERY_SET_MODEL_MAX_GAS = keccak256("SET_MODEL_MAX_GAS");
+    bytes32 public constant RECOVERY_SET_STRICT_CONSENT_REGISTRY = keccak256("SET_STRICT_CONSENT_REGISTRY");
+    bytes32 public constant RECOVERY_SET_PROHIBITED_PII_SCOPE = keccak256("SET_PROHIBITED_PII_SCOPE");
+    bytes32 public constant RECOVERY_REGISTER_CONSENT_SCOPE = keccak256("REGISTER_CONSENT_SCOPE");
+    bytes32 public constant RECOVERY_SET_CONSENT_SCOPE = keccak256("SET_CONSENT_SCOPE");
 
     struct RecoveryApprovalState {
         uint64 round;
@@ -862,26 +870,36 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     /// @notice Configura a duração da janela temporal (em segundos) e o orçamento padrão de ações.
-    function setWindowConfig(uint64 windowDuration_, uint256 defaultWindowBudget_) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setWindowConfig(uint64 windowDuration_, uint256 defaultWindowBudget_) external {
+        _authorizeAdminOrQuorum(
+            RECOVERY_SET_WINDOW_CONFIG, keccak256(abi.encode(windowDuration_, defaultWindowBudget_))
+        );
         windowDuration = windowDuration_;
         defaultWindowBudget = defaultWindowBudget_;
         emit WindowConfigUpdated(windowDuration_, defaultWindowBudget_);
     }
 
     /// @notice Configura o orçamento específico por janela para um modelId (0 usa o orçamento padrão).
-    function setModelWindowBudget(bytes32 modelId, uint256 budget) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setModelWindowBudget(bytes32 modelId, uint256 budget) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_MODEL_WINDOW_BUDGET, keccak256(abi.encode(modelId, budget)));
         modelWindowBudget[modelId] = budget;
         emit ModelWindowBudgetUpdated(modelId, budget);
     }
 
     /// @notice Configura o limite padrão de gás (`defaultMaxGas`) imposto na invocação de `IChatModel.chat`.
-    function setDefaultMaxGas(uint256 maxGas) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setDefaultMaxGas(uint256 maxGas) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_DEFAULT_MAX_GAS, keccak256(abi.encode(maxGas)));
         defaultMaxGas = maxGas;
         emit DefaultMaxGasUpdated(maxGas);
     }
 
     /// @notice Configura o limite específico de gás (`modelMaxGas[modelId]`) para um modelo (0 usa `defaultMaxGas`).
-    function setModelMaxGas(bytes32 modelId, uint256 maxGas) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setModelMaxGas(bytes32 modelId, uint256 maxGas) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_MODEL_MAX_GAS, keccak256(abi.encode(modelId, maxGas)));
         modelMaxGas[modelId] = maxGas;
         emit ModelMaxGasUpdated(modelId, maxGas);
     }
@@ -1140,31 +1158,41 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     /// @notice Habilita ou desabilita o registro estrito de `consentScope` (M6).
-    function setStrictConsentRegistry(bool enabled) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setStrictConsentRegistry(bool enabled) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_STRICT_CONSENT_REGISTRY, keccak256(abi.encode(enabled)));
         strictConsentRegistry = enabled;
         emit StrictConsentRegistryUpdated(enabled);
     }
 
     /// @notice Marca ou desmarca um `consentScope` como proibido para tratamento de PII.
-    function setProhibitedPiiScope(bytes32 scope, bool prohibited) external onlyAdmin {
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setProhibitedPiiScope(bytes32 scope, bool prohibited) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_PROHIBITED_PII_SCOPE, keccak256(abi.encode(scope, prohibited)));
         if (scope == bytes32(0)) revert InvalidHeartbeat();
         prohibitedPiiScopes[scope] = prohibited;
         emit ProhibitedPiiScopeUpdated(scope, prohibited);
     }
 
-    /// @notice Registra ou atualiza uma política de `consentScope` sob controle administrativo.
-    function registerConsentScope(bytes32 scope, bool allowsPii, uint64 expiresAt, bytes32 purposeHash)
-        external
-        onlyAdmin
-    {
+    /// @notice Registra ou atualiza uma política de `consentScope` sob controle administrativo ou quórum 2-de-3 pós-bootstrap.
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function registerConsentScope(bytes32 scope, bool allowsPii, uint64 expiresAt, bytes32 purposeHash) external {
+        _authorizeAdminOrQuorum(
+            RECOVERY_REGISTER_CONSENT_SCOPE, keccak256(abi.encode(scope, allowsPii, expiresAt, purposeHash))
+        );
         _setConsentScope(scope, allowsPii, expiresAt, purposeHash);
     }
 
-    /// @notice Concede ou reativa uma política de `consentScope` sob autoridade de Warden.
+    /// @notice Concede ou reativa uma política de `consentScope` sob quórum 2-de-3 do `Warden Triumvirate`.
+    /// @dev Preserva assimetria fail-closed: revogar (`revokeConsentScope`) é imediato por `Guardian GAMMA` ou Warden único,
+    ///      enquanto conceder/reativar exige quórum 2-de-3 vinculado ao hash exato dos parâmetros.
     function grantConsentScope(bytes32 scope, bool allowsPii, uint64 expiresAt, bytes32 purposeHash)
         external
         onlyWarden
     {
+        _consumeRecoveryQuorum(
+            RECOVERY_SET_CONSENT_SCOPE, keccak256(abi.encode(scope, allowsPii, expiresAt, purposeHash))
+        );
         _setConsentScope(scope, allowsPii, expiresAt, purposeHash);
     }
 

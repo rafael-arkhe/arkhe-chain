@@ -309,6 +309,16 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 0);
 
         // 4d. REJECTED_RATE_LIMIT bloqueia mesmo com confiança máxima e days == 0.
+        bytes32 windowHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_WINDOW_CONFIG(),
+            keccak256(abi.encode(uint64(1 hours), uint256(1))),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(guardian);
+        safetyPlane.approveRecoveryAction(windowHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(windowHash);
+        vm.prank(address(0x2002));
         safetyPlane.setWindowConfig(1 hours, 1);
         bytes32 propRl1 = keccak256("proposal-rl-1");
         bytes32 propRl2 = keccak256("proposal-rl-2");
