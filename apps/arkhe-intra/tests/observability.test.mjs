@@ -159,7 +159,7 @@ test('scripts/load/slo-budgets.json mantém paridade estrita com docs/architectu
   assert.ok(validateSloBudgetsParity(missingStressFlag, blueprints).some((e) => e.includes('profiles.stress.fail_on_missing_auth')));
 });
 
-function loadK6SloScript(env, budgetsOverride = null) {
+function loadK6SloScript(env, budgetsOverride = null, vmGlobals = {}) {
   const k6Url = new URL('../../../scripts/load/http-slo.k6.js', import.meta.url);
   const k6Source = readFileSync(k6Url, 'utf8');
   const transformed = `${k6Source
@@ -168,8 +168,10 @@ function loadK6SloScript(env, budgetsOverride = null) {
     .replace(/^\s*export\s+default\s+function\s+/gm, 'function ')}\n;globalThis.__k6Exports = { options, runSloIteration };`;
 
   const requests = [];
+  const checkResults = [];
   const sandbox = {
     __ENV: { ...env },
+    ...vmGlobals,
     open: (relPath) => {
       if (budgetsOverride !== null && relPath.endsWith('slo-budgets.json')) {
         return JSON.stringify(budgetsOverride);
@@ -179,15 +181,22 @@ function loadK6SloScript(env, budgetsOverride = null) {
     http: {
       request: (method, url, payload, params) => {
         requests.push({ method, url, payload, params });
-        return { status: 200 };
+        const statusByRoute = vmGlobals.__statusByRoute;
+        const status = statusByRoute?.[params?.tags?.route] ?? 200;
+        return { status };
       },
     },
-    check: () => true,
+    check: (res, checksObj) => {
+      for (const [label, fn] of Object.entries(checksObj)) {
+        checkResults.push({ label, passed: Boolean(fn(res)) });
+      }
+      return true;
+    },
     sleep: () => {},
   };
 
   vm.runInNewContext(transformed, sandbox, { filename: 'http-slo.k6.js' });
-  return { ...sandbox.__k6Exports, requests };
+  return { ...sandbox.__k6Exports, requests, checkResults, sandbox };
 }
 
 test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e stress quando há rotas requires_auth', () => {
@@ -502,5 +511,75 @@ test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected
   const servingErrors = validateSloBudgetsAgainstOpenApi(invalidServingBody, specsByService);
   assert.ok(servingErrors.some((e) => e.includes('.model') && e.includes('obrigatório')));
   assert.ok(servingErrors.some((e) => e.includes('.query') && e.includes('additionalProperties: false')));
+
+  // Validação VM do http-slo.k6.js: arkhe-intra envia Origin e Cookie: arkhe_session=... quando auth_mode === "session_cookie".
+  assert.throws(
+    () => loadK6SloScript({ TARGET_SERVICE: 'arkhe-intra', PROFILE: 'load' }),
+    /AUTH_TOKEN|SESSION_COOKIE|fail_on_missing_auth/i,
+    'arkhe-intra em load deve falhar fechado sem SESSION_COOKIE ou AUTH_TOKEN',
+  );
+
+  const intraWithCookie = loadK6SloScript({
+    TARGET_SERVICE: 'arkhe-intra',
+    PROFILE: 'load',
+    SESSION_COOKIE: 'sessao-cookie-teste',
+  });
+  intraWithCookie.runSloIteration();
+  const assistantReqCookie = intraWithCookie.requests.find((r) => r.params.tags.route === 'assistant');
+  assert.ok(assistantReqCookie, 'rota assistant deve ser executada com SESSION_COOKIE');
+  assert.equal(assistantReqCookie.params.headers.Cookie, 'arkhe_session=sessao-cookie-teste');
+  assert.equal(assistantReqCookie.params.headers.Origin, 'http://127.0.0.1:3003');
+  assert.equal(assistantReqCookie.params.headers.Authorization, undefined);
+
+  const intraWithFallbackToken = loadK6SloScript({
+    TARGET_SERVICE: 'arkhe-intra',
+    PROFILE: 'load',
+    AUTH_TOKEN: 'token-fallback-sessao',
+    BASE_URL: 'https://intra.arkhe.local/',
+  });
+  intraWithFallbackToken.runSloIteration();
+  const assistantReqFallback = intraWithFallbackToken.requests.find((r) => r.params.tags.route === 'assistant');
+  assert.ok(assistantReqFallback, 'rota assistant deve aceitar AUTH_TOKEN como fallback de SESSION_COOKIE');
+  assert.equal(assistantReqFallback.params.headers.Cookie, 'arkhe_session=token-fallback-sessao');
+  assert.equal(assistantReqFallback.params.headers.Origin, 'https://intra.arkhe.local');
+  assert.equal(assistantReqFallback.params.headers.Authorization, undefined);
+
+  // Validação VM do http-slo.k6.js: arkhe-custody interpola ${VU}/${ITER} em Idempotency-Key e verifica status 201.
+  const custodyRun = loadK6SloScript(
+    {
+      TARGET_SERVICE: 'arkhe-custody',
+      PROFILE: 'load',
+      AUTH_TOKEN: 'token-custody-slo',
+    },
+    null,
+    { __VU: 3, __ITER: 0, __statusByRoute: { healthz: 200, readyz: 200, commit: 201 } },
+  );
+  custodyRun.runSloIteration();
+  custodyRun.sandbox.__ITER = 1;
+  custodyRun.runSloIteration();
+  const custodyCommitReqs = custodyRun.requests.filter((r) => r.params.tags.route === 'commit');
+  assert.equal(custodyCommitReqs.length, 2);
+  assert.equal(custodyCommitReqs[0].params.headers['Idempotency-Key'], 'slo-probe-custody-3-0');
+  assert.equal(custodyCommitReqs[1].params.headers['Idempotency-Key'], 'slo-probe-custody-3-1');
+  assert.equal(custodyCommitReqs[0].params.headers.Authorization, 'Bearer token-custody-slo');
+  assert.ok(
+    custodyRun.checkResults.some((c) => c.label === 'arkhe-custody:commit status 201' && c.passed === true),
+    'arkhe-custody:commit deve validar status 201',
+  );
+
+  // Validação VM do http-slo.k6.js: arkhe_serving_gateway envia ServingStreamRequest válido.
+  const servingRun = loadK6SloScript({
+    TARGET_SERVICE: 'arkhe_serving_gateway',
+    PROFILE: 'load',
+    AUTH_TOKEN: 'token-serving-slo',
+  });
+  servingRun.runSloIteration();
+  const servingReq = servingRun.requests.find((r) => r.params.tags.route === 'serving_stream');
+  assert.ok(servingReq, 'rota serving_stream deve ser executada com AUTH_TOKEN');
+  const parsedServingPayload = JSON.parse(servingReq.payload);
+  assert.equal(parsedServingPayload.tenant_id, 'slo-probe');
+  assert.equal(parsedServingPayload.model, 'arkhe-default');
+  assert.equal(typeof parsedServingPayload.prompt, 'string');
+  assert.equal(parsedServingPayload.query, undefined);
 });
 
