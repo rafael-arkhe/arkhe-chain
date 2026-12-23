@@ -9,6 +9,7 @@ import {
   FileCheck2,
   Fingerprint,
   ListTodo,
+  RotateCcw,
   Scale,
   ScanLine,
   ShieldCheck,
@@ -123,7 +124,30 @@ export default function Home() {
         </div>
       </div>
 
-      {dashboard.error ? <Notice error>{dashboard.error.message}</Notice> : null}
+      {dashboard.error ? (
+        <Notice error>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <span>{dashboard.error.message}</span>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={dashboard.isFetching}
+              onClick={() => void dashboard.refetch()}
+            >
+              <RotateCcw size={16} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
+        </Notice>
+      ) : null}
 
       {showOnboarding ? (
         <section className="panel onboarding-panel" aria-labelledby="owner-onboarding-heading">
