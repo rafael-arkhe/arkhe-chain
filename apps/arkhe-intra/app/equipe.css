@@ -845,7 +845,7 @@
   gap: 8px;
 }
 .equipe-action-btn {
-  border: 1px solid #d5dce6;
+  border: 1px solid var(--arkhe-input-border);
   background: #ffffff;
   color: #131b2e;
   font-size: 12px;
@@ -858,7 +858,7 @@
   background: #f2f4fa;
 }
 .equipe-action-btn.danger {
-  border-color: #f5c2c0;
+  border-color: var(--arkhe-fail);
   color: #93000a;
 }
 .equipe-action-btn.danger:hover {
