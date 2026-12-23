@@ -12,11 +12,13 @@ import re
 import struct
 import zlib
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from arkhe_serving_gateway import (
+    PROBLEM_JSON_CONTENT_TYPE,
     ArkheAskCitationVerifier,
     ArkheNativeCitationVerifier,
     CanaryRegistry,
@@ -31,6 +33,7 @@ from arkhe_serving_gateway import (
     InMemoryJobQueue,
     JobStatus,
     PiperStreamingTtsAdapter,
+    ProblemDetails,
     R0ReceiptContract,
     ReceiptEpochHeader,
     RedisJobQueue,
@@ -2488,3 +2491,291 @@ def test_voice_tts_rejects_unapproved_voice_deepfake_and_tags_synthetic_provenan
 
     asyncio.run(_direct_adapter_checks())
     asyncio.run(mock_client.aclose())
+
+
+def _assert_rfc9457_problem(
+    response: httpx.Response,
+    *,
+    expected_status: int,
+    expected_code: str | None = None,
+) -> dict[str, Any]:
+    """Valida que uma resposta de erro segue RFC 9457 (`application/problem+json`)."""
+    assert response.status_code == expected_status, (
+        f"Esperado HTTP {expected_status}, obtido {response.status_code}: {response.text}"
+    )
+    content_type = response.headers.get("content-type", "")
+    assert content_type.startswith(PROBLEM_JSON_CONTENT_TYPE), (
+        f"Esperado Content-Type {PROBLEM_JSON_CONTENT_TYPE}, obtido {content_type!r}"
+    )
+    body = response.json()
+    problem = ProblemDetails.model_validate(body)
+    assert problem.status == expected_status
+    assert problem.type.startswith("urn:arkhe:problem:")
+    assert problem.title
+    assert problem.detail
+    assert problem.code
+    assert problem.error == problem.code
+    assert problem.fail_closed is True
+    if expected_code is not None:
+        assert problem.code == expected_code
+    return body
+
+
+def test_jobs_idempotency_redis_and_memory_tenant_scoped_and_conflict_409() -> None:
+    """Teste consumidor: idempotência por (tenant_id, key) + SHA-256 + header Idempotency-Key + 409 RFC 9457."""
+
+    class FakeIdempotentRedis:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+            self.ttls: dict[str, int | None] = {}
+            self.lists: dict[str, list[str]] = {}
+
+        async def set(
+            self,
+            key: str,
+            value: str,
+            ex: int | None = None,
+            nx: bool = False,
+        ) -> bool | None:
+            if nx and key in self.store:
+                return None
+            self.store[key] = value
+            self.ttls[key] = ex
+            return True
+
+        async def get(self, key: str) -> str | None:
+            return self.store.get(key)
+
+        async def delete(self, key: str) -> int:
+            return 1 if self.store.pop(key, None) is not None else 0
+
+        async def rpush(self, queue_name: str, value: str) -> None:
+            self.lists.setdefault(queue_name, []).append(value)
+
+        async def ping(self) -> bool:
+            return True
+
+    def _job_payload(tenant_id: str, prompt: str, *, body_key: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "queue_name": "arkhe.serving.idem",
+            "priority": 5,
+            "request": {
+                "tenant_id": tenant_id,
+                "model": "qwen2.5",
+                "backend": "vllm",
+                "prompt": prompt,
+                "evidence": [{"id": "ev-1", "text": "O protocolo usa BLAKE3."}],
+            },
+        }
+        if body_key is not None:
+            payload["idempotency_key"] = body_key
+        return payload
+
+    async def _exercise_queue(queue: Any, *, fake_redis: FakeIdempotentRedis | None = None) -> None:
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
+            )
+        )
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                rate_limit_requests=100,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=queue,
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            # 1) Primeiro envio com header Idempotency-Key cria o job.
+            r1 = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json=_job_payload("tenant-alpha", "Resumo A"),
+            )
+            assert r1.status_code == 202
+            job_id_alpha = r1.json()["job_id"]
+
+            # 2) Replay idêntico (mesmo tenant + mesma chave + mesmo payload) retorna o mesmo job_id.
+            r2 = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json=_job_payload("tenant-alpha", "Resumo A"),
+            )
+            assert r2.status_code == 202
+            assert r2.json()["job_id"] == job_id_alpha
+
+            # 3) Outro tenant com a MESMA chave não colide e recebe um job_id distinto.
+            r_other_tenant = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json=_job_payload("tenant-beta", "Resumo A"),
+            )
+            assert r_other_tenant.status_code == 202
+            job_id_beta = r_other_tenant.json()["job_id"]
+            assert job_id_beta != job_id_alpha
+
+            # 4) Mesmo tenant + mesma chave + payload divergente -> 409 Conflict em application/problem+json.
+            r_conflict = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json=_job_payload("tenant-alpha", "Resumo DIVERGENTE"),
+            )
+            _assert_rfc9457_problem(
+                r_conflict,
+                expected_status=409,
+                expected_code="idempotency_conflict",
+            )
+
+            # 5) Header Idempotency-Key divergente de idempotency_key no body -> 409 Conflict RFC 9457.
+            r_header_body_conflict = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-header-1"},
+                json=_job_payload("tenant-alpha", "Resumo A", body_key="idem-body-2"),
+            )
+            _assert_rfc9457_problem(
+                r_header_body_conflict,
+                expected_status=409,
+                expected_code="idempotency_conflict",
+            )
+
+            if fake_redis is not None:
+                alpha_idem_key = "arkhe:serving:job:idem:tenant-alpha:idem-shared-key"
+                beta_idem_key = "arkhe:serving:job:idem:tenant-beta:idem-shared-key"
+                assert alpha_idem_key in fake_redis.store
+                assert beta_idem_key in fake_redis.store
+                alpha_meta = json.loads(fake_redis.store[alpha_idem_key])
+                assert alpha_meta["job_id"] == job_id_alpha
+                assert len(alpha_meta["payload_sha256"]) == 64
+                assert fake_redis.ttls[alpha_idem_key] == 3600
+                # Apenas 2 jobs enfileirados (alpha + beta), sem duplicar no replay nem no 409.
+                assert len(fake_redis.lists.get("arkhe.serving.idem", [])) == 2
+
+        await mock_client.aclose()
+
+    async def _run() -> None:
+        await _exercise_queue(InMemoryJobQueue())
+        fake_redis = FakeIdempotentRedis()
+        redis_queue = RedisJobQueue(
+            "redis://127.0.0.1:6379/0",
+            redis_client=fake_redis,
+        )
+        await _exercise_queue(redis_queue, fake_redis=fake_redis)
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_errors_return_rfc9457_and_match_openapi_snapshot() -> None:
+    """Teste consumidor: erros HTTP/validação em RFC 9457 e paridade exata com openapi.json versionado."""
+    spec_path = Path(__file__).resolve().parents[1] / "openapi.json"
+    assert spec_path.is_file(), f"Contrato OpenAPI versionado ausente em {spec_path}"
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes(["Resposta sem suporte."]))
+            )
+        )
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                api_bearer_token="secret-rfc9457-token",
+                rate_limit_requests=3,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+
+        # 1) Paridade exata entre app.openapi() e integrations/arkhe-python-runtime/openapi.json.
+        expected_openapi = json.loads(spec_path.read_text(encoding="utf-8"))
+        live_openapi = app.openapi()
+        assert live_openapi == expected_openapi, (
+            "Contrato OpenAPI versionado em integrations/arkhe-python-runtime/openapi.json "
+            "diverge de app.openapi()."
+        )
+        assert "ProblemDetails" in live_openapi["components"]["schemas"]
+
+        auth_headers = {"Authorization": "Bearer secret-rfc9457-token"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            # 2) 401 Unauthorized -> application/problem+json
+            r_401 = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "t-rfc",
+                        "model": "qwen2.5",
+                        "prompt": "Oi",
+                    }
+                },
+            )
+            _assert_rfc9457_problem(r_401, expected_status=401, expected_code="unauthorized")
+
+            # 3) 403 Forbidden (sem X-Tenant-Id) -> application/problem+json
+            r_403 = await client.get("/v1/serving/jobs/job-inexistente", headers=auth_headers)
+            _assert_rfc9457_problem(r_403, expected_status=403)
+
+            # 4) 404 Not Found (job inexistente + rota inexistente) -> application/problem+json
+            r_404_job = await client.get(
+                "/v1/serving/jobs/job-inexistente",
+                headers={**auth_headers, "X-Tenant-Id": "t-rfc"},
+            )
+            _assert_rfc9457_problem(r_404_job, expected_status=404)
+
+            r_404_route = await client.get("/v1/serving/rota-desconhecida", headers=auth_headers)
+            _assert_rfc9457_problem(r_404_route, expected_status=404)
+
+            # 5) 422 RequestValidationError -> application/problem+json
+            r_422 = await client.post(
+                "/v1/serving/jobs",
+                headers=auth_headers,
+                json={"request": {"tenant_id": "t-rfc", "model": "qwen2.5"}},
+            )
+            _assert_rfc9457_problem(r_422, expected_status=422, expected_code="validation_error")
+
+            # 6) 429 Rate Limit -> application/problem+json
+            for _ in range(3):
+                await client.get(
+                    "/v1/serving/jobs/job-inexistente",
+                    headers={**auth_headers, "X-Tenant-Id": "t-rate"},
+                )
+            r_429 = await client.get(
+                "/v1/serving/jobs/job-inexistente",
+                headers={**auth_headers, "X-Tenant-Id": "t-rate"},
+            )
+            _assert_rfc9457_problem(r_429, expected_status=429)
+
+        # 7) 503 Fail-closed sem token configurado -> application/problem+json
+        app_no_auth = create_serving_gateway_app(
+            GatewayConfig(vllm_base_url="http://vllm.local"),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_no_auth), base_url="http://gateway.test"
+        ) as client_no_auth:
+            r_503 = await client_no_auth.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "t-503",
+                        "model": "qwen2.5",
+                        "prompt": "Oi",
+                    }
+                },
+            )
+            _assert_rfc9457_problem(r_503, expected_status=503)
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+
