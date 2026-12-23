@@ -360,6 +360,11 @@ def _load_yaml_document(raw_text: str) -> Any:
     return _parse_yaml_stdlib(raw_text)
 
 
+def load_yaml_document(raw_text: str) -> Any:
+    """Carrega um documento YAML usando PyYAML quando disponível ou fallback stdlib fail-closed."""
+    return _load_yaml_document(raw_text)
+
+
 PR_TRIGGERS = ("pull_request", "pull_request_target")
 
 CI_WORKFLOW_FILENAME = "ci.yml"

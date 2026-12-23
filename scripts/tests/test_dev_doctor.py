@@ -324,6 +324,31 @@ def test_doctor_contract_schema_category_and_cli_flags() -> None:
         assert item["category"] in dev_doctor.CHECK_CATEGORIES
 
 
+def _iter_discovered_tests(suite: unittest.TestSuite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_discovered_tests(item)
+        else:
+            yield item
+
+
+def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
+    """Garante que `unittest.TestLoader().discover('scripts/tests')` não gere `_FailedTest`."""
+    tests_dir = REPO_ROOT / "scripts" / "tests"
+    suite = unittest.TestLoader().discover(str(tests_dir))
+    discovered = list(_iter_discovered_tests(suite))
+    assert discovered, f"Nenhum teste descoberto em {tests_dir}"
+
+    failed = [
+        f"{test.id()}: {getattr(test, '_exception', 'erro desconhecido')}"
+        for test in discovered
+        if type(test).__name__ == "_FailedTest"
+    ]
+    assert not failed, (
+        "Módulos em scripts/tests falharam na descoberta via unittest stdlib:\n" + "\n".join(failed)
+    )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -341,6 +366,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_doctor_fails_closed_on_linux_systemd_and_network_checks(self) -> None:
         test_doctor_fails_closed_on_linux_systemd_and_network_checks()
+
+    def test_scripts_tests_discoverable_with_stdlib_unittest(self) -> None:
+        test_scripts_tests_discoverable_with_stdlib_unittest()
 
 
 if __name__ == "__main__":
