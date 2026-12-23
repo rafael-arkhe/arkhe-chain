@@ -401,3 +401,43 @@ def test_rag_coupling_rejects_missing_tenant_clearance_and_non_finite_scores() -
         "chunk-no-tenant": ChunkRejectionReason.MISSING_TENANT_ID,
         "chunk-no-clearance": ChunkRejectionReason.MISSING_CLEARANCE_LEVEL,
     }
+
+
+def test_access_and_promote_detect_payload_tampering_fail_closed() -> None:
+    """Garante detecção fail-closed de adulteração de buffer KV em leitura, promoção e auditoria (SS-I3/TM-05)."""
+    ctx = _tenant_ctx("tenant-integrity")
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),  # hot=2000 B, warm=1000 B
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=19,
+    )
+    payload_hot = b"H" * 1000
+    blk_hot = _make_block("blk-hot", tenant_id="tenant-integrity", epoch=1, payload=payload_hot)
+    ctrl.allocate_block(blk_hot, payload=payload_hot, security_context=ctx)
+
+    payload_warm = b"W" * 1000
+    blk_warm = _make_block(
+        "blk-warm", tenant_id="tenant-integrity", epoch=1, payload=payload_warm, sequence_slot=1
+    )
+    ctrl.allocate_block(blk_warm, payload=payload_warm, security_context=ctx)
+
+    # Força paging determinístico de um bloco para WARM_PAGED
+    decisions = ctrl.page_out_deterministic(1000)
+    assert len(decisions) == 1
+    warm_block_id = decisions[0].block_id
+    hot_block_id = blk_hot if warm_block_id == blk_warm else blk_warm
+
+    # Adultera 1 byte no buffer HOT
+    ctrl._hot_entries[hot_block_id.block_id].buffer[0] ^= 0xFF
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I3.*TM-05"):
+        ctrl.access_block(hot_block_id, security_context=ctx)
+    report = ctrl.verify_invariants()
+    assert report.passed is False
+    assert any("TM-05" in violation for violation in report.violations)
+
+    # Adultera 1 byte no buffer WARM_PAGED e garante bloqueio na promoção
+    ctrl._warm_entries[warm_block_id.block_id].buffer[0] ^= 0xFF
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I3.*TM-05"):
+        ctrl.promote_block(warm_block_id, security_context=ctx)

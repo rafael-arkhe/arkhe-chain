@@ -1,14 +1,80 @@
-//! Adaptador compartilhado de erros HTTP estruturados com negociação `Accept-Language`.
+//! Adaptador compartilhado de erros HTTP estruturados em RFC 9457 (`application/problem+json`)
+//! com negociação `Accept-Language`.
 //!
-//! Emite sempre o envelope JSON `{ "code", "error", "message", ... }` juntamente com os
-//! cabeçalhos `Content-Language` e `Vary: Accept-Language`.
+//! Emite sempre o envelope `ProblemDetails` (`type`, `title`, `status`, `detail`, `code`)
+//! com `Content-Type: application/problem+json`, além dos cabeçalhos `Content-Language` e
+//! `Vary: Accept-Language`.
 
 use arkhe_l10n::Locale;
-use axum::http::header::{HeaderName, HeaderValue, CONTENT_LANGUAGE, VARY};
+use axum::http::header::{HeaderName, HeaderValue, CONTENT_LANGUAGE, CONTENT_TYPE, VARY};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+/// Media type canônico RFC 9457 para respostas de erro HTTP.
+pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
+
+/// Envelope único RFC 9457 (`application/problem+json`) sem vazamento de detalhes internos.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProblemDetails {
+    #[serde(rename = "type")]
+    pub problem_type: String,
+    pub title: String,
+    pub status: u16,
+    pub detail: String,
+    pub code: String,
+    #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
+    pub extensions: Map<String, Value>,
+}
+
+impl ProblemDetails {
+    /// Constrói um `ProblemDetails` RFC 9457 a partir do status HTTP, código de máquina e detalhe sanitizado.
+    pub fn new(status: StatusCode, code: impl Into<String>, detail: impl Into<String>) -> Self {
+        let code_str = code.into();
+        let slug = code_str.to_ascii_lowercase().replace('_', "-");
+        Self {
+            problem_type: format!("urn:arkhe:problem:{slug}"),
+            title: status.canonical_reason().unwrap_or("Error").to_string(),
+            status: status.as_u16(),
+            detail: detail.into(),
+            code: code_str,
+            extensions: Map::new(),
+        }
+    }
+
+    /// Adiciona um membro de extensão RFC 9457 (§3.2).
+    pub fn with_extension(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.extensions.insert(key.into(), value);
+        self
+    }
+
+    /// Converte para [`Response`] com `Content-Type: application/problem+json` e cabeçalhos extras opcionais.
+    pub fn into_response_with_headers(
+        self,
+        extra_headers: &[(HeaderName, HeaderValue)],
+    ) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = serde_json::to_vec(&self).unwrap_or_else(|_| {
+            br#"{"type":"urn:arkhe:problem:internal","title":"Internal Server Error","status":500,"detail":"Internal error","code":"internal"}"#.to_vec()
+        });
+        let mut resp = (status, body).into_response();
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+        );
+        for (name, value) in extra_headers {
+            resp.headers_mut().insert(name.clone(), value.clone());
+        }
+        resp
+    }
+}
+
+impl IntoResponse for ProblemDetails {
+    fn into_response(self) -> Response {
+        self.into_response_with_headers(&[])
+    }
+}
 
 /// Resolve o idioma negociado a partir do cabeçalho `Accept-Language` (padrão `pt-BR`).
 pub fn resolve_locale(headers: &HeaderMap) -> Locale {
@@ -85,18 +151,16 @@ impl HttpApiError {
 
 impl IntoResponse for HttpApiError {
     fn into_response(self) -> Response {
-        let mut body = Map::new();
-        body.insert("code".into(), Value::String(self.code.to_string()));
-        body.insert("error".into(), Value::String(self.message.clone()));
-        body.insert("message".into(), Value::String(self.message));
+        let mut problem = ProblemDetails::new(self.status, self.code, self.message.clone())
+            .with_extension("error", Value::String(self.message.clone()))
+            .with_extension("message", Value::String(self.message));
         for (k, v) in self.extra {
-            body.insert(k, v);
+            if !matches!(k.as_str(), "type" | "title" | "status" | "detail" | "code") {
+                problem.extensions.insert(k, v);
+            }
         }
-        let mut resp = (self.status, Json(Value::Object(body))).into_response();
+        let mut resp = problem.into_response_with_headers(&self.extra_headers);
         apply_language_headers(resp.headers_mut(), self.locale);
-        for (name, value) in self.extra_headers {
-            resp.headers_mut().insert(name, value);
-        }
         resp
     }
 }

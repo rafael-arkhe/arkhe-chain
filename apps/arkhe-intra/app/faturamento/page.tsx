@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -26,18 +27,22 @@ import { LoadingCards, Notice, QueryPanelState } from '@/components/ui';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
+  buildBillingViewQuery,
   buildStripePath,
   computeQuotaBarSegments,
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
   openExternalPortalUrl,
+  parseBillingViewQuery,
   resolvePanelState,
   toAlertRowDrafts,
   validateAlertRowDrafts,
   type AlertRowDraft,
   type AlertThresholdRow,
+  type BillingGranularity,
   type BillingUsagePoint,
+  type BillingViewQuery,
   type InvoiceFilterStatus,
 } from '@/lib/billing-view';
 
@@ -416,12 +421,32 @@ function UsageChart({
   );
 }
 
-export default function FaturamentoPage() {
+function FaturamentoPageContent() {
   const queryClient = useQueryClient();
+  const router = useRouter();
+  const pathname = usePathname() || '/faturamento';
+  const searchParams = useSearchParams();
   const catalogRef = useRef<HTMLElement | null>(null);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handledBillingReturnRef = useRef<string | null>(null);
+
   const cycleOptions = useMemo(() => recentCycleOptions(), []);
-  const [selectedCycle, setSelectedCycle] = useState(cycleOptions[0].value);
-  const [granularity, setGranularity] = useState<'daily' | 'monthly'>('daily');
+  const defaultCycle = cycleOptions[0].value;
+  const allowedCycles = useMemo(() => cycleOptions.map(opt => opt.value), [cycleOptions]);
+  const currentSearchString = searchParams.toString();
+  const urlViewQuery = useMemo(
+    () =>
+      parseBillingViewQuery(searchParams, {
+        defaultCycle,
+        allowedCycles,
+      }),
+    [searchParams, defaultCycle, allowedCycles],
+  );
+
+  const [selectedCycle, setSelectedCycle] = useState<string>(() => urlViewQuery.cycle);
+  const [granularity, setGranularity] = useState<BillingGranularity>(
+    () => urlViewQuery.granularity,
+  );
   const [currency, setCurrency] = useState<BillingCurrency>('BRL');
   const [reconciling, setReconciling] = useState(false);
   const [reconcileError, setReconcileError] = useState('');
@@ -431,8 +456,10 @@ export default function FaturamentoPage() {
   const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
   const [checkoutError, setCheckoutError] = useState('');
   const [checkoutNotice, setCheckoutNotice] = useState<string>('');
-  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<InvoiceFilterStatus>('all');
-  const [invoiceSearchQuery, setInvoiceSearchQuery] = useState('');
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<InvoiceFilterStatus>(
+    () => urlViewQuery.status,
+  );
+  const [invoiceSearchQuery, setInvoiceSearchQuery] = useState<string>(() => urlViewQuery.q);
 
   const alertClientIdSeq = useRef(0);
   const nextAlertClientId = () => {
@@ -510,20 +537,75 @@ export default function FaturamentoPage() {
     [invoices, invoiceStatusFilter, invoiceSearchQuery],
   );
 
+  const replaceBillingUrl = useCallback(
+    (nextState: {
+      cycle: string;
+      granularity: BillingGranularity;
+      status: InvoiceFilterStatus;
+      q: string;
+      billing?: BillingViewQuery['billing'];
+    }) => {
+      const nextQuery = buildBillingViewQuery(nextState, searchParams, { defaultCycle });
+      if (nextQuery === currentSearchString) return;
+      const nextUrl = nextQuery ? `${pathname}?${nextQuery}` : pathname;
+      router.replace(nextUrl, { scroll: false });
+    },
+    [currentSearchString, defaultCycle, pathname, router, searchParams],
+  );
+
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const statusParam = new URLSearchParams(window.location.search).get('billing');
+    setSelectedCycle(prev => (prev === urlViewQuery.cycle ? prev : urlViewQuery.cycle));
+    setGranularity(prev => (prev === urlViewQuery.granularity ? prev : urlViewQuery.granularity));
+    setInvoiceStatusFilter(prev => (prev === urlViewQuery.status ? prev : urlViewQuery.status));
+    setInvoiceSearchQuery(prev => (prev.trim() === urlViewQuery.q ? prev : urlViewQuery.q));
+  }, [urlViewQuery.cycle, urlViewQuery.granularity, urlViewQuery.status, urlViewQuery.q]);
+
+  useEffect(() => {
+    if (invoiceSearchQuery.trim() === urlViewQuery.q) return;
+    const timer = setTimeout(() => {
+      replaceBillingUrl({
+        cycle: selectedCycle,
+        granularity,
+        status: invoiceStatusFilter,
+        q: invoiceSearchQuery,
+      });
+    }, 250);
+    searchDebounceRef.current = timer;
+    return () => {
+      clearTimeout(timer);
+      if (searchDebounceRef.current === timer) {
+        searchDebounceRef.current = null;
+      }
+    };
+  }, [
+    granularity,
+    invoiceSearchQuery,
+    invoiceStatusFilter,
+    replaceBillingUrl,
+    selectedCycle,
+    urlViewQuery.q,
+  ]);
+
+  useEffect(() => {
+    const statusParam = urlViewQuery.billing;
     if (statusParam === 'success') {
       setCheckoutNotice(
         'Assinatura confirmada no Stripe Checkout. Atualizando os dados de faturamento do ambiente.',
       );
-      void queryClient.invalidateQueries({ queryKey: ['billing'] });
+      if (handledBillingReturnRef.current !== 'success') {
+        handledBillingReturnRef.current = 'success';
+        void queryClient.invalidateQueries({ queryKey: ['billing'] });
+      }
     } else if (statusParam === 'canceled') {
+      handledBillingReturnRef.current = 'canceled';
       setCheckoutNotice(
         'Checkout cancelado. Nenhuma cobrança foi realizada — escolha um plano quando desejar ativar a assinatura.',
       );
+    } else {
+      handledBillingReturnRef.current = null;
+      setCheckoutNotice('');
     }
-  }, [queryClient]);
+  }, [queryClient, urlViewQuery.billing]);
 
   useEffect(() => {
     if (!alertsQuery.isSuccess || !alertsQuery.data) return;
@@ -565,9 +647,61 @@ export default function FaturamentoPage() {
     catalogRef.current?.focus();
   }
 
+  function handleCycleChange(nextCycle: string) {
+    setReconcileError('');
+    setSelectedCycle(nextCycle);
+    replaceBillingUrl({
+      cycle: nextCycle,
+      granularity,
+      status: invoiceStatusFilter,
+      q: invoiceSearchQuery,
+    });
+  }
+
+  function handleGranularityChange(nextGranularity: BillingGranularity) {
+    setGranularity(nextGranularity);
+    replaceBillingUrl({
+      cycle: selectedCycle,
+      granularity: nextGranularity,
+      status: invoiceStatusFilter,
+      q: invoiceSearchQuery,
+    });
+  }
+
+  function handleInvoiceStatusChange(nextStatus: InvoiceFilterStatus) {
+    setInvoiceStatusFilter(nextStatus);
+    replaceBillingUrl({
+      cycle: selectedCycle,
+      granularity,
+      status: nextStatus,
+      q: invoiceSearchQuery,
+    });
+  }
+
+  function handleDismissCheckoutNotice() {
+    setCheckoutNotice('');
+    replaceBillingUrl({
+      cycle: selectedCycle,
+      granularity,
+      status: invoiceStatusFilter,
+      q: invoiceSearchQuery,
+      billing: null,
+    });
+  }
+
   function handleClearInvoiceFilters() {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
     setInvoiceStatusFilter('all');
     setInvoiceSearchQuery('');
+    replaceBillingUrl({
+      cycle: selectedCycle,
+      granularity,
+      status: 'all',
+      q: '',
+    });
   }
 
   function handleExportInvoicesCsv() {
@@ -928,10 +1062,7 @@ export default function FaturamentoPage() {
             className="billing-cycle-select"
             value={selectedCycle}
             disabled={isOfflineBypass}
-            onChange={e => {
-              setReconcileError('');
-              setSelectedCycle(e.target.value);
-            }}
+            onChange={e => handleCycleChange(e.target.value)}
           >
             {cycleOptions.map(opt => (
               <option key={opt.value} value={opt.value}>
@@ -974,7 +1105,27 @@ export default function FaturamentoPage() {
           desativados neste ambiente.
         </Notice>
       ) : null}
-      {checkoutNotice ? <Notice>{checkoutNotice}</Notice> : null}
+      {checkoutNotice ? (
+        <Notice>
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>{checkoutNotice}</span>
+            <button
+              type="button"
+              className="billing-retry-btn"
+              onClick={handleDismissCheckoutNotice}
+            >
+              Dispensar aviso
+            </button>
+          </span>
+        </Notice>
+      ) : null}
       {portalError ? (
         <Notice error>
           <span>{portalError}</span>
@@ -1108,14 +1259,14 @@ export default function FaturamentoPage() {
                 <button
                   type="button"
                   aria-pressed={granularity === 'daily'}
-                  onClick={() => setGranularity('daily')}
+                  onClick={() => handleGranularityChange('daily')}
                 >
                   Diário
                 </button>
                 <button
                   type="button"
                   aria-pressed={granularity === 'monthly'}
-                  onClick={() => setGranularity('monthly')}
+                  onClick={() => handleGranularityChange('monthly')}
                 >
                   Mensal
                 </button>
@@ -1194,7 +1345,7 @@ export default function FaturamentoPage() {
                       style={{ minWidth: 150, minHeight: 34 }}
                       value={invoiceStatusFilter}
                       onChange={e =>
-                        setInvoiceStatusFilter(e.target.value as InvoiceFilterStatus)
+                        handleInvoiceStatusChange(e.target.value as InvoiceFilterStatus)
                       }
                     >
                       {INVOICE_STATUS_FILTER_OPTIONS.map(opt => (
@@ -1605,5 +1756,13 @@ export default function FaturamentoPage() {
         </aside>
       </div>
     </div>
+  );
+}
+
+export default function FaturamentoPage() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <FaturamentoPageContent />
+    </Suspense>
   );
 }

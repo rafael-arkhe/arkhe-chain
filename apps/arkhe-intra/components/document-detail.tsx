@@ -776,6 +776,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
               description="A tentativa anterior pode ter sido recebida. Importe o recibo completo; uma nova escrita não será repetida automaticamente."
               label="Recibo Rekor JSON"
               submitLabel="Validar recibo"
+              busyLabel="Validando recibo..."
               busy={busy}
               onSubmitReceipt={receiptPayload =>
                 operation(async () => {

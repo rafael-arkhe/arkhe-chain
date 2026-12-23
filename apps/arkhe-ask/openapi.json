@@ -39,9 +39,9 @@
           "400": {
             "description": "Invalid or empty query",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -49,9 +49,9 @@
           "401": {
             "description": "Missing or invalid tenant identity",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -59,9 +59,9 @@
           "422": {
             "description": "Fail-closed refusal: unsupported claim or insufficient overlap with cited chunk",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CitationErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -69,9 +69,9 @@
           "502": {
             "description": "Upstream store or LLM provider failure",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -79,9 +79,9 @@
           "503": {
             "description": "Proof journal or custody service unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -118,9 +118,9 @@
           "400": {
             "description": "Empty query",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -128,9 +128,9 @@
           "401": {
             "description": "Missing or invalid tenant identity",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -138,9 +138,9 @@
           "503": {
             "description": "Stream concurrency queue saturated",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -217,9 +217,9 @@
           "400": {
             "description": "Invalid receipt_id format",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -227,9 +227,9 @@
           "401": {
             "description": "Missing or invalid tenant identity",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -237,9 +237,9 @@
           "404": {
             "description": "Receipt not found for tenant",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -247,9 +247,9 @@
           "503": {
             "description": "Custody receipt store not configured or unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -326,9 +326,9 @@
           "400": {
             "description": "Invalid receipt_id format",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -336,9 +336,9 @@
           "401": {
             "description": "Missing or invalid tenant identity",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -346,9 +346,9 @@
           "404": {
             "description": "Proof not found for tenant",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -356,9 +356,9 @@
           "503": {
             "description": "Custody service not configured or unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -379,7 +379,9 @@
     "schemas": {
       "AskRequest": {
         "type": "object",
-        "required": ["query"],
+        "required": [
+          "query"
+        ],
         "properties": {
           "query": {
             "type": "string",
@@ -390,112 +392,211 @@
       },
       "ClaimData": {
         "type": "object",
-        "required": ["text", "evidence_id"],
+        "required": [
+          "text",
+          "evidence_id"
+        ],
         "properties": {
-          "text": { "type": "string" },
-          "evidence_id": { "type": "string" }
+          "text": {
+            "type": "string"
+          },
+          "evidence_id": {
+            "type": "string"
+          }
         }
       },
       "CitationProof": {
         "type": "object",
-        "required": ["tenant_id", "evidence_ids", "record_digest"],
+        "required": [
+          "tenant_id",
+          "evidence_ids",
+          "record_digest"
+        ],
         "properties": {
-          "tenant_id": { "type": "string" },
+          "tenant_id": {
+            "type": "string"
+          },
           "evidence_ids": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
           "record_digest": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
           }
         }
       },
       "CustodyCommitResponse": {
         "type": "object",
-        "required": ["receipt_id", "commitment_digest_hex", "created_at_unix", "tsa_sealed"],
+        "required": [
+          "receipt_id",
+          "commitment_digest_hex",
+          "created_at_unix",
+          "tsa_sealed"
+        ],
         "properties": {
-          "receipt_id": { "type": "string" },
-          "commitment_digest_hex": { "type": "string" },
-          "created_at_unix": { "type": "integer" },
-          "tsa_sealed": { "type": "boolean" },
-          "rekor_log_index": { "type": ["integer", "null"] },
-          "bitcoin_txid": { "type": ["string", "null"] },
-          "bitcoin_confirmations": { "type": ["integer", "null"] }
+          "receipt_id": {
+            "type": "string"
+          },
+          "commitment_digest_hex": {
+            "type": "string"
+          },
+          "created_at_unix": {
+            "type": "integer"
+          },
+          "tsa_sealed": {
+            "type": "boolean"
+          },
+          "rekor_log_index": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bitcoin_txid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bitcoin_confirmations": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
         }
       },
       "AskResponse": {
         "type": "object",
-        "required": ["answer", "claims", "citation_proof"],
+        "required": [
+          "answer",
+          "claims",
+          "citation_proof"
+        ],
         "properties": {
-          "answer": { "type": "string" },
+          "answer": {
+            "type": "string"
+          },
           "claims": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/ClaimData" }
+            "items": {
+              "$ref": "#/components/schemas/ClaimData"
+            }
           },
-          "citation_proof": { "$ref": "#/components/schemas/CitationProof" },
+          "citation_proof": {
+            "$ref": "#/components/schemas/CitationProof"
+          },
           "chunk_evidence": {
             "type": "array",
-            "items": { "type": "object" }
+            "items": {
+              "type": "object"
+            }
           },
           "custody_receipt": {
             "anyOf": [
-              { "$ref": "#/components/schemas/CustodyCommitResponse" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/CustodyCommitResponse"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "custody_proof": {
-            "type": ["object", "null"]
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "custody_receipt_id": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
       "AskStreamDeltaPayload": {
         "type": "object",
-        "required": ["text"],
+        "required": [
+          "text"
+        ],
         "properties": {
-          "text": { "type": "string" }
+          "text": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "CitationErrorResponse": {
         "type": "object",
-        "required": ["error"],
+        "required": [
+          "error"
+        ],
         "properties": {
-          "error": { "type": "string" },
-          "entity": { "type": "string" },
-          "evidence_id": { "type": "string" },
-          "claim": { "type": "string" }
-        },
-        "additionalProperties": true
-      },
-      "ErrorResponse": {
-        "type": "object",
-        "required": ["error"],
-        "properties": {
-          "error": { "type": "string" },
-          "detail": { "type": "string" }
+          "error": {
+            "type": "string"
+          },
+          "entity": {
+            "type": "string"
+          },
+          "evidence_id": {
+            "type": "string"
+          },
+          "claim": {
+            "type": "string"
+          }
         },
         "additionalProperties": true
       },
       "CustodyReceiptResponse": {
         "type": "object",
-        "required": ["receipt_id", "tenant_id", "status", "record_digest", "envelope"],
+        "required": [
+          "receipt_id",
+          "tenant_id",
+          "status",
+          "record_digest",
+          "envelope"
+        ],
         "properties": {
-          "receipt_id": { "type": "string" },
-          "tenant_id": { "type": "string" },
+          "receipt_id": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
           "status": {
             "type": "string",
-            "enum": ["pending", "sealed", "anchored"]
+            "enum": [
+              "pending",
+              "sealed",
+              "anchored"
+            ]
           },
           "record_digest": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
           },
-          "envelope": { "type": "object" },
-          "bundle": { "type": ["object", "null"] }
+          "envelope": {
+            "type": "object"
+          },
+          "bundle": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
         }
       },
       "SignedSnapshotCheckpoint": {
@@ -511,35 +612,67 @@
           "signature_hex"
         ],
         "properties": {
-          "version": { "type": "integer", "minimum": 0 },
-          "tenant_id": { "type": "string" },
-          "snapshot_id": { "type": "string" },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "snapshot_id": {
+            "type": "string"
+          },
           "mmr_root": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
           },
-          "leaf_count": { "type": "integer", "minimum": 0 },
-          "issued_at": { "type": "integer", "minimum": 0 },
-          "key_id": { "type": "string" },
-          "signature_hex": { "type": "string" }
+          "leaf_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "issued_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "signature_hex": {
+            "type": "string"
+          }
         }
       },
       "RevocationCollateral": {
         "type": "object",
-        "required": ["crls_der_b64", "captured_at_unix"],
+        "required": [
+          "crls_der_b64",
+          "captured_at_unix"
+        ],
         "properties": {
           "crls_der_b64": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
           "ocsp_responses_der_b64": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "captured_at_unix": { "type": "integer" },
+          "captured_at_unix": {
+            "type": "integer"
+          },
           "source_urls": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -560,26 +693,107 @@
           "revocation_collateral"
         ],
         "properties": {
-          "version": { "type": "integer", "minimum": 1 },
-          "receipt_id": { "type": "string" },
-          "created_at_unix": { "type": "integer" },
-          "commitment_digest_hex": { "type": "string" },
-          "query_digest_hex": { "type": "string" },
-          "answer_digest_hex": { "type": "string" },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "created_at_unix": {
+            "type": "integer"
+          },
+          "commitment_digest_hex": {
+            "type": "string"
+          },
+          "query_digest_hex": {
+            "type": "string"
+          },
+          "answer_digest_hex": {
+            "type": "string"
+          },
           "evidence_ids": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "snapshot_checkpoint": { "$ref": "#/components/schemas/SignedSnapshotCheckpoint" },
-          "kms_signature_b64": { "type": "string" },
-          "kms_key_id": { "type": "string" },
-          "rfc3161_token_der_b64": { "type": "string" },
-          "revocation_collateral": { "$ref": "#/components/schemas/RevocationCollateral" },
-          "rekor_witness": { "type": ["object", "null"] },
-          "bitcoin_anchor": { "type": ["object", "null"] },
-          "saga_status": { "type": ["string", "null"] },
-          "compensation_tombstone": { "type": ["object", "null"] }
+          "snapshot_checkpoint": {
+            "$ref": "#/components/schemas/SignedSnapshotCheckpoint"
+          },
+          "kms_signature_b64": {
+            "type": "string"
+          },
+          "kms_key_id": {
+            "type": "string"
+          },
+          "rfc3161_token_der_b64": {
+            "type": "string"
+          },
+          "revocation_collateral": {
+            "$ref": "#/components/schemas/RevocationCollateral"
+          },
+          "rekor_witness": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "bitcoin_anchor": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "saga_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "compensation_tombstone": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
         }
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "RFC 9457 problem type URI identifying the error category"
+          },
+          "title": {
+            "type": "string",
+            "description": "Short, human-readable summary of the problem type"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "HTTP status code generated by the origin server"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Sanitized, human-readable explanation specific to this occurrence (never leaks internal stack traces or SQL/KMS errors)"
+          },
+          "code": {
+            "type": "string",
+            "description": "Stable machine-readable Arkhe error code"
+          }
+        },
+        "additionalProperties": true
       }
     }
   }

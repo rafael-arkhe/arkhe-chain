@@ -1750,11 +1750,15 @@ fn assert_custody_response_schema(
     status: &str,
     payload: &Value,
 ) {
-    let schema =
-        &doc["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"];
+    let media_type = if status.starts_with('4') || status.starts_with('5') {
+        "application/problem+json"
+    } else {
+        "application/json"
+    };
+    let schema = &doc["paths"][path][method]["responses"][status]["content"][media_type]["schema"];
     assert!(
         !schema.is_null(),
-        "missing OpenAPI response schema for {method} {path} ({status})"
+        "missing OpenAPI response schema ({media_type}) for {method} {path} ({status})"
     );
     if let Err(err) =
         validate_custody_value(doc, schema, payload, &format!("{method} {path} [{status}]"))

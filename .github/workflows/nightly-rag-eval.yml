@@ -42,7 +42,6 @@ jobs:
       PIP_NO_CACHE_DIR: "1"
       UV_NO_CACHE: "1"
       SCCACHE_DISABLE: "1"
-      XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
     steps:
       - name: Preparar ambiente hermético isolado
         shell: bash
@@ -50,6 +49,7 @@ jobs:
           set -euo pipefail
           rm -rf "${RUNNER_TEMP}/hermetic-cache" /tmp/arkhe-rag-cross-encoder.onnx
           mkdir -p "${RUNNER_TEMP}/hermetic-cache"
+          echo "XDG_CACHE_HOME=${RUNNER_TEMP}/hermetic-cache" >> "$GITHUB_ENV"
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,6 +97,7 @@ jobs:
       - name: Executar suíte completa de arkhe-rag com --features cross-encoder-onnx (offline)
         shell: bash
         env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
           ARKHE_HERMETIC_NO_NETWORK: "1"
           CARGO_NET_OFFLINE: "true"
           PIP_NO_INDEX: "1"
@@ -117,6 +118,7 @@ jobs:
         env:
           MIN_RECALL_AT_1_BPS: ${{ inputs.min_recall_at_1_bps || '9000' }}
           MIN_MRR_BPS: ${{ inputs.min_mrr_bps || '9000' }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
           ARKHE_HERMETIC_NO_NETWORK: "1"
           CARGO_NET_OFFLINE: "true"
           PIP_NO_INDEX: "1"

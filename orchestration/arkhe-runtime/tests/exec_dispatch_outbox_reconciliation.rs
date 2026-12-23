@@ -114,6 +114,8 @@ enum ProviderBehavior {
 #[derive(Clone)]
 struct ObservedCall {
     idempotency_key: Option<String>,
+    traceparent: Option<String>,
+    tracestate: Option<String>,
     outbox_state_during_http: Option<EffectLedgerState>,
     outbox_transitions_during_http: Vec<(EffectLedgerState, EffectLedgerState)>,
 }
@@ -143,6 +145,14 @@ async fn mock_provider_handler(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let traceparent = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let tracestate = headers
+        .get("tracestate")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
 
     // Inspeciona o outbox ENQUANTO a requisição HTTP está em voo:
     // se o outbox fosse removido ou atualizado apenas após o HTTP, isso falharia.
@@ -165,6 +175,8 @@ async fn mock_provider_handler(
 
     state.calls.lock().unwrap().push(ObservedCall {
         idempotency_key: idempotency_key.clone(),
+        traceparent,
+        tracestate,
         outbox_state_during_http,
         outbox_transitions_during_http,
     });
@@ -489,6 +501,14 @@ async fn exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_b
 
 #[tokio::test]
 async fn exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http() {
+    use tracing::Instrument;
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-test", "info").await;
+        })
+        .await;
+
     let outbox_path = temp_outbox_path("commit");
     let token = "host-provider-secret-token-commit-03";
     let outbox = Arc::new(FileDurableDispatchOutbox::open(&outbox_path).unwrap());
@@ -504,8 +524,19 @@ async fn exec_dispatch_happy_path_commits_and_replays_idempotently_without_dupli
     let intent = local_intent("carol", b"req-outbox-commit-1");
     let key = deterministic_idempotency_key(&intent);
 
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    incoming_trace.insert("tracestate".to_string(), "arkhe=exec-dispatch".to_string());
+    let dispatch_span = tracing::info_span!("test.exec_dispatch.happy_path");
+    arkhe_telemetry::restore_parent(&dispatch_span, &incoming_trace);
+
     let first_bytes = executor
         .execute(&intent)
+        .instrument(dispatch_span)
         .await
         .expect("despacho HTTP 200 deve confirmar Commit");
     let first_json: Value = serde_json::from_slice(&first_bytes).unwrap();
@@ -515,7 +546,23 @@ async fn exec_dispatch_happy_path_commits_and_replays_idempotently_without_dupli
     let entry = outbox.get_entry(&key).await.unwrap().unwrap();
     assert_eq!(entry.state, EffectLedgerState::Commit);
     assert!(entry.receipt_digest.is_some());
-    assert_eq!(calls.lock().unwrap().len(), 1);
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let received_tp = recorded[0]
+            .traceparent
+            .as_deref()
+            .expect("provedor externo deve receber cabeçalho W3C traceparent");
+        assert!(
+            received_tp.starts_with(&format!("00-{parent_trace_id}-")),
+            "traceparent recebido deve preservar o trace_id pai, obtido: {received_tp}"
+        );
+        assert_eq!(
+            recorded[0].tracestate.as_deref(),
+            Some("arkhe=exec-dispatch"),
+            "provedor externo deve receber cabeçalho W3C tracestate"
+        );
+    }
 
     // Segunda execução retorna o mesmo recibo sem chamar o provedor novamente.
     let second_bytes = executor

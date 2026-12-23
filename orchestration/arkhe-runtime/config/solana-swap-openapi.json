@@ -29,9 +29,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -39,9 +39,9 @@
           "503": {
             "description": "Durable store unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -67,9 +67,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -77,9 +77,9 @@
           "503": {
             "description": "Durable store unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -105,9 +105,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -175,9 +175,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -245,9 +245,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -273,9 +273,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -283,9 +283,9 @@
           "404": {
             "description": "No receipts committed yet",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -321,9 +321,9 @@
           "400": {
             "description": "Invalid compilation request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -331,9 +331,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -369,9 +369,9 @@
           "400": {
             "description": "Invalid wrap request or SPL token account pre-check failure",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -379,9 +379,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -389,9 +389,9 @@
           "409": {
             "description": "Trusted swap guard program not configured in policy",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -427,9 +427,9 @@
           "400": {
             "description": "Invalid evaluation request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -437,9 +437,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -485,9 +485,9 @@
           "400": {
             "description": "Invalid shadow quote request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -495,9 +495,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -505,14 +505,27 @@
           "503": {
             "description": "Upstream 0x or Solana RPC client not configured or unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Optional client-generated idempotency key (1..=128 ASCII chars) enabling deterministic persisted replay and 409 Conflict detection on payload mismatch.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ]
       }
     },
     "/v1/solana/swap/signing-boundary": {
@@ -543,9 +556,9 @@
           "400": {
             "description": "Invalid compiled message base64",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -553,9 +566,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -612,9 +625,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -622,9 +635,9 @@
           "503": {
             "description": "Durable store unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -673,9 +686,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -683,9 +696,9 @@
           "503": {
             "description": "Durable store unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -762,9 +775,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -772,9 +785,9 @@
           "404": {
             "description": "Receipt not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -821,9 +834,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -831,9 +844,9 @@
           "404": {
             "description": "Receipt not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -863,6 +876,17 @@
             "description": "Decision receipt identifier",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Optional client-generated idempotency key (1..=128 ASCII chars) enabling deterministic persisted replay and 409 Conflict detection on payload mismatch.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           }
         ],
@@ -900,9 +924,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -910,9 +934,9 @@
           "404": {
             "description": "Receipt or transaction not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -920,9 +944,9 @@
           "503": {
             "description": "Solana RPC client not configured or unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -942,6 +966,17 @@
             "description": "Decision receipt identifier",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Optional client-generated idempotency key (1..=128 ASCII chars) enabling deterministic persisted replay and 409 Conflict detection on payload mismatch.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           }
         ],
@@ -969,9 +1004,9 @@
           "400": {
             "description": "Invalid transaction signature",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -979,9 +1014,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -989,9 +1024,9 @@
           "404": {
             "description": "Receipt not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -999,9 +1034,9 @@
           "409": {
             "description": "Receipt cannot be tracked or is already tracked",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -1027,9 +1062,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -1037,9 +1072,9 @@
           "503": {
             "description": "Durable store unavailable",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -1076,9 +1111,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -1086,9 +1121,9 @@
           "404": {
             "description": "Confirmation receipt not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -1124,9 +1159,9 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HttpApiError"
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -1154,27 +1189,29 @@
       }
     },
     "schemas": {
-      "HttpApiError": {
-        "type": "object",
-        "required": ["code", "error", "message"],
-        "properties": {
-          "code": { "type": "string" },
-          "error": { "type": "string" },
-          "message": { "type": "string" },
-          "decision": { "type": "string" },
-          "detail": { "type": "string" }
-        },
-        "additionalProperties": true
-      },
       "OpenApiDocument": {
         "type": "object",
-        "required": ["openapi", "info", "paths"],
+        "required": [
+          "openapi",
+          "info",
+          "paths"
+        ],
         "properties": {
-          "openapi": { "type": "string" },
-          "info": { "type": "object" },
-          "paths": { "type": "object" },
-          "components": { "type": "object" },
-          "security": { "type": "array" }
+          "openapi": {
+            "type": "string"
+          },
+          "info": {
+            "type": "object"
+          },
+          "paths": {
+            "type": "object"
+          },
+          "components": {
+            "type": "object"
+          },
+          "security": {
+            "type": "array"
+          }
         },
         "additionalProperties": true
       },
@@ -1188,11 +1225,23 @@
           "altObserverConfigured"
         ],
         "properties": {
-          "zeroxConfigured": { "type": "boolean" },
-          "solanaRpcConfigured": { "type": "boolean" },
-          "solanaRpcEndpointCount": { "type": "integer", "minimum": 0 },
-          "altQuorumMin": { "type": "integer", "minimum": 0 },
-          "altObserverConfigured": { "type": "boolean" }
+          "zeroxConfigured": {
+            "type": "boolean"
+          },
+          "solanaRpcConfigured": {
+            "type": "boolean"
+          },
+          "solanaRpcEndpointCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "altQuorumMin": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "altObserverConfigured": {
+            "type": "boolean"
+          }
         },
         "additionalProperties": false
       },
@@ -1218,23 +1267,70 @@
           "upstream"
         ],
         "properties": {
-          "status": { "type": "string" },
-          "authority": { "type": "string" },
-          "network": { "type": "string" },
-          "policyDigest": { "type": "string" },
-          "receiptCount": { "type": "integer", "minimum": 0 },
-          "consumed0xResponses": { "type": "integer", "minimum": 0 },
-          "issuedAuthorizations": { "type": "integer", "minimum": 0 },
-          "consumedAuthorizations": { "type": "integer", "minimum": 0 },
-          "signingBoundaryEvents": { "type": "integer", "minimum": 0 },
-          "onchainConfirmations": { "type": "integer", "minimum": 0 },
-          "pendingReconciliations": { "type": "integer", "minimum": 0 },
-          "mmrRootHex": { "type": ["string", "null"] },
-          "signingSink": { "type": "string" },
-          "testSignerCalls": { "type": "integer", "minimum": 0 },
-          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
-          "broadcastCalls": { "type": "integer", "minimum": 0 },
-          "upstream": { "$ref": "#/components/schemas/UpstreamFlags" }
+          "status": {
+            "type": "string"
+          },
+          "authority": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "receiptCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "consumed0xResponses": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "issuedAuthorizations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "consumedAuthorizations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "signingBoundaryEvents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "onchainConfirmations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pendingReconciliations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mmrRootHex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signingSink": {
+            "type": "string"
+          },
+          "testSignerCalls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "realSignaturesProduced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "broadcastCalls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/UpstreamFlags"
+          }
         },
         "additionalProperties": false
       },
@@ -1254,32 +1350,64 @@
           "trusted0xKeyIds"
         ],
         "properties": {
-          "schema": { "type": "string" },
-          "authority": { "type": "string" },
-          "network": { "type": "string" },
-          "policyDigest": { "type": "string" },
-          "authKeyId": { "type": "string" },
-          "authPublicKeyHex": { "type": "string" },
-          "receiptKeyId": { "type": "string" },
-          "receiptPublicKeyHex": { "type": "string" },
-          "checkpointKeyId": { "type": "string" },
-          "checkpointPublicKeyHex": { "type": "string" },
+          "schema": {
+            "type": "string"
+          },
+          "authority": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "authKeyId": {
+            "type": "string"
+          },
+          "authPublicKeyHex": {
+            "type": "string"
+          },
+          "receiptKeyId": {
+            "type": "string"
+          },
+          "receiptPublicKeyHex": {
+            "type": "string"
+          },
+          "checkpointKeyId": {
+            "type": "string"
+          },
+          "checkpointPublicKeyHex": {
+            "type": "string"
+          },
           "trusted0xKeyIds": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
       },
       "CoveredSwapProgramProfile": {
         "type": "object",
-        "required": ["name", "discriminatorHex", "guarantees"],
+        "required": [
+          "name",
+          "discriminatorHex",
+          "guarantees"
+        ],
         "properties": {
-          "name": { "type": "string" },
-          "discriminatorHex": { "type": "string" },
+          "name": {
+            "type": "string"
+          },
+          "discriminatorHex": {
+            "type": "string"
+          },
           "guarantees": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -1296,20 +1424,36 @@
           "forbidCloseAuthority"
         ],
         "properties": {
-          "programId": { "type": "string" },
-          "preCheckDiscriminatorHex": { "type": "string" },
-          "postCheckDiscriminatorHex": { "type": "string" },
+          "programId": {
+            "type": "string"
+          },
+          "preCheckDiscriminatorHex": {
+            "type": "string"
+          },
+          "postCheckDiscriminatorHex": {
+            "type": "string"
+          },
           "guarantees": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
           "allowedTokenPrograms": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "requireTakerAuthority": { "type": "boolean" },
-          "forbidTokenDelegate": { "type": "boolean" },
-          "forbidCloseAuthority": { "type": "boolean" }
+          "requireTakerAuthority": {
+            "type": "boolean"
+          },
+          "forbidTokenDelegate": {
+            "type": "boolean"
+          },
+          "forbidCloseAuthority": {
+            "type": "boolean"
+          }
         }
       },
       "SolanaSwapPolicy": {
@@ -1330,22 +1474,56 @@
           "coveredSwapPrograms"
         ],
         "properties": {
-          "policyId": { "type": "string" },
-          "network": { "type": "string" },
-          "genesisHash": { "type": ["string", "null"] },
-          "taker": { "type": "string" },
-          "takerInputTokenAccount": { "type": "string" },
-          "authorizedRecipient": { "type": "string" },
-          "authorizedDestinationTokenAccount": { "type": "string" },
-          "inputMint": { "type": "string" },
-          "outputMint": { "type": "string" },
-          "maxInputAssetDebit": { "type": "string" },
-          "maxSolAncillaryDebit": { "type": "string" },
-          "maxTotalSolDebit": { "type": ["string", "null"] },
-          "minOutputNetCredit": { "type": "string" },
+          "policyId": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "genesisHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "taker": {
+            "type": "string"
+          },
+          "takerInputTokenAccount": {
+            "type": "string"
+          },
+          "authorizedRecipient": {
+            "type": "string"
+          },
+          "authorizedDestinationTokenAccount": {
+            "type": "string"
+          },
+          "inputMint": {
+            "type": "string"
+          },
+          "outputMint": {
+            "type": "string"
+          },
+          "maxInputAssetDebit": {
+            "type": "string"
+          },
+          "maxSolAncillaryDebit": {
+            "type": "string"
+          },
+          "maxTotalSolDebit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minOutputNetCredit": {
+            "type": "string"
+          },
           "trustedAltAttesterKeys": {
             "type": "object",
-            "additionalProperties": { "type": "string" }
+            "additionalProperties": {
+              "type": "string"
+            }
           },
           "coveredSwapPrograms": {
             "type": "object",
@@ -1355,85 +1533,188 @@
           },
           "trustedSwapGuardProgram": {
             "anyOf": [
-              { "$ref": "#/components/schemas/SwapGuardProgramProfile" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/SwapGuardProgramProfile"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         }
       },
       "PolicyResponse": {
         "type": "object",
-        "required": ["authority", "policyDigest", "policy"],
+        "required": [
+          "authority",
+          "policyDigest",
+          "policy"
+        ],
         "properties": {
-          "authority": { "type": "string" },
-          "policyDigest": { "type": "string" },
-          "policy": { "$ref": "#/components/schemas/SolanaSwapPolicy" }
+          "authority": {
+            "type": "string"
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/SolanaSwapPolicy"
+          }
         },
         "additionalProperties": false
       },
       "SwapMmrCheckpointPayload": {
         "type": "object",
-        "required": ["schema", "profile", "network", "leafCount", "rootHex", "issuedAt", "kid"],
+        "required": [
+          "schema",
+          "profile",
+          "network",
+          "leafCount",
+          "rootHex",
+          "issuedAt",
+          "kid"
+        ],
         "properties": {
-          "schema": { "type": "string" },
-          "profile": { "type": "string" },
-          "network": { "type": "string" },
-          "leafCount": { "type": "integer", "minimum": 0 },
-          "rootHex": { "type": "string" },
-          "issuedAt": { "type": "integer" },
-          "kid": { "type": "string" }
+          "schema": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "leafCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rootHex": {
+            "type": "string"
+          },
+          "issuedAt": {
+            "type": "integer"
+          },
+          "kid": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "SignedSwapMmrCheckpoint": {
         "type": "object",
-        "required": ["payload", "signatureHex"],
+        "required": [
+          "payload",
+          "signatureHex"
+        ],
         "properties": {
-          "payload": { "$ref": "#/components/schemas/SwapMmrCheckpointPayload" },
-          "signatureHex": { "type": "string" }
+          "payload": {
+            "$ref": "#/components/schemas/SwapMmrCheckpointPayload"
+          },
+          "signatureHex": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "AltSnapshotAttestation": {
         "type": "object",
-        "required": ["keyId", "signatureHex"],
+        "required": [
+          "keyId",
+          "signatureHex"
+        ],
         "properties": {
-          "keyId": { "type": "string" },
-          "signatureHex": { "type": "string" }
+          "keyId": {
+            "type": "string"
+          },
+          "signatureHex": {
+            "type": "string"
+          }
         }
       },
       "AddressLookupTableSnapshot": {
         "type": "object",
-        "required": ["key", "addresses"],
+        "required": [
+          "key",
+          "addresses"
+        ],
         "properties": {
-          "key": { "type": "string" },
-          "network": { "type": ["string", "null"] },
-          "genesisHash": { "type": ["string", "null"] },
-          "slot": { "type": ["integer", "null"] },
-          "deactivationSlot": { "type": ["string", "null"] },
+          "key": {
+            "type": "string"
+          },
+          "network": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "genesisHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slot": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deactivationSlot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "addresses": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
           "attestation": {
             "anyOf": [
-              { "$ref": "#/components/schemas/AltSnapshotAttestation" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/AltSnapshotAttestation"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         }
       },
       "CompileMessageRequest": {
         "type": "object",
-        "required": ["recentBlockhash"],
+        "required": [
+          "recentBlockhash"
+        ],
         "properties": {
-          "payer": { "type": ["string", "null"] },
-          "recentBlockhash": { "type": "string" },
-          "responseBodyBase64": { "type": ["string", "null"] },
-          "swapInstructionsPayload": { "type": ["object", "null"] },
+          "payer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recentBlockhash": {
+            "type": "string"
+          },
+          "responseBodyBase64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "swapInstructionsPayload": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "addressLookupTables": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+            "items": {
+              "$ref": "#/components/schemas/AddressLookupTableSnapshot"
+            }
           }
         },
         "additionalProperties": false
@@ -1450,52 +1731,111 @@
           "altLookupCount"
         ],
         "properties": {
-          "compiledMessageBase64": { "type": "string" },
-          "sha256": { "type": "string" },
-          "blake3": { "type": "string" },
-          "byteLength": { "type": "integer", "minimum": 0 },
-          "serializedTxByteLength": { "type": "integer", "minimum": 0 },
-          "staticAccountCount": { "type": "integer", "minimum": 0 },
-          "altLookupCount": { "type": "integer", "minimum": 0 }
+          "compiledMessageBase64": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "blake3": {
+            "type": "string"
+          },
+          "byteLength": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "serializedTxByteLength": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "staticAccountCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "altLookupCount": {
+            "type": "integer",
+            "minimum": 0
+          }
         },
         "additionalProperties": false
       },
       "SplTokenAccountSnapshot": {
         "type": "object",
-        "required": ["pubkey", "programOwner", "dataBase64"],
+        "required": [
+          "pubkey",
+          "programOwner",
+          "dataBase64"
+        ],
         "properties": {
-          "pubkey": { "type": "string" },
-          "programOwner": { "type": "string" },
-          "dataBase64": { "type": "string" }
+          "pubkey": {
+            "type": "string"
+          },
+          "programOwner": {
+            "type": "string"
+          },
+          "dataBase64": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "WrapWithGuardRequest": {
         "type": "object",
-        "required": ["guardStatePda", "recentBlockhash"],
+        "required": [
+          "guardStatePda",
+          "recentBlockhash"
+        ],
         "properties": {
-          "guardStatePda": { "type": "string" },
-          "recentBlockhash": { "type": "string" },
-          "responseBodyBase64": { "type": ["string", "null"] },
-          "swapInstructionsPayload": { "type": ["object", "null"] },
+          "guardStatePda": {
+            "type": "string"
+          },
+          "recentBlockhash": {
+            "type": "string"
+          },
+          "responseBodyBase64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "swapInstructionsPayload": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "addressLookupTables": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+            "items": {
+              "$ref": "#/components/schemas/AddressLookupTableSnapshot"
+            }
           },
           "splTokenAccounts": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/SplTokenAccountSnapshot" }
+            "items": {
+              "$ref": "#/components/schemas/SplTokenAccountSnapshot"
+            }
           }
         },
         "additionalProperties": false
       },
       "EnforcedGuardBounds": {
         "type": "object",
-        "required": ["maxInputAssetDebit", "minOutputNetCredit", "maxTotalSolDebit"],
+        "required": [
+          "maxInputAssetDebit",
+          "minOutputNetCredit",
+          "maxTotalSolDebit"
+        ],
         "properties": {
-          "maxInputAssetDebit": { "type": "string" },
-          "minOutputNetCredit": { "type": "string" },
-          "maxTotalSolDebit": { "type": "string" }
+          "maxInputAssetDebit": {
+            "type": "string"
+          },
+          "minOutputNetCredit": {
+            "type": "string"
+          },
+          "maxTotalSolDebit": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
@@ -1515,81 +1855,215 @@
           "altLookupCount"
         ],
         "properties": {
-          "guardProgramId": { "type": "string" },
-          "guardStatePda": { "type": "string" },
-          "enforcedBounds": { "$ref": "#/components/schemas/EnforcedGuardBounds" },
-          "instructionCount": { "type": "integer", "minimum": 0 },
-          "compiledMessageBase64": { "type": "string" },
-          "sha256": { "type": "string" },
-          "blake3": { "type": "string" },
-          "byteLength": { "type": "integer", "minimum": 0 },
-          "serializedTxByteLength": { "type": "integer", "minimum": 0 },
-          "staticAccountCount": { "type": "integer", "minimum": 0 },
-          "altLookupCount": { "type": "integer", "minimum": 0 }
+          "guardProgramId": {
+            "type": "string"
+          },
+          "guardStatePda": {
+            "type": "string"
+          },
+          "enforcedBounds": {
+            "$ref": "#/components/schemas/EnforcedGuardBounds"
+          },
+          "instructionCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "compiledMessageBase64": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "blake3": {
+            "type": "string"
+          },
+          "byteLength": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "serializedTxByteLength": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "staticAccountCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "altLookupCount": {
+            "type": "integer",
+            "minimum": 0
+          }
         },
         "additionalProperties": false
       },
       "HttpRequestEvidence": {
         "type": "object",
-        "required": ["method", "authority", "path", "headers", "bodyBase64"],
+        "required": [
+          "method",
+          "authority",
+          "path",
+          "headers",
+          "bodyBase64"
+        ],
         "properties": {
-          "method": { "type": "string" },
-          "authority": { "type": "string" },
-          "path": { "type": "string" },
-          "query": { "type": ["string", "null"] },
+          "method": {
+            "type": "string"
+          },
+          "authority": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "headers": {
             "type": "object",
-            "additionalProperties": { "type": "string" }
+            "additionalProperties": {
+              "type": "string"
+            }
           },
-          "bodyBase64": { "type": "string" }
+          "bodyBase64": {
+            "type": "string"
+          }
         }
       },
       "HttpResponseEvidence": {
         "type": "object",
-        "required": ["status", "headers", "bodyBase64"],
+        "required": [
+          "status",
+          "headers",
+          "bodyBase64"
+        ],
         "properties": {
-          "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599
+          },
           "headers": {
             "type": "object",
-            "additionalProperties": { "type": "string" }
+            "additionalProperties": {
+              "type": "string"
+            }
           },
-          "bodyBase64": { "type": "string" }
+          "bodyBase64": {
+            "type": "string"
+          }
         }
       },
       "EvaluateSwapRequest": {
         "type": "object",
-        "required": ["caseId", "provenance", "request", "response"],
+        "required": [
+          "caseId",
+          "provenance",
+          "request",
+          "response"
+        ],
         "properties": {
-          "caseId": { "type": "string" },
-          "provenance": { "type": "string", "enum": ["0x-official", "test-fixture"] },
-          "request": { "$ref": "#/components/schemas/HttpRequestEvidence" },
-          "response": { "$ref": "#/components/schemas/HttpResponseEvidence" },
-          "compiledMessageBase64": { "type": ["string", "null"] },
-          "recentBlockhash": { "type": ["string", "null"] },
+          "caseId": {
+            "type": "string"
+          },
+          "provenance": {
+            "type": "string",
+            "enum": [
+              "0x-official",
+              "test-fixture"
+            ]
+          },
+          "request": {
+            "$ref": "#/components/schemas/HttpRequestEvidence"
+          },
+          "response": {
+            "$ref": "#/components/schemas/HttpResponseEvidence"
+          },
+          "compiledMessageBase64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recentBlockhash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "addressLookupTables": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+            "items": {
+              "$ref": "#/components/schemas/AddressLookupTableSnapshot"
+            }
           }
         },
         "additionalProperties": false
       },
       "ShadowQuoteAndEvaluateRequest": {
         "type": "object",
-        "required": ["caseId", "amountIn"],
+        "required": [
+          "caseId",
+          "amountIn"
+        ],
         "properties": {
-          "caseId": { "type": "string" },
-          "amountIn": { "type": "integer", "minimum": 0 },
-          "tokenIn": { "type": ["string", "null"] },
-          "tokenOut": { "type": ["string", "null"] },
-          "taker": { "type": ["string", "null"] },
-          "slippageBps": { "type": ["integer", "null"] },
-          "recentBlockhash": { "type": ["string", "null"] },
-          "fetchAlts": { "type": ["boolean", "null"] },
+          "caseId": {
+            "type": "string"
+          },
+          "amountIn": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tokenIn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tokenOut": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "taker": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slippageBps": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recentBlockhash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fetchAlts": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "addressLookupTables": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+            "items": {
+              "$ref": "#/components/schemas/AddressLookupTableSnapshot"
+            }
           },
-          "idempotencyKey": { "type": ["string", "null"] }
+          "idempotencyKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         },
         "additionalProperties": false
       },
@@ -1605,109 +2079,278 @@
           "coveredComponents"
         ],
         "properties": {
-          "ok": { "type": "boolean" },
-          "code": { "type": "string" },
-          "detail": { "type": "string" },
-          "requestBodySha256": { "type": "string" },
-          "responseBodySha256": { "type": "string" },
-          "nowUnixSeconds": { "type": "integer" },
-          "keyId": { "type": ["string", "null"] },
-          "created": { "type": ["integer", "null"] },
-          "ageSeconds": { "type": ["integer", "null"] },
+          "ok": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "requestBodySha256": {
+            "type": "string"
+          },
+          "responseBodySha256": {
+            "type": "string"
+          },
+          "nowUnixSeconds": {
+            "type": "integer"
+          },
+          "keyId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ageSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "coveredComponents": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "responseSignatureDigest": { "type": ["string", "null"] }
+          "responseSignatureDigest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "PolicyViolation": {
         "type": "object",
-        "required": ["code", "detail"],
+        "required": [
+          "code",
+          "detail"
+        ],
         "properties": {
-          "code": { "type": "string" },
-          "instructionIndex": { "type": ["integer", "null"] },
-          "detail": { "type": "string" }
+          "code": {
+            "type": "string"
+          },
+          "instructionIndex": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          }
         }
       },
       "IndeterminateFactor": {
         "type": "object",
-        "required": ["code", "accounts", "reason"],
+        "required": [
+          "code",
+          "accounts",
+          "reason"
+        ],
         "properties": {
-          "code": { "type": "string" },
-          "instructionIndex": { "type": ["integer", "null"] },
-          "programId": { "type": ["string", "null"] },
+          "code": {
+            "type": "string"
+          },
+          "instructionIndex": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "programId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "accounts": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "reason": { "type": "string" }
+          "reason": {
+            "type": "string"
+          }
         }
       },
       "ProgramGuaranteeRecord": {
         "type": "object",
-        "required": ["instructionIndex", "programId", "programName", "guarantees"],
+        "required": [
+          "instructionIndex",
+          "programId",
+          "programName",
+          "guarantees"
+        ],
         "properties": {
-          "instructionIndex": { "type": "integer" },
-          "programId": { "type": "string" },
-          "programName": { "type": "string" },
+          "instructionIndex": {
+            "type": "integer"
+          },
+          "programId": {
+            "type": "string"
+          },
+          "programName": {
+            "type": "string"
+          },
           "guarantees": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
       "ResponseMatchReport": {
         "type": "object",
-        "required": ["matches", "detail"],
+        "required": [
+          "matches",
+          "detail"
+        ],
         "properties": {
-          "matches": { "type": "boolean" },
-          "detail": { "type": "string" }
+          "matches": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": "string"
+          }
         }
       },
       "AltSnapshotVerificationReport": {
         "type": "object",
-        "required": ["key", "snapshotDigestBlake3", "status", "detail"],
+        "required": [
+          "key",
+          "snapshotDigestBlake3",
+          "status",
+          "detail"
+        ],
         "properties": {
-          "key": { "type": "string" },
-          "network": { "type": ["string", "null"] },
-          "genesisHash": { "type": ["string", "null"] },
-          "slot": { "type": ["integer", "null"] },
-          "deactivationSlot": { "type": ["string", "null"] },
-          "snapshotDigestBlake3": { "type": "string" },
-          "attestedByKeyId": { "type": ["string", "null"] },
-          "status": { "type": "string" },
-          "detail": { "type": "string" }
+          "key": {
+            "type": "string"
+          },
+          "network": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "genesisHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slot": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deactivationSlot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshotDigestBlake3": {
+            "type": "string"
+          },
+          "attestedByKeyId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
         }
       },
       "ResolvedAccount": {
         "type": "object",
-        "required": ["index", "pubkey", "source", "isSigner", "isWritable"],
+        "required": [
+          "index",
+          "pubkey",
+          "source",
+          "isSigner",
+          "isWritable"
+        ],
         "properties": {
-          "index": { "type": "integer" },
-          "pubkey": { "type": "string" },
-          "source": { "type": "string" },
-          "altAddress": { "type": ["string", "null"] },
-          "altIndex": { "type": ["integer", "null"] },
-          "isSigner": { "type": "boolean" },
-          "isWritable": { "type": "boolean" }
+          "index": {
+            "type": "integer"
+          },
+          "pubkey": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "altAddress": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "altIndex": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "isSigner": {
+            "type": "boolean"
+          },
+          "isWritable": {
+            "type": "boolean"
+          }
         }
       },
       "CompiledMessageReport": {
         "type": "object",
-        "required": ["base64", "sha256", "blake3", "byteLength", "requiredSigners", "resolvedAccounts"],
+        "required": [
+          "base64",
+          "sha256",
+          "blake3",
+          "byteLength",
+          "requiredSigners",
+          "resolvedAccounts"
+        ],
         "properties": {
-          "base64": { "type": "string" },
-          "sha256": { "type": "string" },
-          "blake3": { "type": "string" },
-          "byteLength": { "type": "integer" },
+          "base64": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "blake3": {
+            "type": "string"
+          },
+          "byteLength": {
+            "type": "integer"
+          },
           "requiredSigners": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
           "resolvedAccounts": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/ResolvedAccount" }
+            "items": {
+              "$ref": "#/components/schemas/ResolvedAccount"
+            }
           }
         }
       },
@@ -1727,18 +2370,45 @@
           "minOutputNetCredit"
         ],
         "properties": {
-          "inputIsNativeSol": { "type": "boolean" },
-          "inputAssetDebit": { "type": "string" },
-          "maxInputAssetDebit": { "type": "string" },
-          "baseFeeLamports": { "type": "string" },
-          "priorityFeeLamports": { "type": "string" },
-          "ataCreationRentLamports": { "type": "string" },
-          "solAncillaryDebit": { "type": "string" },
-          "maxSolAncillaryDebit": { "type": "string" },
-          "totalSolDebit": { "type": "string" },
-          "maxTotalSolDebit": { "type": ["string", "null"] },
-          "enforcedMinOutputNetCredit": { "type": "string" },
-          "minOutputNetCredit": { "type": "string" }
+          "inputIsNativeSol": {
+            "type": "boolean"
+          },
+          "inputAssetDebit": {
+            "type": "string"
+          },
+          "maxInputAssetDebit": {
+            "type": "string"
+          },
+          "baseFeeLamports": {
+            "type": "string"
+          },
+          "priorityFeeLamports": {
+            "type": "string"
+          },
+          "ataCreationRentLamports": {
+            "type": "string"
+          },
+          "solAncillaryDebit": {
+            "type": "string"
+          },
+          "maxSolAncillaryDebit": {
+            "type": "string"
+          },
+          "totalSolDebit": {
+            "type": "string"
+          },
+          "maxTotalSolDebit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enforcedMinOutputNetCredit": {
+            "type": "string"
+          },
+          "minOutputNetCredit": {
+            "type": "string"
+          }
         }
       },
       "SolanaSwapEvaluation": {
@@ -1758,33 +2428,57 @@
           "accounting"
         ],
         "properties": {
-          "authority": { "type": "string" },
-          "verdict": { "type": "string" },
-          "reasonCode": { "type": "string" },
-          "reasonDetail": { "type": "string" },
+          "authority": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string"
+          },
+          "reasonCode": {
+            "type": "string"
+          },
+          "reasonDetail": {
+            "type": "string"
+          },
           "violations": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyViolation" }
+            "items": {
+              "$ref": "#/components/schemas/PolicyViolation"
+            }
           },
           "indeterminateFactors": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/IndeterminateFactor" }
+            "items": {
+              "$ref": "#/components/schemas/IndeterminateFactor"
+            }
           },
           "programGuarantees": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/ProgramGuaranteeRecord" }
+            "items": {
+              "$ref": "#/components/schemas/ProgramGuaranteeRecord"
+            }
           },
           "instructionAnalysis": {
             "type": "array",
-            "items": { "type": "object" }
+            "items": {
+              "type": "object"
+            }
           },
-          "responseMatch": { "$ref": "#/components/schemas/ResponseMatchReport" },
+          "responseMatch": {
+            "$ref": "#/components/schemas/ResponseMatchReport"
+          },
           "verifiedAltSnapshots": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/AltSnapshotVerificationReport" }
+            "items": {
+              "$ref": "#/components/schemas/AltSnapshotVerificationReport"
+            }
           },
-          "compiledMessage": { "$ref": "#/components/schemas/CompiledMessageReport" },
-          "accounting": { "$ref": "#/components/schemas/SpendAccounting" }
+          "compiledMessage": {
+            "$ref": "#/components/schemas/CompiledMessageReport"
+          },
+          "accounting": {
+            "$ref": "#/components/schemas/SpendAccounting"
+          }
         }
       },
       "SwapTestAuthorizationPayload": {
@@ -1806,29 +2500,64 @@
           "kid"
         ],
         "properties": {
-          "schema": { "type": "string" },
-          "mode": { "type": "string" },
-          "authority": { "type": "string" },
-          "authId": { "type": "string" },
-          "network": { "type": "string" },
-          "verdict": { "type": "string" },
-          "policyDigest": { "type": "string" },
-          "requestBodySha256": { "type": "string" },
-          "responseBodySha256": { "type": "string" },
-          "compiledMessageSha256": { "type": "string" },
-          "compiledMessageBlake3": { "type": "string" },
-          "issuedAt": { "type": "integer" },
-          "expiresAt": { "type": "integer" },
-          "kid": { "type": "string" }
+          "schema": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "authority": {
+            "type": "string"
+          },
+          "authId": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string"
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "requestBodySha256": {
+            "type": "string"
+          },
+          "responseBodySha256": {
+            "type": "string"
+          },
+          "compiledMessageSha256": {
+            "type": "string"
+          },
+          "compiledMessageBlake3": {
+            "type": "string"
+          },
+          "issuedAt": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          },
+          "kid": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "SignedSwapTestAuthorization": {
         "type": "object",
-        "required": ["payload", "signatureHex"],
+        "required": [
+          "payload",
+          "signatureHex"
+        ],
         "properties": {
-          "payload": { "$ref": "#/components/schemas/SwapTestAuthorizationPayload" },
-          "signatureHex": { "type": "string" }
+          "payload": {
+            "$ref": "#/components/schemas/SwapTestAuthorizationPayload"
+          },
+          "signatureHex": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
@@ -1853,34 +2582,76 @@
           "broadcastCalls"
         ],
         "properties": {
-          "schema": { "type": "string" },
-          "receiptId": { "type": "string" },
-          "caseId": { "type": "string" },
-          "provenance": { "type": "string" },
-          "decisionAuthority": { "type": "string" },
-          "clockUnixSeconds": { "type": "integer" },
-          "policyDigest": { "type": "string" },
-          "policyVerdict": { "type": "string" },
-          "signingBoundaryOutcome": { "type": "string" },
-          "finalOutcome": { "type": "string" },
-          "reasonCode": { "type": "string" },
-          "reasonDetail": { "type": "string" },
-          "httpVerification": { "$ref": "#/components/schemas/Rfc9421VerificationResult" },
+          "schema": {
+            "type": "string"
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "caseId": {
+            "type": "string"
+          },
+          "provenance": {
+            "type": "string"
+          },
+          "decisionAuthority": {
+            "type": "string"
+          },
+          "clockUnixSeconds": {
+            "type": "integer"
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "policyVerdict": {
+            "type": "string"
+          },
+          "signingBoundaryOutcome": {
+            "type": "string"
+          },
+          "finalOutcome": {
+            "type": "string"
+          },
+          "reasonCode": {
+            "type": "string"
+          },
+          "reasonDetail": {
+            "type": "string"
+          },
+          "httpVerification": {
+            "$ref": "#/components/schemas/Rfc9421VerificationResult"
+          },
           "evaluation": {
             "anyOf": [
-              { "$ref": "#/components/schemas/SolanaSwapEvaluation" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/SolanaSwapEvaluation"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "authorization": {
             "anyOf": [
-              { "$ref": "#/components/schemas/SignedSwapTestAuthorization" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/SignedSwapTestAuthorization"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
-          "receiptKid": { "type": "string" },
-          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
-          "broadcastCalls": { "type": "integer", "minimum": 0 }
+          "receiptKid": {
+            "type": "string"
+          },
+          "realSignaturesProduced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "broadcastCalls": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "MmrProof": {
@@ -1908,35 +2679,79 @@
           "broadcastCalls"
         ],
         "properties": {
-          "receiptId": { "type": "string" },
-          "provenance": { "type": "string" },
-          "decisionAuthority": { "type": "string" },
-          "policyVerdict": { "type": "string" },
-          "finalOutcome": { "type": "string" },
-          "reasonCode": { "type": "string" },
-          "reasonDetail": { "type": "string" },
-          "httpSignatureValid": { "type": "boolean" },
+          "receiptId": {
+            "type": "string"
+          },
+          "provenance": {
+            "type": "string"
+          },
+          "decisionAuthority": {
+            "type": "string"
+          },
+          "policyVerdict": {
+            "type": "string"
+          },
+          "finalOutcome": {
+            "type": "string"
+          },
+          "reasonCode": {
+            "type": "string"
+          },
+          "reasonDetail": {
+            "type": "string"
+          },
+          "httpSignatureValid": {
+            "type": "boolean"
+          },
           "authorization": {
             "anyOf": [
-              { "$ref": "#/components/schemas/SignedSwapTestAuthorization" },
-              { "type": "null" }
+              {
+                "$ref": "#/components/schemas/SignedSwapTestAuthorization"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
-          "receipt": { "$ref": "#/components/schemas/SolanaSwapDecisionReceipt" },
-          "receiptSignatureHex": { "type": "string" },
-          "mmrProof": { "$ref": "#/components/schemas/MmrProof" },
-          "checkpoint": { "$ref": "#/components/schemas/SignedSwapMmrCheckpoint" },
-          "testSignerCalls": { "type": "integer", "minimum": 0 },
-          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
-          "broadcastCalls": { "type": "integer", "minimum": 0 }
+          "receipt": {
+            "$ref": "#/components/schemas/SolanaSwapDecisionReceipt"
+          },
+          "receiptSignatureHex": {
+            "type": "string"
+          },
+          "mmrProof": {
+            "$ref": "#/components/schemas/MmrProof"
+          },
+          "checkpoint": {
+            "$ref": "#/components/schemas/SignedSwapMmrCheckpoint"
+          },
+          "testSignerCalls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "realSignaturesProduced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "broadcastCalls": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "SigningBoundaryRequest": {
         "type": "object",
-        "required": ["compiledMessageBase64", "authorization"],
+        "required": [
+          "compiledMessageBase64",
+          "authorization"
+        ],
         "properties": {
-          "compiledMessageBase64": { "type": "string" },
-          "authorization": { "$ref": "#/components/schemas/SignedSwapTestAuthorization" }
+          "compiledMessageBase64": {
+            "type": "string"
+          },
+          "authorization": {
+            "$ref": "#/components/schemas/SignedSwapTestAuthorization"
+          }
         },
         "additionalProperties": false
       },
@@ -1954,17 +2769,48 @@
           "broadcastCalls"
         ],
         "properties": {
-          "accepted": { "type": "boolean" },
-          "signingBoundaryOutcome": { "type": "string" },
-          "rejectCode": { "type": ["string", "null"] },
-          "rejectDetail": { "type": ["string", "null"] },
-          "receivedMessageSha256": { "type": "string" },
-          "receivedMessageBlake3": { "type": "string" },
-          "authorizedMessageSha256": { "type": "string" },
-          "exactMessageMatch": { "type": "boolean" },
-          "testSignerCalls": { "type": "integer", "minimum": 0 },
-          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
-          "broadcastCalls": { "type": "integer", "minimum": 0 }
+          "accepted": {
+            "type": "boolean"
+          },
+          "signingBoundaryOutcome": {
+            "type": "string"
+          },
+          "rejectCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rejectDetail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedMessageSha256": {
+            "type": "string"
+          },
+          "receivedMessageBlake3": {
+            "type": "string"
+          },
+          "authorizedMessageSha256": {
+            "type": "string"
+          },
+          "exactMessageMatch": {
+            "type": "boolean"
+          },
+          "testSignerCalls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "realSignaturesProduced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "broadcastCalls": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "SigningBoundaryEventItem": {
@@ -1978,49 +2824,112 @@
           "recordedAt"
         ],
         "properties": {
-          "seq": { "type": "integer" },
-          "authId": { "type": "string" },
-          "accepted": { "type": "boolean" },
-          "rejectCode": { "type": ["string", "null"] },
-          "receivedSha256": { "type": "string" },
-          "receivedBlake3": { "type": "string" },
-          "recordedAt": { "type": "integer" }
+          "seq": {
+            "type": "integer"
+          },
+          "authId": {
+            "type": "string"
+          },
+          "accepted": {
+            "type": "boolean"
+          },
+          "rejectCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedSha256": {
+            "type": "string"
+          },
+          "receivedBlake3": {
+            "type": "string"
+          },
+          "recordedAt": {
+            "type": "integer"
+          }
         }
       },
       "SigningBoundaryEventsResponse": {
         "type": "object",
-        "required": ["count", "events"],
+        "required": [
+          "count",
+          "events"
+        ],
         "properties": {
-          "count": { "type": "integer", "minimum": 0 },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
           "events": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/SigningBoundaryEventItem" }
+            "items": {
+              "$ref": "#/components/schemas/SigningBoundaryEventItem"
+            }
           }
         },
         "additionalProperties": false
       },
       "ReceiptSummaryItem": {
         "type": "object",
-        "required": ["seq", "receiptId", "leafDigest", "verdict", "finalOutcome"],
+        "required": [
+          "seq",
+          "receiptId",
+          "leafDigest",
+          "verdict",
+          "finalOutcome"
+        ],
         "properties": {
-          "seq": { "type": "integer" },
-          "receiptId": { "type": "string" },
-          "leafDigest": { "type": "string" },
-          "verdict": { "type": "string" },
-          "finalOutcome": { "type": "string" }
+          "seq": {
+            "type": "integer"
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "leafDigest": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string"
+          },
+          "finalOutcome": {
+            "type": "string"
+          }
         }
       },
       "ReceiptsListResponse": {
         "type": "object",
-        "required": ["total", "mmrRootHex", "limit", "offset", "receipts"],
+        "required": [
+          "total",
+          "mmrRootHex",
+          "limit",
+          "offset",
+          "receipts"
+        ],
         "properties": {
-          "total": { "type": "integer", "minimum": 0 },
-          "mmrRootHex": { "type": ["string", "null"] },
-          "limit": { "type": "integer", "minimum": 1 },
-          "offset": { "type": "integer", "minimum": 0 },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mmrRootHex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
           "receipts": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/ReceiptSummaryItem" }
+            "items": {
+              "$ref": "#/components/schemas/ReceiptSummaryItem"
+            }
           }
         },
         "additionalProperties": false
@@ -2038,24 +2947,57 @@
           "checkpoint"
         ],
         "properties": {
-          "schema": { "type": "string" },
-          "receiptId": { "type": "string" },
-          "leafIndex": { "type": "integer", "minimum": 0 },
-          "leafJsonBase64": { "type": "string" },
-          "receipt": { "$ref": "#/components/schemas/SolanaSwapDecisionReceipt" },
-          "receiptSignatureHex": { "type": "string" },
-          "mmrProof": { "$ref": "#/components/schemas/MmrProof" },
-          "checkpoint": { "$ref": "#/components/schemas/SignedSwapMmrCheckpoint" }
+          "schema": {
+            "type": "string"
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "leafIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "leafJsonBase64": {
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/SolanaSwapDecisionReceipt"
+          },
+          "receiptSignatureHex": {
+            "type": "string"
+          },
+          "mmrProof": {
+            "$ref": "#/components/schemas/MmrProof"
+          },
+          "checkpoint": {
+            "$ref": "#/components/schemas/SignedSwapMmrCheckpoint"
+          }
         }
       },
       "TokenBalanceSnapshot": {
         "type": "object",
-        "required": ["accountIndex", "mint", "amount"],
+        "required": [
+          "accountIndex",
+          "mint",
+          "amount"
+        ],
         "properties": {
-          "accountIndex": { "type": "integer", "minimum": 0 },
-          "mint": { "type": "string" },
-          "owner": { "type": ["string", "null"] },
-          "amount": { "type": "string" }
+          "accountIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mint": {
+            "type": "string"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "amount": {
+            "type": "string"
+          }
         }
       },
       "OnChainConfirmationEvidence": {
@@ -2072,33 +3014,64 @@
           "postBalances"
         ],
         "properties": {
-          "network": { "type": "string" },
-          "signature": { "type": "string" },
-          "slot": { "type": "integer", "minimum": 0 },
-          "blockTime": { "type": ["integer", "null"] },
-          "confirmationStatus": { "type": "string" },
+          "network": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blockTime": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "confirmationStatus": {
+            "type": "string"
+          },
           "err": {},
-          "compiledMessageBase64": { "type": "string" },
+          "compiledMessageBase64": {
+            "type": "string"
+          },
           "accountKeys": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "feeLamports": { "type": "integer", "minimum": 0 },
+          "feeLamports": {
+            "type": "integer",
+            "minimum": 0
+          },
           "preBalances": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0 }
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
           },
           "postBalances": {
             "type": "array",
-            "items": { "type": "integer", "minimum": 0 }
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
           },
           "preTokenBalances": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/TokenBalanceSnapshot" }
+            "items": {
+              "$ref": "#/components/schemas/TokenBalanceSnapshot"
+            }
           },
           "postTokenBalances": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/TokenBalanceSnapshot" }
+            "items": {
+              "$ref": "#/components/schemas/TokenBalanceSnapshot"
+            }
           }
         }
       },
@@ -2122,24 +3095,60 @@
           "policyBreaches"
         ],
         "properties": {
-          "authority": { "type": "string" },
-          "status": { "type": "string" },
-          "reasonCode": { "type": "string" },
-          "reasonDetail": { "type": "string" },
-          "txSignature": { "type": "string" },
-          "slot": { "type": "integer", "minimum": 0 },
-          "blockTime": { "type": ["integer", "null"] },
-          "confirmationStatus": { "type": "string" },
-          "confirmedMessageSha256": { "type": "string" },
-          "confirmedMessageBlake3": { "type": "string" },
-          "exactMessageMatch": { "type": "boolean" },
-          "actualFeeLamports": { "type": "string" },
-          "actualTakerSolDebitLamports": { "type": "string" },
-          "actualInputAssetDebit": { "type": "string" },
-          "actualOutputNetCredit": { "type": "string" },
+          "authority": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "reasonCode": {
+            "type": "string"
+          },
+          "reasonDetail": {
+            "type": "string"
+          },
+          "txSignature": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blockTime": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "confirmationStatus": {
+            "type": "string"
+          },
+          "confirmedMessageSha256": {
+            "type": "string"
+          },
+          "confirmedMessageBlake3": {
+            "type": "string"
+          },
+          "exactMessageMatch": {
+            "type": "boolean"
+          },
+          "actualFeeLamports": {
+            "type": "string"
+          },
+          "actualTakerSolDebitLamports": {
+            "type": "string"
+          },
+          "actualInputAssetDebit": {
+            "type": "string"
+          },
+          "actualOutputNetCredit": {
+            "type": "string"
+          },
           "policyBreaches": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyViolation" }
+            "items": {
+              "$ref": "#/components/schemas/PolicyViolation"
+            }
           }
         }
       },
@@ -2155,31 +3164,61 @@
           "reconciliation"
         ],
         "properties": {
-          "schema": { "type": "string" },
-          "receiptId": { "type": "string" },
-          "authId": { "type": "string" },
-          "policyDigest": { "type": "string" },
-          "recordedAt": { "type": "integer" },
-          "receiptKid": { "type": "string" },
-          "reconciliation": { "$ref": "#/components/schemas/OnChainReconciliationReport" }
+          "schema": {
+            "type": "string"
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "authId": {
+            "type": "string"
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "recordedAt": {
+            "type": "integer"
+          },
+          "receiptKid": {
+            "type": "string"
+          },
+          "reconciliation": {
+            "$ref": "#/components/schemas/OnChainReconciliationReport"
+          }
         }
       },
       "SignedConfirmationReceipt": {
         "type": "object",
-        "required": ["receipt", "receiptJsonBase64", "signatureHex"],
+        "required": [
+          "receipt",
+          "receiptJsonBase64",
+          "signatureHex"
+        ],
         "properties": {
-          "receipt": { "$ref": "#/components/schemas/SolanaSwapConfirmationReceipt" },
-          "receiptJsonBase64": { "type": "string" },
-          "signatureHex": { "type": "string" }
+          "receipt": {
+            "$ref": "#/components/schemas/SolanaSwapConfirmationReceipt"
+          },
+          "receiptJsonBase64": {
+            "type": "string"
+          },
+          "signatureHex": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "ReconcileRpcRequest": {
         "type": "object",
-        "required": ["txSignature"],
+        "required": [
+          "txSignature"
+        ],
         "properties": {
-          "txSignature": { "type": "string" },
-          "idempotencyKey": { "type": "string" }
+          "txSignature": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
@@ -2195,7 +3234,10 @@
           "duplicateDispatchBlocked"
         ],
         "properties": {
-          "status": { "type": "string", "const": "RECONCILIATION_REQUIRED" },
+          "status": {
+            "type": "string",
+            "const": "RECONCILIATION_REQUIRED"
+          },
           "settlementPhase": {
             "type": "string",
             "enum": [
@@ -2206,34 +3248,73 @@
               "COMPENSATED"
             ]
           },
-          "idempotencyKey": { "type": "string" },
-          "receiptId": { "type": "string" },
-          "txSignature": { "type": "string" },
-          "attempts": { "type": "integer", "minimum": 0 },
-          "lastError": { "type": ["string", "null"] },
-          "authorization": { "type": "null" },
-          "duplicateDispatchBlocked": { "type": "boolean" }
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "txSignature": {
+            "type": "string"
+          },
+          "attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authorization": {
+            "type": "null"
+          },
+          "duplicateDispatchBlocked": {
+            "type": "boolean"
+          }
         },
         "additionalProperties": false
       },
       "TrackTransactionRequest": {
         "type": "object",
-        "required": ["txSignature"],
+        "required": [
+          "txSignature"
+        ],
         "properties": {
-          "txSignature": { "type": "string" },
-          "idempotencyKey": { "type": "string" }
+          "txSignature": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       },
       "TrackTransactionResponse": {
         "type": "object",
-        "required": ["tracked", "receiptId", "txSignature", "enqueuedAt"],
+        "required": [
+          "tracked",
+          "receiptId",
+          "txSignature",
+          "enqueuedAt"
+        ],
         "properties": {
-          "tracked": { "type": "boolean" },
-          "receiptId": { "type": "string" },
-          "txSignature": { "type": "string" },
-          "enqueuedAt": { "type": "integer" },
-          "idempotencyKey": { "type": "string" },
+          "tracked": {
+            "type": "boolean"
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "txSignature": {
+            "type": "string"
+          },
+          "enqueuedAt": {
+            "type": "integer"
+          },
+          "idempotencyKey": {
+            "type": "string"
+          },
           "settlementPhase": {
             "type": "string",
             "enum": [
@@ -2260,9 +3341,15 @@
           "completed"
         ],
         "properties": {
-          "receiptId": { "type": "string" },
-          "idempotencyKey": { "type": "string" },
-          "txSignature": { "type": "string" },
+          "receiptId": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "txSignature": {
+            "type": "string"
+          },
           "phase": {
             "type": "string",
             "enum": [
@@ -2273,36 +3360,112 @@
               "COMPENSATED"
             ]
           },
-          "enqueuedAt": { "type": "integer" },
-          "updatedAt": { "type": "integer" },
-          "attempts": { "type": "integer", "minimum": 0 },
-          "lastError": { "type": ["string", "null"] },
-          "completed": { "type": "boolean" }
+          "enqueuedAt": {
+            "type": "integer"
+          },
+          "updatedAt": {
+            "type": "integer"
+          },
+          "attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "completed": {
+            "type": "boolean"
+          }
         }
       },
       "PendingReconciliationsResponse": {
         "type": "object",
-        "required": ["count", "pending"],
+        "required": [
+          "count",
+          "pending"
+        ],
         "properties": {
-          "count": { "type": "integer", "minimum": 0 },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
           "pending": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/PendingReconciliationItem" }
+            "items": {
+              "$ref": "#/components/schemas/PendingReconciliationItem"
+            }
           }
         },
         "additionalProperties": false
       },
       "VerifyBundleResponse": {
         "type": "object",
-        "required": ["valid", "receiptId", "policyVerdict", "provenance"],
+        "required": [
+          "valid",
+          "receiptId",
+          "policyVerdict",
+          "provenance"
+        ],
         "properties": {
-          "valid": { "type": "boolean" },
-          "error": { "type": ["string", "null"] },
-          "receiptId": { "type": "string" },
-          "policyVerdict": { "type": "string" },
-          "provenance": { "type": "string" }
+          "valid": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "policyVerdict": {
+            "type": "string"
+          },
+          "provenance": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "RFC 9457 problem type URI identifying the error category"
+          },
+          "title": {
+            "type": "string",
+            "description": "Short, human-readable summary of the problem type"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "HTTP status code generated by the origin server"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Sanitized, human-readable explanation specific to this occurrence (never leaks internal stack traces or SQL/KMS errors)"
+          },
+          "code": {
+            "type": "string",
+            "description": "Stable machine-readable Arkhe error code"
+          }
+        },
+        "additionalProperties": true
       }
     }
   }

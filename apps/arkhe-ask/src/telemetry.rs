@@ -75,6 +75,10 @@ fn describe_ask_metrics() {
             crate::ASK_STREAM_TTFT_MS_METRIC,
             "Time to first SSE frame in milliseconds for POST /v1/ask/stream (verified-only post-verification streaming)"
         );
+        metrics::describe_counter!(
+            arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+            "Total de rejeições fail-closed anti-chaff e anti-duplicação no RAG (MITRE ATLAS AML.T0043)"
+        );
         metrics::gauge!("arkhe_kafka_consumer_halted").set(0.0);
     });
 }
@@ -189,11 +193,21 @@ pub fn record_ask_stream_ttft_ms(ttft_ms: f64, outcome: &'static str) {
         .record(clamped, &[KeyValue::new("outcome", outcome)]);
 }
 
+/// Sincroniza o contador atômico interno de rejeições anti-chaff do `arkhe-rag`
+/// (`arkhe_rag_chaff_rejections_total`) com o registro Prometheus antes da renderização de `/metrics`.
+pub fn sync_rag_chaff_rejections_metric() -> u64 {
+    describe_ask_metrics();
+    let total = arkhe_rag::rag_chaff_rejections_total();
+    metrics::counter!(arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL).absolute(total);
+    total
+}
+
 pub fn instrument(app: Router) -> Router {
     describe_ask_metrics();
     let app = app.route(
         "/metrics",
         get(|| async {
+            let _ = sync_rag_chaff_rejections_metric();
             (
                 [(
                     axum::http::header::CONTENT_TYPE,
@@ -208,4 +222,75 @@ pub fn instrument(app: Router) -> Router {
 
 pub async fn init() -> Result<TelemetryGuard, String> {
     arkhe_telemetry::init("arkhe-ask", "arkhe_ask=info").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn metrics_exposes_rag_chaff_rejections_total() {
+        let before = arkhe_rag::rag_chaff_rejections_total();
+        let mut guard =
+            arkhe_rag::TenantChaffGuard::new(arkhe_rag::TenantIngestionPolicy::default())
+                .expect("política padrão anti-chaff deve ser válida");
+        let err = guard
+            .admit_texts("tenant-metrics-test", ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])
+            .expect_err("payload de baixa entropia deve ser rejeitado fail-closed");
+        assert_eq!(err.reason, arkhe_rag::ChaffRejectionReason::LowEntropyChaff);
+
+        let after = arkhe_rag::rag_chaff_rejections_total();
+        assert!(
+            after > before,
+            "contador interno arkhe_rag_chaff_rejections_total deve avançar após rejeição"
+        );
+
+        let app = instrument(Router::new());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .expect("requisição /metrics válida"),
+            )
+            .await
+            .expect("rota /metrics deve responder");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("corpo de /metrics legível")
+            .to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).expect("texto UTF-8 válido em /metrics");
+
+        let metric_line = body
+            .lines()
+            .find(|line| {
+                !line.starts_with('#')
+                    && line.starts_with(arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "métrica {} ausente no endpoint HTTP GET /metrics:\n{body}",
+                    arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL
+                )
+            });
+        let value: u64 = metric_line
+            .split_whitespace()
+            .last()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                panic!("valor inválido para métrica Prometheus na linha: {metric_line}")
+            });
+        assert!(
+            value >= after,
+            "valor exportado em /metrics ({value}) deve refletir o contador interno ({after})"
+        );
+    }
 }

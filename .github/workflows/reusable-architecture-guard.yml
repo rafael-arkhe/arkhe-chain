@@ -35,13 +35,13 @@ jobs:
       PIP_NO_CACHE_DIR: "1"
       UV_NO_CACHE: "1"
       SCCACHE_DISABLE: "1"
-      XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
     steps:
       - name: Preparar ambiente hermético isolado
         run: |
           set -euo pipefail
           rm -rf "${RUNNER_TEMP}/hermetic-cache" "${RUNNER_TEMP}/hermetic-bin" /tmp/solc
           mkdir -p "${RUNNER_TEMP}/hermetic-cache" "${RUNNER_TEMP}/hermetic-bin"
+          echo "XDG_CACHE_HOME=${RUNNER_TEMP}/hermetic-cache" >> "$GITHUB_ENV"
 
       - name: Checkout do repositório alvo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,6 +81,7 @@ jobs:
           sparse-checkout: |
             architecture-registry.toml
             scripts/check_architecture_registry.py
+            scripts/check_workflow_permissions.py
             formal/constitutional_invariants.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -115,11 +116,60 @@ jobs:
           rm -f "${RUNNER_TEMP}/hermetic-bin/solc.download"
           echo "${RUNNER_TEMP}/hermetic-bin" >> "$GITHUB_PATH"
 
+      - name: Instalar actionlint fixado com verificação SHA-256
+        env:
+          ACTIONLINT_VERSION: "1.7.7"
+          ACTIONLINT_SHA256: "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/hermetic-bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "${RUNNER_TEMP}/hermetic-bin/actionlint.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/hermetic-bin/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/hermetic-bin/actionlint.tar.gz" -C "${RUNNER_TEMP}/hermetic-bin" actionlint
+          chmod 0755 "${RUNNER_TEMP}/hermetic-bin/actionlint"
+          rm -f "${RUNNER_TEMP}/hermetic-bin/actionlint.tar.gz"
+          "${RUNNER_TEMP}/hermetic-bin/actionlint" -version
+
+      - name: Validar workflows com actionlint e proibir continue-on-error em portões obrigatórios (fail-closed, offline)
+        env:
+          USE_LOCAL: ${{ steps.gov.outputs.use_local }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
+          ARKHE_HERMETIC_NO_NETWORK: "1"
+          CARGO_NET_OFFLINE: "true"
+          PIP_NO_INDEX: "1"
+          UV_OFFLINE: "1"
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          HTTP_PROXY: ""
+          HTTPS_PROXY: ""
+          ALL_PROXY: ""
+          NO_PROXY: "*"
+        run: |
+          set -euo pipefail
+          if [[ "$USE_LOCAL" == "true" ]]; then
+            TOOL_ROOT="."
+          else
+            TOOL_ROOT=".architecture-registry-guard"
+          fi
+
+          if [[ -d ".github/workflows" ]]; then
+            "${RUNNER_TEMP}/hermetic-bin/actionlint" -color
+            python3 "${TOOL_ROOT}/scripts/check_workflow_permissions.py" \
+              --workflows-dir ".github/workflows" \
+              --required-gates-only
+          else
+            echo "::error::Diretório obrigatório .github/workflows ausente (fail-closed)."
+            exit 1
+          fi
+
       - name: Verificar registro arquitetural, Foundry, AST Solidity e integridade de pré-registro (fail-closed, offline)
         env:
           USE_LOCAL: ${{ steps.gov.outputs.use_local }}
           TARGET_REPO: ${{ inputs.repo || github.repository }}
           PREREG_BASE_REF: ${{ inputs.prereg_base_ref || github.event.pull_request.base.sha }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
           ARKHE_HERMETIC_NO_NETWORK: "1"
           CARGO_NET_OFFLINE: "true"
           PIP_NO_INDEX: "1"
@@ -155,6 +205,7 @@ jobs:
       - name: Verificar paridade do manifesto constitucional (18 invariantes, offline)
         if: steps.gov.outputs.use_local == 'true'
         env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache
           ARKHE_HERMETIC_NO_NETWORK: "1"
           CARGO_NET_OFFLINE: "true"
           PIP_NO_INDEX: "1"

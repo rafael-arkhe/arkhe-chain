@@ -113,6 +113,16 @@ REQUIRED_AI_COST_DOS_RAG_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocRagChaffPoisoningSpike", "arkhe_rag_chaff_rejections_total"),
 )
 
+REQUIRED_AI_ATLAS_SCRAPE_JOBS: tuple[str, ...] = (
+    "arkhe-serving-gateway",
+    "arkhe-ask",
+)
+
+REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
+    ("ArkheSocAiGatewayScrapeDown", 'up{job="arkhe-serving-gateway"} == 0'),
+    ("ArkheSocArkheAskScrapeDown", 'up{job="arkhe-ask"} == 0'),
+)
+
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
@@ -1270,6 +1280,21 @@ def audit_falco_and_prometheus_soc(
                             ),
                         )
                     )
+            for req_alert, req_expr in REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS:
+                if (
+                    req_alert not in found_alerts_by_name
+                    or req_expr not in found_alerts_by_name[req_alert]
+                ):
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_AI_ATLAS_BLINDSPOT_ALERT_MISSING",
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Alerta de ponto cego MITRE ATLAS `{req_alert}` "
+                                f"(`{req_expr}`) ausente em soc-security-rules.yml."
+                            ),
+                        )
+                    )
             ind_alert, ind_falco_rule = REQUIRED_INDICATOR_REMOVAL_ALERT
             ind_rule_obj = found_alert_rules_by_name.get(ind_alert)
             ind_labels = (
@@ -1433,6 +1458,56 @@ def audit_falco_and_prometheus_soc(
                                 )
                             )
 
+            for ai_job_name in REQUIRED_AI_ATLAS_SCRAPE_JOBS:
+                matching_ai_jobs = [
+                    job
+                    for job in scrape_configs
+                    if isinstance(job, dict) and job.get("job_name") == ai_job_name
+                ]
+                if not matching_ai_jobs:
+                    findings.append(
+                        Finding(
+                            "PROM_AI_ATLAS_SCRAPE_MISSING",
+                            _rel(prom_path, base),
+                            (
+                                f"ops/prometheus/prometheus.yml deve declarar job de scrape "
+                                f"`{ai_job_name}` (`/metrics`) para cobertura MITRE ATLAS."
+                            ),
+                        )
+                    )
+                    continue
+                for job in matching_ai_jobs:
+                    metrics_path = str(job.get("metrics_path", "/metrics")).strip()
+                    if metrics_path != "/metrics":
+                        findings.append(
+                            Finding(
+                                "PROM_AI_ATLAS_SCRAPE_METRICS_PATH_INVALID",
+                                _rel(prom_path, base),
+                                (
+                                    f"Job `{ai_job_name}` em prometheus.yml deve coletar "
+                                    f"`/metrics` (obtido: `{metrics_path}`)."
+                                ),
+                            )
+                        )
+                    static_cfgs = job.get("static_configs") or []
+                    ai_targets = [
+                        t
+                        for cfg in static_cfgs
+                        if isinstance(cfg, dict)
+                        for t in (cfg.get("targets") or [])
+                    ]
+                    if not ai_targets:
+                        findings.append(
+                            Finding(
+                                "PROM_AI_ATLAS_SCRAPE_NO_TARGETS",
+                                _rel(prom_path, base),
+                                (
+                                    f"Job `{ai_job_name}` em prometheus.yml deve declarar "
+                                    "targets válidos."
+                                ),
+                            )
+                        )
+
     # 4. Rota dedicada SOC e receivers no alertmanager.yml
     if not am_path.is_file():
         findings.append(
@@ -1469,6 +1544,22 @@ def audit_falco_and_prometheus_soc(
                         ),
                     )
                 )
+            else:
+                has_tenant_group_by = any(
+                    isinstance(r.get("group_by"), list) and "tenant_id" in r["group_by"]
+                    for r in soc_routes
+                )
+                if not has_tenant_group_by:
+                    findings.append(
+                        Finding(
+                            "AM_SOC_TENANT_GROUP_BY_MISSING",
+                            _rel(am_path, base),
+                            (
+                                'Rota SOC (`soc="true"`, `pager="oncall-soc"`) em '
+                                "ops/prometheus/alertmanager.yml deve incluir `tenant_id` em `group_by`."
+                            ),
+                        )
+                    )
 
             receivers_list = am_cfg.get("receivers") or []
             receivers_by_name: dict[str, dict[str, Any]] = {

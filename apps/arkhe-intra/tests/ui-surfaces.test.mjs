@@ -1617,8 +1617,8 @@ test('DocumentDetail uses JsonReceiptFileInput with size cap, pt-BR parse error,
   );
   assert.match(
     docDetailSrc,
-    /<JsonReceiptFileInput[\s\S]*?title="Reconciliar ancoragem"[\s\S]*?label="Recibo Rekor JSON"[\s\S]*?submitLabel="Validar recibo"[\s\S]*?busy=\{busy\}[\s\S]*?documents\/\$\{id\}\/reconcile/,
-    'document-detail.tsx deve montar JsonReceiptFileInput para reconciliação de ancoragem com busy={busy}',
+    /<JsonReceiptFileInput[\s\S]*?title="Reconciliar ancoragem"[\s\S]*?label="Recibo Rekor JSON"[\s\S]*?submitLabel="Validar recibo"[\s\S]*?busyLabel="Validando recibo\.\.\."[\s\S]*?busy=\{busy\}[\s\S]*?documents\/\$\{id\}\/reconcile/,
+    'document-detail.tsx deve montar JsonReceiptFileInput para reconciliação de ancoragem com busyLabel="Validando recibo..." e busy={busy}',
   );
   assert.equal(
     docDetailSrc.includes('JSON.parse(await file.text())'),
@@ -1711,7 +1711,10 @@ test('DocumentDetail uses JsonReceiptFileInput with size cap, pt-BR parse error,
 
   await assert.rejects(
     () => readJsonReceiptFile({ size: 12, text: async () => '{invalido' }),
-    /Arquivo JSON inválido/i,
+    err =>
+      err instanceof Error &&
+      /Arquivo JSON inválido/i.test(err.message) &&
+      !/SyntaxError|Unexpected token/i.test(err.message),
   );
 
   await assert.rejects(

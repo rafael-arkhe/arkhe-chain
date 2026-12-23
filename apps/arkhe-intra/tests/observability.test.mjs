@@ -15,6 +15,13 @@ test('observability uses bounded routes, histogram buckets and JSON without iden
   assert.equal(metricsAuthorized(new Request('http://local',{headers:{Authorization:'Bearer wrong'}})),false);delete process.env.ARKHE_METRICS_TOKEN;
 });
 
+function isHealthProbeRoute(route) {
+  const name = String(route?.name ?? '').trim().toLowerCase();
+  const path = String(route?.path ?? '').trim().toLowerCase();
+  const healthPattern = /(^|[/_-])(healthz?|readyz?)([/_-]|$)/i;
+  return healthPattern.test(name) || healthPattern.test(path);
+}
+
 function validateSloBudgetsParity(budgets, blueprints) {
   const errors = [];
   if (!budgets || typeof budgets !== 'object') {
@@ -48,7 +55,14 @@ function validateSloBudgetsParity(budgets, blueprints) {
       errors.push(`connectors.${name}.max_error_rate fora de (0, 0.01]`);
     }
   }
-  const requiredServices = ['arkhe-ask', 'arkhe-runtime', 'solana-swap-gateway', 'arkhe-intra'];
+  const requiredServices = [
+    'arkhe-ask',
+    'arkhe-runtime',
+    'solana-swap-gateway',
+    'arkhe-intra',
+    'arkhe-custody',
+    'arkhe_serving_gateway',
+  ];
   const services = budgets.services ?? {};
   for (const svcName of requiredServices) {
     const svc = services[svcName];
@@ -76,6 +90,8 @@ function validateSloBudgetsParity(budgets, blueprints) {
     }
     if (!Array.isArray(svc.routes) || svc.routes.length === 0) {
       errors.push(`services.${svcName}.routes deve conter ao menos uma rota`);
+    } else if (!svc.routes.some((route) => !isHealthProbeRoute(route))) {
+      errors.push(`services.${svcName}.routes deve conter ao menos uma rota funcional não-health`);
     }
   }
   for (const profile of ['smoke', 'load', 'stress']) {
@@ -87,7 +103,7 @@ function validateSloBudgetsParity(budgets, blueprints) {
     if (typeof profileCfg.fail_on_missing_auth !== 'boolean') {
       errors.push(`profiles.${profile}.fail_on_missing_auth deve ser booleano`);
     } else if ((profile === 'load' || profile === 'stress') && profileCfg.fail_on_missing_auth !== true) {
-      errors.push(`profiles.${profile}.fail_on_missing_auth deve ser true para impedir filtro silencioso de rotas autenticadas`);
+      errors.push(`profiles.${profile}.fail_on_missing_auth deve ser true (fail-closed) para impedir filtro silencioso de rotas autenticadas`);
     }
   }
   return errors;
@@ -96,7 +112,16 @@ function validateSloBudgetsParity(budgets, blueprints) {
 test('scripts/load/slo-budgets.json mantém paridade estrita com docs/architecture/connectors-blueprints.json', () => {
   const blueprints = JSON.parse(readFileSync(new URL('../../../docs/architecture/connectors-blueprints.json', import.meta.url), 'utf8'));
   const budgets = JSON.parse(readFileSync(new URL('../../../scripts/load/slo-budgets.json', import.meta.url), 'utf8'));
+  const k6Script = readFileSync(new URL('../../../scripts/load/http-slo.k6.js', import.meta.url), 'utf8');
+  const makefile = readFileSync(new URL('../../../Makefile', import.meta.url), 'utf8');
   assert.deepEqual(validateSloBudgetsParity(budgets, blueprints), []);
+
+  // Contrato fail-closed no script k6 e acoplamento no Makefile.
+  assert.match(k6Script, /REQUIRE_AUTH_ROUTES/, 'http-slo.k6.js deve suportar REQUIRE_AUTH_ROUTES');
+  assert.match(k6Script, /fail_on_missing_auth/, 'http-slo.k6.js deve respeitar fail_on_missing_auth');
+  assert.match(k6Script, /PROFILE\s*!==?\s*['"]smoke['"]/, 'http-slo.k6.js deve falhar fechado quando PROFILE != smoke sem AUTH_TOKEN');
+  const checkContractsBlock = makefile.match(/^check-contracts:[\s\S]*?(?=^\S|\Z)/m)?.[0] ?? '';
+  assert.match(checkContractsBlock, /npm run test:load:budgets/, 'Makefile check-contracts deve executar npm run test:load:budgets');
 
   // Teste negativo: relaxar p95_ms acima do blueprint deve falhar fechado.
   const relaxedConnector = structuredClone(budgets);
@@ -106,6 +131,23 @@ test('scripts/load/slo-budgets.json mantém paridade estrita com docs/architectu
   const relaxedService = structuredClone(budgets);
   relaxedService.services['arkhe-ask'].p99_ms = blueprints.connectors.mcp.sla.p99_ms + 50;
   assert.ok(validateSloBudgetsParity(relaxedService, blueprints).some((e) => e.includes('services.arkhe-ask.p99_ms')));
+
+  // Teste negativo: remover arkhe-custody ou arkhe_serving_gateway deve falhar fechado.
+  for (const criticalService of ['arkhe-custody', 'arkhe_serving_gateway']) {
+    const missingSvc = structuredClone(budgets);
+    delete missingSvc.services[criticalService];
+    assert.ok(
+      validateSloBudgetsParity(missingSvc, blueprints).some((e) => e.includes(criticalService)),
+      `deveria falhar quando '${criticalService}' for removido`,
+    );
+  }
+
+  // Teste negativo: serviço apenas com rotas de health deve falhar fechado.
+  const healthOnlyRuntime = structuredClone(budgets);
+  healthOnlyRuntime.services['arkhe-runtime'].routes = healthOnlyRuntime.services['arkhe-runtime'].routes.filter(isHealthProbeRoute);
+  assert.ok(
+    validateSloBudgetsParity(healthOnlyRuntime, blueprints).some((e) => e.includes('services.arkhe-runtime.routes') && e.includes('não-health')),
+  );
 
   // Teste negativo: desabilitar ou omitir fail_on_missing_auth em load/stress deve falhar fechado.
   const silentLoad = structuredClone(budgets);
@@ -160,6 +202,20 @@ test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e
     );
   }
 
+  // arkhe-runtime também exige AUTH_TOKEN em load por conter rota funcional work_simple (requires_auth: true).
+  assert.throws(
+    () => loadK6SloScript({ TARGET_SERVICE: 'arkhe-runtime', PROFILE: 'load' }),
+    /AUTH_TOKEN|fail_on_missing_auth/i,
+    'perfil load deve falhar fechado quando arkhe-runtime possui rota work_simple sem AUTH_TOKEN',
+  );
+
+  // REQUIRE_AUTH_ROUTES=1 exige AUTH_TOKEN mesmo no perfil smoke.
+  assert.throws(
+    () => loadK6SloScript({ TARGET_SERVICE: 'arkhe-ask', PROFILE: 'smoke', REQUIRE_AUTH_ROUTES: '1' }),
+    /AUTH_TOKEN|fail_on_missing_auth/i,
+    'smoke com REQUIRE_AUTH_ROUTES=1 deve falhar fechado sem AUTH_TOKEN',
+  );
+
   // Perfil smoke continua permitindo pular rotas requires_auth sem AUTH_TOKEN.
   const smokeRun = loadK6SloScript({ TARGET_SERVICE: 'arkhe-ask', PROFILE: 'smoke' });
   smokeRun.runSloIteration();
@@ -182,22 +238,28 @@ test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e
   assert.equal(loadAuthRun.requests[2].params.headers.Authorization, 'Bearer token-teste-slo');
 
   // Serviços sem rotas requires_auth continuam operando no perfil load sem AUTH_TOKEN.
-  const runtimeRun = loadK6SloScript({ TARGET_SERVICE: 'arkhe-runtime', PROFILE: 'load' });
-  runtimeRun.runSloIteration();
+  const swapGatewayRun = loadK6SloScript({ TARGET_SERVICE: 'solana-swap-gateway', PROFILE: 'load' });
+  swapGatewayRun.runSloIteration();
   assert.deepEqual(
-    runtimeRun.requests.map((req) => req.params.tags.route),
-    ['health', 'v1_health'],
+    swapGatewayRun.requests.map((req) => req.params.tags.route),
+    ['health', 'public_keys', 'policy'],
   );
 });
 
 test('Makefile acopla observability.test.mjs no alvo check-contracts', () => {
   const makefileText = readFileSync(new URL('../../../Makefile', import.meta.url), 'utf8');
+  const packageJson = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
   const match = makefileText.match(/^check-contracts:\s*\n((?:\t[^\n]*\n?)+)/m);
   assert.ok(match, 'Alvo `check-contracts:` não encontrado no Makefile.');
   assert.match(
     match[1],
+    /npm run test:load:budgets/,
+    'Alvo `check-contracts` no Makefile deve invocar `npm run test:load:budgets`.',
+  );
+  assert.match(
+    String(packageJson.scripts?.['test:load:budgets'] ?? ''),
     /node --test apps\/arkhe-intra\/tests\/observability\.test\.mjs/,
-    'Alvo `check-contracts` no Makefile deve invocar `node --test apps/arkhe-intra/tests/observability.test.mjs`.',
+    'Script `test:load:budgets` no package.json deve invocar `node --test apps/arkhe-intra/tests/observability.test.mjs`.',
   );
 });
 
