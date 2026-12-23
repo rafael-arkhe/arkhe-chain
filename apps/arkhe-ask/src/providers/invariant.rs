@@ -20,13 +20,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Transporte HTTP/HTTPS baseado em `reqwest::blocking` executado em thread dedicada
-/// para operar com segurança dentro de runtimes assíncronos Tokio.
+/// Transporte HTTP/HTTPS baseado em `reqwest::Client` com pool de conexões
+/// inicializado na construção e política fail-closed de egress (`SafeEgressResolver` +
+/// `Policy::none()`).
 pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
     bearer_token: Option<String>,
     allow_loopback: bool,
+    #[allow(dead_code)]
+    client: reqwest::Client,
 }
 
 impl ReqwestCrossEncoderTransport {
@@ -44,28 +47,39 @@ impl ReqwestCrossEncoderTransport {
     }
 
     /// Constrói transporte HTTP do cross-encoder com política explícita de egress
-    /// (`SafeEgressResolver` + `Policy::none()`).
+    /// (`SafeEgressResolver` + `Policy::none()`) e cliente HTTP pooled inicializado uma única vez.
     pub fn new_with_policy(
         endpoint: impl Into<String>,
         timeout: Duration,
         bearer_token: Option<String>,
         allow_loopback: bool,
     ) -> Result<Self, String> {
+        if timeout.is_zero() {
+            return Err("timeout do cross-encoder HTTP deve ser maior que zero".into());
+        }
         let endpoint = endpoint.into().trim().to_string();
-        crate::validate_outbound_url(&endpoint, allow_loopback)
+        let validated = crate::validate_outbound_url(&endpoint, allow_loopback)
             .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        let client = crate::build_egress_client(timeout, allow_loopback, None)
+            .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
         Ok(Self {
-            endpoint,
+            endpoint: validated.to_string(),
             timeout,
             bearer_token,
             allow_loopback,
+            client,
         })
     }
 
-    /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste).
-    pub fn with_allow_loopback(mut self, allow_loopback: bool) -> Self {
-        self.allow_loopback = allow_loopback;
-        self
+    /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste),
+    /// reconstruindo o cliente HTTP pooled com a nova política de egress.
+    pub fn with_allow_loopback(self, allow_loopback: bool) -> Result<Self, String> {
+        Self::new_with_policy(
+            self.endpoint,
+            self.timeout,
+            self.bearer_token,
+            allow_loopback,
+        )
     }
 }
 
@@ -266,7 +280,7 @@ fn build_chunk_evidence(
 }
 
 struct TenantSnapshot {
-    retriever: HybridRetriever,
+    retriever: Arc<HybridRetriever>,
     leaf_count: usize,
     mmr: Mmr,
     content_digests: Vec<Digest32>,
@@ -327,7 +341,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             snapshots.insert(
                 tenant,
                 TenantSnapshot {
-                    retriever: HybridRetriever::new(index, rrf_constant, candidates)?,
+                    retriever: Arc::new(HybridRetriever::new(index, rrf_constant, candidates)?),
                     leaf_count,
                     mmr,
                     content_digests,
