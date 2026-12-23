@@ -25,6 +25,7 @@ from arkhe_runtime.episodic_memory import (
     keccak256,
     keccak256_hex,
 )
+from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.inference_envelope import (
     REASON_REJECTED_INDETERMINATE_HEX,
     REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
@@ -1054,8 +1055,7 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    body = fetch_bounded_json(req, timeout_secs=timeout_secs)
     if "error" in body and body["error"] is not None:
         raise RuntimeError(f"erro JSON-RPC em {method}: {body['error']}")
     return body.get("result")

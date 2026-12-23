@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 RECEIVER_DIR = Path(__file__).resolve().parents[1]
@@ -220,6 +224,56 @@ class ReceiptReceiverTests(unittest.TestCase):
         self.assertEqual(self.alerts[0]["category"], "receipt_hash_conflict")
         self.assertEqual(self.alerts[0]["event_id"], "evt-dup")
 
+        # Hardened dead-letter webhook validation: reject metadata/link-local, non-https external, and credentials
+        for bad_webhook in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://alerts.external.example/webhook",
+            "https://user:pass@alerts.external.example/webhook",
+        ]:
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_webhook}"):
+                receiver.load_vault_config(
+                    db_path=self.db_path,
+                    vault_file=self.vault_file,
+                    dead_letter_webhook_url=bad_webhook,
+                )
+
+        # Verify 3xx webhook redirect is blocked (never followed)
+        redirect_hits = []
+
+        class _RedirectWebhookHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                redirect_hits.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        webhook_srv = HTTPServer(("127.0.0.1", 0), _RedirectWebhookHandler)
+        webhook_port = webhook_srv.server_address[1]
+        webhook_thread = threading.Thread(target=webhook_srv.serve_forever, daemon=True)
+        webhook_thread.start()
+        try:
+            cfg_wh = receiver.load_vault_config(
+                db_path=self.db_path,
+                vault_file=self.vault_file,
+                dead_letter_webhook_url=f"http://127.0.0.1:{webhook_port}/alert",
+            )
+            wh_app = receiver.ReceiptReceiverApp(cfg_wh, logger=self.logger)
+            wh_app.emit_dead_letter_alert("receipt_hash_conflict", event_id="evt-dup")
+            self.assertEqual(redirect_hits, ["/alert"])
+            self.assertTrue(
+                any("dead_letter_webhook_delivery_failed" in m for m in self.log_handler.messages),
+                "Expected 302 redirect on dead-letter webhook to be blocked and logged",
+            )
+        finally:
+            webhook_srv.shutdown()
+            webhook_srv.server_close()
+            webhook_thread.join(timeout=5)
+
     def test_enforces_oauth_auth_and_scope(self) -> None:
         # Missing bearer -> 401
         payload = json.dumps({"schema": 1, "events": [self._sample_event("evt-unauth")]}).encode(
@@ -252,6 +306,87 @@ class ReceiptReceiverTests(unittest.TestCase):
             },
         )
         self.assertEqual(st_forbid, 403)
+
+        # Malformed Content-Length: abc -> 400 (not 500 / dropped connection)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            raw_req = (
+                "POST /v1/receipts HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                "Content-Length: abc\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(raw_req)
+            raw_resp = b""
+            while chunk := sock.recv(4096):
+                raw_resp += chunk
+        status_line = raw_resp.split(b"\r\n", 1)[0].decode("ascii")
+        self.assertIn(" 400 ", status_line)
+        self.assertIn(b"invalid_content_length", raw_resp)
+
+        # Helper to craft signed JWTs with arbitrary headers/claims using the real signing secret
+        def _forge_jwt(header: dict, claims: dict) -> str:
+            signing_input = (
+                receiver._b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+                + "."
+                + receiver._b64url_encode(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+            )
+            sig = hmac.new(
+                self.app.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256
+            ).digest()
+            return f"{signing_input}.{receiver._b64url_encode(sig)}"
+
+        now = int(time.time())
+        base_claims = {
+            "iss": self.app.config.issuer,
+            "aud": self.app.config.audience,
+            "sub": "sf-outbox-prod",
+            "scope": "receipts:write",
+            "iat": now,
+            "exp": now + 300,
+        }
+
+        # JWT with alg: none (even if HMAC-signed with the server secret) -> 401
+        alg_none_tok = _forge_jwt({"alg": "none", "typ": "JWT"}, base_claims)
+        st_alg_none, body_alg_none = _http_request(
+            f"{self.base_url}/v1/receipts",
+            method="POST",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {alg_none_tok}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(st_alg_none, 401)
+        self.assertIn("invalid_header", body_alg_none)
+
+        # JWT with unexpected typ -> 401
+        bad_typ_tok = _forge_jwt({"alg": "HS256", "typ": "at+jwt"}, base_claims)
+        st_bad_typ, body_bad_typ = _http_request(
+            f"{self.base_url}/v1/receipts",
+            method="POST",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {bad_typ_tok}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(st_bad_typ, 401)
+        self.assertIn("invalid_header", body_bad_typ)
+
+        # JWT with future nbf -> 401
+        future_nbf_claims = dict(base_claims, nbf=now + 600)
+        future_nbf_tok = _forge_jwt({"alg": "HS256", "typ": "JWT"}, future_nbf_claims)
+        st_nbf, body_nbf = _http_request(
+            f"{self.base_url}/v1/receipts",
+            method="POST",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {future_nbf_tok}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(st_nbf, 401)
+        self.assertIn("token_not_yet_valid", body_nbf)
 
     def test_health_and_readiness_endpoints(self) -> None:
         st_h, _ = _http_request(f"{self.base_url}/healthz")

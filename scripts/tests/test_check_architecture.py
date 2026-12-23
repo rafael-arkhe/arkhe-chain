@@ -16,7 +16,9 @@ from check_architecture import (  # noqa: E402
     SLO_BUDGETS_REL_PATH,
     check_adr_catalog,
     check_connector_blueprints,
+    check_rust_members_against_registry,
     check_slo_budgets_parity,
+    derive_rust_members,
     discover_adr_files,
     discover_crates,
     parse_adr_catalog,
@@ -149,14 +151,21 @@ class AdrCatalogCheckTests(unittest.TestCase):
 
 class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
     def test_fuzz_workspace_member_registered_in_architecture_json(self):
-        """Workspace member `fuzz` must be registered in architecture.json and discovered by check_architecture."""
+        """Workspace member `fuzz` must be derived from architecture-registry.toml without duplicating `rust_members` in config/architecture.json."""
         cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         workspace_members = cargo["workspace"]["members"]
         architecture = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
 
+        self.assertNotIn(
+            "rust_members",
+            architecture,
+            msg="config/architecture.json não deve duplicar `rust_members`; a fonte canônica única é architecture-registry.toml",
+        )
+        derived_members = derive_rust_members(ROOT)
         self.assertIn("fuzz", workspace_members)
-        self.assertIn("fuzz", architecture["rust_members"])
-        self.assertEqual(workspace_members, architecture["rust_members"])
+        self.assertIn("fuzz", derived_members)
+        self.assertEqual(workspace_members, derived_members)
+        self.assertEqual(check_rust_members_against_registry(ROOT), [])
 
         component_paths = {component["path"] for component in architecture["components"]}
         self.assertIn("fuzz", component_paths)
@@ -177,6 +186,70 @@ class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
         self.assertIn("PASS unified architecture", proc.stdout)
+
+    def test_rust_members_registry_contract_fails_closed_on_duplication_or_drift(self):
+        """Deve falhar fechado se `config/architecture.json` duplicar `rust_members` ou se `Cargo.toml` divergir de `architecture-registry.toml`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir(parents=True)
+            (root / "config/architecture.json").write_text(
+                json.dumps({"version": 1, "rust_members": ["kernel/arkhe-core"]}),
+                encoding="utf-8",
+            )
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["kernel/arkhe-core", "contracts/cosmwasm/receipt-anchor"]\n',
+                encoding="utf-8",
+            )
+            (root / "architecture-registry.toml").write_text(
+                '[workspaces."rafael-arkhe/arkhe-chain"]\n'
+                'root = "."\n'
+                '[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]\n'
+                'path = "contracts/cosmwasm"\n'
+                'reason = "Workspace CosmWasm isolado"\n\n'
+                "[reserved_crates.arkhe-core]\n"
+                'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_path = "kernel/arkhe-core"\n\n'
+                "[reserved_crates.arkhe-kernel]\n"
+                'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_path = "kernel/arkhe-kernel"\n\n'
+                "[domain_crates.xclock-heartbeat-supervisor]\n"
+                'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"\n',
+                encoding="utf-8",
+            )
+
+            errors = check_rust_members_against_registry(root)
+            self.assertTrue(
+                any("rust_members" in err and "config/architecture.json" in err for err in errors),
+                msg=f"expected duplicate rust_members error, got: {errors}",
+            )
+            self.assertTrue(
+                any("contracts/cosmwasm/receipt-anchor" in err for err in errors),
+                msg=f"expected exempted workspace overlap error, got: {errors}",
+            )
+            self.assertTrue(
+                any("kernel/arkhe-kernel" in err for err in errors),
+                msg=f"expected missing canonical crate error, got: {errors}",
+            )
+            self.assertFalse(
+                any("xclock-heartbeat-supervisor" in err for err in errors),
+                msg=f"exempted crate should not be required in root workspace, got: {errors}",
+            )
+
+            # Caso válido: sem rust_members em config/architecture.json e Cargo.toml alinhado ao registro.
+            (root / "config/architecture.json").write_text(
+                json.dumps({"version": 1}),
+                encoding="utf-8",
+            )
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["kernel/arkhe-core", "kernel/arkhe-kernel"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(check_rust_members_against_registry(root), [])
+            self.assertEqual(
+                derive_rust_members(root),
+                ["kernel/arkhe-core", "kernel/arkhe-kernel"],
+            )
 
 
 class SloBudgetsParityTests(unittest.TestCase):
@@ -399,6 +472,12 @@ def test_fuzz_workspace_member_registered_in_architecture_json():
     WorkspaceArchitectureRegistrationTests(
         "test_fuzz_workspace_member_registered_in_architecture_json"
     ).test_fuzz_workspace_member_registered_in_architecture_json()
+
+
+def test_rust_members_registry_contract_fails_closed_on_duplication_or_drift():
+    WorkspaceArchitectureRegistrationTests(
+        "test_rust_members_registry_contract_fails_closed_on_duplication_or_drift"
+    ).test_rust_members_registry_contract_fails_closed_on_duplication_or_drift()
 
 
 def test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes():

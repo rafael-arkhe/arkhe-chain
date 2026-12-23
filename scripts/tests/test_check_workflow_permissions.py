@@ -8,8 +8,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -225,7 +223,7 @@ jobs:
         missing: list[str] = []
 
         for wf_path in workflow_files:
-            doc = yaml.safe_load(wf_path.read_text(encoding="utf-8")) or {}
+            doc = cwp.load_yaml_document(wf_path.read_text(encoding="utf-8")) or {}
             jobs = doc.get("jobs") or {}
             if not isinstance(jobs, dict):
                 continue

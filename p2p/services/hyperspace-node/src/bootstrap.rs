@@ -21,6 +21,9 @@ use thiserror::Error;
 /// Nome padrão da variável de ambiente para o caminho do manifesto JSON de bootstrap P2P.
 pub const BOOTSTRAP_CONFIG_PATH_ENV: &str = "HYPERSPACE_BOOTSTRAP_CONFIG_PATH";
 
+/// Nome padrão da variável de ambiente para o caminho do manifesto JSON do comitê Mysticeti.
+pub const COMMITTEE_PATH_ENV: &str = "HYPERSPACE_COMMITTEE_PATH";
+
 /// Erros tipados da carga e validação fail-closed do manifesto de bootstrap P2P.
 #[derive(Debug, Error)]
 pub enum BootstrapConfigError {
@@ -46,6 +49,8 @@ pub enum BootstrapConfigError {
     InvalidPeerEndpoint { field: String, detail: String },
     #[error("política de confiança de gateway inválida: {0}")]
     InvalidGatewayPolicy(String),
+    #[error("comitê inválido no campo '{field}': {detail}")]
+    InvalidCommittee { field: String, detail: String },
     #[error("validador inválido em '{field}': {detail}")]
     InvalidValidator { field: String, detail: String },
 }
@@ -338,6 +343,55 @@ impl HyperspaceBootstrapConfig {
     }
 }
 
+/// Manifesto validado do comitê Mysticeti (`node_id -> MlDsa65PublicKey`) carregado
+/// a partir de um arquivo JSON apontado por [`COMMITTEE_PATH_ENV`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeManifest {
+    pub validators: BTreeMap<String, MlDsa65PublicKey>,
+}
+
+impl CommitteeManifest {
+    /// Lê e valida um manifesto JSON de comitê Mysticeti a partir de `path` (comportamento fail-closed).
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, BootstrapConfigError> {
+        let path_ref = path.as_ref();
+        let content = fs::read_to_string(path_ref).map_err(|source| BootstrapConfigError::Io {
+            path: path_ref.to_path_buf(),
+            source,
+        })?;
+        Self::from_json_str(&content)
+    }
+
+    /// Faz o parsing e a validação estrita de um mapa JSON `node_id -> mldsa65_pubkey_hex`.
+    pub fn from_json_str(raw: &str) -> Result<Self, BootstrapConfigError> {
+        let raw_map: BTreeMap<String, String> = serde_json::from_str(raw)?;
+        if raw_map.is_empty() {
+            return Err(BootstrapConfigError::InvalidCommittee {
+                field: "committee".to_string(),
+                detail: "comitê não pode ser vazio".to_string(),
+            });
+        }
+
+        let mut validators = BTreeMap::new();
+        for (node_id, pubkey_hex) in raw_map {
+            if node_id.trim().is_empty() {
+                return Err(BootstrapConfigError::InvalidCommittee {
+                    field: "committee".to_string(),
+                    detail: "node_id não pode ser vazio".to_string(),
+                });
+            }
+            let pubkey = decode_mldsa65_pubkey_hex(&format!("committee.{node_id}"), &pubkey_hex)?;
+            validators.insert(node_id, pubkey);
+        }
+
+        Ok(Self { validators })
+    }
+
+    /// Consome o manifesto e retorna o mapa `node_id -> MlDsa65PublicKey` validado.
+    pub fn into_validators(self) -> BTreeMap<String, MlDsa65PublicKey> {
+        self.validators
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,6 +501,71 @@ mod tests {
 
         let missing =
             HyperspaceBootstrapConfig::from_file("/tmp/nao-existe-hyperspace-bootstrap.json");
+        assert!(matches!(missing, Err(BootstrapConfigError::Io { .. })));
+    }
+
+    #[test]
+    fn test_committee_manifest_parses_valid_map() {
+        let val_1 = MlDsa65KeyPair::generate();
+        let val_2 = MlDsa65KeyPair::generate();
+
+        let json = serde_json::json!({
+            "val-1": hex::encode(&val_1.public.key_bytes),
+            "val-2": hex::encode(&val_2.public.key_bytes)
+        });
+
+        let manifest = CommitteeManifest::from_json_str(&json.to_string())
+            .expect("manifesto de comitê válido deve ser carregado");
+        assert_eq!(manifest.validators.len(), 2);
+        assert_eq!(manifest.validators.get("val-1"), Some(&val_1.public));
+        assert_eq!(manifest.validators.get("val-2"), Some(&val_2.public));
+
+        let validators = manifest.into_validators();
+        assert_eq!(validators.get("val-1"), Some(&val_1.public));
+        assert_eq!(validators.get("val-2"), Some(&val_2.public));
+    }
+
+    #[test]
+    fn test_committee_manifest_rejects_empty_malformed_and_invalid_keys_fail_closed() {
+        assert!(matches!(
+            CommitteeManifest::from_json_str("{json-invalido"),
+            Err(BootstrapConfigError::InvalidJson(_))
+        ));
+
+        assert!(matches!(
+            CommitteeManifest::from_json_str("[]"),
+            Err(BootstrapConfigError::InvalidJson(_))
+        ));
+
+        assert!(matches!(
+            CommitteeManifest::from_json_str("{}"),
+            Err(BootstrapConfigError::InvalidCommittee { .. })
+        ));
+
+        let val_1 = MlDsa65KeyPair::generate();
+        let empty_node_id = serde_json::json!({
+            "   ": hex::encode(&val_1.public.key_bytes)
+        });
+        assert!(matches!(
+            CommitteeManifest::from_json_str(&empty_node_id.to_string()),
+            Err(BootstrapConfigError::InvalidCommittee { .. })
+        ));
+
+        assert!(matches!(
+            CommitteeManifest::from_json_str(r#"{"val-1": "zzzz"}"#),
+            Err(BootstrapConfigError::InvalidHex { .. })
+        ));
+
+        assert!(matches!(
+            CommitteeManifest::from_json_str(r#"{"val-1": "0011"}"#),
+            Err(BootstrapConfigError::InvalidKeyLength {
+                expected: MLDSA65_PUBLIC_KEY_LEN,
+                actual: 2,
+                ..
+            })
+        ));
+
+        let missing = CommitteeManifest::from_file("/tmp/nao-existe-hyperspace-committee.json");
         assert!(matches!(missing, Err(BootstrapConfigError::Io { .. })));
     }
 

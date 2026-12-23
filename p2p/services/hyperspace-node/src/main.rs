@@ -1,6 +1,8 @@
 use arkhe_p2p_guard::AfirReplayPolicy;
 use ed25519_dalek::SigningKey;
-use hyperspace_node_service::bootstrap::{HyperspaceBootstrapConfig, BOOTSTRAP_CONFIG_PATH_ENV};
+use hyperspace_node_service::bootstrap::{
+    CommitteeManifest, HyperspaceBootstrapConfig, BOOTSTRAP_CONFIG_PATH_ENV, COMMITTEE_PATH_ENV,
+};
 use hyperspace_node_service::consensus::{MysticetiConsensusEngine, SqliteConsensusStateStore};
 use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthMonitor};
 use hyperspace_node_service::keystore::{
@@ -61,6 +63,42 @@ async fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let committee_path: Option<PathBuf> = std::env::var(COMMITTEE_PATH_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let committee_validators = if let Some(ref path) = committee_path {
+        match CommitteeManifest::from_file(path) {
+            Ok(manifest) => {
+                let validators = manifest.into_validators();
+                tracing::info!(
+                    service = "hyperspace-node",
+                    committee_path = %path.display(),
+                    validators = validators.len(),
+                    "Manifesto de comitê Mysticeti carregado com sucesso"
+                );
+                Some(validators)
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "hyperspace-node",
+                    committee_path = %path.display(),
+                    error = %err,
+                    "Falha fail-closed ao carregar manifesto de comitê Mysticeti"
+                );
+                eprintln!(
+                    "Falha ao carregar manifesto de comitê Mysticeti '{}': {err}",
+                    path.display()
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let bootstrap_config: Option<(PathBuf, HyperspaceBootstrapConfig)> =
         if let Some(config_path) = bootstrap_config_path {
@@ -88,6 +126,28 @@ async fn main() {
         .as_ref()
         .filter(|(_, cfg)| !cfg.validators.is_empty())
         .map(|(_, cfg)| cfg.validators.clone());
+
+    let explicit_validators = match (committee_validators, bootstrap_validators) {
+        (Some(committee), Some(bootstrap)) => {
+            if committee != bootstrap {
+                tracing::error!(
+                    service = "hyperspace-node",
+                    committee_validators = committee.len(),
+                    bootstrap_validators = bootstrap.len(),
+                    "Conflito fail-closed: HYPERSPACE_COMMITTEE_PATH e validators de HYPERSPACE_BOOTSTRAP_CONFIG_PATH divergem"
+                );
+                eprintln!(
+                    "Conflito fail-closed: HYPERSPACE_COMMITTEE_PATH e o campo validators de HYPERSPACE_BOOTSTRAP_CONFIG_PATH divergem"
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+            Some(committee)
+        }
+        (Some(committee), None) => Some(committee),
+        (None, Some(bootstrap)) => Some(bootstrap),
+        (None, None) => None,
+    };
 
     let mut engine = if let Some(ref path) = state_path {
         let key_provider: Arc<dyn ValidatorKeyProvider> = if std::env::var(VALIDATOR_KEY_HEX_ENV)
@@ -128,7 +188,7 @@ async fn main() {
             path,
             key_provider,
             transport_key_provider,
-            bootstrap_validators,
+            explicit_validators,
         ) {
             Ok(engine) => engine,
             Err(err) => {
@@ -151,7 +211,7 @@ async fn main() {
             service = "hyperspace-node",
             "Iniciando serviço Arkhe Hyperspace Node em modo volátil explícito (--allow-volatile-state); defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL"
         );
-        if let Some(validators) = bootstrap_validators {
+        if let Some(validators) = explicit_validators {
             let store = match SqliteConsensusStateStore::in_memory() {
                 Ok(store) => Arc::new(store),
                 Err(err) => {
@@ -177,10 +237,10 @@ async fn main() {
                     tracing::error!(
                         service = "hyperspace-node",
                         error = %err,
-                        "Falha fail-closed ao inicializar motor de consenso volátil com validadores de bootstrap"
+                        "Falha fail-closed ao inicializar motor de consenso volátil com comitê explícito"
                     );
                     eprintln!(
-                        "Falha ao inicializar Hyperspace Node volátil com validadores de bootstrap: {err}"
+                        "Falha ao inicializar Hyperspace Node volátil com comitê explícito: {err}"
                     );
                     telemetry.shutdown().await;
                     std::process::exit(1);

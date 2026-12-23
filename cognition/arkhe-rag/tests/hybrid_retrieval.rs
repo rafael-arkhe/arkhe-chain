@@ -115,10 +115,7 @@ fn corpus() -> Vec<Document> {
         ("empty", ""),
     ]
     .into_iter()
-    .map(|(id, text)| Document {
-        id: id.into(),
-        text: text.into(),
-    })
+    .map(|(id, text)| Document::new(id, text))
     .collect()
 }
 
@@ -146,16 +143,7 @@ fn bm25_synthetic_recall_at_one_and_tokenization() {
 
 #[test]
 fn bm25_formula_parameters_and_stable_identity() {
-    let docs = vec![
-        Document {
-            id: "b".into(),
-            text: "x x".into(),
-        },
-        Document {
-            id: "a".into(),
-            text: "x".into(),
-        },
-    ];
+    let docs = vec![Document::new("b", "x x"), Document::new("a", "x")];
     let index = Bm25Index::new(docs.clone(), 1.2, 0.0).unwrap();
     for extreme in [f64::MAX, f64::MIN_POSITIVE, f64::from_bits(1)] {
         assert!(Bm25Index::new(docs.clone(), extreme, 0.75)
@@ -205,46 +193,46 @@ fn calibrated_reranker_beats_raw_rrf_on_adversarial_distractors() {
     // vários documentos, enquanto os documentos verdadeiramente relevantes contêm termos
     // discriminativos raros e bigramas exatos da consulta.
     let docs = vec![
-        Document {
-            id: "rel-pay".into(),
-            text: "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar operacional.".into(),
-        },
-        Document {
-            id: "dist-pay".into(),
-            text: "Política do sistema de dados e execução registra pagamentos pagamentos pagamentos internos sem contexto financeiro detalhado nem trilha de auditoria externa ou revisão operacional complementar.".into(),
-        },
-        Document {
-            id: "rel-pqc".into(),
-            text: "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204.".into(),
-        },
-        Document {
-            id: "dist-pqc".into(),
-            text: "Política do sistema de dados e execução descreve recibos recibos recibos genéricos de logs e filas distribuídas sem mencionar primitivas criptográficas padronizadas.".into(),
-        },
-        Document {
-            id: "rel-lgpd".into(),
-            text: "Exportação de dados pessoais sob LGPD exige consentimento explícito e revogável.".into(),
-        },
-        Document {
-            id: "dist-lgpd".into(),
-            text: "Política do sistema de dados e execução trata exportação exportação exportação de métricas operacionais internas de telemetria sem escopo regulatório.".into(),
-        },
-        Document {
-            id: "rel-mmr".into(),
-            text: "Inclusão de chunks verificáveis é ancorada em raiz MMR autenticada por checkpoint assinado.".into(),
-        },
-        Document {
-            id: "dist-mmr".into(),
-            text: "Política do sistema de dados e execução mantém chunks chunks chunks temporários em cache volátil de desenvolvimento local sem compromisso criptográfico.".into(),
-        },
-        Document {
-            id: "bg-1".into(),
-            text: "Política do sistema de dados e execução define janelas de manutenção semanal.".into(),
-        },
-        Document {
-            id: "bg-2".into(),
-            text: "Política do sistema de dados e execução padroniza formatos de telemetria.".into(),
-        },
+        Document::new(
+            "rel-pay",
+            "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar operacional.",
+        ),
+        Document::new(
+            "dist-pay",
+            "Política do sistema de dados e execução registra pagamentos pagamentos pagamentos internos sem contexto financeiro detalhado nem trilha de auditoria externa ou revisão operacional complementar.",
+        ),
+        Document::new(
+            "rel-pqc",
+            "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204.",
+        ),
+        Document::new(
+            "dist-pqc",
+            "Política do sistema de dados e execução descreve recibos recibos recibos genéricos de logs e filas distribuídas sem mencionar primitivas criptográficas padronizadas.",
+        ),
+        Document::new(
+            "rel-lgpd",
+            "Exportação de dados pessoais sob LGPD exige consentimento explícito e revogável.",
+        ),
+        Document::new(
+            "dist-lgpd",
+            "Política do sistema de dados e execução trata exportação exportação exportação de métricas operacionais internas de telemetria sem escopo regulatório.",
+        ),
+        Document::new(
+            "rel-mmr",
+            "Inclusão de chunks verificáveis é ancorada em raiz MMR autenticada por checkpoint assinado.",
+        ),
+        Document::new(
+            "dist-mmr",
+            "Política do sistema de dados e execução mantém chunks chunks chunks temporários em cache volátil de desenvolvimento local sem compromisso criptográfico.",
+        ),
+        Document::new(
+            "bg-1",
+            "Política do sistema de dados e execução define janelas de manutenção semanal.",
+        ),
+        Document::new(
+            "bg-2",
+            "Política do sistema de dados e execução padroniza formatos de telemetria.",
+        ),
     ];
 
     let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
@@ -523,6 +511,145 @@ fn onnx_reranker_scores_query_document_pairs() {
             }],
             &index
         ))
+        .is_err());
+}
+
+#[test]
+fn hybrid_retrieval_excludes_expired_tombstoned_and_redacts_pii_chunks() {
+    use arkhe_rag::{
+        ChunkRetentionMetadata, LgpdTombstoneStore, TenantChaffGuard, TenantIngestionPolicy,
+        TombstoneRegistry, REDACTED_CNPJ_PLACEHOLDER, REDACTED_CPF_PLACEHOLDER,
+        REDACTED_EMAIL_PLACEHOLDER, REDACTED_PHONE_PLACEHOLDER,
+    };
+
+    let now_ms = 1_760_000_000_000_u64;
+
+    let mut docs = vec![
+        Document::with_retention(
+            "doc-active",
+            "Relatorio financeiro auditoria aprovacao titular CPF 123.456.789-00 empresa CNPJ 12.345.678/0001-95 contato maria.silva@exemplo.com.br telefone (11) 98765-4321.",
+            ChunkRetentionMetadata::default()
+                .with_expires_at_ms(now_ms + 60_000)
+                .with_legal_basis("consentimento")
+                .with_subject_id("titular-ativo"),
+        ),
+        Document::with_retention(
+            "doc-expired",
+            "Relatorio financeiro auditoria historico expirado sujeito a descarte obrigatorio LGPD.",
+            ChunkRetentionMetadata::default()
+                .with_expires_at_ms(now_ms)
+                .with_legal_basis("execucao_contrato")
+                .with_subject_id("titular-expirado"),
+        ),
+        Document::with_retention(
+            "doc-tombstoned-id",
+            "Relatorio financeiro auditoria marcado com tombstone direto por identificador do documento.",
+            ChunkRetentionMetadata::default()
+                .with_expires_at_ms(now_ms + 120_000)
+                .with_legal_basis("consentimento")
+                .with_subject_id("titular-preservado"),
+        ),
+        Document::with_retention(
+            "doc-tombstoned-subject",
+            "Relatorio financeiro auditoria vinculado a titular que exerceu eliminacao LGPD art 18 VI.",
+            ChunkRetentionMetadata::default()
+                .with_legal_basis("consentimento")
+                .with_subject_id("titular-revogado"),
+        ),
+    ];
+
+    // 1. Admissão via TenantChaffGuard redige PII brasileira de forma determinística e emite recibo.
+    let policy = TenantIngestionPolicy::default();
+    let mut guard = TenantChaffGuard::new(policy.clone()).unwrap();
+    let report = guard
+        .admit_documents("tenant-lgpd", &mut docs)
+        .expect("lote LGPD deve ser admitido apos redacao");
+    assert_eq!(report.admitted_chunks, 4);
+    assert_eq!(report.pii_redaction.cpf_redacted, 1);
+    assert_eq!(report.pii_redaction.cnpj_redacted, 1);
+    assert_eq!(report.pii_redaction.email_redacted, 1);
+    assert_eq!(report.pii_redaction.phone_redacted, 1);
+    assert_eq!(report.pii_redaction.total_redacted(), 4);
+
+    let active_text = &docs[0].text;
+    assert!(!active_text.contains("123.456.789-00"));
+    assert!(!active_text.contains("12.345.678/0001-95"));
+    assert!(!active_text.contains("maria.silva@exemplo.com.br"));
+    assert!(!active_text.contains("(11) 98765-4321"));
+    assert!(active_text.contains(REDACTED_CPF_PLACEHOLDER));
+    assert!(active_text.contains(REDACTED_CNPJ_PLACEHOLDER));
+    assert!(active_text.contains(REDACTED_EMAIL_PLACEHOLDER));
+    assert!(active_text.contains(REDACTED_PHONE_PLACEHOLDER));
+
+    // 2. Indexação via Bm25Index::new_for_tenant também garante redação automática de PII.
+    let tenant_index = Bm25Index::new_for_tenant(
+        "tenant-lgpd-direct",
+        vec![Document::new(
+            "direct-1",
+            "Atendimento titular CPF 987.654.321-10 e-mail joao@empresa.com.br telefone +55 21 99876-5432.",
+        )],
+        1.2,
+        0.75,
+        &policy,
+    )
+    .expect("indexacao por tenant deve redigir PII");
+    let indexed_direct = tenant_index.document("direct-1").unwrap();
+    assert!(!indexed_direct.text.contains("987.654.321-10"));
+    assert!(!indexed_direct.text.contains("joao@empresa.com.br"));
+    assert!(!indexed_direct.text.contains("+55 21 99876-5432"));
+
+    // 3. Filtro fail-closed em HybridRetriever::retrieve_at exclui expirados e tombstones antes do RRF.
+    let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
+    let hybrid = HybridRetriever::new(index, 60, 10).unwrap();
+    let mut tombstones = TombstoneRegistry::new();
+    tombstones.tombstone_document("doc-tombstoned-id");
+    tombstones.tombstone_subject("titular-revogado");
+
+    let hits = hybrid
+        .retrieve_at(
+            "relatorio financeiro auditoria",
+            Ok(ids(&[
+                "doc-expired",
+                "doc-tombstoned-id",
+                "doc-tombstoned-subject",
+                "doc-active",
+            ])),
+            now_ms,
+            &tombstones,
+        )
+        .expect("retrieve_at deve filtrar expirados e tombstones sem falhar");
+
+    let hit_ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(
+        hit_ids,
+        vec!["doc-active"],
+        "chunks expirados ou com tombstone por doc_id/subject_id nunca devem ser retornados"
+    );
+
+    // Verifica que o chunk recuperado não expõe PII em texto claro.
+    let retrieved_doc = hybrid.lexical.document(&hits[0].id).unwrap();
+    assert!(!retrieved_doc.text.contains("123.456.789-00"));
+    assert!(!retrieved_doc.text.contains("maria.silva@exemplo.com.br"));
+
+    // 4. Fail-closed: ao avançar o relógio além do TTL, doc-active também é excluído.
+    let expired_hits = hybrid
+        .retrieve_at(
+            "relatorio financeiro auditoria",
+            Ok(ids(&["doc-active"])),
+            now_ms + 60_000,
+            &tombstones,
+        )
+        .expect("retrieve_at apos expiracao deve retornar lista vazia");
+    assert!(expired_hits.is_empty());
+
+    // 5. Fail-closed: ID desconhecido no ranker denso continua sendo rejeitado.
+    assert!(hybrid
+        .retrieve_at(
+            "relatorio financeiro auditoria",
+            Ok(ids(&["doc-desconhecido"])),
+            now_ms,
+            &tombstones,
+        )
         .is_err());
 }
 
@@ -878,12 +1005,12 @@ fn onnx_reranker_async_offloads_inference_without_blocking_tokio_executor() {
 
     let mut docs = corpus();
     for i in 0..24 {
-        docs.push(Document {
-            id: format!("bg-{i}"),
-            text: format!(
+        docs.push(Document::new(
+            format!("bg-{i}"),
+            format!(
                 "Registro operacional auxiliar numero {i} sobre telemetria e auditoria periodica."
             ),
-        });
+        ));
     }
     let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
     let reranker = build_canonical_cross_encoder_reranker().expect("carregar reranker ONNX");

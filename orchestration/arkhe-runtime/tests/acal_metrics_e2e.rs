@@ -21,9 +21,10 @@ use arkhe_kernel::{
 };
 use arkhe_observability::{
     ACAL_ABLATION_MODULE_ACTIVE_METRIC, ACAL_CALIBRATION_ERROR_METRIC,
-    ACAL_METACOGNITIVE_NOISE_METRIC, ACAL_MODULE_ATTR, ACAL_OTLP_METER_NAME,
-    ACAL_OTLP_REQUIRED_ATTRIBUTES, ACAL_REASON_ATTR, ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
-    ACAL_SERVICE_ATTR, ACAL_STATUS_ATTR, ACAL_TAU_DECISIONS_TOTAL_METRIC,
+    ACAL_METACOGNITIVE_NOISE_METRIC, ACAL_MODULE_ATTR, ACAL_OOD_DISTANCE_METRIC,
+    ACAL_OOD_HOLD_TOTAL_METRIC, ACAL_OTLP_METER_NAME, ACAL_OTLP_REQUIRED_ATTRIBUTES,
+    ACAL_REASON_ATTR, ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC, ACAL_SERVICE_ATTR, ACAL_STATUS_ATTR,
+    ACAL_TAU_DECISIONS_TOTAL_METRIC,
 };
 use arkhe_runtime::{
     acal_monitor::{
@@ -85,13 +86,14 @@ fn sample_telemetry() -> TelemetryInput {
     }
 }
 
-fn write_acal_worker(
+fn write_acal_worker_with_prediction_error(
     dir: &Path,
     module_name: &str,
     schema_version: &str,
     tau_status: &str,
     actual_focus_share_bps: u16,
     reported_focus_share_bps: u16,
+    prediction_error: f64,
 ) {
     let script = format!(
         r#"import json, sys
@@ -101,7 +103,7 @@ resp = {{
     "action": "MAINTAIN_STEADY_STATE",
     "saturation": 0.20,
     "goal": "VIABILITY",
-    "prediction_error": 0.04,
+    "prediction_error": {prediction_error},
     "horizon": 2,
     "acal_telemetry": {{
         "schema_version": "{schema_version}",
@@ -152,6 +154,25 @@ sys.stdout.write(json.dumps(resp))
     );
     std::fs::write(dir.join(format!("{module_name}.py")), script)
         .expect("deve gravar worker Python temporário de teste ACAL");
+}
+
+fn write_acal_worker(
+    dir: &Path,
+    module_name: &str,
+    schema_version: &str,
+    tau_status: &str,
+    actual_focus_share_bps: u16,
+    reported_focus_share_bps: u16,
+) {
+    write_acal_worker_with_prediction_error(
+        dir,
+        module_name,
+        schema_version,
+        tau_status,
+        actual_focus_share_bps,
+        reported_focus_share_bps,
+        0.04,
+    );
 }
 
 fn build_live_state(
@@ -1324,6 +1345,8 @@ async fn prometheus_live_config_scrapes_runtime_acal_metrics() {
         ACAL_ABLATION_MODULE_ACTIVE_METRIC,
         ACAL_CALIBRATION_ERROR_METRIC,
         ACAL_METACOGNITIVE_NOISE_METRIC,
+        ACAL_OOD_DISTANCE_METRIC,
+        ACAL_OOD_HOLD_TOTAL_METRIC,
         ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
     ] {
         assert!(
@@ -1361,10 +1384,24 @@ async fn prometheus_live_config_scrapes_runtime_acal_metrics() {
         7_500,
         7_500,
     );
+    write_acal_worker_with_prediction_error(
+        &temp_dir,
+        "acal_prom_ood_shift_worker",
+        "acal-ipc/v2",
+        "DERIVADO",
+        7_500,
+        7_100,
+        0.85,
+    );
 
     let intent_valid = sample_intent(b"acal-prom-contract-valid-1", 1_100);
     let intent_invalid = sample_intent(b"acal-prom-contract-invalid-2", 1_101);
-    let intents = vec![intent_valid.clone(), intent_invalid.clone()];
+    let intent_ood = sample_intent(b"acal-prom-contract-ood-3", 1_102);
+    let intents = vec![
+        intent_valid.clone(),
+        intent_invalid.clone(),
+        intent_ood.clone(),
+    ];
 
     let make_bridge = |module_name: &str| {
         PythonCognitionBridge::new(BridgeConfig {
@@ -1428,6 +1465,50 @@ async fn prometheus_live_config_scrapes_runtime_acal_metrics() {
         .expect("POST /v1/work inválido deve responder");
     assert_eq!(invalid_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+    // Verifica também que um shift OOD em POST /v1/work aciona rebaixamento fail-closed
+    // para HOLD no snapshot e exporta arkhe_acal_ood_distance + arkhe_acal_ood_hold_total.
+    let ood_monitor = Arc::new(AcalMonitorService::new());
+    let ood_app = build_router(build_live_state(
+        &intents,
+        make_bridge("acal_prom_ood_shift_worker"),
+        Arc::clone(&ood_monitor),
+    ));
+    let ood_resp = ood_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {TEST_BEARER_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "intent": intent_ood,
+                        "telemetry": sample_telemetry(),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /v1/work com shift OOD deve responder");
+    assert_ne!(ood_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let ood_snapshot = ood_monitor.snapshot();
+    assert_eq!(
+        ood_snapshot.last_tau_label.as_deref(),
+        Some("HOLD"),
+        "POST /v1/work sob desvio OOD deve rebaixar tau_status para HOLD em modo fail-closed"
+    );
+    assert_eq!(
+        ood_snapshot
+            .regime_shift
+            .as_ref()
+            .map(|shift| shift.state.as_str()),
+        Some("hold_ood"),
+        "snapshot ACAL deve registrar regime_shift.state = \"hold_ood\" após shift OOD em POST /v1/work"
+    );
+
     let metrics_payload = scrape_prometheus(&valid_app).await;
     for metric_name in &slo_metrics {
         let sample = prometheus_sample_value(
@@ -1440,6 +1521,28 @@ async fn prometheus_live_config_scrapes_runtime_acal_metrics() {
             "métrica `{metric_name}` referenciada em `arkhe_acal_slo_rules` não foi encontrada com service=\"{ACAL_SERVICE_LABEL}\" em GET /metrics:\n{metrics_payload}"
         );
     }
+    let ood_hold_total = prometheus_sample_value(
+        &metrics_payload,
+        ACAL_OOD_HOLD_TOTAL_METRIC,
+        &[(LABEL_SERVICE, ACAL_SERVICE_LABEL)],
+    )
+    .expect("arkhe_acal_ood_hold_total deve estar presente após transição OOD HOLD");
+    assert!(
+        ood_hold_total >= 1.0,
+        "arkhe_acal_ood_hold_total deve ser >= 1 após shift OOD via POST /v1/work, obtido {ood_hold_total}"
+    );
+    assert_eq!(
+        prometheus_sample_value(
+            &metrics_payload,
+            METRIC_ACAL_TAU_STATUS,
+            &[
+                (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                (LABEL_TAU_STATUS, "HOLD"),
+            ],
+        ),
+        Some(1.0),
+        "arkhe_acal_tau_status deve marcar HOLD=1 após shift OOD em POST /v1/work:\n{metrics_payload}"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

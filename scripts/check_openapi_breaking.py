@@ -24,6 +24,7 @@ BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 DEFAULT_OPENAPI_SPECS: tuple[str, ...] = (
     "apps/arkhe-ask/openapi.json",
     "apps/arkhe-custody/openapi.json",
+    "integrations/arkhe-python-runtime/openapi.json",
 )
 
 HTTP_METHODS: tuple[str, ...] = (
@@ -820,15 +821,21 @@ def check_openapi_breaking_against_ref(
             check=False,
         )
         if show_proc.returncode != 0:
-            hard_failure = True
-            all_diffs.append(
-                OpenApiBreakingDiff(
-                    code=CODE_INVALID_BASE_REF,
-                    spec=spec_rel,
-                    symbol=f"{base_ref}:{spec_rel}",
-                    detail=f"falha ao ler {base_ref}:{spec_rel}: {show_proc.stderr.strip()}",
+            # Novo contrato OpenAPI ainda ausente em `base_ref`: valida o JSON atual como baseline aditivo.
+            try:
+                _parse_openapi_json(head_file.read_text(encoding="utf-8"), spec_rel)
+            except (json.JSONDecodeError, ValueError) as exc:
+                hard_failure = True
+                all_diffs.append(
+                    OpenApiBreakingDiff(
+                        code=CODE_SPEC_INVALID,
+                        spec=spec_rel,
+                        symbol=spec_rel,
+                        detail=f"falha ao analisar OpenAPI JSON em `{spec_rel}`: {exc}",
+                    )
                 )
-            )
+                continue
+            specs_meta.append({"path": spec_rel, "sha256": _sha256_file(head_file)})
             continue
 
         try:
@@ -873,6 +880,9 @@ def check_openapi_breaking_against_ref(
     return rc, report
 
 
+DEFAULT_BASE_REF = "origin/main"
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -883,8 +893,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-breaking",
         metavar="BASE_REF",
+        nargs="?",
+        const="",
+        default=None,
         required=True,
-        help="Referência Git base (ex.: origin/main) usada como baseline via `git show`.",
+        help=(
+            "Ativa a verificação de quebra retroativa; aceita opcionalmente a referência Git base "
+            f"(ex.: origin/main) ou combina com --base-ref (padrão: {DEFAULT_BASE_REF})."
+        ),
+    )
+    parser.add_argument(
+        "--base-ref",
+        metavar="BASE_REF",
+        default=None,
+        help=(
+            f"Referência Git base (padrão: {DEFAULT_BASE_REF}) usada como baseline via `git show`."
+        ),
     )
     parser.add_argument(
         "--allow-breaking",
@@ -913,14 +937,28 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_cli_base_ref(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> str:
+    positional_ref = (args.check_breaking or "").strip()
+    flag_ref = (args.base_ref or "").strip() if args.base_ref is not None else ""
+    if positional_ref and flag_ref and positional_ref != flag_ref:
+        parser.error(
+            f"referências base conflitantes: --check-breaking={positional_ref!r} vs --base-ref={flag_ref!r}"
+        )
+    return flag_ref or positional_ref or DEFAULT_BASE_REF
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI para o gate pré-merge de compatibilidade OpenAPI 3.1."""
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    base_ref = _resolve_cli_base_ref(parser, args)
     specs = tuple(args.specs) if args.specs else DEFAULT_OPENAPI_SPECS
 
     rc, report = check_openapi_breaking_against_ref(
-        args.check_breaking,
+        base_ref,
         specs=specs,
         allow_breaking=args.allow_breaking,
         repo_root=args.repo_root,
@@ -929,7 +967,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if rc != 0:
         print(
-            f"FAIL: quebra retroativa OpenAPI 3.1 detectada contra {args.check_breaking} "
+            f"FAIL: quebra retroativa OpenAPI 3.1 detectada contra {base_ref} "
             f"(use --allow-breaking / label `{BREAKING_OVERRIDE_LABEL}` para dispensa explícita).",
             file=sys.stderr,
         )

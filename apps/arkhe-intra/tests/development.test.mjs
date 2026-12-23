@@ -7,7 +7,7 @@ import { join } from 'node:path';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-development-test-'));
 delete process.env.ARKHE_SANDBOX_IMAGE;
 const devMod = await import('../lib/development.mjs');
-const { catalog, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = devMod;
+const { catalog, deriveRustMembers, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = devMod;
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
 const { handle, origin } = await import('../lib/http.mjs');
 const { login } = await import('../lib/auth.mjs');
@@ -16,7 +16,8 @@ const owner = {id:'test-owner', role:'owner', publicKey:pair.publicKey.export({t
 const module = catalog().find(row => row.id === 'arkhe-agent');
 test('development boundaries: catalog, source isolation and strict proposals', async () => {
   const architecture = JSON.parse(readFileSync(new URL('../../../config/architecture.json', import.meta.url), 'utf8'));
-  assert.deepEqual(catalog().map(row => row.path), architecture.rust_members);
+  assert.equal(architecture.rust_members, undefined);
+  assert.deepEqual(catalog().map(row => row.path), deriveRustMembers());
   assert.equal(catalog().filter(row => row.boundary === 'reference').length,7);
   assert.deepEqual(catalog().filter(row => row.boundary === 'skeleton').map(row => row.path), architecture.skeleton_members);
   await assert.rejects(() => startRun(owner, {moduleId:'arkhe-barrier', objective:'nao evoluir o esqueleto'}), /esqueleto/);

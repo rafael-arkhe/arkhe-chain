@@ -1,4 +1,8 @@
 //! Deterministic, immutable lexical index. No stemming or language model.
+use crate::lgpd_retention::{
+    ChunkRetentionMetadata, LgpdTombstoneStore, PiiRedactionPolicy, PiiRedactionReceipt,
+    PiiSanitizer,
+};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -69,6 +73,12 @@ pub struct RetrievalSecurityContext {
     pub tenant_id: String,
     pub principal_roles: BTreeSet<String>,
     pub clearance_level: ClearanceLevel,
+    /// Relógio de referência em milissegundos (epoch Unix) para validação de TTL (`expires_at_ms`).
+    #[serde(default)]
+    pub now_ms: Option<u64>,
+    /// Conjunto determinístico de `chunk_id` revogados (tombstones) bloqueados em modo fail-closed.
+    #[serde(default)]
+    pub tombstones: BTreeSet<String>,
 }
 
 impl RetrievalSecurityContext {
@@ -82,9 +92,23 @@ impl RetrievalSecurityContext {
             tenant_id: tenant_id.into(),
             principal_roles: principal_roles.into_iter().map(Into::into).collect(),
             clearance_level,
+            now_ms: None,
+            tombstones: BTreeSet::new(),
         };
         ctx.validate()?;
         Ok(ctx)
+    }
+
+    /// Define o timestamp de referência (`now_ms`) para rejeitar chunks com `expires_at_ms <= now_ms`.
+    pub fn with_now_ms(mut self, now_ms: u64) -> Self {
+        self.now_ms = Some(now_ms);
+        self
+    }
+
+    /// Define o conjunto de `chunk_id` revogados (tombstones) rejeitados em modo fail-closed.
+    pub fn with_tombstones(mut self, tombstones: BTreeSet<String>) -> Self {
+        self.tombstones = tombstones;
+        self
     }
 
     /// Valida invariantes estruturais do contexto de segurança em modo fail-closed.
@@ -189,6 +213,23 @@ impl RetrievalSecurityContext {
                 }
             }
 
+            if self.tombstones.contains(&candidate.chunk_id) {
+                record_rejection(&candidate.chunk_id, ChunkRejectionReason::Tombstoned);
+                continue;
+            }
+
+            if let Some(expires_at_ms) = candidate.expires_at_ms {
+                let expired = match self.now_ms {
+                    Some(now_ms) => expires_at_ms <= now_ms,
+                    // Fail-closed: chunk com TTL explícito exige relógio `now_ms` no contexto.
+                    None => true,
+                };
+                if expired {
+                    record_rejection(&candidate.chunk_id, ChunkRejectionReason::ExpiredTtl);
+                    continue;
+                }
+            }
+
             authorized.push(AuthorizedChunk {
                 chunk_id: candidate.chunk_id.clone(),
                 score: candidate.score,
@@ -217,6 +258,10 @@ pub struct RetrievedChunkCandidate {
     pub clearance_level: Option<ClearanceLevel>,
     /// Papéis permitidos para leitura do chunk. Quando não vazio, exige interseção com `principal_roles`.
     pub allowed_roles: BTreeSet<String>,
+    /// Timestamp de expiração em milissegundos (epoch Unix). Quando `Some(ts)` com `ts <= now_ms`,
+    /// ou quando `now_ms` está ausente no contexto, o chunk é rejeitado em modo fail-closed.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// Chunk autorizado após filtragem row-level fail-closed por [`RetrievalSecurityContext`].
@@ -262,6 +307,8 @@ pub enum ChunkRejectionReason {
     InsufficientClearance,
     InsufficientRole,
     InvalidChunkMetadata,
+    ExpiredTtl,
+    Tombstoned,
 }
 
 /// Registro de auditoria emitido para cada chunk descartado pelo filtro de segurança.
@@ -348,12 +395,13 @@ impl fmt::Display for ChaffGuardError {
 
 impl std::error::Error for ChaffGuardError {}
 
-/// Relatório determinístico de admissão anti-chaff para auditoria.
+/// Relatório determinístico de admissão anti-chaff e redação de PII para auditoria.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChaffGuardReport {
     pub tenant: String,
     pub admitted_chunks: usize,
     pub unique_content_hashes: usize,
+    pub pii_redaction: PiiRedactionReceipt,
 }
 
 static RAG_CHAFF_REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -472,10 +520,11 @@ impl BatchAdmissionDelta {
     }
 }
 
-/// Guarda determinística de ingestão/recuperação anti-chaff e anti-duplicação por tenant.
+/// Guarda determinística de ingestão/recuperação anti-chaff, anti-duplicação e redação de PII por tenant.
 #[derive(Debug)]
 pub struct TenantChaffGuard {
     policy: TenantIngestionPolicy,
+    pii_policy: PiiRedactionPolicy,
     tenants: BTreeMap<String, TenantChaffWindow>,
 }
 
@@ -496,12 +545,23 @@ impl TenantChaffGuard {
         }
         Ok(Self {
             policy,
+            pii_policy: PiiRedactionPolicy::default(),
             tenants: BTreeMap::new(),
         })
     }
 
+    /// Configura explicitamente a política de redação de PII brasileira aplicada na admissão.
+    pub fn with_pii_policy(mut self, pii_policy: PiiRedactionPolicy) -> Self {
+        self.pii_policy = pii_policy;
+        self
+    }
+
     pub fn policy(&self) -> &TenantIngestionPolicy {
         &self.policy
+    }
+
+    pub fn pii_policy(&self) -> &PiiRedactionPolicy {
+        &self.pii_policy
     }
 
     /// Valida e admite um lote de chunks textuais para `tenant` em modo fail-closed (atômico).
@@ -610,16 +670,30 @@ impl TenantChaffGuard {
             tenant: trimmed_tenant.to_string(),
             admitted_chunks: batch.len(),
             unique_content_hashes: window.content_hashes.len(),
+            pii_redaction: PiiRedactionReceipt::default(),
         })
     }
 
-    /// Valida e admite um lote de [`Document`] para indexação por tenant.
+    /// Valida, redige PII brasileira de forma determinística e admite um lote de [`Document`]
+    /// para indexação por tenant em modo atômico (fail-closed).
     pub fn admit_documents(
         &mut self,
         tenant: &str,
-        documents: &[Document],
+        documents: &mut [Document],
     ) -> Result<ChaffGuardReport, ChaffGuardError> {
-        self.admit_texts(tenant, documents.iter().map(|d| d.text.as_str()))
+        let mut staged_texts = Vec::with_capacity(documents.len());
+        let mut total_receipt = PiiRedactionReceipt::default();
+        for doc in documents.iter() {
+            let (sanitized, receipt) = self.pii_policy.redact_text(&doc.text);
+            total_receipt.merge(&receipt);
+            staged_texts.push(sanitized);
+        }
+        let mut report = self.admit_texts(tenant, staged_texts.iter().map(String::as_str))?;
+        for (doc, sanitized) in documents.iter_mut().zip(staged_texts) {
+            doc.text = sanitized;
+        }
+        report.pii_redaction = total_receipt;
+        Ok(report)
     }
 }
 
@@ -759,10 +833,36 @@ impl PinnedRerankerModel {
     }
 }
 
+/// Documento indexável no snapshot lexical com metadados explícitos de retenção LGPD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     pub id: String,
     pub text: String,
+    pub retention: ChunkRetentionMetadata,
+}
+
+impl Document {
+    /// Constrói um documento com política de ciclo de vida padrão (sem expiração explícita).
+    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            retention: ChunkRetentionMetadata::default(),
+        }
+    }
+
+    /// Constrói um documento com metadados explícitos de retenção e base legal LGPD.
+    pub fn with_retention(
+        id: impl Into<String>,
+        text: impl Into<String>,
+        retention: ChunkRetentionMetadata,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            retention,
+        }
+    }
 }
 
 /// Equal-weight RRF, one contribution per ID per ranker, one-based ranks.
@@ -1708,6 +1808,49 @@ impl HybridRetriever {
             .collect();
         reciprocal_rank_fusion(Ok(lexical), dense, self.rank_constant, self.candidate_limit)
     }
+
+    /// Recupera candidatos em modo fail-closed excluindo chunks expirados (`now_ms >= expires_at_ms`)
+    /// ou marcados com tombstone por `doc_id`/`subject_id` (LGPD art. 18, VI) antes da fusão RRF
+    /// e do reranking.
+    pub fn retrieve_at(
+        &self,
+        query: &str,
+        dense: Result<Vec<String>, String>,
+        now_ms: u64,
+        tombstones: &dyn LgpdTombstoneStore,
+    ) -> Result<Vec<Hit>, String> {
+        let is_eligible = |doc: &Document| -> bool {
+            !doc.retention.is_expired_at(now_ms)
+                && !tombstones.is_tombstoned(&doc.id, doc.retention.subject_id.as_deref())
+        };
+        let filtered_dense = match dense {
+            Ok(ids) => {
+                if ids.iter().any(|id| self.lexical.document(id).is_none()) {
+                    return Err("dense result is outside invariant snapshot".into());
+                }
+                let kept = ids
+                    .into_iter()
+                    .filter(|id| self.lexical.document(id).is_some_and(is_eligible))
+                    .collect();
+                Ok(kept)
+            }
+            Err(err) => Err(err),
+        };
+        let lexical: Vec<String> = self
+            .lexical
+            .search(query, self.lexical.doc_count())
+            .into_iter()
+            .filter(|hit| self.lexical.document(&hit.id).is_some_and(is_eligible))
+            .take(self.candidate_limit)
+            .map(|hit| hit.id)
+            .collect();
+        reciprocal_rank_fusion(
+            Ok(lexical),
+            filtered_dense,
+            self.rank_constant,
+            self.candidate_limit,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1858,17 +2001,18 @@ impl Bm25Index {
         Ok(index)
     }
 
-    /// Constrói um índice BM25 validando previamente o lote contra chaff/duplicação por tenant.
+    /// Constrói um índice BM25 validando previamente o lote contra chaff/duplicação por tenant
+    /// e aplicando redação determinística de PII brasileira antes da indexação.
     pub fn new_for_tenant(
         tenant: &str,
-        documents: Vec<Document>,
+        mut documents: Vec<Document>,
         k1: f64,
         b: f64,
         policy: &TenantIngestionPolicy,
     ) -> Result<Self, String> {
         let mut guard = TenantChaffGuard::new(policy.clone()).map_err(|e| e.to_string())?;
         guard
-            .admit_documents(tenant, &documents)
+            .admit_documents(tenant, &mut documents)
             .map_err(|e| e.to_string())?;
         Self::new(documents, k1, b)
     }
