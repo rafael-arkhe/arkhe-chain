@@ -376,17 +376,34 @@ export function triggerGovBlobDownload(
   const doc = env.document;
   if (!UrlApi || !doc) return false;
 
+  const delayMs =
+    typeof options.revokeDelayMs === 'number' &&
+    Number.isFinite(options.revokeDelayMs) &&
+    options.revokeDelayMs >= 0
+      ? options.revokeDelayMs
+      : DEFAULT_GOV_BLOB_REVOKE_DELAY_MS;
+  const schedule =
+    typeof env.setTimeout === 'function'
+      ? (fn: () => void, ms: number) => env.setTimeout(fn, ms)
+      : (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms);
+
   const objectUrl = UrlApi.createObjectURL(blob);
+  const link = doc.createElement('a');
   try {
-    const link = doc.createElement('a');
     link.href = objectUrl;
     link.download = filename;
     link.style.display = 'none';
     doc.body?.appendChild(link);
     link.click();
-    link.remove?.();
     return true;
   } finally {
-    UrlApi.revokeObjectURL(objectUrl);
+    if (typeof link.remove === 'function') {
+      link.remove();
+    } else if (typeof doc.body?.removeChild === 'function') {
+      doc.body.removeChild(link);
+    }
+    schedule(() => {
+      UrlApi.revokeObjectURL(objectUrl);
+    }, delayMs);
   }
 }

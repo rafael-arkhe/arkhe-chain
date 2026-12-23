@@ -436,7 +436,7 @@ function resolveBlobDownloadArgs(contentOrBlob, mimeTypeOrFilename, filenameOrOp
 }
 
 export function triggerBlobDownload(contentOrBlob, mimeTypeOrFilename, filenameOrOptions, envOrOptions) {
-  const { blob: inputBlob, content, mimeType, filename, env } = resolveBlobDownloadArgs(
+  const { blob: inputBlob, content, mimeType, filename, env, revokeDelayMs } = resolveBlobDownloadArgs(
     contentOrBlob,
     mimeTypeOrFilename,
     filenameOrOptions,
@@ -447,18 +447,33 @@ export function triggerBlobDownload(contentOrBlob, mimeTypeOrFilename, filenameO
   const doc = env.document;
   if (!UrlApi || !doc || (!inputBlob && !BlobCtor)) return false;
 
+  const delayMs =
+    typeof revokeDelayMs === 'number' && Number.isFinite(revokeDelayMs) && revokeDelayMs >= 0
+      ? revokeDelayMs
+      : DEFAULT_BLOB_REVOKE_DELAY_MS;
+  const schedule =
+    typeof env.setTimeout === 'function'
+      ? (fn, ms) => env.setTimeout(fn, ms)
+      : (fn, ms) => globalThis.setTimeout(fn, ms);
+
   const blob = inputBlob ?? new BlobCtor([content], { type: mimeType });
   const objectUrl = UrlApi.createObjectURL(blob);
+  const link = doc.createElement('a');
   try {
-    const link = doc.createElement('a');
     link.href = objectUrl;
     link.download = filename;
     link.style.display = 'none';
     doc.body?.appendChild(link);
     link.click();
-    link.remove?.();
     return true;
   } finally {
-    UrlApi.revokeObjectURL(objectUrl);
+    if (typeof link.remove === 'function') {
+      link.remove();
+    } else if (typeof doc.body?.removeChild === 'function') {
+      doc.body.removeChild(link);
+    }
+    schedule(() => {
+      UrlApi.revokeObjectURL(objectUrl);
+    }, delayMs);
   }
 }

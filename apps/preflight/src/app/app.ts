@@ -902,14 +902,7 @@ export class App {
     const arrayBuffer = new ArrayBuffer(payload.bytes.byteLength);
     new Uint8Array(arrayBuffer).set(payload.bytes);
     const blob = new Blob([arrayBuffer], {type: payload.mimeType});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = payload.fileName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    this.reportExporter.downloadBlob(blob, payload.fileName);
     this.notifications.info(`Download iniciado: ${payload.fileName}`);
   }
 

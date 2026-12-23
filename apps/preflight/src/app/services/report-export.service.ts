@@ -385,18 +385,29 @@ export class ReportExportService {
   private triggerRawBlobDownload(
     blob: Blob,
     fileName: string,
-    _options: BlobDownloadOptions = {},
+    options: BlobDownloadOptions = {},
   ): void {
     if (typeof document === 'undefined' || typeof URL === 'undefined') {
       return;
     }
+    const delayMs =
+      typeof options.revokeDelayMs === 'number' &&
+      Number.isFinite(options.revokeDelayMs) &&
+      options.revokeDelayMs >= 0
+        ? options.revokeDelayMs
+        : DEFAULT_BLOB_REVOKE_DELAY_MS;
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
-    anchor.setAttribute('href', url);
-    anchor.setAttribute('download', fileName);
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
+    try {
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('download', fileName);
+      document.body.appendChild(anchor);
+      anchor.click();
+    } finally {
+      anchor.remove();
+      globalThis.setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, delayMs);
+    }
   }
 }

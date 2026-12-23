@@ -1014,6 +1014,16 @@ test('triggerGovBlobDownload revokes object URL asynchronously after revokeDelay
 
   t.mock.timers.tick(1);
   assert.deepEqual(revoked, ['blob:gov-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
+
+  for (const relPath of ['components/govtech-app.tsx', 'components/govtech-operations.tsx']) {
+    const src = readFileSync(resolve(root, relPath), 'utf8');
+    assert.match(src, /triggerGovBlobDownload\(/, `${relPath} deve usar triggerGovBlobDownload`);
+    assert.doesNotMatch(
+      src,
+      /URL\.revokeObjectURL\(/,
+      `${relPath} não deve conter URL.revokeObjectURL síncrono inline`,
+    );
+  }
 });
 
 

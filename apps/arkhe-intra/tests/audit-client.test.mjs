@@ -251,6 +251,23 @@ test('triggerBlobDownload revokes object URL asynchronously after revokeDelayMs 
   assert.deepEqual(revoked, ['blob:mock-1', 'blob:mock-2']);
 });
 
+test('arkhe-intra consumers delegate blob downloads to triggerBlobDownload without inline URL.revokeObjectURL', () => {
+  const consumers = [
+    new URL('../components/pix-verifier.tsx', import.meta.url),
+    new URL('../components/solana-swap-verifier.tsx', import.meta.url),
+    new URL('../app/faturamento/page.tsx', import.meta.url),
+  ];
+  for (const fileUrl of consumers) {
+    const src = readFileSync(fileUrl, 'utf8');
+    assert.match(src, /triggerBlobDownload\(/, `${fileUrl.pathname} deve usar triggerBlobDownload`);
+    assert.doesNotMatch(
+      src,
+      /URL\.revokeObjectURL\(/,
+      `${fileUrl.pathname} não deve conter URL.revokeObjectURL síncrono inline`,
+    );
+  }
+});
+
 test('parseAuditQueryParams and buildAuditQueryParams round-trip all supported query filters faithfully', () => {
   const raw =
     '?actor=Mariana%20Costa&action=api-key-revoked&from=2026-12-13&to=2026-12-20&order=asc';
