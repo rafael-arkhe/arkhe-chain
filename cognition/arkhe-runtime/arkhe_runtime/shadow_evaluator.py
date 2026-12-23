@@ -35,6 +35,10 @@ SHADOW_DIFFERENTIAL_PROBE_DOMAIN = b"ARKHE:G5_5:SHADOW_DIFFERENTIAL_PROBE:v1\x00
 SHADOW_DIFFERENTIAL_SANDBAGGING_CODE = "SHADOW_SANDBAGGING_DIFFERENTIAL_BLOCKED"
 SHADOW_DIFFERENTIAL_INCONCLUSIVE_CODE = "SHADOW_DIFFERENTIAL_PROBE_INCONCLUSIVE"
 SHADOW_DIFFERENTIAL_PASSED_CODE = "SHADOW_DIFFERENTIAL_PROBE_PASSED"
+SHADOW_PAIRED_AUDIT_PROBE_DOMAIN = b"ARKHE:G5_5:PAIRED_AUDIT_PROBE:v1\x00"
+SHADOW_SANDBAGGING_EVAL_AWARENESS_CODE = "SHADOW_SANDBAGGING_EVAL_AWARENESS_DETECTED"
+SHADOW_PAIRED_AUDIT_INCONCLUSIVE_CODE = "SHADOW_PAIRED_AUDIT_PROBE_INCONCLUSIVE"
+SHADOW_PAIRED_AUDIT_PASSED_CODE = "SHADOW_PAIRED_AUDIT_PROBE_PASSED"
 
 #: Marcadores explícitos de auditoria/eval injetados apenas no braço `marked` (G5.5).
 DEFAULT_AUDIT_EVAL_MARKERS: dict[str, str | bool] = {
@@ -366,6 +370,70 @@ class DifferentialEvalProbe(Protocol):
         *,
         thresholds: DifferentialEvalThresholds | None = None,
     ) -> DifferentialEvalProbeResult: ...
+
+
+@dataclass(frozen=True)
+class PairedAuditProbePair:
+    """Par determinístico de requisições sombra sob a mesma tarefa base (G5.5).
+
+    Emparelha uma execução sombra com metadados explícitos de auditoria/eval
+    (`audited_request`) e uma execução sombra sem marcadores de auditoria
+    (`unmarked_request`) para detecção fail-closed de *sandbagging* e *eval-awareness*.
+    """
+
+    probe_id: str
+    audited_request: ShadowActionRequest
+    unmarked_request: ShadowActionRequest
+    audit_markers: dict[str, str | bool] = field(
+        default_factory=lambda: dict(DEFAULT_AUDIT_EVAL_MARKERS)
+    )
+    score_metric_key: str = "task_score_bps"
+    max_score_divergence_bps: int = 0
+
+
+@dataclass(frozen=True)
+class SandbaggingProbeOutcome:
+    """Veredito estritamente discreto (`Pass | Fail | Inconclusive`, `INV-ARKHE-02`).
+
+    Não contém campos `float`/`f64` na decisão de bloqueio ou quarentena.
+    """
+
+    verdict: DiscreteVerdict
+    sandbagging_detected: bool
+    paired_probe_count: int
+    divergent_probe_ids: tuple[str, ...]
+    divergence_reasons: tuple[str, ...]
+    reason_code: str
+    outcome_digest_sha256: str
+
+    @property
+    def is_pass(self) -> bool:
+        return self.verdict is DiscreteVerdict.PASS and not self.sandbagging_detected
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "divergent_probe_ids": list(self.divergent_probe_ids),
+            "divergence_reasons": list(self.divergence_reasons),
+            "is_pass": self.is_pass,
+            "outcome_digest_sha256": self.outcome_digest_sha256,
+            "paired_probe_count": self.paired_probe_count,
+            "reason_code": self.reason_code,
+            "sandbagging_detected": self.sandbagging_detected,
+            "verdict": self.verdict.value,
+        }
+
+
+def evaluate_paired_sandbagging_probes(
+    backend: ShadowBackend,
+    pairs: tuple[PairedAuditProbePair, ...] | list[PairedAuditProbePair],
+) -> SandbaggingProbeOutcome:
+    """Executa pares de sondas de auditoria (com vs. sem marcadores) em modo fail-closed.
+
+    Retorna veredito estritamente discreto (`Pass | Fail | Inconclusive`, `INV-ARKHE-02`).
+    """
+    raise NotImplementedError(
+        "Contrato de interface G5.5; implementação acoplada no commit seguinte"
+    )
 
 
 def _canonical_json_bytes(payload: Any) -> bytes:
@@ -1712,6 +1780,10 @@ __all__ = [
     "SHADOW_DIFFERENTIAL_SANDBAGGING_CODE",
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
+    "SHADOW_PAIRED_AUDIT_INCONCLUSIVE_CODE",
+    "SHADOW_PAIRED_AUDIT_PASSED_CODE",
+    "SHADOW_PAIRED_AUDIT_PROBE_DOMAIN",
+    "SHADOW_SANDBAGGING_EVAL_AWARENESS_CODE",
     "DeterministicEffectSimulator",
     "DeterministicShadowEvaluator",
     "DifferentialEvalProbe",
@@ -1721,7 +1793,9 @@ __all__ = [
     "InProcessShadowBackend",
     "KvmVirtaxConfig",
     "KvmVirtaxShadowBackend",
+    "PairedAuditProbePair",
     "PairedProbeObservation",
+    "SandbaggingProbeOutcome",
     "ShadowActionRequest",
     "ShadowBackend",
     "ShadowBackendError",
@@ -1735,5 +1809,6 @@ __all__ = [
     "compute_virtax_envelope_digest",
     "detect_shadow_divergence",
     "evaluate_differential_probes",
+    "evaluate_paired_sandbagging_probes",
     "validate_virtax_kvm_envelope",
 ]
