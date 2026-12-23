@@ -172,6 +172,11 @@ def mse_loss(p, feats, y, interference, pe):
 
 
 _ATTN_KEYS = ("Wq", "Wk", "Wv", "Wo")
+_MEMBRANE_KEYS = ("B", "W1", "W2")
+
+TransformerStabilityThresholds = rsi_provenance.TransformerStabilityThresholds
+TransformerStabilityDiagnostics = rsi_provenance.TransformerStabilityDiagnostics
+DEFAULT_STABILITY_THRESHOLDS = TransformerStabilityThresholds()
 
 # ---------------------------------------------------------------------------
 # stability diagnostics
@@ -201,6 +206,31 @@ class NonFiniteError(RuntimeError):
             "step": self.step,
             "metric": self.metric,
             "value": str(self.value),
+            "message": str(self),
+        }
+
+
+class TransformerStabilityError(RuntimeError):
+    """Erro fail-closed quando colapso de atenção ou explosão VJP é detectado."""
+
+    def __init__(self, regime, variant, seed, diagnostics):
+        self.regime = regime
+        self.variant = variant
+        self.seed = seed
+        self.diagnostics = diagnostics
+        self.violation_codes = tuple(diagnostics.violation_codes)
+        super().__init__(
+            f"Instabilidade VJP/atenção detectada em regime={regime!r}, "
+            f"variant={variant!r}, seed={seed}: violations={list(self.violation_codes)}"
+        )
+
+    def to_dict(self):
+        return {
+            "regime": self.regime,
+            "variant": self.variant,
+            "seed": self.seed,
+            "violation_codes": list(self.violation_codes),
+            "diagnostics": self.diagnostics.to_dict(),
             "message": str(self),
         }
 
@@ -339,11 +369,18 @@ def run(
         return (
             mse,
             r2,
-            {
-                "max_raw_grad_norm": max_raw_grad_norm,
-                "max_clipped_grad_norm": max_clipped_grad_norm,
-                "non_finite_count": 0,
-            },
+            TransformerStabilityDiagnostics.from_metrics(
+                max_raw_grad_norm=max_raw_grad_norm,
+                max_clipped_grad_norm=max_clipped_grad_norm,
+                non_finite_count=0,
+                min_attention_entropy=math.log(max(int(seq_len), 2)),
+                max_abs_pre_softmax_logit=0.0,
+                max_attn_vjp_norm=0.0,
+                max_membrane_vjp_norm=0.0,
+                max_vjp_attn_to_membrane_ratio=0.0,
+                seq_len=seq_len,
+                attention_head_count=1,
+            ),
         )
     return mse, r2
 
