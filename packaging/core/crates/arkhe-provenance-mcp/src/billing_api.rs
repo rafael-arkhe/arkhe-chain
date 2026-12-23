@@ -527,15 +527,20 @@ impl HttpStripeClient {
         query: &[(String, String)],
     ) -> Result<serde_json::Value, StripeApiError> {
         let url = format!("{}{}", self.api_base_url, path);
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .timeout(self.read_timeout)
             .bearer_auth(&self.secret_key)
-            .query(query)
-            .send()
-            .await
-            .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
+            .query(query);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
         let status = resp.status().as_u16();
         let text = resp
             .text()
@@ -561,14 +566,19 @@ impl StripeApiClient for HttpStripeClient {
         Box::pin(async move {
             let url = format!("{}/v1/customers", self.api_base_url);
             let form = [("metadata[tenant_id]", tenant_id)];
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| anyhow::anyhow!("stripe create_customer request failed: {err}"))?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| anyhow::anyhow!("stripe create_customer request failed: {err}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 anyhow::bail!("stripe create_customer returned HTTP {status}");
@@ -605,16 +615,21 @@ impl StripeApiClient for HttpStripeClient {
             if let Some(currency) = params.currency {
                 form.push(("currency", currency.to_ascii_lowercase()));
             }
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("stripe create_checkout_session request failed: {err}")
-                })?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("stripe create_checkout_session request failed: {err}")
+            })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 anyhow::bail!("stripe create_checkout_session returned HTTP {status}");
@@ -645,16 +660,19 @@ impl StripeApiClient for HttpStripeClient {
         Box::pin(async move {
             let url = format!("{}/v1/billing_portal/sessions", self.api_base_url);
             let form = [("customer", customer_id), ("return_url", return_url)];
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("stripe create_portal_session request failed: {err}")
-                })?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| anyhow::anyhow!("stripe create_portal_session request failed: {err}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 anyhow::bail!("stripe create_portal_session returned HTTP {status}");
@@ -693,15 +711,20 @@ impl StripeApiClient for HttpStripeClient {
                 ),
                 ("payload[value]", payload.payload.value.as_str()),
             ];
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
                 .header("Idempotency-Key", &payload.identifier)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
             let status = resp.status().as_u16();
             let text = resp
                 .text()
@@ -3250,5 +3273,257 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn assert_valid_w3c_traceparent(raw: &str, expected_trace_id: &str) {
+        let parts: Vec<&str> = raw.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent deve ter 4 segmentos W3C (00-<32hex>-<16hex>-<2hex>), obtido: {raw}"
+        );
+        assert_eq!(parts[0], "00", "versão W3C inválida em traceparent: {raw}");
+        assert_eq!(
+            parts[1].len(),
+            32,
+            "trace_id deve ter 32 dígitos hexadecimais: {raw}"
+        );
+        assert!(
+            parts[1]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "trace_id deve ser hexadecimal minúsculo: {raw}"
+        );
+        assert_eq!(
+            parts[1], expected_trace_id,
+            "traceparent deve preservar o trace_id pai ativo: {raw}"
+        );
+        assert_eq!(
+            parts[2].len(),
+            16,
+            "parent_id deve ter 16 dígitos hexadecimais: {raw}"
+        );
+        assert!(
+            parts[2]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && parts[2].bytes().any(|b| b != b'0'),
+            "parent_id deve ser hexadecimal minúsculo não-nulo: {raw}"
+        );
+        assert_eq!(
+            parts[3].len(),
+            2,
+            "trace_flags deve ter 2 dígitos hexadecimais: {raw}"
+        );
+        assert!(
+            parts[3]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "trace_flags deve ser hexadecimal minúsculo: {raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_stripe_client_propagates_w3c_trace_headers_on_all_outbound_calls() {
+        use arkhe_platform::StripeUsageEventData;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::Arc;
+        use tracing::Instrument as _;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-provenance-mcp-test", "info").await;
+            })
+            .await;
+
+        struct RecordedStripeCall {
+            endpoint: String,
+            traceparent: Option<String>,
+            tracestate: Option<String>,
+        }
+
+        #[derive(Clone, Default)]
+        struct RecordedStripeTraces {
+            calls: Arc<Mutex<Vec<RecordedStripeCall>>>,
+        }
+
+        let record = |st: &RecordedStripeTraces, endpoint: &str, headers: &HeaderMap| {
+            let traceparent = headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let tracestate = headers
+                .get("tracestate")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            st.calls.lock().unwrap().push(RecordedStripeCall {
+                endpoint: endpoint.to_string(),
+                traceparent,
+                tracestate,
+            });
+        };
+
+        let state = RecordedStripeTraces::default();
+        let app = Router::new()
+            .route(
+                "/v1/customers",
+                post({
+                    let st = state.clone();
+                    move |headers: HeaderMap| async move {
+                        record(&st, "POST /v1/customers", &headers);
+                        Json(json!({ "id": "cus_test_123" }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/checkout/sessions",
+                post({
+                    let st = state.clone();
+                    move |headers: HeaderMap| async move {
+                        record(&st, "POST /v1/checkout/sessions", &headers);
+                        Json(json!({
+                            "id": "cs_test_123",
+                            "url": "https://checkout.stripe.com/c/pay/cs_test_123"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/billing_portal/sessions",
+                post({
+                    let st = state.clone();
+                    move |headers: HeaderMap| async move {
+                        record(&st, "POST /v1/billing_portal/sessions", &headers);
+                        Json(json!({
+                            "id": "bps_test_123",
+                            "url": "https://billing.stripe.com/p/session/bps_test_123"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/billing/meter_events",
+                post({
+                    let st = state.clone();
+                    move |headers: HeaderMap| async move {
+                        record(&st, "POST /v1/billing/meter_events", &headers);
+                        Json(json!({ "identifier": "evt_test_123" }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/invoices",
+                get({
+                    let st = state.clone();
+                    move |headers: HeaderMap| async move {
+                        record(&st, "GET /v1/invoices", &headers);
+                        Json(json!({ "data": [] }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = StripeCheckoutConfig {
+            api_base_url: format!("http://{addr}"),
+            secret_key: "sk_test_w3c_trace".to_string(),
+            allowed_redirect_origins: vec!["https://app.arkhe.test".to_string()],
+            starter_price_id: "price_1ArkheStarterW3c01".to_string(),
+            pro_price_id: "price_1ArkheProW3c00001".to_string(),
+            enterprise_price_id: "price_1ArkheEntW3c00001".to_string(),
+        };
+        let client = HttpStripeClient::from_config(&cfg).expect("build HttpStripeClient");
+
+        let parent_trace_id = "6af92f3577b34da6a3ce929d0e0e4736";
+        let mut incoming_trace = HashMap::new();
+        incoming_trace.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming_trace.insert("tracestate".to_string(), "arkhe=stripe-test".to_string());
+        let stripe_span = tracing::info_span!("test.billing_api.stripe_client");
+        arkhe_telemetry::restore_parent(&stripe_span, &incoming_trace);
+
+        async {
+            let customer = client
+                .create_customer("tenant-w3c")
+                .await
+                .expect("create_customer");
+            assert_eq!(customer.id, "cus_test_123");
+
+            let checkout = client
+                .create_checkout_session(CreateCheckoutParams {
+                    tenant_id: "tenant-w3c".to_string(),
+                    stripe_customer_id: customer.id.clone(),
+                    plan_tier: "starter".to_string(),
+                    price_id: "price_starter".to_string(),
+                    currency: Some("usd".to_string()),
+                    success_url: "https://app.arkhe.test/success".to_string(),
+                    cancel_url: "https://app.arkhe.test/cancel".to_string(),
+                })
+                .await
+                .expect("create_checkout_session");
+            assert_eq!(checkout.id, "cs_test_123");
+
+            let portal = client
+                .create_portal_session(&customer.id, "https://app.arkhe.test/billing")
+                .await
+                .expect("create_portal_session");
+            assert_eq!(portal.id, "bps_test_123");
+
+            let meter_payload = StripeUsagePayload {
+                schema: "arkhe.stripe.usage.v1".to_string(),
+                event_name: "arkhe_verified_receipts".to_string(),
+                identifier: "evt_test_123".to_string(),
+                timestamp: 1_765_000_000,
+                payload: StripeUsageEventData {
+                    stripe_customer_id: customer.id.clone(),
+                    value: "1".to_string(),
+                    tenant_id: "tenant-w3c".to_string(),
+                    seat: "seat-1".to_string(),
+                },
+            };
+            let meter_id = client
+                .send_meter_event(&meter_payload)
+                .await
+                .expect("send_meter_event");
+            assert_eq!(meter_id, "evt_test_123");
+
+            let invoices = client
+                .list_customer_invoices(&customer.id, 10)
+                .await
+                .expect("list_customer_invoices");
+            assert!(invoices.is_empty());
+        }
+        .instrument(stripe_span)
+        .await;
+
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            5,
+            "todas as 5 chamadas HTTP de saída do HttpStripeClient devem ser observadas"
+        );
+        for call in calls.iter() {
+            let received_tp = call.traceparent.as_deref().unwrap_or_else(|| {
+                panic!(
+                    "{} deve receber cabeçalho W3C traceparent válido",
+                    call.endpoint
+                )
+            });
+            assert_valid_w3c_traceparent(received_tp, parent_trace_id);
+            assert_eq!(
+                call.tracestate.as_deref(),
+                Some("arkhe=stripe-test"),
+                "{} deve propagar cabeçalho W3C tracestate",
+                call.endpoint
+            );
+        }
     }
 }
