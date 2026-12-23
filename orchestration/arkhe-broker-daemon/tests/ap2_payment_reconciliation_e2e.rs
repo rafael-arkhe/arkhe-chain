@@ -489,3 +489,304 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
     server_task.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stripe_24h_boundary_and_pix_post_21h_guard() {
+    let dir = temp_dir("stripe-pix-temporal-guard");
+    let uid = current_effective_uid().unwrap();
+    let issued_at = 1_797_900_000i64;
+    let qual_signer = SigningKey::from_bytes(&[0x41u8; 32]);
+    let kms_key = SigningKey::from_bytes(&[0x91u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+
+    let rail_status = Arc::new(Mutex::new("completed".to_string()));
+    let (base_url, settle_calls, status_calls, server_task) = spawn_mock_kms_and_rail(
+        kms_key,
+        "rail-secret-token-temporal-guard-01".into(),
+        rail_status.clone(),
+    )
+    .await;
+
+    let rail_secret_file = dir.join("creds").join("rail.token");
+    fs::create_dir_all(rail_secret_file.parent().unwrap()).unwrap();
+    fs::write(&rail_secret_file, "rail-secret-token-temporal-guard-01\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rail_secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "stripe".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-stripe-prod".into(),
+            settlement_rail: format!("{base_url}/ap2/settle"),
+            status_url: Some(format!("{base_url}/ap2/settle/status")),
+            credential_file: Some(PathBuf::from("rail.token")),
+            bearer_token_env: None,
+            credential_secret: None,
+            allowed_currencies: vec!["USD".into(), "BRL".into()],
+            max_amount_minor: 1_000_000,
+            timeout_ms: 5_000,
+        },
+    );
+    channels.insert(
+        "pix_automatico".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-pix-auto-prod".into(),
+            settlement_rail: format!("{base_url}/ap2/settle"),
+            status_url: Some(format!("{base_url}/ap2/settle/status")),
+            credential_file: Some(PathBuf::from("rail.token")),
+            bearer_token_env: None,
+            credential_secret: None,
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 1_000_000,
+            timeout_ms: 5_000,
+        },
+    );
+
+    let payment_cfg = Ap2PaymentChannelConfig { channels };
+    let kms_cfg = KmsSignerConfig {
+        endpoint_url: format!("{base_url}/kms/sign"),
+        key_id: "kms-ap2-temporal-key".into(),
+        public_key_hex: hex::encode(kms_pk),
+        bearer_token_env: None,
+    };
+
+    let (cfg, _sealed) = build_ap2_config(&dir, &qual_signer, uid, issued_at, payment_cfg, kms_cfg);
+    let kms_signer = cfg.kms_signer.as_ref().unwrap().build_signer().unwrap();
+    let providers = Arc::new(
+        ProviderAdapterRegistry::from_configs(&cfg.providers, cfg.credential_dir.as_deref(), true)
+            .unwrap(),
+    );
+    let ap2_executor = Arc::new(
+        Ap2PaymentExecutor::from_config(
+            cfg.payment_channels.as_ref().unwrap(),
+            cfg.credential_dir.as_deref(),
+            kms_signer,
+            true,
+        )
+        .unwrap(),
+    );
+    let unified = Arc::new(UnifiedBrokerProvider::new(providers, Some(ap2_executor)));
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let reconciler = ReconcilerWorker::new(
+        store.clone(),
+        unified.clone(),
+        cfg.state_kind,
+        cfg.state_path.clone(),
+        cfg.max_reconcile_attempts,
+    );
+
+    let enqueue_uncertain = |op: Digest32, scope: &str, payload: Value| {
+        let store = store.clone();
+        let scope = scope.to_string();
+        async move {
+            store.enqueue_ready(
+                "tenant-prod",
+                "agent-prod",
+                op,
+                Digest32([0x51; 32]),
+                Digest32([0x52; 32]),
+                AP2_PAYMENT_ACTION,
+                scope,
+                vec![Channel::Network],
+                payload,
+                Digest32([0x53; 32]),
+            );
+            let claimed = store.claim(30).await.unwrap().unwrap();
+            assert_eq!(claimed.operation_id, op);
+            store
+                .mark_uncertain_recovered(
+                    &claimed.requested_by,
+                    claimed.operation_id,
+                    claimed.fence,
+                    "crash simulado durante despacho",
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    // 1. Stripe dentro da janela de 24h (86_399s): sondagem permitida e resolvida sem replay.
+    let stripe_payment = PaymentExecution {
+        network: "stripe".into(),
+        payee: "merchant@arkhe.com".into(),
+        currency: "USD".into(),
+        amount_minor: 5000,
+        instrument_digest: Digest32([0x61; 32]),
+        checkout_sha256: [0x62; 32],
+    };
+    let op_stripe_within = Digest32::blake3(b"op", b"stripe-within-24h");
+    enqueue_uncertain(
+        op_stripe_within,
+        "stripe",
+        json!({
+            "payment_execution": stripe_payment,
+            "first_dispatched_at_unix": issued_at,
+        }),
+    )
+    .await;
+
+    let r_within = reconciler
+        .reconcile_once_at(issued_at + 86_399)
+        .await
+        .unwrap();
+    assert_eq!(r_within.resolved_completed, 1);
+    assert_eq!(r_within.escalated_manual, 0);
+    assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store
+            .snapshot("agent-prod", op_stripe_within)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "SUCCEEDED"
+    );
+
+    // 2. Stripe na fronteira exata de 24h (86_400s): bloqueia sondagem/replay cego e exige
+    //    nova chave SINGLE_USE + novo Candidate Act.
+    let op_stripe_expired = Digest32::blake3(b"op", b"stripe-at-24h");
+    enqueue_uncertain(
+        op_stripe_expired,
+        "stripe",
+        json!({
+            "payment_execution": stripe_payment,
+            "first_dispatched_at_unix": issued_at,
+        }),
+    )
+    .await;
+
+    let r_expired = reconciler
+        .reconcile_once_at(issued_at + 86_400)
+        .await
+        .unwrap();
+    assert_eq!(r_expired.resolved_completed, 0);
+    assert_eq!(r_expired.escalated_manual, 1);
+    assert_eq!(
+        status_calls.load(Ordering::SeqCst),
+        1,
+        "Stripe >= 24h não pode sondar/reexecutar cegamente o provedor"
+    );
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store
+            .snapshot("agent-prod", op_stripe_expired)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "UNCERTAIN"
+    );
+    let escalations = store.list_manual_escalations().await.unwrap();
+    let stripe_esc = escalations
+        .iter()
+        .find(|e| e.operation_id == op_stripe_expired)
+        .expect("operação Stripe >= 24h deve ser escalada");
+    assert!(
+        stripe_esc.reason.contains("SINGLE_USE") && stripe_esc.reason.contains("Candidate Act"),
+        "razão de escalonamento deve exigir SINGLE_USE + Candidate Act: {}",
+        stripe_esc.reason
+    );
+
+    // 3. Pix Automático pós-21h BRT (2026-12-22 21:00:00 BRT = 1_797_984_000 UTC):
+    //    adia conciliação sem chamar o trilho; às 00:00:00 BRT (1_797_994_800 UTC) concilia.
+    let pix_auto_payment = PaymentExecution {
+        network: "pix_automatico".into(),
+        payee: "assinatura@arkhe.br".into(),
+        currency: "BRL".into(),
+        amount_minor: 9900,
+        instrument_digest: Digest32([0x71; 32]),
+        checkout_sha256: [0x72; 32],
+    };
+    let op_pix_post_21h = Digest32::blake3(b"op", b"pix-auto-post-21h");
+    enqueue_uncertain(
+        op_pix_post_21h,
+        "pix_automatico",
+        json!({
+            "payment_execution": pix_auto_payment,
+            "pix_automatico": true,
+            "recurring_mandate_id": "REC-2026-0001",
+        }),
+    )
+    .await;
+
+    let brt_21_00_00 = 1_797_984_000i64;
+    let brt_00_00_00 = 1_797_994_800i64;
+    let r_post21 = reconciler.reconcile_once_at(brt_21_00_00).await.unwrap();
+    assert_eq!(r_post21.deferred_temporal_guard, 1);
+    assert_eq!(r_post21.resolved_completed, 0);
+    assert_eq!(r_post21.escalated_manual, 0);
+    assert_eq!(
+        status_calls.load(Ordering::SeqCst),
+        1,
+        "Pix Automático pós-21h BRT não pode sondar cegamente o trilho"
+    );
+    assert_eq!(
+        store
+            .snapshot("agent-prod", op_pix_post_21h)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "UNCERTAIN"
+    );
+
+    let r_reopened = reconciler.reconcile_once_at(brt_00_00_00).await.unwrap();
+    assert_eq!(r_reopened.resolved_completed, 1);
+    assert_eq!(r_reopened.deferred_temporal_guard, 0);
+    assert_eq!(status_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store
+            .snapshot("agent-prod", op_pix_post_21h)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "SUCCEEDED"
+    );
+
+    // 4. Pix Automático com MED 2.0 ativo antes das 21h BRT (14:00:00 BRT):
+    //    bloqueia fail-closed e escala para revisão manual sem consultar o trilho.
+    let op_pix_med2 = Digest32::blake3(b"op", b"pix-auto-med-2-0");
+    enqueue_uncertain(
+        op_pix_med2,
+        "pix_automatico",
+        json!({
+            "payment_execution": pix_auto_payment,
+            "pix_automatico": true,
+            "med2": {
+                "active": true,
+                "case_id": "MED2-2026-042",
+                "status": "under_analysis"
+            }
+        }),
+    )
+    .await;
+
+    let brt_14_00_00 = brt_21_00_00 - 7 * 3600;
+    let r_med2 = reconciler.reconcile_once_at(brt_14_00_00).await.unwrap();
+    assert_eq!(r_med2.escalated_manual, 1);
+    assert_eq!(r_med2.resolved_completed, 0);
+    assert_eq!(
+        status_calls.load(Ordering::SeqCst),
+        2,
+        "MED 2.0 ativo deve bloquear qualquer sondagem/replay automático"
+    );
+    let escalations_after = store.list_manual_escalations().await.unwrap();
+    let med_esc = escalations_after
+        .iter()
+        .find(|e| e.operation_id == op_pix_med2)
+        .expect("operação sob MED 2.0 deve ser escalada");
+    assert!(
+        med_esc.reason.contains("MED 2.0") && med_esc.reason.contains("MED2-2026-042"),
+        "razão de escalonamento deve citar MED 2.0 e o caso: {}",
+        med_esc.reason
+    );
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+}

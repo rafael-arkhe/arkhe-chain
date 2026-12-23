@@ -1,14 +1,68 @@
-[features]
-"network.experimental_transport" = true
-"moe.receipt_tree" = true
-"audit.bundle_v2" = false
-"cal.anchor_batching" = true
-"inference.zk_sampling" = true
-"mcp.action_tools" = false
-"governance.proposals" = true
-
-# Safety Guardrails: Flags are strictly prohibited from disabling core security gates:
+# Política de boot fail-closed (M-S19–M-S21 + I-T06)
+# Regras de segurança: nenhuma flag ou grant pode desativar ou contornar:
 # - signature_check
 # - hash_check
 # - mmr_append_only
 # - role_separation
+# - verify_offline
+# - hardware_binding
+
+[[cohorts]]
+cohort_id = "cohort-2026-h1"
+enrolled_from = 1767225600
+enrolled_until = 1782864000
+legacy_plan = "starter-v1"
+target_plan = "starter-v2"
+sunset_at = 1893456000
+
+[[cohorts]]
+cohort_id = "cohort-2026-h2"
+enrolled_from = 1782864000
+enrolled_until = 1798761600
+legacy_plan = "pro-v1"
+target_plan = "pro-v2"
+sunset_at = 1893456000
+
+[[grants]]
+id = "grant-pilot-anchor-batching-001"
+subject = "tenant:pilot-br-01"
+capability = "cal.anchor_batching"
+grantor = "governance@arkhe.network"
+issued_at = 1767225600
+expires_at = 1893456000
+
+[features."network.experimental_transport"]
+enabled = true
+owner = "team-p2p-net"
+expiry = 1893456000
+
+[features."moe.receipt_tree"]
+enabled = true
+owner = "team-provenance"
+expiry = 1893456000
+
+[features."audit.bundle_v2"]
+enabled = false
+owner = "team-verification"
+expiry = 1893456000
+
+[features."cal.anchor_batching"]
+enabled = true
+owner = "team-anchoring"
+expiry = 1893456000
+
+[features."inference.zk_sampling"]
+enabled = true
+owner = "team-zk-inference"
+expiry = 1893456000
+
+[features."mcp.action_tools"]
+enabled = false
+owner = "team-mcp-runtime"
+expiry = 1893456000
+
+[features."governance.proposals"]
+enabled = true
+owner = "team-governance"
+expiry = 1893456000
+

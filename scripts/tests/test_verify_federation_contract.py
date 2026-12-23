@@ -497,6 +497,126 @@ def test_eval_harness_contract_matches_across_repos() -> None:
         assert harness_rel in stderr, stderr
 
 
+def test_check_harness_parity_detects_vector_mirror_drift() -> None:
+    """Valida guarda SHA-256 fail-closed para espelhos federados acal_conformance e afir_mldsa65."""
+    rule = contract.HarnessContractParity()
+    canonical_manifest = rule.canonical_manifest_payload()
+    harness_rel = contract.CANONICAL_OOD_HARNESS_CONTRACT_RELPATH
+
+    acal_chain_rel = "cognition/conformance/acal_conformance_vectors.v1.json"
+    acal_quad_rel = "tests/vectors/acal_conformance_v1.json"
+    afir_rel = "tests/vectors/afir_mldsa65_v1.json"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        workspace = Path(tmp)
+        chain_dir = workspace / "arkhe-chain"
+        quadratic_dir = workspace / "quadratic-agi"
+
+        _write_file(
+            chain_dir,
+            harness_rel,
+            json.dumps(canonical_manifest, indent=2, sort_keys=True) + "\n",
+        )
+        shutil.copy2(
+            REPO_ROOT / contract.CANONICAL_OOD_HARNESS_SOURCE_RELPATH,
+            _write_file(chain_dir, contract.CANONICAL_OOD_HARNESS_SOURCE_RELPATH, ""),
+        )
+        _write_file(
+            quadratic_dir,
+            harness_rel,
+            json.dumps(canonical_manifest, indent=2, sort_keys=True) + "\n",
+        )
+
+        acal_bytes = (REPO_ROOT / acal_chain_rel).read_bytes()
+        afir_bytes = (REPO_ROOT / afir_rel).read_bytes()
+
+        chain_acal = chain_dir / acal_chain_rel
+        quad_acal = quadratic_dir / acal_quad_rel
+        chain_afir = chain_dir / afir_rel
+        quad_afir = quadratic_dir / afir_rel
+
+        for path, data in (
+            (chain_acal, acal_bytes),
+            (quad_acal, acal_bytes),
+            (chain_afir, afir_bytes),
+            (quad_afir, afir_bytes),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        # 1. Espelhos idênticos byte a byte devem passar e reportar SHA-256 dos dois domínios.
+        rc, stdout, stderr = _run_main(
+            [
+                "--check-harness-parity",
+                "--chain-dir",
+                str(chain_dir),
+                "--quadratic-agi-dir",
+                str(quadratic_dir),
+            ]
+        )
+        assert rc == 0, f"esperava paridade válida de vetores, obtido rc={rc}, stderr={stderr}"
+        payload = json.loads(stdout)
+        assert payload["status"] == "ok"
+        mirrors = payload.get("vector_mirror_parity")
+        assert isinstance(mirrors, dict), f"vector_mirror_parity ausente no relatório: {payload}"
+        assert set(mirrors.keys()) >= {"acal_conformance", "afir_mldsa65"}, mirrors
+        assert mirrors["acal_conformance"]["match"] is True
+        assert mirrors["afir_mldsa65"]["match"] is True
+        assert (
+            mirrors["acal_conformance"]["chain_sha256"]
+            == mirrors["acal_conformance"]["quadratic_sha256"]
+        )
+        assert (
+            mirrors["afir_mldsa65"]["chain_sha256"] == mirrors["afir_mldsa65"]["quadratic_sha256"]
+        )
+
+        # 2. Drift em quadratic-agi/tests/vectors/acal_conformance_v1.json deve falhar fail-closed.
+        quad_acal.write_bytes(acal_bytes + b"\n")
+        rc, _stdout, stderr = _run_main(
+            [
+                "--check-harness-parity",
+                "--chain-dir",
+                str(chain_dir),
+                "--quadratic-agi-dir",
+                str(quadratic_dir),
+            ]
+        )
+        assert rc == 1, "drift em acal_conformance_v1.json deve falhar fail-closed"
+        assert "acal_conformance" in stderr, stderr
+        assert "SHA-256" in stderr, stderr
+        quad_acal.write_bytes(acal_bytes)
+
+        # 3. Drift em arkhe-chain/tests/vectors/afir_mldsa65_v1.json deve falhar fail-closed.
+        chain_afir.write_bytes(afir_bytes + b" ")
+        rc, _stdout, stderr = _run_main(
+            [
+                "--check-harness-parity",
+                "--chain-dir",
+                str(chain_dir),
+                "--quadratic-agi-dir",
+                str(quadratic_dir),
+            ]
+        )
+        assert rc == 1, "drift em afir_mldsa65_v1.json deve falhar fail-closed"
+        assert "afir_mldsa65" in stderr, stderr
+        assert "SHA-256" in stderr, stderr
+        chain_afir.write_bytes(afir_bytes)
+
+        # 4. Espelho ausente em um dos repositórios deve falhar fail-closed.
+        quad_afir.unlink()
+        rc, _stdout, stderr = _run_main(
+            [
+                "--check-harness-parity",
+                "--chain-dir",
+                str(chain_dir),
+                "--quadratic-agi-dir",
+                str(quadratic_dir),
+            ]
+        )
+        assert rc == 1, "espelho afir_mldsa65 ausente em quadratic-agi deve falhar fail-closed"
+        assert "afir_mldsa65" in stderr, stderr
+
+
 class VerifyFederationContractTest(unittest.TestCase):
     def test_ood_hold_state_enum_consistent_across_federation(self) -> None:
         test_ood_hold_state_enum_consistent_across_federation()
@@ -509,6 +629,9 @@ class VerifyFederationContractTest(unittest.TestCase):
 
     def test_eval_harness_contract_matches_across_repos(self) -> None:
         test_eval_harness_contract_matches_across_repos()
+
+    def test_check_harness_parity_detects_vector_mirror_drift(self) -> None:
+        test_check_harness_parity_detects_vector_mirror_drift()
 
     def test_cli_check_breaking_git_ref_and_buf_yaml(self) -> None:
         buf_yaml = REPO_ROOT / contract.CANONICAL_BUF_YAML_RELPATH

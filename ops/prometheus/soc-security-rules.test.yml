@@ -4,7 +4,7 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
-  # Cenário positivo: disparo dos 7 alertas SOC Falco/SIEM com labels e annotations esperadas
+  # Cenário positivo: disparo dos 8 alertas SOC Falco/SIEM com labels e annotations esperadas
   - interval: 1m
     input_series:
       - series: 'falco_events_total{rule="Arkhe Terminal Shell in Container",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-runtime-0"}'
@@ -18,6 +18,8 @@ tests:
       - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
         values: '0 1x6'
       - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
+        values: '0 1x6'
+      - series: 'falco_events_total{rule="Arkhe Cloud Metadata or K8s Discovery",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-agent-0"}'
         values: '0 1x6'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 0 0 0 0 0'
@@ -139,6 +141,26 @@ tests:
               mttd_target: "5m"
               mttr_target: "30m"
 
+      - eval_time: 2m
+        alertname: ArkheSocFalcoDiscoveryDetected
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Cloud Metadata or K8s Discovery"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-agent-0
+              severity: warning
+              soc: "true"
+              siem: falco
+              category: discovery
+              mitre_atlas_tactic: discovery
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Sondagem de metadados cloud (IMDS) ou enumeração K8s/modelos detectada em container Arkhe (arkhe-prod/arkhe-agent-0)"
+              description: "Falco detectou sondagem de metadados cloud IMDS (169.254.169.254 / fd00:ec2::254) ou enumeração não autorizada da API Kubernetes/endpoints de modelos (Arkhe Cloud Metadata or K8s Discovery) nos últimos 5 minutos. Auditar isolamento de rede, RBAC e telemetria de descoberta."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoDiscoveryDetected"
+              mttd_target: "15m"
+              mttr_target: "2h"
+
       - eval_time: 4m
         alertname: ArkheSocFalcoExporterDown
         exp_alerts:
@@ -172,6 +194,8 @@ tests:
         values: '2x8'
       - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
         values: '0x8'
+      - series: 'falco_events_total{rule="Arkhe Cloud Metadata or K8s Discovery",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-agent-0"}'
+        values: '0x8'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 1 1 1 1 1 1'
 
@@ -201,6 +225,10 @@ tests:
         exp_alerts: []
 
       - eval_time: 6m
+        alertname: ArkheSocFalcoDiscoveryDetected
+        exp_alerts: []
+
+      - eval_time: 6m
         alertname: ArkheSocFalcoExporterDown
         exp_alerts: []
 
@@ -224,6 +252,7 @@ tests:
               soc: "true"
               siem: arkhe-jules
               category: l10-quarantine
+              mitre_atlas_tactic: impact
               pager: oncall-soc
             exp_annotations:
               summary: "Quarentena L10 ativa no arkhe-jules-daemon (arkhe-jules-daemon:9100)"
@@ -386,6 +415,7 @@ tests:
               category: ai-cost-harvesting
               pager: oncall-soc
               mitre_atlas: AML.T0029
+              mitre_atlas_tactic: impact
             exp_annotations:
               summary: "Pico de consumo de tokens (Cost Harvesting) no tenant tenant-abuse"
               description: "O contador arkhe_gateway_tenant_tokens_total registrou >=100000 tokens em 5 minutos para o tenant tenant-abuse. Validar orçamento dual-epoch, transições L1/L2 e âncora FS -> H5 + V1."
@@ -408,6 +438,7 @@ tests:
               category: ai-dos-saturation
               pager: oncall-soc
               mitre_atlas: AML.T0029
+              mitre_atlas_tactic: impact
             exp_annotations:
               summary: "Saturação / Denial of AI Service no tenant tenant-abuse (tenant_concurrency_limit_exceeded)"
               description: "O contador arkhe_gateway_quota_rejections_total registrou >=20 rejeições (HTTP 429 / saturação de concorrência ou orçamento) em 5 minutos. Acionar caminho canônico L4 -> RING 6 (R1–R9) e preservar evidências FS -> H5 + V1."
@@ -428,6 +459,7 @@ tests:
               category: rag-chaff-poisoning
               pager: oncall-soc
               mitre_atlas: AML.T0043
+              mitre_atlas_tactic: impact
             exp_annotations:
               summary: "Pico de rejeições anti-chaff / RAG Poisoning (tenant-abuse)"
               description: "O contador arkhe_rag_chaff_rejections_total registrou >=10 rejeições fail-closed de chaff/duplicação em 5 minutos. Auditar lotes de ingestão do tenant e preservar trilha imutável FS -> H5 + V1."
@@ -526,4 +558,72 @@ tests:
 
       - eval_time: 6m
         alertname: ArkheSocArkheAskScrapeDown
+        exp_alerts: []
+
+  # Cenário positivo: disparo dos alertas SOC de Exfiltração DLP e Violação de Collection no RAG (PB-IR-07)
+  - interval: 1m
+    input_series:
+      - series: 'arkhe_serving_egress_dlp_blocks_total{reason="canary_token_detected",tripwire="TW4"}'
+        values: '0 1 1 1 1 1 1'
+      - series: 'arkhe_rag_security_rejections_total'
+        values: '0 4 8 12 12 12 12'
+
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ArkheSocAiEgressDlpExfiltrationDetected
+        exp_alerts:
+          - exp_labels:
+              reason: canary_token_detected
+              tripwire: TW4
+              severity: critical
+              soc: "true"
+              siem: arkhe-serving-gateway
+              category: ai-exfiltration
+              pager: oncall-soc
+              mitre_atlas: AML.T0024
+              mitre_atlas_tactic: exfiltration
+            exp_annotations:
+              summary: "Exfiltração de IA bloqueada pelo DLP de egress (canary_token_detected / TW4)"
+              description: "O contador arkhe_serving_egress_dlp_blocks_total registrou >=1 bloqueio fail-closed (canário, credencial, URL Markdown exfiltrante ou recibo R0 inválido) via TW4 -> L5 nos últimos 5 minutos. Acionar contenção TRACE L2/L3/L5 (PB-IR-07) e preservar evidências FS -> R6 -> H5 + L5 + V1."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocAiEgressDlpExfiltrationDetected"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 5m
+        alertname: ArkheSocRagSecurityCollectionSpike
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              soc: "true"
+              siem: arkhe-rag
+              category: rag-collection-violation
+              pager: oncall-soc
+              mitre_atlas: AML.T0037
+              mitre_atlas_tactic: collection
+            exp_annotations:
+              summary: "Pico de rejeições de segurança/isolamento RAG (Collection)"
+              description: "O contador arkhe_rag_security_rejections_total registrou >=10 rejeições fail-closed de isolamento row-level (tenant, clearance, ACL, TTL ou tombstone LGPD) em 5 minutos. Executar triagem PB-IR-07, aplicar contenção TRACE L2/L3 (escalando para L5 em abuso persistente) e preservar trilha imutável FS -> H5 + V1."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocRagSecurityCollectionSpike"
+              mttd_slo: "15m"
+              mttr_slo: "2h"
+              mttd_target: "15m"
+              mttr_target: "2h"
+
+  # Cenário negativo: ausência de bloqueios DLP ou rejeições RAG abaixo do limiar não devem disparar
+  - interval: 1m
+    input_series:
+      - series: 'arkhe_serving_egress_dlp_blocks_total{reason="canary_token_detected",tripwire="TW4"}'
+        values: '0x8'
+      - series: 'arkhe_rag_security_rejections_total'
+        values: '0 2 4 6 6 6 6 6'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArkheSocAiEgressDlpExfiltrationDetected
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocRagSecurityCollectionSpike
         exp_alerts: []

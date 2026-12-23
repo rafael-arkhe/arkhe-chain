@@ -1133,52 +1133,6 @@ pub fn spawn_entitlement_subscriber(
     })
 }
 
-/// `GET /v1/billing/plans`: return configured commercial tier Stripe Payment Links
-/// with `client_reference_id` populated from the caller's verified tenant claim.
-pub async fn billing_plans_http(
-    State(state): State<AppState>,
-    caller: crate::ScopedCaller<crate::BillingRead>,
-) -> axum::response::Response {
-    let tenant_id = caller.tenant_id();
-    let Some(cfg) = &state.cloud.stripe_billing else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({"error": "stripe billing is not configured"})),
-        )
-            .into_response();
-    };
-    let mut plans = Vec::new();
-    for tier in arkhe_platform::ALLOWED_PLAN_TIERS {
-        if let Some(base_url) = cfg.payment_links.get(tier) {
-            match arkhe_platform::build_payment_link_url(base_url, &tenant_id) {
-                Ok(checkout_url) => {
-                    plans.push(json!({
-                        "tier": tier,
-                        "checkout_url": checkout_url,
-                        "client_reference_id": tenant_id,
-                    }));
-                }
-                Err(err) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": err.to_string()})),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "tenant_id": tenant_id,
-            "currency": cfg.currency,
-            "plans": plans,
-        })),
-    )
-        .into_response()
-}
-
 /// `GET /v1/billing/portal`: return the configured static Stripe Customer Portal URL
 /// to authenticated callers.
 pub async fn billing_portal_http(

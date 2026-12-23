@@ -89,4 +89,52 @@ document.querySelector('#download').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 document.querySelector('#print').onclick = () => window.print();
-document.querySelector('#prepare').onclick = async () => { const label = document.querySelector('#offline-status'); try { const registration = await navigator.serviceWorker.register('/offline/sw.js', { scope: '/offline/' }); await navigator.serviceWorker.ready; label.textContent = registration.active ? 'Verificador offline preparado. Conteúdo e chaves não são armazenados no cache.' : 'Verificador instalado. Reabra esta página para confirmar o uso offline.'; } catch { label.textContent = 'Não foi possível preparar o cache offline. Use localhost ou HTTPS.'; } };
+
+const OFFLINE_SW_URL = '/offline/sw.js';
+let offlineScriptUrlPolicy = null;
+
+function getOfflineScriptUrlPolicy() {
+  if (offlineScriptUrlPolicy) return offlineScriptUrlPolicy;
+  if (
+    typeof window !== 'undefined' &&
+    window.trustedTypes &&
+    typeof window.trustedTypes.createPolicy === 'function'
+  ) {
+    offlineScriptUrlPolicy = window.trustedTypes.createPolicy('app-html', {
+      createScriptURL(input) {
+        if (input !== OFFLINE_SW_URL) {
+          throw new TypeError(`URL de Service Worker não permitida pela política app-html: ${input}`);
+        }
+        return input;
+      },
+    });
+  }
+  return offlineScriptUrlPolicy;
+}
+
+function createOfflineServiceWorkerUrl() {
+  const policy = getOfflineScriptUrlPolicy();
+  return policy ? policy.createScriptURL(OFFLINE_SW_URL) : OFFLINE_SW_URL;
+}
+
+document.querySelector('#prepare').onclick = async () => {
+  const label = document.querySelector('#offline-status');
+  if (!navigator.serviceWorker) {
+    label.textContent = 'Não foi possível preparar o cache offline. Use localhost ou HTTPS.';
+    return;
+  }
+  try {
+    const scriptUrl = createOfflineServiceWorkerUrl();
+    const registration = await navigator.serviceWorker.register(scriptUrl, { scope: '/offline/' });
+    await navigator.serviceWorker.ready;
+    label.textContent = registration.active
+      ? 'Verificador offline preparado. Conteúdo e chaves não são armazenados no cache.'
+      : 'Verificador instalado. Reabra esta página para confirmar o uso offline.';
+  } catch (error) {
+    if (error instanceof TypeError) {
+      label.textContent = 'Falha de política de segurança ao registrar o Service Worker offline.';
+      throw error;
+    }
+    label.textContent = 'Não foi possível preparar o cache offline. Use localhost ou HTTPS.';
+  }
+};

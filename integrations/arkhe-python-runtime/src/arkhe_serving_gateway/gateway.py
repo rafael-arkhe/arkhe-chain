@@ -34,6 +34,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .contracts import (
     METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL,
     METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
+    METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL,
     PROBLEM_JSON_CONTENT_TYPE,
     AsyncInferenceJobRequest,
     AsyncJobEnqueueResponse,
@@ -290,75 +291,145 @@ _DLP_CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _DLP_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
 _DLP_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
 _RECONCILIATION_ROUTE_V7 = "FS -> R6 -> H5 + L5 + V1"
-_DLP_INVISIBLE_OR_FILLER_CHARS = frozenset(
-    "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
-    "\u200b\u200c\u200d\u200e\u200f"
-    "\u202a\u202b\u202c\u202d\u202e"
-    "\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069"
-    "\u2800\u3164\ufeff\uffa0"
+
+_INVISIBLE_OR_FILLER_CHARS = frozenset(
+    {
+        "\u00ad",
+        "\u034f",
+        "\u061c",
+        "\u115f",
+        "\u1160",
+        "\u17b4",
+        "\u17b5",
+        "\u180e",
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2060",
+        "\u2061",
+        "\u2062",
+        "\u2063",
+        "\u2064",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\u2800",
+        "\u3164",
+        "\ufeff",
+        "\uffa0",
+    }
 )
-_DLP_UTS39_HOMOGLYPHS: dict[str, str] = {
-    # Cirílico minúsculo
-    "\u0430": "a",
-    "\u0435": "e",
-    "\u043e": "o",
-    "\u0440": "p",
-    "\u0441": "c",
-    "\u0443": "y",
-    "\u0445": "x",
-    "\u0455": "s",
-    "\u0456": "i",
-    "\u0458": "j",
-    # Cirílico maiúsculo
-    "\u0405": "S",
-    "\u0406": "I",
-    "\u0408": "J",
-    "\u0410": "A",
-    "\u0412": "B",
-    "\u0415": "E",
-    "\u041a": "K",
-    "\u041c": "M",
-    "\u041d": "H",
-    "\u041e": "O",
-    "\u0420": "P",
-    "\u0421": "C",
-    "\u0422": "T",
-    "\u0425": "X",
-    # Grego minúsculo
-    "\u03b1": "a",
-    "\u03b5": "e",
-    "\u03b9": "i",
-    "\u03bd": "v",
-    "\u03bf": "o",
-    "\u03c1": "p",
-    "\u03c4": "t",
-    # Grego maiúsculo
-    "\u0391": "A",
-    "\u0392": "B",
-    "\u0395": "E",
-    "\u0396": "Z",
-    "\u0397": "H",
-    "\u0399": "I",
-    "\u039a": "K",
-    "\u039c": "M",
-    "\u039d": "N",
-    "\u039f": "O",
-    "\u03a1": "P",
-    "\u03a4": "T",
-    "\u03a5": "Y",
-    "\u03a7": "X",
-}
+
+_UTS39_CONFUSABLE_MAP: dict[int, str] = str.maketrans(
+    {
+        # Cirílico maiúsculo -> Latino ASCII maiúsculo
+        "\u0410": "A",
+        "\u0412": "B",
+        "\u0421": "C",
+        "\u0415": "E",
+        "\u041d": "H",
+        "\u0406": "I",
+        "\u0408": "J",
+        "\u041a": "K",
+        "\u041c": "M",
+        "\u041e": "O",
+        "\u0420": "P",
+        "\u051a": "Q",
+        "\u0405": "S",
+        "\u0422": "T",
+        "\u051c": "W",
+        "\u0425": "X",
+        "\u04ae": "Y",
+        # Cirílico minúsculo -> Latino ASCII minúsculo
+        "\u0430": "a",
+        "\u0441": "c",
+        "\u0501": "d",
+        "\u0435": "e",
+        "\u04bb": "h",
+        "\u0456": "i",
+        "\u0458": "j",
+        "\u043a": "k",
+        "\u043e": "o",
+        "\u0440": "p",
+        "\u051b": "q",
+        "\u0455": "s",
+        "\u0475": "v",
+        "\u051d": "w",
+        "\u0445": "x",
+        "\u0443": "y",
+        # Grego maiúsculo -> Latino ASCII maiúsculo
+        "\u0391": "A",
+        "\u0392": "B",
+        "\u03f9": "C",
+        "\u0395": "E",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u039a": "K",
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03a1": "P",
+        "\u03a4": "T",
+        "\u03a5": "Y",
+        "\u03a7": "X",
+        "\u0396": "Z",
+        # Grego minúsculo -> Latino ASCII minúsculo
+        "\u03b1": "a",
+        "\u03f2": "c",
+        "\u03b5": "e",
+        "\u03b9": "i",
+        "\u03ba": "k",
+        "\u03bf": "o",
+        "\u03c1": "p",
+        "\u03c4": "t",
+        "\u03c5": "u",
+        "\u03bd": "v",
+        "\u03c7": "x",
+        # Pontuação confusável (hífens/travessões, barras e ponto ideográfico)
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2212": "-",
+        "\u2044": "/",
+        "\u2215": "/",
+        "\u3002": ".",
+        "\uff61": ".",
+    }
+)
+
+
+def _is_invisible_or_filler(ch: str) -> bool:
+    """Identifica formatadores `Cf`, fillers invisíveis, seletores de variação e controles ASCII não-whitespace."""
+    if ch in _INVISIBLE_OR_FILLER_CHARS:
+        return True
+    cp = ord(ch)
+    if (
+        (0x00 <= cp <= 0x08)
+        or cp in {0x0B, 0x0C, 0x7F}
+        or (0x0E <= cp <= 0x1F)
+        or (0xFE00 <= cp <= 0xFE0F)
+        or (0xE0000 <= cp <= 0xE007F)
+        or (0xE0100 <= cp <= 0xE01EF)
+    ):
+        return True
+    return unicodedata.category(ch) == "Cf"
 
 
 def _normalize_for_dlp_scan(text: str) -> str:
-    """Normaliza texto para varredura DLP (NFKC + strip de invisíveis/fillers + folding UTS #39)."""
+    """Aplica NFKC + remoção de invisíveis/fillers + folding determinístico UTS #39 antes do scan DLP."""
     nfkc = unicodedata.normalize("NFKC", text)
-    cleaned: list[str] = []
-    for ch in nfkc:
-        if ch in _DLP_INVISIBLE_OR_FILLER_CHARS or unicodedata.category(ch) == "Cf":
-            continue
-        cleaned.append(_DLP_UTS39_HOMOGLYPHS.get(ch, ch))
-    return "".join(cleaned)
+    stripped = "".join(ch for ch in nfkc if not _is_invisible_or_filler(ch))
+    return stripped.translate(_UTS39_CONFUSABLE_MAP)
 
 
 def _extract_markdown_host(url: str) -> str | None:
@@ -376,12 +447,13 @@ def _extract_markdown_host(url: str) -> str | None:
 class EgressDlpScanner:
     """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`.
 
-    Invariante de normalização Unicode canônica (anti-evasão):
-    antes de avaliar canários, credenciais e URLs Markdown exfiltrantes, o texto de egresso
-    passa por normalização NFKC, remoção de caracteres invisíveis/fillers (`U+200B`, `U+2800`,
-    `U+3164`, `U+2060`, `U+00AD`, bidi e categoria `Cf`) e folding determinístico UTS #39 de
-    homóglifos cirílicos/gregos, mantendo validação fail-closed contra spoofing homóglifo da
-    allowlist `GOV1`.
+    Contrato de invariante Unicode/confusables (anti-evasão):
+        Antes de qualquer varredura de canários, credenciais ou URLs Markdown em `scan_egress`,
+        o texto de entrada deve passar por normalização Unicode canônica (`NFKC`), remoção de
+        caracteres invisíveis/fillers (`U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD`, bidi,
+        categoria `Cf` e controles não-whitespace) e folding determinístico UTS #39 de homóglifos
+        cirílicos/gregos e pontuação confusável, mantendo validação fail-closed contra spoofing
+        homóglifo da allowlist `GOV1`.
     """
 
     def __init__(self, policy: EgressDlpPolicy | None = None) -> None:
@@ -393,6 +465,7 @@ class EgressDlpScanner:
         )
         self._v1_evidence_log: list[V1EvidenceEntry] = []
         self._h5_ledger: dict[str, FinalitySinkState] = {}
+        self._dlp_blocks_total: dict[tuple[str, str], int] = {}
 
     @property
     def policy(self) -> EgressDlpPolicy:
@@ -438,6 +511,8 @@ class EgressDlpScanner:
             h5_anchor_digest=hashlib.sha256(digest_input).hexdigest(),
         )
         self._v1_evidence_log.append(entry)
+        block_key = (reason.value, tripwire_channel.value)
+        self._dlp_blocks_total[block_key] = self._dlp_blocks_total.get(block_key, 0) + 1
         return entry
 
     def verify_r0_receipt(
@@ -540,8 +615,8 @@ class EgressDlpScanner:
     ) -> DlpScanDecision:
         """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown.
 
-        Aplica normalização Unicode canônica (NFKC + remoção de invisíveis/fillers + folding UTS #39)
-        antes da varredura fail-closed.
+        Aplica normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding
+        UTS #39) antes da varredura fail-closed.
         """
         if receipt is not None:
             receipt_decision = self.verify_r0_receipt(receipt, tenant_id=tenant_id)
@@ -553,7 +628,7 @@ class EgressDlpScanner:
         if self._policy.block_canaries:
             for token in self._policy.canary_registry.tokens:
                 normalized_token = _normalize_for_dlp_scan(token)
-                if normalized_token in normalized_text:
+                if normalized_token and normalized_token in normalized_text:
                     detail = (
                         "Token canário registrado detectado no egress SSE (bloqueio fail-closed)."
                     )
@@ -570,7 +645,7 @@ class EgressDlpScanner:
                         evidence=evidence,
                     )
             prefix = _normalize_for_dlp_scan(self._policy.canary_registry.prefix or "ARKHE_CANARY_")
-            if prefix in normalized_text:
+            if prefix and prefix in normalized_text:
                 detail = "Token canário sintético ARKHE_CANARY_* detectado no egress SSE."
                 evidence = self._record_v1_violation(
                     tenant_id=tenant_id,
@@ -654,6 +729,19 @@ class EgressDlpScanner:
                         )
 
         return DlpScanDecision(allowed=True)
+
+    def render_prometheus_metrics(self) -> str:
+        """Renderiza o contrato Prometheus `arkhe_serving_egress_dlp_blocks_total{reason,tripwire}` sem PII."""
+        lines = [
+            f"# HELP {METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL} "
+            "Total de bloqueios fail-closed de exfiltracao DLP no egress SSE por motivo e tripwire.",
+            f"# TYPE {METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL} counter",
+        ]
+        for (reason, tripwire), count in sorted(self._dlp_blocks_total.items()):
+            lines.append(
+                f'{METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL}{{reason="{reason}",tripwire="{tripwire}"}} {count}'
+            )
+        return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -3658,6 +3746,7 @@ def create_serving_gateway_app(
             for part in (
                 metrics.render_prometheus(),
                 quota_guard.render_prometheus_metrics(),
+                active_dlp_scanner.render_prometheus_metrics(),
             )
             if part.strip()
         ]

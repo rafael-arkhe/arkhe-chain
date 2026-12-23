@@ -3872,3 +3872,254 @@ def test_independent_assurance_enforces_m7_governance_gate_evidence_ladder():
     assert (
         approved_decision.metadata["m7_governance"]["effective_state"] == "INDEPENDENTLY_REPRODUCED"
     )
+
+
+def test_patchwork_aaca_binding_rejects_missing_mechanism_removed_and_manual_epistemic_state():
+    """Consumidor AACA em patchwork_audit: exige AlgorithmCard v1, mechanism_removed e epistemic_state derivado."""
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_algorithm_card import (
+        AdversarialMechanismTest,
+        build_canonical_competence_graph,
+    )
+    from arkhe_runtime.aaca_gates import (
+        AacaEpistemicState,
+        AacaGateId,
+        AacaGateVerdict,
+        CalibrationEvidence,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.patchwork_audit import (
+        AACA_BOUND_PATCHWORK_ITEMS,
+        AacaPatchworkEvidenceRef,
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        build_aaca_patchwork_evidence_ref,
+        build_default_patchwork_scorecard_v2,
+        verify_aaca_patchwork_evidence_ref,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    assert AACA_BOUND_PATCHWORK_ITEMS == frozenset({"B2", "B4", "D4", "F3", "G1", "G2"})
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.global_agi_validated is False
+
+    # 1. Todos os 6 itens algorítmicos designados no scorecard padrão possuem vínculo AACA válido.
+    for bound_item in sorted(AACA_BOUND_PATCHWORK_ITEMS):
+        assessment = scorecard.items[bound_item]
+        assert assessment.level >= 2
+        assert assessment.aaca_evidence, f"{bound_item} deve conter evidência executável AACA"
+        for ref in assessment.aaca_evidence:
+            assert ref.mechanism_removed.strip()
+            assert len(ref.card_digest) == 64
+            assert len(ref.artifact_digest) == 64
+
+    # 2. Promoção de item em AACA_BOUND_PATCHWORK_ITEMS sem aaca_evidence falha fechado.
+    for bound_item in sorted(AACA_BOUND_PATCHWORK_ITEMS):
+        with pytest.raises(PatchworkAuditError) as exc_missing_aaca:
+            scorecard.promote_item(
+                bound_item,
+                2,
+                evidence=scorecard.items[bound_item].evidence,
+                repo_root=repo_root,
+            )
+        assert exc_missing_aaca.value.reason == "REJECTED_UNTESTED_MECHANISM"
+        assert exc_missing_aaca.value.item_id == bound_item
+
+        with pytest.raises(PatchworkAuditError) as exc_direct_missing:
+            PatchworkItemAssessment(
+                item_id=bound_item,
+                level=2,
+                evidence=scorecard.items[bound_item].evidence,
+                aaca_evidence=(),
+            )
+        assert exc_direct_missing.value.reason == "REJECTED_UNTESTED_MECHANISM"
+        assert exc_direct_missing.value.item_id == bound_item
+
+    # 3. AacaPatchworkEvidenceRef e AlgorithmCard v1 com mechanism_removed vazio -> REJECTED_UNTESTED_MECHANISM.
+    graph = build_canonical_competence_graph()
+    card_a3 = graph.card_by_id("A3")
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("a"),
+        code_digest=_hex64("b"),
+        prompt_config_digest=_hex64("c"),
+        dataset_seed_digest=_hex64("d"),
+        environment_digest=_hex64("e"),
+        evaluator_digest=_hex64("f"),
+    )
+    dep_root = dep_graph.root_digest()
+    signed_a_g2 = sign_gate_evidence(
+        evidence_id="ev-patchwork-f3-ag2",
+        algorithm_id="A3",
+        gate_id=AacaGateId.A_G2,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("2"),
+        metrics={"ece": 0.02, "conformal_coverage": 0.95},
+        evaluated_at=NOW - 100,
+        expires_at=NOW + 3600,
+        evaluator_id="eval-aaca-patchwork",
+        executor_id="exec-aaca-patchwork",
+        evaluator_private_key_hex=eval_priv,
+    )
+    calibration = CalibrationEvidence(
+        ece=0.02,
+        max_ece=0.05,
+        conformal_coverage=0.95,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("3"),
+    )
+    valid_bundle = GateEvidenceBundle(
+        algorithm_id="A3",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G2: signed_a_g2},
+        calibration=calibration,
+    )
+    expected_derivation = derive_epistemic_state(
+        valid_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G2,),
+    )
+    assert expected_derivation.epistemic_state is AacaEpistemicState.CALIBRATED_UNDER_SHIFT
+
+    with pytest.raises(PatchworkAuditError) as exc_empty_mech_ref:
+        AacaPatchworkEvidenceRef(
+            algorithm_id="A3",
+            card_digest=card_a3.canonical_digest(),
+            mechanism_removed="   ",
+            derived_epistemic_state=expected_derivation.epistemic_state.value,
+            artifact_digest=expected_derivation.derivation_digest,
+        )
+    assert exc_empty_mech_ref.value.reason == "REJECTED_UNTESTED_MECHANISM"
+
+    card_without_mechanism = replace(
+        card_a3,
+        adversarial_test=AdversarialMechanismTest(
+            test_name=card_a3.adversarial_test.test_name,
+            mechanism_removed="",
+            expected_failure=card_a3.adversarial_test.expected_failure,
+        ),
+    )
+    with pytest.raises(PatchworkAuditError) as exc_card_no_mech:
+        build_aaca_patchwork_evidence_ref(
+            card=card_without_mechanism,
+            evidence_bundle=valid_bundle,
+            key_registry=key_registry,
+            now=NOW,
+            required_gates=(AacaGateId.A_G2,),
+            item_id="F3",
+        )
+    assert exc_card_no_mech.value.reason == "REJECTED_UNTESTED_MECHANISM"
+    assert exc_card_no_mech.value.item_id == "F3"
+
+    # 4. epistemic_state manual/auto-declarado divergente do artefato -> REJECTED_UNLABELED_CLAIM.
+    bundle_with_manual_claim = replace(
+        valid_bundle,
+        raw_payload={"epistemic_state": "FORMALLY_VERIFIED"},
+    )
+    with pytest.raises(PatchworkAuditError) as exc_manual_payload:
+        build_aaca_patchwork_evidence_ref(
+            card=card_a3,
+            evidence_bundle=bundle_with_manual_claim,
+            key_registry=key_registry,
+            now=NOW,
+            required_gates=(AacaGateId.A_G2,),
+            item_id="F3",
+        )
+    assert exc_manual_payload.value.reason == "REJECTED_UNLABELED_CLAIM"
+    assert exc_manual_payload.value.item_id == "F3"
+
+    with pytest.raises(PatchworkAuditError) as exc_manual_claimed:
+        build_aaca_patchwork_evidence_ref(
+            card=card_a3,
+            evidence_bundle=valid_bundle,
+            key_registry=key_registry,
+            now=NOW,
+            required_gates=(AacaGateId.A_G2,),
+            claimed_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+            item_id="F3",
+        )
+    assert exc_manual_claimed.value.reason == "REJECTED_UNLABELED_CLAIM"
+    assert exc_manual_claimed.value.item_id == "F3"
+
+    # 5. Vínculo válido construído via AlgorithmCardV1 + derive_epistemic_state() promove F3 mantendo C2=0 e trava global.
+    valid_aaca_ref = build_aaca_patchwork_evidence_ref(
+        card=card_a3,
+        evidence_bundle=valid_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G2,),
+        claimed_epistemic_state=AacaEpistemicState.CALIBRATED_UNDER_SHIFT,
+        item_id="F3",
+    )
+    assert valid_aaca_ref.derived_epistemic_state == "CALIBRATED_UNDER_SHIFT"
+    assert valid_aaca_ref.artifact_digest == expected_derivation.derivation_digest
+    assert valid_aaca_ref.mechanism_removed == card_a3.adversarial_test.mechanism_removed
+
+    verified_derivation = verify_aaca_patchwork_evidence_ref(
+        valid_aaca_ref,
+        card=card_a3,
+        evidence_bundle=valid_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G2,),
+        item_id="F3",
+    )
+    assert verified_derivation.derivation_digest == valid_aaca_ref.artifact_digest
+
+    # Adulteração de derived_epistemic_state na referência falha fechado na revalidação.
+    tampered_ref = replace(
+        valid_aaca_ref,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED.value,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_tampered_state:
+        verify_aaca_patchwork_evidence_ref(
+            tampered_ref,
+            card=card_a3,
+            evidence_bundle=valid_bundle,
+            key_registry=key_registry,
+            now=NOW,
+            required_gates=(AacaGateId.A_G2,),
+            item_id="F3",
+        )
+    assert exc_tampered_state.value.reason == "REJECTED_UNLABELED_CLAIM"
+
+    f3_receipt = ExecutionEvidenceReceipt(
+        suite_command=(
+            "pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py "
+            "cognition/arkhe-runtime/tests/test_metacognitive_gate.py"
+        ),
+        git_commit="d74593fdb",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in scorecard.items["F3"].evidence
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    f3_evidence_with_digest = tuple(
+        replace(ref, evidence_digest=f3_receipt.receipt_digest)
+        for ref in scorecard.items["F3"].evidence
+    )
+    promoted = scorecard.promote_item(
+        "F3",
+        3,
+        evidence=f3_evidence_with_digest,
+        aaca_evidence=(valid_aaca_ref,),
+        notes="F3 promovido com vínculo AACA calibrado sob shift.",
+        repo_root=repo_root,
+        execution_receipts=(f3_receipt,),
+    )
+    assert promoted.items["F3"].level == 3
+    assert promoted.items["F3"].aaca_evidence == (valid_aaca_ref,)
+    assert promoted.items["C2"].level == 0
+    assert promoted.global_agi_validated is False

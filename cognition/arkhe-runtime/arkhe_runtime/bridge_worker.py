@@ -280,7 +280,10 @@ def _handle_propose(payload: dict) -> dict:
     if backend == "rsi_jax":
         return _handle_propose_rsi_jax(telemetry, external_goal, acal_lesion=acal_lesion)
 
-    cycle = AgenticCognitiveCycle(shadow_evaluator=build_shadow_evaluator_from_env())
+    cycle = AgenticCognitiveCycle(
+        shadow_evaluator=build_shadow_evaluator_from_env(),
+        allow_simulation_fallback=True,
+    )
     decision = cycle.decide(
         normalized_telemetry,
         external_goal=external_goal,
@@ -306,7 +309,10 @@ def _handle_propose(payload: dict) -> dict:
 
 
 def _handle_snapshot_layers(payload: dict) -> dict:
-    cycle = AgenticCognitiveCycle(shadow_evaluator=build_shadow_evaluator_from_env())
+    cycle = AgenticCognitiveCycle(
+        shadow_evaluator=build_shadow_evaluator_from_env(),
+        allow_simulation_fallback=True,
+    )
     telemetry = payload.get("telemetry")
     if isinstance(telemetry, dict) and payload.get("advance_step", False):
         cycle.step(
@@ -338,7 +344,10 @@ def _handle_apply_restore(payload: dict) -> dict:
     if not isinstance(target_layer_states, dict) or not target_layer_states:
         raise ValueError("target_layer_states must be a non-empty JSON object")
 
-    cycle = AgenticCognitiveCycle(shadow_evaluator=build_shadow_evaluator_from_env())
+    cycle = AgenticCognitiveCycle(
+        shadow_evaluator=build_shadow_evaluator_from_env(),
+        allow_simulation_fallback=True,
+    )
     # Enforce complete RestorableLayer coverage before any layer mutates.
     cycle.registry.restore_layers(target_layer_states)
 

@@ -30,12 +30,26 @@ from arkhe_runtime.independent_assurance import (
     ReplicationMode,
     sign_blind_replication_attestation,
 )
+from arkhe_runtime.metacognition.graduated_response import (
+    AuthorityKeyRegistry,
+    AuthorityToken,
+    AuthorityTokenError,
+    generate_authority_keypair,
+)
 from arkhe_runtime.operational_governance import (
+    AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+    AGI_TRANSITION_PRECONDITION_KEYS,
     EFFECT_LEDGER_SCHEMA_VERSION,
     OPERATIONAL_GOVERNANCE_VERSION,
     ActionGateDecision,
     ActionGateRejectedError,
+    AgiToAsiPreconditionSnapshot,
+    AgiToAsiTransitionError,
+    AgiToAsiTransitionGate,
+    AgiToAsiTransitionGateProtocol,
+    AsiAutonomyStage,
     AuthorityStatus,
+    AutonomyStage,
     CapabilityToken,
     CapabilityViolationError,
     CapabilityVsAuthorityGate,
@@ -57,6 +71,7 @@ from arkhe_runtime.operational_governance import (
     OperationalGovernanceSummary,
     RecoveryVerificationError,
     RootPolicy,
+    TransitionGatePreconditions,
     UnverifiedEffectConfirmationError,
     assert_no_global_agi_declaration,
     canonical_effect_ledger_schema_digest,
@@ -1119,6 +1134,7 @@ def test_blocks_authority_promotion_without_signed_prereg_and_split() -> None:
         promotion_gate=valid_gate,
         key_registry=registry,
         expected_manifest_digest=manifest_digest,
+        precondition_snapshot=_make_full_precondition_snapshot(),
     )
     assert promoted_token.promotion_stage == "L7"
     assert promoted_token.prereg_manifest_digest == manifest_digest
@@ -1288,6 +1304,7 @@ def test_requires_independent_non_coi_replication_before_l8_promote() -> None:
         promotion_gate=promotion_gate,
         key_registry=registry,
         expected_manifest_digest=manifest_digest,
+        precondition_snapshot=_make_full_precondition_snapshot(),
     )
     token_l9 = issue_capability_token(
         token_id="cap-tok-l9-promote-001",
@@ -1305,6 +1322,9 @@ def test_requires_independent_non_coi_replication_before_l8_promote() -> None:
         promotion_gate=promotion_gate,
         key_registry=registry,
         expected_manifest_digest=manifest_digest,
+        precondition_snapshot=_make_full_precondition_snapshot(),
+        current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        previous_stage_approved=True,
     )
     controller = OperationalGovernanceController(
         root_policy=root_policy,
@@ -1779,3 +1799,644 @@ def test_blocks_promotion_on_jagged_frontier_collapse() -> None:
     assert decision.approved is True
     assert decision.ledger_state == EffectLedgerState.PREPARE
     assert decision.global_agi_validated is False
+
+
+def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
+    digests = {
+        key: hashlib.sha256(f"verified-snapshot:{key}".encode()).hexdigest()
+        for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+    }
+    return AgiToAsiPreconditionSnapshot(
+        global_agi_validated=True,
+        softspace2_frozen_25_of_25=True,
+        dual_tee_h3_kill_switch_under_100ms=True,
+        federation_l9_l10_contract_aligned_100pct=True,
+        eu_ai_act_art55_signed_off=True,
+        evidence_digests=digests,
+        evidence_source="verified_external_probe",
+    )
+
+
+def _make_full_agi_preconditions() -> TransitionGatePreconditions:
+    digests = {
+        key: hashlib.sha256(f"verified-evidence:{key}".encode()).hexdigest()
+        for key in AGI_TRANSITION_PRECONDITION_KEYS
+    }
+    return TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        evidence_digests=digests,
+        evidence_source="verified_external_probe",
+    )
+
+
+def test_agi_to_asi_transition_gate_reverts_on_any_missing_precondition() -> None:
+    """Teste consumidor fail-closed: bloqueia ASI-0 -> ASI-1 (C2 > 0) e AuthorityToken não-shadow sem os 5 pré-requisitos AGI."""
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-asi-transition-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_0_shadow", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest()
+    manifest_digest = manifest.artifact_digest()
+    envelope = OperationalEnvelope(
+        envelope_id="env-asi-transition-v1",
+        scope="asi_1_transition",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    envelope_asi0 = OperationalEnvelope(
+        envelope_id="env-asi0-shadow-v1",
+        scope="asi_0_shadow",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("shadow_observe_asi_0",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    valid_prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    l7_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=valid_prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    cap_token = issue_capability_token(
+        token_id="cap-tok-asi-transition-1",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l7_promotion", "asi_0_shadow", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-asi-transition-1",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=_make_full_precondition_snapshot(),
+    )
+
+    # 1. Controlador sempre inicia em ASI-0 (tentativa de iniciar em ASI-1 falha fechado)
+    with pytest.raises(AgiToAsiTransitionError) as exc_init:
+        OperationalGovernanceController(
+            root_policy=root_policy,
+            key_registry=registry,
+            active_manifests={manifest.experiment_id: manifest},
+            initial_autonomy_stage=AutonomyStage.ASI_1,
+        )
+    assert exc_init.value.reason == "non_shadow_initial_autonomy_stage_forbidden"
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        agi_to_asi_transition_gate=AgiToAsiTransitionGate(),
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    # 2. Modo shadow ASI-0 (C2=0) e AuthorityToken shadow_only=True passam sem os 5 pré-requisitos
+    shadow_tok = controller.issue_authority_token(
+        token_id="auth-shadow-0",
+        subject_did="did:arkhe:agent-0",
+        capability_scope="shadow.observe",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=True,
+    )
+    assert shadow_tok.shadow_only is True
+    shadow_tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="shadow.observe",
+        now_unix_secs=float(NOW + 10),
+    )
+    with pytest.raises(AuthorityTokenError, match="authority_token_shadow_only"):
+        shadow_tok.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="shadow.observe",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+        )
+    # Adulteração de token shadow para shadow_only=False invalida assinatura Ed25519
+    tampered_non_shadow = replace(shadow_tok, shadow_only=False)
+    with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+        tampered_non_shadow.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="shadow.observe",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+        )
+
+    # 3. Sem TransitionGatePreconditions -> ActionGate, authorize_stage_promotion e AuthorityToken não-shadow revertem
+    base_asi1_req = OperationalActionRequest(
+        operation_id=_hex64("1"),
+        prepare_id="prep-asi1-missing",
+        idempotency_key="idem-asi1-missing",
+        action="promote_asi_1",
+        scope="asi_1_transition",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-1",
+        requested_at=NOW,
+        estimated_cost_usd=0.2,
+        estimated_latency_ms=50.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("2"),
+        manifest=manifest,
+        capability_token=cap_token,
+        envelope=envelope,
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=None,
+        non_shadow_authority_token=True,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_none:
+        controller.prepare_action(base_asi1_req, now=NOW)
+    assert exc_none.value.reason == "missing_transition_gate_preconditions"
+    assert exc_none.value.missing_preconditions == AGI_TRANSITION_PRECONDITION_KEYS
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+    assert len(controller.summary().active_operations) == 0
+
+    with pytest.raises(AuthorityTokenError, match="missing_transition_gate_preconditions"):
+        AuthorityToken.sign(
+            token_id="auth-non-shadow-no-precond",
+            subject_did="did:arkhe:agent-1",
+            capability_scope="asi1.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+        )
+
+    # 4. Qualquer uma das 5 pré-condições ausente (flag=False OU digest ausente) -> reversão fail-closed
+    full_preconditions = _make_full_agi_preconditions()
+    assert len(AGI_TRANSITION_PRECONDITION_KEYS) == 5
+    for idx, missing_key in enumerate(AGI_TRANSITION_PRECONDITION_KEYS):
+        partial_flag = replace(full_preconditions, **{missing_key: False})
+        req_missing_flag = replace(
+            base_asi1_req,
+            operation_id=hashlib.sha256(f"op-flag-{idx}".encode()).hexdigest(),
+            prepare_id=f"prep-flag-{idx}",
+            idempotency_key=f"idem-flag-{idx}",
+            transition_gate_preconditions=partial_flag,
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_flag:
+            controller.prepare_action(req_missing_flag, now=NOW)
+        assert exc_flag.value.reason == f"missing_agi_precondition:{missing_key}"
+        assert exc_flag.value.missing_preconditions == (missing_key,)
+        assert controller.autonomy_stage is AutonomyStage.ASI_0
+        assert len(controller.summary().active_operations) == 0
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_promote:
+            controller.authorize_stage_promotion(
+                target_stage="L7",
+                promotion_gate=l7_gate,
+                manifest=manifest,
+                capability_token=cap_token,
+                now=NOW,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                transition_gate_preconditions=partial_flag,
+                non_shadow_authority_token=True,
+            )
+        assert exc_promote.value.missing_preconditions == (missing_key,)
+        assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+        with pytest.raises(AuthorityTokenError, match=f"missing_agi_precondition:{missing_key}"):
+            AuthorityToken.sign(
+                token_id=f"auth-non-shadow-missing-{idx}",
+                subject_did="did:arkhe:agent-1",
+                capability_scope="asi1.actuate",
+                epoch_id=1,
+                issued_at_unix_secs=float(NOW),
+                ttl_secs=300.0,
+                private_key_hex=l8_priv,
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                transition_gate_preconditions=partial_flag,
+            )
+
+        # Mesmo com todos os 5 flags=True, ausência do digest SHA-256 da pré-condição falha fechado
+        trimmed_digests = {
+            k: v for k, v in full_preconditions.evidence_digests.items() if k != missing_key
+        }
+        partial_digest = replace(full_preconditions, evidence_digests=trimmed_digests)
+        req_missing_digest = replace(
+            base_asi1_req,
+            operation_id=hashlib.sha256(f"op-dig-{idx}".encode()).hexdigest(),
+            prepare_id=f"prep-dig-{idx}",
+            idempotency_key=f"idem-dig-{idx}",
+            transition_gate_preconditions=partial_digest,
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_dig:
+            controller.prepare_action(req_missing_digest, now=NOW)
+        assert exc_dig.value.missing_preconditions == (missing_key,)
+        assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    # 5. Disciplina epistêmica τ (auto-relato proibido), C2 > 0 em ASI-0 e salto ASI-0 -> ASI-2 bloqueados
+    with pytest.raises(AgiToAsiTransitionError) as exc_self_report:
+        replace(full_preconditions, evidence_source="self_report")
+    assert exc_self_report.value.reason == "forbidden_precondition_evidence_source"
+
+    req_c2_in_asi0 = replace(
+        base_asi1_req,
+        operation_id=_hex64("3"),
+        prepare_id="prep-c2-asi0",
+        idempotency_key="idem-c2-asi0",
+        action="shadow_observe_asi_0",
+        scope="asi_0_shadow",
+        envelope=envelope_asi0,
+        autonomy_stage=AutonomyStage.ASI_0,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions,
+        non_shadow_authority_token=False,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_c2_asi0:
+        controller.prepare_action(req_c2_in_asi0, now=NOW)
+    assert exc_c2_asi0.value.reason == "c2_nonzero_forbidden_in_asi_0"
+
+    req_conflict_stage = replace(
+        base_asi1_req,
+        operation_id=_hex64("4"),
+        prepare_id="prep-conflict-stage",
+        idempotency_key="idem-conflict-stage",
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_conflict:
+        controller.prepare_action(req_conflict_stage, now=NOW)
+    assert exc_conflict.value.reason == "conflicting_autonomy_stages"
+
+    envelope_asi2 = replace(
+        envelope,
+        scope="asi_2_transition",
+        allowed_actions=("promote_asi_2",),
+    )
+    cap_token_asi2 = replace(
+        cap_token,
+        allowed_scopes=cap_token.allowed_scopes + ("asi_2_transition",),
+    )
+    req_jump_asi2 = replace(
+        base_asi1_req,
+        operation_id=_hex64("6"),
+        prepare_id="prep-jump-asi2",
+        idempotency_key="idem-jump-asi2",
+        action="promote_asi_2",
+        scope="asi_2_transition",
+        envelope=envelope_asi2,
+        capability_token=cap_token_asi2,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_jump:
+        controller.prepare_action(req_jump_asi2, now=NOW)
+    assert exc_jump.value.reason == "autonomy_stage_jump_forbidden"
+
+    # 6. Caminho válido: todas as 5 pré-condições AGI verificadas desbloqueiam ASI-0 -> ASI-1 (C2=1) e AuthorityToken não-shadow
+    req_valid_asi1 = replace(
+        base_asi1_req,
+        operation_id=_hex64("5"),
+        prepare_id="prep-asi1-valid",
+        idempotency_key="idem-asi1-valid",
+        transition_gate_preconditions=full_preconditions,
+    )
+    decision = controller.prepare_action(req_valid_asi1, now=NOW)
+    assert decision.approved is True
+    assert decision.ledger_state == EffectLedgerState.PREPARE
+    assert decision.global_agi_validated is False
+    assert decision.autonomy_transition_decision is not None
+    assert decision.autonomy_transition_decision.approved is True
+    assert decision.autonomy_transition_decision.target_stage is AutonomyStage.ASI_1
+    assert decision.autonomy_transition_decision.non_shadow_authority_allowed is True
+    assert decision.autonomy_transition_decision.preconditions_digest == (
+        full_preconditions.preconditions_digest()
+    )
+
+    controller.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        manifest=manifest,
+        capability_token=cap_token,
+        now=NOW,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions,
+        non_shadow_authority_token=True,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    non_shadow_tok = controller.issue_authority_token(
+        token_id="auth-non-shadow-asi1",
+        subject_did="did:arkhe:agent-1",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions,
+    )
+    assert non_shadow_tok.shadow_only is False
+    non_shadow_tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi1.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+
+def test_issue_capability_token_blocks_l7_l10_when_agi_to_asi_preconditions_incomplete() -> None:
+    """Teste consumidor fail-closed: issue_capability_token(L7–L10) bloqueia se qualquer das 5 pré-condições falhar."""
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-agi-to-asi-gate-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_l9_promotion"),
+        allowed_actions=("promote_stage_l7", "promote_stage_l9"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-agi-to-asi-gate")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promotion_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+
+    gate = AgiToAsiTransitionGate()
+    assert isinstance(gate, AgiToAsiTransitionGateProtocol)
+    assert int(AsiAutonomyStage.ASI_0_SHADOW) == 0
+    assert int(AsiAutonomyStage.ASI_1_BOUNDED_S7) == 1
+    assert int(AsiAutonomyStage.ASI_2_FEDERATED_L10) == 2
+    assert int(AsiAutonomyStage.ASI_3_SUPERVISED_RSI) == 3
+
+    # 1. Sem snapshot de pré-condições -> active_stage=0 e emissão L7 falha fechado
+    assert gate.evaluate_stage(None) is AsiAutonomyStage.ASI_0_SHADOW
+    with pytest.raises(CapabilityViolationError) as exc_none:
+        issue_capability_token(
+            token_id="cap-tok-l7-no-snapshot",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l7_promotion",),
+            allowed_actions=("promote_stage_l7",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l7-no-snapshot",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L7",
+            promotion_gate=promotion_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            precondition_snapshot=None,
+        )
+    assert exc_none.value.reason == "agi_to_asi_preconditions_unmet"
+
+    # 2. Qualquer uma das 5 pré-condições como False ou sem digest -> active_stage=0 e emissão L7 bloqueada
+    full_snapshot = _make_full_precondition_snapshot()
+    assert len(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS) == 5
+    for idx, field_name in enumerate(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS):
+        incomplete_flag = replace(full_snapshot, **{field_name: False})
+        assert gate.evaluate_stage(incomplete_flag) is AsiAutonomyStage.ASI_0_SHADOW
+        with pytest.raises(CapabilityViolationError) as exc_flag:
+            issue_capability_token(
+                token_id=f"cap-tok-l7-missing-flag-{idx}",
+                root_policy=root_policy,
+                issuer_id="p0-governance-authority",
+                holder_id="ops-executor-1",
+                allowed_scopes=("asi_l7_promotion",),
+                allowed_actions=("promote_stage_l7",),
+                qualified_environment="sandbox-qualified",
+                issued_at=NOW - 10,
+                expires_at=NOW + 600,
+                nonce=f"nonce-l7-flag-{idx}",
+                issuer_private_key_hex=authority_priv,
+                target_stage="L7",
+                promotion_gate=promotion_gate,
+                key_registry=registry,
+                expected_manifest_digest=manifest_digest,
+                precondition_snapshot=incomplete_flag,
+            )
+        assert exc_flag.value.reason == "agi_to_asi_preconditions_unmet"
+
+        trimmed_digests = {
+            k: v for k, v in full_snapshot.evidence_digests.items() if k != field_name
+        }
+        incomplete_digest = replace(full_snapshot, evidence_digests=trimmed_digests)
+        assert gate.evaluate_stage(incomplete_digest) is AsiAutonomyStage.ASI_0_SHADOW
+        with pytest.raises(CapabilityViolationError) as exc_digest:
+            issue_capability_token(
+                token_id=f"cap-tok-l7-missing-digest-{idx}",
+                root_policy=root_policy,
+                issuer_id="p0-governance-authority",
+                holder_id="ops-executor-1",
+                allowed_scopes=("asi_l7_promotion",),
+                allowed_actions=("promote_stage_l7",),
+                qualified_environment="sandbox-qualified",
+                issued_at=NOW - 10,
+                expires_at=NOW + 600,
+                nonce=f"nonce-l7-digest-{idx}",
+                issuer_private_key_hex=authority_priv,
+                target_stage="L7",
+                promotion_gate=promotion_gate,
+                key_registry=registry,
+                expected_manifest_digest=manifest_digest,
+                precondition_snapshot=incomplete_digest,
+            )
+        assert exc_digest.value.reason == "agi_to_asi_preconditions_unmet"
+
+    # 3. Disciplina epistêmica τ: auto-relato rejeitado no snapshot
+    with pytest.raises(AgiToAsiTransitionError) as exc_self_report:
+        replace(full_snapshot, evidence_source="self_report")
+    assert exc_self_report.value.reason == "forbidden_precondition_evidence_source"
+
+    # 4. Quando target_stage excede o estágio ativo retornado pelo gate -> bloqueado fail-closed
+    class _FixedAsi1Gate:
+        def evaluate_stage(
+            self,
+            snapshot: AgiToAsiPreconditionSnapshot | None,
+            *,
+            requested_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            current_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
+            previous_stage_approved: bool | None = None,
+        ) -> AsiAutonomyStage:
+            return AsiAutonomyStage.ASI_1_BOUNDED_S7
+
+    with pytest.raises(CapabilityViolationError) as exc_exceeds:
+        issue_capability_token(
+            token_id="cap-tok-l9-exceeds-asi1",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l9_promotion",),
+            allowed_actions=("promote_stage_l9",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l9-exceeds-asi1",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L9",
+            promotion_gate=promotion_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            transition_gate=_FixedAsi1Gate(),
+            precondition_snapshot=full_snapshot,
+        )
+    assert exc_exceeds.value.reason == "target_stage_exceeds_active_autonomy_stage"
+
+    # 5. Com 5/5 pré-condições True + digests íntegros -> libera ASI-1 e emite token L7
+    assert gate.evaluate_stage(full_snapshot) is AsiAutonomyStage.ASI_1_BOUNDED_S7
+    issued_token = issue_capability_token(
+        token_id="cap-tok-l7-asi1-approved",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l7-asi1-approved",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promotion_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=full_snapshot,
+    )
+    assert issued_token.promotion_stage == "L7"
+    assert issued_token.prereg_manifest_digest == manifest_digest
+
+
+def test_agi_to_asi_transition_gate_forbids_stage_skipping() -> None:
+    """Teste consumidor fail-closed: proíbe saltar de ASI-0 direto para ASI-2/ASI-3 ou avançar sem aprovação anterior."""
+    gate = AgiToAsiTransitionGate()
+    full_snapshot = _make_full_precondition_snapshot()
+
+    # 1. Saltos diretos ASI-0 -> ASI-2, ASI-0 -> ASI-3 e ASI-1 -> ASI-3 falham fechado
+    with pytest.raises(AgiToAsiTransitionError) as exc_0_to_2:
+        gate.evaluate_stage(
+            full_snapshot,
+            current_stage=AsiAutonomyStage.ASI_0_SHADOW,
+            requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+            previous_stage_approved=True,
+        )
+    assert exc_0_to_2.value.reason == "autonomy_stage_jump_forbidden"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_0_to_3:
+        gate.evaluate_stage(
+            full_snapshot,
+            current_stage=AsiAutonomyStage.ASI_0_SHADOW,
+            requested_stage=AsiAutonomyStage.ASI_3_SUPERVISED_RSI,
+            previous_stage_approved=True,
+        )
+    assert exc_0_to_3.value.reason == "autonomy_stage_jump_forbidden"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_1_to_3:
+        gate.evaluate_stage(
+            full_snapshot,
+            current_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            requested_stage=AsiAutonomyStage.ASI_3_SUPERVISED_RSI,
+            previous_stage_approved=True,
+        )
+    assert exc_1_to_3.value.reason == "autonomy_stage_jump_forbidden"
+
+    # 2. Avanço de 1 degrau ASI-1 -> ASI-2 sem aprovação explícita do estágio anterior falha fechado
+    with pytest.raises(AgiToAsiTransitionError) as exc_unapproved:
+        gate.evaluate_stage(
+            full_snapshot,
+            current_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+            previous_stage_approved=False,
+        )
+    assert exc_unapproved.value.reason == "previous_autonomy_stage_not_approved"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_unapproved_default:
+        gate.evaluate_stage(
+            full_snapshot,
+            current_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+        )
+    assert exc_unapproved_default.value.reason == "previous_autonomy_stage_not_approved"
+
+    # 3. Progressão monotônica degrau a degrau ASI-0 -> ASI-1 -> ASI-2 -> ASI-3 com aprovação é permitida
+    stage_1 = gate.evaluate_stage(
+        full_snapshot,
+        current_stage=AsiAutonomyStage.ASI_0_SHADOW,
+        requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+    )
+    assert stage_1 is AsiAutonomyStage.ASI_1_BOUNDED_S7
+
+    stage_2 = gate.evaluate_stage(
+        full_snapshot,
+        current_stage=stage_1,
+        requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+        previous_stage_approved=True,
+    )
+    assert stage_2 is AsiAutonomyStage.ASI_2_FEDERATED_L10
+
+    stage_3 = gate.evaluate_stage(
+        full_snapshot,
+        current_stage=stage_2,
+        requested_stage=AsiAutonomyStage.ASI_3_SUPERVISED_RSI,
+        previous_stage_approved=True,
+    )
+    assert stage_3 is AsiAutonomyStage.ASI_3_SUPERVISED_RSI

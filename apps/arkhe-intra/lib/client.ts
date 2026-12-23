@@ -173,6 +173,41 @@ export function buildCertificateExportHref(id: string): string {
   return `/api/documents/${encodeURIComponent(normalizedId)}/export`;
 }
 
+export function buildLoginRedirectHref(
+  pathname?: string | null,
+  search?: string | null,
+): string {
+  if (typeof pathname !== 'string') return '/login';
+  const trimmedPath = pathname.trim();
+  if (
+    !trimmedPath ||
+    !trimmedPath.startsWith('/') ||
+    trimmedPath.startsWith('//') ||
+    trimmedPath.startsWith('/\\') ||
+    /[\r\n]/.test(trimmedPath)
+  ) {
+    return '/login';
+  }
+  if (
+    trimmedPath === '/' ||
+    trimmedPath === '/login' ||
+    trimmedPath.startsWith('/login/') ||
+    trimmedPath.startsWith('/login?')
+  ) {
+    return '/login';
+  }
+
+  const trimmedSearch = typeof search === 'string' ? search.trim() : '';
+  const normalizedSearch =
+    trimmedSearch && trimmedSearch !== '?' && !/[\r\n]/.test(trimmedSearch)
+      ? trimmedSearch.startsWith('?')
+        ? trimmedSearch
+        : `?${trimmedSearch}`
+      : '';
+
+  return `/login?next=${encodeURIComponent(`${trimmedPath}${normalizedSearch}`)}`;
+}
+
 export function extractInviteTokenFromHash(hash: string | null | undefined): string | null {
   if (!hash) return null;
   const trimmed = hash.startsWith('#') ? hash.slice(1) : hash;
@@ -456,6 +491,47 @@ export function normalizeHexPublicKey(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
+export type PixOutcomeInput = {
+  verdict?: string;
+  decision?: string;
+  paymentConfirmed?: boolean;
+  [key: string]: unknown;
+};
+
+export type PixOutcomeClassification = {
+  isError: boolean;
+  message: string;
+};
+
+export function classifyPixOutcome(
+  result: PixOutcomeInput | null | undefined,
+): PixOutcomeClassification {
+  const decision = typeof result?.decision === 'string' ? result.decision.trim() : '';
+  if (decision.startsWith('REJECT_')) {
+    return {
+      isError: true,
+      message: `Recibo rejeitado pela política do operador (${decision}). Pagamento não confirmado.`,
+    };
+  }
+  if (decision === 'SETTLEMENT_CONFIRMED' || result?.paymentConfirmed === true) {
+    return {
+      isError: false,
+      message:
+        'Liquidação Pix confirmada pela política do operador. Autorização KYA ainda requer verificação externa.',
+    };
+  }
+  if (result?.verdict === 'signature_valid_synthetic') {
+    return {
+      isError: false,
+      message: 'Assinatura válida · synthetic-poc. Pagamento e autorização KYA não confirmados.',
+    };
+  }
+  return {
+    isError: true,
+    message: 'Não verificável.',
+  };
+}
+
 export const PIX_RECEIPT_MAX_BYTES = 32768;
 
 export type PixReceiptFileSizeValidation =
@@ -522,18 +598,30 @@ export type ClipboardLike = {
   writeText?: (text: string) => Promise<void>;
 };
 
+export type ClipboardCopyResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
 export const CLIPBOARD_UNAVAILABLE_ERROR =
   'A área de transferência não está disponível neste navegador.';
+
+export const CLIPBOARD_WRITE_ERROR =
+  'Não foi possível copiar para a área de transferência.';
 
 export async function copyTextToClipboard(
   text: string,
   clipboard: ClipboardLike | null | undefined = typeof navigator !== 'undefined'
     ? navigator.clipboard
     : undefined,
-): Promise<void> {
+): Promise<ClipboardCopyResult> {
   if (typeof clipboard?.writeText !== 'function') {
-    throw new Error(CLIPBOARD_UNAVAILABLE_ERROR);
+    return { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR };
   }
-  await clipboard.writeText(text);
+  try {
+    await clipboard.writeText(text);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: CLIPBOARD_WRITE_ERROR };
+  }
 }
 

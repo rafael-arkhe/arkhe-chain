@@ -84,7 +84,9 @@ kind: Rollout
 metadata:
   name: {{ $name }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels: { app.kubernetes.io/name: {{ $name }} }
   {{- include "arkhe-service.podTemplate" . | nindent 2 }}

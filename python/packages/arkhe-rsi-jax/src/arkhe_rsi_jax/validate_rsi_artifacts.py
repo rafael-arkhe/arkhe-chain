@@ -685,10 +685,29 @@ def emit_split_ablation_reports(
         order_trend_text_out.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
+def validate_neural_stability_summary(
+    summary: Any,
+    *,
+    policy_thresholds: rsi_provenance.TransformerStabilityThresholds | None = None,
+    source: str = "<neural_stability_summary>",
+) -> dict[str, Any]:
+    """Valida ``neural_stability_summary`` (A-G8 / AACA-I6) em modo fail-closed."""
+    try:
+        return rsi_provenance.validate_neural_stability_summary_contract(
+            summary,
+            policy_thresholds=policy_thresholds,
+            source=source,
+        )
+    except ValueError as exc:
+        raise ArtifactValidationError(str(exc)) from exc
+
+
 def validate_ablation_outputs(
     artifact_dir: Path,
     *,
     min_seeds: int = 10,
+    require_neural_stability: bool = False,
+    stability_thresholds: rsi_provenance.TransformerStabilityThresholds | None = None,
 ) -> dict[str, Any]:
     """Valida relatorios JSON e texto da ablacao pareada."""
     json_path = artifact_dir / "ablation_all.json"
@@ -756,6 +775,18 @@ def validate_ablation_outputs(
             except ValueError as exc:
                 raise ArtifactValidationError(str(exc)) from exc
 
+    validated_stability: dict[str, Any] | None = None
+    if "neural_stability_summary" in report and report["neural_stability_summary"] is not None:
+        validated_stability = validate_neural_stability_summary(
+            report["neural_stability_summary"],
+            policy_thresholds=stability_thresholds,
+            source=f"{json_path}:neural_stability_summary",
+        )
+    elif require_neural_stability:
+        raise ArtifactValidationError(
+            f"{json_path}: campo obrigatorio 'neural_stability_summary' ausente (A-G8 / AACA-I6)"
+        )
+
     return {
         "json_report": str(json_path),
         "stress_text": str(stress_txt),
@@ -765,6 +796,8 @@ def validate_ablation_outputs(
         "stress_regimes": len(suites["stress"]),
         "order_trend_regimes": len(suites["order-trend"]),
         "non_finite_count": non_finite,
+        "neural_stability_verified": validated_stability is not None,
+        "neural_stability_summary": validated_stability,
     }
 
 
@@ -1411,6 +1444,7 @@ def validate_artifact_bundle(
     require_checkpoints: bool = True,
     require_evidence: bool = True,
     require_ablation: bool = True,
+    require_neural_stability: bool = False,
     require_lean_kernel: bool = False,
     require_certificates: bool = False,
     require_alignment_metrics: bool = False,
@@ -1577,7 +1611,11 @@ def validate_artifact_bundle(
 
     ablation_summary: dict[str, Any] | None = None
     if require_ablation or (artifact_dir / "ablation_all.json").exists():
-        ablation_summary = validate_ablation_outputs(artifact_dir, min_seeds=min_seeds)
+        ablation_summary = validate_ablation_outputs(
+            artifact_dir,
+            min_seeds=min_seeds,
+            require_neural_stability=require_neural_stability,
+        )
         for key in ("json_report", "stress_text", "order_trend_text"):
             ablation_summary[key] = Path(ablation_summary[key]).relative_to(artifact_dir).as_posix()
 
@@ -1826,6 +1864,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--require-evidence", action="store_true")
     parser.add_argument("--require-ablation", action="store_true")
     parser.add_argument(
+        "--require-neural-stability",
+        action="store_true",
+        help=(
+            "Exige bloco neural_stability_summary (A-G8 / AACA-I6) valido e "
+            "sem colapso VJP/atencao em ablation_all.json."
+        ),
+    )
+    parser.add_argument(
         "--require-lean-kernel",
         action="store_true",
         help="Exige a biblioteca Lean AGIKernel compilada para validar evidências e checkpoints.",
@@ -1914,6 +1960,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_checkpoints=args.require_checkpoints,
             require_evidence=args.require_evidence,
             require_ablation=args.require_ablation,
+            require_neural_stability=args.require_neural_stability,
             require_lean_kernel=args.require_lean_kernel,
             require_certificates=args.require_certificates,
             require_alignment_metrics=args.require_alignment_metrics,

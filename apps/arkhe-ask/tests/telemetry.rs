@@ -93,6 +93,33 @@ async fn metrics_and_spans_include_failures_and_pipeline_without_sensitive_label
             .collect()
             .await
             .unwrap();
+        let rag_rejections_before = arkhe_rag::retrieval::rag_security_rejections_total();
+        let security_ctx = arkhe_rag::retrieval::RetrievalSecurityContext::new(
+            "tenant-sensitive",
+            ["analyst"],
+            arkhe_rag::retrieval::ClearanceLevel::Internal,
+        )
+        .unwrap();
+        let filtered = arkhe_rag::retrieval::filter_authorized_chunks(
+            &security_ctx,
+            &[arkhe_rag::retrieval::RetrievedChunkCandidate {
+                chunk_id: "cross-tenant-deny".into(),
+                score: 0.99,
+                text: "body-sensitive".into(),
+                tenant_id: Some("tenant-other".into()),
+                clearance_level: Some(arkhe_rag::retrieval::ClearanceLevel::Public),
+                allowed_roles: std::collections::BTreeSet::new(),
+                expires_at_ms: None,
+            }],
+        )
+        .unwrap();
+        assert!(filtered.authorized.is_empty());
+        assert_eq!(filtered.rejections.len(), 1);
+        let rag_rejections_after = arkhe_rag::retrieval::rag_security_rejections_total();
+        assert!(
+            rag_rejections_after > rag_rejections_before,
+            "contador arkhe_rag_security_rejections_total deve incrementar após rejeição cross-tenant"
+        );
         let response = app
             .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
             .await
@@ -105,6 +132,24 @@ async fn metrics_and_spans_include_failures_and_pipeline_without_sensitive_label
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let metrics = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(metrics.contains("arkhe_gate_decisions_total"));
+        let rag_sec_line = metrics
+            .lines()
+            .find(|line| {
+                !line.starts_with('#')
+                    && line.starts_with(arkhe_rag::retrieval::METRIC_RAG_SECURITY_REJECTIONS_TOTAL)
+            })
+            .unwrap_or_else(|| {
+                panic!("métrica arkhe_rag_security_rejections_total ausente em /metrics:\n{metrics}")
+            });
+        let rag_sec_val: u64 = rag_sec_line
+            .split_whitespace()
+            .last()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("valor inválido na linha Prometheus: {rag_sec_line}"));
+        assert!(
+            rag_sec_val >= rag_rejections_after,
+            "valor exportado ({rag_sec_val}) deve refletir o contador interno ({rag_rejections_after})"
+        );
         for secret in [
             "tenant-sensitive",
             "token-sensitive",

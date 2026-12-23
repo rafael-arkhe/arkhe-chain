@@ -16,13 +16,15 @@ use std::time::SystemTime;
 
 pub mod billing;
 pub mod broker;
+pub mod charge_skeleton;
 pub mod cloud_auth;
 pub mod customer_sla;
+pub mod saas_governance;
 pub mod telemetry;
 
 pub use billing::{
-    build_payment_link_url, build_stripe_usage_payload, commercial_plans, default_plan_catalog,
-    hmac_sha256, is_entitled_status, is_valid_plan_tier, sign_stripe_webhook_payload,
+    build_stripe_usage_payload, commercial_plans, default_plan_catalog, hmac_sha256,
+    is_entitled_status, is_valid_plan_tier, sign_stripe_webhook_payload,
     validate_stripe_hosted_url, verify_stripe_webhook_signature, BillingLedger, CommercialPlan,
     LedgerMeterEvent, SettledInvoice, StripeBillingConfig, StripeBillingWebhookEvent,
     StripeCheckoutConfig, StripeUsageEventData, StripeUsagePayload, StripeWebhookEvent,
@@ -37,6 +39,16 @@ pub use broker::{
     BILLING_METER_EVENTS_TOPIC, DEFAULT_METER_CONSUMER_GROUP, ENTITLEMENT_UPDATE_SCHEMA,
     METER_EVENT_SCHEMA,
 };
+pub use charge_skeleton::{
+    ChargeCandidateAct, ChargeError, ChargeReceiptV1H5, ChargeSink, DeterministicChargeEngine,
+    ExternalReceiptVerificationSpec, ExternalVerificationVerdict, FinalitySinkState,
+    G0GateDecision, Med2DisputePolicy, PspRail, PspSettlementProof, Ring6Attestation,
+    Ring6PolicyContext, Ring6Verdict, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink,
+    SingleUseChargeToken, SingleUseReplayGuard, CHARGE_CANDIDATE_ACT_SCHEMA,
+    CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA, CHARGE_RECEIPT_EXTERNAL_VERIFIER_SPEC_SCHEMA,
+    CHARGE_RECEIPT_V1_H5_SCHEMA, CHARGE_SINGLE_USE_SCHEMA, RING6_CANONICAL_ESCALATION_PATH,
+    V1_H5_RECONCILIATION_ROUTE, WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
+};
 pub use cloud_auth::{
     b64url_decode, b64url_encode, sign_oidc_jwt, verify_oidc_jwt, JwkEd25519, KmsKeyRing,
     KmsKeyStatus, KmsKeyVersion, OidcClaims, OidcConfig, RateLimitDecision, RevocationBoxFuture,
@@ -45,6 +57,15 @@ pub use cloud_auth::{
 };
 pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+};
+pub use saas_governance::{
+    evaluate_pricing_gate, resolve_effective_entitlements, validate_pricing_boot_config,
+    CacPaybackInput, CacPaybackReport, CohortPricingPolicy, ContributionMarginInput,
+    EffectiveEntitlements, ExpiringGrant, LtvCacInput, LtvCacReport, LtvMethod,
+    MetricDefinitionVersion, MrrArrReport, OwnedExpiringFlag, PricingBootConfig,
+    PricingFlagDomain, PricingGateDecision, PricingGateVerdict, RetentionCohortInput,
+    RetentionReport, SaasGovernanceError, SaasMetricsRegistry, PRICING_GATE_DECISION_SCHEMA,
+    SAAS_GOVERNANCE_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";

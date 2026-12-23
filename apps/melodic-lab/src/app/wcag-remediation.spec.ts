@@ -20,6 +20,7 @@ import { AccessibleSelect, AccessibleTextInput } from './shared/accessible-form-
 import { AsyncStatusBanner, DeferredPanelError } from './shared/async-state-primitives';
 import {
   WCAG_TOKEN_CONTRACT,
+  expectAccessibleAmberControlBorder,
   expectContrastTokenClasses,
   expectMelodicControlBorder,
   expectMinTargetSizeClasses,
@@ -331,7 +332,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       Array.from(headerEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
         b.textContent?.includes('Relatório e Hashes'),
       ) ?? null;
-    expectMelodicControlBorder(reportBtn, 'Header Relatório e Hashes');
+    expectAccessibleAmberControlBorder(reportBtn, 'Header Relatório e Hashes');
 
     // YoutubeMusicExplorer pop-up blocked fallback link
     vi.spyOn(window, 'open').mockReturnValue(null);
@@ -344,7 +345,10 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       Array.from(ytEl.querySelectorAll<HTMLAnchorElement>('a')).find((a) =>
         a.textContent?.includes('Abrir busca no YT Music'),
       ) ?? null;
-    expectMelodicControlBorder(ytFallbackLink, 'YoutubeMusicExplorer Abrir busca no YT Music');
+    expectAccessibleAmberControlBorder(
+      ytFallbackLink,
+      'YoutubeMusicExplorer Abrir busca no YT Music',
+    );
 
     // MelodicContourD3 mode toggle group and toggle buttons
     const contourFixture = TestBed.createComponent(MelodicContourD3);

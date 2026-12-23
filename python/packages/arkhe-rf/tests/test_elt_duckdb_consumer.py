@@ -12,11 +12,14 @@ import duckdb
 import numpy as np
 import pytest
 
+from arkhe_rf import quantum_pipeline
 from arkhe_rf.elt_contract import (
     ELT_MANIFEST_SCHEMA_VERSION,
+    REASON_REJECTED_LEAKAGE,
     ColumnContract,
     ELTContractError,
     QualityInvariant,
+    SplitContract,
     TabularFeatureExtractor,
     TabularFeatureSpec,
     compute_file_sha256,
@@ -584,3 +587,259 @@ def test_ci_workflows_declare_arkhe_rf_analytics_extra() -> None:
         'pyproject.toml raiz deve declarar `analytics = ["arkhe-rf[analytics]"]` em '
         "[project.optional-dependencies]."
     )
+
+
+def _write_split_fixture_parquet(
+    rows: list[tuple[int, str, str, int, float]],
+    path: Path,
+) -> None:
+    """Grava fixture tabular com colunas de partição, grupo e timestamp em Parquet via DuckDB."""
+    conn = duckdb.connect(database=":memory:")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE split_frames (
+                frame_id BIGINT,
+                split VARCHAR,
+                group_id VARCHAR,
+                event_ts BIGINT,
+                snr_db DOUBLE
+            )
+            """
+        )
+        conn.executemany("INSERT INTO split_frames VALUES (?, ?, ?, ?, ?)", rows)
+        escaped = str(path.resolve()).replace("'", "''")
+        conn.execute(f"COPY split_frames TO '{escaped}' (FORMAT PARQUET)")
+    finally:
+        conn.close()
+
+
+def test_elt_duckdb_rejects_group_and_temporal_leakage_and_fits_stats_on_train_only(
+    tmp_path: Path,
+) -> None:
+    """Garante ajuste exclusivo em `train` (zscore/minmax) e rejeição fail-closed de vazamento."""
+    extractor = DuckDBTabularFeatureExtractor(threads=1)
+    split_contract = SplitContract(
+        split_column="split",
+        train_label="train",
+        time_column="event_ts",
+        group_column="group_id",
+    )
+
+    # 1) Dataset íntegro com outliers extremos assimétricos apenas no split `test`.
+    clean_parquet = tmp_path / "split_clean.parquet"
+    _write_split_fixture_parquet(
+        [
+            (1, "train", "grp_a", 100, 10.0),
+            (2, "train", "grp_a", 200, 20.0),
+            (3, "train", "grp_b", 300, 30.0),
+            (4, "train", "grp_b", 400, 40.0),
+            (5, "test", "grp_c", 500, 1_000_000.0),
+            (6, "test", "grp_d", 600, 2_000_000.0),
+        ],
+        clean_parquet,
+    )
+
+    train_vals = np.array([10.0, 20.0, 30.0, 40.0], dtype=float)
+    expected_mean = float(np.mean(train_vals))
+    expected_std = float(np.std(train_vals, ddof=0))
+
+    zscore_out = tmp_path / "split_zscore.parquet"
+    zscore_spec = TabularFeatureSpec(
+        feature_columns=("snr_db",),
+        order_by=("frame_id",),
+        normalization="zscore",
+        quality_invariant=QualityInvariant(
+            primary_key=("frame_id",),
+            allow_extra_columns=False,
+            min_row_count=6,
+        ),
+        split_contract=split_contract,
+    )
+    zscore_manifest = extractor.extract_parquet(clean_parquet, zscore_out, zscore_spec)
+
+    assert zscore_manifest.row_count == 6
+    assert zscore_manifest.fit_row_count == 4
+    assert zscore_manifest.split_contract == split_contract
+    assert zscore_manifest.to_dict()["fit_row_count"] == 4
+    assert zscore_manifest.to_dict()["split_contract"] == split_contract.to_dict()
+    assert zscore_manifest.stats["snr_db"]["mean"] == pytest.approx(expected_mean, abs=1e-12)
+    assert zscore_manifest.stats["snr_db"]["std"] == pytest.approx(expected_std, abs=1e-12)
+    assert extractor.verify_manifest(zscore_manifest) is True
+
+    conn = duckdb.connect(database=":memory:")
+    try:
+        escaped = str(zscore_out.resolve()).replace("'", "''")
+        zrows = conn.execute(f"SELECT frame_id, split, norm_snr_db FROM read_parquet('{escaped}')").fetchall()
+    finally:
+        conn.close()
+
+    train_norms = [float(r[2]) for r in zrows if r[1] == "train"]
+    test_norms = [float(r[2]) for r in zrows if r[1] == "test"]
+    assert sum(train_norms) == pytest.approx(0.0, abs=1e-12)
+    assert test_norms[0] == pytest.approx((1_000_000.0 - expected_mean) / expected_std, rel=1e-12)
+    assert test_norms[1] == pytest.approx((2_000_000.0 - expected_mean) / expected_std, rel=1e-12)
+
+    # 2) MinMax também deve ajustar min/max exclusivamente sobre `train`.
+    minmax_out = tmp_path / "split_minmax.parquet"
+    minmax_spec = TabularFeatureSpec(
+        feature_columns=("snr_db",),
+        order_by=("frame_id",),
+        normalization="minmax",
+        split_contract=split_contract,
+    )
+    minmax_manifest = extractor.extract_parquet(clean_parquet, minmax_out, minmax_spec)
+    assert minmax_manifest.fit_row_count == 4
+    assert minmax_manifest.stats["snr_db"] == {"min": 10.0, "max": 40.0}
+    assert extractor.verify_manifest(minmax_manifest) is True
+
+    conn = duckdb.connect(database=":memory:")
+    try:
+        escaped = str(minmax_out.resolve()).replace("'", "''")
+        mrows = conn.execute(f"SELECT split, norm_snr_db FROM read_parquet('{escaped}')").fetchall()
+    finally:
+        conn.close()
+
+    train_mm = [float(r[1]) for r in mrows if r[0] == "train"]
+    test_mm = [float(r[1]) for r in mrows if r[0] == "test"]
+    assert train_mm[0] == pytest.approx(0.0, abs=1e-12)
+    assert train_mm[-1] == pytest.approx(1.0, abs=1e-12)
+    assert test_mm[0] == pytest.approx((1_000_000.0 - 10.0) / 30.0, rel=1e-12)
+
+    # 3) Sobreposição de grupo entre `train` e `test` deve falhar fechado com REJECTED_LEAKAGE.
+    group_leak_parquet = tmp_path / "split_group_leak.parquet"
+    _write_split_fixture_parquet(
+        [
+            (1, "train", "grp_a", 100, 10.0),
+            (2, "train", "grp_shared", 200, 20.0),
+            (3, "test", "grp_shared", 300, 30.0),
+            (4, "test", "grp_c", 400, 40.0),
+        ],
+        group_leak_parquet,
+    )
+    with pytest.raises(ELTContractError, match=REASON_REJECTED_LEAKAGE):
+        extractor.extract_parquet(
+            group_leak_parquet,
+            tmp_path / "out_group_leak.parquet",
+            TabularFeatureSpec(feature_columns=("snr_db",), split_contract=split_contract),
+        )
+
+    # 4) Violação temporal (MAX(train) > MIN(val/test)) deve falhar fechado com REJECTED_LEAKAGE.
+    temporal_leak_parquet = tmp_path / "split_temporal_leak.parquet"
+    _write_split_fixture_parquet(
+        [
+            (1, "train", "grp_a", 100, 10.0),
+            (2, "train", "grp_b", 550, 20.0),
+            (3, "val", "grp_c", 500, 30.0),
+            (4, "test", "grp_d", 600, 40.0),
+        ],
+        temporal_leak_parquet,
+    )
+    with pytest.raises(ELTContractError, match=REASON_REJECTED_LEAKAGE):
+        extractor.extract_parquet(
+            temporal_leak_parquet,
+            tmp_path / "out_temporal_leak.parquet",
+            TabularFeatureSpec(feature_columns=("snr_db",), split_contract=split_contract),
+        )
+
+    # 5) Ausência de linhas de treino deve falhar fechado com REJECTED_LEAKAGE.
+    no_train_parquet = tmp_path / "split_no_train.parquet"
+    _write_split_fixture_parquet(
+        [
+            (1, "test", "grp_a", 100, 10.0),
+            (2, "val", "grp_b", 200, 20.0),
+        ],
+        no_train_parquet,
+    )
+    with pytest.raises(ELTContractError, match=REASON_REJECTED_LEAKAGE):
+        extractor.extract_parquet(
+            no_train_parquet,
+            tmp_path / "out_no_train.parquet",
+            TabularFeatureSpec(feature_columns=("snr_db",), split_contract=split_contract),
+        )
+
+
+def test_quantum_pipeline_respects_group_and_temporal_split(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida split por grupo, corte temporal determinístico e rejeição de vazamento no comparador."""
+    captured: list[dict[str, np.ndarray]] = []
+
+    class _SpyQuantumSVM:
+        def __init__(self, n_qubits: int = 6, reps: int = 2, seed: int = 0, svc_c: float = 1.0) -> None:
+            self.n_qubits = n_qubits
+            self.seed = seed
+            self._majority = 0
+
+        def fit(self, X_tr: np.ndarray, y_tr: np.ndarray) -> _SpyQuantumSVM:
+            captured.append({"X_tr": X_tr.copy(), "y_tr": y_tr.copy()})
+            self._majority = int(np.mean(y_tr) >= 0.5)
+            return self
+
+        def score(self, X_te: np.ndarray, y_te: np.ndarray) -> float:
+            captured[-1]["X_te"] = X_te.copy()
+            captured[-1]["y_te"] = y_te.copy()
+            preds = np.full(len(y_te), self._majority, dtype=int)
+            return float(np.mean(preds == y_te))
+
+    monkeypatch.setattr(quantum_pipeline, "QuantumSVMPipeline", _SpyQuantumSVM)
+
+    rng = np.random.default_rng(123)
+    n_samples = 40
+    # Primeira coluna registra o índice exato da amostra para auditoria determinística do split.
+    X = rng.standard_normal((n_samples, 6))
+    X[:, 0] = np.arange(n_samples, dtype=float)
+    y = np.array([i % 2 for i in range(n_samples)], dtype=int)
+    groups = np.array([f"sessao_{i // 10}" for i in range(n_samples)])
+    timestamps = np.arange(1000, 1000 + n_samples, dtype=int)
+
+    # 1) Split exclusivamente por grupo: nenhuma sessão pode aparecer em treino e teste.
+    rep_group = quantum_pipeline.compare_quantum_classical(
+        X, y, n_qubits=2, test_size=0.25, seed=7, groups=groups
+    )
+    assert rep_group["split_strategy"] == "group"
+    assert rep_group["n_train"] + rep_group["n_test"] == n_samples
+    tr_idx = captured[-1]["X_tr"][:, 0].astype(int)
+    te_idx = captured[-1]["X_te"][:, 0].astype(int)
+    assert set(groups[tr_idx].tolist()).isdisjoint(set(groups[te_idx].tolist()))
+
+    # 2) Split temporal determinístico mesmo com linhas embaralhadas na entrada.
+    perm = rng.permutation(n_samples)
+    X_shuf = X[perm]
+    y_shuf = y[perm]
+    groups_shuf = groups[perm]
+    ts_shuf = timestamps[perm]
+
+    rep_temporal = quantum_pipeline.compare_quantum_classical(
+        X_shuf, y_shuf, n_qubits=2, test_size=0.25, seed=7, timestamps=ts_shuf
+    )
+    assert rep_temporal["split_strategy"] == "temporal"
+    assert rep_temporal["n_train"] == 30
+    assert rep_temporal["n_test"] == 10
+    tr_idx = captured[-1]["X_tr"][:, 0].astype(int)
+    te_idx = captured[-1]["X_te"][:, 0].astype(int)
+    assert int(timestamps[tr_idx].max()) <= int(timestamps[te_idx].min())
+
+    # 3) Split combinado temporal + grupo válido (grupos disjuntos no tempo).
+    rep_both = quantum_pipeline.compare_quantum_classical(
+        X_shuf, y_shuf, n_qubits=2, test_size=0.25, seed=7, groups=groups_shuf, timestamps=ts_shuf
+    )
+    assert rep_both["split_strategy"] == "temporal_group"
+    tr_idx = captured[-1]["X_tr"][:, 0].astype(int)
+    te_idx = captured[-1]["X_te"][:, 0].astype(int)
+    assert int(timestamps[tr_idx].max()) <= int(timestamps[te_idx].min())
+    assert set(groups[tr_idx].tolist()).isdisjoint(set(groups[te_idx].tolist()))
+
+    # 4) Grupo atravessando o corte temporal deve ser rejeitado em modo fail-closed.
+    leaky_groups = groups.copy()
+    leaky_groups[5] = "sessao_3"  # mistura grupo do bloco final (teste) no início do treino
+    with pytest.raises(ELTContractError, match=REASON_REJECTED_LEAKAGE):
+        quantum_pipeline.compare_quantum_classical(
+            X_shuf,
+            y_shuf,
+            n_qubits=2,
+            test_size=0.25,
+            seed=7,
+            groups=leaky_groups[perm],
+            timestamps=ts_shuf,
+        )

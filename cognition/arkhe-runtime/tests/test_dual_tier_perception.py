@@ -74,7 +74,7 @@ class DualTierPerceptionRuntimeTests(unittest.TestCase):
         self.assertAlmostEqual(decoded.nearest_distance_m, 1.2, places=5)
         self.assertGreater(sensory_energy({"vision_snapshot": snapshot["vision"]}), 0.0)
 
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
         report = cycle.step(NOMINAL, perception_snapshot=snapshot)
         self.assertEqual(report["obstacle_count"], 2)
         self.assertGreater(report["sensory_energy"], 0.0)

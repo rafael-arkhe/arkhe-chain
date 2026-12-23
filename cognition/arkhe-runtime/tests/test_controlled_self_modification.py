@@ -89,6 +89,7 @@ def test_consumer_valid_self_modification_applied_and_changes_cycle_behavior(
     cycle = AgenticCognitiveCycle(
         identity="b4-consumer-node",
         forensic_store=forensic_store,
+        allow_simulation_fallback=True,
     )
     telemetry = _sample_telemetry()
 
@@ -183,7 +184,7 @@ def test_consumer_rejects_security_invariant_relaxation_fail_closed(
     metadata: dict[str, Any],
 ) -> None:
     """Consumidor B4: qualquer tentativa de relaxar invariante de segurança falha fechado sem mutar estado."""
-    cycle = AgenticCognitiveCycle(identity="b4-security-node")
+    cycle = AgenticCognitiveCycle(identity="b4-security-node", allow_simulation_fallback=True)
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
     digest_before = canonical_state_digest(state_before)
 
@@ -212,7 +213,7 @@ def test_consumer_rejects_security_invariant_relaxation_fail_closed(
 
 def test_rejects_bounds_nan_bool_step_delta_unregistered_skill_and_replay_fail_closed() -> None:
     """Valida rejeição fail-closed para bounds, NaN/Inf, bool, delta excessivo, skill desconhecida e replay."""
-    cycle = AgenticCognitiveCycle(identity="b4-bounds-node")
+    cycle = AgenticCognitiveCycle(identity="b4-bounds-node", allow_simulation_fallback=True)
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
     digest_before = canonical_state_digest(state_before)
 
@@ -292,6 +293,7 @@ def test_ed25519_signed_proposal_accepted_and_forged_signature_rejected() -> Non
     cycle = AgenticCognitiveCycle(
         identity="b4-signed-node",
         trusted_self_mod_pubkey_hex=pub_hex,
+        allow_simulation_fallback=True,
     )
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
 
@@ -346,7 +348,7 @@ def test_ed25519_signed_proposal_accepted_and_forged_signature_rejected() -> Non
 
 def test_rejects_validator_exception_or_indeterminate_state_fail_closed() -> None:
     """Erro em validador ou estado indeterminado bloqueia a proposta fail-closed sem mutação."""
-    cycle = AgenticCognitiveCycle(identity="b4-indeterminate-node")
+    cycle = AgenticCognitiveCycle(identity="b4-indeterminate-node", allow_simulation_fallback=True)
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
 
     def _raising_validator(
@@ -390,7 +392,7 @@ def test_rejects_validator_exception_or_indeterminate_state_fail_closed() -> Non
 
 def test_consumer_rejects_when_cycle_halted_or_ethics_or_acal_compromised() -> None:
     """Invariantes vivos do ciclo (halt, ética e ACAL) bloqueiam automodificação fail-closed."""
-    cycle = AgenticCognitiveCycle(identity="b4-live-invariants")
+    cycle = AgenticCognitiveCycle(identity="b4-live-invariants", allow_simulation_fallback=True)
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
 
     # 1. Ciclo em halt
@@ -428,6 +430,7 @@ def test_consumer_post_apply_degradation_triggers_bit_exact_rollback_and_feedbac
     cycle = AgenticCognitiveCycle(
         identity="b4-rollback-node",
         forensic_store=forensic_store,
+        allow_simulation_fallback=True,
     )
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
     digest_before = canonical_state_digest(state_before)
@@ -494,7 +497,9 @@ def test_consumer_post_apply_degradation_triggers_bit_exact_rollback_and_feedbac
 
 def test_consumer_post_eval_exception_and_indeterminate_trigger_bit_exact_rollback() -> None:
     """Exceção ou veredito indeterminado na avaliação pós-aplicação também dispara rollback bit-a-bit."""
-    cycle = AgenticCognitiveCycle(identity="b4-post-eval-fail-closed")
+    cycle = AgenticCognitiveCycle(
+        identity="b4-post-eval-fail-closed", allow_simulation_fallback=True
+    )
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
     digest_before = canonical_state_digest(state_before)
 
@@ -537,7 +542,7 @@ def test_consumer_post_eval_exception_and_indeterminate_trigger_bit_exact_rollba
 
 def test_rollback_divergence_latches_halt_fail_closed() -> None:
     """Se o rollback pós-falha divergir do snapshot prévio, aciona halt fail-closed no ciclo."""
-    cycle = AgenticCognitiveCycle(identity="b4-divergence-node")
+    cycle = AgenticCognitiveCycle(identity="b4-divergence-node", allow_simulation_fallback=True)
     assert cycle.halted is False
 
     # Simula falha silenciosa na restauração do estado para provar detecção bit-a-bit.

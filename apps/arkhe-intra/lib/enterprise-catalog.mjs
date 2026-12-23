@@ -1,28 +1,35 @@
-import { createRetentionPolicy } from './lgpd-retention.mjs';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_POLICY_VERSION = '1.0.0';
+const DEFAULT_LEGAL_BASIS = 'LGPD art. 15 e art. 16 (eliminação após término do tratamento)';
+
+function freezeOperationalPolicy({ id, table, ttlMs }) {
+  return Object.freeze({
+    id,
+    scope: 'enterprise-operational',
+    table,
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    ttlMs: Math.trunc(ttlMs),
+    retentionDays: ttlMs / DAY_MS,
+    policyVersion: RETENTION_POLICY_VERSION,
+    legalBasis: DEFAULT_LEGAL_BASIS,
+  });
+}
 
 export const enterpriseOperationalPolicies = Object.freeze([
-  createRetentionPolicy({
+  freezeOperationalPolicy({
     id: 'enterprise-previews-ttl',
-    scope: 'enterprise-operational',
     table: 'enterprise_previews',
-    policyStatus: 'enforced',
-    strategy: 'delete',
     ttlMs: 15 * 60 * 1000,
   }),
-  createRetentionPolicy({
+  freezeOperationalPolicy({
     id: 'enterprise-preview-requests-ttl',
-    scope: 'enterprise-operational',
     table: 'enterprise_preview_requests',
-    policyStatus: 'enforced',
-    strategy: 'delete',
     ttlMs: 15 * 60 * 1000,
   }),
-  createRetentionPolicy({
+  freezeOperationalPolicy({
     id: 'enterprise-representation-challenges-ttl',
-    scope: 'enterprise-operational',
     table: 'enterprise_representation_challenges',
-    policyStatus: 'enforced',
-    strategy: 'delete',
     ttlMs: 10 * 60 * 1000,
   }),
 ]);

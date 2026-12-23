@@ -58,6 +58,21 @@ CANONICAL_LEAN_VERDICT_CODES: dict[int, str] = {
     26: "ERR_CAUSAL_TRAJECTORY",
 }
 
+# Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AacaFormalVerification.lean`.
+CANONICAL_AACA_VERDICT_CODES: dict[int, str] = {
+    0: "OK",
+    32: "ERR_AACA_OVERFLOW",
+    33: "ERR_AACA_VJP_LIP",
+    34: "ERR_AACA_ATTN_SIMPLEX",
+    35: "ERR_AACA_ATTN_ENVELOPE",
+    36: "ERR_AACA_RL_KERNEL",
+    37: "ERR_AACA_RL_SAFETY_FLOOR",
+    38: "ERR_AACA_VANILLA_GAP_MISSING",
+    39: "ERR_AACA_UNSCOPED_PROOF",
+}
+
+PY_VERDICT_ENTRY_RE = re.compile(r'^\s*(\d+)\s*:\s*"([A-Z0-9_]+)"\s*,?\s*$')
+
 
 def parse_lean_verdict_codes(lean_path: Path) -> dict[int, str]:
     """Extrai o mapeamento `{codigo_u8: rotulo}` das definições `def CODE_*` em `AGIKernel.lean`."""
@@ -251,6 +266,53 @@ def check_parity(
     return errors
 
 
+def parse_python_aaca_verdict_codes(py_path: Path) -> dict[int, str]:
+    """Extrai o mapeamento `{codigo_u8: rotulo}` de `AACA_LEAN_VERDICT_CODES` em Python."""
+    source = py_path.read_text(encoding="utf-8")
+    block = _extract_brace_block(source, "AACA_LEAN_VERDICT_CODES")
+    codes: dict[int, str] = {}
+    for line in block.splitlines():
+        match = PY_VERDICT_ENTRY_RE.match(line)
+        if not match:
+            continue
+        raw_num, label = int(match.group(1)), match.group(2)
+        if raw_num in codes:
+            raise ValueError(f"código AACA duplicado {raw_num} em {py_path}")
+        codes[raw_num] = label
+    if not codes:
+        raise ValueError(f"nenhuma entrada em AACA_LEAN_VERDICT_CODES de {py_path}")
+    return codes
+
+
+def check_aaca_parity(
+    expected_codes: dict[int, str],
+    py_bridge_path: Path,
+) -> list[str]:
+    """Valida a paridade entre `AacaFormalVerification.lean` e `aaca_formal_bridge.py`."""
+    if not py_bridge_path.is_file():
+        return [f"arquivo Python de ponte AACA não encontrado: {py_bridge_path}"]
+    actual_codes = parse_python_aaca_verdict_codes(py_bridge_path)
+    errors: list[str] = []
+    for code, expected_label in sorted(expected_codes.items()):
+        actual_label = actual_codes.get(code)
+        if actual_label is None:
+            errors.append(
+                f"{py_bridge_path}: código AACA {code} (CODE_{expected_label}) ausente em "
+                "AACA_LEAN_VERDICT_CODES"
+            )
+        elif actual_label != expected_label:
+            errors.append(
+                f"{py_bridge_path}: código AACA {code} mapeado como {actual_label!r}, "
+                f"esperado {expected_label!r}"
+            )
+    for extra in sorted(set(actual_codes) - set(expected_codes)):
+        errors.append(
+            f"{py_bridge_path}: código AACA {extra} ({actual_codes[extra]}) presente em Python "
+            "mas ausente em AacaFormalVerification.lean"
+        )
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     default_sibling_lean = repo_root.parent / "arkhe/lean-llm-agi/AGIKernel.lean"
@@ -298,6 +360,17 @@ def main(argv: list[str] | None = None) -> int:
             source_desc = "tabela canônica AGIKernel.lean (0..=26)"
 
         errors = check_parity(expected_codes, bridge_paths, repo_root=repo_root)
+
+        aaca_lean_path = repo_root.parent / "arkhe/lean-llm-agi/AacaFormalVerification.lean"
+        aaca_py_bridge = repo_root / "cognition/arkhe-runtime/arkhe_runtime/aaca_formal_bridge.py"
+        if aaca_lean_path.is_file():
+            aaca_expected = parse_lean_verdict_codes(aaca_lean_path)
+        elif (repo_root.parent / "arkhe/lean-llm-agi").is_dir():
+            errors.append(f"arquivo formal obrigatório ausente no clone irmão: {aaca_lean_path}")
+            aaca_expected = dict(CANONICAL_AACA_VERDICT_CODES)
+        else:
+            aaca_expected = dict(CANONICAL_AACA_VERDICT_CODES)
+        errors.extend(check_aaca_parity(aaca_expected, aaca_py_bridge))
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

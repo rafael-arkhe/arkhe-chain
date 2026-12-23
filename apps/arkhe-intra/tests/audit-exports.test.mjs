@@ -636,3 +636,131 @@ test('offline_verifier_returns_inconclusive_for_unsigned_or_untrusted_audit_bund
   const unknownStatus = describeOfflineVerdictStatus({ verdict: 'UNKNOWN' });
   assert.equal(unknownStatus.state, 'error');
 });
+
+test('audit export computes digest in streaming without O(N) readFileSync, purges expired job rows, and redacts PII when enabled', async () => {
+  const { readAuditExportDownload } = await import('../lib/audit-exports.mjs');
+  const { DAY_MS, DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS } = await import('../lib/lgpd-retention.mjs');
+  const owner = await login('owner');
+
+  // Guardrail: audit-exports.mjs must not materialize finalPath with readFileSync or accumulate exportedEvents = []
+  const auditExportsSrc = readFileSync(resolve(cwd, 'lib/audit-exports.mjs'), 'utf8');
+  assert.equal(
+    /readFileSync\s*\(\s*finalPath\s*\)/.test(auditExportsSrc),
+    false,
+    'audit-exports.mjs must compute file digest incrementally without readFileSync(finalPath)',
+  );
+  assert.equal(
+    /const\s+exportedEvents\s*=\s*\[\s*\]/.test(auditExportsSrc),
+    false,
+    'audit-exports.mjs must stream bundle-json events without accumulating const exportedEvents = []',
+  );
+
+  // Append an event containing PII (email + CPF) to verify redaction without mutating append-only events
+  const piiEmail = 'titular.sigiloso@exemplo.org.br';
+  const piiCpf = '123.456.789-01';
+  appendEvent(piiEmail, 'edited', 'doc-pii-test', {
+    contactEmail: piiEmail,
+    note: `Solicitante CPF ${piiCpf} entrou em contato via ${piiEmail}`,
+  });
+
+  // 1. Streaming CSV digest matches digest(fileBytes) and redactPii redacts PII
+  const csvRedactedQueued = await request('audit/exports', {
+    method: 'POST',
+    user: 'owner',
+    data: { format: 'csv', filters: { q: 'doc-pii-test' }, redactPii: true },
+  });
+  assert.equal(csvRedactedQueued.status, 202);
+  assert.equal(csvRedactedQueued.data.redactPii, true);
+  const csvReady = await waitForJob(csvRedactedQueued.data.id);
+  assert.equal(csvReady.status, 'ready');
+  assert.equal(csvReady.redactPii, true);
+
+  const csvRow = db().prepare('SELECT file_path, file_size, digest FROM audit_export_jobs WHERE id = ?').get(csvReady.id);
+  const csvBytes = readFileSync(csvRow.file_path);
+  assert.equal(csvRow.file_size, csvBytes.length);
+  assert.equal(csvRow.digest, digest(csvBytes));
+  const csvText = csvBytes.toString('utf8');
+  assert.equal(csvText.includes(piiEmail), false, 'Redacted CSV must not contain raw email');
+  assert.equal(csvText.includes(piiCpf), false, 'Redacted CSV must not contain raw CPF');
+  assert.ok(csvText.includes('[REDACTED_EMAIL]'));
+  assert.ok(csvText.includes('[REDACTED_CPF]'));
+
+  // 2. Streaming bundle-json with redactPii: true redacts PII, and download supports ReadableStream
+  const bundleRedactedQueued = await request('audit/exports', {
+    method: 'POST',
+    user: 'owner',
+    data: { format: 'bundle-json', filters: { q: 'doc-pii-test' }, redactPii: true },
+  });
+  assert.equal(bundleRedactedQueued.status, 202);
+  const bundleReady = await waitForJob(bundleRedactedQueued.data.id);
+  assert.equal(bundleReady.status, 'ready');
+
+  const downloadStream = readAuditExportDownload(owner, bundleReady.id, { stream: true });
+  assert.equal(typeof downloadStream.body?.getReader, 'function', 'readAuditExportDownload with stream:true must return a Web ReadableStream');
+  const streamedText = await new Response(downloadStream.body).text();
+  assert.equal(streamedText.includes(piiEmail), false, 'Redacted bundle-json must not contain raw email');
+  assert.equal(streamedText.includes(piiCpf), false, 'Redacted bundle-json must not contain raw CPF');
+  const parsedRedactedBundle = JSON.parse(streamedText);
+  assert.equal(parsedRedactedBundle.manifest.redactedPii, true);
+  assert.equal(parsedRedactedBundle.manifest.eventsDigest, digest(JSON.stringify(parsedRedactedBundle.events)));
+  assert.equal(parsedRedactedBundle.manifestDigest, digest(JSON.stringify(parsedRedactedBundle.manifest)));
+
+  // Append-only events table must remain untouched and valid
+  const rawStoredEvent = db()
+    .prepare("SELECT value FROM events WHERE json_extract(value, '$.documentId') = ? ORDER BY seq DESC LIMIT 1")
+    .get('doc-pii-test');
+  assert.ok(rawStoredEvent.value.includes(piiEmail), 'Append-only events table must remain unmodified');
+  assert.equal(auditIntegrity(), true);
+
+  // 3. Expired audit_export_jobs rows beyond metadata retention TTL are purged from SQLite
+  const retentionCutoffMs = Date.now() - (DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS + 1) * DAY_MS;
+  db().prepare('UPDATE audit_export_jobs SET expires_at = ? WHERE id = ?').run(retentionCutoffMs, csvReady.id);
+  const purgedCount = cleanupExpiredAuditExports(Date.now());
+  assert.ok(purgedCount >= 1);
+  assert.equal(existsSync(csvRow.file_path), false);
+  assert.equal(
+    db().prepare('SELECT 1 FROM audit_export_jobs WHERE id = ?').get(csvReady.id),
+    undefined,
+    'Expired audit_export_jobs row past metadata retention cutoff must be deleted',
+  );
+});
+
+test('offline_app_registers_service_worker_with_trusted_types_app_html_policy', () => {
+  const offlineAppSrc = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8');
+
+  assert.equal(
+    /navigator\.serviceWorker\.register\s*\(\s*['"`]/.test(offlineAppSrc),
+    false,
+    'public/offline/app.mjs não pode passar string literal diretamente a navigator.serviceWorker.register()',
+  );
+  assert.match(
+    offlineAppSrc,
+    /trustedTypes\.createPolicy\s*\(\s*['"]app-html['"]/,
+    'public/offline/app.mjs deve criar a política nomeada app-html via window.trustedTypes.createPolicy',
+  );
+  assert.match(
+    offlineAppSrc,
+    /createScriptURL\s*\(/,
+    'política app-html em public/offline/app.mjs deve implementar createScriptURL',
+  );
+  assert.match(
+    offlineAppSrc,
+    /['"]\/offline\/sw\.js['"]/,
+    'public/offline/app.mjs deve manter allowlist exata para /offline/sw.js',
+  );
+  assert.match(
+    offlineAppSrc,
+    /throw\s+new\s+TypeError\s*\(/,
+    'política app-html deve lançar TypeError para URLs fora da allowlist /offline/sw.js',
+  );
+  assert.equal(
+    /navigator\.serviceWorker\.register[\s\S]*?\}\s*catch\s*\{/.test(offlineAppSrc),
+    false,
+    'public/offline/app.mjs não pode descartar silenciosamente erros de Trusted Types em catch cego',
+  );
+  assert.match(
+    offlineAppSrc,
+    /instanceof\s+TypeError/,
+    'public/offline/app.mjs deve distinguir e não descartar silenciosamente TypeError no registro do Service Worker',
+  );
+});

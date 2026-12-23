@@ -14,6 +14,7 @@ validate: verify-static check-contracts fmt
 	python3 tools/scripts/check_repo_hygiene.py
 	python3 scripts/check_pt_br_locale.py
 	python3 scripts/verify_spec_lock.py
+	python3 scripts/check_eu_ai_act_gpai.py --check
 	pnpm test:seo
 
 compile: validate
@@ -38,7 +39,10 @@ deploy: verify
 		echo "FAIL_CLOSED (fail-closed): deploy remoto bloqueado por padrão — defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
 		exit 1; \
 	fi
-	python3 scripts/verify_release_evidence.py --evaluate-release-train --tier "$(RELEASE_TIER)" --tag "$${RELEASE_TAG}"
+	@if ! python3 scripts/verify_release_evidence.py --evaluate-release-train --tier "$(RELEASE_TIER)" --tag "$${RELEASE_TAG}"; then \
+		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — evidências assinadas de release-ledger não verificadas para tier $(RELEASE_TIER)." >&2; \
+		exit 1; \
+	fi
 	@if [ -z "$${RELEASE_TAG:-}" ] || ! git tag -v "$${RELEASE_TAG}" >/dev/null 2>&1; then \
 		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — informe RELEASE_TAG apontando para uma tag Git assinada e verificável." >&2; \
 		exit 1; \
@@ -84,6 +88,7 @@ check-contracts:
 	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
+	python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
 	npm run test:load:budgets
 	PYTHONPATH=cognition/arkhe-runtime:python/arkhe-attestation/src python3 -m arkhe_runtime.patchwork_audit --check
 

@@ -29,8 +29,41 @@ from .etl_contract import (
 )
 
 ELT_MANIFEST_SCHEMA_VERSION = "arkhe.rf.elt.parquet.v1"
+REASON_REJECTED_LEAKAGE = "REJECTED_LEAKAGE"
 
 NormalizationMethod = Literal["zscore", "minmax"]
+
+
+@dataclass(frozen=True)
+class SplitContract:
+    """Contrato fail-closed de partição treino/avaliação para prevenção de vazamento de dados."""
+
+    split_column: str
+    train_label: str = "train"
+    time_column: str | None = None
+    group_column: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_column_identifier(self.split_column, field_name="SplitContract.split_column")
+        if not isinstance(self.train_label, str) or not self.train_label.strip():
+            raise ELTContractError("`train_label` em SplitContract deve ser uma string não vazia.")
+        if self.time_column is not None:
+            validate_column_identifier(self.time_column, field_name="SplitContract.time_column")
+            if self.time_column == self.split_column:
+                raise ELTContractError("`time_column` em SplitContract não pode ser igual a `split_column`.")
+        if self.group_column is not None:
+            validate_column_identifier(self.group_column, field_name="SplitContract.group_column")
+            if self.group_column == self.split_column:
+                raise ELTContractError("`group_column` em SplitContract não pode ser igual a `split_column`.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de partição em dicionário determinístico."""
+        return {
+            "split_column": self.split_column,
+            "train_label": self.train_label,
+            "time_column": self.time_column,
+            "group_column": self.group_column,
+        }
 
 
 def compute_file_sha256(path: str | Path, *, chunk_size: int = 65536) -> str:
@@ -106,6 +139,7 @@ class TabularFeatureSpec:
     quality_invariant: QualityInvariant | None = None
     parent_manifest_sha256: str | None = None
     upstream_stage: str | None = None
+    split_contract: SplitContract | None = None
 
     def __post_init__(self) -> None:
         if not self.feature_columns:
@@ -163,6 +197,11 @@ class TabularFeatureSpec:
                     "`upstream_stage` exige `parent_manifest_sha256` para preservar linhagem fail-closed."
                 )
 
+        if self.split_contract is not None and not isinstance(self.split_contract, SplitContract):
+            raise ELTContractError(
+                f"`split_contract` deve ser SplitContract ou None; recebido: {self.split_contract!r}"
+            )
+
     @property
     def normalized_columns(self) -> tuple[str, ...]:
         """Nomes determinísticos das colunas normalizadas emitidas."""
@@ -187,6 +226,8 @@ class ParquetFeatureManifest:
     stats: dict[str, dict[str, float]] = field(default_factory=dict)
     parent_manifest_sha256: str | None = None
     upstream_stage: str | None = None
+    split_contract: SplitContract | None = None
+    fit_row_count: int | None = None
 
     def __post_init__(self) -> None:
         if not self.schema_version:
@@ -211,6 +252,21 @@ class ParquetFeatureManifest:
                 raise ELTContractError(
                     "`upstream_stage` exige `parent_manifest_sha256` para preservar linhagem fail-closed."
                 )
+        if self.split_contract is not None and not isinstance(self.split_contract, SplitContract):
+            raise ELTContractError(
+                f"`split_contract` deve ser SplitContract ou None; recebido: {self.split_contract!r}"
+            )
+        if self.fit_row_count is not None:
+            if (
+                isinstance(self.fit_row_count, bool)
+                or not isinstance(self.fit_row_count, int)
+                or self.fit_row_count <= 0
+                or self.fit_row_count > self.row_count
+            ):
+                raise ELTContractError(
+                    "`fit_row_count` deve ser um inteiro entre 1 e `row_count`; "
+                    f"recebido: {self.fit_row_count!r} (row_count={self.row_count})."
+                )
 
     def to_dict(self) -> dict[str, Any]:
         """Converte o manifesto para dicionário serializável em JSON."""
@@ -229,6 +285,8 @@ class ParquetFeatureManifest:
             "stats": {col: dict(col_stats) for col, col_stats in sorted(self.stats.items())},
             "parent_manifest_sha256": self.parent_manifest_sha256,
             "upstream_stage": self.upstream_stage,
+            "split_contract": self.split_contract.to_dict() if self.split_contract is not None else None,
+            "fit_row_count": self.fit_row_count,
         }
 
     def to_json(self) -> str:
@@ -287,6 +345,8 @@ __all__ = [
     "NormalizationMethod",
     "ParquetFeatureManifest",
     "QualityInvariant",
+    "REASON_REJECTED_LEAKAGE",
+    "SplitContract",
     "TabularFeatureExtractor",
     "TabularFeatureSpec",
     "compute_canonical_features_sha256",

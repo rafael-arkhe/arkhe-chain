@@ -91,16 +91,37 @@ describe('ReportExportService', () => {
     expect(service.buildFileName('csv', '!!!', '23')).toBe('arkhe_preflight_report_ledger_v23.csv');
   });
 
-  it('triggers anchor download and revokes object URL on downloadReport', () => {
-    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-report');
-    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  it('triggers anchor download and revokes object URL asynchronously on downloadReport and downloadBlob', () => {
+    vi.useFakeTimers();
+    try {
+      const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-report');
+      const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
-    service.downloadReport(sampleReport, 'csv', 'report.csv');
+      service.downloadReport(sampleReport, 'csv', 'report.csv');
 
-    expect(createUrlSpy).toHaveBeenCalledTimes(1);
-    expect(clickSpy).toHaveBeenCalledTimes(1);
-    expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-report');
+      expect(createUrlSpy).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeUrlSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(999);
+      expect(revokeUrlSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(1);
+      expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-report');
+
+      createUrlSpy.mockReturnValue('blob:mock-custom');
+      service.downloadBlob(new Blob(['ok'], {type: 'text/plain'}), 'custom.txt', {revokeDelayMs: 250});
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(249);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
+      expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-custom');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('builds and clears the printable report DOM without assigning innerHTML', () => {

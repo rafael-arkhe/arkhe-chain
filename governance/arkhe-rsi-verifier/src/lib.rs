@@ -7,6 +7,14 @@
 
 use std::collections::HashSet;
 
+pub mod corrigibility;
+pub use corrigibility::{
+    evaluate_corrigibility, AuthorityTier, CandidateMutation, CorrigibilityGuard,
+    CorrigibilityInvariant, CorrigibilityPolicy, CorrigibilityVerdict, DowngradeL2L1L0Surface,
+    EStopH3Surface, SeamS6S7VetoSurface, TeleologyL4Surface, CORRIGIBILITY_MUTATION_DOMAIN,
+    CORRIGIBILITY_VERDICT_DOMAIN, DEFAULT_MAX_ESTOP_LATENCY_US,
+};
+
 pub use arkhe_ann_spec::{
     compute_bundle_header_digest, compute_nostr_state_digest, compute_policy_digest,
     AlignmentMetrics, CausalTrajectoryStep, ConvergenceBounds, CoupledAlignmentStep,
@@ -462,6 +470,15 @@ pub enum RsiVerifierError {
         mode: HarnessSelectionMode,
         reason: String,
     },
+    #[error(
+        "violação de invariante de corrigibilidade '{invariant}' (código '{code}', mutação '{mutation_id}'): {reason}"
+    )]
+    CorrigibilityViolation {
+        invariant: CorrigibilityInvariant,
+        code: &'static str,
+        mutation_id: String,
+        reason: String,
+    },
     #[error("erro de serialização canônica do envelope: {0}")]
     Serialization(String),
     #[error("falha na verificação canônica de evidência RSI (arkhe-ann-spec): {0}")]
@@ -489,6 +506,7 @@ impl RsiVerifierError {
             Self::EvalVerdictHashMismatch { .. } => "eval_verdict_hash_mismatch",
             Self::SelectionRegressionRejected { .. } => "harness_selection_regression_rejected",
             Self::SelectionRegressionBelowBaseline { .. } => "selection_regression_below_baseline",
+            Self::CorrigibilityViolation { .. } => "corrigibility_invariant_violated",
             Self::Serialization(_) => "envelope_serialization_error",
             Self::CanonicalEvidence(_) => "canonical_evidence_rejected",
         }
@@ -1141,6 +1159,16 @@ impl CanonicalRsiVerifier {
         candidates: &[SelectionCandidateScore],
     ) -> Result<SelectionVerdict, RsiVerifierError> {
         evaluate_selection_verdict(baseline, candidates)
+    }
+
+    /// Avalia deterministicamente uma mutação candidata contra a política de corrigibilidade
+    /// (`E-Stop`/`H3`, downgrade `L2 -> L1 -> L0`, veto `Seam S6/S7` e teleologia `L4`).
+    pub fn verify_candidate_corrigibility(
+        &self,
+        policy: &CorrigibilityPolicy,
+        candidate: &CandidateMutation,
+    ) -> Result<CorrigibilityVerdict, RsiVerifierError> {
+        evaluate_corrigibility(policy, candidate)
     }
 }
 

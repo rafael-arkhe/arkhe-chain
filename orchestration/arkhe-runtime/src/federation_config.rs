@@ -189,9 +189,9 @@ pub struct FleetOodReporterConfig {
     pub strict: bool,
 }
 
-/// Registro em memória de um `AuthorityToken` L8/S7 publicado on-chain e elegível para
+/// Registro durável de um `AuthorityToken` L8/S7 publicado on-chain e elegível para
 /// revogação em cascata sob quarentena L10 ou revogação L9.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedSeamS7Authority {
     pub token_id: String,
     pub proposal_hash: [u8; 32],

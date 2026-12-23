@@ -434,6 +434,96 @@ groups:
           description: "O gauge arkhe_kafka_quarantine_rows superou 50 linhas por >5m, indicando acúmulo crítico de mensagens em quarentena no consumidor Kafka de arkhe-ask."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaquarantinebacklog"
 
+      # Backlog do outbox PostgreSQL no arkhe-ask (aviso: > 100 por 10m)
+      - alert: ArkheAskOutboxBacklogHigh
+        expr: max(arkhe_outbox_pending_rows) > 100
+        for: 10m
+        labels:
+          severity: warning
+          slo: outbox-backlog
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog elevado no outbox PostgreSQL do arkhe-ask (> 100 por 10m)"
+          description: "O gauge arkhe_outbox_pending_rows permaneceu acima de 100 linhas pendentes por >10m, indicando atraso no relay do outbox PostgreSQL (ask_verified_outbox) para o Kafka em arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxbackloghigh"
+
+      # Backlog do outbox PostgreSQL no arkhe-ask (crítico: > 1000 por 5m)
+      - alert: ArkheAskOutboxBacklogHigh
+        expr: max(arkhe_outbox_pending_rows) > 1000
+        for: 5m
+        labels:
+          severity: critical
+          slo: outbox-backlog
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog crítico no outbox PostgreSQL do arkhe-ask (> 1000 por 5m)"
+          description: "O gauge arkhe_outbox_pending_rows superou 1000 linhas pendentes por >5m, indicando acúmulo crítico no relay do outbox PostgreSQL (ask_verified_outbox) em arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxbackloghigh"
+
+      # Lag agregado do consumidor Kafka no arkhe-ask (> 500 offsets por 10m)
+      - alert: ArkheAskKafkaConsumerLagHigh
+        expr: max(arkhe_kafka_consumer_offset_lag) > 500
+        for: 10m
+        labels:
+          severity: warning
+          slo: kafka-consumer-lag
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Lag elevado no consumidor Kafka do arkhe-ask (> 500 offsets por 10m)"
+          description: "O gauge arkhe_kafka_consumer_offset_lag permaneceu acima de 500 offsets por >10m, indicando atraso sustentado do consumidor Kafka em relação ao high watermark das partições no arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaconsumerlaghigh"
+
+      # Pico de publicações na DLQ Kafka do arkhe-ask (>= 5 em 15m por 5m)
+      - alert: ArkheAskKafkaDlqSpike
+        expr: sum by (reason) (increase(arkhe_kafka_dlq_published_total[15m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+          slo: kafka-dlq
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Pico de mensagens publicadas na DLQ Kafka do arkhe-ask (reason={{ $labels.reason }})"
+          description: "O consumidor Kafka do arkhe-ask publicou >=5 mensagens em arkhe_kafka_dlq_published_total nos últimos 15m (sustentado por >5m) para reason={{ $labels.reason }}. Correlacione com arkhe_kafka_poison_pills_total e arkhe_kafka_quarantine_rows."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkadlqspike"
+
+      # Saturação da fila de concorrência do streaming SSE (/v1/ask/stream) no arkhe-ask
+      - alert: ArkheAskStreamQueueSaturated
+        expr: increase(arkhe_ask_stream_rejected_total{reason="queue_saturated"}[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          slo: stream-queue-saturation
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Fila de streaming SSE saturada no arkhe-ask (reason=queue_saturated)"
+          description: "O arkhe-ask rejeitou requisições em POST /v1/ask/stream por saturação da fila de concorrência (arkhe_ask_stream_rejected_total{reason=\"queue_saturated\"} > 0 em 5m, sustentado por >2m), retornando HTTP 503."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskstreamqueuesaturated"
+
+      # Retentativas elevadas no worker de outbox PostgreSQL -> Kafka do arkhe-ask
+      - alert: ArkheAskOutboxWorkerRetriesHigh
+        expr: increase(arkhe_outbox_worker_retries_total[5m]) >= 10
+        for: 5m
+        labels:
+          severity: warning
+          slo: outbox-worker-retries
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Retentativas elevadas no worker de outbox do arkhe-ask (stage={{ $labels.stage }})"
+          description: "O worker de outbox do arkhe-ask acumulou >=10 retentativas em arkhe_outbox_worker_retries_total nos últimos 5m (stage={{ $labels.stage }}, sustentado por >5m). Inspecione saúde do PostgreSQL e do broker Kafka."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxworkerretrieshigh"
+
   - name: arkhe_serving_gateway_slo_rules
     interval: 30s
     rules:
@@ -569,6 +659,114 @@ groups:
           summary: "Indisponibilidade de escrita de observações no PostgreSQL pelo arkhe-provenance-mcp"
           description: "O arkhe-provenance-mcp registrou >=3 falhas em arkhe_postgres_observations_total{status=\"unavailable\"} nos últimos 5m (sustentado por >2m), comprometendo a persistência durável de observações."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancepostgresobservationsunavailable"
+
+      # Falhas recorrentes na entrega de alertas de cota de tenants
+      - alert: ArkheProvenanceQuotaAlertDeliveryFailed
+        expr: increase(arkhe_billing_quota_alerts_failed_total[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          slo: provenance-mcp-quota-alerts
+          service: arkhe-provenance-mcp
+          service_name: arkhe-provenance-mcp
+          pager: oncall-sre
+        annotations:
+          summary: "Falhas recorrentes na entrega de alertas de cota do arkhe-provenance-mcp"
+          description: "O arkhe-provenance-mcp acumulou >=3 falhas em arkhe_billing_quota_alerts_failed_total nos últimos 15m (sustentado por >5m), impedindo a notificação de tenants sobre limiares de cota de uso."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancequotaalertdeliveryfailed"
+
+  - name: arkhe_safety_gateway_reliability_rules
+    interval: 30s
+    rules:
+      # Falha de IPC ao despachar trigger_e_stop para arkhe-safety-daemon
+      - alert: ArkheSafetyGatewayEstopIpcErrors
+        expr: increase(arkhe_safety_gateway_relayer_estop_ipc_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: safety-gateway-estop-ipc
+          service: arkhe-safety-gateway
+          service_name: arkhe-safety-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Falha de IPC ao despachar E-stop no arkhe-safety-gateway (kind={{ $labels.kind }})"
+          description: "O relayer do arkhe-safety-gateway registrou erros em arkhe_safety_gateway_relayer_estop_ipc_errors_total nos últimos 5m (kind={{ $labels.kind }}, sustentado por >1m) ao acionar trigger_e_stop no arkhe-safety-daemon, degradando readiness em modo fail-closed."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhesafetygatewayestopipcerrors"
+
+      # Falha total na propagação de quarentena federada L10 para todos os hubs pares
+      - alert: ArkheSafetyGatewayQuarantinePropagationErrors
+        expr: increase(arkhe_safety_gateway_relayer_quarantine_errors_total{kind="propagation_failed"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: safety-gateway-quarantine-propagation
+          service: arkhe-safety-gateway
+          service_name: arkhe-safety-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Falha total na propagação de quarentena L10 no arkhe-safety-gateway (kind=propagation_failed)"
+          description: "O relayer do arkhe-safety-gateway falhou ao propagar NetworkQuarantineOrder para todos os hubs pares L10 nos últimos 5m (arkhe_safety_gateway_relayer_quarantine_errors_total{kind=\"propagation_failed\"}, sustentado por >1m), degradando readiness em modo fail-closed."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhesafetygatewayquarantinepropagationerrors"
+
+      # Falha parcial de hubs pares na propagação de quarentena federada L10
+      - alert: ArkheSafetyGatewayQuarantinePropagationErrors
+        expr: increase(arkhe_safety_gateway_relayer_quarantine_errors_total{kind="partial_peer_failure"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          slo: safety-gateway-quarantine-propagation
+          service: arkhe-safety-gateway
+          service_name: arkhe-safety-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Falha parcial de peers na propagação de quarentena L10 no arkhe-safety-gateway (kind=partial_peer_failure)"
+          description: "O relayer do arkhe-safety-gateway registrou falha parcial de hubs pares ao propagar NetworkQuarantineOrder nos últimos 5m (arkhe_safety_gateway_relayer_quarantine_errors_total{kind=\"partial_peer_failure\"}, sustentado por >1m)."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhesafetygatewayquarantinepropagationerrors"
+
+  - name: arkhe_runtime_saturation_slo_rules
+    interval: 30s
+    rules:
+      # Drenagem não limpa (unclean drain) detectada no encerramento gracioso pelo arkhe-supervisor
+      - alert: ArkheSupervisorUncleanDrain
+        expr: increase(arkhe_supervisor_drains_total{clean="false"}[15m]) > 0
+        labels:
+          severity: warning
+          slo: supervisor-graceful-drain
+          pager: oncall-sre
+        annotations:
+          summary: "Drenagem não limpa (unclean drain) detectada pelo arkhe-supervisor"
+          description: "Um ou mais workers excederam o timeout de drenagem no encerramento gracioso (arkhe_supervisor_drains_total{clean=\"false\"} > 0 em 15m) e precisaram ser abortados."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhesupervisoruncleandrain"
+
+      # Pico de hedging cognitivo na federação do arkhe-runtime por hub primário
+      - alert: ArkheFederationCognitionHedgeSpike
+        expr: sum by (primary_hub) (increase(arkhe_federation_cognition_hedges_total[10m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+          slo: federation-cognition-hedging
+          service: arkhe-runtime
+          service_name: arkhe-runtime
+          pager: oncall-sre
+        annotations:
+          summary: "Pico de hedging cognitivo na federação do arkhe-runtime (primary_hub={{ $labels.primary_hub }})"
+          description: "O arkhe-runtime disparou >=5 requisições de hedge cognitivo nos últimos 10m (sustentado por >5m) devido a lentidão no hub primário primary_hub={{ $labels.primary_hub }} (arkhe_federation_cognition_hedges_total)."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhefederationcognitionhedgespike"
+
+      # Latência p95 elevada na execução de trabalho federado do arkhe-runtime (> 2000ms por 5m)
+      - alert: ArkheFederationLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(arkhe_federation_work_latency_ms_bucket[5m]))) > 2000
+        for: 5m
+        labels:
+          severity: warning
+          slo: federation-work-latency
+          service: arkhe-runtime
+          service_name: arkhe-runtime
+          pager: oncall-sre
+        annotations:
+          summary: "Latência p95 elevada no trabalho federado do arkhe-runtime (> 2000ms por 5m)"
+          description: "A latência p95 da execução federada (arkhe_federation_work_latency_ms_bucket) excedeu 2000ms por >5m no arkhe-runtime. Correlacione com arkhe_federation_cognition_hedges_total e saúde dos hubs regionais."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhefederationlatencyhigh"
 
 
 

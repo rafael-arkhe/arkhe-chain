@@ -393,7 +393,17 @@ def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
         plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
         assert plan["target_scope"] == ir.AlertTargetScope.RUNTIME_INSTANCE.value
         assert plan["target"]["instance"] == "127.0.0.1:9100"
+        assert plan["trace_level"] == "L5"
+        assert plan["audit_anchor"] == "FS -> H5 + V1"
+        assert plan["v1_h5_integrity_check"] == {
+            "required": True,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
         assert plan["runtime_halt"]["emergency_halt"] is True
+        assert plan["runtime_halt"]["trace_level"] == "L5"
+        assert plan["runtime_halt"]["audit_anchor"] == "FS -> H5 + V1"
+        assert plan["runtime_halt"]["v1_h5_integrity_check"]["required"] is True
         assert plan["commands"] == []
         action_names = {item["action"] for item in plan["containment_actions"]}
         assert "enforce_runtime_emergency_halt" in action_names
@@ -407,6 +417,77 @@ def test_pb_ir_05_l10_quarantine_and_sidecar_tabletop_bundle() -> None:
         verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
         assert verify_proc.returncode == 0, verify_proc.stderr
         assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # 1b. ArkheSocL10QuarantineActive (modo runtime: TRACE L5 + v1_h5_integrity_check obrigatório + fail-closed)
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb05-l10-runtime-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-l10-runtime.json"
+        bundle_dir = tmp_path / "bundle-l10-runtime"
+        state_dir = tmp_path / "runtime-state"
+        alert_file.write_text(json.dumps(l10_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "runtime",
+            "--output-dir",
+            str(bundle_dir),
+            "--runtime-state-dir",
+            str(state_dir),
+            "--detected-at",
+            "2026-12-22T10:00:00Z",
+            "--contained-at",
+            "2026-12-22T10:00:30Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-05 L10 runtime: {proc.stderr}\n{proc.stdout}"
+        )
+
+        props = (state_dir / "arkhe-chain.properties").read_text(encoding="utf-8")
+        assert "emergency.halt=true" in props
+        revocations = json.loads(
+            (state_dir / "session-revocations.json").read_text(encoding="utf-8")
+        )
+        assert revocations["trace_level"] == "L5"
+        assert revocations["audit_anchor"] == "FS -> H5 + V1"
+        assert revocations["v1_h5_integrity_check"] == {
+            "required": True,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
+
+        runtime_plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert runtime_plan["trace_level"] == "L5"
+        assert runtime_plan["v1_h5_integrity_check"]["required"] is True
+        assert runtime_plan["runtime_halt"]["trace_level"] == "L5"
+        assert runtime_plan["runtime_halt"]["v1_h5_integrity_check"]["required"] is True
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+        # Negativo fail-closed: rebaixar trace_level para L4 ou desabilitar v1_h5_integrity_check
+        tampered_plan = json.loads(json.dumps(runtime_plan))
+        tampered_plan["trace_level"] = "L4"
+        tampered_plan["runtime_halt"]["trace_level"] = "L4"
+        tampered_plan["v1_h5_integrity_check"]["required"] = False
+        tampered_plan["runtime_halt"]["v1_h5_integrity_check"]["required"] = False
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        verify_tampered = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_tampered.returncode != 0
+        tampered_codes = {item["code"] for item in json.loads(verify_tampered.stdout)["findings"]}
+        assert "L5_TRACE_LEVEL_INVALID" in tampered_codes
+        assert "V1_H5_INTEGRITY_REQUIRED" in tampered_codes
 
     # 2. ArkheSocSafetySidecarUnhealthy (runtime, grava emergency.halt=true + revogação de sessão)
     sidecar_webhook = _build_instance_alertmanager_webhook(
@@ -792,6 +873,13 @@ def test_tabletop_indicator_removal_triggers_quarantine() -> None:
 
         plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
         assert plan["label_patch"]["metadata"]["labels"][ir.QUARANTINE_LABEL_KEY] == "true"
+        assert plan["trace_level"] == "L5"
+        assert plan["audit_anchor"] == "FS -> H5 + V1"
+        assert plan["v1_h5_integrity_check"] == {
+            "required": True,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
         netpol = plan["network_policy"]
         assert netpol["kind"] == "NetworkPolicy"
         assert netpol["metadata"]["namespace"] == "arkhe-prod"
@@ -847,10 +935,222 @@ def test_tabletop_indicator_removal_triggers_quarantine() -> None:
         assert revocations["fail_closed"] is True
         assert revocations["alertname"] == "ArkheSocIndicatorRemovalDetected"
         assert revocations["action"] == "revoke_all_active_sessions"
+        assert revocations["trace_level"] == "L5"
+        assert revocations["audit_anchor"] == "FS -> H5 + V1"
+        assert revocations["v1_h5_integrity_check"] == {
+            "required": True,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
+
+        runtime_plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert runtime_plan["trace_level"] == "L5"
+        assert runtime_plan["audit_anchor"] == "FS -> H5 + V1"
+        assert runtime_plan["v1_h5_integrity_check"]["required"] is True
+        assert runtime_plan["runtime_halt"]["trace_level"] == "L5"
+        assert runtime_plan["runtime_halt"]["audit_anchor"] == "FS -> H5 + V1"
+        assert runtime_plan["runtime_halt"]["v1_h5_integrity_check"]["required"] is True
 
         verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
         assert verify_proc.returncode == 0, verify_proc.stderr
         assert json.loads(verify_proc.stdout)["ok"] is True
+
+        # Negativo fail-closed: rebaixar trace_level para L4 ou desabilitar v1_h5_integrity_check
+        # deve falhar --verify-bundle mesmo após recomputar SHA256SUMS.json
+        tampered_plan = dict(runtime_plan)
+        tampered_plan["trace_level"] = "L4"
+        tampered_plan["v1_h5_integrity_check"] = {
+            "required": False,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        verify_tampered = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_tampered.returncode != 0
+        tampered_codes = {item["code"] for item in json.loads(verify_tampered.stdout)["findings"]}
+        assert "L5_TRACE_LEVEL_INVALID" in tampered_codes
+        assert "V1_H5_INTEGRITY_REQUIRED" in tampered_codes
+
+
+def test_tabletop_ai_exfiltration_triggers_containment() -> None:
+    """Cenário tabletop PB-IR-07: ArkheSocAiEgressDlpExfiltrationDetected e ArkheSocRagSecurityCollectionSpike."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    assert "ArkheSocAiEgressDlpExfiltrationDetected" in soc_rules, (
+        "Alerta obrigatório `ArkheSocAiEgressDlpExfiltrationDetected` ausente em soc-security-rules.yml."
+    )
+    assert "ArkheSocRagSecurityCollectionSpike" in soc_rules, (
+        "Alerta obrigatório `ArkheSocRagSecurityCollectionSpike` ausente em soc-security-rules.yml."
+    )
+
+    exfil_rule = soc_rules["ArkheSocAiEgressDlpExfiltrationDetected"]
+    assert exfil_rule["severity"] == "critical"
+    assert exfil_rule["category"] == "ai-exfiltration"
+
+    exfil_webhook = _build_instance_alertmanager_webhook(
+        exfil_rule,
+        instance="arkhe-serving-gateway:8000",
+        starts_at="2026-12-22T14:00:10Z",
+        siem="arkhe-serving-gateway",
+    )
+
+    # 1. Modo runtime para exfiltração DLP (SEV-1): aciona TRACE L5 (emergency.halt=true + revogação de sessão)
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-exfil-runtime-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-ai-exfil.json"
+        bundle_dir = tmp_path / "bundle-pb07-exfil"
+        state_dir = tmp_path / "runtime-state"
+        alert_file.write_text(json.dumps(exfil_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "runtime",
+            "--output-dir",
+            str(bundle_dir),
+            "--runtime-state-dir",
+            str(state_dir),
+            "--detected-at",
+            "2026-12-22T14:00:00Z",
+            "--contained-at",
+            "2026-12-22T14:00:30Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-07 exfiltração runtime: {proc.stderr}\n{proc.stdout}"
+        )
+
+        props = (state_dir / "arkhe-chain.properties").read_text(encoding="utf-8")
+        assert "emergency.halt=true" in props
+
+        revocations = json.loads(
+            (state_dir / "session-revocations.json").read_text(encoding="utf-8")
+        )
+        assert revocations["fail_closed"] is True
+        assert revocations["alertname"] == "ArkheSocAiEgressDlpExfiltrationDetected"
+        assert revocations["target_instance"] == "arkhe-serving-gateway:8000"
+        assert revocations["trace_level"] == "L5"
+        assert revocations["audit_anchor"] == "FS -> H5 + V1"
+        assert revocations["v1_h5_integrity_check"] == {
+            "required": True,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["trace_level"] == "L5"
+        assert plan["audit_anchor"] == "FS -> H5 + V1"
+        assert plan["v1_h5_integrity_check"]["required"] is True
+        assert plan["runtime_halt"]["trace_level"] == "L5"
+        assert plan["runtime_halt"]["audit_anchor"] == "FS -> H5 + V1"
+        assert plan["runtime_halt"]["v1_h5_integrity_check"]["required"] is True
+
+        timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+        assert timeline["mttd_seconds"] == 10.0
+        assert timeline["mttr_containment_seconds"] == 20.0
+        assert timeline["playbook_mttr_ceiling_seconds"] == 300.0
+        assert timeline["within_mttr_sla"] is True
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+        # Negativo fail-closed: rebaixar trace_level para L4 ou desabilitar v1_h5_integrity_check
+        tampered_plan = json.loads(json.dumps(plan))
+        tampered_plan["trace_level"] = "L4"
+        tampered_plan["runtime_halt"]["trace_level"] = "L4"
+        tampered_plan["v1_h5_integrity_check"]["required"] = False
+        tampered_plan["runtime_halt"]["v1_h5_integrity_check"]["required"] = False
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        verify_tampered = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_tampered.returncode != 0
+        tampered_codes = {item["code"] for item in json.loads(verify_tampered.stdout)["findings"]}
+        assert "L5_TRACE_LEVEL_INVALID" in tampered_codes
+        assert "V1_H5_INTEGRITY_REQUIRED" in tampered_codes
+
+    # 2. Modo dry-run Kubernetes para exfiltração DLP: aplica NetworkPolicy deny-all sem deletar pod
+    exfil_k8s_webhook = _build_alertmanager_webhook(
+        exfil_rule,
+        namespace="arkhe-prod",
+        pod="arkhe-serving-gateway-6b9d7f5c4-k8m2n",
+        starts_at="2026-12-22T14:05:10Z",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-exfil-k8s-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-ai-exfil-k8s.json"
+        bundle_dir = tmp_path / "bundle-pb07-exfil-k8s"
+        alert_file.write_text(json.dumps(exfil_k8s_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "dry-run",
+            "--output-dir",
+            str(bundle_dir),
+            "--detected-at",
+            "2026-12-22T14:05:00Z",
+            "--contained-at",
+            "2026-12-22T14:05:40Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-07 exfiltração dry-run: {proc.stderr}\n{proc.stdout}"
+        )
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["label_patch"]["metadata"]["labels"][ir.QUARANTINE_LABEL_KEY] == "true"
+        assert plan["trace_level"] == "L5"
+        assert plan["audit_anchor"] == "FS -> H5 + V1"
+        assert plan["v1_h5_integrity_check"]["required"] is True
+        assert plan["network_policy"]["spec"]["ingress"] == []
+        assert plan["network_policy"]["spec"]["egress"] == []
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # 3. Cenário SEV-2 para ArkheSocRagSecurityCollectionSpike (Collection RAG)
+    rag_rule = soc_rules["ArkheSocRagSecurityCollectionSpike"]
+    assert rag_rule["severity"] == "warning"
+    assert rag_rule["category"] == "rag-collection-violation"
+    rag_webhook = _build_instance_alertmanager_webhook(
+        rag_rule,
+        instance="arkhe-ask:3000",
+        starts_at="2026-12-22T14:10:15Z",
+        siem="arkhe-rag",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-rag-") as tmp:
+        bundle_dir = Path(tmp) / "bundle-pb07-rag"
+        _, verification = ir.execute_incident_response(
+            rag_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-22T14:10:00Z",
+            contained_at="2026-12-22T14:10:45Z",
+        )
+        assert verification.ok, (
+            f"Falha para ArkheSocRagSecurityCollectionSpike: {verification.findings}"
+        )
+        rag_meta = json.loads((bundle_dir / "incident-metadata.json").read_text(encoding="utf-8"))
+        assert rag_meta["alert"]["severity_level"] == "SEV-2"
+        assert rag_meta["alert"]["category"] == "rag-collection-violation"
 
 
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
@@ -1255,6 +1555,9 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
             self.assertTrue(revocations["fail_closed"])
             self.assertEqual(revocations["alertname"], "ArkheSocFalcoPrivilegeEscalation")
             self.assertEqual(revocations["action"], "revoke_all_active_sessions")
+            self.assertEqual(revocations["trace_level"], "L4")
+            self.assertEqual(revocations["audit_anchor"], "FS -> H5 + V1")
+            self.assertFalse(revocations["v1_h5_integrity_check"]["required"])
 
             self.assertEqual(_run_ir_cli("--verify-bundle", str(bundle_dir)).returncode, 0)
 
@@ -1310,6 +1613,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
     def test_tabletop_indicator_removal_triggers_quarantine(self) -> None:
         """Cenário tabletop PB-IR-06 (Indicator Removal) aciona quarentena e forense."""
         test_tabletop_indicator_removal_triggers_quarantine()
+
+    def test_tabletop_ai_exfiltration_triggers_containment(self) -> None:
+        """Cenário tabletop PB-IR-07 (Exfiltração DLP e Collection RAG) aciona contenção."""
+        test_tabletop_ai_exfiltration_triggers_containment()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""

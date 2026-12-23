@@ -7,7 +7,12 @@
 //!   to resolve `UNCERTAIN` entries without duplicate external dispatch.
 //! - Escalates unresolved entries to `manual_reconciliation_requests`.
 
-use crate::queue::{BrokerDispatchStore, UncertainJob};
+use crate::{
+    queue::{BrokerDispatchStore, UncertainJob},
+    temporal_guard::{
+        DefaultTemporalReconciliationGuard, TemporalGuardDecision, TemporalReconciliationGuard,
+    },
+};
 use arkhe_core::Digest32;
 use arkhe_state::{
     atomic::Step, persist_checkpoint, resume_uncertain, CheckpointStatus, FencedCheckpoint,
@@ -67,6 +72,8 @@ pub struct ReconcileReport {
     pub resolved_failed: usize,
     pub escalated_manual: usize,
     pub still_pending: usize,
+    /// Jobs adiados pela guarda temporal (ex.: Pix Automático na janela noturna pós-21h BRT).
+    pub deferred_temporal_guard: usize,
 }
 
 /// Default maximum number of concurrent reconciliation tasks (provider probes + store updates).
@@ -81,6 +88,7 @@ enum JobReconcileResult {
     Failed(FencedCheckpoint),
     EscalatedManual,
     StillPending,
+    DeferredTemporalGuard,
     Noop,
 }
 
@@ -89,6 +97,7 @@ enum JobReconcileResult {
 pub struct ReconcilerWorker<S: BrokerDispatchStore, P: ProviderIdempotencyClient> {
     store: Arc<S>,
     provider: Arc<P>,
+    temporal_guard: Arc<dyn TemporalReconciliationGuard>,
     state_kind: StateKind,
     state_path: PathBuf,
     max_attempts: u32,
@@ -110,6 +119,7 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
         Self {
             store,
             provider,
+            temporal_guard: Arc::new(DefaultTemporalReconciliationGuard),
             state_kind,
             state_path,
             max_attempts: max_attempts.max(1),
@@ -117,6 +127,15 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
             batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             attempt_counts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Substitui a guarda temporal Stripe/Pix utilizada antes de sondar provedores externos.
+    pub fn with_temporal_guard(
+        mut self,
+        temporal_guard: Arc<dyn TemporalReconciliationGuard>,
+    ) -> Self {
+        self.temporal_guard = temporal_guard;
+        self
     }
 
     /// Override the maximum number of concurrent provider probes / store updates per sweep.
@@ -185,15 +204,22 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
 
     /// Execute one bounded concurrent reconciliation sweep over non-escalated `UNCERTAIN` jobs.
     pub async fn reconcile_once(&self) -> Result<ReconcileReport, String> {
+        self.reconcile_once_at(unix_now()).await
+    }
+
+    /// Executa uma varredura de conciliação usando um instante Unix explícito (`now_unix`),
+    /// aplicando a guarda temporal Stripe 24h e Pix Automático pós-21h/MED 2.0 antes de
+    /// consultar provedores externos.
+    pub async fn reconcile_once_at(&self, now: i64) -> Result<ReconcileReport, String> {
         let mut report = ReconcileReport::default();
         let uncertain_jobs = self.store.list_uncertain_limited(self.batch_limit).await?;
-        let now = unix_now();
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency));
         let mut join_set: JoinSet<Result<JobReconcileResult, String>> = JoinSet::new();
 
         for job in uncertain_jobs {
             let store = Arc::clone(&self.store);
             let provider = Arc::clone(&self.provider);
+            let temporal_guard = Arc::clone(&self.temporal_guard);
             let attempt_counts = Arc::clone(&self.attempt_counts);
             let max_attempts = self.max_attempts;
             let sem = Arc::clone(&semaphore);
@@ -204,8 +230,16 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
                         .acquire_owned()
                         .await
                         .map_err(|_| "reconciler semaphore closed".to_owned())?;
-                    reconcile_job_task(store, provider, attempt_counts, max_attempts, job, now)
-                        .await
+                    reconcile_job_task(
+                        store,
+                        provider,
+                        temporal_guard,
+                        attempt_counts,
+                        max_attempts,
+                        job,
+                        now,
+                    )
+                    .await
                 }
                 .instrument(parent_span),
             );
@@ -234,6 +268,9 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
                 }
                 Ok(Ok(JobReconcileResult::StillPending)) => {
                     report.still_pending += 1;
+                }
+                Ok(Ok(JobReconcileResult::DeferredTemporalGuard)) => {
+                    report.deferred_temporal_guard += 1;
                 }
                 Ok(Ok(JobReconcileResult::Noop)) => {}
                 Ok(Err(err)) => {
@@ -311,12 +348,33 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
 async fn reconcile_job_task<S: BrokerDispatchStore, P: ProviderIdempotencyClient>(
     store: Arc<S>,
     provider: Arc<P>,
+    temporal_guard: Arc<dyn TemporalReconciliationGuard>,
     attempt_counts: Arc<Mutex<HashMap<(String, Digest32), u32>>>,
     max_attempts: u32,
     job: UncertainJob,
     now: i64,
 ) -> Result<JobReconcileResult, String> {
     let key = (job.requested_by.clone(), job.operation_id);
+
+    // Substitui a sondagem/replay cego anterior pela guarda temporal fail-closed
+    // (Stripe 24h -> nova chave SINGLE_USE + novo Candidate Act; Pix Automático pós-21h BRT + MED 2.0).
+    let ctx = temporal_guard.extract_context(&job.scope, &job.payload, now);
+    match temporal_guard.evaluate_reconciliation(&ctx) {
+        TemporalGuardDecision::Allow => {}
+        TemporalGuardDecision::RequireNewSingleUseAndCandidateAct { reason, .. }
+        | TemporalGuardDecision::EscalateMed2Hold { reason, .. } => {
+            store.escalate_manual_reconciliation(&job, &reason).await?;
+            attempt_counts
+                .lock()
+                .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?
+                .remove(&key);
+            return Ok(JobReconcileResult::EscalatedManual);
+        }
+        TemporalGuardDecision::DeferPixPost21h { .. } => {
+            return Ok(JobReconcileResult::DeferredTemporalGuard);
+        }
+    }
+
     let outcome = provider.query_idempotency_for_job(&job).await;
 
     match outcome {

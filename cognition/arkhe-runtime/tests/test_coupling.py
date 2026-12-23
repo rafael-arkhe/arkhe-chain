@@ -10,7 +10,10 @@ from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 class ConnectionCouplingTests(unittest.TestCase):
     def test_decide_matches_the_action_step_commits(self):
-        cycle = AgenticCognitiveCycle(require_authority_token=False)
+        cycle = AgenticCognitiveCycle(
+            require_authority_token=False,
+            allow_simulation_fallback=True,
+        )
         telemetry = {
             "cpu_usage": 35.0,
             "network_latency": 25.0,

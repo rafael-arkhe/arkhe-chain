@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from arkhe_runtime.aaca_algorithm_card import AlgorithmCardV1
     from arkhe_runtime.pretraining_arch_contract import PretrainingArchitectureOptimizerContract
 
 from cryptography.exceptions import InvalidSignature
@@ -680,8 +681,28 @@ def _jcs_encode_number(value: int | float) -> str:
     return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
 
 
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (UTF-8 -> NFC -> JCS)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ExperimentContractError(
+            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}",
+            reason="invalid_jcs_utf8_string",
+            invariant="F0-I03",
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
 def _jcs_encode_value(value: Any) -> str:
-    """Serializa valor JSON em forma canônica RFC 8785 (JCS): UTF-8 literal e chaves em ordem UTF-16."""
+    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) com semântica fechada.
+
+    Contrato normativo (`F0-I03`):
+    - Toda string (chave ou valor) deve ser UTF-8 válida e normalizada em Unicode NFC
+      antes da ordenação UTF-16 das chaves e emissão JSON literal;
+    - Colisões de chaves após normalização NFC falham fechado (`ExperimentContractError`);
+    - Objetos não tipados ou placeholders não JSON falham fechado (`unsupported_jcs_value_type`).
+    """
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -689,22 +710,29 @@ def _jcs_encode_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return _jcs_encode_number(value)
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
     if isinstance(value, Mapping):
-        str_keys: list[str] = []
-        for key in value:
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
             if not isinstance(key, str):
                 raise ExperimentContractError(
                     f"Chave de objeto JCS deve ser string: {key!r}",
                     reason="invalid_jcs_object_key",
                     invariant="F0-I03",
                 )
-            str_keys.append(key)
-        sorted_keys = sorted(str_keys, key=lambda k: k.encode("utf-16-be"))
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise ExperimentContractError(
+                    f"Colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
+                    invariant="F0-I03",
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
         members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(value[k])}"
+            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(normalized_items[k])}"
             for k in sorted_keys
         ]
         return "{" + ",".join(members) + "}"
@@ -716,12 +744,12 @@ def _jcs_encode_value(value: Any) -> str:
 
 
 def jcs_canonical_bytes(payload: Any) -> bytes:
-    """Serializa payload em bytes UTF-8 canônicos conforme RFC 8785 (JCS)."""
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
     return _jcs_encode_value(payload).encode("utf-8")
 
 
 def sha256_jcs_canonical(payload: Any) -> str:
-    """Calcula digest SHA-256 (64 hex minúsculos) sobre a serialização canônica RFC 8785 (JCS)."""
+    """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
 
 
@@ -3459,6 +3487,7 @@ class ExperimentManifest:
     latency_budget_ms: LatencyBudgetSpec | None = None
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
     harness_attribution: HarnessAttributionSummary | None = None
+    algorithm_card: AlgorithmCardV1 | None = None
 
     def validate(
         self,
@@ -3595,9 +3624,21 @@ class ExperimentManifest:
                     reason="invalid_harness_attribution",
                 )
             self.harness_attribution.validate()
+        if self.algorithm_card is not None:
+            from arkhe_runtime.aaca_algorithm_card import validate_algorithm_card
+
+            validate_algorithm_card(self.algorithm_card)
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
+        code_digest = self.code.code_digest
+        if self.algorithm_card is not None:
+            code_digest = sha256_canonical(
+                {
+                    "algorithm_card_digest": self.algorithm_card.canonical_digest(),
+                    "code_digest": code_digest,
+                }
+            )
         dataset_seed_digest = self.dataset.combined_digest()
         if self.pretraining_data_contract is not None:
             dataset_seed_digest = sha256_canonical(
@@ -3610,7 +3651,7 @@ class ExperimentManifest:
             )
         return DependencyGraph(
             model_digest=self.model.model_digest,
-            code_digest=self.code.code_digest,
+            code_digest=code_digest,
             prompt_config_digest=self.prompt_config.combined_digest(),
             dataset_seed_digest=dataset_seed_digest,
             environment_digest=self.environment.combined_digest(),
@@ -3668,6 +3709,9 @@ class ExperimentManifest:
             canonical["humanoid_envelope_prereg_digest"] = (
                 self.humanoid_envelope_prereg.canonical_digest()
             )
+        if self.algorithm_card is not None:
+            canonical["algorithm_card"] = self.algorithm_card.to_canonical_dict()
+            canonical["algorithm_card_digest"] = self.algorithm_card.canonical_digest()
         return canonical
 
     def artifact_digest(self) -> str:

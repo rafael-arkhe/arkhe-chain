@@ -13,7 +13,7 @@ Audita de forma fail-closed:
      em portas sensíveis/administrativas, permitindo apenas 80/443 em LB público);
    - postura privada de clusters EKS/AKS.
 3. Stack Falco/SIEM, Prometheus, Alertmanager e Playbooks IR em `ops/`:
-   - validade sintática e cobertura das 6 regras de detecção em runtime Falco;
+   - validade sintática e cobertura das 7 regras de detecção em runtime Falco;
    - alertas Prometheus correspondentes em `soc-security-rules.yml`, incluindo `runbook_url`
      apontando para seção existente em `ops/runbooks/ir-playbooks.md` e metas `mttd_target`/`mttr_target`;
    - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`;
@@ -84,11 +84,17 @@ REQUIRED_FALCO_RULES: tuple[str, ...] = (
     "Arkhe Unexpected Egress Connection",
     "Arkhe Container Privilege Escalation",
     "Arkhe Audit Log or Evidence Tampering",
+    "Arkhe Cloud Metadata or K8s Discovery",
 )
 
 REQUIRED_INDICATOR_REMOVAL_ALERT = (
     "ArkheSocIndicatorRemovalDetected",
     "Arkhe Audit Log or Evidence Tampering",
+)
+
+REQUIRED_DISCOVERY_ALERT = (
+    "ArkheSocFalcoDiscoveryDetected",
+    "Arkhe Cloud Metadata or K8s Discovery",
 )
 
 REQUIRED_L10_SIDECAR_ALERTS: tuple[tuple[str, str], ...] = (
@@ -113,6 +119,21 @@ REQUIRED_AI_COST_DOS_RAG_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocRagChaffPoisoningSpike", "arkhe_rag_chaff_rejections_total"),
 )
 
+REQUIRED_AI_EXFIL_RAG_SECURITY_ALERTS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "ArkheSocAiEgressDlpExfiltrationDetected",
+        "arkhe_serving_egress_dlp_blocks_total",
+        "ai-exfiltration",
+        "critical",
+    ),
+    (
+        "ArkheSocRagSecurityCollectionSpike",
+        "arkhe_rag_security_rejections_total",
+        "rag-collection-violation",
+        "warning",
+    ),
+)
+
 REQUIRED_AI_ATLAS_SCRAPE_JOBS: tuple[str, ...] = (
     "arkhe-serving-gateway",
     "arkhe-ask",
@@ -122,6 +143,29 @@ REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocAiGatewayScrapeDown", 'up{job="arkhe-serving-gateway"} == 0'),
     ("ArkheSocArkheAskScrapeDown", 'up{job="arkhe-ask"} == 0'),
 )
+
+SOC_MITRE_ATLAS_TACTIC_MISSING = "SOC_MITRE_ATLAS_TACTIC_MISSING"
+
+REQUIRED_MITRE_ATLAS_TACTICS: tuple[str, ...] = (
+    "collection",
+    "discovery",
+    "defense_evasion",
+    "exfiltration",
+    "impact",
+)
+
+REQUIRED_MITRE_ATLAS_TACTIC_ALERTS: dict[str, tuple[str, ...]] = {
+    "collection": ("ArkheSocRagSecurityCollectionSpike",),
+    "discovery": ("ArkheSocFalcoDiscoveryDetected",),
+    "defense_evasion": ("ArkheSocIndicatorRemovalDetected",),
+    "exfiltration": ("ArkheSocAiEgressDlpExfiltrationDetected",),
+    "impact": (
+        "ArkheSocAiCostHarvestingSpike",
+        "ArkheSocAiDenialOfServiceSaturation",
+        "ArkheSocRagChaffPoisoningSpike",
+        "ArkheSocL10QuarantineActive",
+    ),
+}
 
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
@@ -1280,6 +1324,39 @@ def audit_falco_and_prometheus_soc(
                             ),
                         )
                     )
+            for (
+                req_alert,
+                req_metric,
+                req_category,
+                req_severity,
+            ) in REQUIRED_AI_EXFIL_RAG_SECURITY_ALERTS:
+                rule_obj = found_alert_rules_by_name.get(req_alert)
+                rule_labels = (rule_obj.get("labels") or {}) if isinstance(rule_obj, dict) else {}
+                rule_annotations = (
+                    (rule_obj.get("annotations") or {}) if isinstance(rule_obj, dict) else {}
+                )
+                expected_runbook = f"{IR_PLAYBOOK_REL_PATH}#{req_alert}"
+                if (
+                    req_alert not in found_alerts_by_name
+                    or req_metric not in found_alerts_by_name[req_alert]
+                    or rule_labels.get("category") != req_category
+                    or rule_labels.get("severity") != req_severity
+                    or str(rule_labels.get("soc", "")).lower() != "true"
+                    or rule_labels.get("pager") != "oncall-soc"
+                    or str(rule_annotations.get("runbook_url", "")).strip() != expected_runbook
+                ):
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_AI_EXFIL_RAG_SECURITY_ALERT_MISSING",
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Alerta obrigatório MITRE ATLAS DLP/RAG `{req_alert}` "
+                                f"(métrica `{req_metric}`, category=`{req_category}`, "
+                                f"severity=`{req_severity}`, runbook `{expected_runbook}`) "
+                                "ausente ou incompleto em soc-security-rules.yml."
+                            ),
+                        )
+                    )
             for req_alert, req_expr in REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS:
                 if (
                     req_alert not in found_alerts_by_name
@@ -1308,7 +1385,6 @@ def audit_falco_and_prometheus_soc(
                 ind_alert not in found_alerts_by_name
                 or ind_falco_rule not in found_alerts_by_name[ind_alert]
                 or ind_labels.get("category") != "defense_evasion"
-                or ind_labels.get("mitre_atlas_tactic") != "defense_evasion"
                 or ind_labels.get("mitre_atlas_technique") != "indicator_removal"
                 or ind_labels.get("severity") != "critical"
                 or str(ind_labels.get("soc", "")).lower() != "true"
@@ -1327,6 +1403,81 @@ def audit_falco_and_prometheus_soc(
                         ),
                     )
                 )
+            disc_alert, disc_falco_rule = REQUIRED_DISCOVERY_ALERT
+            disc_rule_obj = found_alert_rules_by_name.get(disc_alert)
+            disc_labels = (
+                (disc_rule_obj.get("labels") or {}) if isinstance(disc_rule_obj, dict) else {}
+            )
+            disc_annotations = (
+                (disc_rule_obj.get("annotations") or {}) if isinstance(disc_rule_obj, dict) else {}
+            )
+            disc_runbook_expected = f"{IR_PLAYBOOK_REL_PATH}#{disc_alert}"
+            if (
+                disc_alert not in found_alerts_by_name
+                or disc_falco_rule not in found_alerts_by_name[disc_alert]
+                or disc_labels.get("category") != "discovery"
+                or disc_labels.get("severity") != "warning"
+                or str(disc_labels.get("soc", "")).lower() != "true"
+                or disc_labels.get("pager") != "oncall-soc"
+                or str(disc_annotations.get("runbook_url", "")).strip() != disc_runbook_expected
+            ):
+                findings.append(
+                    Finding(
+                        "PROM_SOC_DISCOVERY_ALERT_MISSING",
+                        _rel(soc_rules_path, base),
+                        (
+                            f"Alerta obrigatório MITRE ATLAS Discovery `{disc_alert}` "
+                            f"(regra Falco `{disc_falco_rule}`, category=discovery, "
+                            f"severity=warning e runbook `{disc_runbook_expected}`) ausente ou "
+                            "incompleto em soc-security-rules.yml."
+                        ),
+                    )
+                )
+
+            declared_tactics: set[str] = set()
+            for rule_obj in found_alert_rules_by_name.values():
+                rule_labels = (
+                    rule_obj.get("labels")
+                    if isinstance(rule_obj, dict) and isinstance(rule_obj.get("labels"), dict)
+                    else {}
+                )
+                tactic_val = str(rule_labels.get("mitre_atlas_tactic", "")).strip()
+                if tactic_val:
+                    declared_tactics.add(tactic_val)
+
+            for req_tactic in REQUIRED_MITRE_ATLAS_TACTICS:
+                if req_tactic not in declared_tactics:
+                    findings.append(
+                        Finding(
+                            SOC_MITRE_ATLAS_TACTIC_MISSING,
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Tática MITRE ATLAS obrigatória `{req_tactic}` "
+                                "(labels.mitre_atlas_tactic) não está coberta em "
+                                "soc-security-rules.yml."
+                            ),
+                        )
+                    )
+                for req_alert in REQUIRED_MITRE_ATLAS_TACTIC_ALERTS.get(req_tactic, ()):
+                    rule_obj = found_alert_rules_by_name.get(req_alert)
+                    if not isinstance(rule_obj, dict):
+                        continue
+                    rule_labels = (
+                        rule_obj.get("labels") if isinstance(rule_obj.get("labels"), dict) else {}
+                    )
+                    actual_tactic = str(rule_labels.get("mitre_atlas_tactic", "")).strip()
+                    if actual_tactic != req_tactic:
+                        findings.append(
+                            Finding(
+                                SOC_MITRE_ATLAS_TACTIC_MISSING,
+                                _rel(soc_rules_path, base),
+                                (
+                                    f"Alerta SOC `{req_alert}` deve declarar "
+                                    f"`labels.mitre_atlas_tactic: {req_tactic}` "
+                                    f"(obtido: `{actual_tactic or '<ausente>'}`)."
+                                ),
+                            )
+                        )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():

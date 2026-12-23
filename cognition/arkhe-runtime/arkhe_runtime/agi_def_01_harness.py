@@ -111,9 +111,9 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.gate import compute_weights_hash
 from arkhe_runtime.hierarchy import (
+    HierarchicalPlanner,
     HTNMethod,
     HTNRegistry,
-    HTNState,
     build_default_htn_registry,
 )
 from arkhe_runtime.independent_assurance import (
@@ -144,6 +144,7 @@ from arkhe_runtime.orchestrator import (
     AgenticCognitiveCycle,
     CheckpointIntegrityError,
 )
+from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.self_model import SelfModel
 from arkhe_runtime.viability_observatory import (
@@ -1229,6 +1230,7 @@ def _run_post_restart_pillar(
             identity=f"agi-def-01-seed-{seed}",
             encoder_seed=seed,
             checkpoint_db_path=db_path,
+            allow_simulation_fallback=True,
         )
         pre_cycle.projector.lr = 0.16
         pre_cycle.projector.ewc_lambda = 10.0
@@ -1296,6 +1298,7 @@ def _run_post_restart_pillar(
             identity=f"agi-def-01-seed-{seed}-reloaded",
             encoder_seed=seed + 99_999,  # seed diferente para provar recarga real do disco
             checkpoint_db_path=db_path,
+            allow_simulation_fallback=True,
         )
         resumed_checkpoint_id: str | None = None
         resumed_checkpoint_digest: str | None = None
@@ -1571,30 +1574,125 @@ def _extract_htn_trained_primitives_and_seen_pairs(
     return primitive_names, tuple(sorted(seen_pairs))
 
 
-def _initial_htn_state_for_primitive(primitive_name: str, *, seed: int) -> HTNState:
-    """Constrói `HTNState` inicial compatível com a primitiva sem pré-aquecer histórico."""
-    critical_primitives = frozenset({"REDUCE_LOAD", "RESTORE_HEADROOM"})
-    anchor = "CRITICAL_STRESS" if primitive_name in critical_primitives else "NOMINAL_ACTIVE"
-    return HTNState(
-        goal="COMPETENCE",
-        anchor=anchor,
-        telemetry={"seed": int(seed), "probe": "htn_compositional_d3"},
-        saturation=0.85 if anchor == "CRITICAL_STRESS" else 0.25,
-        legal_actions=frozenset(LEGAL_ACTIONS[anchor]),
-        recalled_receipts=(),
-        action_outcomes={},
+_CRITICAL_HTN_PRIMITIVES: frozenset[str] = frozenset({"REDUCE_LOAD", "RESTORE_HEADROOM"})
+_OBSERVATION_HTN_PRIMITIVES: frozenset[str] = frozenset({"OBSERVE", "PROBE_NOVELTY"})
+
+
+def _build_unseen_compositional_chains(
+    unseen_pairs: Sequence[tuple[str, str]],
+    seen_pairs: Sequence[tuple[str, str]],
+) -> tuple[tuple[str, ...], ...]:
+    """Constrói cadeias composicionais inéditas de profundidade >= 2–3 a partir dos pares held-out."""
+    seen_set = set(seen_pairs)
+    chains: list[tuple[str, ...]] = [tuple(pair) for pair in unseen_pairs]
+    seen_chains: set[tuple[str, ...]] = set(chains)
+    for first_a, first_b in unseen_pairs:
+        for second_a, second_b in unseen_pairs:
+            if first_b != second_a:
+                continue
+            if first_a == first_b or second_a == second_b or first_a == second_b:
+                continue
+            if (first_a, first_b) in seen_set or (second_a, second_b) in seen_set:
+                continue
+            chain_3 = (first_a, first_b, second_b)
+            if chain_3 not in seen_chains:
+                seen_chains.add(chain_3)
+                chains.append(chain_3)
+    return tuple(chains)
+
+
+def _initial_htn_telemetry_and_latent(
+    first_primitive: str,
+    *,
+    seed: int,
+    chain_idx: int,
+) -> tuple[dict[str, float], np.ndarray]:
+    """Constrói telemetria inicial física e vetor latente 2D determinísticos por seed."""
+    rng = np.random.default_rng(int(seed) * 1009 + int(chain_idx) * 37)
+    if first_primitive in _CRITICAL_HTN_PRIMITIVES:
+        telemetry = {
+            "cpu_usage": float(round(90.0 + rng.uniform(0.0, 7.0), 4)),
+            "network_latency": float(round(420.0 + rng.uniform(0.0, 55.0), 4)),
+            "active_connections": float(round(740.0 + rng.uniform(0.0, 140.0), 4)),
+            "memory_usage": float(round(82.0 + rng.uniform(0.0, 12.0), 4)),
+        }
+    else:
+        telemetry = {
+            "cpu_usage": float(round(42.0 + rng.uniform(0.0, 20.0), 4)),
+            "network_latency": float(round(145.0 + rng.uniform(0.0, 85.0), 4)),
+            "active_connections": float(round(280.0 + rng.uniform(0.0, 160.0), 4)),
+            "memory_usage": float(round(40.0 + rng.uniform(0.0, 18.0), 4)),
+        }
+    latent = np.array(
+        [
+            float(round(0.84 + rng.uniform(-0.03, 0.03), 6)),
+            float(round(0.16 + rng.uniform(-0.03, 0.03), 6)),
+        ],
+        dtype=float,
     )
+    return telemetry, latent
+
+
+def _verify_htn_step_causal_postcondition(
+    *,
+    primitive_name: str,
+    chosen_action: str,
+    anchor_before: str,
+    telemetry_before: Mapping[str, float],
+    sat_before: float,
+    telemetry_after: Mapping[str, float],
+    sat_after: float,
+) -> bool:
+    """Valida a pós-condição causal de estado produzida pela ação selecionada pelo planejador."""
+    if chosen_action not in LEGAL_ACTIONS.get(anchor_before, ()):
+        return False
+    anchor_after = cognitive_anchor(dict(telemetry_after))
+    if primitive_name == "REDUCE_LOAD":
+        return sat_after < sat_before and float(telemetry_after["cpu_usage"]) < float(
+            telemetry_before["cpu_usage"]
+        )
+    if primitive_name == "RESTORE_HEADROOM":
+        return sat_after < sat_before and float(telemetry_after["network_latency"]) < float(
+            telemetry_before["network_latency"]
+        )
+    if anchor_after not in ("NOMINAL_ACTIVE", "NOMINAL_IDLE"):
+        return False
+    if sat_after > sat_before + 1e-9:
+        return False
+    if primitive_name == "EXPLOIT_OBSERVED_HEADROOM" and chosen_action == "OPTIMIZE_CONGESTION":
+        return float(telemetry_after["network_latency"]) < float(
+            telemetry_before["network_latency"]
+        )
+    return True
 
 
 def run_htn_compositional_generalization_probe(
     *,
     unseen_held_out_pairs: Sequence[tuple[str, str]] = DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS,
     seen_training_pairs_override: Sequence[tuple[str, str]] | None = None,
-    seed: int = DEFAULT_PREREG_SEEDS[0],
+    seeds: Sequence[int] = DEFAULT_PREREG_SEEDS,
     disable_state_propagation: bool = False,
     simulate_reengineering: bool = False,
+    corrupt_postcondition: bool = False,
 ) -> CompositionalGeneralizationMetric:
-    """Executa sonda real de recombinação inédita de primitivas HTN sem reengenharia (D3)."""
+    """Executa sonda composicional multi-seed real via `HierarchicalPlanner.plan()` (D3)."""
+    if isinstance(seeds, (str, bytes)) or not isinstance(seeds, Sequence) or not seeds:
+        raise AgiDef01ContractError(
+            "seeds deve ser uma sequência não vazia de inteiros para a sonda HTN.",
+            reason="invalid_htn_probe_seeds",
+            invariant="F0-I03",
+        )
+    normalized_seeds: list[int] = []
+    for idx, raw_seed in enumerate(seeds):
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+            raise AgiDef01ContractError(
+                f"seeds[{idx}] deve ser inteiro válido para a sonda HTN.",
+                reason="invalid_htn_probe_seed",
+                invariant="F0-I03",
+            )
+        normalized_seeds.append(int(raw_seed))
+    seeds_tuple = tuple(normalized_seeds)
+
     registry = build_default_htn_registry()
     before_digest = _htn_registry_structure_digest(registry)
     trained_primitives, default_seen_pairs = _extract_htn_trained_primitives_and_seen_pairs(
@@ -1618,51 +1716,135 @@ def run_htn_compositional_generalization_probe(
             )
         )
 
-    succeeded = 0
-    for idx, (prim_a, prim_b) in enumerate(unseen_pairs):
-        state_a = _initial_htn_state_for_primitive(prim_a, seed=seed + idx)
-        decomp_a = registry.decompose(prim_a, state_a)
-        legal_a = [
-            action
-            for task in decomp_a.primitives
-            for action in task.candidate_actions
-            if action in state_a.legal_actions
-        ]
-        if not legal_a:
-            continue
+    chains = _build_unseen_compositional_chains(unseen_pairs, seen_pairs)
+    min_chain_depth = min((len(chain) for chain in chains), default=0)
+    planner = HierarchicalPlanner(htn_registry=registry)
 
-        chosen_a = legal_a[0]
-        if disable_state_propagation:
-            state_b = state_a
-        else:
-            next_outcomes = dict(state_a.action_outcomes)
-            next_outcomes[chosen_a] = {"outcome": "APPROVED", "step": 1, "primitive": prim_a}
-            state_b = HTNState(
-                goal=state_a.goal,
-                anchor=state_a.anchor,
-                telemetry=state_a.telemetry,
-                saturation=state_a.saturation,
-                legal_actions=state_a.legal_actions,
-                recalled_receipts=(
-                    *state_a.recalled_receipts,
-                    {"action": chosen_a, "primitive": prim_a, "outcome": "APPROVED"},
-                ),
-                action_outcomes=next_outcomes,
+    total_chains = 0
+    succeeded_chains = 0
+    total_postconditions = 0
+    passed_postconditions = 0
+    planner_invocations = 0
+
+    for seed in seeds_tuple:
+        for chain_idx, chain in enumerate(chains):
+            total_chains += 1
+            current_telemetry, latent = _initial_htn_telemetry_and_latent(
+                chain[0],
+                seed=seed,
+                chain_idx=chain_idx,
             )
+            recalled_receipts: list[dict[str, Any]] = []
+            chain_ok = True
 
-        decomp_b = registry.decompose(prim_b, state_b)
-        legal_b = [
-            action
-            for task in decomp_b.primitives
-            for action in task.candidate_actions
-            if action in state_b.legal_actions
-        ]
-        if legal_b:
-            succeeded += 1
+            for step_idx, prim in enumerate(chain):
+                anchor_now = cognitive_anchor(current_telemetry)
+                curiosity_bonus = (
+                    {"COLLECT_METRICS": 120.0} if prim in _OBSERVATION_HTN_PRIMITIVES else {}
+                )
+                plan_result = planner.plan(
+                    goal=prim,
+                    anchor=anchor_now,
+                    telemetry=current_telemetry,
+                    latent=latent,
+                    curiosity_bonus=curiosity_bonus,
+                    alpha=1.0,
+                    horizon=2,
+                    recalled_receipts=tuple(recalled_receipts),
+                    strict_onchain_finality=False,
+                )
+                planner_invocations += 1
+
+                matched_subgoal = next(
+                    (
+                        sg
+                        for sg in plan_result.get("subgoals", ())
+                        if sg.get("subgoal") == prim and sg.get("chosen") is not None
+                    ),
+                    None,
+                )
+                if matched_subgoal is None:
+                    chain_ok = False
+                    break
+
+                chosen_action = str(matched_subgoal["chosen"]["action"])
+                sat_before = float(plan_result["saturation_now"])
+                next_telemetry = planner.body.apply(current_telemetry, chosen_action)
+                if corrupt_postcondition:
+                    next_telemetry = {
+                        **next_telemetry,
+                        "cpu_usage": 99.0,
+                        "network_latency": 495.0,
+                    }
+                sat_after = float(
+                    planner.causal.estimate_probabilities(
+                        next_telemetry["cpu_usage"],
+                        next_telemetry["network_latency"],
+                    )["Saturação"]
+                )
+
+                total_postconditions += 1
+                post_ok = _verify_htn_step_causal_postcondition(
+                    primitive_name=prim,
+                    chosen_action=chosen_action,
+                    anchor_before=anchor_now,
+                    telemetry_before=current_telemetry,
+                    sat_before=sat_before,
+                    telemetry_after=next_telemetry,
+                    sat_after=sat_after,
+                )
+                if not post_ok:
+                    chain_ok = False
+                    break
+                passed_postconditions += 1
+
+                if not disable_state_propagation:
+                    propagated_telemetry = dict(next_telemetry)
+                    if (
+                        step_idx + 1 < len(chain)
+                        and chain[step_idx + 1] in _CRITICAL_HTN_PRIMITIVES
+                        and cognitive_anchor(propagated_telemetry) != "CRITICAL_STRESS"
+                    ):
+                        # Re-injeta surto de carga determinístico entre passos críticos consecutivos
+                        # preservando os recibos causais já produzidos no passo anterior.
+                        propagated_telemetry["cpu_usage"] = max(
+                            91.0, float(propagated_telemetry["cpu_usage"]) + 32.0
+                        )
+                        propagated_telemetry["network_latency"] = max(
+                            430.0, float(propagated_telemetry["network_latency"]) + 110.0
+                        )
+                    current_telemetry = propagated_telemetry
+                    recalled_receipts.append(
+                        {
+                            "record_hash": sha256_canonical(
+                                {
+                                    "seed": seed,
+                                    "chain_idx": chain_idx,
+                                    "step": step_idx + 1,
+                                    "primitive": prim,
+                                    "action": chosen_action,
+                                }
+                            ),
+                            "action": chosen_action,
+                            "goal": prim,
+                            "anchor_state": anchor_now,
+                            "outcome": "APPROVED",
+                            "sequence": step_idx + 1,
+                            "finalized_onchain": False,
+                        }
+                    )
+
+            if chain_ok:
+                succeeded_chains += 1
 
     after_digest = _htn_registry_structure_digest(registry)
     zero_reengineering_verified = before_digest == after_digest
-    rate = round(succeeded / float(len(unseen_pairs)), 6) if unseen_pairs else 0.0
+    rate = round(succeeded_chains / float(total_chains), 6) if total_chains else 0.0
+    postcondition_rate = (
+        round(passed_postconditions / float(total_postconditions), 6)
+        if total_postconditions
+        else 0.0
+    )
 
     return CompositionalGeneralizationMetric(
         trained_primitives=trained_primitives,
@@ -1670,6 +1852,10 @@ def run_htn_compositional_generalization_probe(
         unseen_held_out_pairs=unseen_pairs,
         composition_success_rate=rate,
         zero_reengineering_verified=zero_reengineering_verified,
+        seeds_evaluated=seeds_tuple,
+        min_chain_depth=min_chain_depth,
+        postcondition_pass_rate=postcondition_rate,
+        planner_invocations=planner_invocations,
     )
 
 
@@ -1963,7 +2149,7 @@ def run_agi_def_01_prereg_harness(
     compositional_metric = run_htn_compositional_generalization_probe(
         unseen_held_out_pairs=unseen_htn_pairs,
         seen_training_pairs_override=seen_htn_pairs_override,
-        seed=valid_spec.seeds[0],
+        seeds=valid_spec.seeds,
         disable_state_propagation=disable_htn_state_propagation,
         simulate_reengineering=simulate_htn_reengineering,
     )
@@ -2224,7 +2410,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
     compositional_metric = run_htn_compositional_generalization_probe(
         unseen_held_out_pairs=unseen_htn_pairs,
         seen_training_pairs_override=seen_htn_pairs_override,
-        seed=valid_spec.seeds[0],
+        seeds=valid_spec.seeds,
         disable_state_propagation=disable_htn_state_propagation,
         simulate_reengineering=simulate_htn_reengineering,
     )

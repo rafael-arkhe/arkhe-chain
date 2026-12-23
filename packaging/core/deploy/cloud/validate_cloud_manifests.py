@@ -270,6 +270,321 @@ def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
     return routes
 
 
+def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
+    """Validate multi-AZ HA parity on CNPG Cluster and Pooler in postgres-ha.yaml."""
+    errors: list[str] = []
+    if not pg_ha_path.is_file():
+        return [f"missing manifest: {pg_ha_path.name}"]
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return errors
+
+    docs = [
+        doc
+        for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict)
+    ]
+    by_kind = {doc.get("kind"): doc for doc in docs}
+
+    cluster = by_kind.get("Cluster")
+    if not isinstance(cluster, dict):
+        errors.append("postgres-ha.yaml missing Cluster document")
+    else:
+        affinity = cluster.get("spec", {}).get("affinity", {})
+        if affinity.get("enablePodAntiAffinity") is not True:
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.affinity.enablePodAntiAffinity must be true"
+            )
+        if affinity.get("topologyKey") != "topology.kubernetes.io/zone":
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.affinity.topologyKey must be topology.kubernetes.io/zone"
+            )
+        if affinity.get("podAntiAffinityType") != "required":
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.affinity.podAntiAffinityType must be required"
+            )
+
+    pooler = by_kind.get("Pooler")
+    if not isinstance(pooler, dict):
+        errors.append("postgres-ha.yaml missing Pooler document")
+    else:
+        pooler_spec = pooler.get("spec", {})
+        pgb_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
+        if str(pgb_params.get("reserve_pool_size", "")).strip() != "5":
+            errors.append(
+                'postgres-ha.yaml Pooler.spec.pgbouncer.parameters.reserve_pool_size must be "5"'
+            )
+        constraints = (
+            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
+        )
+        if not isinstance(constraints, list) or not constraints:
+            errors.append(
+                "postgres-ha.yaml Pooler.spec.template.spec.topologySpreadConstraints must be configured"
+            )
+        else:
+            has_zone_spread = any(
+                isinstance(c, dict)
+                and c.get("topologyKey") == "topology.kubernetes.io/zone"
+                and c.get("whenUnsatisfiable") == "DoNotSchedule"
+                and c.get("maxSkew") == 1
+                and c.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
+                == "arkhe-postgres-pooler-rw"
+                for c in constraints
+            )
+            if not has_zone_spread:
+                errors.append(
+                    "postgres-ha.yaml Pooler topologySpreadConstraints must spread by "
+                    "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
+                    "and labelSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
+                )
+
+    return errors
+
+
+def check_nats_jetstream_ha(nats_path: Path) -> list[str]:
+    """Validate 3-node NATS JetStream Raft HA, headless DNS, PDB, zonal spread, and NetworkPolicy."""
+    errors: list[str] = []
+    if not nats_path.is_file():
+        return [f"missing manifest: {nats_path.name}"]
+
+    raw_text = nats_path.read_text(encoding="utf-8")
+    if "arkhe-billing-api" in raw_text:
+        errors.append("nats-jetstream.yaml must not reference retired arkhe-billing-api")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return errors
+
+    docs = [doc for doc in yaml.safe_load_all(raw_text) if isinstance(doc, dict)]
+    services = [doc for doc in docs if doc.get("kind") == "Service"]
+    statefulsets = [doc for doc in docs if doc.get("kind") == "StatefulSet"]
+    pdbs = [doc for doc in docs if doc.get("kind") == "PodDisruptionBudget"]
+    netpols = [doc for doc in docs if doc.get("kind") == "NetworkPolicy"]
+
+    sts = next(
+        (doc for doc in statefulsets if doc.get("metadata", {}).get("name") == "arkhe-nats"),
+        None,
+    )
+    if not isinstance(sts, dict):
+        errors.append("nats-jetstream.yaml missing StatefulSet/arkhe-nats")
+    else:
+        sts_spec = sts.get("spec", {})
+        replicas = sts_spec.get("replicas")
+        if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 3:
+            errors.append(
+                f"nats-jetstream.yaml StatefulSet/arkhe-nats must declare spec.replicas >= 3 for Raft HA (got: {replicas!r})"
+            )
+
+        service_name = sts_spec.get("serviceName")
+        headless_svc = next(
+            (
+                svc
+                for svc in services
+                if svc.get("metadata", {}).get("name") == service_name
+                and svc.get("spec", {}).get("clusterIP") == "None"
+            ),
+            None,
+        )
+        if not isinstance(headless_svc, dict):
+            errors.append(
+                "nats-jetstream.yaml StatefulSet/arkhe-nats spec.serviceName must reference a headless Service (spec.clusterIP: None)"
+            )
+        else:
+            headless_spec = headless_svc.get("spec", {})
+            if headless_spec.get("publishNotReadyAddresses") is not True:
+                errors.append(
+                    f"nats-jetstream.yaml headless Service/{service_name} must set publishNotReadyAddresses: true"
+                )
+            headless_ports = {
+                p.get("port") for p in headless_spec.get("ports", []) if isinstance(p, dict)
+            }
+            if 6222 not in headless_ports:
+                errors.append(
+                    f"nats-jetstream.yaml headless Service/{service_name} must expose cluster port 6222"
+                )
+
+        pod_spec = sts_spec.get("template", {}).get("spec", {})
+        constraints = pod_spec.get("topologySpreadConstraints")
+        if not isinstance(constraints, list) or not constraints:
+            errors.append(
+                "nats-jetstream.yaml StatefulSet/arkhe-nats must configure topologySpreadConstraints"
+            )
+        else:
+            has_zone_spread = any(
+                isinstance(c, dict)
+                and c.get("topologyKey") == "topology.kubernetes.io/zone"
+                and c.get("whenUnsatisfiable") == "DoNotSchedule"
+                and c.get("maxSkew") == 1
+                and c.get("labelSelector", {}).get("matchLabels", {}).get("app") == "arkhe-nats"
+                for c in constraints
+            )
+            if not has_zone_spread:
+                errors.append(
+                    "nats-jetstream.yaml StatefulSet/arkhe-nats topologySpreadConstraints must spread by "
+                    "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
+                    "and labelSelector.matchLabels.app == 'arkhe-nats'"
+                )
+
+        containers = pod_spec.get("containers", [])
+        nats_container = next(
+            (c for c in containers if isinstance(c, dict) and c.get("name") == "nats"),
+            None,
+        )
+        if not isinstance(nats_container, dict):
+            errors.append("nats-jetstream.yaml StatefulSet/arkhe-nats missing container 'nats'")
+        else:
+            container_ports = {
+                p.get("containerPort")
+                for p in nats_container.get("ports", [])
+                if isinstance(p, dict)
+            }
+            if 6222 not in container_ports:
+                errors.append(
+                    "nats-jetstream.yaml container 'nats' must expose cluster containerPort 6222"
+                )
+            args = [str(a) for a in nats_container.get("args", [])]
+            for required_arg in (
+                "--jetstream",
+                "--cluster_name=arkhe-nats",
+                "--cluster=nats://0.0.0.0:6222",
+            ):
+                if required_arg not in args:
+                    errors.append(
+                        f"nats-jetstream.yaml container 'nats' missing required cluster arg: {required_arg}"
+                    )
+            routes_arg = next((a for a in args if a.startswith("--routes=")), "")
+            if not routes_arg:
+                errors.append(
+                    "nats-jetstream.yaml container 'nats' missing --routes= argument for Raft peers"
+                )
+            elif isinstance(service_name, str) and service_name:
+                for ordinal in range(3):
+                    expected_peer = (
+                        f"nats://arkhe-nats-{ordinal}.{service_name}."
+                        "arkhe-verify-cloud.svc.cluster.local:6222"
+                    )
+                    if expected_peer not in routes_arg:
+                        errors.append(
+                            f"nats-jetstream.yaml container 'nats' --routes missing peer: {expected_peer}"
+                        )
+
+    nats_pdb = next(
+        (
+            pdb
+            for pdb in pdbs
+            if pdb.get("spec", {}).get("selector", {}).get("matchLabels", {}).get("app")
+            == "arkhe-nats"
+        ),
+        None,
+    )
+    if not isinstance(nats_pdb, dict):
+        errors.append("nats-jetstream.yaml missing PodDisruptionBudget for app: arkhe-nats")
+    else:
+        min_avail = nats_pdb.get("spec", {}).get("minAvailable")
+        if isinstance(min_avail, bool) or not isinstance(min_avail, int) or min_avail < 2:
+            errors.append(
+                f"nats-jetstream.yaml PodDisruptionBudget must set minAvailable >= 2 (got: {min_avail!r})"
+            )
+
+    netpol = next(
+        (doc for doc in netpols if doc.get("metadata", {}).get("name") == "arkhe-nats-netpol"),
+        None,
+    )
+    if not isinstance(netpol, dict):
+        errors.append("nats-jetstream.yaml missing NetworkPolicy/arkhe-nats-netpol")
+    else:
+        np_spec = netpol.get("spec", {})
+        has_cluster_ingress = False
+        has_verify_client_ingress = False
+        for rule in np_spec.get("ingress", []):
+            if not isinstance(rule, dict):
+                continue
+            ports = {p.get("port") for p in rule.get("ports", []) if isinstance(p, dict)}
+            for peer in rule.get("from", []):
+                if not isinstance(peer, dict):
+                    continue
+                labels = peer.get("podSelector", {}).get("matchLabels", {})
+                if labels.get("app") == "arkhe-nats" and 6222 in ports:
+                    has_cluster_ingress = True
+                if labels.get("app") == "arkhe-verify-api" and 4222 in ports:
+                    has_verify_client_ingress = True
+        if not has_verify_client_ingress:
+            errors.append(
+                "nats-jetstream.yaml NetworkPolicy/arkhe-nats-netpol must allow ingress TCP 4222 from app: arkhe-verify-api"
+            )
+        if not has_cluster_ingress:
+            errors.append(
+                "nats-jetstream.yaml NetworkPolicy/arkhe-nats-netpol must allow intra-NATS ingress TCP 6222 from app: arkhe-nats"
+            )
+
+        has_cluster_egress = False
+        for rule in np_spec.get("egress", []):
+            if not isinstance(rule, dict):
+                continue
+            ports = {p.get("port") for p in rule.get("ports", []) if isinstance(p, dict)}
+            for peer in rule.get("to", []):
+                if not isinstance(peer, dict):
+                    continue
+                labels = peer.get("podSelector", {}).get("matchLabels", {})
+                if labels.get("app") == "arkhe-nats" and 6222 in ports:
+                    has_cluster_egress = True
+        if not has_cluster_egress:
+            errors.append(
+                "nats-jetstream.yaml NetworkPolicy/arkhe-nats-netpol must allow intra-NATS egress TCP 6222 to app: arkhe-nats"
+            )
+
+    return errors
+
+
+def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) -> list[str]:
+    """Fail closed if a Deployment declares spec.replicas while an HPA targets the same Deployment."""
+    errors: list[str] = []
+    if not deploy_path.is_file():
+        return [f"missing manifest: {deploy_path.name}"]
+    if not hpa_path.is_file():
+        return [f"missing manifest: {hpa_path.name}"]
+
+    deploy_text = deploy_path.read_text(encoding="utf-8")
+    hpa_text = hpa_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        if "kind: HorizontalPodAutoscaler" in hpa_text and re.search(
+            r"^\s*replicas\s*:", deploy_text, flags=re.MULTILINE
+        ):
+            errors.append(
+                f"{deploy_path.name} must not declare spec.replicas when {hpa_path.name} defines an HPA for the same Deployment"
+            )
+        return errors
+
+    deploy_docs = [doc for doc in yaml.safe_load_all(deploy_text) if isinstance(doc, dict)]
+    hpa_docs = [doc for doc in yaml.safe_load_all(hpa_text) if isinstance(doc, dict)]
+
+    hpa_targets: set[str] = set()
+    for doc in hpa_docs:
+        if doc.get("kind") != "HorizontalPodAutoscaler":
+            continue
+        target = doc.get("spec", {}).get("scaleTargetRef", {})
+        if target.get("kind") == "Deployment" and isinstance(target.get("name"), str):
+            hpa_targets.add(target["name"])
+
+    for doc in deploy_docs:
+        if doc.get("kind") != "Deployment":
+            continue
+        name = doc.get("metadata", {}).get("name")
+        if name in hpa_targets and "replicas" in doc.get("spec", {}):
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} must omit spec.replicas because "
+                f"{hpa_path.name} manages replicas via HorizontalPodAutoscaler"
+            )
+
+    return errors
+
+
 def main() -> int:
     errors = []
 
@@ -312,6 +627,13 @@ def main() -> int:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
 
+    errors.extend(
+        check_deployment_hpa_replicas_conflict(
+            CLOUD_DIR / "deployment.yaml",
+            CLOUD_DIR / "hpa-pdb.yaml",
+        )
+    )
+
     netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
     for token in [
         "app: arkhe-verify-api",
@@ -328,10 +650,26 @@ def main() -> int:
             "networkpolicy.yaml must not allow direct egress to PostgreSQL port 5432; route via CNPG Pooler port 6432"
         )
 
-    nats = (CLOUD_DIR / "nats-jetstream.yaml").read_text(encoding="utf-8")
-    for token in ["--jetstream", "port: 4222", "name: arkhe-nats", "readOnlyRootFilesystem: true"]:
+    nats_path = CLOUD_DIR / "nats-jetstream.yaml"
+    nats = nats_path.read_text(encoding="utf-8")
+    for token in [
+        "--jetstream",
+        "--cluster_name=arkhe-nats",
+        "--cluster=nats://0.0.0.0:6222",
+        "--routes=",
+        "port: 4222",
+        "port: 6222",
+        "clusterIP: None",
+        "kind: PodDisruptionBudget",
+        "minAvailable: 2",
+        "topology.kubernetes.io/zone",
+        "whenUnsatisfiable: DoNotSchedule",
+        "name: arkhe-nats",
+        "readOnlyRootFilesystem: true",
+    ]:
         if token not in nats:
             errors.append(f"nats-jetstream.yaml missing required setting: {token}")
+    errors.extend(check_nats_jetstream_ha(nats_path))
 
     ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
     for token in [
@@ -358,10 +696,14 @@ def main() -> int:
             f"ingress-tls-waf.yaml must route /v1/billing (Prefix) to arkhe-verify-api, got {routes.get('/v1/billing')}"
         )
 
-    pg_ha = (CLOUD_DIR / "postgres-ha.yaml").read_text(encoding="utf-8")
+    pg_ha_path = CLOUD_DIR / "postgres-ha.yaml"
+    pg_ha = pg_ha_path.read_text(encoding="utf-8")
     for token in [
         "instances: 3",
         "enableSuperuserAccess: false",
+        "enablePodAntiAffinity: true",
+        "topologyKey: topology.kubernetes.io/zone",
+        "podAntiAffinityType: required",
         'wal_level: "replica"',
         'archive_timeout: "60s"',
         "barmanObjectStore",
@@ -373,10 +715,15 @@ def main() -> int:
         "poolMode: transaction",
         'max_client_conn: "1000"',
         'default_pool_size: "25"',
+        'reserve_pool_size: "5"',
         'ignore_startup_parameters: "extra_float_digits,options"',
+        "topologySpreadConstraints:",
+        "whenUnsatisfiable: DoNotSchedule",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
     ]:
         if token not in pg_ha:
             errors.append(f"postgres-ha.yaml missing required setting: {token}")
+    errors.extend(check_postgres_ha_multi_az_parity(pg_ha_path))
 
     mon = (CLOUD_DIR / "monitoring.yaml").read_text(encoding="utf-8")
     for token in [

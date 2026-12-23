@@ -29,6 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -39,6 +40,8 @@ SOFTSPACE2_CONTRACT_ID: str = "SOFTSPACE2-CORE-CONTRACT"
 SOFTSPACE2_CONTRACT_VERSION: str = "v2.2.0-draft"
 SOFTSPACE2_PHASE0_SCHEMA_VERSION: str = "arkhe.softspace2.phase0-freeze.v1"
 PHASE0_FREEZE_MANIFEST_DOMAIN: bytes = b"ARKHE:SOFTSPACE2:PHASE0:FREEZE:v1\x00"
+PHASE0_DECISION_EVIDENCE_DOMAIN: bytes = b"ARKHE:SOFTSPACE2:PHASE0:OD:v1\x00"
+CANONICAL_SOFTSPACE2_CONTRACT_RELPATH: str = "docs/contracts/SOFTSPACE2-CORE-CONTRACT.md"
 
 PHASE0_OD_IDS: tuple[str, ...] = tuple(f"OD-{index:02d}" for index in range(1, 26))
 _PHASE0_OD_ID_SET: frozenset[str] = frozenset(PHASE0_OD_IDS)
@@ -366,6 +369,24 @@ def _parse_positive_decimal(value: Decimal | int | float | str) -> Decimal:
 def _compute_freeze_manifest_sha256(payload: Mapping[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(PHASE0_FREEZE_MANIFEST_DOMAIN + canonical.encode("utf-8")).hexdigest()
+
+
+def default_contract_path() -> Path:
+    """Retorna o caminho canônico de `docs/contracts/SOFTSPACE2-CORE-CONTRACT.md` no repositório."""
+    repo_root = Path(__file__).resolve().parents[3]
+    return repo_root / CANONICAL_SOFTSPACE2_CONTRACT_RELPATH
+
+
+def compute_decision_evidence_sha256(decision_id: str, canonical_section_body: str) -> str:
+    """Computa o SHA-256 determinístico com separação de domínio para uma seção `OD-XX`."""
+    normalized = canonical_section_body.replace("\r\n", "\n").strip()
+    payload = (
+        PHASE0_DECISION_EVIDENCE_DOMAIN
+        + decision_id.strip().encode("utf-8")
+        + b"\x00"
+        + normalized.encode("utf-8")
+    )
+    return hashlib.sha256(payload).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +892,359 @@ class Phase0FreezeEvaluator:
             )
         return evaluation
 
+    @classmethod
+    def from_normative_contract(
+        cls,
+        contract_path: Path | str | None = None,
+    ) -> tuple[OpenDecisionRecord, ...]:
+        """Carrega e verifica as decisões `OD-01`–`OD-25` a partir do contrato normativo selado."""
+        return load_phase0_contract_decisions(contract_path)
+
+    def evaluate_contract(
+        self,
+        contract_path: Path | str | None = None,
+        *,
+        capacity_spec: CapacitySpecification | None = None,
+        crypto_bindings: Sequence[CryptoBindingRecord] = (),
+    ) -> Phase0FreezeEvaluation:
+        """Carrega o documento normativo e avalia o congelamento da Phase 0 em modo fail-closed."""
+        decisions = load_phase0_contract_decisions(contract_path)
+        return self.evaluate(
+            decisions,
+            contract_locale=REQUIRED_CONTRACT_LOCALE,
+            capacity_spec=capacity_spec,
+            crypto_bindings=crypto_bindings,
+        )
+
+    def require_frozen_contract(
+        self,
+        contract_path: Path | str | None = None,
+        *,
+        capacity_spec: CapacitySpecification | None = None,
+        crypto_bindings: Sequence[CryptoBindingRecord] = (),
+    ) -> Phase0FreezeEvaluation:
+        """Carrega o documento normativo e exige `ContractFreezeStatus.FROZEN` (fail-closed)."""
+        decisions = load_phase0_contract_decisions(contract_path)
+        return self.require_frozen(
+            decisions,
+            contract_locale=REQUIRED_CONTRACT_LOCALE,
+            capacity_spec=capacity_spec,
+            crypto_bindings=crypto_bindings,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Parser e verificador fail-closed de `docs/contracts/SOFTSPACE2-CORE-CONTRACT.md`
+# ---------------------------------------------------------------------------
+
+_CONTRACT_META_RE = re.compile(r"^-\s+\*\*(?P<key>[^*:]+):\*\*\s*(?P<value>.+?)\s*$")
+_OD_HEADING_RE = re.compile(r"^###\s+(?P<id>OD-\d{2})\s+[—-]\s+(?P<title>.+?)\s*$")
+_EVIDENCE_SHA_LINE_RE = re.compile(r"^-\s+\*\*Evid[êe]ncia\s+SHA-256:\*\*\s*(?P<sha>.+?)\s*$")
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def _parse_kv_fields(raw: str, *, decision_id: str, field_name: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for part in raw.split(";"):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise Phase0FreezeError(
+                f"Campo estruturado {field_name!r} inválido na decisão {decision_id}: {item!r}",
+                reason="invalid_structured_field",
+                decision_id=decision_id,
+                invariant="PHASE0-CONTRACT",
+            )
+        key, val = item.split("=", 1)
+        parsed[key.strip().lower()] = val.strip().strip("`")
+    return parsed
+
+
+def _parse_capacity_field(raw: str, *, decision_id: str) -> CapacitySpecification:
+    fields = _parse_kv_fields(raw, decision_id=decision_id, field_name="Capacidade")
+    model_profile = fields.get("model_profile", "")
+    value_raw = fields.get("value", "")
+    unit_raw = fields.get("unit", "")
+    unit: CapacityUnit | None = None
+    if unit_raw:
+        try:
+            unit = CapacityUnit(unit_raw)
+        except ValueError as exc:
+            raise Phase0FreezeError(
+                f"Unidade de capacidade inválida em {decision_id}: {unit_raw!r}",
+                reason="missing_or_invalid_capacity_unit",
+                decision_id=decision_id,
+                invariant="PHASE0-CAPACITY",
+            ) from exc
+    return CapacitySpecification(
+        model_profile=model_profile,
+        value=value_raw,
+        unit=unit,
+    )
+
+
+def _parse_crypto_binding_field(raw: str, *, decision_id: str) -> CryptoBindingRecord:
+    fields = _parse_kv_fields(raw, decision_id=decision_id, field_name="Vínculo criptográfico")
+    suite_raw = fields.get("suite_class", "")
+    try:
+        suite_class = CryptoSuiteClass(suite_raw)
+    except ValueError as exc:
+        raise Phase0FreezeError(
+            f"CryptoSuiteClass inválido em {decision_id}: {suite_raw!r}",
+            reason="invalid_crypto_suite_class",
+            decision_id=decision_id,
+            invariant="PHASE0-CRYPTO",
+        ) from exc
+
+    claimed_raw = fields.get("claimed_pqc", "").lower()
+    if claimed_raw == "true":
+        claimed_pqc = True
+    elif claimed_raw == "false":
+        claimed_pqc = False
+    else:
+        raise Phase0FreezeError(
+            f"Campo claimed_pqc inválido em {decision_id}: {claimed_raw!r} (esperado true/false)",
+            reason="invalid_crypto_binding",
+            decision_id=decision_id,
+            invariant="PHASE0-CRYPTO",
+        )
+
+    return CryptoBindingRecord(
+        suite_class=suite_class,
+        algorithm=fields.get("algorithm", ""),
+        claimed_pqc=claimed_pqc,
+        source_reference=fields.get("source_reference", ""),
+        notes=fields.get("notes", ""),
+    )
+
+
+def _parse_canonical_references(raw: str) -> tuple[str, ...]:
+    backticked = [m.strip() for m in _INLINE_CODE_RE.findall(raw) if m.strip()]
+    if backticked:
+        return tuple(backticked)
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def load_phase0_contract_decisions(
+    contract_path: Path | str | None = None,
+) -> tuple[OpenDecisionRecord, ...]:
+    """Carrega e verifica em modo fail-closed as 25 decisões `OD-01`–`OD-25` do contrato normativo.
+
+    Valida:
+    - existência e leitura UTF-8 do documento `docs/contracts/SOFTSPACE2-CORE-CONTRACT.md`;
+    - metadados normativos (`contract_id`, `locale: pt-BR`, `adr: ADR-021`) e ausência de termos `pt-PT`;
+    - integridade criptográfica (`evidence_sha256`) de cada seção `OD-01`–`OD-25` via
+      `compute_decision_evidence_sha256` (falha fechado em caso de adulteração ou omissão);
+    - vínculos estruturados de capacidade (`GB_DECIMAL`/`GIB_BINARY`) e criptografia
+      (`CLASSICAL_ED25519` vs `PQC_FIPS_204_ML_DSA` / `PQC_FIPS_205_SLH_DSA`).
+    """
+    resolved_path = default_contract_path() if contract_path is None else Path(contract_path)
+    if not resolved_path.is_file():
+        raise Phase0FreezeError(
+            f"Documento normativo do contrato ausente: {resolved_path}",
+            reason="missing_contract_document",
+            invariant="PHASE0-CONTRACT",
+        )
+
+    try:
+        raw_text = resolved_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Phase0FreezeError(
+            f"Falha ao ler documento normativo {resolved_path}: {exc}",
+            reason="unreadable_contract_document",
+            invariant="PHASE0-CONTRACT",
+        ) from exc
+
+    if not raw_text.strip():
+        raise Phase0FreezeError(
+            f"Documento normativo vazio: {resolved_path}",
+            reason="empty_contract_document",
+            invariant="PHASE0-CONTRACT",
+        )
+
+    if _FORBIDDEN_PT_PT_RE.search(raw_text):
+        raise Phase0FreezeError(
+            f"Documento normativo {resolved_path} contém termo pt-PT proibido (ADR-021)",
+            reason="forbidden_pt_pt_term",
+            invariant="ADR-021",
+        )
+
+    lines = raw_text.replace("\r\n", "\n").split("\n")
+
+    # Validação de cabeçalho normativo antes da primeira seção OD-XX
+    header_meta: dict[str, str] = {}
+    first_od_idx = len(lines)
+    for idx, line in enumerate(lines):
+        if _OD_HEADING_RE.match(line):
+            first_od_idx = idx
+            break
+        meta_match = _CONTRACT_META_RE.match(line)
+        if meta_match:
+            key = meta_match.group("key").strip().lower()
+            val = meta_match.group("value").strip().strip("`")
+            header_meta[key] = val
+
+    contract_id = header_meta.get("contract_id", "")
+    if contract_id != SOFTSPACE2_CONTRACT_ID:
+        raise Phase0FreezeError(
+            f"Cabeçalho contract_id inválido em {resolved_path}: esperado "
+            f"{SOFTSPACE2_CONTRACT_ID!r}, recebido {contract_id!r}",
+            reason="invalid_contract_header",
+            invariant="PHASE0-CONTRACT",
+        )
+
+    contract_locale = header_meta.get("idioma") or header_meta.get("locale") or ""
+    if contract_locale != REQUIRED_CONTRACT_LOCALE:
+        raise Phase0FreezeError(
+            f"Contrato normativo deve declarar idioma {REQUIRED_CONTRACT_LOCALE!r} (ADR-021); "
+            f"recebido {contract_locale!r}",
+            reason="invalid_contract_locale",
+            invariant="ADR-021",
+        )
+
+    contract_adr = header_meta.get("adr", "")
+    if CANONICAL_DOCUMENT_POLICY_ADR not in contract_adr:
+        raise Phase0FreezeError(
+            f"Contrato normativo deve referenciar {CANONICAL_DOCUMENT_POLICY_ADR} no cabeçalho; "
+            f"recebido {contract_adr!r}",
+            reason="missing_adr021_header",
+            invariant="ADR-021",
+        )
+
+    # Fatiamento das seções ### OD-XX — Título
+    sections: list[tuple[str, str, list[str]]] = []
+    current_id: str | None = None
+    current_title: str = ""
+    current_lines: list[str] = []
+
+    for line in lines[first_od_idx:]:
+        od_match = _OD_HEADING_RE.match(line)
+        if od_match:
+            if current_id is not None:
+                sections.append((current_id, current_title, current_lines))
+            current_id = od_match.group("id")
+            current_title = od_match.group("title").strip()
+            current_lines = []
+        elif line.startswith("## ") and current_id is not None:
+            sections.append((current_id, current_title, current_lines))
+            current_id = None
+            current_title = ""
+            current_lines = []
+        elif current_id is not None:
+            current_lines.append(line)
+
+    if current_id is not None:
+        sections.append((current_id, current_title, current_lines))
+
+    if not sections:
+        raise Phase0FreezeError(
+            f"Nenhuma seção normativa OD-01..OD-25 encontrada em {resolved_path}",
+            reason="missing_contract_decisions",
+            invariant="PHASE0-CONTRACT",
+        )
+
+    records: list[OpenDecisionRecord] = []
+    seen_ids: set[str] = set()
+
+    for decision_id, title, body_lines in sections:
+        if decision_id not in _PHASE0_OD_ID_SET:
+            raise Phase0FreezeError(
+                f"Identificador de decisão fora do catálogo canônico OD-01..OD-25: {decision_id!r}",
+                reason="unknown_decision_id",
+                decision_id=decision_id,
+                invariant="PHASE0-REGISTRY",
+            )
+        if decision_id in seen_ids:
+            raise Phase0FreezeError(
+                f"Decisão duplicada no contrato normativo: {decision_id}",
+                reason="duplicate_decision_id",
+                decision_id=decision_id,
+                invariant="PHASE0-REGISTRY",
+            )
+        seen_ids.add(decision_id)
+
+        fields: dict[str, str] = {}
+        declared_sha: str | None = None
+        hashable_lines: list[str] = [f"### {decision_id} — {title}"]
+
+        for body_line in body_lines:
+            sha_match = _EVIDENCE_SHA_LINE_RE.match(body_line)
+            if sha_match:
+                declared_sha = sha_match.group("sha").strip().strip("`")
+                continue
+            hashable_lines.append(body_line)
+            meta_match = _CONTRACT_META_RE.match(body_line)
+            if meta_match:
+                key = meta_match.group("key").strip().lower()
+                val = meta_match.group("value").strip()
+                fields[key] = val
+
+        state_raw = fields.get("estado", "").strip().strip("`").upper()
+        try:
+            state = DecisionState(state_raw)
+        except ValueError as exc:
+            raise Phase0FreezeError(
+                f"Estado inválido para decisão {decision_id}: {state_raw!r} (esperado OPEN/CLOSED)",
+                reason="invalid_decision_state",
+                decision_id=decision_id,
+                invariant="PHASE0-REGISTRY",
+            ) from exc
+
+        evidence_locale = fields.get("idioma", "").strip().strip("`")
+        evidence_summary = fields.get("evidência", fields.get("evidencia", "")).strip()
+        refs_raw = fields.get(
+            "referências canônicas",
+            fields.get("referencias canonicas", ""),
+        )
+        canonical_references = _parse_canonical_references(refs_raw) if refs_raw else ()
+
+        capacity_spec: CapacitySpecification | None = None
+        if "capacidade" in fields:
+            capacity_spec = _parse_capacity_field(fields["capacidade"], decision_id=decision_id)
+
+        crypto_binding: CryptoBindingRecord | None = None
+        crypto_raw = fields.get("vínculo criptográfico", fields.get("vinculo criptografico"))
+        if crypto_raw is not None:
+            crypto_binding = _parse_crypto_binding_field(crypto_raw, decision_id=decision_id)
+
+        expected_sha = compute_decision_evidence_sha256(decision_id, "\n".join(hashable_lines))
+        verified_sha: str | None = None
+        if state is DecisionState.CLOSED:
+            if not _is_valid_sha256_hex(declared_sha):
+                raise Phase0FreezeError(
+                    f"Decisão {decision_id} fechada no contrato exige 'Evidência SHA-256' "
+                    "hexadecimal minúsculo de 64 caracteres não nulo",
+                    reason="invalid_evidence_sha256",
+                    decision_id=decision_id,
+                    invariant="PHASE0-CONTRACT",
+                )
+            if declared_sha != expected_sha:
+                raise Phase0FreezeError(
+                    f"Evidência SHA-256 adulterada ou divergente na decisão {decision_id}: "
+                    f"declarado={declared_sha}, esperado={expected_sha}",
+                    reason="evidence_sha256_mismatch",
+                    decision_id=decision_id,
+                    invariant="PHASE0-CONTRACT",
+                )
+            verified_sha = declared_sha
+
+        records.append(
+            OpenDecisionRecord(
+                decision_id=decision_id,
+                title=title,
+                state=state,
+                evidence_locale=evidence_locale,
+                evidence_summary=evidence_summary,
+                evidence_sha256=verified_sha,
+                canonical_references=canonical_references,
+                capacity_spec=capacity_spec,
+                crypto_binding=crypto_binding,
+            )
+        )
+
+    return tuple(records)
+
 
 __all__ = [
     "BYTES_PER_GB_DECIMAL",
@@ -881,10 +1255,12 @@ __all__ = [
     "CANONICAL_MULTITENANT_REF",
     "CANONICAL_PHASE0_REFERENCES",
     "CANONICAL_PQC_CRATE_REF",
+    "CANONICAL_SOFTSPACE2_CONTRACT_RELPATH",
     "CANONICAL_SOURCE_MANIFEST_SCRIPT",
     "CANONICAL_ZERO_TRUST_MATRIX_REF",
     "MIN_27B_4BIT_BYTES",
     "MIN_27B_4BIT_GB_DECIMAL",
+    "PHASE0_DECISION_EVIDENCE_DOMAIN",
     "PHASE0_FREEZE_MANIFEST_DOMAIN",
     "PHASE0_OD_IDS",
     "REQUIRED_CONTRACT_LOCALE",
@@ -901,4 +1277,7 @@ __all__ = [
     "Phase0FreezeError",
     "Phase0FreezeEvaluation",
     "Phase0FreezeEvaluator",
+    "compute_decision_evidence_sha256",
+    "default_contract_path",
+    "load_phase0_contract_decisions",
 ]

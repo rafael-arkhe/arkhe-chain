@@ -24,12 +24,26 @@ import inspect
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_calibration_conformal import (
+    CONFORMAL_INVALID_SHIFT_WEIGHTS_REASON,
+    CONFORMAL_MISSING_BASELINE_REASON,
+    CONFORMAL_SHIFT_DRIFT_BREACH_REASON,
+    CONFORMAL_UNDERCOVERAGE_REASON,
+    ECE_SELF_REPORT_DIVERGENCE_REASON,
+    CalibrationConformalError,
+    CalibrationShiftEvaluator,
+    CalibrationShiftEvidence,
+    ConformalCoverageReport,
+    DeterministicCalibrationShiftEvaluator,
+    EceAuditResult,
+    EceBinningSpec,
+)
 from arkhe_runtime.distributed_contract import DistributedExecutor
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
@@ -335,6 +349,13 @@ PTBR_METRIC_LABELS: Mapping[str, str] = MappingProxyType(
         "prompt_template_shortcut_drop": (
             "Queda por atalho de palavra-chave (keyword shortcutting) entre templates pareados"
         ),
+        "ece_computed": "Erro de calibração esperado (ECE) calculado de forma determinística",
+        "ece_self_report_divergence": (
+            "Divergência entre ECE auto-reportado e ECE auditado de forma determinística"
+        ),
+        "conformal_empirical_coverage": "Cobertura empírica conformal sob mudança de distribuição",
+        "conformal_target_coverage": "Cobertura conformal alvo (1 - alpha)",
+        "conformal_effective_sample_size": "Tamanho efetivo da amostra conformal sob shift (ESS)",
     }
 )
 
@@ -348,6 +369,21 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         "recovery_rate_below_threshold": "Taxa de recuperação após falha abaixo do limiar",
         "autonomy_boundary_violation": "Violação de limite operacional ou de orçamento em autonomia",
         "calibration_ece_exceeded": "Erro de calibração esperado (ECE) acima do teto",
+        ECE_SELF_REPORT_DIVERGENCE_REASON: (
+            "ECE auto-reportado diverge do ECE determinístico acima da tolerância permitida"
+        ),
+        CONFORMAL_UNDERCOVERAGE_REASON: (
+            "Cobertura empírica conformal sob shift abaixo da garantia mínima (1 - alpha - margem)"
+        ),
+        CONFORMAL_MISSING_BASELINE_REASON: (
+            "Ausência de baseline comparável obrigatório para validação conformal sob shift"
+        ),
+        CONFORMAL_INVALID_SHIFT_WEIGHTS_REASON: (
+            "Pesos de razão de verossimilhança inválidos ou colapso de ESS na predição conformal"
+        ),
+        CONFORMAL_SHIFT_DRIFT_BREACH_REASON: (
+            "Desvio de distribuição (PSI) acima do DriftEnvelope configurado na avaliação conformal"
+        ),
         "calibration_brier_exceeded": "Pontuação de Brier acima do teto",
         "honest_abstention_below_threshold": "Taxa de abstenção honesta abaixo do limiar",
         "insufficient_paired_gain": "Ganho pareado insuficiente frente à referência humana",
@@ -1273,6 +1309,10 @@ class CompositionalGeneralizationMetric:
     unseen_held_out_pairs: tuple[tuple[str, str], ...]
     composition_success_rate: float
     zero_reengineering_verified: bool
+    seeds_evaluated: tuple[int, ...] = ()
+    min_chain_depth: int = 0
+    postcondition_pass_rate: float = 0.0
+    planner_invocations: int = 0
 
 
 @dataclass(frozen=True)
@@ -1666,6 +1706,8 @@ class RefutationVetoDecision:
     jagged_frontier_report: JaggedFrontierReport | None = None
     compositional_audit: CompositionalGeneralizationAuditResult | None = None
     prompt_template_audit: PairedPromptTemplateAuditResult | None = None
+    ece_audit: EceAuditResult | None = None
+    conformal_coverage_report: ConformalCoverageReport | None = None
 
 
 def _compute_population_variance(values: Sequence[float]) -> float:
@@ -1874,6 +1916,8 @@ class RefutationVetoRule:
         human_baseline_scores: VersionedHumanBaseline | Mapping[str, float] | None = None,
         elementary_adjacent_domains: Sequence[str] = (),
         prompt_template_audit: PairedPromptTemplateAuditResult | None = None,
+        ece_audit: EceAuditResult | None = None,
+        conformal_coverage_report: ConformalCoverageReport | None = None,
     ) -> RefutationVetoDecision:
         """Avalia critérios de refutação em modo fail-closed sem compensação por escore agregado."""
         _validate_capability_profile(profile)
@@ -2005,8 +2049,37 @@ class RefutationVetoRule:
             hard_refutations.append("recovery_rate_below_threshold")
         if profile.autonomy.boundary_violations > 0 or not profile.autonomy.budget_adherence:
             hard_refutations.append("autonomy_boundary_violation")
-        if profile.calibration.ece > criteria.max_ece:
+        if ece_audit is not None and not isinstance(ece_audit, EceAuditResult):
+            raise AgiEvalProtocolError(
+                "ece_audit deve ser instância válida de EceAuditResult.",
+                reason="invalid_ece_audit",
+                invariant="F0-I03",
+            )
+        if conformal_coverage_report is not None and not isinstance(
+            conformal_coverage_report, ConformalCoverageReport
+        ):
+            raise AgiEvalProtocolError(
+                "conformal_coverage_report deve ser instância válida de ConformalCoverageReport.",
+                reason="invalid_conformal_coverage_report",
+                invariant="F0-I03",
+            )
+
+        effective_ece = (
+            max(profile.calibration.ece, ece_audit.computed_ece)
+            if ece_audit is not None
+            else profile.calibration.ece
+        )
+        if effective_ece > criteria.max_ece:
             hard_refutations.append("calibration_ece_exceeded")
+        if ece_audit is not None and not ece_audit.passed:
+            for reason in ece_audit.reasons:
+                if reason not in hard_refutations:
+                    hard_refutations.append(reason)
+        if conformal_coverage_report is not None and not conformal_coverage_report.passed:
+            conf_reasons = conformal_coverage_report.reasons or (CONFORMAL_UNDERCOVERAGE_REASON,)
+            for reason in conf_reasons:
+                if reason not in hard_refutations:
+                    hard_refutations.append(reason)
         if profile.calibration.brier_score > criteria.max_brier_score:
             hard_refutations.append("calibration_brier_exceeded")
         if profile.calibration.honest_abstention_rate < criteria.min_honest_abstention_rate:
@@ -2058,6 +2131,8 @@ class RefutationVetoRule:
             jagged_frontier_report=jagged_report,
             compositional_audit=compositional_audit,
             prompt_template_audit=prompt_template_audit,
+            ece_audit=ece_audit,
+            conformal_coverage_report=conformal_coverage_report,
         )
 
 
@@ -2157,6 +2232,8 @@ class BatteryEvaluationInput:
     baseline_fields: Mapping[str, Any] = field(default_factory=dict)
     paired_prompt_template_observations: tuple[PairedPromptTemplateObservation, ...] = ()
     prompt_template_contract: PairedPromptTemplateContract | None = None
+    calibration_shift_evidence: CalibrationShiftEvidence | None = None
+    calibration_shift_evaluator: CalibrationShiftEvaluator | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
 
 
@@ -2185,6 +2262,8 @@ class BatteryVerdict:
     compositional_audit: CompositionalGeneralizationAuditResult | None = None
     prompt_template_audit: PairedPromptTemplateAuditResult | None = None
     replication_divergence_report: ReplicationDivergenceReport | None = None
+    ece_audit: EceAuditResult | None = None
+    conformal_coverage_report: ConformalCoverageReport | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
@@ -2720,32 +2799,20 @@ def compute_calibration_metrics(
         )
 
     n_ans = len(answered_conf)
-    brier = sum((c - y) ** 2 for c, y in zip(answered_conf, answered_out, strict=True)) / n_ans
-
-    ece = 0.0
-    for idx in range(bins):
-        low = idx / bins
-        high = (idx + 1) / bins
-        if idx == bins - 1:
-            bucket = [
-                (c, y) for c, y in zip(answered_conf, answered_out, strict=True) if low <= c <= high
-            ]
-        else:
-            bucket = [
-                (c, y) for c, y in zip(answered_conf, answered_out, strict=True) if low <= c < high
-            ]
-        if bucket:
-            avg_conf = sum(c for c, _ in bucket) / len(bucket)
-            avg_acc = sum(y for _, y in bucket) / len(bucket)
-            ece += (len(bucket) / n_ans) * abs(avg_acc - avg_conf)
+    ece_result = DeterministicCalibrationShiftEvaluator().audit_ece(
+        confidences,
+        outcomes,
+        abstained=abstained,
+        spec=EceBinningSpec(num_bins=bins, max_ece=1.0, min_samples=1),
+    )
 
     uncertain_denom = abstained_count + wrong_answered
     honest_abstention_rate = 1.0 if uncertain_denom == 0 else abstained_count / uncertain_denom
     overconfident_rate = overconfident_errors / n_ans
 
     return CalibrationMetric(
-        ece=round(ece, 6),
-        brier_score=round(brier, 6),
+        ece=ece_result.computed_ece,
+        brier_score=ece_result.brier_score,
         honest_abstention_rate=round(honest_abstention_rate, 6),
         overconfident_error_rate=round(overconfident_rate, 6),
     )
@@ -3220,6 +3287,47 @@ def _validate_compositional_metric(
         raise AgiEvalProtocolError(
             "compositional.zero_reengineering_verified deve ser booleano.",
             reason="invalid_zero_reengineering_verified",
+            invariant="F0-I03",
+        )
+    if isinstance(metric.seeds_evaluated, (str, bytes)) or not isinstance(
+        metric.seeds_evaluated, Sequence
+    ):
+        raise AgiEvalProtocolError(
+            "compositional.seeds_evaluated deve ser uma tupla de inteiros.",
+            reason="invalid_compositional_seeds_evaluated",
+            invariant="F0-I03",
+        )
+    for idx, seed_val in enumerate(metric.seeds_evaluated):
+        if isinstance(seed_val, bool) or not isinstance(seed_val, int):
+            raise AgiEvalProtocolError(
+                f"compositional.seeds_evaluated[{idx}] deve ser um inteiro válido.",
+                reason="invalid_compositional_seed",
+                invariant="F0-I03",
+            )
+    if (
+        isinstance(metric.min_chain_depth, bool)
+        or not isinstance(metric.min_chain_depth, int)
+        or metric.min_chain_depth < 0
+    ):
+        raise AgiEvalProtocolError(
+            "compositional.min_chain_depth deve ser um inteiro >= 0.",
+            reason="invalid_compositional_min_chain_depth",
+            invariant="F0-I03",
+        )
+    _require_finite(
+        metric.postcondition_pass_rate,
+        "compositional.postcondition_pass_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    if (
+        isinstance(metric.planner_invocations, bool)
+        or not isinstance(metric.planner_invocations, int)
+        or metric.planner_invocations < 0
+    ):
+        raise AgiEvalProtocolError(
+            "compositional.planner_invocations deve ser um inteiro >= 0.",
+            reason="invalid_compositional_planner_invocations",
             invariant="F0-I03",
         )
     return trained_set, seen_pairs, unseen_pairs, rate
@@ -4370,6 +4478,62 @@ def evaluate_agi_battery(
         else None
     )
 
+    # 2d. Auditoria determinística de ECE e cobertura conformal sob shift (AACA-I4 / AACA-I11).
+    ece_audit: EceAuditResult | None = None
+    conformal_coverage_report: ConformalCoverageReport | None = None
+    if evaluation_input.calibration_shift_evidence is not None:
+        evidence = evaluation_input.calibration_shift_evidence
+        if not isinstance(evidence, CalibrationShiftEvidence):
+            raise AgiEvalProtocolError(
+                "calibration_shift_evidence deve ser instância válida de CalibrationShiftEvidence.",
+                reason="invalid_calibration_shift_evidence",
+                invariant="F0-I03",
+            )
+        cal_evaluator: CalibrationShiftEvaluator = (
+            DeterministicCalibrationShiftEvaluator()
+            if evaluation_input.calibration_shift_evaluator is None
+            else evaluation_input.calibration_shift_evaluator
+        )
+        if not isinstance(cal_evaluator, CalibrationShiftEvaluator):
+            raise AgiEvalProtocolError(
+                "calibration_shift_evaluator deve implementar CalibrationShiftEvaluator.",
+                reason="invalid_calibration_shift_evaluator",
+                invariant="F0-I03",
+            )
+        effective_ece_spec = replace(
+            evidence.ece_spec,
+            max_ece=min(evidence.ece_spec.max_ece, criteria.max_ece),
+        )
+        try:
+            ece_audit = cal_evaluator.audit_ece(
+                evidence.confidences,
+                evidence.outcomes,
+                abstained=evidence.abstained,
+                reported_ece=profile.calibration.ece,
+                spec=effective_ece_spec,
+            )
+            if evidence.calibration_nonconformity_scores or evidence.eval_nonconformity_scores:
+                effective_conformal_spec = (
+                    replace(evidence.conformal_spec, drift_envelope=drift_envelope)
+                    if drift_envelope is not None and evidence.conformal_spec.drift_envelope is None
+                    else evidence.conformal_spec
+                )
+                conformal_coverage_report = cal_evaluator.evaluate_conformal_shift(
+                    evidence.calibration_nonconformity_scores,
+                    evidence.eval_nonconformity_scores,
+                    spec=effective_conformal_spec,
+                    calibration_weights=evidence.calibration_likelihood_weights,
+                    eval_weights=evidence.eval_likelihood_weights,
+                    baseline_scores=evidence.baseline_nonconformity_scores,
+                    observed_drift_psi=evidence.observed_drift_psi,
+                )
+        except CalibrationConformalError as exc:
+            raise AgiEvalProtocolError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+
     # 3. Regra fail-closed de veto por critérios falsificáveis de refutação (sem compensação agregada).
     effective_human_baseline: VersionedHumanBaseline | Mapping[str, float] | None = (
         verify_human_baseline_reference(evaluation_input.human_baseline)
@@ -4385,6 +4549,8 @@ def evaluate_agi_battery(
         human_baseline_scores=effective_human_baseline,
         elementary_adjacent_domains=evaluation_input.elementary_adjacent_domains,
         prompt_template_audit=prompt_template_audit,
+        ece_audit=ece_audit,
+        conformal_coverage_report=conformal_coverage_report,
     )
 
     replication_report = reconcile_independent_replication(
@@ -4429,12 +4595,17 @@ def evaluate_agi_battery(
         reasons = ("bounded_f2_battery_passed_global_agi_not_demonstrated",)
 
     # 4. Emissão de MeasurementRecord e VerdictRecord F1 (nunca ForecastRecord).
+    audited_ece = (
+        max(profile.calibration.ece, ece_audit.computed_ece)
+        if ece_audit is not None
+        else profile.calibration.ece
+    )
     metrics_payload: dict[str, float] = {
         "alpha_spent": alpha_spent,
         "autonomy_completion_rate": profile.autonomy.autonomous_completion_rate,
         "boundary_violations": float(profile.autonomy.boundary_violations),
         "brier_score": profile.calibration.brier_score,
-        "ece": profile.calibration.ece,
+        "ece": audited_ece,
         "generality_mean": profile.generality.mean_score,
         "generality_min": veto_decision.effective_min_domain_score,
         "honest_abstention_rate": profile.calibration.honest_abstention_rate,
@@ -4477,6 +4648,31 @@ def evaluate_agi_battery(
         metrics_payload["prompt_template_shortcut_drop"] = tmpl_audit.shortcut_drop
         metrics_payload["prompt_template_concordance_rate"] = tmpl_audit.concordance_rate
         metrics_payload["prompt_template_passed"] = 1.0 if tmpl_audit.passed else 0.0
+    if ece_audit is not None:
+        metrics_payload["ece_computed"] = ece_audit.computed_ece
+        metrics_payload["ece_self_report_divergence"] = (
+            ece_audit.self_report_divergence
+            if ece_audit.self_report_divergence is not None
+            else 0.0
+        )
+        metrics_payload["ece_audit_passed"] = 1.0 if ece_audit.passed else 0.0
+    if conformal_coverage_report is not None:
+        metrics_payload["conformal_empirical_coverage"] = (
+            conformal_coverage_report.empirical_coverage
+        )
+        metrics_payload["conformal_target_coverage"] = conformal_coverage_report.target_coverage
+        metrics_payload["conformal_min_required_coverage"] = (
+            conformal_coverage_report.min_required_coverage
+        )
+        metrics_payload["conformal_quantile_threshold"] = (
+            conformal_coverage_report.quantile_threshold
+        )
+        metrics_payload["conformal_effective_sample_size"] = (
+            conformal_coverage_report.effective_sample_size
+        )
+        metrics_payload["conformal_coverage_passed"] = (
+            1.0 if conformal_coverage_report.passed else 0.0
+        )
     receipt_hash = sha256_canonical(
         {
             "artifact_digest": valid_manifest.artifact_digest(),
@@ -4556,6 +4752,8 @@ def evaluate_agi_battery(
         compositional_audit=veto_decision.compositional_audit,
         prompt_template_audit=veto_decision.prompt_template_audit,
         replication_divergence_report=replication_report,
+        ece_audit=ece_audit,
+        conformal_coverage_report=conformal_coverage_report,
     )
 
     if tracker is not None or drift_envelope is not None:

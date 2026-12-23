@@ -1,10 +1,11 @@
-//! Persistência WAL durável de quarentena L10 e helpers de snapshot (`arkhe-runtime`).
+//! Persistência WAL durável de quarentena L10, autoridades Seam S7 e helpers de snapshot (`arkhe-runtime`).
 
 use crate::effect_ledger::{
     quarantine_operation_id_hex, validate_effect_transition, EffectLedgerState,
     EffectLedgerTransitionRecord, QuarantineLedgerEntry, QuarantineLedgerError, QuarantineLedgerOp,
     QuarantineLedgerStore, QuarantineOrderSnapshot,
 };
+use crate::federation_config::PublishedSeamS7Authority;
 use arkhe_federation_proto::NetworkQuarantineOrder;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,8 +14,9 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
+use thiserror::Error;
 use uuid::Uuid;
 
 /// Converte uma [`NetworkQuarantineOrder`] assinada para [`QuarantineOrderSnapshot`] serializável em WAL.
@@ -74,6 +76,66 @@ pub fn derive_quarantine_ledger_path(audit_path: &Path) -> PathBuf {
     let mut os = audit_path.as_os_str().to_os_string();
     os.push(".quarantine.wal.ndjson");
     PathBuf::from(os)
+}
+
+/// Deriva o caminho determinístico do WAL durável de autoridades Seam S7 a partir do
+/// `correlated_audit_path` configurado.
+#[must_use]
+pub fn derive_seam_s7_authority_wal_path(audit_path: &Path) -> PathBuf {
+    let mut os = audit_path.as_os_str().to_os_string();
+    os.push(".seam_s7.wal.ndjson");
+    PathBuf::from(os)
+}
+
+/// Erros fail-closed de persistência e reidratação do WAL de autoridades Seam S7.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SeamS7AuthorityStoreError {
+    #[error("FAIL_CLOSED: falha de persistência do WAL Seam S7: {0}")]
+    Persistence(String),
+    #[error("FAIL_CLOSED: WAL Seam S7 corrompido: {0}")]
+    CorruptedWal(String),
+    #[error("FAIL_CLOSED: campo inválido '{field}' no store Seam S7: {reason}")]
+    InvalidField { field: &'static str, reason: String },
+    #[error("FAIL_CLOSED: lock interno do store Seam S7 envenenado")]
+    LockPoisoned,
+}
+
+/// Registro append-only NDJSON persistido no WAL de autoridades Seam S7 (`.seam_s7.wal.ndjson`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SeamS7AuthorityWalRecord {
+    Published {
+        authority: PublishedSeamS7Authority,
+    },
+    Revoked {
+        token_id: String,
+        revoked_at_unix: i64,
+        tx_hash: String,
+    },
+}
+
+/// Contrato durável para persistência e reidratação de tokens `AuthorityToken` publicados no
+/// `SeamS7AuthorityVerifier.sol`, garantindo revogação em cascata após reinícios do `arkhe-runtime`.
+pub trait SeamS7AuthorityStore: Send + Sync {
+    /// Persiste de forma durável um `AuthorityToken` publicado on-chain no Seam S7.
+    fn record_published(
+        &self,
+        authority: PublishedSeamS7Authority,
+    ) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Persiste de forma durável a revogação bem-sucedida de um `AuthorityToken` no Seam S7.
+    fn record_revoked(
+        &self,
+        token_id: &str,
+        revoked_at_unix: i64,
+        tx_hash: &str,
+    ) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Retorna todos os tokens `AuthorityToken` ativos (publicados e ainda não revogados).
+    fn list_active(&self) -> Result<Vec<PublishedSeamS7Authority>, SeamS7AuthorityStoreError>;
+
+    /// Remove do conjunto ativo os tokens cujo `expires_at <= now_unix`, preservando os não expirados.
+    fn prune_expired(&self, now_unix: u64) -> Result<usize, SeamS7AuthorityStoreError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,5 +760,375 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
             .read()
             .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
         Ok(guard.values().cloned().collect())
+    }
+}
+
+/// Implementação durável em disco/WAL (NDJSON append-only com `flush` + `sync_data`)
+/// da interface [`SeamS7AuthorityStore`], garantindo reidratação fail-closed após reinícios
+/// do `arkhe-runtime`.
+pub struct WalSeamS7AuthorityStore {
+    path: PathBuf,
+    remove_on_drop: bool,
+    writer: Mutex<File>,
+    active: RwLock<BTreeMap<String, PublishedSeamS7Authority>>,
+}
+
+impl WalSeamS7AuthorityStore {
+    /// Abre (ou cria) o WAL de autoridades Seam S7 em `path` e reidrata todas as entradas
+    /// persistidas em modo estritamente fail-closed.
+    pub fn open(path: PathBuf) -> Result<Self, SeamS7AuthorityStoreError> {
+        Self::open_internal(path, false)
+    }
+
+    /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
+    /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
+    pub fn open_ephemeral() -> Result<Self, SeamS7AuthorityStoreError> {
+        let path = env::temp_dir().join(format!(
+            "arkhe-seam-s7-wal-{}-{}.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        Self::open_internal(path, true)
+    }
+
+    fn open_internal(
+        path: PathBuf,
+        remove_on_drop: bool,
+    ) -> Result<Self, SeamS7AuthorityStoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    SeamS7AuthorityStoreError::Persistence(format!(
+                        "falha ao criar diretório do WAL Seam S7 {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| {
+                SeamS7AuthorityStoreError::Persistence(format!(
+                    "falha ao abrir WAL Seam S7 {}: {e}",
+                    path.display()
+                ))
+            })?;
+
+        let initial_active = Self::replay_wal(&path)?;
+        Ok(Self {
+            path,
+            remove_on_drop,
+            writer: Mutex::new(file),
+            active: RwLock::new(initial_active),
+        })
+    }
+
+    /// Retorna o caminho do arquivo WAL persistido em disco.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn append_records_fsync(
+        file: &mut File,
+        records: &[SeamS7AuthorityWalRecord],
+    ) -> Result<(), SeamS7AuthorityStoreError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        for record in records {
+            let line = serde_json::to_string(record).map_err(|e| {
+                SeamS7AuthorityStoreError::Persistence(format!(
+                    "falha ao serializar registro WAL Seam S7: {e}"
+                ))
+            })?;
+            payload.extend_from_slice(line.as_bytes());
+            payload.push(b'\n');
+        }
+        file.write_all(&payload).map_err(|e| {
+            SeamS7AuthorityStoreError::Persistence(format!("falha ao gravar no WAL Seam S7: {e}"))
+        })?;
+        file.flush().map_err(|e| {
+            SeamS7AuthorityStoreError::Persistence(format!(
+                "falha ao executar flush no WAL Seam S7: {e}"
+            ))
+        })?;
+        file.sync_data().map_err(|e| {
+            SeamS7AuthorityStoreError::Persistence(format!(
+                "falha ao executar sync_data no WAL Seam S7: {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn replay_wal(
+        path: &Path,
+    ) -> Result<BTreeMap<String, PublishedSeamS7Authority>, SeamS7AuthorityStoreError> {
+        let file = File::open(path).map_err(|e| {
+            SeamS7AuthorityStoreError::Persistence(format!(
+                "falha ao ler WAL Seam S7 {}: {e}",
+                path.display()
+            ))
+        })?;
+        let reader = BufReader::new(file);
+        let mut active: BTreeMap<String, PublishedSeamS7Authority> = BTreeMap::new();
+
+        for (idx, line) in reader.lines().enumerate() {
+            let line_no = idx + 1;
+            let raw = line.map_err(|e| {
+                SeamS7AuthorityStoreError::Persistence(format!(
+                    "erro de I/O na linha {line_no} do WAL Seam S7: {e}"
+                ))
+            })?;
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let record: SeamS7AuthorityWalRecord = serde_json::from_str(&raw).map_err(|e| {
+                SeamS7AuthorityStoreError::CorruptedWal(format!(
+                    "JSON inválido na linha {line_no} do WAL Seam S7: {e}"
+                ))
+            })?;
+            match record {
+                SeamS7AuthorityWalRecord::Published { authority } => {
+                    if authority.token_id.trim().is_empty() {
+                        return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
+                            "linha {line_no}: registro Published com token_id vazio"
+                        )));
+                    }
+                    active.insert(authority.token_id.clone(), authority);
+                }
+                SeamS7AuthorityWalRecord::Revoked { token_id, .. } => {
+                    if token_id.trim().is_empty() {
+                        return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
+                            "linha {line_no}: registro Revoked com token_id vazio"
+                        )));
+                    }
+                    active.remove(&token_id);
+                }
+            }
+        }
+
+        Ok(active)
+    }
+}
+
+impl Drop for WalSeamS7AuthorityStore {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl SeamS7AuthorityStore for WalSeamS7AuthorityStore {
+    fn record_published(
+        &self,
+        authority: PublishedSeamS7Authority,
+    ) -> Result<(), SeamS7AuthorityStoreError> {
+        if authority.token_id.trim().is_empty() {
+            return Err(SeamS7AuthorityStoreError::InvalidField {
+                field: "token_id",
+                reason: "token_id do AuthorityToken não pode ser vazio".into(),
+            });
+        }
+        let mut file = self
+            .writer
+            .lock()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        let record = SeamS7AuthorityWalRecord::Published {
+            authority: authority.clone(),
+        };
+        Self::append_records_fsync(&mut file, &[record])?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        guard.insert(authority.token_id.clone(), authority);
+        Ok(())
+    }
+
+    fn record_revoked(
+        &self,
+        token_id: &str,
+        revoked_at_unix: i64,
+        tx_hash: &str,
+    ) -> Result<(), SeamS7AuthorityStoreError> {
+        if token_id.trim().is_empty() {
+            return Err(SeamS7AuthorityStoreError::InvalidField {
+                field: "token_id",
+                reason: "token_id para revogação não pode ser vazio".into(),
+            });
+        }
+        let mut file = self
+            .writer
+            .lock()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        let record = SeamS7AuthorityWalRecord::Revoked {
+            token_id: token_id.to_owned(),
+            revoked_at_unix,
+            tx_hash: tx_hash.to_owned(),
+        };
+        Self::append_records_fsync(&mut file, &[record])?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        guard.remove(token_id);
+        Ok(())
+    }
+
+    fn list_active(&self) -> Result<Vec<PublishedSeamS7Authority>, SeamS7AuthorityStoreError> {
+        let guard = self
+            .active
+            .read()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        Ok(guard.values().cloned().collect())
+    }
+
+    fn prune_expired(&self, now_unix: u64) -> Result<usize, SeamS7AuthorityStoreError> {
+        let mut file = self
+            .writer
+            .lock()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        let expired_ids: Vec<String> = {
+            let guard = self
+                .active
+                .read()
+                .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+            guard
+                .iter()
+                .filter(|(_, authority)| authority.expires_at <= now_unix)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if expired_ids.is_empty() {
+            return Ok(0);
+        }
+        let revoked_at_unix = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        let records: Vec<SeamS7AuthorityWalRecord> = expired_ids
+            .iter()
+            .map(|token_id| SeamS7AuthorityWalRecord::Revoked {
+                token_id: token_id.clone(),
+                revoked_at_unix,
+                tx_hash: "expired".into(),
+            })
+            .collect();
+        Self::append_records_fsync(&mut file, &records)?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        for token_id in &expired_ids {
+            guard.remove(token_id);
+        }
+        Ok(expired_ids.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_lease_distributor::OnChainOperationalEnvelope;
+
+    fn sample_authority(token_id: &str, expires_at: u64) -> PublishedSeamS7Authority {
+        PublishedSeamS7Authority {
+            token_id: token_id.to_owned(),
+            proposal_hash: [0x11; 32],
+            model_id: [0x22; 32],
+            message_hash: [0x33; 32],
+            signer_key: [0x44; 32],
+            commit_certificate_digest: [0x55; 32],
+            expires_at,
+            prereg_refutation_hash: [0x66; 32],
+            envelope: OnChainOperationalEnvelope {
+                model_id: [0x22; 32],
+                chain_id: 421_614,
+                max_latency_ms: 250,
+                hardware_profile_hash: [0x77; 32],
+            },
+            tx_hash: "0x01".into(),
+        }
+    }
+
+    #[test]
+    fn derive_seam_s7_authority_wal_path_appends_expected_suffix() {
+        let audit_path = Path::new("/tmp/arkhe-audit.ndjson");
+        assert_eq!(
+            derive_seam_s7_authority_wal_path(audit_path),
+            PathBuf::from("/tmp/arkhe-audit.ndjson.seam_s7.wal.ndjson")
+        );
+    }
+
+    #[test]
+    fn wal_seam_s7_authority_store_persists_publish_and_revoke_across_reopen() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-seam-s7-unit-{}-{}.seam_s7.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let auth = sample_authority("tok-s7-1", 10_000);
+        {
+            let store = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            store.record_published(auth.clone()).unwrap();
+            assert_eq!(store.list_active().unwrap(), vec![auth.clone()]);
+        }
+        {
+            let reopened = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            assert_eq!(reopened.list_active().unwrap(), vec![auth.clone()]);
+            reopened
+                .record_revoked(&auth.token_id, 5_000, "0xrev01")
+                .unwrap();
+            assert!(reopened.list_active().unwrap().is_empty());
+        }
+        {
+            let reopened_after_revoke = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            assert!(reopened_after_revoke.list_active().unwrap().is_empty());
+        }
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn wal_seam_s7_authority_store_fails_closed_on_corrupted_line() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-seam-s7-corrupt-{}-{}.seam_s7.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(&wal_path, "{\"kind\":\"published\",\"broken\":true\n").unwrap();
+        let err = WalSeamS7AuthorityStore::open(wal_path.clone())
+            .err()
+            .expect("linha corrompida no WAL Seam S7 deve falhar fechado");
+        assert!(
+            matches!(err, SeamS7AuthorityStoreError::CorruptedWal(_)),
+            "esperado CorruptedWal, obtido: {err:?}"
+        );
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn wal_seam_s7_authority_store_prune_expired_preserves_unexpired_tokens() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-seam-s7-prune-{}-{}.seam_s7.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let expired = sample_authority("tok-expired", 100);
+        let valid = sample_authority("tok-valid", 500);
+        {
+            let store = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            store.record_published(expired).unwrap();
+            store.record_published(valid.clone()).unwrap();
+            let removed = store.prune_expired(200).unwrap();
+            assert_eq!(removed, 1);
+            assert_eq!(store.list_active().unwrap(), vec![valid.clone()]);
+        }
+        {
+            let reopened = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            assert_eq!(reopened.list_active().unwrap(), vec![valid]);
+        }
+        let _ = std::fs::remove_file(&wal_path);
     }
 }

@@ -10,8 +10,8 @@ A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e su
 
 | Severidade | Classificação | Exemplos de Eventos | Meta MTTD | Contenção Automática (`ir_quarantine_forensics.py`) | MTTR Completo | Canal / Receiver Alertmanager |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **SEV-1** | Crítico | Shell em container, leitura de segredos, escrita em binários de sistema, escalação de privilégio, remoção/adulteração de logs de auditoria ou evidências `V1`/`H5` (`PB-IR-06`), queda de `falco-exporter`, quarentena L10 ativa (`PB-IR-05`), falha de prontidão do Safety Sidecar (`PB-IR-05`) | `<= 5m` | `<= 5m` (`300s`) | `<= 30m` | `oncall-soc` (`soc-webhook-critical`) |
-| **SEV-2** | Alto | Conexões egress inesperadas (`>= 3` em 5m), pico de vetos/erros do Safety Sidecar (`>= 5` em 5m, `PB-IR-05`), anomalia de rede sem evidência de comprometimento de credenciais | `<= 15m` | `<= 15m` (`900s`) | `<= 2h` | `oncall-soc` (`soc-webhook-warning`) |
+| **SEV-1** | Crítico | Shell em container, leitura de segredos, escrita em binários de sistema, escalação de privilégio, remoção/adulteração de logs de auditoria ou evidências `V1`/`H5` (`PB-IR-06`), exfiltração de IA bloqueada pelo DLP de egress (`PB-IR-07`), queda de `falco-exporter`, quarentena L10 ativa (`PB-IR-05`), falha de prontidão do Safety Sidecar (`PB-IR-05`) | `<= 5m` | `<= 5m` (`300s`) | `<= 30m` | `oncall-soc` (`soc-webhook-critical`) |
+| **SEV-2** | Alto | Conexões egress inesperadas (`>= 3` em 5m), pico de vetos/erros do Safety Sidecar (`>= 5` em 5m, `PB-IR-05`), pico de rejeições de segurança/isolamento RAG (`>= 10` em 5m, `PB-IR-07`), anomalia de rede sem evidência de comprometimento de credenciais | `<= 15m` | `<= 15m` (`900s`) | `<= 2h` | `oncall-soc` (`soc-webhook-warning`) |
 | **SEV-3** | Médio | Tentativas bloqueadas por NetworkPolicy/admissão sem impacto operacional, ajustes de baseline Falco | `<= 60m` | `<= 30m` (`1800s`) | `<= 24h` | `oncall-soc` (`soc-webhook-warning`) |
 
 > **Contenção Automática vs MTTR Completo:** O teto `PLAYBOOK_CONTAINMENT_CEILING_SECONDS` em `ops/multicloud/scripts/ir_quarantine_forensics.py` (`SEV-1: 300s / 5m`, `SEV-2: 900s / 15m`, `SEV-3: 1800s / 30m`) governa exclusivamente a janela de **contenção automática fail-closed** (isolamento de rede / `emergency.halt=true` / quarentena L10). O **MTTR Completo** (`SEV-1: 30m`, `SEV-2: 2h`, `SEV-3: 24h`) cobre o ciclo integral até erradicação, rotação de credenciais e restauração validada do serviço.
@@ -178,13 +178,13 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 ## PB-IR-05: Quarentena L10 e Safety Sidecar
 
 - **Alertas Cobertos (`ops/prometheus/soc-security-rules.yml`, grupo `arkhe-soc-security`):**
-  - `ArkheSocL10QuarantineActive` (`arkhe_jules_daemon_l10_quarantine_active == 1`, `for: 1m`, `SEV-1` / `critical`)
+  - `ArkheSocL10QuarantineActive` (`arkhe_jules_daemon_l10_quarantine_active == 1`, `for: 1m`, `SEV-1` / `critical`, `mitre_atlas_tactic="impact"`)
   - `ArkheSocSafetySidecarUnhealthy` (`arkhe_safety_sidecar_health_ready == 0`, `for: 1m`, `SEV-1` / `critical`)
   - `ArkheSocSafetySidecarVetoSpike` (`increase(arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}[5m]) >= 5`, `for: 1m`, `SEV-2` / `warning`)
 - **Metas:**
   - `SEV-1` (`ArkheSocL10QuarantineActive`, `ArkheSocSafetySidecarUnhealthy`): `MTTD <= 5m` | `Contenção Automática <= 5m (300s)` | `MTTR Completo <= 30m`
   - `SEV-2` (`ArkheSocSafetySidecarVetoSpike`): `MTTD <= 15m` | `Contenção Automática <= 15m (900s)` | `MTTR Completo <= 2h`
-- **Categoria:** `l10-quarantine` / `safety-sidecar-availability` / `safety-sidecar-veto` (governança fail-closed `arkhe-jules-daemon` + Safety Sidecar em `quadratic-agi`)
+- **Categoria:** `l10-quarantine` (`mitre_atlas_tactic="impact"`) / `safety-sidecar-availability` / `safety-sidecar-veto` (governança fail-closed `arkhe-jules-daemon` + Safety Sidecar em `quadratic-agi`)
 - **1. Triagem:**
   1. Confirme qual métrica disparou (`arkhe_jules_daemon_l10_quarantine_active`, `arkhe_safety_sidecar_health_ready` ou `arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}`) e identifique `instance`, `k8s_ns_name`, `k8s_pod_name` e `decision`.
   2. Verifique se a quarentena L10 foi acionada por violação de política/invariante, veto consecutivo do Safety Sidecar ou degradação de prontidão do sidecar.
@@ -213,7 +213,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
 - **Metas:** `MTTD <= 15m` | `MTTR <= 2h`
 - **Regra Prometheus:** `increase(arkhe_gateway_tenant_tokens_total[5m]) >= 100000`, `for: 1m`
-- **Categoria:** `ai-cost-harvesting` (MITRE ATLAS: `AML.T0029` / Cost Harvesting)
+- **Categoria:** `ai-cost-harvesting` (MITRE ATLAS: `Impact` / `AML.T0029` / Cost Harvesting; `mitre_atlas="AML.T0029"`, `mitre_atlas_tactic="impact"`)
 - **1. Triagem:** Confirmar `tenant_id`, volume de tokens reservados vs liquidados (`H5 <-> FS` `in-flight`/`consumed`) e época dual (`policy_epoch` + `safety_plane_epoch`).
 - **2. Contenção:** Validar escalonamento `L1 -> L2` (corte de `max_tokens` e HTTP 429) e, em abuso persistente, confirmar acionamento do caminho canônico `L4 -> RING 6 (R1–R9)`.
 - **3. Coleta Forense:** Preservar trilha imutável `FS -> H5 + V1` e métricas `/metrics` do gateway.
@@ -226,7 +226,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
 - **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
 - **Regra Prometheus:** `increase(arkhe_gateway_quota_rejections_total[5m]) >= 20`, `for: 1m`
-- **Categoria:** `ai-dos-saturation` (MITRE ATLAS: `AML.T0029` / Denial of AI Service)
+- **Categoria:** `ai-dos-saturation` (MITRE ATLAS: `Impact` / `AML.T0029` / Denial of AI Service; `mitre_atlas="AML.T0029"`, `mitre_atlas_tactic="impact"`)
 - **1. Triagem:** Identificar `tenant_id`, `reason` (`tenant_concurrency_limit_exceeded`, `tenant_async_job_limit_exceeded`, `tenant_token_budget_exceeded`) e `trace_level` (`L2`/`L4`/`L5`).
 - **2. Contenção:** Confirmar semáforos por tenant ativos em SSE, WebSocket e `/v1/serving/jobs`, bloqueando abuso persistente via `L4 -> RING 6 (R1–R9)` e, sob `TW4/TW5 severe`, `FS -> R6 -> H5 + L5 + V1`.
 - **3. Coleta Forense:** Preservar recibos `V1`, eventos `GOV2 -> {TW4, TW5}` e registros de jobs interrompidos.
@@ -239,7 +239,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
 - **Metas:** `MTTD <= 15m` | `MTTR <= 2h`
 - **Regra Prometheus:** `increase(arkhe_rag_chaff_rejections_total[5m]) >= 10`, `for: 1m`
-- **Categoria:** `rag-chaff-poisoning` (MITRE ATLAS: `AML.T0043` / Spamming AI System with Chaff Data & RAG Poisoning)
+- **Categoria:** `rag-chaff-poisoning` (MITRE ATLAS: `Impact` / `AML.T0043` / Spamming AI System with Chaff Data & RAG Poisoning; `mitre_atlas="AML.T0043"`, `mitre_atlas_tactic="impact"`)
 - **1. Triagem:** Inspecionar `tenant_id`, hashes de conteúdo duplicados/quase-duplicados e métricas de entropia/densidade rejeitadas pelo `TenantChaffGuard` em `arkhe-rag`.
 - **2. Contenção:** Confirmar rejeição *fail-closed* dos lotes de spam sem mutação do índice `Bm25Index` e preservar âncora `FS -> H5 + V1`.
 - **3. Coleta Forense:** Preservar digests BLAKE3 dos lotes bloqueados e logs de ingestão do tenant.
@@ -271,3 +271,76 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **5. Pós-Incidente:**
   1. Conduza revisão *blameless* em até 48h úteis, documentando a janela de exposição de evidências e eventuais lacunas de trilha de auditoria.
   2. Reforce montagens *append-only* / envio contínuo remoto de logs e valide a cadeia completa com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
+
+---
+
+## ArkheSocAiEgressDlpExfiltrationDetected
+
+- **Playbook:** `PB-IR-07` — Exfiltração de IA via Egress DLP e Violação de Isolamento RAG (extensão operacional de `PB-IR-04` / MITRE ATLAS: `Exfiltration` / `AML.T0024` / `TW4/TW5 -> L5`)
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `Contenção Automática <= 5m (300s)` | `MTTR Completo <= 30m`
+- **Regra Prometheus:** `increase(arkhe_serving_egress_dlp_blocks_total[5m]) >= 1`, `for: 0m`
+- **Categoria:** `ai-exfiltration` (`mitre_atlas="AML.T0024"`, `mitre_atlas_tactic="exfiltration"`)
+- **1. Triagem:**
+  1. Confirme os labels de baixa cardinalidade `reason` (`canary_token_detected`, `credential_detected`, `markdown_exfil_url`, `receipt_chain_invalid`, `dual_epoch_mismatch`) e `tripwire` (`TW4`/`TW5`) em `/metrics` do `arkhe-serving-gateway` (sem exposição de PII/segredos literais nos labels).
+  2. Correlacione o `v1_evidence_id` e o `h5_anchor_digest` nos logs estruturados do gateway com sessões ativas, `policy_epoch` e `safety_plane_epoch`.
+  3. Verifique correlação simultânea com `ArkheSocRagSecurityCollectionSpike`, `ArkheSocFalcoUnexpectedEgress` ou `ArkheSocFalcoSensitiveSecretRead`.
+- **2. Contenção Imediata (TRACE `L2/L3 -> L5` / Quarentena Fail-Closed):**
+  1. Valide o bloqueio *fail-closed* imediato no stream SSE (`HTTP 403` / evento `error` com zero vazamento do payload) e o escalonamento `TW4/TW5 -> L5` (`FS -> R6 -> H5 + L5 + V1`).
+  2. Acione contenção TRACE progressiva **L2** (throttling / redução de `max_tokens`), **L3** (revogação de credenciais e sessões do agente/cliente) e **L5** (`emergency.halt=true` via `ops/multicloud/scripts/ir_quarantine_forensics.py --mode runtime` e isolamento `NetworkPolicy` *deny-all* com label `arkhe.io/quarantine=true` quando aplicável).
+  3. **Não execute `kubectl delete pod`** antes de concluir a coleta forense sanitizada.
+- **3. Coleta Forense (Trilha Imutável `FS -> R6 -> H5 + L5 + V1`):**
+  1. Preserve o log de evidências `V1` (`v1_evidence_log`), o estado transacional `H5 <-> FS` (`in_flight` / `consumed`), métricas `/metrics` e logs redigidos (sem segredos/canários literais).
+  2. Gere e valide o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle`.
+- **4. Erradicação / Rotação:**
+  1. Rotacione imediatamente quaisquer credenciais, tokens canário disparados e chaves de sessão potencialmente alvo de exfiltração.
+  2. Revise a allowlist `GOV1` (`gov1_allowed_markdown_hosts`) e políticas DLP antes de autorizar reentrada controlada (`R8` fresh + `R9` valid) com downgrade explícito `L5 -> L3 -> L2 -> L0`.
+- **5. Pós-Incidente:**
+  1. Conduza revisão *blameless* em até 48h úteis, incorpore novos padrões de evasão/canários à suíte `test_serving_gateway.py` e valide a cadeia SOC com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
+
+---
+
+## ArkheSocRagSecurityCollectionSpike
+
+- **Playbook:** `PB-IR-07` — Violação de Isolamento Row-Level e Coleta Indevida no RAG (extensão operacional de `PB-IR-04` / MITRE ATLAS: `Collection` / `AML.T0037`)
+- **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
+- **Metas:** `MTTD <= 15m` | `Contenção Automática <= 15m (900s)` | `MTTR Completo <= 2h`
+- **Regra Prometheus:** `increase(arkhe_rag_security_rejections_total[5m]) >= 10`, `for: 1m`
+- **Categoria:** `rag-collection-violation` (`mitre_atlas="AML.T0037"`, `mitre_atlas_tactic="collection"`)
+- **1. Triagem:**
+  1. Confirme o incremento de `arkhe_rag_security_rejections_total` em `GET /metrics` do `arkhe-ask` (sem vazamento de `tenant_id`, tokens ou consultas nos labels Prometheus).
+  2. Audite nos logs internos autorizados a distribuição dos motivos de descarte *fail-closed* de `filter_authorized_chunks` (cross-tenant, `clearance_level` insuficiente, ACL de papel, expiração TTL ou tombstone LGPD).
+  3. Caso o pico de `Collection` ocorra em conjunto com `ArkheSocAiEgressDlpExfiltrationDetected`, promova imediatamente o incidente para **SEV-1** (`TRACE L5`).
+- **2. Contenção (TRACE `L2/L3`, escalonamento para `L5` em abuso persistente):**
+  1. Confirme que todos os chunks não autorizados foram descartados *fail-closed* antes da geração/citação e aplique contenção TRACE **L2** (throttling de consultas) e **L3** (revogação de sessões/credenciais do chamador anômalo).
+  2. Em tentativa persistente de sondagem cross-tenant ou evasão de ACL, escale para **L5** (`emergency.halt=true` via `ir_quarantine_forensics.py --mode runtime`).
+- **3. Coleta Forense:**
+  1. Preserve contadores `/metrics`, logs de auditoria do `arkhe-ask`/`arkhe-rag` e trilha imutável `FS -> H5 + V1`, gerando bundle verificado via `ir_quarantine_forensics.py --verify-bundle`.
+- **4. Erradicação / Recuperação:**
+  1. Corrija papéis/claims mal configurados ou revogue credenciais comprometidas, confirme integridade dos filtros row-level e execute downgrade explícito `L3 -> L2 -> L0`.
+- **5. Pós-Incidente:**
+  1. Registre MTTD/MTTR na revisão *blameless* e valide regressões em `apps/arkhe-ask/tests/telemetry.rs` e `cognition/arkhe-rag/tests/adversarial.rs`.
+
+---
+
+## ArkheSocFalcoDiscoveryDetected
+
+- **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
+- **Metas:** `MTTD <= 15m` | `Contenção Automática <= 15m (900s)` | `MTTR Completo <= 2h`
+- **Regra Falco / Alerta:** `Arkhe Cloud Metadata or K8s Discovery` (`increase(falco_events_total{rule="Arkhe Cloud Metadata or K8s Discovery"}[5m]) >= 1`, `for: 0m`)
+- **Categoria:** `discovery` (MITRE ATLAS: `Discovery` — IMDS `169.254.169.254` / `fd00:ec2::254`, API Kubernetes e enumeração de endpoints de modelos)
+- **1. Triagem:**
+  1. Inspecione o evento Falco para `k8s_ns_name`, `k8s_pod_name`, `container`, `connection=%fd.name`, `proc=%proc.name` e `cmdline=%proc.cmdline`.
+  2. Identifique se houve tentativa de acesso ao serviço de metadados de instância (`169.254.169.254` / `fd00:ec2::254`, `/latest/meta-data`, `/metadata/instance`) ou enumeração não autorizada da API Kubernetes (`6443`, `/api/v1/namespaces`) e endpoints de modelos (`/v1/models`).
+  3. Se houver correlação com leitura de segredos (`ArkheSocFalcoSensitiveSecretRead`), shell em container (`ArkheSocFalcoShellInContainer`) ou remoção de indicadores (`ArkheSocIndicatorRemovalDetected`), promova imediatamente para **SEV-1**.
+- **2. Contenção / Quarentena:**
+  1. Confirme que a `NetworkPolicy` *default-deny* e o bloqueio de IMDSv1 (`http_put_response_hop_limit=1` / IMDSv2 obrigatório) impediram a obtenção de credenciais temporárias de nuvem.
+  2. Se a origem for não autorizada ou persistente, aplique quarentena ao pod via `ops/multicloud/scripts/ir_quarantine_forensics.py` (`arkhe.io/quarantine=true`, `NetworkPolicy` `ingress: []`/`egress: []` e remoção de `app.kubernetes.io/name-`) sem destruir o pod antes da coleta forense.
+- **3. Coleta Forense:**
+  1. Preserve eventos Falco, logs de auditoria da API Kubernetes (`kubectl-audit` / CloudTrail / AKS Audit), VPC/NSG Flow Logs e snapshot de processos/sockets do pod.
+  2. Gere e valide o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle`.
+- **4. Erradicação / Rotação:**
+  1. Caso haja qualquer indício de resposta bem-sucedida do IMDS ou da API Kubernetes, revogue e rotacione imediatamente credenciais IAM/IRSA/Workload Identity e tokens de ServiceAccount associados ao pod/nó.
+  2. Restaure o workload a partir de imagem assinada verificada com `automountServiceAccountToken: false` quando o acesso à API Kubernetes não for requerido.
+- **5. Pós-Incidente:**
+  1. Endureça regras de egress da `NetworkPolicy` bloqueando explicitamente `169.254.169.254/32` e `fd00:ec2::254/128`, revise RBAC do ServiceAccount e valide conformidade com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.

@@ -33,6 +33,7 @@ jobs:
       - name: Governance CLI smoke checks (--help)
         run: |
           for script in \
+            scripts/check_eu_ai_act_gpai.py \
             scripts/check_release_gates.py \
             scripts/check_architecture_registry.py \
             scripts/check_python_undefined_names.py \
@@ -42,6 +43,8 @@ jobs:
             tools/scripts/check_repo_hygiene.py; do
             python3 "$script" --help > /dev/null
           done
+      - name: Verify EU AI Act GPAI compliance package (Art. 53 & Art. 55)
+        run: python3 scripts/check_eu_ai_act_gpai.py --check
       - name: Run governance, release gate, architecture registry, and evidence unit tests
         run: |
           python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v

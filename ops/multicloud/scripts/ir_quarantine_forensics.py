@@ -41,6 +41,31 @@ QUARANTINE_LABEL_VALUE = "true"
 SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
+AUDIT_ANCHOR_FS_H5_V1 = "FS -> H5 + V1"
+MANDATORY_L5_ALERTNAMES: frozenset[str] = frozenset(
+    {
+        "ArkheSocIndicatorRemovalDetected",
+        "ArkheSocAiEgressDlpExfiltrationDetected",
+        "ArkheSocL10QuarantineActive",
+    }
+)
+MANDATORY_L5_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "defense_evasion",
+        "ai-exfiltration",
+        "l10-quarantine",
+    }
+)
+L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
+L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
+V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
+V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
+V1_H5_INTEGRITY_TARGETS: tuple[str, ...] = ("V1", "H5")
+V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
+    "required",
+    "targets",
+    "preserve_before_termination",
+)
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -387,7 +412,84 @@ def _load_json_object(
     return loaded
 
 
-def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFinding]) -> None:
+def _verify_v1_h5_integrity_check(
+    check: Any,
+    *,
+    require_mandatory: bool,
+    path: str,
+    context_label: str,
+    findings: list[VerificationFinding],
+) -> None:
+    """Valida em modo fail-closed o schema ``v1_h5_integrity_check``."""
+    if not isinstance(check, dict):
+        findings.append(
+            VerificationFinding(
+                code=(
+                    V1_H5_INTEGRITY_REQUIRED_CODE
+                    if require_mandatory
+                    else V1_H5_INTEGRITY_CHECK_INVALID_CODE
+                ),
+                path=path,
+                message=(
+                    f"{context_label} deve registrar objeto 'v1_h5_integrity_check' válido "
+                    f"(campos: {', '.join(V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS)})."
+                ),
+            )
+        )
+        return
+
+    required_flag = check.get("required")
+    targets = check.get("targets")
+    preserve = check.get("preserve_before_termination")
+    targets_valid = isinstance(targets, list) and set(V1_H5_INTEGRITY_TARGETS).issubset(
+        {str(t) for t in targets}
+    )
+    if require_mandatory and required_flag is not True:
+        findings.append(
+            VerificationFinding(
+                code=V1_H5_INTEGRITY_REQUIRED_CODE,
+                path=path,
+                message=(
+                    f"{context_label} exige 'v1_h5_integrity_check.required=True' para contenção "
+                    f"obrigatória TRACE L5 (obtido: {check!r})."
+                ),
+            )
+        )
+    if (
+        (not isinstance(required_flag, bool) and not require_mandatory)
+        or not targets_valid
+        or preserve is not True
+    ):
+        findings.append(
+            VerificationFinding(
+                code=V1_H5_INTEGRITY_CHECK_INVALID_CODE,
+                path=path,
+                message=(
+                    f"{context_label} possui 'v1_h5_integrity_check' inválido "
+                    f"(esperado required={'True' if require_mandatory else 'bool'}, "
+                    f"targets contendo {list(V1_H5_INTEGRITY_TARGETS)}, "
+                    f"preserve_before_termination=True; obtido: {check!r})."
+                ),
+            )
+        )
+
+
+def _requires_l5_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
+    """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
+    if not isinstance(alert_meta, dict):
+        return False
+    return (
+        alert_meta.get("category") in MANDATORY_L5_CATEGORIES
+        or alert_meta.get("alertname") in MANDATORY_L5_ALERTNAMES
+    )
+
+
+def _verify_quarantine_plan(
+    plan: dict[str, Any],
+    findings: list[VerificationFinding],
+    *,
+    alert_meta: dict[str, Any] | None = None,
+) -> None:
     rel = "quarantine-plan.json"
     mode = plan.get("mode")
     if mode not in {"dry-run", "kubernetes", "runtime"}:
@@ -516,15 +618,6 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
                     message="Plano runtime_instance deve registrar target.instance válido.",
                 )
             )
-        runtime_halt = plan.get("runtime_halt")
-        if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
-            findings.append(
-                VerificationFinding(
-                    code="RUNTIME_HALT_MISSING",
-                    path=rel,
-                    message="Plano runtime_instance deve registrar emergency_halt=true (fail-closed).",
-                )
-            )
         containment_actions = plan.get("containment_actions")
         has_runtime_halt_action = isinstance(containment_actions, list) and any(
             isinstance(item, dict) and item.get("action") == "enforce_runtime_emergency_halt"
@@ -541,9 +634,7 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
                     ),
                 )
             )
-        return
-
-    if mode in {"dry-run", "kubernetes"}:
+    elif mode in {"dry-run", "kubernetes"}:
         labels = (
             ((plan.get("label_patch") or {}).get("metadata") or {}).get("labels")
             if isinstance(plan.get("label_patch"), dict)
@@ -629,16 +720,81 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
                     )
                 )
 
-    if mode == "runtime":
+    requires_l5 = _requires_l5_alert_meta(alert_meta)
+    if mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
         runtime_halt = plan.get("runtime_halt")
         if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
             findings.append(
                 VerificationFinding(
                     code="RUNTIME_HALT_MISSING",
                     path=rel,
-                    message="Plano em modo runtime deve registrar emergency.halt=true.",
+                    message="Plano em modo runtime/runtime_instance deve registrar emergency.halt=true.",
                 )
             )
+        else:
+            expected_trace = "L5" if requires_l5 else None
+            rh_trace = runtime_halt.get("trace_level")
+            if rh_trace not in {"L4", "L5"} or (expected_trace and rh_trace != expected_trace):
+                findings.append(
+                    VerificationFinding(
+                        code=L5_TRACE_LEVEL_INVALID_CODE,
+                        path=rel,
+                        message=(
+                            f"runtime_halt.trace_level inválido ({rh_trace!r}); "
+                            f"esperado {expected_trace or 'L4/L5'}."
+                        ),
+                    )
+                )
+            if runtime_halt.get("audit_anchor") != AUDIT_ANCHOR_FS_H5_V1:
+                findings.append(
+                    VerificationFinding(
+                        code=L5_AUDIT_ANCHOR_MISSING_CODE,
+                        path=rel,
+                        message=(
+                            f"runtime_halt.audit_anchor deve ser '{AUDIT_ANCHOR_FS_H5_V1}' "
+                            f"(obtido: {runtime_halt.get('audit_anchor')!r})."
+                        ),
+                    )
+                )
+            _verify_v1_h5_integrity_check(
+                runtime_halt.get("v1_h5_integrity_check"),
+                require_mandatory=requires_l5,
+                path=rel,
+                context_label="runtime_halt",
+                findings=findings,
+            )
+
+    if requires_l5:
+        if plan.get("trace_level") != "L5":
+            findings.append(
+                VerificationFinding(
+                    code=L5_TRACE_LEVEL_INVALID_CODE,
+                    path=rel,
+                    message=(
+                        "Plano de contenção obrigatória TRACE L5 deve registrar trace_level='L5' "
+                        f"(obtido: {plan.get('trace_level')!r})."
+                    ),
+                )
+            )
+        if plan.get("audit_anchor") != AUDIT_ANCHOR_FS_H5_V1:
+            findings.append(
+                VerificationFinding(
+                    code=L5_AUDIT_ANCHOR_MISSING_CODE,
+                    path=rel,
+                    message=(
+                        "Plano de contenção obrigatória TRACE L5 deve registrar "
+                        f"audit_anchor='{AUDIT_ANCHOR_FS_H5_V1}' "
+                        f"(obtido: {plan.get('audit_anchor')!r})."
+                    ),
+                )
+            )
+        _verify_v1_h5_integrity_check(
+            plan.get("v1_h5_integrity_check"),
+            require_mandatory=True,
+            path=rel,
+            context_label="quarantine-plan.json (TRACE L5)",
+            findings=findings,
+        )
 
 
 def _verify_timeline(
@@ -893,18 +1049,7 @@ def verify_forensic_bundle(
 
         verified_count += 1
 
-    plan_path = bundle_dir / "quarantine-plan.json"
-    if plan_path.is_file():
-        plan_doc = _load_json_object(plan_path, "quarantine-plan.json", findings)
-        if plan_doc is not None:
-            _verify_quarantine_plan(plan_doc, findings)
-
-    timeline_path = bundle_dir / "timeline.json"
-    if timeline_path.is_file():
-        timeline_doc = _load_json_object(timeline_path, "timeline.json", findings)
-        if timeline_doc is not None:
-            _verify_timeline(timeline_doc, findings, max_mttr_seconds=max_mttr_seconds)
-
+    metadata_doc: dict[str, Any] | None = None
     metadata_path = bundle_dir / "incident-metadata.json"
     if metadata_path.is_file():
         metadata_doc = _load_json_object(metadata_path, "incident-metadata.json", findings)
@@ -919,6 +1064,24 @@ def verify_forensic_bundle(
                     message="Metadados do incidente devem afirmar preserve_evidence_before_termination=true.",
                 )
             )
+
+    alert_meta = (
+        metadata_doc.get("alert")
+        if isinstance(metadata_doc, dict) and isinstance(metadata_doc.get("alert"), dict)
+        else None
+    )
+
+    plan_path = bundle_dir / "quarantine-plan.json"
+    if plan_path.is_file():
+        plan_doc = _load_json_object(plan_path, "quarantine-plan.json", findings)
+        if plan_doc is not None:
+            _verify_quarantine_plan(plan_doc, findings, alert_meta=alert_meta)
+
+    timeline_path = bundle_dir / "timeline.json"
+    if timeline_path.is_file():
+        timeline_doc = _load_json_object(timeline_path, "timeline.json", findings)
+        if timeline_doc is not None:
+            _verify_timeline(timeline_doc, findings, max_mttr_seconds=max_mttr_seconds)
 
     return VerificationResult(
         ok=len(findings) == 0,
@@ -1160,18 +1323,42 @@ def _execute_kubernetes_containment(
             )
 
 
+def _requires_l5_containment(alert: AlertContext) -> bool:
+    """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
+    return alert.category in MANDATORY_L5_CATEGORIES or alert.alertname in MANDATORY_L5_ALERTNAMES
+
+
+def _runtime_trace_level(alert: AlertContext) -> str:
+    """Determina o nível TRACE (L5 para PB-IR-05/06/07 obrigatórios; L4 nos demais halts)."""
+    return "L5" if _requires_l5_containment(alert) else "L4"
+
+
+def _build_v1_h5_integrity_check(alert: AlertContext) -> dict[str, Any]:
+    """Constrói o contrato ``v1_h5_integrity_check`` para ``runtime_halt`` e ``session-revocations.json``."""
+    return {
+        "required": _requires_l5_containment(alert),
+        "targets": list(V1_H5_INTEGRITY_TARGETS),
+        "preserve_before_termination": True,
+    }
+
+
 def _execute_runtime_containment(
     alert: AlertContext,
     runtime_state_dir: Path,
     contained_at_iso: str,
 ) -> dict[str, Any]:
     runtime_state_dir.mkdir(parents=True, exist_ok=True)
+    trace_level = _runtime_trace_level(alert)
+    v1_h5_integrity_check = _build_v1_h5_integrity_check(alert)
+
     halt_file = runtime_state_dir / "arkhe-chain.properties"
     halt_file.write_text(
         "\n".join(
             [
                 "# Parada de emergência fail-closed gerada por ir_quarantine_forensics.py",
                 f"# incident_alert={alert.alertname}",
+                f"# trace_level={trace_level}",
+                f"# audit_anchor={AUDIT_ANCHOR_FS_H5_V1}",
                 f"# contained_at={contained_at_iso}",
                 "emergency.halt=true",
                 "",
@@ -1185,6 +1372,9 @@ def _execute_runtime_containment(
         "schema_version": SCHEMA_VERSION,
         "fail_closed": True,
         "action": "revoke_all_active_sessions",
+        "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "alertname": alert.alertname,
         "severity": alert.severity,
         "category": alert.category,
@@ -1201,6 +1391,9 @@ def _execute_runtime_containment(
     )
     return {
         "emergency_halt": True,
+        "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "halt_file": str(halt_file),
         "session_revocation_file": str(revocation_file),
         "session_revocation_action": "revoke_all_active_sessions",
@@ -1620,6 +1813,9 @@ def execute_incident_response(
             runtime_halt = {
                 "emergency_halt": True,
                 "planned_only": True,
+                "trace_level": _runtime_trace_level(alert),
+                "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+                "v1_h5_integrity_check": _build_v1_h5_integrity_check(alert),
                 "target_instance": alert.instance,
                 "session_revocation_action": "revoke_all_active_sessions",
             }
@@ -1684,32 +1880,32 @@ def execute_incident_response(
     if alert.tenant_id:
         plan_target["tenant_id"] = alert.tenant_id
 
-    quarantine_plan = sanitize_structure(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "mode": mode,
-            "target_scope": alert.target_scope.value,
-            "applied": applied,
-            "target": plan_target,
-            "destructive_actions_prohibited": list(PROHIBITED_DESTRUCTIVE_COMMANDS),
-            "label_patch": label_patch,
-            "network_policy": network_policy,
-            "commands": commands
-            if (
-                not is_runtime_instance
-                and not is_tenant_scope
-                and mode in {"dry-run", "kubernetes"}
-            )
-            else [],
-            "containment_actions": (
-                containment_actions
-                if (is_tenant_scope or is_runtime_instance or mode in {"dry-run", "kubernetes"})
-                else []
-            ),
-            "runtime_halt": runtime_halt,
-            "tenant_containment": tenant_containment,
-        }
-    )
+    plan_doc_raw: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "mode": mode,
+        "target_scope": alert.target_scope.value,
+        "applied": applied,
+        "target": plan_target,
+        "destructive_actions_prohibited": list(PROHIBITED_DESTRUCTIVE_COMMANDS),
+        "label_patch": label_patch,
+        "network_policy": network_policy,
+        "commands": commands
+        if (not is_runtime_instance and not is_tenant_scope and mode in {"dry-run", "kubernetes"})
+        else [],
+        "containment_actions": (
+            containment_actions
+            if (is_tenant_scope or is_runtime_instance or mode in {"dry-run", "kubernetes"})
+            else []
+        ),
+        "runtime_halt": runtime_halt,
+        "tenant_containment": tenant_containment,
+    }
+    if not is_tenant_scope and (mode == "runtime" or _requires_l5_containment(alert)):
+        plan_doc_raw["trace_level"] = _runtime_trace_level(alert)
+        plan_doc_raw["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
+        plan_doc_raw["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)
+
+    quarantine_plan = sanitize_structure(plan_doc_raw)
 
     logs_redacted = _capture_redacted_logs(alert, mode=mode, log_source=log_source)
     process_snapshot = _capture_process_socket_snapshot(alert, mode=mode)
