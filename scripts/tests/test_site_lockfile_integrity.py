@@ -5,14 +5,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SITE_LOCKFILE = REPO_ROOT / "site" / "package-lock.json"
+PRECOMMIT_CONFIG = REPO_ROOT / ".pre-commit-config.yaml"
 OFFLINE_WEB_POLICY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "offline-web-policy.yml"
 PAGES_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pages.yml"
+EXPECTED_PRECOMMIT_FILES_PATTERN = r"^(vendor/.*\.tgz|site/package-lock\.json)$"
 
 SUPPORTED_SRI_ALGORITHMS = {
     "sha256": hashlib.sha256,
@@ -164,6 +167,70 @@ def extract_workflow_trigger_paths(workflow_text: str) -> dict[str, list[str]]:
     return triggers
 
 
+def extract_precommit_local_hooks(precommit_text: str) -> dict[str, dict[str, str]]:
+    """Extrai hooks declarados sob `- repo: local` em `.pre-commit-config.yaml` via stdlib."""
+    hooks: dict[str, dict[str, str]] = {}
+    in_local_repo = False
+    repo_indent: int | None = None
+    in_hooks = False
+    hooks_indent: int | None = None
+    current_hook_id: str | None = None
+
+    for raw_line in precommit_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if stripped.startswith("- repo:"):
+            repo_value = _strip_yaml_comment_and_quotes(stripped[len("- repo:") :])
+            in_local_repo = repo_value == "local"
+            repo_indent = indent if in_local_repo else None
+            in_hooks = False
+            hooks_indent = None
+            current_hook_id = None
+            continue
+
+        if not in_local_repo or repo_indent is None:
+            continue
+
+        if indent <= repo_indent and not stripped.startswith("- "):
+            in_local_repo = False
+            repo_indent = None
+            in_hooks = False
+            hooks_indent = None
+            current_hook_id = None
+            continue
+
+        if not in_hooks:
+            if stripped == "hooks:":
+                in_hooks = True
+                hooks_indent = indent
+            continue
+
+        assert hooks_indent is not None
+        if indent <= hooks_indent:
+            in_hooks = False
+            hooks_indent = None
+            current_hook_id = None
+            continue
+
+        if stripped.startswith("- id:"):
+            hook_id = _strip_yaml_comment_and_quotes(stripped[len("- id:") :])
+            if hook_id:
+                current_hook_id = hook_id
+                hooks[hook_id] = {}
+            else:
+                current_hook_id = None
+            continue
+
+        if current_hook_id is not None and ":" in stripped:
+            key, raw_val = stripped.split(":", 1)
+            hooks[current_hook_id][key.strip()] = _strip_yaml_comment_and_quotes(raw_val)
+
+    return hooks
+
+
 class SiteLockfileIntegrityTests(unittest.TestCase):
     def test_site_package_lock_tarball_hashes_match_disk(self) -> None:
         checked, errors = find_site_tarball_integrity_errors(SITE_LOCKFILE)
@@ -200,6 +267,41 @@ class SiteLockfileIntegrityTests(unittest.TestCase):
             pages_triggers.get("push", []),
             ".github/workflows/pages.yml deve incluir 'vendor/**' em on.push.paths",
         )
+
+    def test_precommit_enforces_site_lockfile_integrity(self) -> None:
+        local_hooks = extract_precommit_local_hooks(PRECOMMIT_CONFIG.read_text(encoding="utf-8"))
+        self.assertIn(
+            "site-lockfile-integrity",
+            local_hooks,
+            ".pre-commit-config.yaml deve registrar o hook local 'site-lockfile-integrity'",
+        )
+        hook = local_hooks["site-lockfile-integrity"]
+        self.assertIn(
+            "scripts/tests/test_site_lockfile_integrity.py",
+            hook.get("entry", ""),
+            "Hook 'site-lockfile-integrity' deve executar scripts/tests/test_site_lockfile_integrity.py",
+        )
+        self.assertEqual(
+            hook.get("language"),
+            "system",
+            "Hook 'site-lockfile-integrity' deve usar language: system",
+        )
+        self.assertEqual(
+            hook.get("pass_filenames"),
+            "false",
+            "Hook 'site-lockfile-integrity' deve definir pass_filenames: false",
+        )
+        files_pattern = hook.get("files", "")
+        self.assertEqual(
+            files_pattern,
+            EXPECTED_PRECOMMIT_FILES_PATTERN,
+            f"Hook 'site-lockfile-integrity' deve monitorar {EXPECTED_PRECOMMIT_FILES_PATTERN!r}",
+        )
+        compiled = re.compile(files_pattern)
+        self.assertRegex("vendor/arkhe-ui-0.1.0.tgz", compiled)
+        self.assertRegex("site/package-lock.json", compiled)
+        self.assertNotRegex("site/package.json", compiled)
+        self.assertNotRegex("README.md", compiled)
 
     def test_detects_stale_tarball_integrity_and_missing_tarball(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
