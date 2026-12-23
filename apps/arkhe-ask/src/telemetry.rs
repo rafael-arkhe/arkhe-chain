@@ -202,6 +202,12 @@ pub fn sync_rag_chaff_rejections_metric() -> u64 {
     total
 }
 
+/// Sincroniza o contador atômico interno de rejeições de segurança/isolamento row-level do `arkhe-rag`
+/// (`arkhe_rag_security_rejections_total`) com o registro Prometheus antes da renderização de `/metrics`.
+pub fn sync_rag_security_rejections_metric() -> u64 {
+    arkhe_rag::retrieval::rag_security_rejections_total()
+}
+
 pub fn instrument(app: Router) -> Router {
     describe_ask_metrics();
     let app = app.route(

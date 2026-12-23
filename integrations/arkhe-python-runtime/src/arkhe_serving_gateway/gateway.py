@@ -34,6 +34,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .contracts import (
     METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL,
     METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
+    METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL,
     PROBLEM_JSON_CONTENT_TYPE,
     AsyncInferenceJobRequest,
     AsyncJobEnqueueResponse,
@@ -654,6 +655,14 @@ class EgressDlpScanner:
                         )
 
         return DlpScanDecision(allowed=True)
+
+    def render_prometheus_metrics(self) -> str:
+        """Renderiza o contrato Prometheus `arkhe_serving_egress_dlp_blocks_total{reason,tripwire}` sem PII."""
+        return (
+            f"# HELP {METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL} "
+            "Total de bloqueios fail-closed de exfiltracao DLP no egress SSE por motivo e tripwire.\n"
+            f"# TYPE {METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL} counter\n"
+        )
 
 
 @dataclass(frozen=True)

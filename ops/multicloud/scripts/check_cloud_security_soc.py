@@ -113,6 +113,21 @@ REQUIRED_AI_COST_DOS_RAG_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocRagChaffPoisoningSpike", "arkhe_rag_chaff_rejections_total"),
 )
 
+REQUIRED_AI_EXFIL_RAG_SECURITY_ALERTS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "ArkheSocAiEgressDlpExfiltrationDetected",
+        "arkhe_serving_egress_dlp_blocks_total",
+        "ai-exfiltration",
+        "critical",
+    ),
+    (
+        "ArkheSocRagSecurityCollectionSpike",
+        "arkhe_rag_security_rejections_total",
+        "rag-collection-violation",
+        "warning",
+    ),
+)
+
 REQUIRED_AI_ATLAS_SCRAPE_JOBS: tuple[str, ...] = (
     "arkhe-serving-gateway",
     "arkhe-ask",

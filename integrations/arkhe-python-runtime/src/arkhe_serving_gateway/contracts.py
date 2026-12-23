@@ -898,12 +898,16 @@ class StreamingTtsAdapter(Protocol):
 
 METRIC_GATEWAY_TENANT_TOKENS_TOTAL = "arkhe_gateway_tenant_tokens_total"
 METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL = "arkhe_gateway_quota_rejections_total"
+METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL = "arkhe_serving_egress_dlp_blocks_total"
 METRIC_RAG_CHAFF_REJECTIONS_TOTAL = "arkhe_rag_chaff_rejections_total"
+METRIC_RAG_SECURITY_REJECTIONS_TOTAL = "arkhe_rag_security_rejections_total"
 
 SOC_REQUIRED_AI_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocAiCostHarvestingSpike", METRIC_GATEWAY_TENANT_TOKENS_TOTAL),
     ("ArkheSocAiDenialOfServiceSaturation", METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL),
+    ("ArkheSocAiEgressDlpExfiltrationDetected", METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL),
     ("ArkheSocRagChaffPoisoningSpike", METRIC_RAG_CHAFF_REJECTIONS_TOTAL),
+    ("ArkheSocRagSecurityCollectionSpike", METRIC_RAG_SECURITY_REJECTIONS_TOTAL),
 )
 
 
