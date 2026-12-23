@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.eval_harness.instrument import (
     COMPUTE_GATE_HOLD,
@@ -43,6 +43,8 @@ from arkhe_runtime.experiment_contract import ExperimentManifest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle, CheckpointIntegrityError
 
 LONGITUDINAL_SOAK_SCHEMA_VERSION = "arkhe.longitudinal.soak.v1"
+SOAK_MANIFEST_STATE_SCHEMA_VERSION = "arkhe.longitudinal.soak.manifest.v1"
+SOAK_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:LONGITUDINAL:SOAK:MANIFEST:v1\x00"
 DEFAULT_MIN_SOAK_EPOCHS = 3
 DEFAULT_MIN_LEARNING_GAIN_BPS = 100
 DEFAULT_MAX_EPOCH_REGRESSION_BPS = 0
@@ -495,6 +497,139 @@ class LongitudinalSoakReport:
         return sha256_canonical(self.to_canonical_dict())
 
 
+@dataclass(frozen=True)
+class SoakManifestState:
+    """Estado persistente versionado e assinado de acumulação longitudinal cross-invocation (`H1`)."""
+
+    contract_id: str
+    contract_digest: str
+    manifest_digest: str
+    checkpoint_db_path: str
+    cumulative_epochs: int = 0
+    last_checkpoint_id: str | None = None
+    last_checkpoint_digest: str | None = None
+    last_weights: Mapping[str, Any] | None = None
+    epoch_records: tuple[Mapping[str, Any], ...] = ()
+    prior_checkpoints: tuple[Mapping[str, Any], ...] = ()
+    evaluator_key_id: str = "eval-kms-primary"
+    evaluator_public_key_hex: str = ""
+    signature_hex: str = ""
+    state_digest: str = ""
+    global_agi_validated: Literal[False] = False
+    schema_version: str = SOAK_MANIFEST_STATE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise LongitudinalSoakError(
+                "SoakManifestState preserva invariavelmente global_agi_validated=False.",
+                reason="global_agi_claim_forbidden",
+            )
+        if self.schema_version != SOAK_MANIFEST_STATE_SCHEMA_VERSION:
+            raise LongitudinalSoakError(
+                f"schema_version inválido para SoakManifestState: {self.schema_version!r}.",
+                reason="invalid_soak_manifest_schema_version",
+            )
+        _require_non_empty_str(self.contract_id, "contract_id")
+        _require_non_empty_str(self.contract_digest, "contract_digest")
+        _require_non_empty_str(self.manifest_digest, "manifest_digest")
+        _require_non_empty_str(self.checkpoint_db_path, "checkpoint_db_path")
+        _require_strict_int(self.cumulative_epochs, "cumulative_epochs", min_value=0)
+        if len(self.epoch_records) != self.cumulative_epochs:
+            raise LongitudinalSoakError(
+                "cumulative_epochs diverge do número de epoch_records no SoakManifestState.",
+                reason="inconsistent_cumulative_epochs",
+            )
+        if self.cumulative_epochs == 0:
+            if self.last_checkpoint_id is not None or self.last_checkpoint_digest is not None:
+                raise LongitudinalSoakError(
+                    "SoakManifestState com cumulative_epochs=0 não pode declarar último checkpoint.",
+                    reason="inconsistent_initial_checkpoint",
+                )
+        else:
+            _require_non_empty_str(self.last_checkpoint_id, "last_checkpoint_id")
+            _require_non_empty_str(self.last_checkpoint_digest, "last_checkpoint_digest")
+
+    def to_payload_dict(self) -> dict[str, Any]:
+        """Serializa o payload canônico não assinado do estado de manifesto."""
+        return {
+            "checkpoint_db_path": self.checkpoint_db_path,
+            "contract_digest": self.contract_digest,
+            "contract_id": self.contract_id,
+            "cumulative_epochs": self.cumulative_epochs,
+            "epoch_records": [dict(rec) for rec in self.epoch_records],
+            "evaluator_key_id": self.evaluator_key_id,
+            "evaluator_public_key_hex": self.evaluator_public_key_hex,
+            "global_agi_validated": False,
+            "last_checkpoint_digest": self.last_checkpoint_digest,
+            "last_checkpoint_id": self.last_checkpoint_id,
+            "last_weights": None if self.last_weights is None else dict(self.last_weights),
+            "manifest_digest": self.manifest_digest,
+            "prior_checkpoints": [dict(cp) for cp in self.prior_checkpoints],
+            "schema_version": self.schema_version,
+        }
+
+    def compute_state_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico (64 hex) do payload do manifesto."""
+        return sha256_canonical(self.to_payload_dict())
+
+    def sign(self, private_key_hex: str) -> SoakManifestState:
+        """Assina o estado do manifesto com Ed25519 e retorna uma nova instância assinada."""
+        raise NotImplementedError("SoakManifestState.sign será implementado no commit 2.")
+
+    def verify(self, *, key_registry: EvaluatorKeyRegistry | None = None) -> None:
+        """Valida integridade do digest e assinatura Ed25519 do manifesto em modo fail-closed."""
+        raise NotImplementedError("SoakManifestState.verify será implementado no commit 2.")
+
+    def to_json_dict(self) -> dict[str, Any]:
+        """Serializa o estado assinado do manifesto para persistência JSON."""
+        payload = self.to_payload_dict()
+        payload["signature_hex"] = self.signature_hex
+        payload["state_digest"] = self.state_digest
+        return payload
+
+    @classmethod
+    def from_json_dict(cls, data: Mapping[str, Any]) -> SoakManifestState:
+        """Reconstrói `SoakManifestState` a partir de dicionário JSON com validação fail-closed."""
+        raise NotImplementedError("SoakManifestState.from_json_dict será implementado no commit 2.")
+
+
+class RealCognitiveSoakExecutor:
+    """Executor padrão real acoplado ao runtime cognitivo (`AgenticCognitiveCycle`, `LifelongProjector` e `HierarchicalPlanner`)."""
+
+    def __init__(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        steps_per_epoch: int = 3,
+        ridge_regularization: float = 1e-4,
+    ) -> None:
+        if not isinstance(manifest, ExperimentManifest):
+            raise LongitudinalSoakError(
+                "RealCognitiveSoakExecutor exige ExperimentManifest F1 válido.",
+                reason="invalid_f1_manifest",
+            )
+        _require_strict_int(steps_per_epoch, "steps_per_epoch", min_value=1, max_value=64)
+        _require_finite_float(
+            ridge_regularization,
+            "ridge_regularization",
+            strictly_positive=True,
+        )
+        self._manifest = manifest
+        self._steps_per_epoch = steps_per_epoch
+        self._ridge_regularization = float(ridge_regularization)
+
+    def __call__(
+        self,
+        domain: SoakDomainTask,
+        cycle: AgenticCognitiveCycle,
+        prev_weights: Mapping[str, Any] | None,
+    ) -> SoakEpochExecution:
+        """Executa uma época real no runtime cognitivo e produz `SoakEpochExecution` auditável."""
+        raise NotImplementedError(
+            "RealCognitiveSoakExecutor.__call__ será implementado no commit 2."
+        )
+
+
 @runtime_checkable
 class ILongitudinalSoakRunner(Protocol):
     """Protocolo canônico de execução do soak longitudinal multi-época (H1–H4)."""
@@ -503,7 +638,7 @@ class ILongitudinalSoakRunner(Protocol):
         self,
         contract: LongitudinalSoakContract,
         *,
-        epoch_executor: EpochExecutorFn,
+        epoch_executor: EpochExecutorFn | None = None,
         checkpoint_db_path: str | Path,
         evaluator_private_key_hex: str,
         key_registry: EvaluatorKeyRegistry,
@@ -511,6 +646,21 @@ class ILongitudinalSoakRunner(Protocol):
         issued_at: int | None = None,
     ) -> LongitudinalSoakReport:
         """Executa todas as épocas sequenciais com WAL cross-run e retorna relatório fail-closed."""
+        ...
+
+    def run_next_epoch_from_manifest(
+        self,
+        manifest_path: str | Path,
+        *,
+        contract: LongitudinalSoakContract,
+        epoch_executor: EpochExecutorFn | None = None,
+        checkpoint_db_path: str | Path | None = None,
+        evaluator_private_key_hex: str,
+        key_registry: EvaluatorKeyRegistry,
+        evaluator_key_id: str = "eval-kms-primary",
+        issued_at: int | None = None,
+    ) -> tuple[SoakManifestState, SoakEpochRecord]:
+        """Retoma o manifesto assinado em disco, executa a próxima época com WAL e persiste o novo estado."""
         ...
 
 
@@ -851,6 +1001,40 @@ class LongitudinalSoakRunner:
             global_agi_validated=False,
         )
 
+    def run_next_epoch_from_manifest(
+        self,
+        manifest_path: str | Path,
+        *,
+        contract: LongitudinalSoakContract,
+        epoch_executor: EpochExecutorFn | None = None,
+        checkpoint_db_path: str | Path | None = None,
+        evaluator_private_key_hex: str,
+        key_registry: EvaluatorKeyRegistry,
+        evaluator_key_id: str = "eval-kms-primary",
+        issued_at: int | None = None,
+    ) -> tuple[SoakManifestState, SoakEpochRecord]:
+        """Retoma o manifesto assinado em disco, executa a próxima época com WAL e persiste o novo estado."""
+        raise NotImplementedError(
+            "LongitudinalSoakRunner.run_next_epoch_from_manifest será implementado no commit 2."
+        )
+
+
+def resume_or_append_soak_manifest(
+    manifest_path: str | Path,
+    *,
+    contract: LongitudinalSoakContract,
+    epochs_to_run: int = 1,
+    epoch_executor: EpochExecutorFn | None = None,
+    checkpoint_db_path: str | Path | None = None,
+    evaluator_private_key_hex: str,
+    key_registry: EvaluatorKeyRegistry,
+    evaluator_key_id: str = "eval-kms-primary",
+    issued_at: int | None = None,
+    runner: LongitudinalSoakRunner | None = None,
+) -> tuple[SoakManifestState, tuple[SoakEpochRecord, ...]]:
+    """Acumula `epochs_to_run` épocas cross-invocation persistindo WAL + manifesto assinado em disco."""
+    raise NotImplementedError("resume_or_append_soak_manifest será implementado no commit 2.")
+
 
 __all__ = [
     "DEFAULT_MAX_COST_SCALING_RATIO_E6",
@@ -858,6 +1042,8 @@ __all__ = [
     "DEFAULT_MIN_LEARNING_GAIN_BPS",
     "DEFAULT_MIN_SOAK_EPOCHS",
     "LONGITUDINAL_SOAK_SCHEMA_VERSION",
+    "SOAK_MANIFEST_SIGNATURE_DOMAIN",
+    "SOAK_MANIFEST_STATE_SCHEMA_VERSION",
     "EpochExecutorFn",
     "ILongitudinalSoakRunner",
     "LongitudinalSoakContract",
@@ -865,7 +1051,10 @@ __all__ = [
     "LongitudinalSoakError",
     "LongitudinalSoakReport",
     "LongitudinalSoakRunner",
+    "RealCognitiveSoakExecutor",
     "SoakDomainTask",
     "SoakEpochExecution",
     "SoakEpochRecord",
+    "SoakManifestState",
+    "resume_or_append_soak_manifest",
 ]
