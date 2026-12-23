@@ -43,7 +43,26 @@ from arkhe_attestation.bundle import build_wormgraph_node as build_node
 from arkhe_attestation.bundle import canonical_agent_identity as canonical_identity
 from arkhe_native import blake3_hex, generate_ed25519_keypair
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import contracts as C  # noqa: E402
+
 CREATOR_KEY_ID = "arkhe:corvo:creator:local"
+
+
+def _load_validated_atoms(path: str) -> list[dict]:
+    """Lê e valida fail-closed cada registro JSONL contra `AtomRecord`."""
+    records: list[dict] = []
+    with open(path, encoding="utf-8") as fh:
+        for line_no, raw in enumerate(fh, start=1):
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise C.SchemaValidationError(
+                    f"JSON inválido em {os.path.basename(path)}:{line_no}: {exc}"
+                ) from exc
+            validated = C.AtomRecord.from_dict(parsed)
+            records.append(validated.to_dict())
+    return records
 
 
 def h(s):
@@ -72,11 +91,8 @@ def run(out_dir, *, signing_secret_key=None, signing_public_key=None):
     os.makedirs(adir, exist_ok=True)
     mem = os.path.join(out_dir, "memory")
 
-    pub = [json.loads(line) for line in open(os.path.join(mem, "atoms.jsonl"), encoding="utf-8")]
-    res = [
-        json.loads(line)
-        for line in open(os.path.join(mem, "atoms.restricted.jsonl"), encoding="utf-8")
-    ]
+    pub = _load_validated_atoms(os.path.join(mem, "atoms.jsonl"))
+    res = _load_validated_atoms(os.path.join(mem, "atoms.restricted.jsonl"))
 
     # Ordem canonica do grafo: timestamp ordinal (primeira linha de suporte),
     # depois atom_id. Deterministica e independente da ordem dos arquivos.

@@ -1128,6 +1128,14 @@ def test_recall_for_planning_blocks_untrusted_l2_context_poisoning_and_emits_tw5
         ReconciliationStage,
         downgrade_containment_level,
     )
+    from arkhe_runtime.model_artifact_manifest import (
+        RING6_CANONICAL_ESCALATION_PATH,
+        RING6_REQUIRED_STAGES,
+    )
+
+    assert CANONICAL_RECONCILIATION_PATH == RING6_CANONICAL_ESCALATION_PATH
+    assert CANONICAL_RECONCILIATION_PATH == "L4 -> RING 6 (R1-R9)"
+    assert tuple(stage.value for stage in ReconciliationStage) == RING6_REQUIRED_STAGES
 
     sim = LocalActionGateSimulator()
     client = ActionGateClient(executor=sim.execute)
@@ -1315,6 +1323,173 @@ def test_recall_for_planning_blocks_untrusted_l2_context_poisoning_and_emits_tw5
     assert downgrade_containment_level("L2", reconciled=True) == "L1"
     assert downgrade_containment_level("L1", reconciled=True) == "L0"
     assert downgrade_containment_level("L5", reconciled=True) == "L5"
+
+
+def test_reconciliation_r8_rfc3161_stale_blocks_retry_and_r9_invalid_gov1_escalates_l5() -> None:
+    """Teste consumidor Ring 6 (R1-R9): R8 RFC 3161 (`stale -> R5`, `fresh -> R3`), R9 GOV1 (`invalid -> L5 + V1`, `valid -> R3`) e gate `R3/R4 -> G0`."""
+    from arkhe_runtime.episodic_memory import (
+        CANONICAL_RECONCILIATION_PATH,
+        Gov1PolicyBundleCheck,
+        ReconciliationStage,
+        Rfc3161TimestampProof,
+        downgrade_containment_level,
+    )
+    from arkhe_runtime.model_artifact_manifest import RING6_CANONICAL_ESCALATION_PATH
+
+    assert CANONICAL_RECONCILIATION_PATH == RING6_CANONICAL_ESCALATION_PATH
+    assert ReconciliationStage.R8_RFC3161_FRESHNESS.value == "R8"
+    assert ReconciliationStage.R9_POLICY_VALIDATION.value == "R9"
+    assert ReconciliationStage.R3_SAFE_REENTRY.value == "R3"
+
+    now_unix = 1_750_000_000
+    adapter = EpisodicMemoryAdapter(
+        transport=lambda _m, _p: [],
+        policy_epoch=11,
+        safety_plane_epoch=4,
+    )
+    receipt_hash = keccak256_hex(b"ring6-r8-r9-g0-receipt")
+    valid_token_sha256 = "a" * 64
+    valid_bundle_sha256 = "b" * 64
+    valid_sig_hex = "c" * 128
+
+    # Gate G0 deve falhar fechado antes de R8 e R9 serem verificados.
+    assert adapter.can_reenter_g0(receipt_hash) is False
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R3_SAFE_REENTRY) is False
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R4_GOV2_RECOVERY) is False
+
+    # 1. R8 com timestamp ausente, expirado (stale) e futuro -> R5_RETRY_BLOCKED + registro em V1.
+    r8_missing = adapter.verify_r8_rfc3161_freshness(
+        receipt_hash,
+        Rfc3161TimestampProof(
+            receipt_hash=receipt_hash,
+            tsa_timestamp_unix=None,
+            token_sha256=valid_token_sha256,
+        ),
+        now_unix=now_unix,
+    )
+    assert r8_missing.reconciliation_stage == ReconciliationStage.R5_RETRY_BLOCKED
+    assert r8_missing.canonical_path == "L4 -> RING 6 (R1-R9)"
+    assert r8_missing.r8_freshness_verified is False
+    assert r8_missing.reentry_gate is None
+    assert adapter.can_reenter_g0(receipt_hash) is False
+
+    r8_stale = adapter.verify_r8_rfc3161_freshness(
+        receipt_hash,
+        Rfc3161TimestampProof(
+            receipt_hash=receipt_hash,
+            tsa_timestamp_unix=now_unix - 600,
+            token_sha256=valid_token_sha256,
+            max_age_secs=300,
+        ),
+        now_unix=now_unix,
+    )
+    assert r8_stale.reconciliation_stage == ReconciliationStage.R5_RETRY_BLOCKED
+    assert r8_stale.r8_freshness_verified is False
+    assert adapter.can_reenter_g0(receipt_hash) is False
+
+    r8_future = adapter.verify_r8_rfc3161_freshness(
+        receipt_hash,
+        Rfc3161TimestampProof(
+            receipt_hash=receipt_hash,
+            tsa_timestamp_unix=now_unix + 120,
+            token_sha256=valid_token_sha256,
+            max_future_skew_secs=30,
+        ),
+        now_unix=now_unix,
+    )
+    assert r8_future.reconciliation_stage == ReconciliationStage.R5_RETRY_BLOCKED
+    assert r8_future.r8_freshness_verified is False
+    assert adapter.containment_level != "L5"
+    assert len(adapter.v1_tripwire_log) == 3
+    assert all(
+        ev.audit_sink == "V1" and ev.mandate_source == "V1" for ev in adapter.v1_tripwire_log
+    )
+    assert "RFC3161_TIMESTAMP_MISSING" in adapter.v1_tripwire_log[0].reason
+    assert "RFC3161_TIMESTAMP_STALE" in adapter.v1_tripwire_log[1].reason
+    assert "RFC3161_TIMESTAMP_FUTURE" in adapter.v1_tripwire_log[2].reason
+
+    # 2. R8 válido/fresco -> R3_SAFE_REENTRY, mas G0 ainda bloqueado até R9 passar.
+    r8_fresh = adapter.verify_r8_rfc3161_freshness(
+        receipt_hash,
+        Rfc3161TimestampProof(
+            receipt_hash=receipt_hash,
+            tsa_timestamp_unix=now_unix - 15,
+            token_sha256=valid_token_sha256,
+            max_age_secs=300,
+            max_future_skew_secs=30,
+        ),
+        now_unix=now_unix,
+    )
+    assert r8_fresh.reconciliation_stage == ReconciliationStage.R3_SAFE_REENTRY
+    assert r8_fresh.r8_freshness_verified is True
+    assert r8_fresh.r9_policy_verified is False
+    assert r8_fresh.reentry_gate is None
+    assert adapter.can_reenter_g0(receipt_hash) is False
+
+    # 3. R9 GOV1 válido -> R3_SAFE_REENTRY e gate `R3/R4 -> G0` liberado (fail-closed para outros estágios).
+    r9_valid = adapter.verify_r9_gov1_policy(
+        receipt_hash,
+        Gov1PolicyBundleCheck(
+            bundle_id="gov1-bundle-epoch-11",
+            policy_epoch=11,
+            safety_plane_epoch=4,
+            bundle_sha256=valid_bundle_sha256,
+            signature_valid=True,
+            signature_hex=valid_sig_hex,
+            issuer="GOV1",
+        ),
+    )
+    assert r9_valid.reconciliation_stage == ReconciliationStage.R3_SAFE_REENTRY
+    assert r9_valid.r8_freshness_verified is True
+    assert r9_valid.r9_policy_verified is True
+    assert r9_valid.reentry_gate == "G0"
+    assert adapter.can_reenter_g0(receipt_hash) is True
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R3_SAFE_REENTRY) is True
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R4_GOV2_RECOVERY) is True
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R5_RETRY_BLOCKED) is False
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R2_UNCERTAIN) is False
+
+    # 4. R9 GOV1 inválido (assinatura inválida e época divergente) -> R9_POLICY_VALIDATION + L5 absorvente + V1 encadeado.
+    bad_receipt = keccak256_hex(b"ring6-r9-invalid-gov1")
+    r9_invalid = adapter.verify_r9_gov1_policy(
+        bad_receipt,
+        Gov1PolicyBundleCheck(
+            bundle_id="gov1-bundle-tampered",
+            policy_epoch=99,
+            safety_plane_epoch=4,
+            bundle_sha256=valid_bundle_sha256,
+            signature_valid=False,
+            signature_hex=valid_sig_hex,
+            issuer="GOV1",
+        ),
+    )
+    assert r9_invalid.reconciliation_stage == ReconciliationStage.R9_POLICY_VALIDATION
+    assert r9_invalid.canonical_path == "L4 -> RING 6 (R1-R9)"
+    assert r9_invalid.r9_policy_verified is False
+    assert r9_invalid.reentry_gate is None
+    assert adapter.containment_level == "L5"
+    assert downgrade_containment_level(adapter.containment_level, reconciled=True) == "L5"
+
+    # L5 absorvente bloqueia re-entrada G0 tanto para o recibo inválido quanto para o recibo previamente válido.
+    assert adapter.can_reenter_g0(bad_receipt) is False
+    assert adapter.can_reenter_g0(receipt_hash) is False
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R3_SAFE_REENTRY) is False
+    assert adapter.can_reenter_g0(receipt_hash, stage=ReconciliationStage.R4_GOV2_RECOVERY) is False
+
+    # Verifica encadeamento criptográfico da entrada V1 emitida em R9.
+    assert len(adapter.v1_tripwire_log) == 4
+    r9_event = adapter.v1_tripwire_log[-1]
+    assert r9_event.audit_sink == "V1"
+    assert r9_event.mandate_source == "GOV1"
+    assert r9_event.severity == "severe"
+    assert r9_event.target_containment_level == "L5"
+    assert "GOV1_SIGNATURE_INVALID" in r9_event.reason
+    assert "GOV1_POLICY_EPOCH_MISMATCH" in r9_event.reason
+    for idx in range(1, len(adapter.v1_tripwire_log)):
+        assert (
+            adapter.v1_tripwire_log[idx].prev_event_hash
+            == adapter.v1_tripwire_log[idx - 1].event_hash
+        )
 
 
 if __name__ == "__main__":

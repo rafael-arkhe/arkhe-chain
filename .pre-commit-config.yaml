@@ -101,6 +101,12 @@ repos:
         entry: python3 scripts/check_evm_artifacts.py
         language: system
         pass_filenames: false
+      - id: failure-modes-table-parity
+        name: Verificador de paridade da tabela de modos de falha dos contratos
+        entry: python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
+        language: system
+        files: '^(docs/ops/MODOS-DE-FALHA-CONTRATOS\.md|scripts/tests/test_failure_modes_table_parity\.py|contracts/agievm/src/(ActionGate|AgiN1GateFacade|SafetyPlane|AegisPolicyRegistry|WormGraphReceiptAnchor)\.sol|contracts/agi-n1/WormGraphN1Anchor\.sol|contracts/cosmwasm/receipt-anchor/src/error\.rs|Makefile|\.pre-commit-config\.yaml|\.github/workflows/agievm-contracts\.yml)$'
+        pass_filenames: false
       - id: docs-i18n-parity
         name: Verificador de paridade i18n da documentação
         entry: python3 scripts/check_docs_i18n_parity.py --mode warn
@@ -213,7 +219,7 @@ repos:
         files: '^site/'
         pass_filenames: false
       - id: site-lockfile-integrity
-        name: Verificador de integridade dos tarballs vendorizados em site/package-lock.json
+        name: Verificador de integridade do package-lock.json do site contra tarballs em vendor/
         entry: python3 -m unittest scripts/tests/test_site_lockfile_integrity.py
         language: system
         files: '^(vendor/.*\.tgz|site/package-lock\.json)$'

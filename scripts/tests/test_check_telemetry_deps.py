@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
 import tempfile
+import tomllib
 import unittest
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parents[1]
@@ -339,8 +341,56 @@ def test_rejects_empty_specs_invalid_ecosystem_and_path_traversal(tmp_path: path
     assert "lockfile ausente" in joined
 
 
+def test_uv_lock_forbids_pypi_agi_core_dependency_confusion() -> None:
+    """Proíbe dependency confusion de `agi-core` (e pacotes `agi-*` do PyPI público) em `uv.lock`."""
+    forbidden_pypi_packages = {"agi-core", "agi-cluster", "agi-env", "agi-node"}
+
+    uv_lock_path = ctd.ROOT / "uv.lock"
+    uv_lock_data = tomllib.loads(uv_lock_path.read_text(encoding="utf-8"))
+    offending_entries: list[str] = []
+    for pkg in uv_lock_data.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        name = str(pkg.get("name", "")).strip().lower().replace("_", "-")
+        if name not in forbidden_pypi_packages:
+            continue
+        source = pkg.get("source")
+        registry = source.get("registry") if isinstance(source, dict) else None
+        if isinstance(registry, str) and "pypi.org" in registry.lower():
+            offending_entries.append(f"{name}=={pkg.get('version')} ({registry})")
+
+    assert not offending_entries, (
+        "FAIL_CLOSED: uv.lock contém pacotes de dependency confusion resolvidos do PyPI público: "
+        + ", ".join(offending_entries)
+    )
+
+    runtime_pyproject_path = ctd.ROOT / "cognition" / "arkhe-runtime" / "pyproject.toml"
+    runtime_pyproject = tomllib.loads(runtime_pyproject_path.read_text(encoding="utf-8"))
+    optional_deps = runtime_pyproject.get("project", {}).get("optional-dependencies", {})
+    agi_n1_deps = optional_deps.get("agi-n1", [])
+    normalized_agi_n1 = [
+        re.split(r"[\s\[<>=!~;@]", str(dep), maxsplit=1)[0].strip().lower().replace("_", "-")
+        for dep in agi_n1_deps
+    ]
+    assert "agi-core" not in normalized_agi_n1, (
+        "FAIL_CLOSED: cognition/arkhe-runtime/pyproject.toml não deve declarar `agi-core` em "
+        "[project.optional-dependencies].agi-n1 sem fonte privada; instale via requirements-agi-n1.lock"
+    )
+    assert "eth-account" in normalized_agi_n1, (
+        "FAIL_CLOSED: [project.optional-dependencies].agi-n1 deve preservar `eth-account`"
+    )
+
+    agi_n1_lock_path = ctd.ROOT / "cognition" / "arkhe-runtime" / "requirements-agi-n1.lock"
+    agi_n1_lock_text = agi_n1_lock_path.read_text(encoding="utf-8")
+    assert "agi-core==0.2.0" in agi_n1_lock_text
+    assert "--hash=sha256:" in agi_n1_lock_text
+
+
 class CheckTelemetryDepsContractTests(unittest.TestCase):
     """Adaptador unittest para compatibilidade com `python3 -m unittest discover -s scripts/tests`."""
+
+    def test_uv_lock_forbids_pypi_agi_core_dependency_confusion(self) -> None:
+        test_uv_lock_forbids_pypi_agi_core_dependency_confusion()
 
     def test_unittest_locked_dep_spec_suite(self) -> None:
         test_passes_for_canonical_repo_locked_deps()

@@ -792,6 +792,13 @@ def test_tabletop_indicator_removal_triggers_quarantine() -> None:
 
         plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
         assert plan["label_patch"]["metadata"]["labels"][ir.QUARANTINE_LABEL_KEY] == "true"
+        assert plan["trace_level"] == "L5"
+        assert plan["audit_anchor"] == "FS -> H5 + V1"
+        assert plan["v1_h5_integrity_check"] == {
+            "required": True,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
         netpol = plan["network_policy"]
         assert netpol["kind"] == "NetworkPolicy"
         assert netpol["metadata"]["namespace"] == "arkhe-prod"
@@ -847,10 +854,49 @@ def test_tabletop_indicator_removal_triggers_quarantine() -> None:
         assert revocations["fail_closed"] is True
         assert revocations["alertname"] == "ArkheSocIndicatorRemovalDetected"
         assert revocations["action"] == "revoke_all_active_sessions"
+        assert revocations["trace_level"] == "L5"
+        assert revocations["audit_anchor"] == "FS -> H5 + V1"
+        assert revocations["v1_h5_integrity_check"] == {
+            "required": True,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
+
+        runtime_plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert runtime_plan["trace_level"] == "L5"
+        assert runtime_plan["audit_anchor"] == "FS -> H5 + V1"
+        assert runtime_plan["v1_h5_integrity_check"]["required"] is True
+        assert runtime_plan["runtime_halt"]["trace_level"] == "L5"
+        assert runtime_plan["runtime_halt"]["audit_anchor"] == "FS -> H5 + V1"
+        assert runtime_plan["runtime_halt"]["v1_h5_integrity_check"]["required"] is True
 
         verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
         assert verify_proc.returncode == 0, verify_proc.stderr
         assert json.loads(verify_proc.stdout)["ok"] is True
+
+        # Negativo fail-closed: rebaixar trace_level para L4 ou desabilitar v1_h5_integrity_check
+        # deve falhar --verify-bundle mesmo após recomputar SHA256SUMS.json
+        tampered_plan = dict(runtime_plan)
+        tampered_plan["trace_level"] = "L4"
+        tampered_plan["v1_h5_integrity_check"] = {
+            "required": False,
+            "targets": ["V1", "H5"],
+            "preserve_before_termination": True,
+        }
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        verify_tampered = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_tampered.returncode != 0
+        tampered_codes = {item["code"] for item in json.loads(verify_tampered.stdout)["findings"]}
+        assert "PB_IR_06_TRACE_LEVEL_INVALID" in tampered_codes
+        assert "PB_IR_06_V1_H5_INTEGRITY_CHECK_INVALID" in tampered_codes
 
 
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
@@ -1255,6 +1301,9 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
             self.assertTrue(revocations["fail_closed"])
             self.assertEqual(revocations["alertname"], "ArkheSocFalcoPrivilegeEscalation")
             self.assertEqual(revocations["action"], "revoke_all_active_sessions")
+            self.assertEqual(revocations["trace_level"], "L4")
+            self.assertEqual(revocations["audit_anchor"], "FS -> H5 + V1")
+            self.assertFalse(revocations["v1_h5_integrity_check"]["required"])
 
             self.assertEqual(_run_ir_cli("--verify-bundle", str(bundle_dir)).returncode, 0)
 

@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 /**
- * Runner hermético de Lighthouse CI para o workspace `arkhe-chain`.
+ * Runner hermético de Lighthouse CI (`check:lhci`) para o workspace `arkhe-chain`.
  *
- * Para cada alvo selecionado (ou todos os alvos declarados em `.lighthouserc.json`),
- * garante que o artefato de produção exista, sobe o servidor local correspondente
- * em processo isolado, aguarda prontidão HTTP, executa `lhci autorun` com os
- * budgets estritos do `.lighthouserc.json` e encerra o servidor em `finally`.
+ * Para cada alvo selecionado (`site`, `arkhe-intra`, `arkhe-enterprise`,
+ * `arkhe-govtech`, `melodic-lab`), o script:
+ *   1. Garante que o artefato de produção exista (compilando sob demanda quando ausente).
+ *   2. Sobe o servidor local correspondente em processo isolado (127.0.0.1) e aguarda prontidão HTTP.
+ *   3. Executa `@lhci/cli` local (`node_modules/.bin/lhci autorun`) aplicando
+ *      estritamente os budgets de `.lighthouserc.json`.
+ *   4. Encerra o grupo de processos do servidor em `finally` (inclusive em erro/sinal).
  *
  * Uso:
  *   node scripts/run_lhci.mjs --config=.lighthouserc.json
  *   node scripts/run_lhci.mjs --config=.lighthouserc.json --target=site
  *   node scripts/run_lhci.mjs --target=site --target=melodic-lab
+ *   node scripts/run_lhci.mjs --list-targets
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -20,6 +24,9 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(SCRIPT_DIR, '..');
+const DEFAULT_CONFIG_PATH = path.join(ROOT_DIR, '.lighthouserc.json');
+const READY_TIMEOUT_MS = Number(process.env.LHCI_READY_TIMEOUT_MS || 60_000);
+const POLL_INTERVAL_MS = 300;
 
 export const TARGETS = Object.freeze({
   site: Object.freeze({
@@ -72,21 +79,37 @@ export const TARGETS = Object.freeze({
   }),
 });
 
+const TARGET_NAMES = Object.keys(TARGETS);
+
+/**
+ * Faz o parse de argumentos CLI (`--target=...`, `--config=...`, `--list-targets`).
+ * @param {string[]} argv
+ */
 export function parseArgs(argv) {
-  let configPath = path.join(ROOT_DIR, '.lighthouserc.json');
+  let configPath = DEFAULT_CONFIG_PATH;
   /** @type {string[]} */
   const requestedTargets = [];
+  let listTargets = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--') continue;
 
+    if (arg === '--list-targets') {
+      listTargets = true;
+      continue;
+    }
     if (arg.startsWith('--config=')) {
       configPath = path.resolve(ROOT_DIR, arg.slice('--config='.length));
       continue;
     }
-    if (arg === '--config' && argv[i + 1]) {
-      configPath = path.resolve(ROOT_DIR, argv[++i]);
+    if (arg === '--config') {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error('Flag --config exige um caminho de arquivo.');
+      }
+      i += 1;
+      configPath = path.resolve(ROOT_DIR, next);
       continue;
     }
     if (arg.startsWith('--target=')) {
@@ -97,27 +120,34 @@ export function parseArgs(argv) {
       }
       continue;
     }
-    if (arg === '--target' && argv[i + 1]) {
-      for (const part of argv[++i].split(',')) {
+    if (arg === '--target') {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error('Flag --target exige um valor (ex.: --target=site).');
+      }
+      i += 1;
+      for (const part of next.split(',')) {
         const trimmed = part.trim();
         if (trimmed) requestedTargets.push(trimmed);
       }
       continue;
     }
-    throw new Error(`Argumento não suportado em run_lhci.mjs: ${arg}`);
+    throw new Error(
+      `Argumento não suportado em run_lhci.mjs: ${arg}. Use --target=<alvo>, --config=<arquivo> ou --list-targets.`,
+    );
   }
 
-  const targetNames = requestedTargets.length > 0 ? requestedTargets : Object.keys(TARGETS);
+  const targetNames = requestedTargets.length > 0 ? requestedTargets : TARGET_NAMES;
   const uniqueTargets = [...new Set(targetNames)];
   for (const name of uniqueTargets) {
-    if (!Object.prototype.hasOwnProperty.call(TARGETS, name)) {
+    if (!Object.hasOwn(TARGETS, name)) {
       throw new Error(
-        `Alvo inválido "${name}". Alvos suportados: ${Object.keys(TARGETS).join(', ')}`,
+        `Alvo LHCI inválido "${name}". Alvos suportados: ${TARGET_NAMES.join(', ')}.`,
       );
     }
   }
 
-  return { configPath, targetNames: uniqueTargets };
+  return { configPath, targets: uniqueTargets, targetNames: uniqueTargets, listTargets };
 }
 
 function resolveChromePath() {
@@ -145,10 +175,11 @@ function resolveLhciBin() {
   return localBin;
 }
 
-async function waitForHttpReady(url, child, timeoutMs = 60_000) {
+async function waitForHttpReady(url, child, timeoutMs = READY_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   let exitedCode = null;
   let exitedSignal = null;
+  let lastError = 'sem resposta';
 
   child.once('exit', (code, signal) => {
     exitedCode = code;
@@ -156,23 +187,29 @@ async function waitForHttpReady(url, child, timeoutMs = 60_000) {
   });
 
   while (Date.now() < deadline) {
-    if (exitedCode !== null || exitedSignal !== null) {
+    if (exitedCode !== null || exitedSignal !== null || child.exitCode !== null) {
       throw new Error(
-        `Servidor para ${url} encerrou prematuramente (code=${exitedCode}, signal=${exitedSignal})`,
+        `Servidor para ${url} encerrou prematuramente (code=${exitedCode ?? child.exitCode}, signal=${exitedSignal})`,
       );
     }
     try {
-      const response = await fetch(url, { redirect: 'follow' });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2000);
+      const response = await fetch(url, { redirect: 'follow', signal: controller.signal });
+      clearTimeout(timeout);
       if (response.status < 500) {
         return;
       }
-    } catch {
-      // Servidor ainda iniciando
+      lastError = `HTTP ${response.status}`;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
   }
 
-  throw new Error(`Timeout aguardando prontidão HTTP de ${url} (${timeoutMs}ms)`);
+  throw new Error(
+    `Timeout aguardando prontidão HTTP de ${url} (${timeoutMs}ms; último erro: ${lastError})`,
+  );
 }
 
 async function stopProcessGroup(child) {
@@ -191,7 +228,7 @@ async function stopProcessGroup(child) {
   }
 
   const closed = await new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), 2000);
+    const timer = setTimeout(() => resolve(false), 3000);
     child.once('exit', () => {
       clearTimeout(timer);
       resolve(true);
@@ -213,7 +250,9 @@ async function stopProcessGroup(child) {
 
 function ensureBuilt(target) {
   if (existsSync(target.buildMarker)) return;
-  console.log(`[check:lhci] Artefato ausente (${path.relative(ROOT_DIR, target.buildMarker)}); compilando ${target.name}...`);
+  console.log(
+    `[check:lhci] Artefato ausente (${path.relative(ROOT_DIR, target.buildMarker)}); compilando ${target.name}...`,
+  );
   const [cmd, args] = target.buildCmd;
   const res = spawnSync(cmd, args, {
     cwd: ROOT_DIR,
@@ -239,14 +278,20 @@ async function runTarget(target, baseConfig, lhciBin, chromePath) {
   const targetOutputDir = path.join(baseOutputDir, target.name);
   mkdirSync(targetOutputDir, { recursive: true });
 
+  const baseCollect = { ...(baseConfig?.ci?.collect ?? {}) };
+  delete baseCollect.startServerCommand;
+  delete baseCollect.startServerReadyPattern;
+
   const perTargetConfig = {
     ci: {
+      ...baseConfig.ci,
       collect: {
+        ...baseCollect,
         url: [target.url],
-        numberOfRuns: baseConfig?.ci?.collect?.numberOfRuns ?? 1,
+        numberOfRuns: baseCollect.numberOfRuns ?? 1,
         ...(chromePath ? { chromePath } : {}),
         settings: {
-          ...(baseConfig?.ci?.collect?.settings ?? {}),
+          ...(baseCollect.settings ?? {}),
         },
       },
       assert: baseConfig?.ci?.assert ?? {},
@@ -256,13 +301,13 @@ async function runTarget(target, baseConfig, lhciBin, chromePath) {
       },
     },
   };
-  writeFileSync(tmpConfigPath, JSON.stringify(perTargetConfig, null, 2), 'utf8');
+  writeFileSync(tmpConfigPath, `${JSON.stringify(perTargetConfig, null, 2)}\n`, 'utf8');
 
   const [serverBin, serverArgs] = target.serverCmd;
   console.log(`[check:lhci] Iniciando servidor hermético para ${target.name} (${target.url})...`);
   const serverProc = spawn(serverBin, serverArgs, {
     cwd: target.cwd,
-    env: { ...process.env, ...target.env },
+    env: { ...process.env, CI: 'true', ...target.env },
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -273,6 +318,13 @@ async function runTarget(target, baseConfig, lhciBin, chromePath) {
   };
   serverProc.stdout?.on('data', appendLog);
   serverProc.stderr?.on('data', appendLog);
+
+  const cleanupOnSignal = () => {
+    void stopProcessGroup(serverProc);
+    process.exit(130);
+  };
+  process.once('SIGINT', cleanupOnSignal);
+  process.once('SIGTERM', cleanupOnSignal);
 
   try {
     await waitForHttpReady(target.url, serverProc);
@@ -297,13 +349,23 @@ async function runTarget(target, baseConfig, lhciBin, chromePath) {
     }
     throw err;
   } finally {
+    process.off('SIGINT', cleanupOnSignal);
+    process.off('SIGTERM', cleanupOnSignal);
     await stopProcessGroup(serverProc);
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
 async function main() {
-  const { configPath, targetNames } = parseArgs(process.argv.slice(2));
+  const { configPath, targetNames, listTargets } = parseArgs(process.argv.slice(2));
+
+  if (listTargets) {
+    for (const name of TARGET_NAMES) {
+      console.log(name);
+    }
+    return;
+  }
+
   if (!existsSync(configPath)) {
     throw new Error(`Arquivo de configuração LHCI não encontrado: ${configPath}`);
   }
