@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { buildYoutubeSearchQuery, TargetMetadata } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
@@ -223,6 +223,12 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
 export class YoutubeMusicExplorer {
   readonly pipeline = inject(PipelineService);
   readonly searchQuery = signal<string>('');
+  readonly customSearchUrl = computed(() => {
+    const raw =
+      this.searchQuery().trim() ||
+      `${this.targetA().artist} ${this.targetA().title} vs ${this.targetB().artist} ${this.targetB().title}`;
+    return this.getDynamicYtMusicUrl(raw);
+  });
 
   targetA() {
     return this.pipeline.activeSession().targetA;
