@@ -181,10 +181,12 @@
           "method": "POST",
           "path": "/v1/custody/commit",
           "requires_auth": true,
+          "requires_signed_body": true,
+          "body_env": "CUSTODY_COMMIT_BODY_FILE",
           "headers": {
             "Idempotency-Key": "slo-custody-${VU}-${ITER}"
           },
-          "body": {
+          "body_schema_example": {
             "query_digest_hex": "0101010101010101010101010101010101010101010101010101010101010101",
             "answer_digest_hex": "0202020202020202020202020202020202020202020202020202020202020202",
             "evidence_ids": [
@@ -203,8 +205,8 @@
               ],
               "leaf_count": 1,
               "issued_at": 1735689600,
-              "key_id": "slo-probe-key-1",
-              "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+              "key_id": "default",
+              "signature_hex": "<ed25519-signature-hex-128>"
             },
             "tenant_id": "slo-probe"
           },

@@ -286,6 +286,54 @@ def test_seam_s4_rejects_unlabeled_formal_claim_without_certificate() -> None:
     )
 
 
+def test_seam_s2_rejects_empty_assumptions_or_unscoped_proof() -> None:
+    """Seam S2: `assumptions=()`, `property_id=""` ou `artifact_hash` zerado/inválido falha fechado."""
+    base = _valid_formal_certificate()
+    unscoped_cases = [
+        ("empty_assumptions", replace(base, assumptions=())),
+        ("blank_assumption_entry", replace(base, assumptions=("bounded_spectral_norm", "   "))),
+        ("empty_property_id", replace(base, property_id="")),
+        ("blank_property_id", replace(base, property_id="   ")),
+        ("zero_artifact_hash", replace(base, artifact_hash="0" * 64)),
+        ("malformed_artifact_hash", replace(base, artifact_hash="xyz-not-sha256")),
+        ("wrong_lean_module", replace(base, lean_module="UnexpectedModule")),
+    ]
+
+    for case_name, bad_cert in unscoped_cases:
+        assert (
+            validate_aaca_formal_certificate(bad_cert)
+            is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+        ), f"caso {case_name} deve retornar ERR_AACA_UNSCOPED_PROOF"
+
+        req = RobustModelPromotionRequest(
+            model_id=f"robust-model-{case_name}",
+            is_robust_model=True,
+            vanilla_gap_report=_valid_vanilla_gap_report(bad_cert),
+            formal_certificate=bad_cert,
+        )
+        verdict = evaluate_robust_model_promotion(req)
+        assert verdict.approved is False, case_name
+        assert verdict.status is AacaPromotionStatus.REJECTED_UNSCOPED_PROOF, case_name
+        assert verdict.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF, case_name
+
+        with pytest.raises(AacaFormalBridgeError) as exc_info:
+            evaluate_robust_model_promotion(req, raise_on_reject=True)
+        assert exc_info.value.verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+        assert exc_info.value.reason == AacaPromotionStatus.REJECTED_UNSCOPED_PROOF.value
+
+    # Também rejeita modelo não robusto com certificado formal sem escopo (Seam S2).
+    non_robust_req = RobustModelPromotionRequest(
+        model_id="vanilla-with-unscoped-cert",
+        is_robust_model=False,
+        vanilla_gap_report=None,
+        formal_certificate=replace(base, assumptions=()),
+    )
+    non_robust_verdict = evaluate_robust_model_promotion(non_robust_req)
+    assert non_robust_verdict.approved is False
+    assert non_robust_verdict.status is AacaPromotionStatus.REJECTED_UNSCOPED_PROOF
+    assert non_robust_verdict.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+
 def test_aaca_verdict_codes_match_lean_file_when_sibling_present() -> None:
     """Confirma sincronia entre `AACA_LEAN_VERDICT_CODES` e `AacaFormalVerification.lean`."""
     assert {int(code): code.name for code in AacaLeanVerdictCode} == AACA_LEAN_VERDICT_CODES
