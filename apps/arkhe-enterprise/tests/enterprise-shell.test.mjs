@@ -767,3 +767,48 @@ test('executeRepresentationFlow valida certificado, intermediários e chave PEM 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('RepresentationDeclaration conecta validação PEM pré-challenge via readValidatedPemFile e append deduplicado de intermediários', () => {
+  const source = readFileSync(join(root, 'components/enterprise-representation.tsx'), 'utf8');
+
+  assert.match(
+    source,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'enterprise-representation.tsx deve importar readValidatedPemFile de @intra/lib/client',
+  );
+  assert.match(
+    source,
+    /executeRepresentationFlow\s*\(\s*\{[\s\S]*?readPem:\s*readValidatedPemFile/,
+    'enterprise-representation.tsx deve delegar record() para executeRepresentationFlow com readPem: readValidatedPemFile',
+  );
+  assert.equal(
+    /\bawait\s+key\.text\s*\(\s*\)/.test(source),
+    false,
+    'enterprise-representation.tsx não pode manter leitura tardia inline await key.text()',
+  );
+  assert.equal(
+    source.includes('key.size > 16384'),
+    false,
+    'enterprise-representation.tsx não pode manter guarda tardia key.size > 16384 pós-challenge',
+  );
+  assert.equal(
+    /onSelect=\{\s*selected\s*=>\s*setIntermediateFiles\(\s*selected\s*\)\s*\}/.test(source),
+    false,
+    'enterprise-representation.tsx não pode sobrescrever intermediateFiles diretamente com setIntermediateFiles(selected)',
+  );
+  assert.match(
+    source,
+    /id="ent-cert-intermediates"[\s\S]*?multiple[\s\S]*?onSelect=\{\s*selected\s*=>\s*setIntermediateFiles\(\s*current\s*=>\s*mergeIntermediatePems\(\s*current,\s*selected\s*\)\s*\)\s*\}/,
+    'input de certificados intermediários deve acumular e deduplicar seleções via mergeIntermediatePems',
+  );
+  assert.match(
+    source,
+    /event\.target\.value\s*=\s*''/,
+    'AttachmentField deve limpar event.target.value para permitir reseleção',
+  );
+  assert.match(
+    source,
+    /role="alert"[\s\S]*?\{error\}/,
+    'RepresentationDeclaration deve exibir erros de pré-validação em alerta acessível role="alert"',
+  );
+});
