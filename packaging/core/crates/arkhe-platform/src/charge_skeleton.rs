@@ -259,7 +259,10 @@ impl ChargeCandidateAct {
             "schema": self.schema,
             "tenant_id": self.tenant_id,
         });
-        sha256_domain_hex(DOMAIN_CANDIDATE_ACT, canonical.to_string().as_bytes())
+        sha256_domain_hex(
+            DOMAIN_CANDIDATE_ACT,
+            canonical_json_string(&canonical).as_bytes(),
+        )
     }
 }
 
@@ -323,7 +326,7 @@ impl SingleUseChargeToken {
             "tenant_id": self.tenant_id,
         });
         let mut out = DOMAIN_SINGLE_USE.to_vec();
-        out.extend_from_slice(body.to_string().as_bytes());
+        out.extend_from_slice(canonical_json_string(&body).as_bytes());
         out
     }
 
@@ -578,7 +581,7 @@ impl ChargeReceiptV1H5 {
             "settlement": settlement,
             "single_use_nonce_hex": single_use_nonce_hex,
         });
-        sha256_domain_hex(DOMAIN_V1_LOG, payload.to_string().as_bytes())
+        sha256_domain_hex(DOMAIN_V1_LOG, canonical_json_string(&payload).as_bytes())
     }
 
     /// Deriva o digest da âncora `H5` (`V0 -> H5`, `H5 <-> FS`).
@@ -596,7 +599,7 @@ impl ChargeReceiptV1H5 {
             "single_use_nonce_hex": single_use_nonce_hex,
             "v1_log_digest": v1_log_digest,
         });
-        sha256_domain_hex(DOMAIN_H5_ANCHOR, payload.to_string().as_bytes())
+        sha256_domain_hex(DOMAIN_H5_ANCHOR, canonical_json_string(&payload).as_bytes())
     }
 
     /// Calcula o digest canônico do recibo (sem os campos derivados `receipt_digest_sha256` e `g0_decision`).
@@ -617,7 +620,10 @@ impl ChargeReceiptV1H5 {
             "tenant_id": self.tenant_id,
             "v1_log_digest": self.v1_log_digest,
         });
-        sha256_domain_hex(DOMAIN_RECEIPT_V1_H5, payload.to_string().as_bytes())
+        sha256_domain_hex(
+            DOMAIN_RECEIPT_V1_H5,
+            canonical_json_string(&payload).as_bytes(),
+        )
     }
 
     /// Verifica offline a integridade criptográfica e os invariantes `V1/H5 -> Ring 6 -> G0` do recibo.
@@ -810,6 +816,44 @@ pub trait ChargeSink: Send + Sync {
         token: &SingleUseChargeToken,
         now_unix: i64,
     ) -> Result<PspSettlementProof, ChargeError>;
+}
+
+pub(crate) fn canonical_json_string(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            out.push('{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).expect("chave JSON válida"));
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        other => {
+            out.push_str(&other.to_string());
+        }
+    }
 }
 
 pub(crate) fn sha256_domain_hex(domain: &[u8], payload: &[u8]) -> String {
