@@ -911,9 +911,39 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
   const intraBase = baseline.targets['apps/arkhe-intra'].metrics;
   assert.ok(intraBase.hardcoded <= 413, 'baseline arkhe-intra.hardcoded não pode subir acima de 413');
   assert.ok(intraBase.distinct_uncontracted_hex <= 133, 'baseline arkhe-intra.distinct_uncontracted_hex não pode subir acima de 133');
-  assert.ok(intraBase.micro_text <= 194, 'baseline arkhe-intra.micro_text não pode subir acima de 194');
-  assert.ok(intraBase.off_scale_spacing <= 246, 'baseline arkhe-intra.off_scale_spacing não pode subir acima de 246');
+  assert.ok(intraBase.micro_text < 194, 'baseline arkhe-intra.micro_text deve permanecer abaixo do teto anterior (194)');
+  assert.ok(intraBase.off_scale_spacing < 246, 'baseline arkhe-intra.off_scale_spacing deve permanecer abaixo do teto anterior (246)');
   assert.ok(intraBase.em_dashes <= 11, 'baseline arkhe-intra.em_dashes não pode subir acima de 11');
+
+  // Normalização completa de apps/arkhe-intra/public/offline/style.css: 0 micro-textos (< 13px) e 0 espaçamentos fora da grade 4px
+  const offlineCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/public/offline/style.css'), 'utf8');
+  const offlineMicroText = [
+    ...[...offlineCss.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi)]
+      .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+      .map((m) => m[0]),
+    ...[...offlineCss.matchAll(/\bfont\s*:[^;{}]*?\b(\d+(?:\.\d+)?)px/gi)]
+      .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+      .map((m) => m[0]),
+  ];
+  assert.deepEqual(
+    offlineMicroText,
+    [],
+    `apps/arkhe-intra/public/offline/style.css deve manter 0 micro-textos (< 13px), encontrado: ${offlineMicroText.join(', ')}`,
+  );
+  const offlineOffScaleSpacing = [];
+  for (const decl of offlineCss.matchAll(
+    /\b(?:padding|padding-(?:top|right|bottom|left)|gap|margin|margin-(?:top|right|bottom|left))\s*:\s*([^;{}]+)/gi,
+  )) {
+    const offValues = [...decl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)]
+      .map((m) => Number(m[1]))
+      .filter((px) => px > 0 && px % 4 !== 0);
+    if (offValues.length > 0) offlineOffScaleSpacing.push(decl[0].trim());
+  }
+  assert.deepEqual(
+    offlineOffScaleSpacing,
+    [],
+    `apps/arkhe-intra/public/offline/style.css deve manter 0 espaçamentos fora da grade 4px, encontrado: ${offlineOffScaleSpacing.join(', ')}`,
+  );
 
   const chladniBase = baseline.targets['apps/chladni-dashboard'].metrics;
   assert.equal(chladniBase.hardcoded, 0, 'baseline chladni-dashboard.hardcoded deve ser travado em 0');
@@ -1007,8 +1037,6 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
 
   // (2) Contrato de regressão em apps/arkhe-intra/public/offline/style.css (.clear-trust):
   //     garante font-size >= 13px e espaçamento estritamente em múltiplos de 4px
-  const offlineCssPath = join(repoRoot, 'apps/arkhe-intra/public/offline/style.css');
-  const offlineCss = readFileSync(offlineCssPath, 'utf8');
   const clearTrustMatch = offlineCss.match(/\.clear-trust\s*\{([^}]+)\}/);
   assert.ok(
     clearTrustMatch,
