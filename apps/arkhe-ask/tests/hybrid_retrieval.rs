@@ -733,7 +733,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     use arkhe_rag::retrieval::{
         CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
     };
-    use axum::{routing::post, Json, Router};
+    use axum::{http::HeaderMap, routing::post, Json, Router};
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -772,22 +772,31 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
 
     let app = Router::new().route(
         "/score",
-        post(move |Json(req): Json<CrossEncoderRequest>| {
-            let req_counter = Arc::clone(&req_counter);
-            async move {
-                req_counter.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let results = req
-                    .documents
-                    .into_iter()
-                    .map(|doc| {
-                        let score = if doc.id == "logs" { 0.99 } else { 0.10 };
-                        CrossEncoderScoredDoc { id: doc.id, score }
-                    })
-                    .collect();
-                Json(CrossEncoderResponse { results })
-            }
-        }),
+        post(
+            move |headers: HeaderMap, Json(req): Json<CrossEncoderRequest>| {
+                let req_counter = Arc::clone(&req_counter);
+                async move {
+                    assert_eq!(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer test-ce-token"),
+                        "cabeçalho Bearer esperado na requisição do cross-encoder"
+                    );
+                    req_counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let results = req
+                        .documents
+                        .into_iter()
+                        .map(|doc| {
+                            let score = if doc.id == "logs" { 0.99 } else { 0.10 };
+                            CrossEncoderScoredDoc { id: doc.id, score }
+                        })
+                        .collect();
+                    Json(CrossEncoderResponse { results })
+                }
+            },
+        ),
     );
 
     let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -805,7 +814,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
         ReqwestCrossEncoderTransport::new_with_policy(
             endpoint.clone(),
             Duration::from_secs(5),
-            None,
+            Some("test-ce-token".into()),
             true,
         )
         .unwrap(),
@@ -818,6 +827,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     let snapshot = corpus();
     let retriever =
         Arc::new(store(Ok(vec![snapshot[0].clone(), snapshot[1].clone()])).with_reranker(reranker));
+    let root = retriever.snapshot_root("a").unwrap();
 
     // Fase 1: 5 chamadas sequenciais devem reutilizar a mesma conexão TCP keep-alive do pool.
     for _ in 0..5 {
@@ -826,6 +836,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
             .await
             .unwrap();
         assert_eq!(batch.chunks[0].id, "logs");
+        assert!(batch.evidence[0].verify("a", &root));
     }
     assert_eq!(http_requests.load(Ordering::SeqCst), 5);
     assert_eq!(
@@ -858,6 +869,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
 
     for batch in [r1, r2, r3, r4] {
         assert_eq!(batch.chunks[0].id, "logs");
+        assert!(batch.evidence[0].verify("a", &root));
     }
     assert!(
         sibling_ticks.load(Ordering::SeqCst) >= 3,

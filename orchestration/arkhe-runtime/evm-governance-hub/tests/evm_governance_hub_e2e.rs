@@ -10,10 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arkhe_evm_governance_hub::{
-    anchor_post_mmr_root_discriminator, EvmGovernanceHubClient, EvmHubAddresses, SolanaMmrRelayer,
-    ARKHE_VERIFY_PROGRAM_ID,
+    anchor_post_mmr_root_discriminator, EvmGovernanceHubClient, EvmHubAddresses, EvmHubError,
+    MmrCheckpoint, SolanaMmrRelayer, ARKHE_VERIFY_PROGRAM_ID, MAX_RPC_RESPONSE_BYTES,
 };
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Json, Router,
+};
 use serde_json::{json, Value};
 
 /// Conta 0 (admin/deployer) e Conta 1 (governança) padrão determinísticas do Anvil.
@@ -168,7 +174,10 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
         .send_transaction_and_wait(
             ANVIL_ACCOUNT_0,
             Some(&aegis_addr),
-            &format!("0x{SEL_SET_GOVERNANCE}{}", encode_abi_address(ANVIL_ACCOUNT_1)),
+            &format!(
+                "0x{SEL_SET_GOVERNANCE}{}",
+                encode_abi_address(ANVIL_ACCOUNT_1)
+            ),
         )
         .await
         .expect("setGovernance deve suceder");
@@ -224,7 +233,10 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
         .await
         .unwrap();
     let after_pin = hub_client.verify_skill(skill_id, skill_hash).await.unwrap();
-    assert!(after_pin.valid, "skill fixado pela governança deve ser válido");
+    assert!(
+        after_pin.valid,
+        "skill fixado pela governança deve ser válido"
+    );
 
     hub_client
         .revoke_skill(ANVIL_ACCOUNT_1, skill_id)
@@ -299,4 +311,123 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
     assert_eq!(&instr_bytes[40..48], &2u64.to_le_bytes());
 
     solana_server.abort();
+}
+
+fn dummy_addresses() -> EvmHubAddresses {
+    EvmHubAddresses {
+        action_gate: ANVIL_ACCOUNT_0.to_string(),
+        safety_plane: ANVIL_ACCOUNT_0.to_string(),
+        aegis_policy_registry: ANVIL_ACCOUNT_0.to_string(),
+        model_registry: ANVIL_ACCOUNT_0.to_string(),
+        wavs_sgx_tee_verifier: ANVIL_ACCOUNT_0.to_string(),
+        receipt_anchor: ANVIL_ACCOUNT_0.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn rejects_http_3xx_redirect_and_invalid_urls() {
+    // URLs inválidas, com credenciais embutidas ou link-local/metadata devem falhar fechado.
+    for bad_url in [
+        "http://user:pass@127.0.0.1:8545",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "file:///etc/passwd",
+    ] {
+        assert!(
+            matches!(
+                EvmGovernanceHubClient::try_new(bad_url, dummy_addresses()),
+                Err(EvmHubError::InvalidUrl(_))
+            ),
+            "EvmGovernanceHubClient::try_new deve rejeitar {bad_url}"
+        );
+        assert!(
+            matches!(
+                SolanaMmrRelayer::try_new(bad_url, "ArkheRelayerAuthority1111111111111111"),
+                Err(EvmHubError::InvalidUrl(_))
+            ),
+            "SolanaMmrRelayer::try_new deve rejeitar {bad_url}"
+        );
+    }
+
+    // Servidor local que tenta redirecionar (302) para o endpoint de metadata link-local.
+    let redirect_app = Router::new().route(
+        "/",
+        post(|| async {
+            (
+                StatusCode::FOUND,
+                [(header::LOCATION, "http://169.254.169.254/latest/meta-data/")],
+                "",
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_url = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, redirect_app).await;
+    });
+
+    let client = EvmGovernanceHubClient::try_new(&redirect_url, dummy_addresses()).unwrap();
+    let evm_err = client
+        .chain_id()
+        .await
+        .expect_err("cliente EVM deve bloquear redirecionamento HTTP 3xx");
+    assert!(
+        matches!(evm_err, EvmHubError::InvalidResponse(ref msg) if msg.contains("302")),
+        "erro inesperado ao bloquear redirect EVM: {evm_err:?}"
+    );
+
+    let mut relayer =
+        SolanaMmrRelayer::try_new(&redirect_url, "ArkheRelayerAuthority1111111111111111").unwrap();
+    let checkpoint = MmrCheckpoint {
+        root: [0xABu8; 32],
+        leaf_count: 1,
+        evm_chain_id: 31337,
+        evm_block_number: 1,
+    };
+    let solana_err = relayer
+        .relay_checkpoint(&checkpoint)
+        .await
+        .expect_err("relayer Solana deve bloquear redirecionamento HTTP 3xx");
+    assert!(
+        matches!(solana_err, EvmHubError::InvalidResponse(ref msg) if msg.contains("302")),
+        "erro inesperado ao bloquear redirect Solana: {solana_err:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejects_rpc_response_exceeding_4_mib() {
+    let oversized_app = Router::new().route(
+        "/",
+        post(|| async {
+            let body = "a".repeat(MAX_RPC_RESPONSE_BYTES + 1024);
+            (StatusCode::OK, body)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, oversized_app).await;
+    });
+
+    let client = EvmGovernanceHubClient::try_new(&url, dummy_addresses()).unwrap();
+    let err = client
+        .chain_id()
+        .await
+        .expect_err("resposta JSON-RPC acima de 4 MiB deve ser rejeitada");
+    assert!(
+        matches!(
+            err,
+            EvmHubError::ResponseTooLarge {
+                max_bytes: MAX_RPC_RESPONSE_BYTES
+            }
+        ),
+        "erro inesperado para resposta >4 MiB: {err:?}"
+    );
+
+    server.abort();
 }

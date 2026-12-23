@@ -118,14 +118,9 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   const scripts = pkg?.scripts ?? {};
 
   assert.equal(
-    typeof scripts['test:seo'],
-    'string',
-    'package.json deve declarar script test:seo',
-  );
-  assert.match(
     scripts['test:seo'],
-    /tests\/seo-metadata\.test\.mjs/,
-    'package.json scripts["test:seo"] deve executar tests/seo-metadata.test.mjs',
+    'node --test tests/seo-metadata.test.mjs',
+    'package.json deve declarar scripts["test:seo"] = "node --test tests/seo-metadata.test.mjs"',
   );
 
   assert.equal(
@@ -142,7 +137,7 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   const makefilePath = path.join(ROOT_DIR, 'Makefile');
   assert.ok(existsSync(makefilePath), 'Makefile ausente na raiz');
   const makefile = readFileSync(makefilePath, 'utf8');
-  const validateBlockMatch = makefile.match(/^validate:[^\n]*\n((?:\t[^\n]*\n?)*)/m);
+  const validateBlockMatch = makefile.match(/^validate:[^\r\n]*\r?\n((?:\t[^\r\n]*(?:\r?\n|$))*)/m);
   assert.ok(validateBlockMatch, 'Makefile deve declarar alvo validate');
   assert.match(
     validateBlockMatch[1],

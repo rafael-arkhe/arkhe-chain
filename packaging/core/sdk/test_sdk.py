@@ -10,6 +10,7 @@ from arkhe_sdk import (
     create_portal_session,
     get_billing_account,
     list_billing_plans,
+    verify_http,
     verify_mcp,
 )
 
@@ -46,6 +47,7 @@ def test_mcp_admission():
 
 def test_billing_sdk_helpers():
     seen = []
+    redirect_target_hits = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -57,6 +59,28 @@ def test_billing_sdk_helpers():
                 payload = {"schema": "arkhe-billing-plans/v1", "plans": [{"tier": "pro"}]}
             elif self.path == "/v1/billing/account":
                 payload = {"tenant_id": "acme", "plan_tier": "pro", "status": "active"}
+            elif self.path == "/redirect/v1/billing/account":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/leaked")
+                self.end_headers()
+                return
+            elif self.path == "/leaked":
+                redirect_target_hits.append(self.headers.get("Authorization"))
+                body = b'{"leaked": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            elif self.path == "/oversized/v1/billing/plans":
+                oversized = b'{"plans":"' + (b"x" * (2_097_152 + 64)) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized)))
+                self.end_headers()
+                self.wfile.write(oversized)
+                return
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -73,6 +97,14 @@ def test_billing_sdk_helpers():
             raw = self.rfile.read(length).decode()
             req_body = json.loads(raw)
             seen.append(("POST", self.path, self.headers.get("Authorization"), req_body))
+            if self.path == "/oversized-err/v1/verify":
+                oversized_err = b'{"error":"' + (b"e" * (2_097_152 + 64)) + b'"}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized_err)))
+                self.end_headers()
+                self.wfile.write(oversized_err)
+                return
             if self.path == "/v1/billing/checkout-sessions":
                 payload = {
                     "session_id": "cs_1",
@@ -124,6 +156,42 @@ def test_billing_sdk_helpers():
         assert seen[2][2] == "Bearer tok_123"
         assert seen[2][3]["currency"] == "USD"
         assert seen[3][2] == "Bearer tok_123"
+
+        # Guardrail fail-closed: HTTP 302 nunca segue redirect nem vaza Authorization: Bearer.
+        try:
+            get_billing_account(f"{base_url}/redirect", "tok_secret_302")
+            raise AssertionError("HTTP 302 deveria ter sido bloqueado em modo fail-closed")
+        except ValueError as exc:
+            assert "302" in str(exc) or "FAIL_CLOSED" in str(exc)
+        assert redirect_target_hits == []
+
+        # Guardrail fail-closed: corpo 200 > 2 MiB falha fechado.
+        try:
+            list_billing_plans(f"{base_url}/oversized")
+            raise AssertionError("Payload acima de 2 MiB deveria falhar fechado")
+        except ValueError as exc:
+            assert "FAIL_CLOSED" in str(exc)
+
+        # Guardrail fail-closed: corpo de erro HTTP > 2 MiB em verify_http falha fechado.
+        try:
+            verify_http(f"{base_url}/oversized-err", {}, {}, "gate0-lab")
+            raise AssertionError("Payload de erro acima de 2 MiB deveria falhar fechado")
+        except ValueError as exc:
+            assert "FAIL_CLOSED" in str(exc)
+
+        # Guardrail fail-closed: rejeita esquemas fora de http/https, IMDS e HTTP não-loopback.
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://169.254.169.254",
+            "https://169.254.169.254",
+            "http://example.com",
+            "https://user:pass@example.com",
+        ):
+            try:
+                list_billing_plans(bad_url)
+                raise AssertionError(f"URL insegura deveria ter sido rejeitada: {bad_url}")
+            except ValueError as exc:
+                assert "FAIL_CLOSED" in str(exc)
     finally:
         server.shutdown()
 

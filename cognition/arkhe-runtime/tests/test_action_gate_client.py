@@ -319,3 +319,126 @@ def test_encode_execute_action_with_bitllm_receipt_calldata_matches_g4_abi() -> 
     assert "0x" + body[32:64].hex() == model_id
     assert int.from_bytes(body[64:96], "big") == 1
     assert "0x" + body[6 * 32 : 7 * 32].hex() == SCHEME_ECDSA_SECP256K1_HEX
+
+
+def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversized_body() -> None:
+    """Regressão fail-closed: bloqueia file://, IMDS, 302 e corpo > 2 MiB em `_json_rpc` e `WormGraphClient`."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import pytest
+    from arkhe_runtime.action_gate_client import _json_rpc
+    from arkhe_runtime.http_egress import DEFAULT_MAX_RESPONSE_BYTES, HttpEgressError
+    from arkhe_runtime.wormgraph_client import HttpWormGraphClient
+
+    # 1. URLs inválidas/SSRF rejeitadas antes de abrir conexão.
+    unsafe_urls = (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://example.com/rpc",
+        "https://user:secret@example.com/rpc",
+    )
+    for bad_url in unsafe_urls:
+        with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+            _json_rpc(bad_url, "eth_blockNumber", [])
+
+        wg = HttpWormGraphClient(base_url=bad_url, timeout_secs=2.0)
+        assert wg.query_anchored_receipts(goal="g1") == []
+        assert wg.last_error is not None and "FAIL_CLOSED" in wg.last_error
+
+    # 2. Servidor local simulando HTTP 302 e corpo > 2 MiB.
+    redirect_hits: list[str] = []
+
+    class _EgressHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{self.server.server_port}/should-not-follow",  # type: ignore[attr-defined]
+                )
+                self.end_headers()
+                return
+            if self.path == "/should-not-follow":
+                redirect_hits.append("POST")
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x1"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/oversized":
+                oversized = (
+                    b'{"jsonrpc":"2.0","id":1,"result":"'
+                    + (b"a" * (DEFAULT_MAX_RESPONSE_BYTES + 64))
+                    + b'"}'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized)))
+                self.end_headers()
+                self.wfile.write(oversized)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/redirect/"):
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{self.server.server_port}/should-not-follow",  # type: ignore[attr-defined]
+                )
+                self.end_headers()
+                return
+            if self.path == "/should-not-follow":
+                redirect_hits.append("GET")
+                body = b'{"receipts":[]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/oversized/"):
+                oversized = b'{"receipts":"' + (b"b" * (DEFAULT_MAX_RESPONSE_BYTES + 64)) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized)))
+                self.end_headers()
+                self.wfile.write(oversized)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), _EgressHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+
+        with pytest.raises(HttpEgressError, match="302"):
+            _json_rpc(f"{base_url}/redirect", "eth_blockNumber", [])
+        with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+            _json_rpc(f"{base_url}/oversized", "eth_blockNumber", [])
+
+        wg_redirect = HttpWormGraphClient(base_url=f"{base_url}/redirect", timeout_secs=2.0)
+        assert wg_redirect.query_anchored_receipts(goal="g1") == []
+        assert wg_redirect.last_error is not None and "302" in wg_redirect.last_error
+
+        wg_oversized = HttpWormGraphClient(base_url=f"{base_url}/oversized", timeout_secs=2.0)
+        assert wg_oversized.query_human_decisions() == []
+        assert wg_oversized.last_error is not None and "FAIL_CLOSED" in wg_oversized.last_error
+
+        assert redirect_hits == []
+    finally:
+        server.shutdown()

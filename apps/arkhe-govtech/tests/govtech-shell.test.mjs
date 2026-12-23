@@ -46,9 +46,10 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.match(nextConfig, /connect-src 'none'/);
   assert.doesNotMatch(nextConfig, /script-src[^;'"`]*'unsafe-inline'/);
   assert.match(nextConfig, /Reporting-Endpoints/);
-  assert.match(nextConfig, /Content-Security-Policy-Report-Only/);
+  assert.doesNotMatch(nextConfig, /key:\s*['"]Content-Security-Policy-Report-Only['"]/);
+  assert.match(middleware, /Content-Security-Policy-Report-Only/);
   assert.match(
-    nextConfig,
+    middleware,
     /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler; report-to csp-endpoint/,
   );
   assert.match(middleware, /script-src-attr 'none'/);
@@ -725,7 +726,7 @@ test('test_govtech_evidence_filters_csv_sanitization_and_copy_code_consumer', ()
   );
 });
 
-test('GovNewCase and GovReview disable file inputs and cancel button while busy', () => {
+test('test_govtech_forms_disable_file_inputs_and_cancel_buttons_while_busy', () => {
   const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
   const newCaseStart = formsSrc.indexOf('export function GovNewCase');
   const policyStart = formsSrc.indexOf('export function GovPolicy');
@@ -739,25 +740,28 @@ test('GovNewCase and GovReview disable file inputs and cancel button while busy'
   const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
   const govReviewSrc = formsSrc.slice(reviewStart);
 
+  // GovNewCase: botão "Cancelar e voltar", input de arquivo fonte e botão "Cancelar" devem aplicar disabled={busy}
   assert.match(
     govNewCaseSrc,
-    /<button[^>]*className="gov-link gov-back"[^>]*disabled=\{busy\}[^>]*onClick=\{cancel\}>[\s\S]*?Cancelar e voltar<\/button>/,
+    /<button[^>]*className="gov-link gov-back"[^>]*disabled=\{busy\}[^>]*onClick=\{cancel\}[^>]*>[\s\S]*?Cancelar e voltar<\/button>/,
     'GovNewCase deve desabilitar o botão "Cancelar e voltar" com disabled={busy}',
   );
   assert.match(
     govNewCaseSrc,
-    /<input[^>]*type="file"[^>]*aria-label="Documento-fonte"[^>]*disabled=\{busy\}[^>]*onChange=\{onSourceFileChange\}\s*\/>/,
-    'GovNewCase deve desabilitar o <input type="file"> de Documento-fonte com disabled={busy}',
+    /<input[^>]*type="file"[^>]*aria-label="Documento-fonte"[^>]*disabled=\{busy\}[^>]*onChange=\{onSourceFileChange\}[^>]*\/>/,
+    'GovNewCase deve desabilitar o input de arquivo Documento-fonte com disabled={busy}',
   );
   assert.match(
     govNewCaseSrc,
-    /<button[^>]*type="button"[^>]*className="gov-secondary"[^>]*disabled=\{busy\}[^>]*onClick=\{cancel\}>Cancelar<\/button>/,
-    'GovNewCase deve desabilitar o botão secundário "Cancelar" com disabled={busy}',
+    /<button[^>]*type="button"[^>]*className="gov-secondary"[^>]*disabled=\{busy\}[^>]*onClick=\{cancel\}[^>]*>Cancelar<\/button>/,
+    'GovNewCase deve desabilitar o botão "Cancelar" de ações do formulário com disabled={busy}',
   );
+
+  // GovReview: input de chave privada .pem deve aplicar disabled={busy}
   assert.match(
     govReviewSrc,
-    /<input[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{busy\}[^>]*onChange=\{onKeyFileChange\}\s*\/>/,
-    'GovReview deve desabilitar o <input type="file" accept=".pem"> com disabled={busy}',
+    /<input[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{busy\}[^>]*onChange=\{onKeyFileChange\}[^>]*\/>/,
+    'GovReview deve desabilitar o input de chave privada .pem com disabled={busy}',
   );
 });
 

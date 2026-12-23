@@ -95,13 +95,17 @@ impl ReqwestCrossEncoderTransport {
         bearer_token: Option<String>,
         allow_loopback: bool,
     ) -> Result<Self, String> {
+        if timeout.is_zero() {
+            return Err("timeout do cross-encoder HTTP deve ser maior que zero".into());
+        }
         let endpoint = endpoint.into().trim().to_string();
-        crate::validate_outbound_url(&endpoint, allow_loopback)
+        let validated = crate::validate_outbound_url(&endpoint, allow_loopback)
             .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        let _ = cross_encoder_runtime()?;
         let client = crate::build_egress_client(timeout, allow_loopback, None)
             .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
         Ok(Self {
-            endpoint,
+            endpoint: validated.to_string(),
             timeout,
             bearer_token,
             allow_loopback,
@@ -385,10 +389,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             if chunk.tenant_id.trim().is_empty() || chunk.text.len() > 1_048_576 {
                 return Err("invalid tenant or chunk exceeds 1 MiB".into());
             }
-            tenants.entry(chunk.tenant_id).or_default().push(Document {
-                id: chunk.id,
-                text: chunk.text,
-            });
+            tenants
+                .entry(chunk.tenant_id)
+                .or_default()
+                .push(Document::new(chunk.id, chunk.text));
         }
         let mut snapshots = BTreeMap::new();
         for (tenant, documents) in tenants {

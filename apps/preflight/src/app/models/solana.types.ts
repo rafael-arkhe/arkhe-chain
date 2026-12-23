@@ -62,7 +62,7 @@ export type WalletProviderType = 'injected' | 'ephemeral' | 'simulated';
 export interface SolanaWalletState {
   connected: boolean;
   connecting: boolean;
-  airdropping?: boolean;
+  airdropping: boolean;
   publicKey: string | null;
   balanceLamports: number;
   balanceSol: number;

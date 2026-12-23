@@ -21,6 +21,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
+use tracing::Instrument;
 
 /// Outcome of querying an external provider's idempotency API for an uncertain operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,13 +197,18 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
             let attempt_counts = Arc::clone(&self.attempt_counts);
             let max_attempts = self.max_attempts;
             let sem = Arc::clone(&semaphore);
-            join_set.spawn(async move {
-                let _permit = sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| "reconciler semaphore closed".to_owned())?;
-                reconcile_job_task(store, provider, attempt_counts, max_attempts, job, now).await
-            });
+            let parent_span = tracing::Span::current();
+            join_set.spawn(
+                async move {
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "reconciler semaphore closed".to_owned())?;
+                    reconcile_job_task(store, provider, attempt_counts, max_attempts, job, now)
+                        .await
+                }
+                .instrument(parent_span),
+            );
         }
 
         // Drain completed tasks sequentially so `arkhe-state` `JournalStore::append`

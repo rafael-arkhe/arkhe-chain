@@ -61,7 +61,7 @@ pub const MIN_BASELINE_SEEDS: usize = 20;
 use arkhe_metacognition::{
     AttentionProcessObservation, AttentionSchemaSelfModel, BroadcastEvent,
     BroadcastToMetacognition, CompetingSignal, ControlTransition, FalsificationCriteria,
-    MetacognitiveGate, NoiseThresholdBaselineReport,
+    MetacognitiveGate, NoiseThresholdBaselineReport, TauEpistemicStatus,
 };
 
 #[cfg(feature = "cognition-full")]
@@ -385,6 +385,38 @@ pub fn record_acal_lesion(module: &'static str, applied: bool) {
 /// Em `HoldOod`, a recuperação autônoma para `Nominal` exige `distance <= threshold * hysteresis_ratio`.
 /// Em `Nominal`, valores em `(threshold * hysteresis_ratio, threshold]` entram em `DriftWarning`.
 pub const DEFAULT_OOD_HYSTERESIS_RATIO: f64 = 0.85;
+
+/// Limiar padrão de distância distribucional OOD acima do qual [`AcalMonitorService::observe_proposal`]
+/// rebaixa automaticamente o regime para [`RegimeShiftState::HoldOod`] e `tau_status = "HOLD"`.
+pub const DEFAULT_OOD_THRESHOLD: f64 = 0.50;
+
+/// Calcula a distância distribucional OOD de uma proposta cognitiva em modo fail-closed.
+///
+/// Retorna `f64::NAN` se qualquer entrada (`prediction_error`, `saturation`, `calibration_error`
+/// ou `metacognitive_noise`) for não finita ou negativa, forçando transição imediata para
+/// [`RegimeShiftState::HoldOod`] em [`AcalMonitorService::evaluate_ood_regime`].
+#[must_use]
+pub fn compute_proposal_ood_distance(
+    proposal: &CognitiveProposal,
+    calibration_error: f64,
+    metacognitive_noise: f64,
+) -> f64 {
+    if !proposal.prediction_error.is_finite()
+        || proposal.prediction_error < 0.0
+        || !proposal.saturation.is_finite()
+        || proposal.saturation < 0.0
+        || !calibration_error.is_finite()
+        || calibration_error < 0.0
+        || !metacognitive_noise.is_finite()
+        || metacognitive_noise < 0.0
+    {
+        return f64::NAN;
+    }
+    proposal
+        .prediction_error
+        .max(calibration_error)
+        .max(metacognitive_noise)
+}
 
 /// Estado estruturado do regime distribucional monitorado pelo `AcalMonitorService`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1410,6 +1442,7 @@ pub(crate) struct AcalMonitorState {
     pub(crate) last_route_observation: Option<AcalRouteObservation>,
     pub(crate) regime_shift: Option<RegimeShiftTelemetry>,
     pub(crate) ood_hysteresis_ratio: f64,
+    pub(crate) ood_threshold: f64,
     pub(crate) trusted_signers: HashMap<String, Vec<u8>>,
     pub(crate) last_nonce_by_signer: HashMap<String, u64>,
     #[cfg(not(feature = "cognition-full"))]
@@ -1437,6 +1470,7 @@ impl Default for AcalMonitorState {
             last_route_observation: None,
             regime_shift: None,
             ood_hysteresis_ratio: DEFAULT_OOD_HYSTERESIS_RATIO,
+            ood_threshold: DEFAULT_OOD_THRESHOLD,
             trusted_signers: HashMap::new(),
             last_nonce_by_signer: HashMap::new(),
             #[cfg(not(feature = "cognition-full"))]
@@ -1608,6 +1642,22 @@ impl AcalMonitorService {
         {
             let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             guard.ood_hysteresis_ratio = sanitized;
+        }
+        self
+    }
+
+    /// Configura o limiar de distância OOD (`> 0.0` e finito) aplicado automaticamente
+    /// em [`Self::observe_proposal`]. Valores inválidos caem em fail-closed para
+    /// [`DEFAULT_OOD_THRESHOLD`].
+    pub fn with_ood_threshold(self, threshold: f64) -> Self {
+        let sanitized = if threshold.is_finite() && threshold > 0.0 {
+            threshold
+        } else {
+            DEFAULT_OOD_THRESHOLD
+        };
+        {
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            guard.ood_threshold = sanitized;
         }
         self
     }
@@ -1989,6 +2039,13 @@ impl AcalMonitorService {
     /// Observa uma proposta cognitiva (e sua telemetria IPC `acal-ipc/v2`, se presente),
     /// preservando `step_index`, `previous_focus` e o histórico do `MetacognitiveGate`
     /// entre chamadas consecutivas em modo estritamente observacional.
+    ///
+    /// # Contrato OOD Fail-Closed
+    /// Toda observação de proposta avalia a distância distribucional OOD via
+    /// [`Self::evaluate_ood_regime`] usando [`compute_proposal_ood_distance`] frente ao
+    /// limiar configurado (`ood_threshold`), exporta `arkhe_acal_ood_distance` (e
+    /// `arkhe_acal_ood_hold_total` nas transições para `HoldOod`) e rebaixa `tau_status`
+    /// e `tau_label` para `"HOLD"` sempre que o regime estiver em [`RegimeShiftState::HoldOod`].
     #[cfg(feature = "cognition-full")]
     pub fn observe_proposal(
         &self,
@@ -2001,7 +2058,14 @@ impl AcalMonitorService {
             acal.validate_structure()?;
         }
 
-        let (acal_report, monitoring, step_index, metric_snapshot) = {
+        let (
+            acal_report,
+            mut monitoring,
+            step_index,
+            mut metric_snapshot,
+            ood_distance,
+            ood_threshold,
+        ) = {
             let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             let acal_report = match proposal.acal_telemetry.as_ref() {
                 Some(acal) => {
@@ -2032,11 +2096,16 @@ impl AcalMonitorService {
             guard.previous_focus = Some(next_focus);
             guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
             guard.last_derived_noise_level = Some(monitoring.derived_noise_level);
-            guard.last_tau_label = Some(monitoring.tau_label.clone());
+            let already_in_hold_ood = guard
+                .regime_shift
+                .as_ref()
+                .is_some_and(|shift| shift.state == RegimeShiftState::HoldOod);
+            if !already_in_hold_ood {
+                guard.last_tau_label = Some(monitoring.tau_label.clone());
+            }
             if let Some(ref report) = acal_report {
                 guard.last_report = Some(report.clone());
             }
-            self.publish_snapshot(&guard);
 
             let ast = guard.gate.attention_schema_status();
             let gwt = guard.gate.attended_status();
@@ -2054,6 +2123,9 @@ impl AcalMonitorService {
             let metacognitive_noise = acal_report
                 .as_ref()
                 .map_or(monitoring.derived_noise_level, |r| r.effective_noise);
+            let ood_distance =
+                compute_proposal_ood_distance(proposal, calibration_error, metacognitive_noise);
+            let ood_threshold = guard.ood_threshold;
             let tau_label = acal_report
                 .as_ref()
                 .map_or(monitoring.tau_label.as_str(), |r| r.tau_status.as_str());
@@ -2066,33 +2138,63 @@ impl AcalMonitorService {
                 metacognition_active: gwt.metacognition_active,
                 tau_status: Some(AcalTauDecisionStatus::from_label(tau_label)),
             };
-            (acal_report, monitoring, next_step_index, metric_snapshot)
+            (
+                acal_report,
+                monitoring,
+                next_step_index,
+                metric_snapshot,
+                ood_distance,
+                ood_threshold,
+            )
         };
+
+        let regime_shift = self.evaluate_ood_regime(ood_distance, ood_threshold);
+        if regime_shift.state == RegimeShiftState::HoldOod {
+            monitoring.tau_status = TauEpistemicStatus::Hold;
+            monitoring.tau_label = "HOLD".to_string();
+            metric_snapshot.tau_status = Some(AcalTauDecisionStatus::Hold);
+        }
 
         self.emit_evaluation_telemetry(step_index, &metric_snapshot, acal_report.is_some());
         Ok((acal_report, monitoring))
     }
 
-    /// Versão minimalista (sem `cognition-full`) para observação fail-closed de propostas.
+    /// Versão minimalista (sem `cognition-full`) para observação fail-closed de propostas,
+    /// preservando o contrato de avaliação OOD via [`Self::evaluate_ood_regime`].
     #[cfg(not(feature = "cognition-full"))]
     pub fn observe_proposal_minimal(
         &self,
         proposal: &CognitiveProposal,
     ) -> Result<Option<AcalBridgeIngestReport>, AcalSchemaError> {
         if let Some(acal) = proposal.acal_telemetry.as_ref() {
-            return self.ingest_acal_telemetry(acal).map(Some);
+            let report = self.ingest_acal_telemetry(acal)?;
+            let calibration_error = f64::from(
+                report
+                    .actual_focus_share_bps
+                    .abs_diff(report.reported_focus_share_bps),
+            ) / 10_000.0;
+            let ood_distance =
+                compute_proposal_ood_distance(proposal, calibration_error, report.effective_noise);
+            let ood_threshold = self
+                .state
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .ood_threshold;
+            let _ = self.evaluate_ood_regime(ood_distance, ood_threshold);
+            return Ok(Some(report));
         }
-        let (step_index, metric_snapshot) = {
+        let (step_index, mut metric_snapshot, ood_distance, ood_threshold) = {
             let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             guard.step_index = guard.step_index.saturating_add(1);
             guard.previous_focus = Some(Digest32(proposal.proposal_digest.0));
             guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
-            self.publish_snapshot(&guard);
             let calibration_error = if proposal.prediction_error.is_finite() {
                 proposal.prediction_error.clamp(0.0, 1.0)
             } else {
                 1.0
             };
+            let ood_distance = compute_proposal_ood_distance(proposal, calibration_error, 0.0);
+            let ood_threshold = guard.ood_threshold;
             let metric_snapshot = AcalMetricSnapshot {
                 calibration_error,
                 metacognitive_noise: 0.0,
@@ -2102,8 +2204,17 @@ impl AcalMonitorService {
                 metacognition_active: guard.metacognition_active,
                 tau_status: Some(AcalTauDecisionStatus::Hipotese),
             };
-            (guard.step_index, metric_snapshot)
+            (
+                guard.step_index,
+                metric_snapshot,
+                ood_distance,
+                ood_threshold,
+            )
         };
+        let regime_shift = self.evaluate_ood_regime(ood_distance, ood_threshold);
+        if regime_shift.state == RegimeShiftState::HoldOod {
+            metric_snapshot.tau_status = Some(AcalTauDecisionStatus::Hold);
+        }
         self.emit_evaluation_telemetry(step_index, &metric_snapshot, false);
         Ok(None)
     }

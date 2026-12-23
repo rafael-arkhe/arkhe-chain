@@ -521,9 +521,9 @@
       "commit": "7d4979926",
       "timestamp": "2026-12-22T13:08:00Z",
       "counters": {
-        "hardcoded": 396,
+        "hardcoded": 389,
         "distinct_uncontracted_hex": 38,
-        "micro_text": 37,
+        "micro_text": 36,
         "off_scale_spacing": 137,
         "radius_scales_max": 3
       },

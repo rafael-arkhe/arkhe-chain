@@ -293,18 +293,25 @@ export class SolanaWeb3Service {
 
   async generateNewEphemeralWallet(): Promise<void> {
     if (typeof window === 'undefined') return;
-    const pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair;
-    const publicBytes = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
-    this.ephemeralSecretKey = pair.privateKey;
-    const publicKey = base58Encode(publicBytes);
+    this.walletState.update(s => ({ ...s, connecting: true, error: null }));
     try {
-      sessionStorage.setItem('arkhe_ephemeral_v2', btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)))));
-      sessionStorage.setItem('arkhe_ephemeral_v2_pubkey', publicKey);
-    } catch { /* The in-memory wallet remains usable without session storage. */ }
-    this.walletState.set({ connected: true, connecting: false, airdropping: false, publicKey, balanceLamports: 0, balanceSol: 0,
-      providerType: 'ephemeral', walletName: 'Carteira Efêmera Devnet', cluster: this.selectedCluster(),
-      lastUpdated: new Date().toISOString(), error: null });
-    await this.refreshBalance();
+      const pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair;
+      const publicBytes = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+      this.ephemeralSecretKey = pair.privateKey;
+      const publicKey = base58Encode(publicBytes);
+      try {
+        sessionStorage.setItem('arkhe_ephemeral_v2', btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)))));
+        sessionStorage.setItem('arkhe_ephemeral_v2_pubkey', publicKey);
+      } catch { /* The in-memory wallet remains usable without session storage. */ }
+      this.walletState.set({ connected: true, connecting: false, airdropping: false, publicKey, balanceLamports: 0, balanceSol: 0,
+        providerType: 'ephemeral', walletName: 'Carteira Efêmera Devnet', cluster: this.selectedCluster(),
+        lastUpdated: new Date().toISOString(), error: null });
+      await this.refreshBalance();
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Falha ao gerar carteira efêmera';
+      this.walletState.update(s => ({ ...s, connecting: false, error: msg }));
+      throw e;
+    }
   }
 
   private async initStoredEphemeralWallet(): Promise<void> {
@@ -344,6 +351,8 @@ export class SolanaWeb3Service {
     this.walletState.update(s => ({
       ...s,
       connected: false,
+      connecting: false,
+      airdropping: false,
       publicKey: null,
       balanceLamports: 0,
       balanceSol: 0,
@@ -371,11 +380,11 @@ export class SolanaWeb3Service {
   }
 
   async requestAirdrop(lamports = 1000000000): Promise<string> {
-    if (this.walletState().airdropping) throw new Error('Airdrop já em andamento.');
     const pub = this.walletState().publicKey;
     if (!pub) throw new Error('Conecte uma carteira antes de solicitar um airdrop.');
     if (!['devnet', 'testnet', 'localnet'].includes(this.selectedCluster())) throw new Error('Airdrop disponível apenas em redes de teste.');
     if (!Number.isSafeInteger(lamports) || lamports <= 0 || lamports > 2000000000) throw new Error('Quantidade inválida.');
+    if (this.walletState().airdropping) throw new Error('Airdrop já está em andamento.');
     this.walletState.update(s => ({ ...s, airdropping: true, error: null }));
     try {
       const signature = await this.callRpc<string>('requestAirdrop', [pub, lamports]);

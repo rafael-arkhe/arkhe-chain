@@ -780,20 +780,32 @@ test('WCAG 2.2 SC 1.4.11 & 2.5.8: page CSS removes duplicate button rules, fixes
   // SC 2.5.8: .billing-toggle and .billing-toggle input must be >= 24x24 CSS px
   const toggleWrapRule = billingRules.get('.billing-toggle');
   const toggleInputRule = billingRules.get('.billing-toggle input');
+  const toggleThumbRule = billingRules.get('.billing-toggle input::after');
   assert.ok(toggleWrapRule, 'billing.css must define .billing-toggle');
   assert.ok(toggleInputRule, 'billing.css must define .billing-toggle input');
+  assert.ok(toggleThumbRule, 'billing.css must define .billing-toggle input::after');
 
+  const toggleInputHeight = parsePx(toggleInputRule.get('height'));
   assert.ok(
     parsePx(toggleWrapRule.get('min-height')) >= 24,
     `.billing-toggle min-height must be >= 24px (SC 2.5.8), got "${toggleWrapRule.get('min-height')}"`,
   );
   assert.ok(
-    parsePx(toggleInputRule.get('height')) >= 24,
+    toggleInputHeight >= 24,
     `.billing-toggle input height must be >= 24px (SC 2.5.8), got "${toggleInputRule.get('height')}"`,
   );
   assert.ok(
     parsePx(toggleInputRule.get('width')) >= 24,
     `.billing-toggle input width must be >= 24px (SC 2.5.8), got "${toggleInputRule.get('width')}"`,
+  );
+
+  const thumbHeight = parsePx(toggleThumbRule.get('height'));
+  const thumbTop = parsePx(toggleThumbRule.get('top'));
+  const expectedTop = (toggleInputHeight - 2 - thumbHeight) / 2;
+  assert.equal(
+    thumbTop,
+    expectedTop,
+    `.billing-toggle input::after top must vertically center ${thumbHeight}px thumb in ${toggleInputHeight}px track (expected ${expectedTop}px, got ${thumbTop}px)`,
   );
 
   // Consumer TSX files must adopt .arkhe-control-btn primitives and drop legacy class names

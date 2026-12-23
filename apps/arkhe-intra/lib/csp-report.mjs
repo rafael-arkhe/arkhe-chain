@@ -13,6 +13,7 @@ export const DEDUP_WINDOW_MS = 10 * 60 * 1000;
 export const MAX_SUMMARY_PATTERNS_PER_DAY = 512;
 export const LOW_VOLUME_THRESHOLD = 5;
 export const PROMOTION_WINDOW_DAYS = 7;
+export const CSP_RETENTION_DAYS = DEFAULT_CSP_RETENTION_DAYS;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const MAX_CSP_REPORT_BYTES = 64 * 1024;
 export const MAX_REPORTS_PER_BATCH = 64;
@@ -574,14 +575,32 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
 
 export function pruneExpiredCspReports(
   dbOrOptions,
-  retentionDays = DEFAULT_CSP_RETENTION_DAYS,
-  nowIso = new Date().toISOString(),
+  retentionDays,
+  nowIso,
 ) {
-  if (typeof retentionDays !== 'number' || !Number.isFinite(retentionDays) || retentionDays <= 0) {
+  const isOptionsObject =
+    dbOrOptions !== null &&
+    typeof dbOrOptions === 'object' &&
+    typeof dbOrOptions.prepare !== 'function' &&
+    retentionDays === undefined;
+
+  const effectiveRetentionDays = isOptionsObject
+    ? (dbOrOptions.retentionDays ?? CSP_RETENTION_DAYS)
+    : (retentionDays ?? DEFAULT_CSP_RETENTION_DAYS);
+
+  if (
+    typeof effectiveRetentionDays !== 'number' ||
+    !Number.isFinite(effectiveRetentionDays) ||
+    effectiveRetentionDays <= 0
+  ) {
     throw new RangeError('retentionDays deve ser um número positivo.');
   }
-  const nowMs = normalizeNowMs(nowIso);
-  const cutoffMs = nowMs - Math.trunc(retentionDays * DAY_MS);
+
+  const effectiveNow = isOptionsObject
+    ? (dbOrOptions.now ?? nowIso ?? Date.now())
+    : (nowIso ?? new Date().toISOString());
+  const nowMs = normalizeNowMs(effectiveNow);
+  const cutoffMs = nowMs - Math.trunc(effectiveRetentionDays * DAY_MS);
   const cutoffDay = utcDayOf(cutoffMs);
   const db =
     dbOrOptions && typeof dbOrOptions.prepare === 'function'
@@ -599,14 +618,14 @@ export function pruneExpiredCspReports(
     targets: [
       {
         table: 'csp_report_summaries',
-        whereSql: 'day < ? OR last_seen < ?',
+        whereSql: 'day < ? OR last_seen <= ?',
         params: [cutoffDay, cutoffMs],
         skipIfMissing: true,
       },
       {
         table: 'csp_report_days',
-        whereSql: 'day < ?',
-        params: [cutoffDay],
+        whereSql: 'day < ? OR last_observed_at <= ?',
+        params: [cutoffDay, cutoffMs],
         skipIfMissing: true,
       },
     ],

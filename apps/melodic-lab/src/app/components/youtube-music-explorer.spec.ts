@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
 import { YoutubeMusicExplorer } from './youtube-music-explorer';
 
@@ -42,30 +42,126 @@ describe('YoutubeMusicExplorer custom search action', () => {
     expect(searchLink?.getAttribute('href')).toBe(expectedUrl);
   });
 
-  it('uses safe window.open fallback on Enter and handles popup blocker null return', () => {
+  it('shows pt-BR fallback link when window.open is blocked on Enter and passes noopener,noreferrer', () => {
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+
     const fixture = TestBed.createComponent(YoutubeMusicExplorer);
     fixture.detectChanges();
 
-    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
-    const root = fixture.nativeElement as HTMLElement;
-    const input = root.querySelector('#youtube-music-search-input') as HTMLInputElement;
+    const component = fixture.componentInstance;
+    const el = fixture.nativeElement as HTMLElement;
+    const input = el.querySelector<HTMLInputElement>('#youtube-music-search-input');
     expect(input).toBeTruthy();
 
-    input.value = 'Garota de Ipanema';
-    input.dispatchEvent(new Event('input'));
+    input!.value = 'Jorge Ben Jor Taj Mahal';
+    input!.dispatchEvent(new Event('input'));
     fixture.detectChanges();
 
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     fixture.detectChanges();
 
+    const expectedUrl =
+      'https://music.youtube.com/search?q=Jorge%20Ben%20Jor%20Taj%20Mahal';
     expect(openSpy).toHaveBeenCalledTimes(1);
-    expect(openSpy).toHaveBeenCalledWith(
+    expect(openSpy).toHaveBeenCalledWith(expectedUrl, '_blank', 'noopener,noreferrer');
+    expect(component.blockedSearchUrl()).toBe(expectedUrl);
+    expect(component.popupBlocked()).toBe(true);
+
+    const statusRegion = el.querySelector<HTMLElement>('[role="status"][aria-live="polite"]');
+    expect(statusRegion).toBeTruthy();
+    expect(statusRegion?.textContent).toContain('pop-up');
+
+    const fallbackLink = statusRegion?.querySelector<HTMLAnchorElement>('a[target="_blank"]');
+    expect(fallbackLink).toBeTruthy();
+    expect(fallbackLink?.getAttribute('href')).toBe(expectedUrl);
+    expect(fallbackLink?.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const dismissBtn = Array.from(statusRegion?.querySelectorAll<HTMLButtonElement>('button') ?? []).find(
+      (btn) => btn.textContent?.includes('Dispensar'),
+    );
+    expect(dismissBtn).toBeTruthy();
+    dismissBtn!.click();
+    fixture.detectChanges();
+
+    expect(component.blockedSearchUrl()).toBeNull();
+    expect(component.popupBlocked()).toBe(false);
+    expect(el.querySelector('[role="status"][aria-live="polite"]')).toBeNull();
+  });
+
+  it('clears the blocked pop-up notice when a subsequent onSearchEnter succeeds', () => {
+    const fakePopup = {} as Window;
+    const openSpy = vi
+      .spyOn(window, 'open')
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce(fakePopup);
+
+    const fixture = TestBed.createComponent(YoutubeMusicExplorer);
+    fixture.detectChanges();
+
+    const component = fixture.componentInstance;
+    component.searchQuery.set('Rod Stewart Da Ya Think');
+    component.onSearchEnter();
+    fixture.detectChanges();
+
+    const expectedUrl =
+      'https://music.youtube.com/search?q=Rod%20Stewart%20Da%20Ya%20Think';
+    expect(component.blockedSearchUrl()).toBe(expectedUrl);
+    expect(component.popupBlocked()).toBe(true);
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[role="status"][aria-live="polite"]'),
+    ).toBeTruthy();
+
+    component.onSearchEnter();
+    fixture.detectChanges();
+
+    expect(openSpy).toHaveBeenCalledTimes(2);
+    expect(openSpy).toHaveBeenLastCalledWith(expectedUrl, '_blank', 'noopener,noreferrer');
+    expect(component.blockedSearchUrl()).toBeNull();
+    expect(component.popupBlocked()).toBe(false);
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('[role="status"][aria-live="polite"]'),
+    ).toBeNull();
+  });
+
+  it('falls back to active targets query when searchQuery is blank and passes noopener,noreferrer', () => {
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue({} as Window);
+
+    const fixture = TestBed.createComponent(YoutubeMusicExplorer);
+    fixture.detectChanges();
+
+    const component = fixture.componentInstance;
+    component.searchQuery.set('   ');
+    component.onSearchEnter();
+    fixture.detectChanges();
+
+    const expectedRaw = `${component.targetA().artist} ${component.targetA().title} vs ${component.targetB().artist} ${component.targetB().title}`;
+    const expectedUrl = `https://music.youtube.com/search?q=${encodeURIComponent(expectedRaw)}`;
+
+    expect(openSpy).toHaveBeenCalledWith(expectedUrl, '_blank', 'noopener,noreferrer');
+    expect(component.blockedSearchUrl()).toBeNull();
+    expect(component.popupBlocked()).toBe(false);
+  });
+
+  it('clears the blocked pop-up notice when the search query changes', () => {
+    vi.spyOn(window, 'open').mockReturnValue(null);
+
+    const fixture = TestBed.createComponent(YoutubeMusicExplorer);
+    fixture.detectChanges();
+
+    const component = fixture.componentInstance;
+    component.onSearchQueryChange('Garota de Ipanema');
+    component.onSearchEnter();
+    fixture.detectChanges();
+
+    expect(component.popupBlocked()).toBe(true);
+    expect(component.blockedSearchUrl()).toBe(
       'https://music.youtube.com/search?q=Garota%20de%20Ipanema',
-      '_blank',
-      'noopener,noreferrer'
     );
 
-    const statusNotice = root.querySelector('[role="status"]');
-    expect(statusNotice?.textContent).toContain('pop-up');
+    component.onSearchQueryChange('Chega de Saudade');
+    fixture.detectChanges();
+
+    expect(component.popupBlocked()).toBe(false);
+    expect(component.blockedSearchUrl()).toBeNull();
   });
 });

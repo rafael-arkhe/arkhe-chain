@@ -452,9 +452,31 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         config.state_path.clone(),
         config.max_reconcile_attempts,
     );
-    let report = reconciler.reconcile_once().await.unwrap();
+    let reconcile_span = tracing::info_span!("test.broker_reconcile_idempotency");
+    arkhe_telemetry::restore_parent(&reconcile_span, &incoming_trace);
+    traceparents.lock().unwrap().clear();
+    let report = reconciler
+        .reconcile_once()
+        .instrument(reconcile_span)
+        .await
+        .unwrap();
     assert_eq!(report.resolved_completed, 1);
     assert_eq!(report.escalated_manual, 0);
+
+    {
+        let recorded = traceparents.lock().unwrap();
+        let received_tp = recorded
+            .iter()
+            .find(|(path, _)| path == "/provider/idempotency")
+            .and_then(|(_, tp)| tp.as_deref())
+            .expect(
+                "reconciler deve propagar cabeçalho W3C traceparent para /provider/idempotency",
+            );
+        assert!(
+            received_tp.starts_with(&format!("00-{parent_trace_id}-")),
+            "traceparent no reconciler deve preservar trace_id pai, recebido: {received_tp}"
+        );
+    }
 
     // 4. Tampered sealed qualification digest holds effect execution fail-closed.
     let mut bad_cfg = config.clone();

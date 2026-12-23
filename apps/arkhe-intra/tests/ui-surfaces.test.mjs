@@ -2061,29 +2061,32 @@ test('PEM signing forms validate with readValidatedPemFile before /challenge and
   }
 });
 
-test('desenvolvimento and avaliacoes PEM inputs bind disabled while busy', () => {
-  const devPage = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
-  const avalPage = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+test('test_desenvolvimento_and_avaliacoes_disable_pem_file_inputs_while_busy', () => {
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
 
+  // /desenvolvimento: #development-key e #native-preview-key devem aplicar disabled={busy}
   assert.match(
-    devPage,
-    /<input\b[^>]*id="development-key"[^>]*disabled=\{busy\}/,
-    'app/desenvolvimento/page.tsx deve vincular disabled={busy} no input #development-key',
+    devSrc,
+    /<input\b[^>]*id="development-key"[^>]*type="file"[^>]*disabled=\{busy\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar #development-key com disabled={busy}',
   );
   assert.match(
-    devPage,
-    /<input\b[^>]*id="native-preview-key"[^>]*disabled=\{busy\}/,
-    'app/desenvolvimento/page.tsx deve vincular disabled={busy} no input #native-preview-key',
+    devSrc,
+    /<input\b[^>]*id="native-preview-key"[^>]*type="file"[^>]*disabled=\{busy\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar #native-preview-key com disabled={busy}',
+  );
+
+  // /avaliacoes: #evaluation-key e #roleplay-n1-key devem aplicar disabled={disabled}
+  assert.match(
+    avalSrc,
+    /<input[^>]*id="evaluation-key"[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve desabilitar #evaluation-key com disabled={disabled}',
   );
   assert.match(
-    avalPage,
-    /<input\b[^>]*id="evaluation-key"[^>]*disabled=\{disabled\}/,
-    'app/avaliacoes/page.tsx deve vincular disabled={disabled} no input #evaluation-key',
-  );
-  assert.match(
-    avalPage,
-    /<input\b[^>]*id="roleplay-n1-key"[^>]*disabled=\{disabled\}/,
-    'app/avaliacoes/page.tsx deve vincular disabled={disabled} no input #roleplay-n1-key',
+    avalSrc,
+    /<input[^>]*id="roleplay-n1-key"[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve desabilitar #roleplay-n1-key com disabled={disabled}',
   );
 });
 

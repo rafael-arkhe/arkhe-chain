@@ -132,13 +132,14 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                   (click)="requestAirdrop.emit()"
                   [disabled]="resolvedWallet().airdropping || resolvedAnchorProgress().active"
                   class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-600/20 hover:bg-teal-600/30 text-teal-200 border preflight-control-border text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="savings"></mat-icon>
-                  <span>+1 SOL Airdrop</span>
+                  <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="resolvedWallet().airdropping ? 'hourglass_top' : 'savings'"></mat-icon>
+                  <span>{{ resolvedWallet().airdropping ? 'Solicitando airdrop…' : '+1 SOL Airdrop' }}</span>
                 </button>
                 <button
                   type="button"
                   (click)="disconnectWallet.emit()"
-                  class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer">
+                  [disabled]="resolvedWallet().airdropping"
+                  class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
                   Desconectar
                 </button>
               } @else {

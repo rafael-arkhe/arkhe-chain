@@ -14,6 +14,11 @@ import {
   redactPiiText,
   redactPiiValue,
 } from './lgpd-retention.mjs';
+/**
+ * Contrato de bloqueio fail-closed na entrada de `govtech.mjs`: padrões explícitos
+ * de CPF ou e-mail são rejeitados com HTTP 400 sem alterar o schema append-only de `gov_events`.
+ */
+export const GOVTECH_PII_GUARD_STATUS = 400;
 export const govtechRetentionPolicy = createRetentionPolicy({
   id: 'govtech-cases-crypto-shred',
   scope: 'govtech',
@@ -70,7 +75,35 @@ function validate(user,c,cfg=config()) {
   fail(commitment(c)===c.digest,409,'Proposta divergente do compromisso.');
   return {domain:'arkhe-govtech/budget-check/v1',algorithm:'sha256',policyDigest:hash(JSON.stringify(p)),policyRevision:cfg.revision,proposalDigest:c.digest,total,limit:p.limit,humanRequired:true,prefixTotals:c.items.reduce((a,i)=>[...a,a.at(-1)+i.amount],[0]),scope:'Aritmética local; não comprova autenticidade ou legalidade dos insumos.'};
 }
-function text(value,min,max,name) { fail(typeof value==='string'&&value.trim().length>=min&&value.length<=max,400,`Campo ${name} inválido.`);return value.trim(); }
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const FORMATTED_CPF_PATTERN = /(?<!\d)\d{3}\.\d{3}\.\d{3}-\d{2}(?!\d)/;
+const LABELED_CPF_PATTERN = /\bcpf\b[^0-9]{0,12}\d{11}(?!\d)/i;
+const RAW_ELEVEN_DIGITS_PATTERN = /(?<!\d)(\d{11})(?!\d)/g;
+function isValidCpfDigits(digits) {
+  if (!/^\d{11}$/.test(digits) || /^(\d)\1{10}$/.test(digits)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) sum += Number(digits[i]) * (10 - i);
+  let check = (sum * 10) % 11;
+  if (check === 10) check = 0;
+  if (check !== Number(digits[9])) return false;
+  sum = 0;
+  for (let i = 0; i < 10; i++) sum += Number(digits[i]) * (11 - i);
+  check = (sum * 10) % 11;
+  if (check === 10) check = 0;
+  return check === Number(digits[10]);
+}
+function containsExplicitPii(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (EMAIL_PATTERN.test(value) || FORMATTED_CPF_PATTERN.test(value) || LABELED_CPF_PATTERN.test(value)) return true;
+  for (const match of value.matchAll(RAW_ELEVEN_DIGITS_PATTERN)) {
+    if (isValidCpfDigits(match[1])) return true;
+  }
+  return false;
+}
+function rejectExplicitPii(value, name) {
+  fail(!containsExplicitPii(value), GOVTECH_PII_GUARD_STATUS, `Campo ${name} não pode conter CPF ou e-mail explícito.`);
+}
+function text(value,min,max,name,{allowPii=false}={}) { fail(typeof value==='string'&&value.trim().length>=min&&value.length<=max,400,`Campo ${name} inválido.`);const trimmed=value.trim();if(!allowPii)rejectExplicitPii(trimmed,name);return trimmed; }
 export function govState(user) {
   init(); const cfg=config(), cases=all().filter(c=>elevated(user)||c.authorId===user.id);
   const logs=db().prepare('SELECT * FROM gov_events ORDER BY seq').all(); let previous=zero;
@@ -82,9 +115,11 @@ export function govPilot(user,input) {
   return transaction(()=>{const old=JSON.parse(db().prepare('SELECT value FROM gov_pilot WHERE id=1').get().value);
     fail(input.revision===old.revision,409,'Plano alterado; recarregue a página.');
     fail(typeof input.owner==='string'&&input.owner.length<=160&&typeof input.notes==='string'&&input.notes.length<=4000,400,'Responsável ou observações inválidos.');
+    rejectExplicitPii(input.owner,'responsável');
+    rejectExplicitPii(input.notes,'observações');
     fail(typeof input.targetDate==='string'&&(input.targetDate===''||(/^\d{4}-\d{2}-\d{2}$/.test(input.targetDate)&&!Number.isNaN(Date.parse(input.targetDate))&&new Date(input.targetDate).toISOString().slice(0,10)===input.targetDate)),400,'Data inválida.');
     fail(Array.isArray(input.controls)&&input.controls.length===5,400,'Informe os cinco controles.');
-    const controls=old.controls.map(({id})=>{const matches=input.controls.filter(c=>c?.id===id);fail(matches.length===1,400,'Controle ausente ou duplicado.');const c=matches[0];fail(['pending','progress','documented'].includes(c.state)&&typeof c.evidence==='string'&&c.evidence.length<=1500,400,'Controle inválido.');fail(c.state!=='documented'||c.evidence.trim().length>=15,400,'Controle documentado exige referência de evidência.');return {id,state:c.state,evidence:redactPiiText(c.evidence.trim()).text};});
+    const controls=old.controls.map(({id})=>{const matches=input.controls.filter(c=>c?.id===id);fail(matches.length===1,400,'Controle ausente ou duplicado.');const c=matches[0];fail(['pending','progress','documented'].includes(c.state)&&typeof c.evidence==='string'&&c.evidence.length<=1500,400,'Controle inválido.');rejectExplicitPii(c.evidence,'evidência');fail(c.state!=='documented'||c.evidence.trim().length>=15,400,'Controle documentado exige referência de evidência.');return {id,state:c.state,evidence:redactPiiText(c.evidence.trim()).text};});
     const value={revision:old.revision+1,owner:redactPiiText(input.owner.trim()).text,targetDate:input.targetDate,notes:redactPiiText(input.notes.trim()).text,controls,updatedAt:new Date().toISOString(),updatedBy:user.id};
     db().prepare('UPDATE gov_pilot SET value=? WHERE id=1').run(JSON.stringify(value));append(user,'pilot-updated',null,{revision:value.revision});return value;
   });
@@ -101,7 +136,7 @@ export function govCreate(user,input) {
   const expiresAtMs=nowMs+retentionDays*DAY_MS;
   const keyMaterial=generateSubjectKeyMaterial();
   const subjectPseudonym=deriveSubjectPseudonym(keyMaterial,user.id);
-  const c={id:randomUUID(),agency:input.agency,kind:input.kind,title:redactPiiText(text(input.title,4,180,'título')).text,reference:redactPiiText(text(input.reference,3,100,'referência')).text,body:redactPiiText(text(input.body,10,12000,'justificativa')).text,sourceDigest:text(input.sourceDigest,64,64,'SHA-256 da fonte'),items,authorId:user.id,subjectPseudonym,createdAt:new Date(nowMs).toISOString(),expiresAt:new Date(expiresAtMs).toISOString(),revision:1,status:'draft',review:null,receipt:null};
+  const c={id:randomUUID(),agency:input.agency,kind:input.kind,title:redactPiiText(text(input.title,4,180,'título')).text,reference:redactPiiText(text(input.reference,3,100,'referência')).text,body:redactPiiText(text(input.body,10,12000,'justificativa')).text,sourceDigest:text(input.sourceDigest,64,64,'SHA-256 da fonte',{allowPii:true}),items,authorId:user.id,subjectPseudonym,createdAt:new Date(nowMs).toISOString(),expiresAt:new Date(expiresAtMs).toISOString(),revision:1,status:'draft',review:null,receipt:null};
   fail(/^[a-f0-9]{64}$/.test(c.sourceDigest),400,'Digest da fonte inválido.');c.digest=commitment(c);
   return transaction(()=>{
     save(c,expiresAtMs);

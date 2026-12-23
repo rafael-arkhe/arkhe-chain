@@ -40,6 +40,7 @@ describe('SolanaTabComponent', () => {
     fixture.componentRef.setInput('solanaWallet', {
       connected: true,
       connecting: false,
+      airdropping: false,
       publicKey: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
       balanceLamports: 1_000_000_000,
       balanceSol: 1,
@@ -189,6 +190,7 @@ describe('SolanaTabComponent', () => {
     fixture.componentRef.setInput('solanaWallet', {
       connected: false,
       connecting: false,
+      airdropping: false,
       publicKey: null,
       balanceLamports: 0,
       balanceSol: 0,
@@ -290,14 +292,18 @@ describe('SolanaTabComponent', () => {
     expect(rpcBanner?.textContent).not.toContain('<h1>');
   });
 
-  it('disables airdrop and wallet connect buttons while connecting or airdropping', () => {
+  it('disables wallet buttons and shows progress label during airdropping, anchoring, and connecting', () => {
     const fixture = TestBed.createComponent(SolanaTabComponent);
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+
     const airdropSpy = vi.fn();
+    const disconnectSpy = vi.fn();
     const connectSpy = vi.fn();
-    const generateSpy = vi.fn();
+    const ephemeralSpy = vi.fn();
     fixture.componentInstance.requestAirdrop.subscribe(airdropSpy);
+    fixture.componentInstance.disconnectWallet.subscribe(disconnectSpy);
     fixture.componentInstance.connectWallet.subscribe(connectSpy);
-    fixture.componentInstance.generateEphemeralWallet.subscribe(generateSpy);
+    fixture.componentInstance.generateEphemeralWallet.subscribe(ephemeralSpy);
 
     const baseWallet = {
       connected: true,
@@ -324,70 +330,86 @@ describe('SolanaTabComponent', () => {
       error: null,
     };
 
-    fixture.componentRef.setInput('currentLedger', scenario.ledger);
-    fixture.componentRef.setInput('solanaWallet', baseWallet);
-    fixture.componentRef.setInput('anchorProgress', idleAnchor);
-    fixture.detectChanges();
-
     const el = fixture.nativeElement as HTMLElement;
     const findButton = (label: string) =>
       Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(btn =>
         btn.textContent?.includes(label),
       );
 
-    // Connected + airdropping => +1 SOL Airdrop disabled
-    const airdropBtnWhileAirdropping = findButton('+1 SOL Airdrop');
-    expect(airdropBtnWhileAirdropping).toBeTruthy();
-    expect(airdropBtnWhileAirdropping!.disabled).toBe(true);
-    airdropBtnWhileAirdropping!.click();
-    expect(airdropSpy).not.toHaveBeenCalled();
-
-    // Connected + anchoring active => +1 SOL Airdrop disabled
-    fixture.componentRef.setInput('solanaWallet', {...baseWallet, airdropping: false});
-    fixture.componentRef.setInput('anchorProgress', {...idleAnchor, active: true, step: 'confirming'});
+    // 1. Connected + airdropping: true -> airdrop button disabled with "Solicitando airdrop…" label, disconnect disabled
+    fixture.componentRef.setInput('solanaWallet', baseWallet);
+    fixture.componentRef.setInput('anchorProgress', idleAnchor);
     fixture.detectChanges();
+
+    const airdropBtn = findButton('Solicitando airdrop…');
+    const disconnectBtn = findButton('Desconectar');
+
+    expect(airdropBtn).toBeTruthy();
+    expect(airdropBtn!.disabled).toBe(true);
+    expect(disconnectBtn).toBeTruthy();
+    expect(disconnectBtn!.disabled).toBe(true);
+
+    airdropBtn!.click();
+    disconnectBtn!.click();
+    expect(airdropSpy).not.toHaveBeenCalled();
+    expect(disconnectSpy).not.toHaveBeenCalled();
+
+    // 2. Connected + anchoring active -> +1 SOL Airdrop disabled
+    fixture.componentRef.setInput('solanaWallet', { ...baseWallet, airdropping: false });
+    fixture.componentRef.setInput('anchorProgress', { ...idleAnchor, active: true, step: 'confirming' });
+    fixture.detectChanges();
+
     const airdropBtnWhileAnchoring = findButton('+1 SOL Airdrop');
+    expect(airdropBtnWhileAnchoring).toBeTruthy();
     expect(airdropBtnWhileAnchoring!.disabled).toBe(true);
     airdropBtnWhileAnchoring!.click();
     expect(airdropSpy).not.toHaveBeenCalled();
 
-    // Connected + idle => +1 SOL Airdrop enabled
+    // 3. Connected + idle -> +1 SOL Airdrop enabled
     fixture.componentRef.setInput('anchorProgress', idleAnchor);
     fixture.detectChanges();
+
     const airdropBtnIdle = findButton('+1 SOL Airdrop');
+    expect(airdropBtnIdle).toBeTruthy();
     expect(airdropBtnIdle!.disabled).toBe(false);
     airdropBtnIdle!.click();
     expect(airdropSpy).toHaveBeenCalledTimes(1);
 
-    // Disconnected + connecting => Conectar Phantom & Gerar Carteira Devnet disabled
+    // 4. Disconnected + connecting: true -> Conectar Phantom and Gerar Carteira Devnet disabled
     fixture.componentRef.setInput('solanaWallet', {
       ...baseWallet,
       connected: false,
       connecting: true,
       airdropping: false,
       publicKey: null,
+      walletName: 'Nenhuma',
     });
     fixture.detectChanges();
-    const phantomWhileConnecting = findButton('Conectar Phantom');
-    const devnetWhileConnecting = findButton('Gerar Carteira Devnet');
-    expect(phantomWhileConnecting).toBeTruthy();
-    expect(devnetWhileConnecting).toBeTruthy();
-    expect(phantomWhileConnecting!.disabled).toBe(true);
-    expect(devnetWhileConnecting!.disabled).toBe(true);
-    phantomWhileConnecting!.click();
-    devnetWhileConnecting!.click();
-    expect(connectSpy).not.toHaveBeenCalled();
-    expect(generateSpy).not.toHaveBeenCalled();
 
-    // Disconnected + idle => both enabled
+    const phantomBtn = findButton('Conectar Phantom');
+    const devnetBtn = findButton('Gerar Carteira Devnet');
+
+    expect(phantomBtn).toBeTruthy();
+    expect(phantomBtn!.disabled).toBe(true);
+    expect(devnetBtn).toBeTruthy();
+    expect(devnetBtn!.disabled).toBe(true);
+
+    phantomBtn!.click();
+    devnetBtn!.click();
+    expect(connectSpy).not.toHaveBeenCalled();
+    expect(ephemeralSpy).not.toHaveBeenCalled();
+
+    // 5. Disconnected + idle -> both enabled
     fixture.componentRef.setInput('solanaWallet', {
       ...baseWallet,
       connected: false,
       connecting: false,
       airdropping: false,
       publicKey: null,
+      walletName: 'Nenhuma',
     });
     fixture.detectChanges();
+
     expect(findButton('Conectar Phantom')!.disabled).toBe(false);
     expect(findButton('Gerar Carteira Devnet')!.disabled).toBe(false);
   });
