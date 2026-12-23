@@ -598,3 +598,15 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Contrato formal Kani (OD-23): `RetractionEvent` nunca muta ou remove folhas
+    /// anteriores do `AKG-MMR-v2` (`len_after == len_before + 1` e prefixo preservado bit-a-bit).
+    #[kani::proof]
+    fn retraction_event_preserves_mmr_leaf_prefix_and_increments_len() {
+        unimplemented!("corpo do harness Kani será completado no Commit 2");
+    }
+}
