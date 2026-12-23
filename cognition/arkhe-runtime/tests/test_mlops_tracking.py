@@ -1558,3 +1558,419 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
     assert promo.global_agi_validated is False
     resolved = registry.resolve(result.manifest.model_id, weights_bytes=result.weights_bytes)
     assert resolved.verified is True
+
+
+def test_mlops_drift_gate_enforces_algorithm_card_ece_conformal_and_derives_epistemic_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: impõe AlgorithmCard, ECE, conformal sob shift e deriva epistemic_state."""
+    import os
+    import subprocess
+
+    from arkhe_runtime.aaca_algorithm_card import (
+        EpistemicState,
+        build_canonical_competence_graph,
+    )
+    from arkhe_runtime.aaca_calibration_conformal import (
+        BinningStrategy,
+        ConformalMethod,
+        ConformalShiftSpec,
+        DeterministicCalibrationShiftEvaluator,
+        EceBinningSpec,
+        ShiftKind,
+    )
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair, sha256_canonical
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+    tracker = MlflowOrLocalTracker(tmp_path / "aaca_mlops_ledger.jsonl")
+
+    # Cartão AACA canônico A3 (Logistic Regression) com evidência empírica e digest verificado.
+    base_card = build_canonical_competence_graph().card_by_id("A3")
+    empirical_card = replace(base_card, evidence_digests=(_hex64("c"),))
+    card_digest = empirical_card.canonical_digest()
+    formal_card = replace(
+        empirical_card,
+        formal_proof_digest=_hex64("f"),
+    )
+    formal_card_digest = formal_card.canonical_digest()
+
+    # Evidência real auditada de ECE + conformal prediction sob covariate shift.
+    evaluator = DeterministicCalibrationShiftEvaluator()
+    good_confidences = (0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.05)
+    good_outcomes = (True, True, True, True, True, True, True, True, True, False)
+    ece_audit = evaluator.audit_ece(
+        good_confidences,
+        good_outcomes,
+        spec=EceBinningSpec(num_bins=5, strategy=BinningStrategy.UNIFORM, max_ece=0.10),
+    )
+    assert ece_audit.passed is True
+
+    cal_scores = (0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30)
+    cal_weights = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    good_eval_scores = (0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.23, 0.24, 0.26)
+    good_eval_weights = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    baseline_scores = (0.05, 0.09, 0.11, 0.13, 0.16, 0.19, 0.20, 0.22, 0.24, 0.25)
+    conformal_report = evaluator.evaluate_conformal_shift(
+        cal_scores,
+        good_eval_scores,
+        spec=ConformalShiftSpec(
+            alpha=0.10,
+            coverage_margin=0.05,
+            method=ConformalMethod.WEIGHTED,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        calibration_weights=cal_weights,
+        eval_weights=good_eval_weights,
+        baseline_scores=baseline_scores,
+        observed_drift_psi=0.05,
+    )
+    assert conformal_report.passed is True
+
+    cal_evidence_digest = sha256_canonical(
+        {
+            "ece_audit_digest": ece_audit.audit_digest,
+            "conformal_report_digest": conformal_report.report_digest,
+        }
+    )
+
+    envelope = DriftEnvelope(
+        max_latency_p99_ms=95.0,
+        max_embedding_drift_psi=0.20,
+        max_ece=0.08,
+        min_conformal_coverage_under_shift=0.85,
+        require_algorithm_card_digest=True,
+    )
+
+    # 1. Caminho saudável com AlgorithmCard + CalibrationShiftEvidence -> PASS e EMPIRICALLY_VALIDATED.
+    healthy_record = EvalRunRecord.from_model_manifest(
+        run_id="aaca-eval-healthy-001",
+        experiment_name="arkhe-aaca-mlops",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"algorithm_id": "A3"},
+        metrics={
+            "latency_p99_ms": 42.0,
+            "embedding_drift_psi": 0.05,
+            "ece": ece_audit.computed_ece,
+            "conformal_coverage_under_shift": conformal_report.empirical_coverage,
+        },
+        recorded_at=RECORDED_AT,
+        algorithm_card_digest=card_digest,
+        calibration_shift_evidence_digest=cal_evidence_digest,
+    )
+    tracker.log_run(healthy_record)
+    healthy_verdict = tracker.evaluate_drift(healthy_record, envelope, checked_at=RECORDED_AT + 1)
+    assert healthy_verdict.passed is True
+    assert healthy_verdict.status is DriftVerdictStatus.PASS
+    assert healthy_verdict.derived_epistemic_state == EpistemicState.EMPIRICALLY_VALIDATED.value
+
+    # Persistência roundtrip no ledger preserva digests AACA.
+    persisted = tracker.read_records()
+    assert persisted[0].algorithm_card_digest == card_digest
+    assert persisted[0].calibration_shift_evidence_digest == cal_evidence_digest
+
+    # 2. Com formal_proof_digest verificado em artifact_digests + algorithm_card_digest -> FORMALLY_VERIFIED.
+    formal_record = EvalRunRecord.from_model_manifest(
+        run_id="aaca-eval-formal-002",
+        experiment_name="arkhe-aaca-mlops",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"algorithm_id": "A3"},
+        metrics={
+            "latency_p99_ms": 40.0,
+            "embedding_drift_psi": 0.04,
+            "ece": ece_audit.computed_ece,
+            "conformal_coverage_under_shift": conformal_report.empirical_coverage,
+        },
+        recorded_at=RECORDED_AT + 2,
+        artifact_digests={"formal_proof_digest": _hex64("f")},
+        algorithm_card_digest=formal_card_digest,
+        calibration_shift_evidence_digest=cal_evidence_digest,
+    )
+    formal_verdict = tracker.evaluate_drift(formal_record, envelope, checked_at=RECORDED_AT + 3)
+    assert formal_verdict.passed is True
+    assert formal_verdict.derived_epistemic_state == EpistemicState.FORMALLY_VERIFIED.value
+
+    # 3. ECE acima do envelope -> REJECTED_QUALITY_REGRESSION e derived_epistemic_state=UNVERIFIED.
+    bad_ece_record = replace(
+        healthy_record,
+        run_id="aaca-eval-bad-ece-003",
+        metrics={
+            "latency_p99_ms": 42.0,
+            "embedding_drift_psi": 0.05,
+            "ece": 0.22,
+            "conformal_coverage_under_shift": conformal_report.empirical_coverage,
+        },
+    )
+    bad_ece_verdict = tracker.evaluate_drift(bad_ece_record, envelope, checked_at=RECORDED_AT + 4)
+    assert bad_ece_verdict.passed is False
+    assert bad_ece_verdict.status is DriftVerdictStatus.REJECTED_QUALITY_REGRESSION
+    assert "ece_exceeds_envelope" in bad_ece_verdict.reasons
+    assert bad_ece_verdict.derived_epistemic_state == EpistemicState.UNVERIFIED.value
+
+    # 4. Cobertura conformal sob shift abaixo do mínimo -> REJECTED_QUALITY_REGRESSION.
+    bad_conformal_record = replace(
+        healthy_record,
+        run_id="aaca-eval-bad-conformal-004",
+        metrics={
+            "latency_p99_ms": 42.0,
+            "embedding_drift_psi": 0.05,
+            "ece": ece_audit.computed_ece,
+            "conformal_coverage_under_shift": 0.60,
+        },
+    )
+    bad_conformal_verdict = tracker.evaluate_drift(
+        bad_conformal_record, envelope, checked_at=RECORDED_AT + 5
+    )
+    assert bad_conformal_verdict.passed is False
+    assert bad_conformal_verdict.status is DriftVerdictStatus.REJECTED_QUALITY_REGRESSION
+    assert "conformal_coverage_under_shift_below_envelope" in bad_conformal_verdict.reasons
+    assert bad_conformal_verdict.derived_epistemic_state == EpistemicState.UNVERIFIED.value
+
+    # 5. algorithm_card_digest ausente sob require_algorithm_card_digest=True -> REJECTED_INVALID_RECORD.
+    missing_card_record = replace(
+        healthy_record,
+        run_id="aaca-eval-missing-card-005",
+        algorithm_card_digest=None,
+    )
+    missing_card_verdict = tracker.evaluate_drift(
+        missing_card_record, envelope, checked_at=RECORDED_AT + 6
+    )
+    assert missing_card_verdict.passed is False
+    assert missing_card_verdict.status is DriftVerdictStatus.REJECTED_INVALID_RECORD
+    assert "missing_algorithm_card_digest" in missing_card_verdict.reasons
+
+    # 6. Auto-declaração inflada de epistemic_state em tags acima do derivado -> REJECTED_INVALID_RECORD.
+    inflated_tag_record = replace(
+        healthy_record,
+        run_id="aaca-eval-inflated-tag-006",
+        tags={**healthy_record.tags, "epistemic_state": EpistemicState.FORMALLY_VERIFIED.value},
+    )
+    inflated_verdict = tracker.evaluate_drift(
+        inflated_tag_record, envelope, checked_at=RECORDED_AT + 7
+    )
+    assert inflated_verdict.passed is False
+    assert inflated_verdict.status is DriftVerdictStatus.REJECTED_INVALID_RECORD
+    assert "self_declared_epistemic_state_exceeds_derived" in inflated_verdict.reasons
+    assert inflated_verdict.derived_epistemic_state == EpistemicState.EMPIRICALLY_VALIDATED.value
+
+    # 7. CLI scripts/record_mlops_eval.py com --algorithm-card-json e --calibration-evidence-json.
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.02, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-aaca-cli-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+                {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+                {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+            ],
+        },
+        private_key_hex=eval_priv_hex,
+        evaluator_key_id="eval-kms-aaca-cli",
+        receipt_id="eval-aaca-cli-2026-001",
+        issued_at=RECORDED_AT + 10,
+    )
+
+    cli_receipt_path = tmp_path / "aaca_cli_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": receipt.to_dict(),
+                "receipt_hash": receipt.receipt_hash(),
+                "metrics": {
+                    "latency_p99_ms": 50.0,
+                    "embedding_drift_psi": 0.05,
+                },
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "aaca_cli_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {
+                "max_latency_p99_ms": 95.0,
+                "max_embedding_drift_psi": 0.20,
+                "max_ece": 0.08,
+                "min_conformal_coverage_under_shift": 0.85,
+                "require_algorithm_card_digest": True,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_card_path = tmp_path / "aaca_algorithm_card.json"
+    cli_card_path.write_text(
+        json.dumps(empirical_card.to_canonical_dict(), sort_keys=True),
+        encoding="utf-8",
+    )
+    cli_cal_path = tmp_path / "aaca_calibration_evidence.json"
+    cli_cal_path.write_text(
+        json.dumps(
+            {
+                "confidences": list(good_confidences),
+                "outcomes": list(good_outcomes),
+                "ece_spec": {
+                    "num_bins": 5,
+                    "strategy": "uniform",
+                    "max_ece": 0.10,
+                },
+                "calibration_nonconformity_scores": list(cal_scores),
+                "eval_nonconformity_scores": list(good_eval_scores),
+                "calibration_likelihood_weights": list(cal_weights),
+                "eval_likelihood_weights": list(good_eval_weights),
+                "baseline_nonconformity_scores": list(baseline_scores),
+                "conformal_spec": {
+                    "alpha": 0.10,
+                    "coverage_margin": 0.05,
+                    "method": "weighted",
+                    "shift_kind": "covariate_shift",
+                },
+                "observed_drift_psi": 0.05,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+    cli_ledger_path = tmp_path / "aaca_cli_ledger.jsonl"
+
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(cli_ledger_path),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--algorithm-card-json",
+            str(cli_card_path),
+            "--calibration-evidence-json",
+            str(cli_cal_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, f"CLI AACA falhou no caminho saudável: {proc_ok.stderr}"
+    cli_ok_summary = json.loads(proc_ok.stdout)
+    assert cli_ok_summary["verdict"]["passed"] is True
+    assert (
+        cli_ok_summary["verdict"]["derived_epistemic_state"]
+        == EpistemicState.EMPIRICALLY_VALIDATED.value
+    )
+
+    # CLI com evidência de calibração degradada (ECE alto e cobertura baixa) -> código 2 (fail-closed).
+    cli_bad_cal_path = tmp_path / "aaca_calibration_bad.json"
+    cli_bad_cal_path.write_text(
+        json.dumps(
+            {
+                "confidences": [0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95],
+                "outcomes": [False, False, False, False, False, False, False, False, False, True],
+                "ece_spec": {
+                    "num_bins": 5,
+                    "strategy": "uniform",
+                    "max_ece": 0.10,
+                },
+                "calibration_nonconformity_scores": list(cal_scores),
+                "eval_nonconformity_scores": [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+                "calibration_likelihood_weights": list(cal_weights),
+                "eval_likelihood_weights": list(good_eval_weights),
+                "baseline_nonconformity_scores": list(baseline_scores),
+                "conformal_spec": {
+                    "alpha": 0.10,
+                    "coverage_margin": 0.05,
+                    "method": "weighted",
+                    "shift_kind": "covariate_shift",
+                },
+                "observed_drift_psi": 0.05,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    proc_bad_cal = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(cli_ledger_path),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--algorithm-card-json",
+            str(cli_card_path),
+            "--calibration-evidence-json",
+            str(cli_bad_cal_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_bad_cal.returncode == 2
+    cli_bad_summary = json.loads(proc_bad_cal.stdout)
+    assert cli_bad_summary["verdict"]["passed"] is False
+    assert (
+        cli_bad_summary["verdict"]["status"] == DriftVerdictStatus.REJECTED_QUALITY_REGRESSION.value
+    )
+    assert "ece_exceeds_envelope" in cli_bad_summary["verdict"]["reasons"]
+    assert "conformal_coverage_under_shift_below_envelope" in cli_bad_summary["verdict"]["reasons"]
+
+    # CLI com AlgorithmCard inválido (sem mechanism_removed) -> erro de contrato (código 1).
+    bad_card_payload = empirical_card.to_canonical_dict()
+    bad_card_payload["adversarial_test"]["mechanism_removed"] = ""
+    cli_bad_card_path = tmp_path / "aaca_algorithm_card_invalid.json"
+    cli_bad_card_path.write_text(
+        json.dumps(bad_card_payload, sort_keys=True),
+        encoding="utf-8",
+    )
+    proc_bad_card = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(cli_ledger_path),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--algorithm-card-json",
+            str(cli_bad_card_path),
+            "--calibration-evidence-json",
+            str(cli_cal_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_bad_card.returncode == 1
+    assert "FAIL_CLOSED:" in proc_bad_card.stderr
+
