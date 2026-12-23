@@ -71,6 +71,7 @@ export class SolanaWeb3Service {
   readonly walletState = signal<SolanaWalletState>({
     connected: false,
     connecting: false,
+    airdropping: false,
     publicKey: null,
     balanceLamports: 0,
     balanceSol: 0,
@@ -271,6 +272,7 @@ export class SolanaWeb3Service {
       this.walletState.set({
         connected: true,
         connecting: false,
+        airdropping: false,
         publicKey: pubkey,
         balanceLamports: 0,
         balanceSol: 0,
@@ -299,7 +301,7 @@ export class SolanaWeb3Service {
       sessionStorage.setItem('arkhe_ephemeral_v2', btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)))));
       sessionStorage.setItem('arkhe_ephemeral_v2_pubkey', publicKey);
     } catch { /* The in-memory wallet remains usable without session storage. */ }
-    this.walletState.set({ connected: true, connecting: false, publicKey, balanceLamports: 0, balanceSol: 0,
+    this.walletState.set({ connected: true, connecting: false, airdropping: false, publicKey, balanceLamports: 0, balanceSol: 0,
       providerType: 'ephemeral', walletName: 'Carteira Efêmera Devnet', cluster: this.selectedCluster(),
       lastUpdated: new Date().toISOString(), error: null });
     await this.refreshBalance();
