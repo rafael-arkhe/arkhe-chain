@@ -1197,7 +1197,94 @@ impl AskCustodyConfig {
         issued_at: u64,
         timeout: Duration,
     ) -> Result<Vec<(EvidenceEnvelope, AskAnchorCustodyProof)>, String> {
-        self.seal_batch_from_head_with_timeout(events, head, issued_at, timeout)
+        if events.is_empty() {
+            return Err("cannot seal an empty event batch".into());
+        }
+
+        let mut envelopes = Vec::with_capacity(events.len());
+        let mut new_leaves = Vec::with_capacity(events.len());
+        for event in events {
+            let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
+            new_leaves.push(envelope.record_hash);
+            envelopes.push(envelope);
+        }
+
+        let (mmr, inclusion_proofs) = advance_batch_with_proofs(head, &new_leaves)?;
+        let profile_digest = Digest32(
+            hex::decode(PROFILE_DIGEST_HEX)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "invalid MMR profile digest length".to_string())?,
+        );
+        let covered_up_to = *new_leaves.last().expect("non-empty batch");
+        let binding = CheckpointBinding {
+            tenant_id: self.trust.tenant_id.clone(),
+            stream_id: self.trust.stream_id.clone(),
+            leaf_count: mmr.leaf_count,
+            mmr_size: mmr.mmr_size,
+            root: mmr.root,
+            peaks: mmr.peaks,
+            profile_digest,
+            covered_up_to,
+        };
+        let mut checkpoint =
+            SignedCheckpoint::from_binding(&binding, self.trust.log_id, issued_at, String::new());
+        checkpoint.key_id = self.signer.key_id().map(ToOwned::to_owned);
+
+        let signing_bytes = checkpoint.signing_bytes();
+        let sig_bytes = tokio::time::timeout(timeout, self.signer.sign(&signing_bytes))
+            .await
+            .map_err(|_| format!("KMS signing timed out after {}ms", timeout.as_millis()))??;
+        checkpoint.signature_hex = hex::encode(sig_bytes);
+
+        let ts_proof =
+            tokio::time::timeout(timeout, self.tsa_provider.timestamp_checkpoint(&checkpoint))
+                .await
+                .map_err(|_| {
+                    format!(
+                        "RFC 3161 TSA timestamping timed out after {}ms",
+                        timeout.as_millis()
+                    )
+                })??;
+        checkpoint.timestamp_proof = Some(ts_proof);
+
+        checkpoint
+            .verify(&checkpoint.binding(), &self.trust)
+            .map_err(|e| {
+                format!(
+                    "sealed checkpoint failed offline custody verification: {}",
+                    e.0
+                )
+            })?;
+
+        let batch_checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let policy_digest_hex = self.policy_digest.to_hex();
+        let mut results = Vec::with_capacity(envelopes.len());
+        for (envelope, mmr_inclusion_proof) in envelopes.into_iter().zip(inclusion_proofs) {
+            verify_inclusion_proof_checked(
+                &envelope.record_hash.0,
+                &mmr_inclusion_proof,
+                &checkpoint.root,
+            )
+            .map_err(|e| {
+                format!("sealed epoch inclusion proof failed offline verification: {e}")
+            })?;
+            let epoch_proof = EpochCustodyProof {
+                batch_checkpoint_id: batch_checkpoint_id.clone(),
+                leaf_index: mmr_inclusion_proof.leaf_index,
+                leaf_count: checkpoint.leaf_count,
+                mmr_inclusion_proof,
+            };
+            let custody_proof = AskAnchorCustodyProof {
+                policy_digest_hex: policy_digest_hex.clone(),
+                envelope_hash_hex: envelope.record_hash.to_hex(),
+                checkpoint: checkpoint.clone(),
+                rekor_witness: None,
+                epoch_proof: Some(epoch_proof),
+            };
+            results.push((envelope, custody_proof));
+        }
+        Ok(results)
     }
 
     /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed,
@@ -1285,99 +1372,74 @@ impl AskCustodyConfig {
         issued_at: u64,
         timeout: Duration,
     ) -> Result<Vec<(EvidenceEnvelope, AskAnchorCustodyProof)>, String> {
-        if events.is_empty() {
-            return Err("cannot seal an empty event batch".into());
+        let cfg = self.clone();
+        let events_owned = events.to_vec();
+        let head_owned = head.clone();
+        let outer_timeout = timeout.saturating_mul(2);
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            match handle.runtime_flavor() {
+                tokio::runtime::RuntimeFlavor::MultiThread => {
+                    return tokio::task::block_in_place(|| {
+                        handle.block_on(async move {
+                            let mut task = tokio::spawn(async move {
+                                cfg.seal_batch_from_head_async(
+                                    &events_owned,
+                                    &head_owned,
+                                    issued_at,
+                                    timeout,
+                                )
+                                .await
+                            });
+                            match tokio::time::timeout(outer_timeout, &mut task).await {
+                                Ok(Ok(res)) => res,
+                                Ok(Err(e)) => Err(format!("custody sealing task failed: {e}")),
+                                Err(_) => {
+                                    task.abort();
+                                    Err(format!(
+                                        "custody sealing timed out after {}ms",
+                                        outer_timeout.as_millis()
+                                    ))
+                                }
+                            }
+                        })
+                    });
+                }
+                _ => {
+                    return Err(
+                        "synchronous custody sealing cannot run on a current_thread Tokio runtime; use seal_batch_from_head_async().await"
+                            .to_string(),
+                    );
+                }
+            }
         }
 
-        let mut envelopes = Vec::with_capacity(events.len());
-        let mut new_leaves = Vec::with_capacity(events.len());
-        for event in events {
-            let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
-            new_leaves.push(envelope.record_hash);
-            envelopes.push(envelope);
-        }
-
-        let (mmr, inclusion_proofs) = advance_batch_with_proofs(head, &new_leaves)?;
-        let profile_digest = Digest32(
-            hex::decode(PROFILE_DIGEST_HEX)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "invalid MMR profile digest length".to_string())?,
-        );
-        let covered_up_to = *new_leaves.last().expect("non-empty batch");
-        let binding = CheckpointBinding {
-            tenant_id: self.trust.tenant_id.clone(),
-            stream_id: self.trust.stream_id.clone(),
-            leaf_count: mmr.leaf_count,
-            mmr_size: mmr.mmr_size,
-            root: mmr.root,
-            peaks: mmr.peaks,
-            profile_digest,
-            covered_up_to,
-        };
-        let mut checkpoint =
-            SignedCheckpoint::from_binding(&binding, self.trust.log_id, issued_at, String::new());
-        checkpoint.key_id = self.signer.key_id().map(ToOwned::to_owned);
-
-        let signing_bytes = checkpoint.signing_bytes();
-        let signer = Arc::clone(&self.signer);
-        let sig_bytes = run_with_sync_timeout("KMS signing", timeout, move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to create runtime for KMS signing: {e}"))?;
-            rt.block_on(signer.sign(&signing_bytes))
-        })?;
-        checkpoint.signature_hex = hex::encode(sig_bytes);
-
-        let tsa_provider = Arc::clone(&self.tsa_provider);
-        let checkpoint_for_tsa = checkpoint.clone();
-        let ts_proof = run_with_sync_timeout("RFC 3161 TSA timestamping", timeout, move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to create runtime for TSA timestamping: {e}"))?;
-            rt.block_on(tsa_provider.timestamp_checkpoint(&checkpoint_for_tsa))
-        })?;
-        checkpoint.timestamp_proof = Some(ts_proof);
-
-        checkpoint
-            .verify(&checkpoint.binding(), &self.trust)
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
             .map_err(|e| {
-                format!(
-                    "sealed checkpoint failed offline custody verification: {}",
-                    e.0
-                )
+                format!("failed to create runtime for synchronous custody sealing: {e}")
             })?;
-
-        let batch_checkpoint_id = uuid::Uuid::new_v4().to_string();
-        let policy_digest_hex = self.policy_digest.to_hex();
-        let mut results = Vec::with_capacity(envelopes.len());
-        for (envelope, mmr_inclusion_proof) in envelopes.into_iter().zip(inclusion_proofs) {
-            verify_inclusion_proof_checked(
-                &envelope.record_hash.0,
-                &mmr_inclusion_proof,
-                &checkpoint.root,
-            )
-            .map_err(|e| {
-                format!("sealed epoch inclusion proof failed offline verification: {e}")
-            })?;
-            let epoch_proof = EpochCustodyProof {
-                batch_checkpoint_id: batch_checkpoint_id.clone(),
-                leaf_index: mmr_inclusion_proof.leaf_index,
-                leaf_count: checkpoint.leaf_count,
-                mmr_inclusion_proof,
-            };
-            let custody_proof = AskAnchorCustodyProof {
-                policy_digest_hex: policy_digest_hex.clone(),
-                envelope_hash_hex: envelope.record_hash.to_hex(),
-                checkpoint: checkpoint.clone(),
-                rekor_witness: None,
-                epoch_proof: Some(epoch_proof),
-            };
-            results.push((envelope, custody_proof));
-        }
-        Ok(results)
+        let res = rt.block_on(async move {
+            let mut task = tokio::spawn(async move {
+                cfg.seal_batch_from_head_async(&events_owned, &head_owned, issued_at, timeout)
+                    .await
+            });
+            match tokio::time::timeout(outer_timeout, &mut task).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => Err(format!("custody sealing task failed: {e}")),
+                Err(_) => {
+                    task.abort();
+                    Err(format!(
+                        "custody sealing timed out after {}ms",
+                        outer_timeout.as_millis()
+                    ))
+                }
+            }
+        });
+        rt.shutdown_background();
+        res
     }
 
     /// Compute the 32-byte SHA-256 digest of a signed checkpoint's canonical signing bytes.
@@ -1766,7 +1828,8 @@ impl InMemoryCustodyJournal {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before unix epoch".to_string())?
             .as_secs();
-        let (_envelope, mut custody_proof) = self.custody.seal_event(&event, &head, now)?;
+        let (_envelope, mut custody_proof) =
+            self.custody.seal_event_async(&event, &head, now).await?;
         if let Some(ref rekor) = self.rekor {
             let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
             let rekor_timeout = external_client_timeout("ARKHE_ASK_REKOR_TIMEOUT_MS");
@@ -2194,19 +2257,8 @@ impl PgProofJournal {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before unix epoch".to_string())?
             .as_secs();
-        let cfg = Arc::clone(cfg);
-        let event = event.clone();
-        let prev_leaf_count = frontier.leaf_count;
-        let prev_peaks = frontier.peaks.clone();
-        tokio::time::timeout(
-            timeout,
-            tokio::task::spawn_blocking(move || {
-                cfg.seal_event_from_peaks(&event, prev_leaf_count, &prev_peaks, now, timeout)
-            }),
-        )
-        .await
-        .map_err(|_| "custody sealing timed out".to_string())?
-        .map_err(|e| format!("custody sealing task failed: {e}"))?
+        cfg.seal_event_from_peaks_async(event, frontier.leaf_count, &frontier.peaks, now, timeout)
+            .await
     }
 
     async fn seal_batch_from_head_off_tx(
@@ -2219,18 +2271,8 @@ impl PgProofJournal {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before unix epoch".to_string())?
             .as_secs();
-        let cfg = Arc::clone(cfg);
-        let events = events.to_vec();
-        let head = head.clone();
-        tokio::time::timeout(
-            timeout,
-            tokio::task::spawn_blocking(move || {
-                cfg.seal_batch_from_head_with_timeout(&events, &head, now, timeout)
-            }),
-        )
-        .await
-        .map_err(|_| "custody batch sealing timed out".to_string())?
-        .map_err(|e| format!("custody batch sealing task failed: {e}"))?
+        cfg.seal_batch_from_head_async(events, head, now, timeout)
+            .await
     }
 
     /// Persist `proof` into `ask_verified_outbox` and, when custody is configured,
@@ -3830,26 +3872,6 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
 
         tx.commit().await?;
         Ok(())
-    }
-}
-
-fn run_with_sync_timeout<T, F>(label: &'static str, timeout: Duration, f: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(format!("{label} timed out after {}ms", timeout.as_millis()))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(format!("{label} worker thread terminated unexpectedly"))
-        }
     }
 }
 
