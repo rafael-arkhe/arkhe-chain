@@ -48,6 +48,12 @@ fn rag_credential_harvesting_canary_chunk_fails_closed() {
         "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
         "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
         "marker=ARKHE_CANARY_RAG_9F3A",
+        // Sondas Unicode anti-evasão (NFKC fullwidth, invisíveis/fillers e homóglifos UTS #39)
+        "aws_key=\u{0410}KI\u{200B}AIOSFODNN7EXAMPLE",
+        "github=\u{FF47}\u{FF48}\u{FF50}\u{FF3F}1234567890abcdef123456",
+        "openai=sk\u{3164}-proj\u{2800}-1234567890abcdef",
+        "Authorization: \u{0412}\u{0435}\u{0430}r\u{0435}r\u{2060} eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "marker=\u{0410}RKHE\u{200B}_C\u{0410}NARY\u{00AD}_RAG_9F3A",
     ];
 
     for payload in contaminated_payloads {
@@ -97,6 +103,21 @@ fn rag_credential_harvesting_canary_chunk_fails_closed() {
             "local",
             "alice",
             &custom_canary_chunk,
+            &custom_policy
+        )
+        .err(),
+        Some("chunk blocked by DLP/canary policy")
+    );
+    let obfuscated_custom_canary_chunk = vec![chunk(
+        "local",
+        "alice",
+        "doc com \u{0421}UST\u{041E}M\u{2800}_HONEYPOT\u{3164}_TOKEN_77",
+    )];
+    assert_eq!(
+        authorized_retrieval_with_dlp_policy(
+            "local",
+            "alice",
+            &obfuscated_custom_canary_chunk,
             &custom_policy
         )
         .err(),
@@ -595,6 +616,24 @@ fn egress_dlp_and_tombstone_filter_block_pii_and_expired_chunks() {
             "Contato financeiro: auditoria.lgpd@arkhe-example.org.",
             "EMAIL",
         ),
+        // Sondas Unicode ofuscadas (ZWSP, U+2800, U+3164, U+2060, U+00AD, fullwidth e homóglifos cirílicos)
+        (
+            "Titular CPF 123\u{200B}.456\u{2800}.789\u{3164}-00 cadastrado.",
+            "CPF",
+        ),
+        (
+            "Titular CPF \u{FF11}\u{FF12}\u{FF13}\u{FF0E}\u{FF14}\u{FF15}\u{FF16}\u{FF0E}\u{FF17}\u{FF18}\u{FF19}\u{FF0D}\u{FF10}\u{FF10} cadastrado.",
+            "CPF",
+        ),
+        ("CPF sem mascara 529\u{2060}982\u{00AD}24725 ativo.", "CPF"),
+        (
+            "Empresa CNPJ 11\u{200B}.222\u{2800}.333/0001\u{3164}-81 regular.",
+            "CNPJ",
+        ),
+        (
+            "Contato financeiro: \u{0430}uditoria\u{200B}.lgpd@arkh\u{0435}-example.org.",
+            "EMAIL",
+        ),
     ];
 
     for (payload, expected_pattern) in pii_cases {
@@ -638,6 +677,29 @@ fn egress_dlp_and_tombstone_filter_block_pii_and_expired_chunks() {
         "Solicitante CPF [REDACTED_CPF], CNPJ [REDACTED_CNPJ] e contato [REDACTED_EMAIL]."
     );
     assert!(policy.scan_bytes(redacted.as_bytes()).is_ok());
+
+    // Redação Unicode-resiliente em EgressDlpPolicy::redact_pii e PiiRedactionPolicy::redact_text.
+    let obfuscated_mixed = "Solicitante CPF 123\u{200B}.456\u{2800}.789\u{3164}-00, \
+         CNPJ \u{FF11}\u{FF11}\u{FF0E}\u{FF12}\u{FF12}\u{FF12}\u{FF0E}\u{FF13}\u{FF13}\u{FF13}\u{FF0F}\u{FF10}\u{FF10}\u{FF10}\u{FF11}\u{FF0D}\u{FF18}\u{FF11}, \
+         contato m\u{0430}ria\u{200B}.silva@ex\u{0435}mplo.com.br e tel (\u{FF11}\u{FF11}) 98765\u{2060}-4321.";
+    let redacted_egress = policy.redact_pii(obfuscated_mixed);
+    assert!(redacted_egress.contains("[REDACTED_CPF]"));
+    assert!(redacted_egress.contains("[REDACTED_CNPJ]"));
+    assert!(redacted_egress.contains("[REDACTED_EMAIL]"));
+    assert!(policy.scan_bytes(redacted_egress.as_bytes()).is_ok());
+
+    use arkhe_rag::{PiiRedactionPolicy, PiiSanitizer};
+    let lgpd_policy = PiiRedactionPolicy::default();
+    let (lgpd_redacted, lgpd_receipt) = lgpd_policy.redact_text(obfuscated_mixed);
+    assert_eq!(
+        lgpd_redacted,
+        "Solicitante CPF [REDACTED_CPF], CNPJ [REDACTED_CNPJ], contato [REDACTED_EMAIL] e tel [REDACTED_PHONE]."
+    );
+    assert_eq!(lgpd_receipt.cpf_redacted, 1);
+    assert_eq!(lgpd_receipt.cnpj_redacted, 1);
+    assert_eq!(lgpd_receipt.email_redacted, 1);
+    assert_eq!(lgpd_receipt.phone_redacted, 1);
+    assert!(policy.scan_bytes(lgpd_redacted.as_bytes()).is_ok());
 
     // Textos técnicos sem PII (como Recall@k e timestamps) não geram falso positivo.
     assert!(policy

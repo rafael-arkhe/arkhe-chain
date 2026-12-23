@@ -323,6 +323,54 @@ describe('C2paInspectionStore', () => {
     expect(store.dropzoneError()).toBe('Arquivo excede 25 MB.');
   });
 
+  it('reports pt-BR error state on inspectLocalAudio when POST /api/c2pa/inspect returns HTTP 200 non-JSON HTML', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('<!doctype html><html><body>Proxy Fallback</body></html>', {
+        status: 200,
+        headers: {'Content-Type': 'text/html; charset=utf-8'},
+      }),
+    );
+
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    await store.inspectLocalAudio('A', makeAudioFile('master_inverno.wav', bytes), bytes);
+
+    expect(store.c2paAInspectState()).toBe('failed');
+    expect(store.dropzoneError()).toContain('/api/c2pa/inspect');
+    expect(store.dropzoneError()).toMatch(/não-json|content-type inválido/i);
+    expect(store.intakeMessages().length).toBe(1);
+    expect(store.intakeMessages()[0].level).toBe('error');
+    expect(store.intakeMessages()[0].detail).toBe(store.dropzoneError());
+    expect(store.inspectionSettledSeq()).toBe(1);
+  });
+
+  it('reports pt-BR error state on inspectLocalAudio when POST /api/c2pa/inspect returns HTTP 200 corrupted JSON and preserves unavailable on network failure', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response('{json-corrompido', {
+        status: 200,
+        headers: {'Content-Type': 'application/json'},
+      }),
+    );
+
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    await store.inspectLocalAudio('A', makeAudioFile('corrupted.wav', bytes), bytes);
+
+    expect(store.c2paAInspectState()).toBe('failed');
+    expect(store.dropzoneError()).toContain('/api/c2pa/inspect');
+    expect(store.dropzoneError()).toMatch(/json inválida ou corrompida/i);
+    expect(store.intakeMessages().length).toBe(1);
+    expect(store.intakeMessages()[0].level).toBe('error');
+
+    // Network/transport failure must still fall back to 'unavailable' without dropzoneError
+    fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await store.inspectLocalAudio('B', makeAudioFile('offline.wav', bytes), bytes);
+
+    expect(store.c2paBInspectState()).toBe('unavailable');
+    expect(store.dropzoneError()).toBeNull();
+    expect(store.intakeMessages().length).toBe(1);
+  });
+
   it('locks demo integrity and trust toggles for local uploads and allows them for demo scenarios', () => {
     const scenarios = buildSampleScenarios();
     store.resetBothToDemo(scenarios[0]);

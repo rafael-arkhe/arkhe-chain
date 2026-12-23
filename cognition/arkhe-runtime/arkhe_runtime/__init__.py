@@ -14,6 +14,16 @@ try:
 except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imports
     AgenticCognitiveCycle = None  # type: ignore[assignment,misc]
 
+try:
+    from arkhe_runtime.softspace2_governance import (
+        M7GovernanceGate,
+        RetrievedMemoryTaintGuard,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imports
+    M7GovernanceGate = None  # type: ignore[assignment,misc]
+    RetrievedMemoryTaintGuard = None  # type: ignore[assignment,misc]
+
+from arkhe_runtime.softspace2_kv_lifecycle import Softspace2KvLifecycleController
 from arkhe_runtime.softspace2_phase0 import (
     PHASE0_OD_IDS,
     CapacitySpecification,
@@ -30,6 +40,9 @@ from arkhe_runtime.softspace2_phase0 import (
 
 __all__ = [
     "AgenticCognitiveCycle",
+    "M7GovernanceGate",
+    "RetrievedMemoryTaintGuard",
+    "Softspace2KvLifecycleController",
     "PHASE0_OD_IDS",
     "CapacitySpecification",
     "CapacityUnit",

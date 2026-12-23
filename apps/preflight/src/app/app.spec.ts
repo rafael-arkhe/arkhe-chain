@@ -1943,4 +1943,34 @@ describe('App (Arkhe Preflight Studio)', () => {
       expect(dismissBtn!.classList.contains('preflight-target-min')).toBe(true);
     }
   });
+
+  it('renders MatrixTabComponent check details modal close button with WCAG 2.2 SC 2.5.8 target size classes', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    app.setTab('matrix');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const triggerBtn = el.querySelector<HTMLButtonElement>('app-matrix-tab tbody button');
+    expect(triggerBtn, 'Botão de item na tabela de MatrixTabComponent deve existir').toBeTruthy();
+    triggerBtn!.click();
+    fixture.detectChanges();
+
+    const dialog = el.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog, 'Modal de detalhes da verificação deve estar aberto').toBeTruthy();
+
+    const closeBtn = dialog!.querySelector<HTMLButtonElement>('button[aria-label="Fechar detalhes da verificação"]');
+    expect(closeBtn, 'Botão de fechar do modal em MatrixTabComponent deve existir').toBeTruthy();
+    expect(closeBtn!.classList.contains('inline-flex')).toBe(true);
+    expect(closeBtn!.classList.contains('items-center')).toBe(true);
+    expect(closeBtn!.classList.contains('justify-center')).toBe(true);
+    expect(closeBtn!.classList.contains('min-w-6')).toBe(true);
+    expect(closeBtn!.classList.contains('min-h-6')).toBe(true);
+    expect(closeBtn!.classList.contains('preflight-target-min')).toBe(true);
+  });
 });

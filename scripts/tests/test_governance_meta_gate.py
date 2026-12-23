@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "formal" / "proof" / "detinfer"))
 
 import check_eu_ai_act_gpai as ceag  # noqa: E402
 import check_formal_lockfile as cfl  # noqa: E402
+import check_nist_ai_rmf_matrix as nist_rmf  # noqa: E402
 import check_python_undefined_names as cpun  # noqa: E402
 import generate_release_policies as grp  # noqa: E402
 import release_governance_contract as rgc  # noqa: E402
@@ -192,6 +193,7 @@ class GovernanceCliSmokeTests(unittest.TestCase):
         "scripts/check_python_undefined_names.py",
         "scripts/sync_constitutional_invariants.py",
         "scripts/check_ci_ignored_tests.py",
+        "scripts/check_nist_ai_rmf_matrix.py",
         "tools/scripts/check_repo_hygiene.py",
     )
 
@@ -217,6 +219,7 @@ class GovernanceCliSmokeTests(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts/check_release_gates.py"), "--check"],
             [sys.executable, str(ROOT / "scripts/sync_constitutional_invariants.py"), "--check"],
             [sys.executable, str(ROOT / "scripts/check_ci_ignored_tests.py")],
+            [sys.executable, str(ROOT / "scripts/check_nist_ai_rmf_matrix.py")],
             [sys.executable, str(ROOT / "tools/scripts/check_repo_hygiene.py")],
         ):
             with self.subTest(cmd=cmd[1:]):
@@ -351,6 +354,86 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             bad_json.write_text("{not-valid-json", encoding="utf-8")
             v_bad_json, _ = ceag.validate_package_file(bad_json, repo_root=ROOT)
             self.assertEqual([v.code for v in v_bad_json], [ceag.ERR_INVALID_JSON])
+
+
+class NistAiRmfMatrixTests(unittest.TestCase):
+    """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""
+
+    def test_schema_contract_declares_required_functions_and_ai_600_1_risks(self) -> None:
+        self.assertEqual(nist_rmf.REQUIRED_RMF_FUNCTIONS, ("Govern", "Map", "Measure", "Manage"))
+        self.assertEqual(
+            set(nist_rmf.REQUIRED_AI_600_1_RISKS),
+            {
+                "cbrn",
+                "confabulation",
+                "information_security",
+                "data_privacy_lgpd",
+                "dangerous_content_toxicity",
+                "supply_chain_aibom",
+                "incident_response",
+            },
+        )
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_nist_ai_rmf_matrix.py"), "--print-schema"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        schema = json.loads(proc.stdout)
+        self.assertEqual(schema["properties"]["schema_version"]["const"], nist_rmf.SCHEMA_VERSION)
+
+    def test_real_repository_matrix_passes_fail_closed_validation(self) -> None:
+        matrix_path = ROOT / nist_rmf.DEFAULT_MATRIX_REL
+        self.assertTrue(matrix_path.is_file(), msg=f"Matriz ausente: {matrix_path}")
+        violations = nist_rmf.validate_matrix_file(matrix_path, ROOT)
+        self.assertEqual(
+            violations,
+            [],
+            msg="\n".join(v.format_annotation() for v in violations),
+        )
+
+    def test_fails_closed_when_required_rmf_function_is_deleted(self) -> None:
+        payload = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        payload["nist_ai_rmf_1_0"].pop("Manage", None)
+        violations = nist_rmf.validate_matrix_payload(payload, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_RMF_FUNCTION_MISSING for v in violations),
+            msg=violations,
+        )
+
+    def test_fails_closed_when_required_ai_600_1_risk_is_deleted(self) -> None:
+        payload = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        payload["nist_ai_600_1_genai_profile"].pop("cbrn", None)
+        violations = nist_rmf.validate_matrix_payload(payload, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_AI_600_1_RISK_MISSING for v in violations),
+            msg=violations,
+        )
+
+    def test_fails_closed_when_local_artifact_does_not_exist_or_traverses(self) -> None:
+        payload = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        payload["nist_ai_rmf_1_0"]["Govern"][0]["local_artifacts"].append(
+            "docs/compliance/artefato-inexistente-sentinel.md"
+        )
+        violations = nist_rmf.validate_matrix_payload(payload, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_LOCAL_ARTIFACT_MISSING for v in violations),
+            msg=violations,
+        )
+
+        payload_traversal = json.loads(
+            (ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8")
+        )
+        payload_traversal["nist_ai_600_1_genai_profile"]["supply_chain_aibom"][
+            "local_artifacts"
+        ].append("../fora-do-repo.txt")
+        violations_traversal = nist_rmf.validate_matrix_payload(payload_traversal, ROOT)
+        self.assertTrue(
+            any(v.code == nist_rmf.ERR_PATH_TRAVERSAL for v in violations_traversal),
+            msg=violations_traversal,
+        )
 
 
 if __name__ == "__main__":
