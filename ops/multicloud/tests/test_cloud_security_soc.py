@@ -601,6 +601,104 @@ def test_soc_indicator_removal_falco_and_alert_present() -> None:
         )
 
 
+def test_soc_rules_cover_ai_exfiltration_and_rag_collection() -> None:
+    """Garante cobertura SOC para Exfiltração DLP e Collection RAG (PB-IR-07) com falha fail-closed."""
+    soc_rules_path = PROMETHEUS / "soc-security-rules.yml"
+    soc_doc = yaml.safe_load(soc_rules_path.read_text(encoding="utf-8"))
+    groups = {g["name"]: g for g in soc_doc.get("groups", []) if isinstance(g, dict)}
+    assert "arkhe-soc-security" in groups, (
+        "Grupo obrigatório `arkhe-soc-security` ausente em ops/prometheus/soc-security-rules.yml."
+    )
+
+    rules_by_name = {
+        r["alert"]: r
+        for r in groups["arkhe-soc-security"].get("rules", [])
+        if isinstance(r, dict) and "alert" in r
+    }
+    expected_specs = {
+        "ArkheSocAiEgressDlpExfiltrationDetected": (
+            "arkhe_serving_egress_dlp_blocks_total",
+            "ai-exfiltration",
+            "critical",
+            "exfiltration",
+            "ops/runbooks/ir-playbooks.md#ArkheSocAiEgressDlpExfiltrationDetected",
+        ),
+        "ArkheSocRagSecurityCollectionSpike": (
+            "arkhe_rag_security_rejections_total",
+            "rag-collection-violation",
+            "warning",
+            "collection",
+            "ops/runbooks/ir-playbooks.md#ArkheSocRagSecurityCollectionSpike",
+        ),
+    }
+
+    ir_text = (ROOT / "ops/runbooks/ir-playbooks.md").read_text(encoding="utf-8")
+    assert "PB-IR-07" in ir_text
+
+    for alert_name, (
+        expected_metric,
+        expected_category,
+        expected_severity,
+        expected_tactic,
+        expected_runbook,
+    ) in expected_specs.items():
+        assert alert_name in rules_by_name, (
+            f"Alerta obrigatório `{alert_name}` ausente no grupo `arkhe-soc-security`."
+        )
+        rule = rules_by_name[alert_name]
+        assert expected_metric in str(rule.get("expr") or ""), (
+            f"Expressão de `{alert_name}` deve referenciar `{expected_metric}`."
+        )
+        labels = rule.get("labels") or {}
+        assert labels.get("category") == expected_category
+        assert labels.get("severity") == expected_severity
+        assert labels.get("mitre_atlas_tactic") == expected_tactic
+        assert str(labels.get("soc")).lower() == "true"
+        assert labels.get("pager") == "oncall-soc"
+        annotations = rule.get("annotations") or {}
+        assert annotations.get("runbook_url") == expected_runbook
+        assert annotations.get("mttd_target") and annotations.get("mttr_target")
+        assert f"## {alert_name}" in ir_text
+
+    promtool_test_doc = yaml.safe_load(
+        (PROMETHEUS / "soc-security-rules.test.yml").read_text(encoding="utf-8")
+    )
+    tested_alerts = {
+        case.get("alertname")
+        for test_block in (promtool_test_doc.get("tests") or [])
+        if isinstance(test_block, dict)
+        for case in (test_block.get("alert_rule_test") or [])
+        if isinstance(case, dict)
+    }
+    for alert_name in expected_specs:
+        assert alert_name in tested_alerts, (
+            f"Alerta `{alert_name}` deve possuir caso de teste em ops/prometheus/soc-security-rules.test.yml."
+        )
+
+    runbooks = ROOT / "ops/runbooks"
+    for dropped_alert in expected_specs:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            mut_path = prom_copy / "soc-security-rules.yml"
+            mut_doc = yaml.safe_load(mut_path.read_text(encoding="utf-8"))
+            for grp in mut_doc.get("groups", []):
+                grp["rules"] = [r for r in grp.get("rules", []) if r.get("alert") != dropped_alert]
+            mut_path.write_text(yaml.safe_dump(mut_doc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert "PROM_SOC_AI_EXFIL_RAG_SECURITY_ALERT_MISSING" in codes, (
+                f"Remover `{dropped_alert}` deveria falhar com "
+                f"PROM_SOC_AI_EXFIL_RAG_SECURITY_ALERT_MISSING, obtido: {findings}"
+            )
+
+
 def test_soc_discovery_falco_and_alert_present() -> None:
     """Garante presença da cadeia Falco -> Prometheus -> Runbook para MITRE ATLAS Discovery."""
     falco_path = PROMETHEUS / "falco/arkhe-runtime-rules.yaml"
@@ -747,6 +845,9 @@ class CloudSecuritySocTests(unittest.TestCase):
 
     def test_soc_rules_cover_ai_cost_harvesting_dos_and_rag_chaff(self) -> None:
         test_soc_rules_cover_ai_cost_harvesting_dos_and_rag_chaff()
+
+    def test_soc_rules_cover_ai_exfiltration_and_rag_collection(self) -> None:
+        test_soc_rules_cover_ai_exfiltration_and_rag_collection()
 
     def test_soc_indicator_removal_falco_and_alert_present(self) -> None:
         test_soc_indicator_removal_falco_and_alert_present()

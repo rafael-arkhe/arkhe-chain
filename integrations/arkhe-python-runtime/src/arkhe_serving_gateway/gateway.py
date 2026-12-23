@@ -34,6 +34,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .contracts import (
     METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL,
     METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
+    METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL,
     PROBLEM_JSON_CONTENT_TYPE,
     AsyncInferenceJobRequest,
     AsyncJobEnqueueResponse,
@@ -464,6 +465,7 @@ class EgressDlpScanner:
         )
         self._v1_evidence_log: list[V1EvidenceEntry] = []
         self._h5_ledger: dict[str, FinalitySinkState] = {}
+        self._dlp_blocks_total: dict[tuple[str, str], int] = {}
 
     @property
     def policy(self) -> EgressDlpPolicy:
@@ -509,6 +511,8 @@ class EgressDlpScanner:
             h5_anchor_digest=hashlib.sha256(digest_input).hexdigest(),
         )
         self._v1_evidence_log.append(entry)
+        block_key = (reason.value, tripwire_channel.value)
+        self._dlp_blocks_total[block_key] = self._dlp_blocks_total.get(block_key, 0) + 1
         return entry
 
     def verify_r0_receipt(
@@ -725,6 +729,19 @@ class EgressDlpScanner:
                         )
 
         return DlpScanDecision(allowed=True)
+
+    def render_prometheus_metrics(self) -> str:
+        """Renderiza o contrato Prometheus `arkhe_serving_egress_dlp_blocks_total{reason,tripwire}` sem PII."""
+        lines = [
+            f"# HELP {METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL} "
+            "Total de bloqueios fail-closed de exfiltracao DLP no egress SSE por motivo e tripwire.",
+            f"# TYPE {METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL} counter",
+        ]
+        for (reason, tripwire), count in sorted(self._dlp_blocks_total.items()):
+            lines.append(
+                f'{METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL}{{reason="{reason}",tripwire="{tripwire}"}} {count}'
+            )
+        return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -3729,6 +3746,7 @@ def create_serving_gateway_app(
             for part in (
                 metrics.render_prometheus(),
                 quota_guard.render_prometheus_metrics(),
+                active_dlp_scanner.render_prometheus_metrics(),
             )
             if part.strip()
         ]

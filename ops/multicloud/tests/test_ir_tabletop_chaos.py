@@ -899,6 +899,140 @@ def test_tabletop_indicator_removal_triggers_quarantine() -> None:
         assert "PB_IR_06_V1_H5_INTEGRITY_CHECK_INVALID" in tampered_codes
 
 
+def test_tabletop_ai_exfiltration_triggers_containment() -> None:
+    """Cenário tabletop PB-IR-07: ArkheSocAiEgressDlpExfiltrationDetected e ArkheSocRagSecurityCollectionSpike."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    assert "ArkheSocAiEgressDlpExfiltrationDetected" in soc_rules, (
+        "Alerta obrigatório `ArkheSocAiEgressDlpExfiltrationDetected` ausente em soc-security-rules.yml."
+    )
+    assert "ArkheSocRagSecurityCollectionSpike" in soc_rules, (
+        "Alerta obrigatório `ArkheSocRagSecurityCollectionSpike` ausente em soc-security-rules.yml."
+    )
+
+    exfil_rule = soc_rules["ArkheSocAiEgressDlpExfiltrationDetected"]
+    assert exfil_rule["severity"] == "critical"
+    assert exfil_rule["category"] == "ai-exfiltration"
+
+    exfil_webhook = _build_instance_alertmanager_webhook(
+        exfil_rule,
+        instance="arkhe-serving-gateway:8000",
+        starts_at="2026-12-22T14:00:10Z",
+        siem="arkhe-serving-gateway",
+    )
+
+    # 1. Modo runtime para exfiltração DLP (SEV-1): aciona TRACE L5 (emergency.halt=true + revogação de sessão)
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-exfil-runtime-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-ai-exfil.json"
+        bundle_dir = tmp_path / "bundle-pb07-exfil"
+        state_dir = tmp_path / "runtime-state"
+        alert_file.write_text(json.dumps(exfil_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "runtime",
+            "--output-dir",
+            str(bundle_dir),
+            "--runtime-state-dir",
+            str(state_dir),
+            "--detected-at",
+            "2026-12-22T14:00:00Z",
+            "--contained-at",
+            "2026-12-22T14:00:30Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-07 exfiltração runtime: {proc.stderr}\n{proc.stdout}"
+        )
+
+        props = (state_dir / "arkhe-chain.properties").read_text(encoding="utf-8")
+        assert "emergency.halt=true" in props
+
+        revocations = json.loads(
+            (state_dir / "session-revocations.json").read_text(encoding="utf-8")
+        )
+        assert revocations["fail_closed"] is True
+        assert revocations["alertname"] == "ArkheSocAiEgressDlpExfiltrationDetected"
+        assert revocations["target_instance"] == "arkhe-serving-gateway:8000"
+
+        timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+        assert timeline["mttd_seconds"] == 10.0
+        assert timeline["mttr_containment_seconds"] == 20.0
+        assert timeline["playbook_mttr_ceiling_seconds"] == 300.0
+        assert timeline["within_mttr_sla"] is True
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # 2. Modo dry-run Kubernetes para exfiltração DLP: aplica NetworkPolicy deny-all sem deletar pod
+    exfil_k8s_webhook = _build_alertmanager_webhook(
+        exfil_rule,
+        namespace="arkhe-prod",
+        pod="arkhe-serving-gateway-6b9d7f5c4-k8m2n",
+        starts_at="2026-12-22T14:05:10Z",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-exfil-k8s-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-ai-exfil-k8s.json"
+        bundle_dir = tmp_path / "bundle-pb07-exfil-k8s"
+        alert_file.write_text(json.dumps(exfil_k8s_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "dry-run",
+            "--output-dir",
+            str(bundle_dir),
+            "--detected-at",
+            "2026-12-22T14:05:00Z",
+            "--contained-at",
+            "2026-12-22T14:05:40Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI falhou para PB-IR-07 exfiltração dry-run: {proc.stderr}\n{proc.stdout}"
+        )
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["label_patch"]["metadata"]["labels"][ir.QUARANTINE_LABEL_KEY] == "true"
+        assert plan["network_policy"]["spec"]["ingress"] == []
+        assert plan["network_policy"]["spec"]["egress"] == []
+
+        verify_proc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert json.loads(verify_proc.stdout)["ok"] is True
+
+    # 3. Cenário SEV-2 para ArkheSocRagSecurityCollectionSpike (Collection RAG)
+    rag_rule = soc_rules["ArkheSocRagSecurityCollectionSpike"]
+    assert rag_rule["severity"] == "warning"
+    assert rag_rule["category"] == "rag-collection-violation"
+    rag_webhook = _build_instance_alertmanager_webhook(
+        rag_rule,
+        instance="arkhe-ask:3000",
+        starts_at="2026-12-22T14:10:15Z",
+        siem="arkhe-rag",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-rag-") as tmp:
+        bundle_dir = Path(tmp) / "bundle-pb07-rag"
+        _, verification = ir.execute_incident_response(
+            rag_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-22T14:10:00Z",
+            contained_at="2026-12-22T14:10:45Z",
+        )
+        assert verification.ok, (
+            f"Falha para ArkheSocRagSecurityCollectionSpike: {verification.findings}"
+        )
+        rag_meta = json.loads((bundle_dir / "incident-metadata.json").read_text(encoding="utf-8"))
+        assert rag_meta["alert"]["severity_level"] == "SEV-2"
+        assert rag_meta["alert"]["category"] == "rag-collection-violation"
+
+
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
     """Extrai regras de alerta de ``soc-security-rules.yml`` usando apenas stdlib."""
     text = path.read_text(encoding="utf-8")
@@ -1359,6 +1493,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
     def test_tabletop_indicator_removal_triggers_quarantine(self) -> None:
         """Cenário tabletop PB-IR-06 (Indicator Removal) aciona quarentena e forense."""
         test_tabletop_indicator_removal_triggers_quarantine()
+
+    def test_tabletop_ai_exfiltration_triggers_containment(self) -> None:
+        """Cenário tabletop PB-IR-07 (Exfiltração DLP e Collection RAG) aciona contenção."""
+        test_tabletop_ai_exfiltration_triggers_containment()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""
