@@ -85,6 +85,12 @@ repos:
         language: system
         files: '^(.*migrations/.*\.sql|scripts/check_sql_migrations_zero_downtime\.py)$'
         pass_filenames: false
+      - id: openapi-breaking-check
+        name: Verificador de compatibilidade retroativa OpenAPI 3.1
+        entry: python3 scripts/check_openapi_breaking.py --check-breaking origin/main
+        language: system
+        files: 'openapi\.json$'
+        pass_filenames: false
       - id: repo-hygiene
         name: Verificador de higiene do repositório
         entry: python3 tools/scripts/check_repo_hygiene.py

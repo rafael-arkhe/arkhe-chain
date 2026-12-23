@@ -1035,7 +1035,35 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
     rmSync(fixtureDir, { recursive: true, force: true });
   }
 
-  // (2) Execução raiz sobre o repositório real deve cobrir todas as 6 apps web e sair com exit 0
+  // (2) Contrato de regressão em apps/arkhe-intra/public/offline/style.css (.clear-trust):
+  //     garante font-size >= 13px e espaçamento estritamente em múltiplos de 4px
+  const clearTrustMatch = offlineCss.match(/\.clear-trust\s*\{([^}]+)\}/);
+  assert.ok(
+    clearTrustMatch,
+    'apps/arkhe-intra/public/offline/style.css deve declarar a regra .clear-trust',
+  );
+  const clearTrustBody = clearTrustMatch[1];
+  for (const fontMatch of clearTrustBody.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi)) {
+    const px = Number(fontMatch[1]);
+    assert.ok(
+      px >= 13,
+      `.clear-trust em apps/arkhe-intra/public/offline/style.css não pode usar font-size < 13px (encontrado: ${px}px)`,
+    );
+  }
+  for (const spacingDecl of clearTrustBody.matchAll(
+    /\b(?:padding(?:-(?:top|right|bottom|left))?|gap|margin(?:-(?:top|right|bottom|left))?)\s*:\s*([^;]+)/gi,
+  )) {
+    for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.equal(
+        px % 4,
+        0,
+        `.clear-trust em apps/arkhe-intra/public/offline/style.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+      );
+    }
+  }
+
+  // (3) Execução raiz sobre o repositório real deve cobrir todas as 6 apps web e sair com exit 0
   const allAppsRes = spawnSync(process.execPath, scriptArgs, {
     cwd: repoRoot,
     encoding: 'utf8',

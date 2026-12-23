@@ -43,7 +43,7 @@ spec:
               app: arkhe-verify-api
       containers:
         - name: verify
-          image: ghcr.io/rafael-arkhe/arkhe-provenance-mcp:v0.1.0-alpha.1
+          image: ghcr.io/rafael-arkhe/arkhe-provenance-mcp@sha256:fc55e21615680ad014734b09b77f7f8acf242dbf6c4e896c76de005aae7fcb48
           imagePullPolicy: IfNotPresent
           args: ["serve", "--bind", "0.0.0.0:8080"]
           ports:
