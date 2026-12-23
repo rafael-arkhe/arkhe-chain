@@ -105,6 +105,7 @@ PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
 )
 
 PATCHWORK_V2_ITEM_IDS: tuple[str, ...] = tuple(PATCHWORK_V2_ITEM_DESCRIPTIONS.keys())
+AACA_BOUND_PATCHWORK_ITEMS: frozenset[str] = frozenset({"B2", "B4", "D4", "F3", "G1", "G2"})
 SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES: tuple[str, ...] = (".py", ".rs", ".t.sol")
 MAX_INTERNAL_EVIDENCE_LEVEL: int = 3
 _TEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -195,6 +196,26 @@ class ExecutableEvidenceRef:
             "test_name": self.test_name,
             "passed": self.passed,
             "evidence_digest": self.evidence_digest,
+        }
+
+
+@dataclass(frozen=True)
+class AacaPatchworkEvidenceRef:
+    """Referência de evidência executável AACA vinculada a um item algorítmico da checklist."""
+
+    algorithm_id: str
+    card_digest: str
+    mechanism_removed: str
+    derived_epistemic_state: str
+    artifact_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "algorithm_id": self.algorithm_id,
+            "card_digest": self.card_digest,
+            "mechanism_removed": self.mechanism_removed,
+            "derived_epistemic_state": self.derived_epistemic_state,
+            "artifact_digest": self.artifact_digest,
         }
 
 
@@ -343,6 +364,7 @@ class PatchworkItemAssessment:
     level: int = 0
     evidence: tuple[ExecutableEvidenceRef, ...] = ()
     notes: str = ""
+    aaca_evidence: tuple[AacaPatchworkEvidenceRef, ...] = ()
 
     def __post_init__(self) -> None:
         if self.item_id not in PATCHWORK_V2_ITEM_DESCRIPTIONS:
@@ -401,6 +423,7 @@ class PatchworkItemAssessment:
             "description": PATCHWORK_V2_ITEM_DESCRIPTIONS[self.item_id],
             "level": self.level,
             "evidence": [ref.to_dict() for ref in self.evidence],
+            "aaca_evidence": [ref.to_dict() for ref in self.aaca_evidence],
             "notes": self.notes,
         }
 
@@ -416,6 +439,7 @@ def _compute_scorecard_digest(
             item_id: {
                 "level": items[item_id].level,
                 "evidence": [ref.to_dict() for ref in items[item_id].evidence],
+                "aaca_evidence": [ref.to_dict() for ref in items[item_id].aaca_evidence],
             }
             for item_id in PATCHWORK_V2_ITEM_IDS
         },
