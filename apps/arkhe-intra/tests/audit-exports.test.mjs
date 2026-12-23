@@ -724,3 +724,43 @@ test('audit export computes digest in streaming without O(N) readFileSync, purge
     'Expired audit_export_jobs row past metadata retention cutoff must be deleted',
   );
 });
+
+test('offline_app_registers_service_worker_with_trusted_types_app_html_policy', () => {
+  const offlineAppSrc = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8');
+
+  assert.equal(
+    /navigator\.serviceWorker\.register\s*\(\s*['"`]/.test(offlineAppSrc),
+    false,
+    'public/offline/app.mjs não pode passar string literal diretamente a navigator.serviceWorker.register()',
+  );
+  assert.match(
+    offlineAppSrc,
+    /trustedTypes\.createPolicy\s*\(\s*['"]app-html['"]/,
+    'public/offline/app.mjs deve criar a política nomeada app-html via window.trustedTypes.createPolicy',
+  );
+  assert.match(
+    offlineAppSrc,
+    /createScriptURL\s*\(/,
+    'política app-html em public/offline/app.mjs deve implementar createScriptURL',
+  );
+  assert.match(
+    offlineAppSrc,
+    /['"]\/offline\/sw\.js['"]/,
+    'public/offline/app.mjs deve manter allowlist exata para /offline/sw.js',
+  );
+  assert.match(
+    offlineAppSrc,
+    /throw\s+new\s+TypeError\s*\(/,
+    'política app-html deve lançar TypeError para URLs fora da allowlist /offline/sw.js',
+  );
+  assert.equal(
+    /navigator\.serviceWorker\.register[\s\S]*?\}\s*catch\s*\{/.test(offlineAppSrc),
+    false,
+    'public/offline/app.mjs não pode descartar silenciosamente erros de Trusted Types em catch cego',
+  );
+  assert.match(
+    offlineAppSrc,
+    /instanceof\s+TypeError/,
+    'public/offline/app.mjs deve distinguir e não descartar silenciosamente TypeError no registro do Service Worker',
+  );
+});

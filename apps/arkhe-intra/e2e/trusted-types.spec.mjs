@@ -350,4 +350,147 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
       writeFileSync(EVIDENCE_PATH, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
     }
   });
+
+  test('registra o Service Worker em /offline/index.html via TrustedScriptURL (app-html) ao clicar em #prepare sem violações nem TypeError', async ({
+    page,
+    browserName,
+  }) => {
+    await page.addInitScript(() => {
+      const violations = [];
+      const swCalls = [];
+      const unhandledErrors = [];
+
+      const recordViolation = (source, event) => {
+        violations.push({
+          source,
+          violatedDirective: event.violatedDirective || '',
+          effectiveDirective: event.effectiveDirective || '',
+          blockedURI: event.blockedURI || '',
+          sample: event.sample || '',
+          disposition: event.disposition || '',
+        });
+      };
+
+      document.addEventListener('securitypolicyviolation', (event) => {
+        recordViolation('document', event);
+      });
+      window.addEventListener('securitypolicyviolation', (event) => {
+        recordViolation('window', event);
+      });
+      window.addEventListener('unhandledrejection', (event) => {
+        const reason = event.reason;
+        unhandledErrors.push({
+          kind: 'unhandledrejection',
+          name: reason?.name || typeof reason,
+          message: reason?.message || String(reason),
+        });
+      });
+
+      if (navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+        const originalRegister = navigator.serviceWorker.register.bind(navigator.serviceWorker);
+        navigator.serviceWorker.register = function patchedRegister(scriptUrl, options) {
+          const isTrustedScriptURL =
+            typeof window.trustedTypes !== 'undefined' &&
+            typeof window.trustedTypes.isScriptURL === 'function' &&
+            window.trustedTypes.isScriptURL(scriptUrl);
+          const entry = {
+            isTrustedScriptURL,
+            scriptUrlText: String(scriptUrl),
+            argType: typeof scriptUrl,
+            scope: options?.scope || null,
+            errorName: null,
+            errorMessage: null,
+          };
+          swCalls.push(entry);
+          try {
+            const result = originalRegister(scriptUrl, options);
+            return Promise.resolve(result).catch((err) => {
+              entry.errorName = err?.name || 'Error';
+              entry.errorMessage = err?.message || String(err);
+              throw err;
+            });
+          } catch (err) {
+            entry.errorName = err?.name || 'Error';
+            entry.errorMessage = err?.message || String(err);
+            throw err;
+          }
+        };
+      }
+
+      window.__offlineSwProbe = {
+        getViolations: () => violations.slice(),
+        getSwCalls: () => swCalls.slice(),
+        getUnhandledErrors: () => unhandledErrors.slice(),
+      };
+    });
+
+    const pageErrors = [];
+    const cspConsoleErrors = [];
+    page.on('pageerror', (err) => {
+      pageErrors.push({ name: err.name, message: err.message });
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && /Content Security Policy|TrustedScriptURL|Trusted Types/i.test(msg.text())) {
+        cspConsoleErrors.push(msg.text());
+      }
+    });
+
+    const response = await page.goto('/offline/index.html', { waitUntil: 'domcontentloaded' });
+    expect(response, 'Resposta ausente em /offline/index.html').not.toBeNull();
+    expect(response.status(), '/offline/index.html retornou erro HTTP').toBeLessThan(400);
+    await page.waitForLoadState('load');
+
+    const prepareButton = page.locator('#prepare');
+    const offlineStatus = page.locator('#offline-status');
+    await expect(prepareButton).toBeVisible();
+
+    // Primeiro clique: registra o Service Worker via política app-html
+    await prepareButton.click();
+    await expect(offlineStatus).toHaveText(/Verificador (offline preparado|instalado)\./);
+
+    // Segundo clique: confirma reuso singleton da política app-html sem allow-duplicates
+    await prepareButton.click();
+    await expect(offlineStatus).toHaveText(/Verificador (offline preparado|instalado)\./);
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/offline-sw-trusted-types-chromium.png', fullPage: true });
+    }
+
+    const probe = await page.evaluate(() => ({
+      hasTrustedTypes: typeof window.trustedTypes !== 'undefined',
+      violations: window.__offlineSwProbe ? window.__offlineSwProbe.getViolations() : [],
+      swCalls: window.__offlineSwProbe ? window.__offlineSwProbe.getSwCalls() : [],
+      unhandledErrors: window.__offlineSwProbe ? window.__offlineSwProbe.getUnhandledErrors() : [],
+    }));
+
+    expect(
+      probe.violations,
+      `Eventos securitypolicyviolation inesperados ao clicar em #prepare: ${JSON.stringify(probe.violations)}`,
+    ).toEqual([]);
+    expect(
+      cspConsoleErrors,
+      `Erros de CSP/Trusted Types no console ao clicar em #prepare: ${JSON.stringify(cspConsoleErrors)}`,
+    ).toEqual([]);
+    expect(
+      pageErrors,
+      `Erros não capturados (incluindo TypeError) ao clicar em #prepare: ${JSON.stringify(pageErrors)}`,
+    ).toEqual([]);
+    expect(
+      probe.unhandledErrors,
+      `Rejeições não tratadas ao clicar em #prepare: ${JSON.stringify(probe.unhandledErrors)}`,
+    ).toEqual([]);
+    expect(probe.swCalls.length, 'navigator.serviceWorker.register deve ser chamado ao clicar em #prepare').toBeGreaterThanOrEqual(2);
+
+    for (const call of probe.swCalls) {
+      expect(call.scriptUrlText).toBe('/offline/sw.js');
+      expect(call.scope).toBe('/offline/');
+      expect(call.errorName, `Registro do Service Worker falhou com ${call.errorName}: ${call.errorMessage}`).toBeNull();
+      if (browserName === 'chromium' && probe.hasTrustedTypes) {
+        expect(
+          call.isTrustedScriptURL,
+          `navigator.serviceWorker.register deve receber TrustedScriptURL no Chromium (recebeu ${call.argType})`,
+        ).toBe(true);
+      }
+    }
+  });
 });
