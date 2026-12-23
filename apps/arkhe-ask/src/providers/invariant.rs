@@ -20,13 +20,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Transporte HTTP/HTTPS baseado em `reqwest::blocking` executado em thread dedicada
-/// para operar com segurança dentro de runtimes assíncronos Tokio.
+/// Transporte HTTP/HTTPS com cliente `reqwest::Client` assíncrono/pooled compartilhado,
+/// endurecido contra SSRF (`SafeEgressResolver` + `Policy::none()`).
 pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
     bearer_token: Option<String>,
     allow_loopback: bool,
+    client: reqwest::Client,
 }
 
 impl ReqwestCrossEncoderTransport {
@@ -44,7 +45,7 @@ impl ReqwestCrossEncoderTransport {
     }
 
     /// Constrói transporte HTTP do cross-encoder com política explícita de egress
-    /// (`SafeEgressResolver` + `Policy::none()`).
+    /// (`SafeEgressResolver` + `Policy::none()`) e pool de conexões persistente.
     pub fn new_with_policy(
         endpoint: impl Into<String>,
         timeout: Duration,
@@ -54,18 +55,78 @@ impl ReqwestCrossEncoderTransport {
         let endpoint = endpoint.into().trim().to_string();
         crate::validate_outbound_url(&endpoint, allow_loopback)
             .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        let client = crate::build_egress_client(timeout, allow_loopback, None)
+            .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
         Ok(Self {
             endpoint,
             timeout,
             bearer_token,
             allow_loopback,
+            client,
         })
     }
 
-    /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste).
+    /// Constrói transporte HTTP reutilizando um `reqwest::Client` já configurado com pool persistente.
+    pub fn with_client(
+        endpoint: impl Into<String>,
+        timeout: Duration,
+        bearer_token: Option<String>,
+        allow_loopback: bool,
+        client: reqwest::Client,
+    ) -> Result<Self, String> {
+        let endpoint = endpoint.into().trim().to_string();
+        crate::validate_outbound_url(&endpoint, allow_loopback)
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        Ok(Self {
+            endpoint,
+            timeout,
+            bearer_token,
+            allow_loopback,
+            client,
+        })
+    }
+
+    /// Retorna referência ao cliente HTTP pooled compartilhado.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste),
+    /// reconstruindo o cliente HTTP pooled quando a política muda.
     pub fn with_allow_loopback(mut self, allow_loopback: bool) -> Self {
-        self.allow_loopback = allow_loopback;
+        if self.allow_loopback != allow_loopback {
+            self.allow_loopback = allow_loopback;
+            if let Ok(client) = crate::build_egress_client(self.timeout, allow_loopback, None) {
+                self.client = client;
+            }
+        }
         self
+    }
+
+    /// Executa a chamada HTTP do cross-encoder de forma assíncrona sobre o cliente pooled compartilhado.
+    pub async fn score_async(
+        &self,
+        request: &CrossEncoderRequest,
+    ) -> Result<CrossEncoderResponse, String> {
+        let validated = crate::validate_outbound_url(&self.endpoint, self.allow_loopback)
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        let mut req = self.client.post(validated).json(request);
+        if let Some(token) = &self.bearer_token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "cross-encoder HTTP retornou status {}",
+                resp.status()
+            ));
+        }
+        resp.json::<CrossEncoderResponse>()
+            .await
+            .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
     }
 }
 
@@ -277,7 +338,7 @@ struct TenantSnapshot {
 
 pub struct InvariantRetriever<S> {
     dense: S,
-    snapshots: BTreeMap<String, TenantSnapshot>,
+    snapshots: BTreeMap<String, Arc<TenantSnapshot>>,
     reranker: Arc<dyn Reranker>,
 }
 
@@ -326,7 +387,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             let root = mmr.root();
             snapshots.insert(
                 tenant,
-                TenantSnapshot {
+                Arc::new(TenantSnapshot {
                     retriever: HybridRetriever::new(index, rrf_constant, candidates)?,
                     leaf_count,
                     mmr,
@@ -334,7 +395,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     positions,
                     root,
                     checkpoint: None,
-                },
+                }),
             );
         }
         Ok(Self {
@@ -361,6 +422,8 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             let cp = checkpoints
                 .get(tenant)
                 .ok_or_else(|| format!("missing signed snapshot checkpoint for tenant {tenant}"))?;
+            let snapshot = Arc::get_mut(snapshot)
+                .ok_or_else(|| "snapshot compartilhado não pode ser mutado".to_string())?;
             cp.verify(tenant, &snapshot.root, Some(snapshot.leaf_count), trust)?;
             snapshot.checkpoint = Some(cp.clone());
         }
@@ -379,6 +442,17 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         self.snapshots
             .get(tenant)
             .and_then(|s| s.checkpoint.as_ref())
+    }
+
+    /// Contrato de isolamento de I/O do estágio de reranking em `InvariantRetriever::search`.
+    async fn rerank_isolated(
+        &self,
+        snapshot: &Arc<TenantSnapshot>,
+        query: &str,
+        fused: Vec<Hit>,
+    ) -> Result<Vec<Hit>, String> {
+        self.reranker
+            .rerank(query, fused, &snapshot.retriever.lexical)
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
@@ -425,9 +499,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         }
         let dense_ids = dense.map(|chunks| chunks.into_iter().map(|c| c.id).collect());
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
-        let mut ranked = self
-            .reranker
-            .rerank(query, fused, &snapshot.retriever.lexical)?;
+        let mut ranked = self.rerank_isolated(snapshot, query, fused).await?;
         ranked.truncate(k);
         if ranked.is_empty() {
             return Ok(batch);

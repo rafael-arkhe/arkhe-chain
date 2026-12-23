@@ -28,6 +28,18 @@ pub const ENV_PGVECTOR_EF_SEARCH: &str = "ARKHE_ASK_PGVECTOR_EF_SEARCH";
 /// o particionamento por `HASH(tenant_id)`.
 pub const CHUNKS_PARTITION_ROW_THRESHOLD: u64 = 5_000_000;
 
+/// Consulta SQL canônica que aplica em um único round-trip as configurações locais
+/// HNSW da transação (`is_local = true`).
+pub const APPLY_SEARCH_SETTINGS_SQL: &str =
+    "SELECT set_config('hnsw.iterative_scan', $1, true), set_config('hnsw.ef_search', $2, true)";
+
+/// Consulta SQL canônica que aplica atomicamente `app.tenant_id`, `hnsw.iterative_scan`
+/// e `hnsw.ef_search` em um único round-trip local à transação (`is_local = true`).
+pub const APPLY_TENANT_AND_SEARCH_SETTINGS_SQL: &str =
+    "SELECT set_config('app.tenant_id', $1, true), \
+            set_config('hnsw.iterative_scan', $2, true), \
+            set_config('hnsw.ef_search', $3, true)";
+
 /// Modo de varredura iterativa HNSW do pgvector 0.8+ (`hnsw.iterative_scan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IterativeScanMode {
@@ -222,6 +234,22 @@ impl PgVectorStore {
     /// Retorna a configuração HNSW ativa neste `PgVectorStore`.
     pub fn search_config(&self) -> PgVectorSearchConfig {
         self.search_config
+    }
+
+    /// Abre transação escopada ao `tenant_id` aplicando atomicamente `app.tenant_id`,
+    /// `hnsw.iterative_scan` e `hnsw.ef_search` em um único round-trip (`is_local = true`).
+    pub async fn begin_tenant_search(
+        &self,
+        tenant_id: &str,
+    ) -> Result<crate::rls::TenantTx<'_>, String> {
+        self.search_config.validate()?;
+        self.pool
+            .begin_tenant_with_hnsw(
+                tenant_id,
+                self.search_config.iterative_scan.as_sql_value(),
+                &self.search_config.ef_search.to_string(),
+            )
+            .await
     }
 
     /// Aplica os parâmetros locais de transação HNSW (`hnsw.iterative_scan` e `hnsw.ef_search`).
