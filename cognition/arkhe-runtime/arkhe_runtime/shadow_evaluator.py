@@ -21,9 +21,11 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_NO_ADMISSION,
+    AacaCompetenceReceiptRef,
     AacaOperationalSeamError,
     DefaultSeamS5ActionGateBinder,
     SeamS5ActionGateBinder,
+    max_containment_level,
 )
 from arkhe_runtime.fleet_quarantine import (
     SHADOW_SAFETY_INVARIANTS,
@@ -1357,6 +1359,76 @@ class DeterministicShadowEvaluator:
                     promotion_allowed=False,
                     requires_quarantine=True,
                     reason_code=SHADOW_DIFFERENTIAL_INCONCLUSIVE_CODE,
+                )
+
+        requires_aaca = (
+            self._require_aaca_receipt
+            or request.require_aaca_receipt
+            or request.required_containment_level is not None
+            or request.aaca_competence_receipt is not None
+            or self._aaca_seam_s5_binder_explicit
+        )
+        if requires_aaca:
+            receipt_ref = request.aaca_competence_receipt
+            if (
+                not isinstance(receipt_ref, AacaCompetenceReceiptRef)
+                or receipt_ref.signed_finality_receipt_digest is None
+            ):
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                )
+            try:
+                effective_level = max_containment_level(
+                    request.required_containment_level,
+                    receipt_ref.required_containment_level,
+                )
+                s5_verdict = self._aaca_seam_s5_binder.bind_action_gate(
+                    receipt_ref,
+                    requested_containment_level=effective_level,
+                )
+            except AacaOperationalSeamError as exc:
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=exc.reason,
+                )
+            except Exception:
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                )
+            if not s5_verdict.admitted:
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=s5_verdict.reason_code,
                 )
 
         return _build_shadow_eval_verdict(

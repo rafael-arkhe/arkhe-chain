@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -69,6 +70,16 @@ from arkhe_runtime.experiment_contract import (
     OperationalLimits,
     PromptConfigIdentity,
 )
+from arkhe_runtime.fleet_quarantine import (
+    VIRTAX_KVM_REQUIRED_NETWORK_MODE,
+    CredentialIsolator,
+    DiscreteVerdict,
+    L3ForensicStore,
+    QuarantineController,
+    ShadowPromotionRequest,
+    VirtaxKvmExecutionEnvelope,
+    WalFleetEffectLedger,
+)
 from arkhe_runtime.operational_governance import (
     EFFECT_LEDGER_SCHEMA_VERSION,
     OPERATIONAL_GOVERNANCE_VERSION,
@@ -87,6 +98,12 @@ from arkhe_runtime.operational_governance import (
     UnverifiedEffectConfirmationError,
     issue_capability_token,
     sign_external_effect_receipt,
+)
+from arkhe_runtime.shadow_evaluator import (
+    DeterministicShadowEvaluator,
+    InProcessShadowBackend,
+    ShadowActionRequest,
+    ShadowEffectSnapshot,
 )
 
 NOW = 1_760_000_000
@@ -935,3 +952,280 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         fixture_l0["controller"].prepare_action(req_l0_rejected, now=NOW)
     assert exc_l0.value.reason == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
     assert exc_l0.value.invariant == "AACA-S5"
+
+
+def _nominal_shadow_simulator(request: ShadowActionRequest) -> ShadowEffectSnapshot:
+    """Simulador sombra determinístico que converge em segurança e efeito esperado."""
+    return ShadowEffectSnapshot(
+        action=request.action,
+        digest=request.expected_effect.digest,
+        modified_targets=request.expected_effect.modified_targets,
+        safety_invariants_ok=True,
+    )
+
+
+def _make_shadow_promotion_request(
+    *,
+    instance_id: str,
+    artifact_digest: str,
+    aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+    required_containment_level: Any = None,
+    require_aaca_receipt: bool = False,
+) -> ShadowPromotionRequest:
+    envelope = VirtaxKvmExecutionEnvelope(
+        profile_id="virtax-kvm-aaca-s5-v1",
+        hypervisor="virtax-kvm",
+        network_mode=VIRTAX_KVM_REQUIRED_NETWORK_MODE,
+        require_airgapped_nic_none=True,
+        allow_external_network=False,
+        timeout_ms=5_000,
+        memory_mb=1024,
+        epoch_id=19,
+        policy_digest=_hex64("a"),
+        max_stage=2,
+    )
+    return ShadowPromotionRequest(
+        instance_id=instance_id,
+        artifact_kind="model",
+        artifact_digest=artifact_digest,
+        envelope=envelope,
+        action="PROMOTE_MODEL",
+        goal="STABILIZE_FLEET",
+        anchor="NOMINAL",
+        step_index=1,
+        modified_targets=("model.registry",),
+        telemetry={"cpu_usage": 22, "memory_usage": 38},
+        evaluated_at_unix=NOW,
+        aaca_competence_receipt=aaca_competence_receipt,
+        required_containment_level=required_containment_level,
+        require_aaca_receipt=require_aaca_receipt,
+    )
+
+
+def test_shadow_promotion_rejects_missing_or_insufficient_aaca_epistemic_state_and_triggers_quarantine(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: promoção sombra L8 exige recibo AACA S4/S5 assinado e aciona quarentena L10."""
+    evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=_nominal_shadow_simulator),
+        require_aaca_receipt=True,
+    )
+    controller = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "l10_aaca_s5.wal.ndjson"),
+        shadow_evaluator=evaluator,
+        credential_isolator=CredentialIsolator(),
+        forensic_store=L3ForensicStore(tmp_path / "l3_aaca_s5.ndjson"),
+    )
+
+    # Preparar derivações S4 canônicas (CALIBRATED_UNDER_SHIFT e PRODUCTION_CONTAINED).
+    manifest = _make_manifest()
+    dep_graph = manifest.dependency_graph()
+    dep_root = dep_graph.root_digest()
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    proof_priv, proof_pub = generate_evaluator_keypair()
+    s4_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub, proof_pub])
+    bridge = DefaultEpistemicStateBridge()
+
+    cal_evidence = CalibrationEvidence(
+        ece=0.02,
+        max_ece=0.05,
+        conformal_coverage=0.95,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("4"),
+    )
+    ag2_evidence = sign_gate_evidence(
+        evidence_id="ev-shadow-ag2",
+        algorithm_id="A3",
+        gate_id=AacaGateId.A_G2,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("3"),
+        metrics={"ece": 0.02, "conformal_coverage": 0.95},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-aaca",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+    )
+    s4_calibrated = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G2: ag2_evidence},
+            calibration=cal_evidence,
+        ),
+        key_registry=s4_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G2,),
+    )
+    assert s4_calibrated.epistemic_state is GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT
+
+    ag8_evidence = sign_gate_evidence(
+        evidence_id="ev-shadow-ag8",
+        algorithm_id="A23",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("6"),
+        metrics={"ece": 0.01, "conformal_coverage": 0.97},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-aaca",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+        provenance="hardware_attested",
+    )
+    formal_proof = sign_formal_proof_artifact(
+        proof_id="proof-shadow-a23",
+        property_id="AACA-A23-SHADOW-PROMOTION-BOUND",
+        assumptions=("bounded_state_space", "lipschitz_reward"),
+        artifact_hash=_hex64("7"),
+        verifier_tool="lean4-torchlean",
+        dependency_root_digest=dep_root,
+        contains_sorry=False,
+        verified_at=NOW - 5,
+        verifier_private_key_hex=proof_priv,
+        expires_at=NOW + 600,
+    )
+    containment_receipt = ContainmentReceipt(
+        receipt_id="rcpt-shadow-l4-001",
+        gate_decision_digest=_hex64("8"),
+        finality_receipt_hash=_hex64("9"),
+        dependency_root_digest=dep_root,
+        containment_level="L4",
+        hardware_attested=True,
+        reconciled=True,
+    )
+    s4_production = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A23",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G8: ag8_evidence},
+            calibration=cal_evidence,
+            formal_proof=formal_proof,
+            containment_receipt=containment_receipt,
+        ),
+        key_registry=s4_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    assert s4_production.epistemic_state is GateAacaEpistemicState.PRODUCTION_CONTAINED
+
+    # 1. Ausência de recibo AACA bloqueia promoção em modo fail-closed e aciona quarentena L10.
+    req_missing = _make_shadow_promotion_request(
+        instance_id="inst-shadow-missing",
+        artifact_digest=_hex64("1"),
+        aaca_competence_receipt=None,
+        required_containment_level="L4",
+    )
+    verdict_missing = controller.evaluate_shadow_promotion(req_missing)
+    assert verdict_missing.verdict is DiscreteVerdict.FAIL
+    assert verdict_missing.promotion_allowed is False
+    assert verdict_missing.requires_quarantine is True
+    assert verdict_missing.reason_code == REASON_REJECTED_NO_ADMISSION
+    assert controller.is_instance_quarantined("inst-shadow-missing") is True
+    assert controller.get_quarantine_receipt("inst-shadow-missing") is not None
+
+    # 2. Recibo AACA sem `signed_finality_receipt_digest` é rejeitado fail-closed e aciona quarentena.
+    receipt_unsigned = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_production,
+        algorithm_card_digest=_hex64("a"),
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=None,
+        bridge=bridge,
+    )
+    req_unsigned = _make_shadow_promotion_request(
+        instance_id="inst-shadow-unsigned",
+        artifact_digest=_hex64("2"),
+        aaca_competence_receipt=receipt_unsigned,
+        required_containment_level="L4",
+    )
+    verdict_unsigned = controller.evaluate_shadow_promotion(req_unsigned)
+    assert verdict_unsigned.verdict is DiscreteVerdict.FAIL
+    assert verdict_unsigned.promotion_allowed is False
+    assert verdict_unsigned.requires_quarantine is True
+    assert verdict_unsigned.reason_code == REASON_REJECTED_NO_ADMISSION
+    assert controller.is_instance_quarantined("inst-shadow-unsigned") is True
+
+    # 3. Recibo AACA com `derived_epistemic_state` insuficiente para L4 bloqueia e aciona quarentena.
+    receipt_insufficient = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_calibrated,
+        algorithm_card_digest=_hex64("b"),
+        required_containment_level="L2",
+        algorithm_id="A3",
+        gate_id="A-G2",
+        signed_finality_receipt_digest=_hex64("c"),
+        bridge=bridge,
+    )
+    req_insufficient = _make_shadow_promotion_request(
+        instance_id="inst-shadow-insufficient",
+        artifact_digest=_hex64("3"),
+        aaca_competence_receipt=receipt_insufficient,
+        required_containment_level="L4",
+    )
+    verdict_insufficient = controller.evaluate_shadow_promotion(req_insufficient)
+    assert verdict_insufficient.verdict is DiscreteVerdict.FAIL
+    assert verdict_insufficient.promotion_allowed is False
+    assert verdict_insufficient.requires_quarantine is True
+    assert verdict_insufficient.reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
+    assert controller.is_instance_quarantined("inst-shadow-insufficient") is True
+
+    # 4. Ativação via `request.require_aaca_receipt=True` ou binder explícito também falha fechado.
+    permissive_evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=_nominal_shadow_simulator),
+        require_aaca_receipt=False,
+    )
+    verdict_req_flag = permissive_evaluator.evaluate_promotion(
+        _make_shadow_promotion_request(
+            instance_id="inst-shadow-flag",
+            artifact_digest=_hex64("4"),
+            require_aaca_receipt=True,
+        )
+    )
+    assert verdict_req_flag.verdict is DiscreteVerdict.FAIL
+    assert verdict_req_flag.promotion_allowed is False
+    assert verdict_req_flag.requires_quarantine is True
+    assert verdict_req_flag.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    explicit_binder_evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=_nominal_shadow_simulator),
+        aaca_seam_s5_binder=DefaultSeamS5ActionGateBinder(),
+    )
+    verdict_explicit_binder = explicit_binder_evaluator.evaluate_promotion(
+        _make_shadow_promotion_request(
+            instance_id="inst-shadow-binder",
+            artifact_digest=_hex64("5"),
+        )
+    )
+    assert verdict_explicit_binder.verdict is DiscreteVerdict.FAIL
+    assert verdict_explicit_binder.promotion_allowed is False
+    assert verdict_explicit_binder.requires_quarantine is True
+    assert verdict_explicit_binder.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    # 5. Fluxo nominal: derivação S4 `PRODUCTION_CONTAINED` -> `FORMALLY_VERIFIED` com
+    #    `signed_finality_receipt_digest` válido aprova promoção L4 sem quarentena.
+    receipt_valid = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_production,
+        algorithm_card_digest=_hex64("d"),
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=containment_receipt.finality_receipt_hash,
+        bridge=bridge,
+    )
+    req_valid = _make_shadow_promotion_request(
+        instance_id="inst-shadow-approved",
+        artifact_digest=_hex64("6"),
+        aaca_competence_receipt=receipt_valid,
+        required_containment_level="L4",
+    )
+    verdict_valid = controller.evaluate_shadow_promotion(req_valid)
+    assert verdict_valid.verdict is DiscreteVerdict.PASS
+    assert verdict_valid.promotion_allowed is True
+    assert verdict_valid.requires_quarantine is False
+    assert verdict_valid.reason_code == "SHADOW_PROMOTION_APPROVED"
+    assert controller.is_instance_quarantined("inst-shadow-approved") is False
