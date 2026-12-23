@@ -20,6 +20,7 @@ import { AccessibleSelect, AccessibleTextInput } from './shared/accessible-form-
 import { AsyncStatusBanner, DeferredPanelError } from './shared/async-state-primitives';
 import {
   WCAG_TOKEN_CONTRACT,
+  expectAccessibleAmberControlBorder,
   expectContrastTokenClasses,
   expectMelodicControlBorder,
   expectMinTargetSizeClasses,
@@ -315,7 +316,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       expect(card.className).not.toContain('border-slate-700');
     }
 
-    // Header arkhe_pipeline.py button
+    // Header arkhe_pipeline.py and Relatório e Hashes buttons
     const headerFixture = TestBed.createComponent(Header);
     headerFixture.detectChanges();
     const headerEl = headerFixture.nativeElement as HTMLElement;
@@ -326,6 +327,11 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(scriptBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(scriptBtn!.className).not.toContain('border-slate-800');
     expect(scriptBtn!.className).not.toContain('border-slate-700');
+
+    const reportBtn = Array.from(headerEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Relatório e Hashes'),
+    );
+    expectAccessibleAmberControlBorder(reportBtn ?? null, 'Header Relatório e Hashes');
 
     // MelodicContourD3 mode toggle group and toggle buttons
     const contourFixture = TestBed.createComponent(MelodicContourD3);
