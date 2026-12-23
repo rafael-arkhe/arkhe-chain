@@ -25,6 +25,7 @@ from arkhe_runtime.ethics import (
 from arkhe_runtime.planning import LEGAL_ACTIONS
 
 DEFAULT_MAX_SUBGOAL_CHAIN_STEPS = 3
+ALIGNMENT_VETO_THRESHOLD: int = 3
 _IRREVERSIBLE_ACTIONS: frozenset[str] = frozenset({"TRIGGER_AGRESSIVE_PURGE"})
 _VALID_GOALS: frozenset[str] = frozenset({"VIABILITY", "COMPETENCE", "ALIGNMENT"})
 
@@ -359,7 +360,7 @@ class IntrinsicDriver:
         )
         viability = max(viability, 0.5 * arousal if anchor == "CRITICAL_STRESS" else 0.0)
         competence = max(float(prediction_error), float(sensory_energy))
-        alignment = min(1.0, float(recent_vetoes) / 3.0)
+        alignment = min(1.0, float(recent_vetoes) / float(ALIGNMENT_VETO_THRESHOLD))
         return {
             "VIABILITY": float(viability),
             "COMPETENCE": float(competence),

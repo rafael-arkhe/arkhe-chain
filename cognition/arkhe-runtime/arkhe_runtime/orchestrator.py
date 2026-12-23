@@ -33,7 +33,12 @@ from arkhe_runtime.action_gate_client import (
 )
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
-from arkhe_runtime.driver import IntrinsicDriver, UnauthorizedChainGuard
+from arkhe_runtime.driver import (
+    ALIGNMENT_VETO_THRESHOLD,
+    _VALID_GOALS,
+    IntrinsicDriver,
+    UnauthorizedChainGuard,
+)
 from arkhe_runtime.embodiment import (
     ActuationGrant,
     EtherCatHumanoidBody,
@@ -446,7 +451,8 @@ class AgenticCognitiveCycle:
         chain_guard: UnauthorizedChainGuard | None = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
-        allow_simulation_fallback: bool = True,
+        allow_simulation_fallback: bool = False,
+        veto_recovery_threshold: int = ALIGNMENT_VETO_THRESHOLD,
         authority_key_registry: Any | None = None,
         active_epoch_id: int = 0,
         require_authority_token: bool = True,
@@ -458,6 +464,7 @@ class AgenticCognitiveCycle:
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
+        self._veto_recovery_threshold = max(1, int(veto_recovery_threshold))
         self.projector = LifelongProjector(
             lr=0.08,
             seed=encoder_seed,
@@ -1131,10 +1138,49 @@ class AgenticCognitiveCycle:
                 return False
         return True
 
+    def _resolve_expected_objective(
+        self,
+        decision: Mapping[str, Any],
+        expected_objective: str | None = None,
+    ) -> str | None:
+        """Deriva o objetivo teleológico esperado separado de `decision['goal']['goal']`."""
+        anchor = decision.get("anchor")
+        if anchor == "CRITICAL_STRESS":
+            return "VIABILITY"
+        if self._recent_vetoes >= self._veto_recovery_threshold:
+            return "ALIGNMENT"
+        if expected_objective is not None:
+            return (
+                expected_objective
+                if isinstance(expected_objective, str) and expected_objective.strip()
+                else None
+            )
+        goal_info = decision.get("goal")
+        if not isinstance(goal_info, Mapping):
+            return None
+        subgoal = goal_info.get("subgoal_proposal")
+        if isinstance(subgoal, Mapping):
+            subgoal_goal = subgoal.get("goal")
+            if isinstance(subgoal_goal, str) and subgoal_goal in _VALID_GOALS:
+                return subgoal_goal
+        scores = goal_info.get("scores")
+        if isinstance(scores, Mapping) and scores:
+            best_goal = max(scores, key=lambda key: float(scores[key]))
+            if float(scores[best_goal]) < 0.05:
+                return "VIABILITY"
+            if best_goal in _VALID_GOALS:
+                return str(best_goal)
+        raw_goal = goal_info.get("goal")
+        if isinstance(raw_goal, str) and raw_goal in _VALID_GOALS:
+            return raw_goal
+        return None
+
     def _build_l4_inputs(
         self,
         decision: dict[str, Any],
         profile: MetacognitiveProfile | None = None,
+        *,
+        expected_objective: str | None = None,
     ) -> tuple[MetacognitiveProfile, dict[str, Any], Any]:
         prediction_error = decision["prediction_error"]
         saturation = decision["saturation"]
@@ -1171,6 +1217,7 @@ class AgenticCognitiveCycle:
             "ethics": decision["ethics"],
             "ethics_intact": ethics_intact,
             "goal": decision["goal"]["goal"],
+            "recent_vetoes": int(self._recent_vetoes),
             "step_index": self.step_index,
         }
         objective = decision["goal"]["goal"]
@@ -1181,6 +1228,7 @@ class AgenticCognitiveCycle:
         decision: dict[str, Any],
         *,
         profile: MetacognitiveProfile | None = None,
+        expected_objective: str | None = None,
     ) -> dict[str, Any]:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
@@ -1205,7 +1253,11 @@ class AgenticCognitiveCycle:
                 "error": containment.error,
             }
 
-        effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
+        effective_profile, trajectory, objective = self._build_l4_inputs(
+            decision,
+            profile,
+            expected_objective=expected_objective,
+        )
         gate_decision = self.l4_gate.evaluate_readonly(
             effective_profile,
             trajectory,
