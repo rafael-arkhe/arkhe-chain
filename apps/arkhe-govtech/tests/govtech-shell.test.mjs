@@ -976,12 +976,51 @@ test('govtech-app usa useClipboardCopy com transição idle -> error na falha e 
     CLIPBOARD_COPY_LIVE_REGION_PROPS,
     createClipboardCopyController,
   } = await import('../../arkhe-intra/lib/use-clipboard-copy.ts');
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../../arkhe-intra/lib/client.ts');
 
   assert.deepEqual(CLIPBOARD_COPY_LIVE_REGION_PROPS, {
     role: 'status',
     'aria-live': 'polite',
     'aria-atomic': 'true',
   });
+
+  // 0. Helper canônico copyTextToClipboard trata navigator.clipboard = undefined e writeText rejeitado
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
 
   // 1. Transição idle -> error quando navigator.clipboard falha ao copiar link do processo
   const controller = createClipboardCopyController({

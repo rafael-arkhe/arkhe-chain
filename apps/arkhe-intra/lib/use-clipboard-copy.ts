@@ -118,19 +118,27 @@ export function createClipboardCopyController(
     const errorAnnouncement = opts.errorAnnouncement ?? DEFAULT_ERROR_ANNOUNCEMENT;
 
     try {
-      if ('clipboard' in opts) {
-        await copyTextToClipboard(text, opts.clipboard);
-      } else {
-        await copyTextToClipboard(text);
-      }
+      const result =
+        'clipboard' in opts
+          ? await copyTextToClipboard(text, opts.clipboard)
+          : await copyTextToClipboard(text);
       if (disposed || activeOperationId !== operationId) {
         return false;
       }
-      updateState({ status: 'copied', announcement: copiedAnnouncement });
-      opts.onAnnounce?.(copiedAnnouncement);
-      opts.onSuccess?.();
+      if (result.ok) {
+        updateState({ status: 'copied', announcement: copiedAnnouncement });
+        opts.onAnnounce?.(copiedAnnouncement);
+        opts.onSuccess?.();
+        scheduleReset(resetDelayMs, operationId);
+        return true;
+      }
+      const resolvedErrorAnnouncement =
+        opts.errorAnnouncement ?? result.error ?? DEFAULT_ERROR_ANNOUNCEMENT;
+      updateState({ status: 'error', announcement: resolvedErrorAnnouncement });
+      opts.onAnnounce?.(resolvedErrorAnnouncement);
+      opts.onError?.(new Error(result.error));
       scheduleReset(resetDelayMs, operationId);
-      return true;
+      return false;
     } catch (error) {
       if (disposed || activeOperationId !== operationId) {
         return false;

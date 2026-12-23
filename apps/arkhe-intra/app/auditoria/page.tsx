@@ -147,12 +147,17 @@ function AuditTrail() {
   const searchParams = useSearchParams();
   const announce = useAnnounce();
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
-  const { status: linkCopyStatus, copy: copyQueryLink } = useClipboardCopy({
+  const {
+    status: linkCopyStatus,
+    announcement: linkCopyAnnouncement,
+    copy: copyQueryLink,
+  } = useClipboardCopy({
     resetDelayMs: 2000,
     copiedAnnouncement: 'Link da consulta copiado para a área de transferência.',
     errorAnnouncement: 'Não foi possível copiar o link da consulta.',
     onAnnounce: announce,
   });
+  const linkCopyError = linkCopyStatus === 'error' ? linkCopyAnnouncement : '';
 
   const [initialQuery] = useState(() => parseAuditQueryParams(searchParams));
   const [searchInput, setSearchInput] = useState(initialQuery.q);
@@ -695,6 +700,8 @@ function AuditTrail() {
               </button>
             ) : null}
           </section>
+
+          {linkCopyError ? <Notice error>{linkCopyError}</Notice> : null}
 
           {auditQuery.error ? (
             <Notice error>{auditQuery.error.message}</Notice>

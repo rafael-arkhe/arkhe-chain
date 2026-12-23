@@ -301,12 +301,51 @@ test('useClipboardCopy transita idle -> error na falha de navigator.clipboard e 
     CLIPBOARD_COPY_LIVE_REGION_PROPS,
     createClipboardCopyController,
   } = await import('../lib/use-clipboard-copy.ts');
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../lib/client.ts');
 
   assert.deepEqual(CLIPBOARD_COPY_LIVE_REGION_PROPS, {
     role: 'status',
     'aria-live': 'polite',
     'aria-atomic': 'true',
   });
+
+  // 0. Helper canônico copyTextToClipboard trata navigator.clipboard = undefined e rejeição sem unhandled rejection
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('valor-teste'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('valor-teste'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
 
   // 1. Transição idle -> error quando navigator.clipboard.writeText falha ou está indisponível
   const states = [];
@@ -360,6 +399,7 @@ test('useClipboardCopy transita idle -> error na falha de navigator.clipboard e 
   });
   assert.equal(await unavailableController.copy('sem-clipboard'), false);
   assert.equal(unavailableController.getState().status, 'error');
+  assert.equal(unavailableController.getState().announcement, CLIPBOARD_UNAVAILABLE_ERROR);
   unavailableController.dispose();
 
   // 2. Ausência de updates e warnings pós-desmontagem (promessa pendente + timer pendente)
