@@ -4,6 +4,9 @@ packages:
   - "apps/*"
   - "integrations/*"
 
+overrides:
+  "@arkhe/ui>@arkhe/tokens": "workspace:*"
+
 allowBuilds:
   esbuild: true
   "@parcel/watcher": true

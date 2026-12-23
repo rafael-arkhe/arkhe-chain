@@ -96,13 +96,18 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   const config = JSON.parse(readFileSync(lhciPath, 'utf8'));
   const urls = config?.ci?.collect?.url;
   assert.ok(Array.isArray(urls), 'ci.collect.url deve ser um array de URLs');
+  assert.equal(
+    config?.ci?.collect?.startServerCommand,
+    undefined,
+    '.lighthouserc.json não deve depender de startServerCommand único; a coleta hermética por alvo é orquestrada por scripts/run_lhci.mjs',
+  );
 
   const requiredTargets = [
-    { label: 'site/', url: 'http://127.0.0.1:4173/arkhe-chain/' },
-    { label: 'arkhe-intra', url: 'http://127.0.0.1:3003/' },
-    { label: 'arkhe-enterprise', url: 'http://127.0.0.1:3004/' },
-    { label: 'arkhe-govtech', url: 'http://127.0.0.1:3012/' },
-    { label: 'melodic-lab', url: 'http://127.0.0.1:3001/' },
+    { name: 'site', label: 'site/', url: 'http://127.0.0.1:4173/arkhe-chain/' },
+    { name: 'arkhe-intra', label: 'arkhe-intra', url: 'http://127.0.0.1:3003/' },
+    { name: 'arkhe-enterprise', label: 'arkhe-enterprise', url: 'http://127.0.0.1:3004/' },
+    { name: 'arkhe-govtech', label: 'arkhe-govtech', url: 'http://127.0.0.1:3012/' },
+    { name: 'melodic-lab', label: 'melodic-lab', url: 'http://127.0.0.1:3001/' },
   ];
 
   for (const target of requiredTargets) {
@@ -116,6 +121,18 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   assert.ok(existsSync(pkgPath), 'package.json ausente na raiz');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
   const scripts = pkg?.scripts ?? {};
+  const devDeps = pkg?.devDependencies ?? {};
+
+  assert.equal(
+    typeof devDeps['@lhci/cli'],
+    'string',
+    'package.json deve declarar "@lhci/cli" em devDependencies',
+  );
+  assert.match(
+    devDeps['@lhci/cli'].trim(),
+    /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/,
+    'package.json deve pinar "@lhci/cli" com versão exata em devDependencies',
+  );
 
   assert.equal(
     scripts['test:seo'],
@@ -130,9 +147,29 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   );
   assert.match(
     scripts['check:lhci'],
+    /scripts\/run_lhci\.mjs/,
+    'package.json scripts["check:lhci"] deve invocar runner hermético scripts/run_lhci.mjs',
+  );
+  assert.match(
+    scripts['check:lhci'],
     /\.lighthouserc\.json/,
     'package.json scripts["check:lhci"] deve referenciar .lighthouserc.json',
   );
+
+  const runnerPath = path.join(ROOT_DIR, 'scripts', 'run_lhci.mjs');
+  assert.ok(existsSync(runnerPath), 'scripts/run_lhci.mjs ausente na raiz');
+  const runnerSrc = readFileSync(runnerPath, 'utf8');
+  assert.match(
+    runnerSrc,
+    /--target/,
+    'scripts/run_lhci.mjs deve aceitar filtro --target=<alvo>',
+  );
+  for (const target of requiredTargets) {
+    assert.ok(
+      runnerSrc.includes(target.name),
+      `scripts/run_lhci.mjs deve suportar o alvo ${target.name}`,
+    );
+  }
 
   const makefilePath = path.join(ROOT_DIR, 'Makefile');
   assert.ok(existsSync(makefilePath), 'Makefile ausente na raiz');
@@ -171,6 +208,35 @@ test('site/ declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Card
     assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'site/dist/index.html');
     assert.ok(existsSync(path.join(siteDir, 'dist', 'robots.txt')), 'site/dist/robots.txt ausente');
     assert.ok(existsSync(path.join(siteDir, 'dist', 'sitemap.xml')), 'site/dist/sitemap.xml ausente');
+  }
+});
+
+test('apps/melodic-lab declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
+  const melodicDir = path.join(ROOT_DIR, 'apps', 'melodic-lab');
+  const robotsPath = path.join(melodicDir, 'public', 'robots.txt');
+  const sitemapPath = path.join(melodicDir, 'public', 'sitemap.xml');
+  const indexPath = path.join(melodicDir, 'src', 'index.html');
+
+  assert.ok(existsSync(robotsPath), 'apps/melodic-lab/public/robots.txt ausente');
+  assert.ok(existsSync(sitemapPath), 'apps/melodic-lab/public/sitemap.xml ausente');
+
+  const robots = readFileSync(robotsPath, 'utf8');
+  assert.match(robots, /User-agent:/i, 'apps/melodic-lab/public/robots.txt deve declarar User-agent');
+  assert.match(robots, /Sitemap:\s*https?:\/\/\S+/i, 'apps/melodic-lab/public/robots.txt deve declarar Sitemap');
+
+  const sitemap = readFileSync(sitemapPath, 'utf8');
+  assert.match(sitemap, /<urlset\b/i, 'apps/melodic-lab/public/sitemap.xml deve declarar <urlset>');
+  assert.match(sitemap, /<loc>https?:\/\/[^<]+<\/loc>/i, 'apps/melodic-lab/public/sitemap.xml deve declarar <loc>');
+
+  const indexHtml = readFileSync(indexPath, 'utf8');
+  assertHtmlSeoTags(indexHtml, 'apps/melodic-lab/src/index.html');
+
+  const distBrowserDir = path.join(melodicDir, 'dist', 'app', 'browser');
+  const distIndexPath = path.join(distBrowserDir, 'index.html');
+  if (existsSync(distIndexPath)) {
+    assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'apps/melodic-lab/dist/app/browser/index.html');
+    assert.ok(existsSync(path.join(distBrowserDir, 'robots.txt')), 'apps/melodic-lab/dist/app/browser/robots.txt ausente');
+    assert.ok(existsSync(path.join(distBrowserDir, 'sitemap.xml')), 'apps/melodic-lab/dist/app/browser/sitemap.xml ausente');
   }
 });
 

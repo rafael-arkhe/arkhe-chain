@@ -8,12 +8,14 @@ import math
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from enum import Enum
+from http import HTTPStatus
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ALLOWED_VISION_MIME_TYPES: frozenset[str] = frozenset({"image/png", "image/jpeg", "image/webp"})
+PROBLEM_JSON_CONTENT_TYPE: str = "application/problem+json"
 _HEX_LOWER: frozenset[str] = frozenset("0123456789abcdef")
 
 
@@ -269,6 +271,81 @@ class AsyncJobEnqueueResponse(BaseModel):
     queue_name: str = Field(min_length=1)
     status: JobStatus
     celery_task_id: str | None = None
+
+
+class ProblemDetails(BaseModel):
+    """Envelope canônico de erro HTTP conforme RFC 9457 (`application/problem+json`)."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    type: str = Field(
+        min_length=1,
+        description="URI RFC 9457 que identifica a categoria do problema.",
+    )
+    title: str = Field(
+        min_length=1,
+        description="Resumo curto e legível da categoria do erro HTTP.",
+    )
+    status: int = Field(
+        ge=100,
+        le=599,
+        description="Código de status HTTP gerado pelo servidor de origem.",
+    )
+    detail: str = Field(
+        min_length=1,
+        description="Explicação sanitizada específica desta ocorrência (sem vazar detalhes internos).",
+    )
+    instance: str | None = Field(
+        default=None,
+        description="Referência URI da ocorrência específica (ex.: caminho da requisição).",
+    )
+    code: str = Field(
+        min_length=1,
+        description="Código de erro estável legível por máquina.",
+    )
+    error: str = Field(
+        min_length=1,
+        description="Alias retrocompatível de `code` para consumidores legados.",
+    )
+    fail_closed: bool = Field(
+        default=True,
+        description="Indica aplicação fail-closed do controle no gateway.",
+    )
+
+    @classmethod
+    def from_error(
+        cls,
+        *,
+        status: int,
+        code: str,
+        detail: str,
+        instance: str | None = None,
+        title: str | None = None,
+        fail_closed: bool = True,
+        **extensions: Any,
+    ) -> ProblemDetails:
+        """Constrói um envelope RFC 9457 determinístico a partir de status, código e detalhe."""
+        cleaned_code = code.strip() or f"http_{status}"
+        slug = cleaned_code.lower().replace("_", "-")
+        if title is None:
+            try:
+                resolved_title = HTTPStatus(status).phrase
+            except ValueError:
+                resolved_title = "Error"
+        else:
+            resolved_title = title
+        cleaned_detail = detail.strip() or resolved_title
+        return cls(
+            type=f"urn:arkhe:problem:{slug}",
+            title=resolved_title,
+            status=status,
+            detail=cleaned_detail,
+            instance=instance,
+            code=cleaned_code,
+            error=cleaned_code,
+            fail_closed=fail_closed,
+            **extensions,
+        )
 
 
 class ServingGatewayError(Exception):

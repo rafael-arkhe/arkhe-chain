@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ApiError,
   api,
+  buildCertificateExportHref,
   buildInviteRegistrationLink,
   buildRecoveryLink,
   extractInviteTokenFromHash,
@@ -940,6 +941,22 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     assert.ok(
       ratio >= 3.0,
       `WCAG 2.2 SC 1.4.11: button.secondary border (${secondaryBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+
+  const fileSelectorBtnRule = rules.get('input::file-selector-button');
+  const fileSelectorBorderDecl =
+    fileSelectorBtnRule?.get('border-color') ?? fileSelectorBtnRule?.get('border');
+  assert.ok(
+    fileSelectorBorderDecl,
+    'input::file-selector-button must declare border-color or border',
+  );
+  const fileSelectorBorder = extractColor(fileSelectorBorderDecl);
+  for (const bg of ['#fbfcff', '#edf2fc']) {
+    const ratio = contrastRatio(fileSelectorBorder, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `WCAG 2.2 SC 1.4.11: input::file-selector-button border (${fileSelectorBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
     );
   }
 
@@ -1925,8 +1942,8 @@ test('DocumentDetail validates PEM via readValidatedPemFile before challenge and
   );
 });
 
-test('PEM signing forms validate with readValidatedPemFile before /challenge and reset file input on failure', async () => {
-  // 1. Contrato puro: readValidatedPemFile rejeita null/undefined sem TypeError e resetFormFileInput aceita ownerKey/governanceKey
+test('PemKeyFileInput enforces readValidatedPemFile and resets on error across governance forms', async () => {
+  // 0. Contrato puro de readValidatedPemFile(null/undefined) e resetFormFileInput para ownerKey/governanceKey
   await assert.rejects(
     () => readValidatedPemFile(null),
     (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
@@ -1937,7 +1954,6 @@ test('PEM signing forms validate with readValidatedPemFile before /challenge and
     (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
     'readValidatedPemFile(undefined) deve rejeitar com PEM_KEY_MAX_BYTES_ERROR sem lançar TypeError',
   );
-
   for (const fieldName of ['ownerKey', 'governanceKey']) {
     const input = { value: `C:\\fakepath\\${fieldName}.pem` };
     let queriedSelector = '';
@@ -1955,109 +1971,246 @@ test('PEM signing forms validate with readValidatedPemFile before /challenge and
     assert.equal(input.value, '', `resetFormFileInput deve zerar input.value para ${fieldName}`);
   }
 
-  // 2. Todos os 3 arquivos consumidores devem importar os helpers canônicos e remover validação manual file.size > 2048 / signLocally(await file.text())
-  const consumerFiles = [
-    { relPath: 'components/account-management.tsx', label: 'AccountManagement' },
-    { relPath: 'app/equipe/page.tsx', label: '/equipe' },
-    { relPath: 'app/credenciais/page.tsx', label: '/credenciais' },
+  const pemInputPath = join(root, 'components/pem-key-file-input.tsx');
+  assert.equal(
+    existsSync(pemInputPath),
+    true,
+    'components/pem-key-file-input.tsx deve existir',
+  );
+  const pemInputSrc = readFileSync(pemInputPath, 'utf8');
+
+  // 1. Contrato estrutural de PemKeyFileInput
+  assert.ok(
+    pemInputSrc.includes('export interface PemKeyFileInputProps'),
+    'pem-key-file-input.tsx deve exportar PemKeyFileInputProps',
+  );
+  assert.ok(
+    pemInputSrc.includes('export interface PemKeyFileInputHandle'),
+    'pem-key-file-input.tsx deve exportar PemKeyFileInputHandle',
+  );
+  assert.ok(
+    pemInputSrc.includes('export function PemKeyFileInput'),
+    'pem-key-file-input.tsx deve exportar PemKeyFileInput',
+  );
+  assert.ok(
+    pemInputSrc.includes('export async function withValidatedPemKey'),
+    'pem-key-file-input.tsx deve exportar withValidatedPemKey',
+  );
+  assert.match(
+    pemInputSrc,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'pem-key-file-input.tsx deve importar readValidatedPemFile de @/lib/client',
+  );
+  assert.ok(
+    pemInputSrc.includes('await readValidatedPemFile('),
+    'PemKeyFileInput deve validar e ler o arquivo via readValidatedPemFile',
+  );
+  assert.match(
+    pemInputSrc,
+    /<input[\s\S]*?type="file"[\s\S]*?accept=\{accept\}[\s\S]*?disabled=\{isBusy\}/,
+    'PemKeyFileInput deve repassar disabled={isBusy} nativamente ao <input type="file">',
+  );
+  assert.match(
+    pemInputSrc,
+    /input\.value\s*=\s*''/,
+    'PemKeyFileInput deve resetar input.value = "" em erro',
+  );
+  assert.ok(
+    pemInputSrc.includes('{localError ? <Notice error>{localError}</Notice> : null}'),
+    'PemKeyFileInput deve exibir erros locais de validação em <Notice error>',
+  );
+  assert.equal(
+    /className="[^"]*(?:^|\s)card(?:\s|")/.test(pemInputSrc),
+    false,
+    'pem-key-file-input.tsx não deve usar classe órfã .card',
+  );
+
+  // 2. Contrato executável de withValidatedPemKey + readValidatedPemFile:
+  //    rejeita 0 bytes e >2 KiB antes de chamar a tarefa (/challenge) e reseta em erro
+  const helperMatch = pemInputSrc.match(
+    /export\s+async\s+function\s+withValidatedPemKey<T>\s*\([\s\S]*?\)\s*:\s*Promise<T>\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(helperMatch, 'pem-key-file-input.tsx deve implementar withValidatedPemKey');
+  const withValidatedPemKey = new Function(
+    'PEM_KEY_MAX_BYTES_ERROR',
+    'handle',
+    'task',
+    `return (async () => {${helperMatch[1]}})();`,
+  ).bind(null, PEM_KEY_MAX_BYTES_ERROR);
+
+  const samplePem = '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n';
+
+  // 2a. Handle ausente -> rejeita antes de /challenge
+  let challengeCalled = false;
+  await assert.rejects(
+    () =>
+      withValidatedPemKey(null, async () => {
+        challengeCalled = true;
+      }),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+  );
+  assert.equal(challengeCalled, false, 'não deve chamar /challenge quando handle é nulo');
+
+  // 2b. Arquivo vazio (0 bytes) -> rejeita via readValidatedPemFile antes de /challenge e reseta
+  let emptyResetCount = 0;
+  challengeCalled = false;
+  await assert.rejects(
+    () =>
+      withValidatedPemKey(
+        {
+          readPem: () => readValidatedPemFile({ size: 0, text: async () => '' }),
+          reset: () => {
+            emptyResetCount += 1;
+          },
+        },
+        async () => {
+          challengeCalled = true;
+        },
+      ),
+    (err) => err instanceof Error && err.message === PEM_KEY_EMPTY_ERROR,
+  );
+  assert.equal(challengeCalled, false, 'não deve chamar /challenge para PEM vazio (0 bytes)');
+  assert.equal(emptyResetCount, 1, 'deve resetar o input em erro de PEM vazio');
+
+  // 2c. Arquivo > 2 KiB -> rejeita antes de /challenge e reseta
+  let oversizedResetCount = 0;
+  challengeCalled = false;
+  await assert.rejects(
+    () =>
+      withValidatedPemKey(
+        {
+          readPem: () =>
+            readValidatedPemFile({ size: MAX_GOVERNANCE_PEM_BYTES + 1, text: async () => samplePem }),
+          reset: () => {
+            oversizedResetCount += 1;
+          },
+        },
+        async () => {
+          challengeCalled = true;
+        },
+      ),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+  );
+  assert.equal(challengeCalled, false, 'não deve chamar /challenge para PEM > 2 KiB');
+  assert.equal(oversizedResetCount, 1, 'deve resetar o input em erro de PEM > 2 KiB');
+
+  // 2d. Falha na assinatura / API após /challenge -> reseta input e propaga erro
+  let signingResetCount = 0;
+  await assert.rejects(
+    () =>
+      withValidatedPemKey(
+        {
+          readPem: () => readValidatedPemFile({ size: samplePem.length, text: async () => samplePem }),
+          reset: () => {
+            signingResetCount += 1;
+          },
+        },
+        async () => {
+          throw new Error('Assinatura rejeitada');
+        },
+      ),
+    /Assinatura rejeitada/,
+  );
+  assert.equal(signingResetCount, 1, 'deve resetar o input quando /challenge, assinatura ou API falha');
+
+  // 2e. Fluxo válido -> entrega o PEM validado sem resetar prematuramente
+  let validResetCount = 0;
+  const received = await withValidatedPemKey(
+    {
+      readPem: () => readValidatedPemFile({ size: samplePem.length, text: async () => samplePem }),
+      reset: () => {
+        validResetCount += 1;
+      },
+    },
+    async (pem) => pem,
+  );
+  assert.equal(received, samplePem);
+  assert.equal(validResetCount, 0);
+
+  // 3. Integração nos 3 arquivos consumidores (5 formulários no total)
+  const consumers = [
+    {
+      label: 'components/account-management.tsx',
+      src: readFileSync(join(root, 'components/account-management.tsx'), 'utf8'),
+      expectedForms: 1,
+      challengePatterns: [/accounts\/\$\{selected\}\/challenge/],
+    },
+    {
+      label: 'app/equipe/page.tsx',
+      src: readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8'),
+      expectedForms: 3,
+      challengePatterns: [
+        /team\/members\/\$\{selectedMember\.id\}\/role-challenge/,
+        /accounts\/\$\{selectedMember\.id\}\/challenge/,
+        /credentials\/requests\/\$\{reviewingActivation\.id\}\/challenge/,
+      ],
+    },
+    {
+      label: 'app/credenciais/page.tsx',
+      src: readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8'),
+      expectedForms: 1,
+      challengePatterns: [/credentials\/requests\/\$\{reviewing\.id\}\/challenge/],
+    },
   ];
 
-  const sources = new Map();
-  for (const { relPath, label } of consumerFiles) {
-    const src = readFileSync(join(root, relPath), 'utf8');
-    sources.set(relPath, src);
+  for (const consumer of consumers) {
     assert.match(
-      src,
-      /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-      `${label} (${relPath}) deve importar readValidatedPemFile de @/lib/client`,
-    );
-    assert.match(
-      src,
-      /import\s*\{[^}]*\bresetFormFileInput\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-      `${label} (${relPath}) deve importar resetFormFileInput de @/lib/client`,
+      consumer.src,
+      /import\s*\{[^}]*\bPemKeyFileInput\b[^}]*\bwithValidatedPemKey\b[^}]*\}\s*from\s*['"](?:@\/components\/pem-key-file-input|\.\/pem-key-file-input)['"]/,
+      `${consumer.label} deve importar PemKeyFileInput e withValidatedPemKey`,
     );
     assert.equal(
-      /file\.size\s*>\s*2048/.test(src),
+      /<input[^>]*accept="\.pem"/.test(consumer.src),
       false,
-      `${label} (${relPath}) não deve manter validação manual file.size > 2048`,
+      `${consumer.label} não deve manter <input type="file" accept=".pem"> manual inline`,
     );
     assert.equal(
-      /signLocally\s*\(\s*await\s+file\.text\s*\(\s*\)/.test(src),
+      /signLocally\s*\(\s*await\s+file\.text\s*\(\s*\)/.test(consumer.src),
       false,
-      `${label} (${relPath}) não deve chamar signLocally(await file.text(), ...) diretamente`,
+      `${consumer.label} não deve passar await file.text() bruto para signLocally`,
     );
-  }
-
-  // 3. Verificação por formulário (5 formulários PEM): readValidatedPemFile(file) antes de /challenge e resetFormFileInput em catch/finally
-  const pemForms = [
-    {
-      label: 'AccountManagement (revogação/recuperação de conta)',
-      relPath: 'components/account-management.tsx',
-      fieldName: 'ownerKey',
-      challengeToken: 'accounts/${selected}/challenge',
-    },
-    {
-      label: '/equipe (reatribuição de papel)',
-      relPath: 'app/equipe/page.tsx',
-      fieldName: 'governanceKey',
-      challengeToken: 'team/members/${selectedMember.id}/role-challenge',
-    },
-    {
-      label: '/equipe (revogação e recuperação de conta)',
-      relPath: 'app/equipe/page.tsx',
-      fieldName: 'ownerKey',
-      challengeToken: 'accounts/${selectedMember.id}/challenge',
-    },
-    {
-      label: '/equipe (ativação de credencial)',
-      relPath: 'app/equipe/page.tsx',
-      fieldName: 'governanceKey',
-      challengeToken: 'credentials/requests/${reviewingActivation.id}/challenge',
-    },
-    {
-      label: '/credenciais (ativação de credencial)',
-      relPath: 'app/credenciais/page.tsx',
-      fieldName: 'governanceKey',
-      challengeToken: 'credentials/requests/${reviewing.id}/challenge',
-    },
-  ];
-
-  for (const formSpec of pemForms) {
-    const src = sources.get(formSpec.relPath);
-    const challengeIdx = src.indexOf(formSpec.challengeToken);
-    assert.ok(
-      challengeIdx !== -1,
-      `${formSpec.label}: esperado endpoint de challenge ${formSpec.challengeToken} em ${formSpec.relPath}`,
+    assert.equal(
+      /new\s+FormData\([^)]*\)\.get\(\s*['"](?:ownerKey|governanceKey)['"]\s*\)/.test(consumer.src),
+      false,
+      `${consumer.label} não deve extrair ownerKey/governanceKey manualmente via FormData`,
+    );
+    assert.equal(
+      /file\.size\s*>\s*2048/.test(consumer.src),
+      false,
+      `${consumer.label} não deve duplicar checagem manual file.size > 2048`,
     );
 
-    const formStartIdx = src.lastIndexOf('<form', challengeIdx);
-    const formEndIdx = src.indexOf('</form>', challengeIdx);
-    assert.ok(
-      formStartIdx !== -1 && formEndIdx !== -1,
-      `${formSpec.label}: não foi possível delimitar o bloco <form>...</form> em ${formSpec.relPath}`,
+    const mountedInputs = consumer.src.match(/<PemKeyFileInput\b[\s\S]*?\/>/g) ?? [];
+    assert.equal(
+      mountedInputs.length,
+      consumer.expectedForms,
+      `${consumer.label} deve montar exatamente ${consumer.expectedForms} <PemKeyFileInput />`,
     );
-    const formBlock = src.slice(formStartIdx, formEndIdx);
+    for (const inputTag of mountedInputs) {
+      assert.match(
+        inputTag,
+        /\bdisabled=\{busy\}/,
+        `${consumer.label} deve passar disabled={busy} em todos os <PemKeyFileInput />`,
+      );
+    }
 
-    const readPemIdx = formBlock.indexOf('await readValidatedPemFile(file)');
-    const blockChallengeIdx = formBlock.indexOf(formSpec.challengeToken);
-    assert.ok(
-      readPemIdx !== -1,
-      `${formSpec.label}: deve validar a chave com await readValidatedPemFile(file)`,
+    const validatedCalls = consumer.src.match(/withValidatedPemKey\s*\(/g) ?? [];
+    assert.equal(
+      validatedCalls.length,
+      consumer.expectedForms,
+      `${consumer.label} deve validar PEM via withValidatedPemKey em todos os ${consumer.expectedForms} formulários`,
     );
-    assert.ok(
-      readPemIdx < blockChallengeIdx,
-      `${formSpec.label}: deve executar await readValidatedPemFile(file) antes de chamar ${formSpec.challengeToken}`,
-    );
-    assert.match(
-      formBlock,
-      /signLocally\s*\(\s*pem\s*,\s*challenge\.statement\s*\)/,
-      `${formSpec.label}: deve assinar usando o conteúdo pem validado por readValidatedPemFile`,
-    );
-    assert.match(
-      formBlock,
-      new RegExp(`(?:catch\\s*\\([^)]*\\)|finally)\\s*\\{[\\s\\S]*?resetFormFileInput\\(form,\\s*['"]${formSpec.fieldName}['"]\\)`),
-      `${formSpec.label}: deve limpar o input ${formSpec.fieldName} via resetFormFileInput(form, '${formSpec.fieldName}') em catch/finally`,
-    );
+
+    for (const challengePattern of consumer.challengePatterns) {
+      const challengeMatch = consumer.src.match(challengePattern);
+      assert.ok(challengeMatch, `${consumer.label} deve manter chamada de challenge ${challengePattern}`);
+      const beforeChallenge = consumer.src.slice(0, challengeMatch.index);
+      const lastWithValidated = beforeChallenge.lastIndexOf('withValidatedPemKey(');
+      assert.ok(
+        lastWithValidated !== -1,
+        `${consumer.label} deve invocar withValidatedPemKey antes de ${challengePattern}`,
+      );
+    }
   }
 });
 
@@ -2090,5 +2243,90 @@ test('test_desenvolvimento_and_avaliacoes_disable_pem_file_inputs_while_busy', (
   );
 });
 
+test('Certificate: buildCertificateExportHref, download na .print-toolbar, CopyButton e retry no estado de erro', () => {
+  // 1. Contrato executável do helper puro buildCertificateExportHref(id)
+  assert.equal(
+    buildCertificateExportHref('doc-123'),
+    '/api/documents/doc-123/export',
+    'buildCertificateExportHref deve montar /api/documents/<id>/export para ID simples',
+  );
+  assert.equal(
+    buildCertificateExportHref('  doc/123?a=1&b=2#x  '),
+    '/api/documents/doc%2F123%3Fa%3D1%26b%3D2%23x/export',
+    'buildCertificateExportHref deve normalizar espaços e aplicar encodeURIComponent no ID',
+  );
+  assert.equal(
+    buildCertificateExportHref('   '),
+    '',
+    'buildCertificateExportHref deve retornar string vazia quando o ID estiver vazio',
+  );
 
+  // 2. Contrato no consumidor components/certificate.tsx
+  const certSrc = readFileSync(join(root, 'components/certificate.tsx'), 'utf8');
 
+  assert.match(
+    certSrc,
+    /import\s*\{[^}]*\bbuildCertificateExportHref\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/certificate.tsx deve importar buildCertificateExportHref de @/lib/client',
+  );
+  assert.match(
+    certSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]\.\/ui['"]/,
+    'components/certificate.tsx deve importar CopyButton de ./ui',
+  );
+
+  // Download direto do pacote JSON dentro da .print-toolbar usando buildCertificateExportHref(id)
+  const toolbarMatch = certSrc.match(/<div className="print-toolbar">([\s\S]*?)<\/div>\s*<article className="certificate">/);
+  assert.ok(toolbarMatch, 'components/certificate.tsx deve renderizar .print-toolbar antes de <article className="certificate">');
+  const toolbarHtml = toolbarMatch[1];
+  assert.match(
+    toolbarHtml,
+    /<a\b[^>]*href=\{buildCertificateExportHref\(id\)\}[^>]*\bdownload\b/,
+    '.print-toolbar deve conter link <a download> usando buildCertificateExportHref(id)',
+  );
+  assert.match(
+    toolbarHtml,
+    /<button\b[^>]*type="button"[^>]*onClick=\{\(\)\s*=>\s*window\.print\(\)\}/,
+    '.print-toolbar deve manter botão Imprimir / salvar PDF com type="button" explícito',
+  );
+
+  // CopyButton para id e result.digest (com classe de ocultação em @media print)
+  assert.match(
+    certSrc,
+    /<CopyButton\b[^>]*\bvalue=\{id\}/,
+    'components/certificate.tsx deve renderizar CopyButton para o Identificador (id)',
+  );
+  assert.match(
+    certSrc,
+    /<CopyButton\b[^>]*\bvalue=\{result\.digest\}/,
+    'components/certificate.tsx deve renderizar CopyButton para o Digest BLAKE3 (result.digest)',
+  );
+  assert.match(
+    certSrc,
+    /className="page-actions"[\s\S]*?<CopyButton\b[^>]*\bvalue=\{id\}/,
+    'CopyButton do Identificador deve estar oculto em @media print via classe .page-actions',
+  );
+  assert.match(
+    certSrc,
+    /className="page-actions"[\s\S]*?<CopyButton\b[^>]*\bvalue=\{result\.digest\}/,
+    'CopyButton do Digest BLAKE3 deve estar oculto em @media print via classe .page-actions',
+  );
+
+  // Botão "Tentar novamente" no estado de erro (!query.data) chamando query.refetch() com disabled={query.isFetching}
+  const errorBranchMatch = certSrc.match(/if\s*\(!query\.data\)\s*\{?([\s\S]*?)const result = query\.data;/);
+  assert.ok(errorBranchMatch, 'components/certificate.tsx deve tratar o estado de erro (!query.data)');
+  const errorBranch = errorBranchMatch[1];
+  assert.ok(errorBranch.includes('<Notice error>'), 'estado de erro deve renderizar <Notice error>');
+  assert.match(
+    errorBranch,
+    /<button\b[^>]*type="button"[^>]*disabled=\{query\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*(?:void\s+)?query\.refetch\(\)\}[\s\S]*?Tentar novamente/,
+    'estado de erro deve renderizar botão type="button" "Tentar novamente" com disabled={query.isFetching} chamando query.refetch()',
+  );
+
+  // Tabela de conferência preserva <th scope="col">
+  assert.equal(
+    (certSrc.match(/<th scope="col">/g) || []).length,
+    2,
+    'tabela de conferência deve preservar <th scope="col"> nas duas colunas',
+  );
+});

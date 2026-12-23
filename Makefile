@@ -6,6 +6,7 @@ PR_QUEUE_ARGS ?=
 CARGO_COMPILE_CMD ?= cargo build --workspace --locked
 CARGO_PACKAGE_ARGS ?= --workspace --list --allow-dirty
 DEPLOY_CONFIRM ?= 0
+RELEASE_TIER ?= commercial_ga
 
 # Pipeline canônico sequencial fail-closed de 7 estágios:
 # 1. validate -> 2. compile -> 3. test -> 4. package -> 5. verify -> 6. install -> 7. deploy
@@ -37,10 +38,7 @@ deploy: verify
 		echo "FAIL_CLOSED (fail-closed): deploy remoto bloqueado por padrão — defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
 		exit 1; \
 	fi
-	@if [ "$${RELEASE_LEDGER_VERIFIED:-0}" != "1" ]; then \
-		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — defina RELEASE_LEDGER_VERIFIED=1 após auditoria do release ledger." >&2; \
-		exit 1; \
-	fi
+	python3 scripts/verify_release_evidence.py --evaluate-release-train --tier "$(RELEASE_TIER)" --tag "$${RELEASE_TAG}"
 	@if [ -z "$${RELEASE_TAG:-}" ] || ! git tag -v "$${RELEASE_TAG}" >/dev/null 2>&1; then \
 		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — informe RELEASE_TAG apontando para uma tag Git assinada e verificável." >&2; \
 		exit 1; \
@@ -79,6 +77,7 @@ verify-static:
 	python3 scripts/static_audit.py
 	python3 scripts/check_boundaries.py
 	python3 scripts/check_configs.py
+	python3 scripts/check_nist_ai_rmf_matrix.py
 
 check-contracts:
 	python3 contracts/agievm/scripts/export_abis.py --check-breaking $(BASE_REF)

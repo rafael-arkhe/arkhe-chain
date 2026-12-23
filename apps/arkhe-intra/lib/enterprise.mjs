@@ -8,6 +8,20 @@ export { validCnpj } from './cnpj.mjs';
 import { requireRepresentation, representationPolicy } from './enterprise-representation.mjs';
 import { normalizeNowMs, purgeExpiredRecords } from './lgpd-retention.mjs';
 
+/**
+ * Contrato de expurgo determinístico por TTL nas tabelas mutáveis do fluxo Enterprise
+ * (`enterprise_preview_requests`, `enterprise_previews` e `enterprise_representation_challenges`).
+ *
+ * @typedef {{
+ *   purgedAt: number,
+ *   previewRequests: number,
+ *   previews: number,
+ *   representationChallenges: number,
+ *   totalDeleted: number,
+ * }} EnterprisePurgeResult
+ */
+export const ENTERPRISE_TTL_MS = 15 * 60 * 1000;
+
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function tables() {
   db().exec(`CREATE TABLE IF NOT EXISTS enterprise_profile(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
@@ -21,8 +35,19 @@ function tables() {
     CREATE TABLE IF NOT EXISTS enterprise_representation_challenges(user_id TEXT PRIMARY KEY, id TEXT NOT NULL, statement TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS enterprise_representation_challenges_expiry ON enterprise_representation_challenges(expires);`);
 }
-export function purgeExpiredEnterpriseRecords(connection = db(), nowMs = Date.now()) {
-  const now = normalizeNowMs(nowMs);
+/**
+ * Expurga deterministicamente registros vencidos nas tabelas mutáveis do fluxo Enterprise
+ * (`enterprise_preview_requests`, `enterprise_previews` e `enterprise_representation_challenges`).
+ *
+ * @param {import('node:sqlite').DatabaseSync | number | string | Date} [connectionOrNow]
+ * @param {number | string | Date} [nowMs]
+ */
+export function purgeExpiredEnterpriseRecords(connectionOrNow = db(), nowMs = Date.now()) {
+  const hasConnection = connectionOrNow && typeof connectionOrNow.prepare === 'function';
+  const connection = hasConnection ? connectionOrNow : db();
+  const nowInput = hasConnection || connectionOrNow === undefined || connectionOrNow === null ? nowMs : connectionOrNow;
+  if (connection === db()) tables();
+  const now = normalizeNowMs(nowInput);
   return purgeExpiredRecords(connection, {
     scope: 'enterprise-operational',
     policyStatus: 'enforced',
@@ -120,7 +145,7 @@ export function previewEnterprise(user, input, requestKey) {
     demand(current?.hash === response.previewHash && current?.expires === response.expiresAt, 409, 'Preview substituído. Gere uma nova chave.');
     return response;
   }
-  const previewHash = hash(configuration), expiresAt = Date.now() + 15 * 60 * 1000;
+  const previewHash = hash(configuration), expiresAt = now + ENTERPRISE_TTL_MS;
   db().prepare('INSERT INTO enterprise_previews VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET hash=excluded.hash,value=excluded.value,expires=excluded.expires').run(user.id, previewHash, JSON.stringify(configuration), expiresAt);
   const response = { configuration, previewHash, expiresAt, suggestedSector: suggestSector(input.cnae) };
   if (requestKey) db().prepare('INSERT INTO enterprise_preview_requests VALUES(?,?,?,?,?)').run(user.id,requestKey,hash(configuration),JSON.stringify(response),expiresAt);

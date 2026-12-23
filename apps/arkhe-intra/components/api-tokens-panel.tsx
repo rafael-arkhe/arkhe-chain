@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
-import { api } from '@/lib/client';
+import { api, copyTextToClipboard } from '@/lib/client';
 import {
   applyOptimisticTokenMint,
   applyOptimisticTokenRevoke,
@@ -181,7 +181,8 @@ export function ApiTokensPanel() {
       copyTimerRef.current = null;
     }
     try {
-      await navigator.clipboard.writeText(`Bearer ${issued.token}`);
+      await copyTextToClipboard(`Bearer ${issued.token}`);
+      setError('');
       setCopied(true);
       setCopyAnnouncement('Bearer token copiado para a área de transferência.');
       copyTimerRef.current = setTimeout(() => {

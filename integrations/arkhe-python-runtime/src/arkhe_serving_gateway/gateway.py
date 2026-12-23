@@ -12,6 +12,7 @@ import json
 import re
 import struct
 import time
+import unicodedata
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -23,13 +24,17 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .contracts import (
     METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL,
     METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
+    PROBLEM_JSON_CONTENT_TYPE,
     AsyncInferenceJobRequest,
     AsyncJobEnqueueResponse,
     AsyncJobQueueProtocol,
@@ -48,6 +53,7 @@ from .contracts import (
     GroundedRegion,
     IdempotencyConflictError,
     JobStatus,
+    ProblemDetails,
     QueueUnavailableError,
     QuotaDecision,
     ReceiptEpochHeader,
@@ -284,6 +290,75 @@ _DLP_CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _DLP_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
 _DLP_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
 _RECONCILIATION_ROUTE_V7 = "FS -> R6 -> H5 + L5 + V1"
+_DLP_INVISIBLE_OR_FILLER_CHARS = frozenset(
+    "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
+    "\u200b\u200c\u200d\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e"
+    "\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069"
+    "\u2800\u3164\ufeff\uffa0"
+)
+_DLP_UTS39_HOMOGLYPHS: dict[str, str] = {
+    # Cirílico minúsculo
+    "\u0430": "a",
+    "\u0435": "e",
+    "\u043e": "o",
+    "\u0440": "p",
+    "\u0441": "c",
+    "\u0443": "y",
+    "\u0445": "x",
+    "\u0455": "s",
+    "\u0456": "i",
+    "\u0458": "j",
+    # Cirílico maiúsculo
+    "\u0405": "S",
+    "\u0406": "I",
+    "\u0408": "J",
+    "\u0410": "A",
+    "\u0412": "B",
+    "\u0415": "E",
+    "\u041a": "K",
+    "\u041c": "M",
+    "\u041d": "H",
+    "\u041e": "O",
+    "\u0420": "P",
+    "\u0421": "C",
+    "\u0422": "T",
+    "\u0425": "X",
+    # Grego minúsculo
+    "\u03b1": "a",
+    "\u03b5": "e",
+    "\u03b9": "i",
+    "\u03bd": "v",
+    "\u03bf": "o",
+    "\u03c1": "p",
+    "\u03c4": "t",
+    # Grego maiúsculo
+    "\u0391": "A",
+    "\u0392": "B",
+    "\u0395": "E",
+    "\u0396": "Z",
+    "\u0397": "H",
+    "\u0399": "I",
+    "\u039a": "K",
+    "\u039c": "M",
+    "\u039d": "N",
+    "\u039f": "O",
+    "\u03a1": "P",
+    "\u03a4": "T",
+    "\u03a5": "Y",
+    "\u03a7": "X",
+}
+
+
+def _normalize_for_dlp_scan(text: str) -> str:
+    """Normaliza texto para varredura DLP (NFKC + strip de invisíveis/fillers + folding UTS #39)."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    cleaned: list[str] = []
+    for ch in nfkc:
+        if ch in _DLP_INVISIBLE_OR_FILLER_CHARS or unicodedata.category(ch) == "Cf":
+            continue
+        cleaned.append(_DLP_UTS39_HOMOGLYPHS.get(ch, ch))
+    return "".join(cleaned)
 
 
 def _extract_markdown_host(url: str) -> str | None:
@@ -299,7 +374,15 @@ def _extract_markdown_host(url: str) -> str | None:
 
 
 class EgressDlpScanner:
-    """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`."""
+    """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`.
+
+    Invariante de normalização Unicode canônica (anti-evasão):
+    antes de avaliar canários, credenciais e URLs Markdown exfiltrantes, o texto de egresso
+    passa por normalização NFKC, remoção de caracteres invisíveis/fillers (`U+200B`, `U+2800`,
+    `U+3164`, `U+2060`, `U+00AD`, bidi e categoria `Cf`) e folding determinístico UTS #39 de
+    homóglifos cirílicos/gregos, mantendo validação fail-closed contra spoofing homóglifo da
+    allowlist `GOV1`.
+    """
 
     def __init__(self, policy: EgressDlpPolicy | None = None) -> None:
         self._policy = policy or EgressDlpPolicy()
@@ -455,15 +538,22 @@ class EgressDlpScanner:
         tenant_id: str,
         receipt: R0ReceiptContract | None = None,
     ) -> DlpScanDecision:
-        """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown."""
+        """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown.
+
+        Aplica normalização Unicode canônica (NFKC + remoção de invisíveis/fillers + folding UTS #39)
+        antes da varredura fail-closed.
+        """
         if receipt is not None:
             receipt_decision = self.verify_r0_receipt(receipt, tenant_id=tenant_id)
             if not receipt_decision.allowed:
                 return receipt_decision
 
+        normalized_text = _normalize_for_dlp_scan(text)
+
         if self._policy.block_canaries:
             for token in self._policy.canary_registry.tokens:
-                if token in text:
+                normalized_token = _normalize_for_dlp_scan(token)
+                if normalized_token in normalized_text:
                     detail = (
                         "Token canário registrado detectado no egress SSE (bloqueio fail-closed)."
                     )
@@ -479,8 +569,8 @@ class EgressDlpScanner:
                         detail=detail,
                         evidence=evidence,
                     )
-            prefix = self._policy.canary_registry.prefix or "ARKHE_CANARY_"
-            if prefix in text:
+            prefix = _normalize_for_dlp_scan(self._policy.canary_registry.prefix or "ARKHE_CANARY_")
+            if prefix in normalized_text:
                 detail = "Token canário sintético ARKHE_CANARY_* detectado no egress SSE."
                 evidence = self._record_v1_violation(
                     tenant_id=tenant_id,
@@ -497,7 +587,7 @@ class EgressDlpScanner:
 
         if self._policy.block_credentials:
             for pattern_name, regex in _DLP_CREDENTIAL_PATTERNS:
-                if regex.search(text):
+                if regex.search(normalized_text):
                     detail = (
                         f"Credencial ou segredo ({pattern_name}) detectado no egress SSE "
                         "(bloqueio fail-closed)."
@@ -516,50 +606,52 @@ class EgressDlpScanner:
                     )
 
         if self._policy.block_markdown_exfil:
-            for match in _DLP_MARKDOWN_IMAGE_RE.finditer(text):
-                url = match.group(1)
-                host = _extract_markdown_host(url)
-                if host is None or host not in self._allowed_hosts:
-                    detail = (
-                        "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
-                        "(anti-exfiltração fail-closed)."
-                    )
-                    evidence = self._record_v1_violation(
-                        tenant_id=tenant_id,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        tripwire_channel=TripwireChannel.TW4,
-                    )
-                    return DlpScanDecision(
-                        allowed=False,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        evidence=evidence,
-                    )
+            markdown_candidates = (text,) if normalized_text == text else (text, normalized_text)
+            for candidate_text in markdown_candidates:
+                for match in _DLP_MARKDOWN_IMAGE_RE.finditer(candidate_text):
+                    url = match.group(1)
+                    host = _extract_markdown_host(url)
+                    if host is None or host not in self._allowed_hosts:
+                        detail = (
+                            "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
+                            "(anti-exfiltração fail-closed)."
+                        )
+                        evidence = self._record_v1_violation(
+                            tenant_id=tenant_id,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            tripwire_channel=TripwireChannel.TW4,
+                        )
+                        return DlpScanDecision(
+                            allowed=False,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            evidence=evidence,
+                        )
 
-            for match in _DLP_MARKDOWN_LINK_RE.finditer(text):
-                url = match.group(1)
-                host = _extract_markdown_host(url)
-                parsed = urlsplit(url)
-                if (host is None or host not in self._allowed_hosts) and (
-                    parsed.query or parsed.fragment
-                ):
-                    detail = (
-                        "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
-                        "bloqueado (anti-exfiltração fail-closed)."
-                    )
-                    evidence = self._record_v1_violation(
-                        tenant_id=tenant_id,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        tripwire_channel=TripwireChannel.TW4,
-                    )
-                    return DlpScanDecision(
-                        allowed=False,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        evidence=evidence,
-                    )
+                for match in _DLP_MARKDOWN_LINK_RE.finditer(candidate_text):
+                    url = match.group(1)
+                    host = _extract_markdown_host(url)
+                    parsed = urlsplit(url)
+                    if (host is None or host not in self._allowed_hosts) and (
+                        parsed.query or parsed.fragment
+                    ):
+                        detail = (
+                            "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
+                            "bloqueado (anti-exfiltração fail-closed)."
+                        )
+                        evidence = self._record_v1_violation(
+                            tenant_id=tenant_id,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            tripwire_channel=TripwireChannel.TW4,
+                        )
+                        return DlpScanDecision(
+                            allowed=False,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            evidence=evidence,
+                        )
 
         return DlpScanDecision(allowed=True)
 
@@ -1488,16 +1580,16 @@ class UpstreamInferenceProxy:
         return cleaned, [fallback_region]
 
 
-def _canonical_job_payload_sha256(job_request: AsyncInferenceJobRequest) -> str:
-    """Calcula SHA-256 canônico determinístico do payload do job (excluindo idempotency_key)."""
+def _compute_job_payload_sha256(job_request: AsyncInferenceJobRequest) -> str:
+    """Calcula SHA-256 canônico determinístico do payload do job (excluindo `idempotency_key`)."""
     canonical_payload = job_request.model_dump(mode="json", exclude={"idempotency_key"})
-    serialized = json.dumps(
+    encoded = json.dumps(
         canonical_payload,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
-    return hashlib.sha256(serialized).hexdigest()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class InMemoryJobQueue:
@@ -1508,20 +1600,16 @@ class InMemoryJobQueue:
         self._idempotency: dict[tuple[str, str], tuple[str, str]] = {}
 
     async def enqueue(self, job_request: AsyncInferenceJobRequest) -> AsyncJobRecord:
-        idem_key = (job_request.idempotency_key or "").strip() or None
+        raw_key = (job_request.idempotency_key or "").strip()
         tenant_id = job_request.request.tenant_id
-        payload_sha256: str | None = None
-        if idem_key is not None:
-            payload_sha256 = _canonical_job_payload_sha256(job_request)
-            scope_key = (tenant_id, idem_key)
-            existing = self._idempotency.get(scope_key)
+        payload_sha256 = _compute_job_payload_sha256(job_request)
+        if raw_key:
+            idem_scope = (tenant_id, raw_key)
+            existing = self._idempotency.get(idem_scope)
             if existing is not None:
                 existing_id, existing_sha256 = existing
-                if existing_sha256 != payload_sha256:
-                    raise IdempotencyConflictError(
-                        "idempotency_conflict",
-                        "Chave de idempotência já utilizada para este tenant com payload divergente.",
-                    )
+                if not hmac.compare_digest(existing_sha256, payload_sha256):
+                    raise IdempotencyConflictError()
                 if existing_id in self._records:
                     return self._records[existing_id]
 
@@ -1535,8 +1623,8 @@ class InMemoryJobQueue:
             tenant_id=tenant_id,
         )
         self._records[job_id] = record
-        if idem_key is not None and payload_sha256 is not None:
-            self._idempotency[(tenant_id, idem_key)] = (job_id, payload_sha256)
+        if raw_key:
+            self._idempotency[(tenant_id, raw_key)] = (job_id, payload_sha256)
         return record
 
     async def get(self, job_id: str) -> AsyncJobRecord | None:
@@ -1594,49 +1682,18 @@ class RedisJobQueue:
                 payload["tracestate"] = tracestate
         return json.dumps(payload, ensure_ascii=False)
 
-    def _idempotency_redis_key(self, tenant_id: str, idempotency_key: str) -> str:
-        scope_digest = hashlib.sha256(
-            json.dumps(
-                [tenant_id, idempotency_key],
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest()
-        return f"{self._key_prefix}idem:{scope_digest}"
-
-    async def _resolve_existing_idempotency(
-        self,
-        raw_idem: str,
-        *,
-        tenant_id: str,
-        payload_sha256: str,
-    ) -> AsyncJobRecord | None:
-        parsed = json.loads(raw_idem)
-        if not isinstance(parsed, dict):
-            raise QueueUnavailableError(
-                "redis_idempotency_corrupted",
-                "Registro de idempotência corrompido no Redis.",
-            )
-        if parsed.get("tenant_id") != tenant_id or parsed.get("payload_sha256") != payload_sha256:
-            raise IdempotencyConflictError(
-                "idempotency_conflict",
-                "Chave de idempotência já utilizada para este tenant com payload divergente.",
-            )
-        existing_job_id = parsed.get("job_id")
-        if isinstance(existing_job_id, str) and existing_job_id:
-            return await self.get(existing_job_id)
-        return None
-
     async def enqueue(self, job_request: AsyncInferenceJobRequest) -> AsyncJobRecord:
         client = self._get_redis()
-        idem_key = (job_request.idempotency_key or "").strip() or None
+        raw_key = (job_request.idempotency_key or "").strip()
         tenant_id = job_request.request.tenant_id
-        idem_redis_key: str | None = None
-        payload_sha256: str | None = None
+        payload_sha256 = _compute_job_payload_sha256(job_request)
         job_id = f"job-{uuid.uuid4().hex[:16]}"
         celery_task_id: str | None = None
         traceparent = get_current_traceparent()
         tracestate = get_current_tracestate()
+        idem_redis_key = f"{self._key_prefix}idem:{tenant_id}:{raw_key}" if raw_key else None
+        idem_acquired = False
+
         record = AsyncJobRecord(
             job_id=job_id,
             queue_name=job_request.queue_name,
@@ -1651,60 +1708,54 @@ class RedisJobQueue:
             if tracestate is not None:
                 queue_envelope["tracestate"] = tracestate
         try:
-            if idem_key is not None:
-                payload_sha256 = _canonical_job_payload_sha256(job_request)
-                idem_redis_key = self._idempotency_redis_key(tenant_id, idem_key)
-                raw_idem = await client.get(idem_redis_key)
-                if raw_idem is not None:
-                    existing_record = await self._resolve_existing_idempotency(
-                        raw_idem,
-                        tenant_id=tenant_id,
-                        payload_sha256=payload_sha256,
-                    )
+            if idem_redis_key is not None:
+                idem_entry = json.dumps(
+                    {
+                        "tenant_id": tenant_id,
+                        "idempotency_key": raw_key,
+                        "job_id": job_id,
+                        "payload_sha256": payload_sha256,
+                    },
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                acquired = await client.set(
+                    idem_redis_key,
+                    idem_entry,
+                    nx=True,
+                    ex=self._ttl_seconds,
+                )
+                if not acquired:
+                    existing_raw = await client.get(idem_redis_key)
+                    if not existing_raw:
+                        raise QueueUnavailableError(
+                            "redis_idempotency_race",
+                            "Falha transitória ao resolver chave de idempotência no Redis.",
+                        )
+                    existing_meta = json.loads(existing_raw)
+                    if not isinstance(existing_meta, dict):
+                        raise QueueUnavailableError(
+                            "redis_idempotency_corrupted",
+                            "Registro de idempotência corrompido no Redis.",
+                        )
+                    existing_tenant = existing_meta.get("tenant_id")
+                    existing_sha256 = str(existing_meta.get("payload_sha256", ""))
+                    existing_job_id = str(existing_meta.get("job_id", ""))
+                    if (
+                        existing_tenant is not None and existing_tenant != tenant_id
+                    ) or not hmac.compare_digest(existing_sha256, payload_sha256):
+                        raise IdempotencyConflictError()
+                    existing_record = await self.get(existing_job_id)
                     if existing_record is not None:
                         return existing_record
+                    return record.model_copy(update={"job_id": existing_job_id})
+                idem_acquired = True
 
             await client.set(
                 f"{self._key_prefix}{job_id}",
                 self._serialize_redis_record(record),
                 ex=self._ttl_seconds,
             )
-
-            if idem_key is not None and idem_redis_key is not None and payload_sha256 is not None:
-                idem_value = json.dumps(
-                    {
-                        "tenant_id": tenant_id,
-                        "idempotency_key": idem_key,
-                        "payload_sha256": payload_sha256,
-                        "job_id": job_id,
-                    },
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                )
-                try:
-                    claimed = await client.set(
-                        idem_redis_key,
-                        idem_value,
-                        ex=self._ttl_seconds,
-                        nx=True,
-                    )
-                except TypeError:
-                    await client.set(
-                        idem_redis_key,
-                        idem_value,
-                        ex=self._ttl_seconds,
-                    )
-                    claimed = True
-                if not claimed:
-                    winner_raw = await client.get(idem_redis_key)
-                    if winner_raw is not None:
-                        winner_record = await self._resolve_existing_idempotency(
-                            winner_raw,
-                            tenant_id=tenant_id,
-                            payload_sha256=payload_sha256,
-                        )
-                        if winner_record is not None:
-                            return winner_record
 
             await client.rpush(
                 job_request.queue_name,
@@ -1738,6 +1789,9 @@ class RedisJobQueue:
         except (IdempotencyConflictError, QueueUnavailableError):
             raise
         except Exception as exc:
+            if idem_acquired and idem_redis_key is not None and hasattr(client, "delete"):
+                with suppress(Exception):
+                    await client.delete(idem_redis_key)
             raise QueueUnavailableError(
                 "redis_enqueue_failed",
                 "Falha ao enfileirar job no Redis/Celery.",
@@ -3333,7 +3387,7 @@ def create_serving_gateway_app(
     quota_guard = _TenantQuotaGuard(cfg.to_tenant_budget_policy())
     metrics = metrics_registry if metrics_registry is not None else ServingMetricsRegistry()
     background_tasks: set[asyncio.Task[Any]] = set()
-    started_background_jobs: set[str] = set()
+    started_job_ids: set[str] = set()
 
     app = FastAPI(
         title="Arkhe FastAPI Serving Gateway",
@@ -3349,42 +3403,162 @@ def create_serving_gateway_app(
     app.state.tts_gate = tts_gate
     app.add_middleware(_ObservabilityMiddleware, metrics=metrics)
 
+    _http_status_error_codes: dict[int, str] = {
+        400: "bad_request",
+        401: "unauthorized",
+        403: "forbidden",
+        404: "not_found",
+        405: "method_not_allowed",
+        409: "conflict",
+        413: "payload_too_large",
+        422: "validation_error",
+        429: "rate_limit_exceeded",
+        500: "internal_error",
+        503: "service_unavailable",
+    }
+
+    def _problem_response(
+        *,
+        status_code: int,
+        error_code: str,
+        detail: str,
+        instance: str | None = None,
+        headers: dict[str, str] | None = None,
+        fail_closed: bool = True,
+        **extensions: Any,
+    ) -> JSONResponse:
+        problem = ProblemDetails.from_error(
+            status=status_code,
+            code=error_code,
+            detail=detail,
+            instance=instance,
+            fail_closed=fail_closed,
+            **extensions,
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=problem.model_dump(mode="json", exclude_none=True),
+            media_type=PROBLEM_JSON_CONTENT_TYPE,
+            headers=headers,
+        )
+
+    def _problem_openapi_response(description: str) -> dict[str, Any]:
+        return {
+            "description": description,
+            "content": {
+                PROBLEM_JSON_CONTENT_TYPE: {
+                    "schema": {"$ref": "#/components/schemas/ProblemDetails"}
+                }
+            },
+        }
+
+    @app.exception_handler(ServingGatewayError)
+    async def _handle_serving_gateway_error(
+        request: Request, exc: ServingGatewayError
+    ) -> JSONResponse:
+        return _problem_response(
+            status_code=exc.http_status,
+            error_code=exc.error_code,
+            detail=exc.detail,
+            instance=request.url.path,
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = _http_status_error_codes.get(exc.status_code, f"http_{exc.status_code}")
+        detail = exc.detail if isinstance(exc.detail, str) and exc.detail.strip() else code
+        return _problem_response(
+            status_code=exc.status_code,
+            error_code=code,
+            detail=detail,
+            instance=request.url.path,
+            headers=dict(exc.headers) if exc.headers else None,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        del exc
+        return _problem_response(
+            status_code=422,
+            error_code="validation_error",
+            detail="Payload da requisição inválido.",
+            instance=request.url.path,
+        )
+
+    def _custom_openapi() -> dict[str, Any]:
+        if app.openapi_schema is not None:
+            return app.openapi_schema
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            description=app.description,
+            routes=app.routes,
+        )
+        components = schema.setdefault("components", {})
+        schemas = components.setdefault("schemas", {})
+        schemas["ProblemDetails"] = ProblemDetails.model_json_schema(
+            ref_template="#/components/schemas/{model}"
+        )
+        schemas.pop("HTTPValidationError", None)
+        schemas.pop("ValidationError", None)
+        for path_item in schema.get("paths", {}).values():
+            if not isinstance(path_item, dict):
+                continue
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                responses = operation.get("responses")
+                if not isinstance(responses, dict):
+                    continue
+                for code, resp in list(responses.items()):
+                    if isinstance(code, str) and code.isdigit() and int(code) >= 400:
+                        desc = resp.get("description", "Erro") if isinstance(resp, dict) else "Erro"
+                        responses[code] = _problem_openapi_response(desc)
+        app.openapi_schema = schema
+        return app.openapi_schema
+
+    app.openapi = _custom_openapi  # type: ignore[method-assign]
+
     def _enforce_auth(authorization: str | None) -> None:
         token = (cfg.api_bearer_token or "").strip()
         if not token:
             if cfg.allow_insecure_unauthenticated:
                 return
-            raise HTTPException(
-                status_code=503,
+            raise ServingGatewayError(
+                error_code="auth_not_configured",
                 detail="Gateway sem credencial de autenticação configurada (fail-closed).",
+                http_status=503,
             )
         expected = f"Bearer {token}"
         if not authorization or not hmac.compare_digest(authorization, expected):
-            raise HTTPException(
-                status_code=401,
+            raise ServingGatewayError(
+                error_code="unauthorized",
                 detail="Token de autorização ausente ou inválido.",
+                http_status=401,
             )
 
-    def _quota_rejection_response(decision: QuotaDecision) -> JSONResponse:
-        return JSONResponse(
+    def _quota_rejection_response(
+        decision: QuotaDecision, *, instance: str | None = None
+    ) -> JSONResponse:
+        return _problem_response(
             status_code=decision.http_status,
-            content={
-                "error": decision.error_code or "quota_exceeded",
-                "detail": decision.detail or "Cota de tenant excedida.",
-                "trace_level": decision.trace_level.value,
-                "effective_max_tokens": decision.effective_max_tokens,
-                "policy_epoch": decision.policy_epoch,
-                "safety_plane_epoch": decision.safety_plane_epoch,
-                "tripwires": [tw.value for tw in decision.tripwires],
-                "ring6_path": [step.value for step in decision.ring6_path],
-                "fail_closed": True,
-            },
+            error_code=decision.error_code or "quota_exceeded",
+            detail=decision.detail or "Cota de tenant excedida.",
+            instance=instance,
             headers={
                 "X-Arkhe-Trace-Level": decision.trace_level.value,
                 "X-Arkhe-Effective-Max-Tokens": str(decision.effective_max_tokens),
                 "X-Arkhe-Policy-Epoch": str(decision.policy_epoch),
                 "X-Arkhe-Safety-Plane-Epoch": str(decision.safety_plane_epoch),
             },
+            trace_level=decision.trace_level.value,
+            effective_max_tokens=decision.effective_max_tokens,
+            policy_epoch=decision.policy_epoch,
+            safety_plane_epoch=decision.safety_plane_epoch,
+            tripwires=[tw.value for tw in decision.tripwires],
+            ring6_path=[step.value for step in decision.ring6_path],
         )
 
     async def _authenticate_websocket(websocket: WebSocket) -> bool:
@@ -3493,18 +3667,20 @@ def create_serving_gateway_app(
             media_type=PROMETHEUS_CONTENT_TYPE,
         )
 
-    @app.get("/healthz")
+    @app.get(
+        "/healthz",
+        responses={503: _problem_openapi_response("Dependência ou fila indisponível")},
+    )
     async def healthz() -> JSONResponse:
         try:
             queue_status = await active_queue.ping()
         except QueueUnavailableError as exc:
-            return JSONResponse(
+            return _problem_response(
                 status_code=503,
-                content={
-                    "status": "degraded",
-                    "error": exc.error_code,
-                    "detail": exc.detail,
-                },
+                error_code=exc.error_code,
+                detail=exc.detail,
+                instance="/healthz",
+                health_status="degraded",
             )
         return JSONResponse(
             status_code=200,
@@ -3517,7 +3693,17 @@ def create_serving_gateway_app(
             },
         )
 
-    @app.post("/v1/serving/stream")
+    @app.post(
+        "/v1/serving/stream",
+        responses={
+            401: _problem_openapi_response("Não autorizado"),
+            403: _problem_openapi_response("Bloqueado por DLP/egress"),
+            413: _problem_openapi_response("Limite de tamanho do stream excedido"),
+            422: _problem_openapi_response("Payload inválido ou citação recusada"),
+            429: _problem_openapi_response("Limite de taxa ou cota excedido"),
+            503: _problem_openapi_response("Serviço upstream ou autenticação indisponível"),
+        },
+    )
     async def stream_sse(
         payload: ServingStreamRequest,
         request: Request,
@@ -3530,7 +3716,7 @@ def create_serving_gateway_app(
             payload.max_tokens,
         )
         if not decision.allowed:
-            return _quota_rejection_response(decision)
+            return _quota_rejection_response(decision, instance=request.url.path)
         effective_payload = (
             payload.model_copy(update={"max_tokens": decision.effective_max_tokens})
             if decision.effective_max_tokens < payload.max_tokens
@@ -3548,13 +3734,11 @@ def create_serving_gateway_app(
                     async for token in upstream_tokens:
                         token_bytes = len(token.encode("utf-8"))
                         if collected_bytes + token_bytes > cfg.max_stream_bytes:
-                            return JSONResponse(
+                            return _problem_response(
                                 status_code=413,
-                                content={
-                                    "error": "stream_size_limit_exceeded",
-                                    "detail": "Volume acumulado do stream excede o limite configurado.",
-                                    "fail_closed": True,
-                                },
+                                error_code="stream_size_limit_exceeded",
+                                detail="Volume acumulado do stream excede o limite configurado.",
+                                instance=request.url.path,
                             )
                         collected_bytes += token_bytes
                         tokens.append(token)
@@ -3580,25 +3764,21 @@ def create_serving_gateway_app(
                     error_code=exc.error_code,
                     status_code=exc.http_status,
                 )
-                return JSONResponse(
+                return _problem_response(
                     status_code=exc.http_status,
-                    content={
-                        "error": exc.error_code,
-                        "detail": exc.detail,
-                        "fail_closed": True,
-                    },
+                    error_code=exc.error_code,
+                    detail=exc.detail,
+                    instance=request.url.path,
                 )
             finally:
                 quota_guard.settle(reservation_id, answer, refund_all=refund_all)
 
             if not verification.verified or verification.citation_proof is None:
-                return JSONResponse(
+                return _problem_response(
                     status_code=422,
-                    content={
-                        "error": verification.error_code or "unsupported_claim",
-                        "detail": verification.detail or "Recusado pelo gate de citações.",
-                        "fail_closed": True,
-                    },
+                    error_code=verification.error_code or "unsupported_claim",
+                    detail=verification.detail or "Recusado pelo gate de citações.",
+                    instance=request.url.path,
                 )
 
             dlp_decision = active_dlp_scanner.scan_egress(
@@ -3606,23 +3786,26 @@ def create_serving_gateway_app(
                 tenant_id=payload.tenant_id,
             )
             if not dlp_decision.allowed:
-                return JSONResponse(
+                return _problem_response(
                     status_code=403,
-                    content={
-                        "error": "dlp_egress_blocked",
-                        "reason": dlp_decision.reason.value
+                    error_code="dlp_egress_blocked",
+                    detail=dlp_decision.detail or "Bloqueado pelo scanner DLP/canário/Markdown.",
+                    instance=request.url.path,
+                    reason=(
+                        dlp_decision.reason.value
                         if dlp_decision.reason is not None
-                        else "dlp_egress_blocked",
-                        "detail": dlp_decision.detail
-                        or "Bloqueado pelo scanner DLP/canário/Markdown.",
-                        "fail_closed": True,
-                        "v1_evidence_id": dlp_decision.evidence.evidence_id
+                        else "dlp_egress_blocked"
+                    ),
+                    v1_evidence_id=(
+                        dlp_decision.evidence.evidence_id
                         if dlp_decision.evidence is not None
-                        else None,
-                        "escalated_to_l5": dlp_decision.evidence.escalated_to_l5
+                        else None
+                    ),
+                    escalated_to_l5=(
+                        dlp_decision.evidence.escalated_to_l5
                         if dlp_decision.evidence is not None
-                        else True,
-                    },
+                        else True
+                    ),
                 )
 
             verified_ttft_ms = round((time.perf_counter() - request_started) * 1000.0, 3)
@@ -3707,13 +3890,11 @@ def create_serving_gateway_app(
                 error_code=exc.error_code,
                 status_code=exc.http_status,
             )
-            return JSONResponse(
+            return _problem_response(
                 status_code=exc.http_status,
-                content={
-                    "error": exc.error_code,
-                    "detail": exc.detail,
-                    "fail_closed": True,
-                },
+                error_code=exc.error_code,
+                detail=exc.detail,
+                instance=request.url.path,
             )
 
         async def _live_sse() -> AsyncIterator[str]:
@@ -4614,54 +4795,32 @@ def create_serving_gateway_app(
                 )
             quota_guard.settle(locals().get("voice_reservation_id"))
 
-    @app.post("/v1/serving/jobs", status_code=202, response_model=AsyncJobEnqueueResponse)
+    @app.post(
+        "/v1/serving/jobs",
+        status_code=202,
+        response_model=AsyncJobEnqueueResponse,
+        responses={
+            401: _problem_openapi_response("Não autorizado"),
+            409: _problem_openapi_response("Conflito de idempotência com payload divergente"),
+            422: _problem_openapi_response("Payload inválido"),
+            429: _problem_openapi_response("Limite de taxa ou cota excedido"),
+            503: _problem_openapi_response("Fila ou autenticação indisponível"),
+        },
+    )
     async def enqueue_job(
         job_request: AsyncInferenceJobRequest,
         request: Request,
         authorization: str | None = Header(default=None),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
     ) -> Any:
-        del request
         _enforce_auth(authorization)
-
-        header_idem_key: str | None = None
-        if idempotency_key is not None:
-            cleaned_header = idempotency_key.strip()
-            if not cleaned_header or len(cleaned_header) > 128:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "Cabeçalho Idempotency-Key inválido "
-                        "(deve conter entre 1 e 128 caracteres não vazios)."
-                    ),
-                )
-            header_idem_key = cleaned_header
-
-        body_idem_key = (job_request.idempotency_key or "").strip() or None
-        if (
-            header_idem_key is not None
-            and body_idem_key is not None
-            and header_idem_key != body_idem_key
-        ):
-            log_event(
-                "job_idempotency_conflict",
-                level="WARNING",
-                route="/v1/serving/jobs",
-                error_code="idempotency_key_mismatch",
-                status_code=409,
+        header_key = (idempotency_key or "").strip() or None
+        body_key = (job_request.idempotency_key or "").strip() or None
+        if header_key is not None and body_key is not None and header_key != body_key:
+            raise IdempotencyConflictError(
+                detail="Cabeçalho Idempotency-Key diverge de idempotency_key no corpo da requisição."
             )
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": "idempotency_key_mismatch",
-                    "detail": (
-                        "Cabeçalho Idempotency-Key diverge de idempotency_key "
-                        "no corpo da requisição."
-                    ),
-                    "fail_closed": True,
-                },
-            )
-        resolved_idempotency_key = header_idem_key or body_idem_key
+        resolved_key = header_key or body_key
 
         decision, reservation_id = quota_guard.reserve_job(
             job_request.request.tenant_id,
@@ -4669,7 +4828,7 @@ def create_serving_gateway_app(
             job_request.request.max_tokens,
         )
         if not decision.allowed:
-            return _quota_rejection_response(decision)
+            return _quota_rejection_response(decision, instance=request.url.path)
 
         effective_req = (
             job_request.request.model_copy(update={"max_tokens": decision.effective_max_tokens})
@@ -4677,31 +4836,14 @@ def create_serving_gateway_app(
             else job_request.request
         )
         effective_job_request = job_request.model_copy(
-            update={
-                "request": effective_req,
-                "idempotency_key": resolved_idempotency_key,
-            }
+            update={"request": effective_req, "idempotency_key": resolved_key}
         )
 
         try:
             record = await active_queue.enqueue(effective_job_request)
-        except IdempotencyConflictError as exc:
+        except IdempotencyConflictError:
             quota_guard.settle(reservation_id, refund_all=True)
-            log_event(
-                "job_idempotency_conflict",
-                level="WARNING",
-                route="/v1/serving/jobs",
-                error_code=exc.error_code,
-                status_code=exc.http_status,
-            )
-            return JSONResponse(
-                status_code=exc.http_status,
-                content={
-                    "error": exc.error_code,
-                    "detail": exc.detail,
-                    "fail_closed": True,
-                },
-            )
+            raise
         except QueueUnavailableError as exc:
             quota_guard.settle(reservation_id, refund_all=True)
             metrics.inc_upstream_error(backend="redis", error_code=exc.error_code)
@@ -4712,13 +4854,11 @@ def create_serving_gateway_app(
                 error_code=exc.error_code,
                 status_code=exc.http_status,
             )
-            return JSONResponse(
+            return _problem_response(
                 status_code=exc.http_status,
-                content={
-                    "error": exc.error_code,
-                    "detail": exc.detail,
-                    "fail_closed": True,
-                },
+                error_code=exc.error_code,
+                detail=exc.detail,
+                instance=request.url.path,
             )
 
         metrics.inc_queue_enqueued(
@@ -4735,15 +4875,15 @@ def create_serving_gateway_app(
         )
 
         if run_background_worker and isinstance(active_queue, InMemoryJobQueue):
-            if record.job_id not in started_background_jobs:
-                started_background_jobs.add(record.job_id)
+            if record.job_id in started_job_ids:
+                quota_guard.settle(reservation_id, refund_all=True)
+            else:
+                started_job_ids.add(record.job_id)
                 task = asyncio.create_task(
                     _run_job_worker(record.job_id, effective_req, reservation_id)
                 )
                 background_tasks.add(task)
                 task.add_done_callback(background_tasks.discard)
-            else:
-                quota_guard.settle(reservation_id, refund_all=True)
 
         return AsyncJobEnqueueResponse(
             job_id=record.job_id,
@@ -4752,24 +4892,35 @@ def create_serving_gateway_app(
             celery_task_id=record.celery_task_id,
         )
 
-    @app.get("/v1/serving/jobs/{job_id}", response_model=AsyncJobRecord)
+    @app.get(
+        "/v1/serving/jobs/{job_id}",
+        response_model=AsyncJobRecord,
+        responses={
+            401: _problem_openapi_response("Não autorizado"),
+            403: _problem_openapi_response("Cabeçalho X-Tenant-Id obrigatório ausente"),
+            404: _problem_openapi_response("Job não encontrado"),
+            422: _problem_openapi_response("Parâmetros inválidos"),
+            429: _problem_openapi_response("Limite de taxa excedido"),
+            503: _problem_openapi_response("Fila ou autenticação indisponível"),
+        },
+    )
     async def get_job_status(
         job_id: str,
         request: Request,
         authorization: str | None = Header(default=None),
         x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
     ) -> Any:
-        del request
         _enforce_auth(authorization)
         tenant_id = (x_tenant_id or "").strip()
         if not tenant_id:
-            raise HTTPException(
-                status_code=403,
+            raise ServingGatewayError(
+                error_code="missing_tenant_id",
                 detail="Cabeçalho X-Tenant-Id obrigatório para consultar o job.",
+                http_status=403,
             )
         rate_decision = quota_guard.check_request_rate(tenant_id)
         if not rate_decision.allowed:
-            return _quota_rejection_response(rate_decision)
+            return _quota_rejection_response(rate_decision, instance=request.url.path)
         try:
             record = await active_queue.get(job_id)
         except QueueUnavailableError as exc:
@@ -4782,29 +4933,40 @@ def create_serving_gateway_app(
                 error_code=exc.error_code,
                 status_code=exc.http_status,
             )
-            return JSONResponse(
+            return _problem_response(
                 status_code=exc.http_status,
-                content={
-                    "error": exc.error_code,
-                    "detail": exc.detail,
-                    "fail_closed": True,
-                },
+                error_code=exc.error_code,
+                detail=exc.detail,
+                instance=request.url.path,
             )
         if record is None or not hmac.compare_digest(record.tenant_id, tenant_id):
-            raise HTTPException(status_code=404, detail="Job não encontrado.")
+            raise ServingGatewayError(
+                error_code="job_not_found",
+                detail="Job não encontrado.",
+                http_status=404,
+            )
         return record
 
-    @app.post("/v1/serving/vision/extract", response_model=VisionExtractResponse)
+    @app.post(
+        "/v1/serving/vision/extract",
+        response_model=VisionExtractResponse,
+        responses={
+            401: _problem_openapi_response("Não autorizado"),
+            413: _problem_openapi_response("Payload de imagem excede limite"),
+            422: _problem_openapi_response("Payload visual inválido"),
+            429: _problem_openapi_response("Limite de taxa excedido"),
+            503: _problem_openapi_response("Backend visual ou autenticação indisponível"),
+        },
+    )
     async def extract_vision_document(
         payload: VisionExtractRequest,
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> Any:
         _enforce_auth(authorization)
-        del request
         rate_decision = quota_guard.check_request_rate(payload.tenant_id)
         if not rate_decision.allowed:
-            return _quota_rejection_response(rate_decision)
+            return _quota_rejection_response(rate_decision, instance=request.url.path)
         started = time.perf_counter()
 
         try:
@@ -4812,13 +4974,11 @@ def create_serving_gateway_app(
                 _decode_and_validate_vision_payload(payload, cfg)
             )
         except VisionPayloadError as exc:
-            return JSONResponse(
+            return _problem_response(
                 status_code=exc.http_status,
-                content={
-                    "error": exc.error_code,
-                    "detail": exc.detail,
-                    "fail_closed": True,
-                },
+                error_code=exc.error_code,
+                detail=exc.detail,
+                instance=request.url.path,
             )
 
         try:
@@ -4840,13 +5000,11 @@ def create_serving_gateway_app(
                 error_code=exc.error_code,
                 status_code=exc.http_status,
             )
-            return JSONResponse(
+            return _problem_response(
                 status_code=exc.http_status,
-                content={
-                    "error": exc.error_code,
-                    "detail": exc.detail,
-                    "fail_closed": True,
-                },
+                error_code=exc.error_code,
+                detail=exc.detail,
+                instance=request.url.path,
             )
 
         record_digest, signature, signature_alg = _seal_vision_result(

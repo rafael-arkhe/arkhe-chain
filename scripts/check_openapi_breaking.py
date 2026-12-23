@@ -26,6 +26,7 @@ DEFAULT_OPENAPI_SPECS: tuple[str, ...] = (
     "apps/arkhe-custody/openapi.json",
     "orchestration/arkhe-runtime/openapi.json",
     "orchestration/arkhe-runtime/config/solana-swap-openapi.json",
+    "integrations/arkhe-python-runtime/openapi.json",
 )
 
 HTTP_METHODS: tuple[str, ...] = (
@@ -906,7 +907,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Verifica compatibilidade retroativa das especificações OpenAPI 3.1 "
-            "(`arkhe-ask`, `arkhe-custody`, `arkhe-runtime` e `solana-swap`) contra uma referência Git base."
+            "(`arkhe-ask`, `arkhe-custody`, `arkhe-runtime`, `solana-swap` e `arkhe-python-runtime`) "
+            "contra uma referência Git base."
         )
     )
     parser.add_argument(
