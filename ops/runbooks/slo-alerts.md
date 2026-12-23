@@ -305,5 +305,78 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   2. Monitore `arkhe_serving_upstream_errors_total` e `ArkheServingGatewayAvailabilityFastBurn` para garantir que o pico não evolua para queima de orçamento de disponibilidade.
 - **Escalonamento:** Equipe `oncall-sre` e proprietário do backend upstream afetado.
 
+---
+
+## ArkheProvenanceMeterPublishErrors
+
+- **Grupo:** `arkhe_provenance_mcp_durability_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_meter_publish_errors_total[5m]) > 0` sustentado por `1m`, indicando que o `arkhe-provenance-mcp` falhou ao publicar eventos duráveis de metering no broker e passou a bloquear verificações com HTTP `503` (`BILLING_BROKER_UNAVAILABLE`) em modo *fail-closed*.
+- **Diagnóstico:**
+  1. Inspecione logs estruturados do `arkhe-provenance-mcp` procurando `"durable meter event publish failed; failing closed to prevent unbilled verification"` e correlacione por `trace_id`/`traceparent`.
+  2. Verifique conectividade, autenticação/TLS, espaço em disco e saturação do broker de eventos de metering, além da saturação do buffer local de spill (`arkhe_meter_events_spilled_total`).
+- **Mitigação:**
+  1. Preserve o comportamento *fail-closed* (nunca desabilite o publisher de metering para mascarar falhas de faturamento); restaure a saúde do broker de eventos ou libere capacidade/conectividade do cluster.
+  2. Confirme a recuperação validando que `arkhe_meter_publish_errors_total` estabilizou sem novos incrementos por pelo menos `5m` e que `arkhe_meter_events_published_total` voltou a crescer.
+- **Rollback:**
+  1. Caso o erro tenha iniciado imediatamente após deploy do `arkhe-provenance-mcp` ou alteração de configuração do broker/cliente, execute rollback para o último digest de imagem validado e configuração de broker anterior.
+  2. Valide `/readyz` e `/metrics` após o rollback para confirmar drenagem dos eventos pendentes e ausência de retornos `503`.
+- **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de plataforma/billing; abrir incidente P1 se o bloqueio `503` persistir por mais de 10 minutos.
+
+---
+
+## ArkheProvenanceMeterSpillActive
+
+- **Grupo:** `arkhe_provenance_mcp_durability_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_meter_events_spilled_total[5m]) > 0` sustentado por `5m`, indicando indisponibilidade ou degradação sustentada do broker de eventos com desvio contínuo de eventos de metering para o buffer local limitado (*spill*).
+- **Diagnóstico:**
+  1. Consulte logs estruturados do `arkhe-provenance-mcp` com `"event broker unreachable; spilled meter event to bounded local buffer"` e observe o crescimento de `pending_count` em relação ao limite do buffer local.
+  2. Compare `arkhe_meter_events_spilled_total`, `arkhe_meter_events_published_total` e `arkhe_meter_publish_errors_total` para avaliar o risco iminente de esgotamento do buffer e transição para `ArkheProvenanceMeterPublishErrors` (HTTP `503`).
+- **Mitigação:**
+  1. Restabeleça a conectividade ou disponibilidade do broker de eventos antes que o buffer local limitado atinja a capacidade máxima.
+  2. Acompanhe a drenagem automática dos eventos em spill verificando o retorno do incremento em `arkhe_meter_events_published_total` e `arkhe_meter_events_consumed_total`, sem novos incrementos em `arkhe_meter_events_spilled_total`.
+- **Rollback:**
+  1. Se o spill sustentado foi disparado por atualização recente de credenciais, endpoints, política de rede ou versão do broker/serviço, reverta a mudança para o estado estável anterior preservando o arquivo/buffer local de spill para reenvio sem perda de eventos.
+  2. Não reinicie pods destruindo volumes efêmeros de spill antes de confirmar que o buffer foi drenado ou preservado.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de plataforma/mensageria; escalar imediatamente se `pending_count` aproximar-se do limite ou se `ArkheProvenanceMeterPublishErrors` disparar.
+
+---
+
+## ArkheProvenanceBillingSyncFailed
+
+- **Grupo:** `arkhe_provenance_mcp_durability_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_billing_meter_sync_total{status="failed"}[15m]) >= 3` sustentado por `5m`, indicando falhas recorrentes no worker em segundo plano que sincroniza eventos de uso com o faturamento Stripe.
+- **Diagnóstico:**
+  1. Compare `arkhe_billing_meter_sync_total` nos três estados (`flushed`, `failed`, `retries`) e inspecione os logs estruturados do `meter_worker` no `arkhe-provenance-mcp` para identificar o código de erro (HTTP 4xx/5xx da API Stripe, timeout, credencial expirada ou erro de consulta ao banco).
+  2. Verifique a validade da chave de API Stripe, limites de taxa (*rate limits*), status operacional externo da Stripe e saúde do PostgreSQL onde os eventos de metering são lidos/atualizados sob RLS.
+- **Mitigação:**
+  1. Corrija credenciais expiradas, conectividade de saída (egress/TLS) ou saturação de banco; o worker preserva chaves de idempotência para reprocessar com segurança os lotes pendentes sem duplicar cobrança.
+  2. Confirme normalização observando aumento em `arkhe_billing_meter_sync_total{status="flushed"}` e estabilização de `status="failed"` por pelo menos `15m`.
+- **Rollback:**
+  1. Caso as falhas tenham começado após alteração de versão do `arkhe-provenance-mcp`, mudança de payload/versão da API Stripe ou rotação defeituosa de segredo, execute rollback para a versão/segredo anterior validado.
+  2. Valide nos logs do `meter_worker` que os ciclos subsequentes voltam a drenar a fila pendente sem erros de assinatura ou contrato.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de billing/pagamentos; abrir incidente prioritário se a defasagem de faturamento persistir por mais de 1 hora.
+
+---
+
+## ArkheProvenancePostgresObservationsUnavailable
+
+- **Grupo:** `arkhe_provenance_mcp_durability_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_postgres_observations_total{status="unavailable"}[5m]) >= 3` sustentado por `2m`, indicando indisponibilidade recorrente na escrita durável de observações de verificação no PostgreSQL pelo `arkhe-provenance-mcp`.
+- **Diagnóstico:**
+  1. Compare `arkhe_postgres_observations_total{status="unavailable"}` com `status="recorded"` e verifique logs de erro SQL/pool do `arkhe-provenance-mcp`.
+  2. Inspecione saúde do cluster PostgreSQL (primário/réplicas, *failover*, espaço em disco, locks, saturação de conexões e políticas RLS/permissões do papel de banco usado pelo serviço).
+- **Mitigação:**
+  1. Restaure a disponibilidade do PostgreSQL, alivie exaustão do pool de conexões ou conclua o *failover* controlado do primário mantendo integridade transacional e políticas RLS ativas.
+  2. Confirme recuperação validando o retorno do crescimento em `arkhe_postgres_observations_total{status="recorded"}` e ausência de novos incrementos em `status="unavailable"` por pelo menos `5m`.
+- **Rollback:**
+  1. Se a indisponibilidade tiver sido causada por migração SQL incompatível, alteração de string de conexão/pool ou deploy recente do `arkhe-provenance-mcp`, execute rollback da aplicação para o último digest validado e reverta parâmetros de pool/configuração de banco para o baseline estável.
+  2. Em caso de falha de migração de schema, siga o procedimento *zero-downtime* de restauração/reversão do PostgreSQL antes de liberar novo tráfego.
+- **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de banco de dados/`arkhe-provenance-mcp`; abrir incidente P1 se não estabilizar em 10 minutos.
+
+
 
 
