@@ -177,11 +177,11 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
           <table className="directory-table">
             <thead>
               <tr>
-                <th>Nome</th>
-                <th>Papel</th>
-                <th>Status</th>
-                <th>Fingerprint BLAKE3</th>
-                <th className="text-right">Ações</th>
+                <th scope="col">Nome</th>
+                <th scope="col">Papel</th>
+                <th scope="col">Status</th>
+                <th scope="col">Fingerprint BLAKE3</th>
+                <th scope="col" className="text-right">Ações</th>
               </tr>
             </thead>
             <tbody>
@@ -216,7 +216,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                         </code>
                         <CopyButton
                           value={account.fingerprint}
-                          className="directory-copy-btn"
+                          className="arkhe-control-btn arkhe-control-btn--icon"
                           ariaLabel={`Copiar fingerprint BLAKE3 de ${account.name}`}
                           title="Copiar fingerprint completo"
                           copiedAnnouncement={`Fingerprint BLAKE3 de ${account.name} copiado.`}

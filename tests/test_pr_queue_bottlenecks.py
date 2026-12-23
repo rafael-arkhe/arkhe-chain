@@ -283,3 +283,185 @@ def test_cli_fails_closed_on_malformed_snapshot() -> None:
         result = _run_cli("--input-json", str(bad_path))
         assert result.returncode != 0
         assert "ERRO:" in result.stderr
+
+
+def test_analyze_queue_detects_empty_and_duplicate_open_prs() -> None:
+    """Valida detecção de PR vazio (changed_files == 0) e pares DUPLICATE_OPEN_PR."""
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    prs = [
+        # PR vazio explícito (ex.: arkhe-chain#1677)
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 1677,
+            "title": "chore(queue): branch vazia sem alteracoes",
+            "head_ref": "chore/empty-pr-1677",
+            "created_at": "2026-12-22T06:00:00Z",
+            "updated_at": "2026-12-22T08:00:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 0,
+            "files": [],
+        },
+        # Par duplicado por sobreposição de arquivos >= 60% (3/4 = 75%)
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 1680,
+            "title": "fix(agievm): endurecer verificacao de recibos",
+            "head_ref": "fix/agievm-receipt-hardening",
+            "created_at": "2026-12-22T07:00:00Z",
+            "updated_at": "2026-12-22T09:00:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 3,
+            "files": [
+                "contracts/agievm/src/ActionGate.sol",
+                "contracts/agievm/src/ModelRegistry.sol",
+                "contracts/agievm/test/ActionGate.t.sol",
+            ],
+        },
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 1684,
+            "title": "feat(contracts): ajustar action gate e testes",
+            "head_ref": "feat/contracts-action-gate-update",
+            "created_at": "2026-12-22T08:00:00Z",
+            "updated_at": "2026-12-22T10:00:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 4,
+            "files": [
+                {"filename": "contracts/agievm/src/ActionGate.sol"},
+                {"filename": "contracts/agievm/src/ModelRegistry.sol"},
+                {"filename": "contracts/agievm/test/ActionGate.t.sol"},
+                {"filename": "contracts/agievm/README.md"},
+            ],
+        },
+        # Par duplicado por prefixo normalizado de branch (estilo stitch/jules)
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 1690,
+            "title": "ci(guard): validar permissoes de workflow",
+            "head": {
+                "ref": "stitch/harden-workflow-permissions-aa1-16fe0200-9a8d-4fc2-90fa-cac273b05afe"
+            },
+            "created_at": "2026-12-22T08:30:00Z",
+            "updated_at": "2026-12-22T10:30:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 1,
+            "files": [".github/workflows/ci.yml"],
+        },
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 1691,
+            "title": "ci(guard): reforcar permissoes minimas no ci",
+            "head": {
+                "ref": "stitch/harden-workflow-permissions-bb2-99ab1234-1122-3344-5566-abcdef123456"
+            },
+            "created_at": "2026-12-22T09:00:00Z",
+            "updated_at": "2026-12-22T11:00:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 1,
+            "files": [".github/workflows/workflow-lint.yml"],
+        },
+        # Par duplicado por prefixo normalizado de título ([WIP] / retry)
+        {
+            "repo": "rafael-arkhe/arkhe",
+            "number": 810,
+            "title": "feat(runtime): adicionar auditoria de fila deterministica",
+            "head_ref": "feat/runtime-queue-audit-primary",
+            "created_at": "2026-12-22T07:00:00Z",
+            "updated_at": "2026-12-22T10:00:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 1,
+            "files": ["crates/runtime/src/queue.rs"],
+        },
+        {
+            "repo": "rafael-arkhe/arkhe",
+            "number": 812,
+            "title": "[WIP] feat(runtime): adicionar auditoria de fila deterministica (retry 2)",
+            "head_ref": "feat/runtime-queue-audit-alt",
+            "created_at": "2026-12-22T09:00:00Z",
+            "updated_at": "2026-12-22T11:00:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 1,
+            "files": ["crates/runtime/src/other.rs"],
+        },
+        # PR não duplicado: sobreposição de arquivos < 60% (1/4 = 25%) e título/branch distintos
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 1695,
+            "title": "docs(agievm): atualizar guia de deploy local",
+            "head_ref": "docs/agievm-local-deploy-guide",
+            "created_at": "2026-12-22T09:30:00Z",
+            "updated_at": "2026-12-22T11:30:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 2,
+            "files": [
+                "contracts/agievm/src/ActionGate.sol",
+                "docs/AGIEVM-DEPLOY.md",
+            ],
+        },
+        # PR em outro repositório com mesmos arquivos/título não deve ser duplicata cross-repo
+        {
+            "repo": "rafael-arkhe/quadratic-agi",
+            "number": 700,
+            "title": "fix(agievm): endurecer verificacao de recibos",
+            "head_ref": "fix/agievm-receipt-hardening",
+            "created_at": "2026-12-22T09:30:00Z",
+            "updated_at": "2026-12-22T11:30:00Z",
+            "mergeable_state": "clean",
+            "changed_files": 3,
+            "files": [
+                "contracts/agievm/src/ActionGate.sol",
+                "contracts/agievm/src/ModelRegistry.sol",
+                "contracts/agievm/test/ActionGate.t.sol",
+            ],
+        },
+    ]
+
+    report = auditor.analyze_queue_snapshot(prs, now=now)
+    assert report.total_open_prs == 9
+    assert report.total_empty_prs == 1
+    assert report.total_duplicate_open_prs == 3
+
+    by_key = {(e.repo, e.number): e for e in report.ranked_bottlenecks}
+
+    empty_entry = by_key[("rafael-arkhe/arkhe-chain", 1677)]
+    assert empty_entry.changed_files == 0
+    assert auditor.BOTTLENECK_EMPTY_PR in empty_entry.bottlenecks
+    assert empty_entry.duplicate_of is None
+
+    dup_files = by_key[("rafael-arkhe/arkhe-chain", 1684)]
+    assert dup_files.changed_files == 4
+    assert auditor.BOTTLENECK_DUPLICATE_OPEN_PR in dup_files.bottlenecks
+    assert dup_files.duplicate_of == 1680
+
+    dup_branch = by_key[("rafael-arkhe/arkhe-chain", 1691)]
+    assert auditor.BOTTLENECK_DUPLICATE_OPEN_PR in dup_branch.bottlenecks
+    assert dup_branch.duplicate_of == 1690
+
+    dup_title = by_key[("rafael-arkhe/arkhe", 812)]
+    assert auditor.BOTTLENECK_DUPLICATE_OPEN_PR in dup_title.bottlenecks
+    assert dup_title.duplicate_of == 810
+
+    # PRs canônicos, PR com <60% de sobreposição e PR em outro repo não devem ser marcados
+    assert ("rafael-arkhe/arkhe-chain", 1680) not in by_key
+    assert ("rafael-arkhe/arkhe-chain", 1690) not in by_key
+    assert ("rafael-arkhe/arkhe", 810) not in by_key
+    assert ("rafael-arkhe/arkhe-chain", 1695) not in by_key
+    assert ("rafael-arkhe/quadratic-agi", 700) not in by_key
+
+    summaries = {item.repo: item for item in report.repo_summaries}
+    assert summaries["rafael-arkhe/arkhe-chain"].empty_prs == 1
+    assert summaries["rafael-arkhe/arkhe-chain"].duplicate_open_prs == 2
+    assert summaries["rafael-arkhe/arkhe"].duplicate_open_prs == 1
+    assert summaries["rafael-arkhe/quadratic-agi"].duplicate_open_prs == 0
+
+    payload = report.to_dict()
+    assert payload["total_empty_prs"] == 1
+    assert payload["total_duplicate_open_prs"] == 3
+    assert payload["sla_thresholds"]["duplicate_file_overlap_threshold"] == 0.6
+
+    markdown = auditor.render_markdown_summary(report)
+    assert "EMPTY_PR" in markdown
+    assert "DUPLICATE_OPEN_PR" in markdown
+    assert "#1680" in markdown
+    assert "#1690" in markdown
+    assert "#810" in markdown

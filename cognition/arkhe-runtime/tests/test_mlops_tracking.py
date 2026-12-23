@@ -1381,6 +1381,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         dpo_beta=0.15,
         num_shards=2,
         min_ood_f6_score=0.75,
+        tokenizer_digest=base_manifest.tokenizer_digest,
     )
 
     with RayExecutorAdapter(ray_module=stub_ray, allow_local_fallback=False) as ray_exec:
@@ -1403,6 +1404,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                     retention_score=0.95,
                     ece=0.05,
                     external_replication_count=1,
+                    eval_contamination_rate_pct=0.0,
                 ),
                 signing_private_key_hex=priv_hex,
                 signer_id="arkhe-ft-signer",
@@ -1423,6 +1425,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 retention_score=0.98,
                 ece=0.02,
                 external_replication_count=1,
+                eval_contamination_rate_pct=0.0,
             ),
             signing_private_key_hex=priv_hex,
             signer_id="arkhe-ft-signer",

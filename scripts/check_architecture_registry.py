@@ -3531,6 +3531,7 @@ SINGLE_HARNESS_CANONICAL_ROOT = "cognition/arkhe-runtime/arkhe_runtime"
 CANONICAL_SINGLE_HARNESS_PATHS: frozenset[str] = frozenset(
     {
         "cognition/arkhe-runtime/arkhe_runtime/eval_harness/__init__.py",
+        "cognition/arkhe-runtime/arkhe_runtime/eval_harness/agent_suite_50.py",
         "cognition/arkhe-runtime/arkhe_runtime/eval_harness/decomposition.py",
         "cognition/arkhe-runtime/arkhe_runtime/eval_harness/harness_ratio.py",
         "cognition/arkhe-runtime/arkhe_runtime/eval_harness/instrument.py",
