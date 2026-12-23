@@ -436,6 +436,7 @@ function DevelopmentWorkbench() {
                           id="development-key"
                           type="file"
                           accept=".pem"
+                          disabled={busy}
                           onChange={event => void handlePemFileChange(event, setGovernancePem)}
                         />
                         <button
@@ -643,6 +644,7 @@ function DevelopmentWorkbench() {
                       id="native-preview-key"
                       type="file"
                       accept=".pem"
+                      disabled={busy}
                       onChange={event => void handlePemFileChange(event, setReviewerPem)}
                     />
                     <button

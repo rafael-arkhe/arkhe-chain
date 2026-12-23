@@ -71,6 +71,7 @@ export class SolanaWeb3Service {
   readonly walletState = signal<SolanaWalletState>({
     connected: false,
     connecting: false,
+    airdropping: false,
     publicKey: null,
     balanceLamports: 0,
     balanceSol: 0,
@@ -271,6 +272,7 @@ export class SolanaWeb3Service {
       this.walletState.set({
         connected: true,
         connecting: false,
+        airdropping: false,
         publicKey: pubkey,
         balanceLamports: 0,
         balanceSol: 0,
@@ -299,7 +301,7 @@ export class SolanaWeb3Service {
       sessionStorage.setItem('arkhe_ephemeral_v2', btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)))));
       sessionStorage.setItem('arkhe_ephemeral_v2_pubkey', publicKey);
     } catch { /* The in-memory wallet remains usable without session storage. */ }
-    this.walletState.set({ connected: true, connecting: false, publicKey, balanceLamports: 0, balanceSol: 0,
+    this.walletState.set({ connected: true, connecting: false, airdropping: false, publicKey, balanceLamports: 0, balanceSol: 0,
       providerType: 'ephemeral', walletName: 'Carteira Efêmera Devnet', cluster: this.selectedCluster(),
       lastUpdated: new Date().toISOString(), error: null });
     await this.refreshBalance();
@@ -369,15 +371,21 @@ export class SolanaWeb3Service {
   }
 
   async requestAirdrop(lamports = 1000000000): Promise<string> {
+    if (this.walletState().airdropping) throw new Error('Airdrop já em andamento.');
     const pub = this.walletState().publicKey;
     if (!pub) throw new Error('Conecte uma carteira antes de solicitar um airdrop.');
     if (!['devnet', 'testnet', 'localnet'].includes(this.selectedCluster())) throw new Error('Airdrop disponível apenas em redes de teste.');
     if (!Number.isSafeInteger(lamports) || lamports <= 0 || lamports > 2000000000) throw new Error('Quantidade inválida.');
-    const signature = await this.callRpc<string>('requestAirdrop', [pub, lamports]);
-    if (!signature || base58Decode(signature).length !== 64) throw new Error('O RPC retornou uma assinatura de airdrop inválida.');
-    await this.waitForFinalization(signature);
-    await this.refreshBalance();
-    return signature;
+    this.walletState.update(s => ({ ...s, airdropping: true, error: null }));
+    try {
+      const signature = await this.callRpc<string>('requestAirdrop', [pub, lamports]);
+      if (!signature || base58Decode(signature).length !== 64) throw new Error('O RPC retornou uma assinatura de airdrop inválida.');
+      await this.waitForFinalization(signature);
+      await this.refreshBalance();
+      return signature;
+    } finally {
+      this.walletState.update(s => ({ ...s, airdropping: false }));
+    }
   }
 
   private async waitForFinalization(signature: string): Promise<void> {
