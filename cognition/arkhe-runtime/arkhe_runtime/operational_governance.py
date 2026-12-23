@@ -1133,6 +1133,55 @@ class AgiToAsiTransitionGate:
 
     require_stepwise_progression: bool = True
 
+    def evaluate_stage(
+        self,
+        snapshot: AgiToAsiPreconditionSnapshot | None,
+        *,
+        requested_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        current_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
+        previous_stage_approved: bool | None = None,
+    ) -> AsiAutonomyStage:
+        """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) em modo fail-closed.
+
+        - Retorna `AsiAutonomyStage.ASI_0_SHADOW` (`0`) quando qualquer uma das 5
+          pré-condições estiver falsa, ausente ou sem digest SHA-256 íntegro.
+        - Exige progressão monotônica estrita de no máximo 1 degrau por vez
+          (rejeitando saltos como `ASI-0 -> ASI-2` ou `ASI-0 -> ASI-3`).
+        - Exige aprovação explícita do estágio anterior para avançar além de `ASI-1`.
+        """
+        curr = AsiAutonomyStage.parse(current_stage)
+        target = AsiAutonomyStage.parse(requested_stage)
+        if previous_stage_approved is not None and not isinstance(previous_stage_approved, bool):
+            raise AgiToAsiTransitionError(
+                "previous_stage_approved deve ser booleano estrito ou None.",
+                reason="invalid_previous_stage_approved_flag",
+                invariant="F0-I07",
+            )
+        if not isinstance(snapshot, AgiToAsiPreconditionSnapshot) or not snapshot.all_satisfied():
+            return AsiAutonomyStage.ASI_0_SHADOW
+        if target == AsiAutonomyStage.ASI_0_SHADOW:
+            return AsiAutonomyStage.ASI_0_SHADOW
+        if self.require_stepwise_progression and (int(target) - int(curr)) > 1:
+            raise AgiToAsiTransitionError(
+                f"Salto de estágio de autonomia proibido: {curr.name} ({int(curr)}) -> "
+                f"{target.name} ({int(target)}) — progressão monotônica de 1 degrau obrigatória.",
+                reason="autonomy_stage_jump_forbidden",
+                invariant="F0-I07",
+            )
+        effective_prev_approved = (
+            curr == AsiAutonomyStage.ASI_0_SHADOW
+            if previous_stage_approved is None
+            else previous_stage_approved
+        )
+        if int(target) > int(curr) and not effective_prev_approved:
+            raise AgiToAsiTransitionError(
+                f"Progressão para {target.name} ({int(target)}) bloqueada: "
+                f"estágio anterior {curr.name} ({int(curr)}) sem aprovação explícita.",
+                reason="previous_autonomy_stage_not_approved",
+                invariant="F0-I07",
+            )
+        return target
+
     def evaluate_stage_transition(
         self,
         *,
@@ -2400,8 +2449,12 @@ def issue_capability_token(
     promotion_gate: CapabilityVsAuthorityGate | None = None,
     key_registry: EvaluatorKeyRegistry | None = None,
     expected_manifest_digest: str | None = None,
+    transition_gate: AgiToAsiTransitionGateProtocol | None = None,
+    precondition_snapshot: AgiToAsiPreconditionSnapshot | None = None,
+    current_autonomy_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
+    previous_stage_approved: bool | None = None,
 ) -> CapabilityToken:
-    """Emite e assina um `CapabilityToken` sob `RootPolicy`, exigindo `CapabilityVsAuthorityGate` em L7–L10."""
+    """Emite e assina um `CapabilityToken` sob `RootPolicy`, exigindo `CapabilityVsAuthorityGate` e `AgiToAsiTransitionGate` em L7–L10."""
     if source_artifact is not None:
         reject_metric_authority_escalation(
             source_artifact,
@@ -2498,6 +2551,42 @@ def issue_capability_token(
             source_artifact=source_artifact,
         )
         verified_prereg_digest = promotion_gate.prereg_manifest_digest
+
+        gate = transition_gate if transition_gate is not None else AgiToAsiTransitionGate()
+        if not isinstance(gate, AgiToAsiTransitionGateProtocol):
+            raise CapabilityViolationError(
+                "transition_gate deve implementar AgiToAsiTransitionGateProtocol.",
+                reason="invalid_agi_to_asi_transition_gate",
+                invariant="F0-I07",
+            )
+        required_autonomy_stage = ASI_STAGE_REQUIRED_AUTONOMY[detected_stage]
+        active_stage = gate.evaluate_stage(
+            precondition_snapshot,
+            requested_stage=required_autonomy_stage,
+            current_stage=current_autonomy_stage,
+            previous_stage_approved=previous_stage_approved,
+        )
+        if isinstance(active_stage, bool) or not isinstance(active_stage, int) or active_stage < 0:
+            raise CapabilityViolationError(
+                f"Estágio ativo inválido retornado pelo AgiToAsiTransitionGate: {active_stage!r}.",
+                reason="invalid_active_autonomy_stage",
+                invariant="F0-I07",
+            )
+        if active_stage == AsiAutonomyStage.ASI_0_SHADOW:
+            raise CapabilityViolationError(
+                f"F0-I07: emissão de CapabilityToken para estágio '{detected_stage}' bloqueada "
+                "em modo fail-closed (active_stage=0 / ASI_0_SHADOW; pré-condições AGI -> ASI incompletas).",
+                reason="agi_to_asi_preconditions_unmet",
+                invariant="F0-I07",
+            )
+        if int(required_autonomy_stage) > int(active_stage):
+            raise CapabilityViolationError(
+                f"F0-I07: estágio solicitado '{detected_stage}' "
+                f"(requer {required_autonomy_stage.name}={int(required_autonomy_stage)}) "
+                f"excede o estágio de autonomia ativo ({int(active_stage)}).",
+                reason="target_stage_exceeds_active_autonomy_stage",
+                invariant="F0-I07",
+            )
 
     iss_at = _require_strict_int(issued_at, "issued_at", error_cls=CapabilityViolationError)
     exp_at = _require_strict_int(expires_at, "expires_at", error_cls=CapabilityViolationError)
