@@ -1937,6 +1937,71 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
             self.assertEqual(ok_errors, [], msg=ok_errors)
 
+    def test_aaca_canonical_contracts_have_single_definition(self) -> None:
+        """Falha fechado quando há definições duplicadas de contratos canônicos AACA."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        # 1. Caso sintético limpo (apenas fonte única em aaca_algorithm_card.py) deve passar.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_root = Path(tmp)
+            pkg_dir = clean_root / "cognition/arkhe-runtime/arkhe_runtime"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "aaca_algorithm_card.py").write_text(
+                "class EpistemicState:\n    pass\n\n"
+                "class AlgorithmCardV1:\n    pass\n\n"
+                "class AdmissionGateId:\n    pass\n\n"
+                "class VanillaGapReport:\n    pass\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "aaca_gates.py").write_text(
+                "from arkhe_runtime.aaca_algorithm_card import (\n"
+                "    AdmissionGateId as AacaGateId,\n"
+                "    EpistemicState as AacaEpistemicState,\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            clean_errors = check_architecture_registry.validate_aaca_canonical_contracts(
+                clean_root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(clean_errors, [], msg=clean_errors)
+
+            # 2. Introduzir duplicatas dos 4 contratos em consumidores deve falhar fechado.
+            (pkg_dir / "aaca_gates.py").write_text(
+                "class AacaEpistemicState:\n    pass\n\nclass AacaGateId:\n    pass\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "aaca_gates_ag5_ag7.py").write_text(
+                "class AlgorithmCard:\n    pass\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "ag8_neural_rl_gate.py").write_text(
+                "class RobustnessVanillaGapReport:\n    pass\n",
+                encoding="utf-8",
+            )
+            dup_errors = check_architecture_registry.validate_aaca_canonical_contracts(
+                clean_root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(len(dup_errors), 4, msg=dup_errors)
+            self.assertTrue(any("AacaEpistemicState" in err for err in dup_errors), msg=dup_errors)
+            self.assertTrue(any("AacaGateId" in err for err in dup_errors), msg=dup_errors)
+            self.assertTrue(any("AlgorithmCard" in err for err in dup_errors), msg=dup_errors)
+            self.assertTrue(
+                any("RobustnessVanillaGapReport" in err for err in dup_errors), msg=dup_errors
+            )
+
+        # 3. Repositório real deve manter definição única dos contratos canônicos AACA.
+        repo_errors = check_architecture_registry.validate_aaca_canonical_contracts(
+            ROOT, "rafael-arkhe/arkhe-chain", registry
+        )
+        self.assertEqual(repo_errors, [], msg="\n".join(repo_errors))
+
+
+def test_aaca_canonical_contracts_have_single_definition() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_aaca_canonical_contracts_have_single_definition"
+    ).test_aaca_canonical_contracts_have_single_definition()
+
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
     """Ponto de entrada pytest para validação canônica dos módulos F1–F6."""

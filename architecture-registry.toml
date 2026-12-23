@@ -526,6 +526,40 @@ modules = [
 ]
 description = "Contratos executáveis canônicos Softspace² (Phase 0 OD-01..OD-25, ciclo de vida KV M1/M1b/M2 e governança M7) vinculados a docs/contracts/SOFTSPACE2-CORE-CONTRACT.md"
 
+[reserved_python_modules.aaca_canonical_contracts]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "cognition/arkhe-runtime/arkhe_runtime"
+kind = "python"
+layer = "aaca_contracts"
+modules = [
+    "aaca_algorithm_card.py",
+]
+description = "Fonte única canônica dos contratos AACA (EpistemicState, AlgorithmCardV1, AdmissionGateId e VanillaGapReport)"
+
+# --- Guarda AST fail-closed de definição única para contratos canônicos AACA ---
+
+[aaca_canonical_contracts]
+owner_repo = "rafael-arkhe/arkhe-chain"
+scan_root = "cognition/arkhe-runtime/arkhe_runtime"
+canonical_module = "cognition/arkhe-runtime/arkhe_runtime/aaca_algorithm_card.py"
+description = "Guarda AST fail-closed de definição única para EpistemicState, AlgorithmCardV1, AdmissionGateId e VanillaGapReport"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "EpistemicState"
+pattern = "^[A-Za-z0-9_]*EpistemicState$"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "AlgorithmCardV1"
+pattern = "^AlgorithmCard(?:V[0-9]+)?$"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "AdmissionGateId"
+pattern = "^(?:AdmissionGateId|AacaGateId)$"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "VanillaGapReport"
+pattern = "^[A-Za-z0-9_]*VanillaGapReport$"
+
 # --- Contratos normativos canônicos em pt-BR (ADR-021) ---
 
 [normative_contracts.SOFTSPACE2-CORE-CONTRACT]
