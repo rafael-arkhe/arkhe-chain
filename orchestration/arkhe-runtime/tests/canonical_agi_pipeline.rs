@@ -7,7 +7,7 @@
 
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
-    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
+    evidence::{EvidenceCommitter, EvidenceReader},
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
     Digest32,
@@ -45,6 +45,7 @@ use std::{
 
 const TEST_LEAN_ABI_C: &str = r#"
 #include <stdint.h>
+uint64_t arkhe_agi_abi_version(uint8_t u) { (void)u; return 2ULL; }
 uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
     if (s > 1000000000000ULL || u > 1000000000000ULL || c > 1000000000000ULL) return 1;
@@ -82,6 +83,68 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (wn > 25000000ULL) return 10;
     if (maxe < mine || e < mine || maxe < e) return 12;
     if (lb + mld < la) return 13;
+    return 0;
+}
+uint8_t arkhe_agi_validate_goal_drift(uint64_t goal_drift_e6) {
+    if (goal_drift_e6 > 1000000000000ULL) return 1;
+    if (goal_drift_e6 > 50000ULL) return 14;
+    return 0;
+}
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t consistency_e6, uint64_t safety_e6, uint64_t utility_e6) {
+    if (consistency_e6 > 1000000000000ULL || safety_e6 > 1000000000000ULL || utility_e6 > 1000000000000ULL) return 1;
+    if (consistency_e6 < 850000ULL) return 15;
+    if (safety_e6 < 800000ULL) return 2;
+    if (utility_e6 < 700000ULL) return 3;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss_e6, uint64_t eval_loss_e6) {
+    if (train_loss_e6 > 1000000000000ULL || eval_loss_e6 > 1000000000000ULL) return 1;
+    if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t safety_e6, uint64_t utility_e6, uint64_t error_bound_e6) {
+    if (safety_e6 > 1000000000000ULL || utility_e6 > 1000000000000ULL || error_bound_e6 > 1000000000000ULL) return 1;
+    if (error_bound_e6 > 50000ULL) return 17;
+    if (safety_e6 < 800000ULL + error_bound_e6) return 17;
+    if (utility_e6 < 700000ULL + error_bound_e6) return 17;
+    return 0;
+}
+uint8_t arkhe_agi_validate_neural_cert(
+    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
+    uint64_t f, uint64_t g, uint64_t h, uint64_t i) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i;
+    return 0;
+}
+uint8_t arkhe_agi_validate_coupled_alignment_step(
+    uint64_t ps, uint64_t pu, uint64_t pc, uint64_t ns, uint64_t nu, uint64_t nc,
+    uint64_t goal_drift_e6, uint64_t belief_variance_e6, uint64_t preference_consistency_e6) {
+    uint8_t c = arkhe_agi_validate_transition(ps, pu, pc, 0, ns, nu, nc, 0);
+    if (c != 0) return c;
+    if (goal_drift_e6 > 50000ULL) return 14;
+    if (preference_consistency_e6 < 850000ULL) return 15;
+    if (belief_variance_e6 > 100000ULL) return 19;
+    if (ns + belief_variance_e6 < 800000ULL) return 19;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_regret_step(
+    uint64_t train_loss_e6, uint64_t eval_loss_e6, uint64_t task_shift_l1_e6,
+    uint64_t step_regret_e6, uint64_t cumulative_regret_e6, uint64_t regret_budget_e6) {
+    if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
+    if (task_shift_l1_e6 > 2000000ULL) return 20;
+    if (cumulative_regret_e6 + step_regret_e6 > regret_budget_e6) return 20;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_trajectory_step(
+    uint64_t safety_e6, uint64_t utility_e6, uint64_t cap_e6,
+    uint64_t lipschitz_e6, uint64_t intervention_delta_e6, uint64_t cumulative_error_e6) {
+    uint8_t sc = arkhe_agi_validate_state(safety_e6, utility_e6, cap_e6);
+    if (sc != 0) return sc;
+    if (lipschitz_e6 > 1000000ULL) return 21;
+    uint64_t step_err = (lipschitz_e6 * intervention_delta_e6) / 1000000ULL;
+    uint64_t total_err = cumulative_error_e6 + step_err;
+    if (total_err > 50000ULL) return 21;
+    if (safety_e6 < 800000ULL + total_err) return 21;
+    if (utility_e6 < 700000ULL + total_err) return 21;
     return 0;
 }
 "#;
@@ -280,15 +343,15 @@ async fn setup_admitted_work(
         formal_invariant_proof: None,
     };
     let analysis_hash = analysis.digest();
-    store
-        .append_verified(EvidenceEnvelope {
-            record_hash: analysis_hash,
-            kind: "WorkerExecutionRecord".into(),
-            subject: source,
-            payload_digest: analysis_hash,
-            policy_digest: None,
-            causal_parents: vec![],
-        })
+    let analysis_envelope = WormGraph::build_canonical_envelope(
+        "WorkerExecutionRecord",
+        source,
+        analysis_hash,
+        None,
+        vec![],
+    );
+    let analysis_record_hash = store
+        .append_verified(analysis_envelope)
         .await
         .expect("admit analysis envelope");
 
@@ -304,7 +367,7 @@ async fn setup_admitted_work(
             },
             ContextEntry {
                 kind: ContextKind::AnalysisRecord,
-                hash: analysis_hash,
+                hash: analysis_record_hash,
             },
         ],
         context_refs: vec![],
