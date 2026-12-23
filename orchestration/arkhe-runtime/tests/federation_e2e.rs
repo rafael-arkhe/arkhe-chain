@@ -5400,3 +5400,211 @@ async fn test_production_coordinator_wires_fleet_ood_demotion_reporter_from_env(
     rpc_server.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_seam_s7_cascade_revocation_survives_runtime_restart() {
+    use arkhe_federation_proto::{sign_quarantine_order, NetworkQuarantineOrder};
+    use arkhe_lease_distributor::{
+        keccak256_bytes, solidity_selector, REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG,
+        REVOKE_AUTHORITY_TOKEN_SIG,
+    };
+    use arkhe_runtime::federation::{
+        derive_seam_s7_authority_wal_path, SeamS7EnvelopeConfig, SeamS7PublisherConfig,
+    };
+    use axum::{extract::State, routing::post, Json, Router};
+
+    #[derive(Clone)]
+    struct MockRestartSeamS7State {
+        captured_calldata: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    async fn handle_restart_rpc(
+        State(state): State<MockRestartSeamS7State>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        assert_eq!(
+            req.get("method").and_then(|v| v.as_str()).unwrap_or(""),
+            "eth_sendTransaction"
+        );
+        let data_hex = req["params"][0]["data"]
+            .as_str()
+            .expect("missing calldata in eth_sendTransaction");
+        let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
+            .expect("valid hex calldata");
+        let idx = {
+            let mut guard = state.captured_calldata.lock().unwrap();
+            guard.push(raw);
+            guard.len()
+        };
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": format!("0x{:064x}", idx)
+        }))
+    }
+
+    let rpc_state = MockRestartSeamS7State {
+        captured_calldata: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_router = Router::new()
+        .route("/", post(handle_restart_rpc))
+        .with_state(rpc_state.clone());
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_router).await;
+    });
+    let rpc_url = format!("http://{rpc_addr}/");
+
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-restart-e2e-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("correlated-audit.ndjson");
+    let wal_path = derive_seam_s7_authority_wal_path(&audit_path);
+
+    let hw_profile = keccak256_bytes(b"arkhe-restart-kvm-sgx-profile-v1");
+    let prereg_refutation_hash = keccak256_bytes(b"arkhe-restart-prereg-refutation-v1");
+    cfg.correlated_audit_path = Some(audit_path.clone());
+    cfg.seam_s7 = Some(SeamS7PublisherConfig {
+        rpc_url,
+        contract_address: "0x0000000000000000000000000000000000000057".into(),
+        governance_from: "0x00000000000000000000000000000000000000aa".into(),
+        strict: true,
+        envelope: SeamS7EnvelopeConfig {
+            chain_id: 421_614,
+            max_latency_ms: 250,
+            hardware_profile_hash: hw_profile,
+            token_ttl_secs: 600,
+        },
+        prereg_refutation_hash,
+    });
+
+    // 1. Primeira instância de produção publica 1 AuthorityToken L9 -> Seam S7.
+    let published_authority = {
+        let coordinator = FederationCoordinator::try_new_production(cfg.clone(), None)
+            .expect("try_new_production inicial deve abrir WAL Seam S7");
+        let gate = test_gate();
+        let store = InMemoryEvidenceStore::default();
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let executor = CountingExecutor {
+            calls: exec_calls.clone(),
+        };
+        let policy = PolicyBinding {
+            policy_id: "fed-policy-v1".into(),
+            version: 1,
+            policy_digest: Digest32([0x55; 32]),
+        };
+        let telemetry_sk = test_telemetry_signing_key();
+        let telemetry_vk = telemetry_sk.verifying_key();
+
+        let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+        let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+        coordinator
+            .execute_federated_work(
+                &gate,
+                &store,
+                &executor,
+                &policy,
+                intent,
+                &telemetry,
+                &telemetry_vk,
+            )
+            .await
+            .expect("L9 commit deve publicar AuthorityToken no Seam S7");
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+        let active = coordinator.active_seam_s7_authorities();
+        assert_eq!(active.len(), 1);
+        assert!(
+            wal_path.exists(),
+            "WAL durável .seam_s7.wal.ndjson deve existir após publicação"
+        );
+        active[0].clone()
+        // coordinator é descartado (drop) aqui, simulando restart do arkhe-runtime.
+    };
+
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            &calls[0][0..4],
+            &solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG)
+        );
+    }
+
+    // 2. Reabrir coordenador no mesmo correlated_audit_path e validar reidratação + revogação em cascata.
+    {
+        let restarted = FederationCoordinator::try_new_production(cfg.clone(), None)
+            .expect("try_new_production após restart deve reidratar WAL Seam S7");
+        let rehydrated = restarted.active_seam_s7_authorities();
+        assert_eq!(
+            rehydrated.len(),
+            1,
+            "AuthorityToken publicado antes do restart deve permanecer ativo após reidratação"
+        );
+        assert_eq!(rehydrated[0], published_authority);
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut quarantine_order = NetworkQuarantineOrder {
+            protocol_version: PROTOCOL_VERSION.into(),
+            order_id: "q-restart-cascade-l10-001".into(),
+            issuer_hub_id: "hub-us-east".into(),
+            region_id: "us-east-1".into(),
+            reason: "l10_quarantine_after_runtime_restart".into(),
+            coherence_score_e6: 120_000,
+            threshold_e6: 750_000,
+            issued_at_unix: now_unix,
+            expires_at_unix: now_unix + 300,
+            attestations: vec![],
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            ood_hold_state: OodHoldState::Quarantined as i32,
+        };
+        sign_quarantine_order(&mut quarantine_order, &gateway_key);
+        let ack = restarted
+            .apply_network_quarantine_order(quarantine_order, now_unix)
+            .await
+            .expect("quarentena L10 pós-restart deve revogar AuthorityToken em cascata");
+        assert!(ack.quarantine_active);
+        assert!(
+            restarted.active_seam_s7_authorities().is_empty(),
+            "lista de autoridades Seam S7 deve ficar vazia após revogação em cascata"
+        );
+    }
+
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].len(), 4 + 32 * 4);
+        assert_eq!(
+            &calls[1][0..4],
+            &solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG)
+        );
+        assert_eq!(&calls[1][4..36], &published_authority.proposal_hash);
+        assert_eq!(&calls[1][36..68], &published_authority.model_id);
+        assert_eq!(&calls[1][68..100], &published_authority.message_hash);
+        assert_eq!(&calls[1][100..132], &published_authority.signer_key);
+    }
+
+    // 3. Novo restart no mesmo correlated_audit_path mantém lista vazia (revogação persistida).
+    {
+        let restarted_again = FederationCoordinator::try_new_production(cfg, None)
+            .expect("try_new_production no segundo restart deve abrir WAL Seam S7");
+        assert!(
+            restarted_again.active_seam_s7_authorities().is_empty(),
+            "após revogação persistida e novo restart, lista de autoridades Seam S7 deve permanecer vazia"
+        );
+    }
+
+    rpc_server.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -1273,6 +1273,10 @@ class CompositionalGeneralizationMetric:
     unseen_held_out_pairs: tuple[tuple[str, str], ...]
     composition_success_rate: float
     zero_reengineering_verified: bool
+    seeds_evaluated: tuple[int, ...] = ()
+    min_chain_depth: int = 0
+    postcondition_pass_rate: float = 0.0
+    planner_invocations: int = 0
 
 
 @dataclass(frozen=True)
@@ -3220,6 +3224,47 @@ def _validate_compositional_metric(
         raise AgiEvalProtocolError(
             "compositional.zero_reengineering_verified deve ser booleano.",
             reason="invalid_zero_reengineering_verified",
+            invariant="F0-I03",
+        )
+    if isinstance(metric.seeds_evaluated, (str, bytes)) or not isinstance(
+        metric.seeds_evaluated, Sequence
+    ):
+        raise AgiEvalProtocolError(
+            "compositional.seeds_evaluated deve ser uma tupla de inteiros.",
+            reason="invalid_compositional_seeds_evaluated",
+            invariant="F0-I03",
+        )
+    for idx, seed_val in enumerate(metric.seeds_evaluated):
+        if isinstance(seed_val, bool) or not isinstance(seed_val, int):
+            raise AgiEvalProtocolError(
+                f"compositional.seeds_evaluated[{idx}] deve ser um inteiro válido.",
+                reason="invalid_compositional_seed",
+                invariant="F0-I03",
+            )
+    if (
+        isinstance(metric.min_chain_depth, bool)
+        or not isinstance(metric.min_chain_depth, int)
+        or metric.min_chain_depth < 0
+    ):
+        raise AgiEvalProtocolError(
+            "compositional.min_chain_depth deve ser um inteiro >= 0.",
+            reason="invalid_compositional_min_chain_depth",
+            invariant="F0-I03",
+        )
+    _require_finite(
+        metric.postcondition_pass_rate,
+        "compositional.postcondition_pass_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    if (
+        isinstance(metric.planner_invocations, bool)
+        or not isinstance(metric.planner_invocations, int)
+        or metric.planner_invocations < 0
+    ):
+        raise AgiEvalProtocolError(
+            "compositional.planner_invocations deve ser um inteiro >= 0.",
+            reason="invalid_compositional_planner_invocations",
             invariant="F0-I03",
         )
     return trained_set, seen_pairs, unseen_pairs, rate

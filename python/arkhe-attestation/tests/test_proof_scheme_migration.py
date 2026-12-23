@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import arkhe_native
 import pytest
 from arkhe_attestation.co_attestation import (
     APPROVED,
+    CO_ATTESTATION_DOMAIN,
+    CO_ATTESTATION_DOMAIN_V2,
     REJECTED_DEPRECATED_PROOF_SCHEME,
+    REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST,
     REJECTED_INVALID_PROOF,
     REJECTED_INVALID_TEE_ATTESTATION,
     REJECTED_MISSING_TEE_ATTESTATION,
@@ -17,13 +21,31 @@ from arkhe_attestation.co_attestation import (
     ProofSchemeId,
     ProofSchemePolicy,
     ProofSchemeStatus,
-    derive_co_attestation_report_data,
+    TrustedBaseManifest,
+    derive_co_attestation_report_data_v1,
+    derive_co_attestation_report_data_with_domain,
+    derive_co_attestation_report_data_with_workload,
 )
 
 VECTORS_PATH = Path(__file__).resolve().parent / "fixtures" / "proof_scheme_migration_v1.json"
+CROSS_VM_VECTORS_PATH = (
+    Path(__file__).resolve().parents[3] / "contracts" / "golden-vectors" / "cross-vm-vectors.json"
+)
 ENCLAVE_MEASUREMENT = "aa" * 48
 ATTESTOR_ID = "wavs-sgx-attestor-1"
 ATTESTOR_SECRET = b"arkhe-wavs-sgx-test-secret-key-32b"
+WORKLOAD_ID = bytes.fromhex("33" * 32)
+VALID_TRUSTED_BASE_MANIFEST = TrustedBaseManifest(
+    source_hash="11" * 32,
+    binary_hash="22" * 32,
+    compiler_version="rustc 1.85.0",
+    axioms_manifest_hash="44" * 32,
+    enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+)
+
+
+def _decode_prefixed_hex(raw: str) -> bytes:
+    return bytes.fromhex(raw.removeprefix("0x"))
 
 
 def test_deterministic_test_vectors_match_report_data_derivation() -> None:
@@ -37,9 +59,49 @@ def test_deterministic_test_vectors_match_report_data_derivation() -> None:
         assert vec["image_id_hex"] and not set(vec["image_id_hex"]) <= {"0"}
         action_digest = bytes.fromhex(vec["action_digest_hex"])
         proof_digest = bytes.fromhex(vec["proof_digest_blake3_hex"])
-        rd = derive_co_attestation_report_data(scheme, action_digest, proof_digest)
+        rd = derive_co_attestation_report_data_v1(scheme, action_digest, proof_digest)
         assert rd.hex() == vec["expected_tee_report_data_hex"]
         assert rd[32:] == b"\x00" * 32
+
+
+def test_cross_vm_v2_workload_binding_golden_vectors() -> None:
+    """Valida paridade byte-a-byte V2 (SHA-256 + workload_id) com cross-vm-vectors.json."""
+    data = json.loads(CROSS_VM_VECTORS_PATH.read_text(encoding="utf-8"))
+    vectors = data["proof_scheme_router"]["tee_co_attestation_v2_vectors"]
+    assert len(vectors) == 3
+
+    for vec in vectors:
+        assert vec["domain"].encode("ascii") == CO_ATTESTATION_DOMAIN_V2
+        scheme = ProofSchemeId(vec["scheme_name"])
+        action_digest = _decode_prefixed_hex(vec["action_digest_hex"])
+        proof_digest = _decode_prefixed_hex(vec["proof_digest_hex"])
+        workload_id = _decode_prefixed_hex(vec["workload_id_hex"])
+        expected_digest = _decode_prefixed_hex(vec["expected_report_data_digest_sha256"])
+        expected_full = _decode_prefixed_hex(vec["expected_report_data_hex"])
+
+        rd = derive_co_attestation_report_data_with_workload(
+            scheme, action_digest, proof_digest, workload_id
+        )
+        assert rd[:32] == expected_digest
+        assert rd[32:] == b"\x00" * 32
+        assert rd == expected_full
+
+        # Substituição de workload_id deve produzir report_data distinto.
+        swapped = derive_co_attestation_report_data_with_workload(
+            scheme, action_digest, workload_id, proof_digest
+        )
+        assert swapped != expected_full
+
+
+def test_derive_with_domain_rejects_v2_fail_closed() -> None:
+    """Impede geração silenciosa de digest BLAKE3 sob rótulo ARKHE-TEE-COATTEST-V2."""
+    with pytest.raises(ValueError, match="CO_ATTESTATION_DOMAIN_V2"):
+        derive_co_attestation_report_data_with_domain(
+            CO_ATTESTATION_DOMAIN_V2,
+            ProofSchemeId.BN254_GROTH16,
+            b"\x11" * 32,
+            b"\x22" * 32,
+        )
 
 
 def test_bn254_immutably_requires_tee_co_attestation() -> None:
@@ -83,6 +145,8 @@ def test_staged_bls12_381_cutover_sunset_and_dual_factor_tee_drill() -> None:
         enclave_measurement_hex=ENCLAVE_MEASUREMENT,
         attestor_id=ATTESTOR_ID,
         issued_at_secs=now,
+        workload_id=WORKLOAD_ID,
+        trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
     )
 
     # 1. Prova BN254 + TEE válida é aprovada antes do sunset.
@@ -92,6 +156,8 @@ def test_staged_bls12_381_cutover_sunset_and_dual_factor_tee_drill() -> None:
     no_tee = CoAttestedProofBundle(
         model_id=bn_bundle.model_id,
         action_digest=bn_bundle.action_digest,
+        workload_id=bn_bundle.workload_id,
+        trusted_base_manifest=bn_bundle.trusted_base_manifest,
         envelope=bn_bundle.envelope,
         tee_attestation=None,
     )
@@ -101,6 +167,8 @@ def test_staged_bls12_381_cutover_sunset_and_dual_factor_tee_drill() -> None:
     tampered_proof = CoAttestedProofBundle(
         model_id=bn_bundle.model_id,
         action_digest=bn_bundle.action_digest,
+        workload_id=bn_bundle.workload_id,
+        trusted_base_manifest=bn_bundle.trusted_base_manifest,
         envelope=type(bn_bundle.envelope)(
             proof_scheme_id=bn_bundle.envelope.proof_scheme_id,
             image_id_hex=bn_bundle.envelope.image_id_hex,
@@ -115,6 +183,8 @@ def test_staged_bls12_381_cutover_sunset_and_dual_factor_tee_drill() -> None:
     empty_proof = CoAttestedProofBundle(
         model_id=bn_bundle.model_id,
         action_digest=bn_bundle.action_digest,
+        workload_id=bn_bundle.workload_id,
+        trusted_base_manifest=bn_bundle.trusted_base_manifest,
         envelope=type(bn_bundle.envelope)(
             proof_scheme_id=bn_bundle.envelope.proof_scheme_id,
             image_id_hex=bn_bundle.envelope.image_id_hex,
@@ -159,6 +229,8 @@ def test_staged_bls12_381_cutover_sunset_and_dual_factor_tee_drill() -> None:
         enclave_measurement_hex=ENCLAVE_MEASUREMENT,
         attestor_id=ATTESTOR_ID,
         issued_at_secs=now,
+        workload_id=WORKLOAD_ID,
+        trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
     )
     pq_bundle = relayer.emit_bundle(
         model_id="model-v3-pq",
@@ -170,8 +242,177 @@ def test_staged_bls12_381_cutover_sunset_and_dual_factor_tee_drill() -> None:
         enclave_measurement_hex=ENCLAVE_MEASUREMENT,
         attestor_id=ATTESTOR_ID,
         issued_at_secs=now,
+        workload_id=WORKLOAD_ID,
+        trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
     )
 
     assert relayer.verify_bundle(bls_bundle, now) == (True, APPROVED)
     assert relayer.verify_bundle(pq_bundle, now) == (True, APPROVED)
     assert relayer.verify_bundle(bn_bundle, now) == (False, REJECTED_DEPRECATED_PROOF_SCHEME)
+
+
+def test_relayer_v2_rejects_workload_substitution_and_incomplete_trusted_base_manifest() -> None:
+    """Relayer V2 vincula workload_id e TrustedBaseManifest e rejeita adulterações fail-closed."""
+    assert CO_ATTESTATION_DOMAIN == CO_ATTESTATION_DOMAIN_V2
+    assert arkhe_native.CO_ATTESTATION_DOMAIN == CO_ATTESTATION_DOMAIN_V2
+    assert VALID_TRUSTED_BASE_MANIFEST.is_complete() is True
+    assert len(VALID_TRUSTED_BASE_MANIFEST.digest()) == 32
+
+    now = 1_800_000_000
+    relayer = MultiSchemeProverRelayer(
+        policies={
+            ProofSchemeId.BLS12_381_GROTH16: ProofSchemePolicy(
+                scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+                status=ProofSchemeStatus.ACTIVE,
+                sunset_timestamp=0,
+                requires_tee_co_attestation=True,
+            ),
+        },
+        pinned_measurements=[ENCLAVE_MEASUREMENT],
+        attestor_secrets={ATTESTOR_ID: ATTESTOR_SECRET},
+    )
+    relayer.bind_model("model-v2-bls12", ProofSchemeId.BLS12_381_GROTH16, now)
+
+    action_digest = bytes.fromhex("55" * 32)
+    bundle = relayer.emit_bundle(
+        model_id="model-v2-bls12",
+        scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+        image_id_hex="4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d",
+        action_digest=action_digest,
+        proof_bytes=b"\x22" * 192,
+        public_inputs_hex=("01" * 32, "02" * 32),
+        enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+        attestor_id=ATTESTOR_ID,
+        issued_at_secs=now,
+        workload_id=WORKLOAD_ID,
+        trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+    )
+    assert bundle.tee_attestation is not None
+    expected_v2_rd = derive_co_attestation_report_data_with_workload(
+        ProofSchemeId.BLS12_381_GROTH16,
+        action_digest,
+        bundle.envelope.proof_digest(),
+        WORKLOAD_ID,
+    )
+    assert bundle.tee_attestation.report_data == expected_v2_rd
+    assert relayer.verify_bundle(bundle, now) == (True, APPROVED)
+
+    # 1. Substituição de workload_id falha fechado.
+    substituted_workload = CoAttestedProofBundle(
+        model_id=bundle.model_id,
+        action_digest=bundle.action_digest,
+        workload_id=bytes.fromhex("99" * 32),
+        trusted_base_manifest=bundle.trusted_base_manifest,
+        envelope=bundle.envelope,
+        tee_attestation=bundle.tee_attestation,
+    )
+    assert relayer.verify_bundle(substituted_workload, now) == (
+        False,
+        REJECTED_INVALID_TEE_ATTESTATION,
+    )
+
+    # 2. workload_id com tamanho inválido falha fechado em emit_bundle e verify_bundle.
+    with pytest.raises(ValueError, match="workload_id"):
+        relayer.emit_bundle(
+            model_id="model-v2-bls12",
+            scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+            image_id_hex="4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d",
+            action_digest=action_digest,
+            proof_bytes=b"\x22" * 192,
+            public_inputs_hex=("01" * 32,),
+            enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+            attestor_id=ATTESTOR_ID,
+            issued_at_secs=now,
+            workload_id=b"\x33" * 16,
+            trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+        )
+    short_workload = CoAttestedProofBundle(
+        model_id=bundle.model_id,
+        action_digest=bundle.action_digest,
+        workload_id=b"\x33" * 16,
+        trusted_base_manifest=bundle.trusted_base_manifest,
+        envelope=bundle.envelope,
+        tee_attestation=bundle.tee_attestation,
+    )
+    assert relayer.verify_bundle(short_workload, now) == (
+        False,
+        REJECTED_INVALID_TEE_ATTESTATION,
+    )
+
+    # 3. TrustedBaseManifest incompleto falha fechado com REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST.
+    incomplete_manifest = TrustedBaseManifest(
+        source_hash="",
+        binary_hash="22" * 32,
+        compiler_version="rustc 1.85.0",
+        axioms_manifest_hash="44" * 32,
+        enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+    )
+    assert incomplete_manifest.is_complete() is False
+    with pytest.raises(ValueError, match=REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST):
+        relayer.emit_bundle(
+            model_id="model-v2-bls12",
+            scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+            image_id_hex="4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d",
+            action_digest=action_digest,
+            proof_bytes=b"\x22" * 192,
+            public_inputs_hex=("01" * 32,),
+            enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+            attestor_id=ATTESTOR_ID,
+            issued_at_secs=now,
+            workload_id=WORKLOAD_ID,
+            trusted_base_manifest=incomplete_manifest,
+        )
+    incomplete_bundle = CoAttestedProofBundle(
+        model_id=bundle.model_id,
+        action_digest=bundle.action_digest,
+        workload_id=bundle.workload_id,
+        trusted_base_manifest=incomplete_manifest,
+        envelope=bundle.envelope,
+        tee_attestation=bundle.tee_attestation,
+    )
+    assert relayer.verify_bundle(incomplete_bundle, now) == (
+        False,
+        REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST,
+    )
+
+    # 4. Divergência de enclave_measurement_hex entre manifesto e atestação TEE falha fechado.
+    mismatched_measurement_manifest = TrustedBaseManifest(
+        source_hash=VALID_TRUSTED_BASE_MANIFEST.source_hash,
+        binary_hash=VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+        compiler_version=VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+        axioms_manifest_hash=VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+        enclave_measurement_hex="bb" * 48,
+    )
+    mismatched_bundle = CoAttestedProofBundle(
+        model_id=bundle.model_id,
+        action_digest=bundle.action_digest,
+        workload_id=bundle.workload_id,
+        trusted_base_manifest=mismatched_measurement_manifest,
+        envelope=bundle.envelope,
+        tee_attestation=bundle.tee_attestation,
+    )
+    assert relayer.verify_bundle(mismatched_bundle, now) == (
+        False,
+        REJECTED_INVALID_TEE_ATTESTATION,
+    )
+
+    # 5. Adulteração de campo do TrustedBaseManifest invalida a assinatura do attestor.
+    tampered_manifest = TrustedBaseManifest(
+        source_hash="ff" * 32,
+        binary_hash=VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+        compiler_version=VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+        axioms_manifest_hash=VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+        enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+    )
+    tampered_manifest_bundle = CoAttestedProofBundle(
+        model_id=bundle.model_id,
+        action_digest=bundle.action_digest,
+        workload_id=bundle.workload_id,
+        trusted_base_manifest=tampered_manifest,
+        envelope=bundle.envelope,
+        tee_attestation=bundle.tee_attestation,
+    )
+    assert relayer.verify_bundle(tampered_manifest_bundle, now) == (
+        False,
+        REJECTED_INVALID_TEE_ATTESTATION,
+    )

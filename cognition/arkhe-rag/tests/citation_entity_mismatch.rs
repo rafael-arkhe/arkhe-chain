@@ -408,3 +408,85 @@ fn entity_extraction_remains_case_sensitive_and_unnormalized() {
         Err(CitationError::EntityNotInEvidence { ref entity, .. }) if entity == "São"
     ));
 }
+
+#[test]
+fn nli_default_pinned_multi_evidence_batch_parity_and_unknown_evidence_rejection() {
+    const EVIDENCE_COUNT: usize = 64;
+    let nli = NliEntailmentVerifier::default_pinned();
+
+    let evidence_owned: Vec<(String, String)> = (0..EVIDENCE_COUNT)
+        .map(|i| {
+            (
+                format!("ev-{i:03}"),
+                format!(
+                    "Policy P{i:03} requires AuditToken{i:03} approval in Region{i:03} for settlement."
+                ),
+            )
+        })
+        .collect();
+    let evidence: Vec<Evidence<'_>> = evidence_owned
+        .iter()
+        .map(|(id, text)| Evidence {
+            id: id.as_str(),
+            text: text.as_str(),
+        })
+        .collect();
+
+    // Reverse claim order so each lookup hits non-sequential entries in the E=64 index.
+    let claims: Vec<Claim<'_>> = evidence
+        .iter()
+        .rev()
+        .map(|chunk| Claim {
+            text: chunk.text,
+            evidence_id: chunk.id,
+        })
+        .collect();
+
+    assert!(nli.verify(&claims, &evidence).is_ok());
+
+    // Exact numerical parity against the pinned linear+softmax cross-encoder for exact-match
+    // features [overlap=1, coverage=1, neg=0, antonym=0, novel=0, entity=0, exact_substr=1, scoped=0]:
+    // logits = [-1.0, -2.0, 5.0] in f32, then softmax in f32 -> f64.
+    let expected_logits = [-1.0_f32, -2.0_f32, 5.0_f32];
+    let max_v = expected_logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = expected_logits.iter().map(|&v| (v - max_v).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    let expected_probs = [
+        f64::from(exps[0] / sum),
+        f64::from(exps[1] / sum),
+        f64::from(exps[2] / sum),
+    ];
+
+    for chunk in &evidence {
+        let first = nli
+            .score_pair(chunk.text, chunk.text)
+            .expect("pinned NLI score");
+        let second = nli
+            .score_pair(chunk.text, chunk.text)
+            .expect("repeated pinned NLI score");
+        assert_eq!(first.label, NliLabel::Entailment);
+        assert_eq!(first.contradiction.to_bits(), expected_probs[0].to_bits());
+        assert_eq!(first.neutral.to_bits(), expected_probs[1].to_bits());
+        assert_eq!(first.entailment.to_bits(), expected_probs[2].to_bits());
+        assert_eq!(
+            first.contradiction.to_bits(),
+            second.contradiction.to_bits()
+        );
+        assert_eq!(first.neutral.to_bits(), second.neutral.to_bits());
+        assert_eq!(first.entailment.to_bits(), second.entailment.to_bits());
+    }
+
+    // Deterministic UnknownEvidence rejection inside an E >= 64 batch.
+    let mut claims_with_unknown = claims;
+    claims_with_unknown.push(Claim {
+        text: "Policy P000 requires AuditToken000 approval in Region000 for settlement.",
+        evidence_id: "ev-missing-999",
+    });
+    assert!(matches!(
+        nli.verify(&claims_with_unknown, &evidence),
+        Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing-999"
+    ));
+}

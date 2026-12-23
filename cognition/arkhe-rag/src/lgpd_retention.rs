@@ -189,11 +189,12 @@ impl PiiRedactionReceipt {
 
 /// Contrato de sanitização determinística de PII brasileira em texto de documento RAG.
 ///
-/// # Invariante de Normalização Unicode Canônica (Anti-Evasão)
-/// Implementações conformes devem detectar e redigir CPF, CNPJ, e-mail e telefone brasileiro
-/// mesmo quando ofuscados por caracteres fullwidth (NFKC), caracteres invisíveis/fillers
-/// (`U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD`) ou homóglifos UTS #39 cirílicos/gregos,
-/// mapeando os intervalos casados de volta para os offsets de bytes originais de `input`.
+/// # Contrato de invariante Unicode/confusables (Anti-Evasão)
+/// Implementações conformes devem aplicar normalização Unicode canônica (`NFKC` + remoção de
+/// caracteres invisíveis/fillers como `U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD` + folding
+/// determinístico UTS #39 de homóglifos cirílicos/gregos) com mapeamento fiel aos offsets de bytes
+/// originais antes de detectar e redigir CPF, CNPJ, e-mail e telefone, preservando verbatim o texto
+/// não-PII.
 pub trait PiiSanitizer: Send + Sync {
     /// Sanitiza `input` substituindo PII conforme a política ativa e retorna o texto redigido
     /// acompanhado do recibo estruturado [`PiiRedactionReceipt`].
@@ -202,7 +203,7 @@ pub trait PiiSanitizer: Send + Sync {
 
 impl PiiSanitizer for PiiRedactionPolicy {
     fn redact_text(&self, input: &str) -> (String, PiiRedactionReceipt) {
-        let (normalized, byte_spans) = crate::normalize_for_dlp_with_offsets(input);
+        let (normalized, orig_ranges) = crate::normalize_for_dlp_scan_with_offsets(input);
         let bytes = normalized.as_bytes();
         let mut out = String::with_capacity(input.len());
         let mut receipt = PiiRedactionReceipt::default();
@@ -240,9 +241,10 @@ impl PiiSanitizer for PiiRedactionPolicy {
                 });
 
                 if let Some((len, placeholder, kind)) = matched {
-                    let orig_start = byte_spans[i].0;
-                    let orig_end = byte_spans[i + len - 1].1;
-                    if orig_start >= orig_cursor && orig_end >= orig_start {
+                    let norm_end = i + len;
+                    let orig_start = orig_ranges[i].0.max(orig_cursor);
+                    let orig_end = orig_ranges[norm_end - 1].1;
+                    if orig_end >= orig_start {
                         out.push_str(&input[orig_cursor..orig_start]);
                         out.push_str(placeholder);
                         orig_cursor = orig_end;
@@ -252,9 +254,9 @@ impl PiiSanitizer for PiiRedactionPolicy {
                             2 => receipt.email_redacted += 1,
                             _ => receipt.phone_redacted += 1,
                         }
-                        i += len;
-                        continue;
                     }
+                    i = norm_end;
+                    continue;
                 }
             }
 

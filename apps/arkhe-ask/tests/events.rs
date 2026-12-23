@@ -700,6 +700,172 @@ fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn in_memory_custody_journal_yields_to_concurrent_tasks_during_slow_kms_and_tsa() {
+    use arkhe_ask::events::{AskCustodyConfig, InMemoryCustodyJournal, ProofJournal};
+    use arkhe_runtime::portable_wer::{TimestampProvider, WerSigner};
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{
+        CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust, TimestampProof,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::sync::Notify;
+
+    struct HandshakeKmsSigner {
+        key: SigningKey,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl WerSigner for HandshakeKmsSigner {
+        async fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(self.key.sign(payload).to_bytes())
+        }
+
+        fn public_key(&self) -> [u8; 32] {
+            self.key.verifying_key().to_bytes()
+        }
+
+        fn key_id(&self) -> Option<&str> {
+            Some("handshake-kms-key")
+        }
+    }
+
+    struct HandshakeTsaProvider {
+        tsa_der: Vec<u8>,
+        tsa_seed: [u8; 32],
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl TimestampProvider for HandshakeTsaProvider {
+        async fn timestamp_checkpoint(
+            &self,
+            checkpoint: &SignedCheckpoint,
+        ) -> Result<TimestampProof, String> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            let imprint = checkpoint.timestamp_imprint();
+            let token_der = build_rfc3161_cms_token_from_seed(
+                &imprint,
+                1,
+                checkpoint.issued_at,
+                &self.tsa_seed,
+                std::slice::from_ref(&self.tsa_der),
+            )?;
+            Ok(TimestampProof::Rfc3161CmsToken {
+                tsa_id: "handshake-tsa@1".into(),
+                token_der_hex: hex::encode(token_der),
+                gen_time: checkpoint.issued_at,
+                message_imprint_hex: hex::encode(imprint),
+            })
+        }
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kms_key = SigningKey::from_bytes(&[0x61u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x62u8; 32];
+    let tsa_leaf_seed = [0x63u8; 32];
+    let (tsa_root_der, tsa_leaf_der) = build_p256_tsa_chain_from_seeds(
+        &tsa_root_seed,
+        &tsa_leaf_seed,
+        now.saturating_sub(3_600),
+        now.saturating_add(86_400),
+    )
+    .unwrap();
+
+    let kms_entered = Arc::new(Notify::new());
+    let kms_release = Arc::new(Notify::new());
+    let tsa_entered = Arc::new(Notify::new());
+    let tsa_release = Arc::new(Notify::new());
+
+    let custody = Arc::new(AskCustodyConfig {
+        policy_digest: Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"current-thread-async-test"),
+        signer: Arc::new(HandshakeKmsSigner {
+            key: kms_key,
+            entered: Arc::clone(&kms_entered),
+            release: Arc::clone(&kms_release),
+        }),
+        tsa_provider: Arc::new(HandshakeTsaProvider {
+            tsa_der: tsa_leaf_der,
+            tsa_seed: tsa_leaf_seed,
+            entered: Arc::clone(&tsa_entered),
+            release: Arc::clone(&tsa_release),
+        }),
+        trust: CheckpointTrust {
+            log_id: Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+            public_key: kms_pk,
+            tenant_id: "arkhe-ask".into(),
+            stream_id: "citation-proofs".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 1_000_000,
+            earliest_issued_at: 1,
+            latest_issued_at: u64::MAX / 2,
+            rotated_keys: vec![],
+            witness_quorum: None,
+            timestamp_trust: None,
+            timestamp_authority: Some(TimestampAuthorityTrust {
+                trusted_authorities: BTreeMap::new(),
+                pinned_tsa_root_certs_der_hex: vec![hex::encode(&tsa_root_der)],
+                max_skew_secs: 60,
+                required: true,
+                require_rfc3161_cms: true,
+            }),
+        },
+        require_production_custody: true,
+    });
+
+    let journal = Arc::new(InMemoryCustodyJournal::new(Arc::clone(&custody)));
+    let concurrent_progress = Arc::new(AtomicUsize::new(0));
+    let progress_clone = Arc::clone(&concurrent_progress);
+
+    // On a current_thread runtime, this sibling task can only advance and release
+    // the KMS and TSA handshakes if InMemoryCustodyJournal::seal_and_append yields
+    // asynchronously instead of blocking the worker thread with recv_timeout/block_on.
+    let sibling = tokio::spawn(async move {
+        kms_entered.notified().await;
+        progress_clone.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        kms_release.notify_one();
+
+        tsa_entered.notified().await;
+        progress_clone.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        tsa_release.notify_one();
+    });
+
+    let proof = event().proof;
+    let seal_res = tokio::time::timeout(Duration::from_secs(5), async {
+        let sealed = journal.record_with_custody(&proof).await;
+        sibling.await.expect("sibling task must finish");
+        sealed
+    })
+    .await
+    .expect("seal_and_append must not block the current_thread Tokio worker");
+
+    let custody_proof = seal_res
+        .expect("async custody seal should succeed")
+        .expect("custody proof should be present");
+    assert_eq!(concurrent_progress.load(Ordering::SeqCst), 2);
+    custody_proof
+        .checkpoint
+        .verify(&custody_proof.checkpoint.binding(), &custody.trust)
+        .expect("sealed checkpoint must verify offline");
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() {
@@ -1982,6 +2148,11 @@ async fn outbox_saga_partial_indexes_cover_claim_and_compensation_queries() {
         compensation_def.contains("(created_at, event_id)")
             && compensation_def.contains("saga_state = 'compensation_required'"),
         "definição inesperada de ask_verified_saga_compensation_idx: {compensation_def}"
+    );
+
+    assert!(
+        find_index("ask_verified_claimable_idx").is_none(),
+        "índice parcial legado ask_verified_claimable_idx deve ter sido removido na fase contract: {indexes:?}"
     );
 
     let claimable_custody_def =

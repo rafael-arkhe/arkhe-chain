@@ -40,6 +40,7 @@ from arkhe_runtime.agi_eval_protocol import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import PosthocMetricRedefinitionError
+from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 
 NOW = 1_760_200_000
@@ -388,14 +389,36 @@ def test_def01_harness_uses_canonical_cycle_resume(
         assert ep.metadata["checkpoint_digest"].startswith(("blake3:", "sha256:"))
 
 
-def test_def01_harness_evaluates_unseen_htn_composition(tmp_path: Path) -> None:
-    """Harness DEF-01 avalia recombinação inédita de primitivas HTN, reprova falhas e mantém global_agi_validated=False."""
-    # 1. Sonda HTN canônica: pares inéditos estritamente disjuntos do treino e zero reengenharia.
+def test_def01_harness_evaluates_unseen_htn_composition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Harness DEF-01 avalia recombinação inédita multi-seed via HierarchicalPlanner.plan(), valida pós-condições causais, reprova ablações e mantém global_agi_validated=False."""
+    # 1. Sonda HTN canônica multi-seed: execução real via HierarchicalPlanner.plan(),
+    #    cadeias inéditas de profundidade >= 2–3 estritamente disjuntas do treino e zero reengenharia.
+    plan_calls = 0
+    original_plan = HierarchicalPlanner.plan
+
+    def _spy_plan(self: HierarchicalPlanner, *args: object, **kwargs: object) -> dict:
+        nonlocal plan_calls
+        plan_calls += 1
+        return original_plan(self, *args, **kwargs)
+
+    monkeypatch.setattr(HierarchicalPlanner, "plan", _spy_plan)
     metric = run_htn_compositional_generalization_probe()
+    monkeypatch.undo()
+
     assert set(metric.seen_training_pairs).isdisjoint(set(metric.unseen_held_out_pairs))
     assert metric.zero_reengineering_verified is True
     assert metric.composition_success_rate == 1.0
     assert set(metric.unseen_held_out_pairs) == set(DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS)
+    assert len(metric.seeds_evaluated) >= 3
+    assert metric.seeds_evaluated == DEFAULT_PREREG_SEEDS
+    assert metric.min_chain_depth >= 2
+    assert metric.postcondition_pass_rate == 1.0
+    assert metric.planner_invocations == plan_calls
+    assert metric.planner_invocations > (
+        len(metric.seeds_evaluated) * len(DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS) * 2
+    )
 
     audit = evaluate_compositional_generalization(metric, min_composition_success_rate=0.80)
     assert audit.passed is True
@@ -410,12 +433,30 @@ def test_def01_harness_evaluates_unseen_htn_composition(tmp_path: Path) -> None:
         unseen_held_out_pairs=dependent_pairs,
         disable_state_propagation=True,
     )
+    assert len(failed_metric.seeds_evaluated) >= 3
+    assert failed_metric.min_chain_depth >= 2
+    assert failed_metric.planner_invocations > 0
     assert failed_metric.composition_success_rate == 0.0
     failed_audit = evaluate_compositional_generalization(
         failed_metric, min_composition_success_rate=0.50
     )
     assert failed_audit.passed is False
     assert COMPOSITIONAL_BELOW_THRESHOLD_REASON in failed_audit.reasons
+
+    # 2b. Controle negativo de pós-condição causal corrompida -> falha determinística.
+    corrupted_metric = run_htn_compositional_generalization_probe(
+        corrupt_postcondition=True,
+    )
+    assert len(corrupted_metric.seeds_evaluated) >= 3
+    assert corrupted_metric.min_chain_depth >= 2
+    assert corrupted_metric.planner_invocations > 0
+    assert corrupted_metric.postcondition_pass_rate == 0.0
+    assert corrupted_metric.composition_success_rate == 0.0
+    corrupted_audit = evaluate_compositional_generalization(
+        corrupted_metric, min_composition_success_rate=0.50
+    )
+    assert corrupted_audit.passed is False
+    assert COMPOSITIONAL_BELOW_THRESHOLD_REASON in corrupted_audit.reasons
 
     # 3. Controle negativo de reengenharia ad-hoc no HTNRegistry -> reprova.
     reeng_metric = run_htn_compositional_generalization_probe(simulate_reengineering=True)
@@ -442,6 +483,10 @@ def test_def01_harness_evaluates_unseen_htn_composition(tmp_path: Path) -> None:
     assert clean_res.compositional_audit is not None
     assert clean_res.compositional_audit.passed is True
     assert clean_res.compositional_metric.zero_reengineering_verified is True
+    assert len(clean_res.compositional_metric.seeds_evaluated) >= 3
+    assert clean_res.compositional_metric.min_chain_depth >= 2
+    assert clean_res.compositional_metric.postcondition_pass_rate == 1.0
+    assert clean_res.compositional_metric.planner_invocations > 0
     assert clean_res.receipt.global_agi_validated is False
     if clean_res.f1_to_f6 is not None:
         assert clean_res.f1_to_f6.f2_verdict.compositional_audit is not None

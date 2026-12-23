@@ -961,10 +961,15 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
         dynamic_entries = [vf for vf in value_files if isinstance(vf, str) and vf != "values.yaml"]
         self.assertEqual(
             len(dynamic_entries),
-            1,
-            f"data-plane.yaml deve declarar exatamente 1 entrada dinâmica em valueFiles, obtido: {value_files!r}",
+            2,
+            f"data-plane.yaml deve empilhar base por nuvem + overlay condicional em valueFiles, obtido: {value_files!r}",
         )
-        overlay_expr = dynamic_entries[0]
+        cloud_base_expr, overlay_expr = dynamic_entries
+        self.assertEqual(
+            cloud_base_expr,
+            'values-{{ index .metadata.labels "arkhe.io/cloud" }}.yaml',
+            "data-plane.yaml deve manter values-<cloud>.yaml como camada base antes do overlay de staging.",
+        )
         self.assertIn(
             "arkhe.io/environment",
             overlay_expr,

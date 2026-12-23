@@ -63,10 +63,13 @@ jobs:
             contracts/*.sol
             contracts/agievm/**
             contracts/agi-n1/abi/**
+            contracts/agi-n1/WormGraphN1Anchor.sol
             contracts/ArkheValidityBridge.sol
             contracts/Groth16Verifier.sol
             contracts/cosmwasm/**
             contracts/golden-vectors/**
+            docs/ops/MODOS-DE-FALHA-CONTRATOS.md
+            scripts/tests/test_failure_modes_table_parity.py
             orchestration/arkhe-runtime/src/evm_governance_hub.rs
             orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs
             .gitmodules
@@ -115,6 +118,11 @@ jobs:
             args+=(--allow-breaking)
           fi
           python3 contracts/agievm/scripts/export_abis.py "${args[@]}"
+
+      - name: Run contract failure-modes table parity gate
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
 
   agievm-downstream-quadratic-agi:
     name: Downstream Cross-Repo Simulation (quadratic-agi ABI Drift & Python Suites)
