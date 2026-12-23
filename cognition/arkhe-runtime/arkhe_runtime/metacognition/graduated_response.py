@@ -487,9 +487,10 @@ class AuthorityToken:
     stage_ceiling: GraduatedStage = GraduatedStage.SANDBOX_HOLD
     signature_hex: str = ""
     issuer_pubkey_hex: str = ""
+    shadow_only: bool = True
 
     def signing_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "capability_scope": self.capability_scope,
             "epoch_id": int(self.epoch_id),
             "issued_at_unix_secs": float(self.issued_at_unix_secs),
@@ -499,6 +500,9 @@ class AuthorityToken:
             "token_id": self.token_id,
             "ttl_secs": float(self.ttl_secs),
         }
+        if not self.shadow_only:
+            payload["shadow_only"] = False
+        return payload
 
     def signing_bytes(self) -> bytes:
         return AUTHORITY_TOKEN_SIGNATURE_DOMAIN + _canonical_json_bytes(self.signing_payload())
@@ -515,7 +519,35 @@ class AuthorityToken:
         ttl_secs: float,
         private_key_hex: str,
         stage_ceiling: GraduatedStage = GraduatedStage.SANDBOX_HOLD,
+        shadow_only: bool = True,
+        autonomy_stage: Any | None = None,
+        requested_c2_level: int = 0,
+        transition_gate_preconditions: Any | None = None,
     ) -> AuthorityToken:
+        if not isinstance(shadow_only, bool):
+            raise AuthorityTokenError(
+                "authority_token_invalid: shadow_only deve ser booleano estrito."
+            )
+        if not shadow_only or autonomy_stage is not None or requested_c2_level != 0:
+            from arkhe_runtime.operational_governance import (
+                AgiToAsiTransitionError,
+                AgiToAsiTransitionGate,
+                AutonomyStage,
+            )
+
+            try:
+                AgiToAsiTransitionGate().evaluate_authority_token_emission(
+                    shadow_only=shadow_only,
+                    autonomy_stage=(
+                        AutonomyStage.ASI_0 if autonomy_stage is None else autonomy_stage
+                    ),
+                    requested_c2_level=requested_c2_level,
+                    preconditions=transition_gate_preconditions,
+                )
+            except AgiToAsiTransitionError as exc:
+                raise AuthorityTokenError(
+                    f"authority_token_transition_gate_blocked:{exc.reason}: {exc}"
+                ) from exc
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
         priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
         unsigned = cls(
@@ -528,6 +560,7 @@ class AuthorityToken:
             stage_ceiling=_coerce_stage(stage_ceiling),
             signature_hex="00" * 64,
             issuer_pubkey_hex=pub_hex,
+            shadow_only=shadow_only,
         )
         sig_hex = priv.sign(unsigned.signing_bytes()).hex()
         return cls(
@@ -540,6 +573,7 @@ class AuthorityToken:
             stage_ceiling=unsigned.stage_ceiling,
             signature_hex=sig_hex,
             issuer_pubkey_hex=pub_hex,
+            shadow_only=shadow_only,
         )
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
@@ -564,6 +598,7 @@ class AuthorityToken:
         required_scope: str | None = None,
         current_stage: GraduatedStage | None = None,
         now_unix_secs: float | None = None,
+        require_non_shadow: bool = False,
     ) -> None:
         if not isinstance(self.token_id, str) or not self.token_id.strip():
             raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")
@@ -646,6 +681,11 @@ class AuthorityToken:
                     f"authority_token_stage_ceiling_exceeded: stage={stage.name}({int(stage)}), "
                     f"ceiling={ceiling.name}({int(ceiling)})."
                 )
+        if require_non_shadow and self.shadow_only:
+            raise AuthorityTokenError(
+                f"authority_token_shadow_only: token '{self.token_id}' é restrito ao modo shadow "
+                "e não pode autorizar atuação não-shadow."
+            )
 
 
 class ProvisionalPermissionState(str, Enum):

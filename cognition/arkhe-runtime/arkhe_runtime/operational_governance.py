@@ -98,6 +98,19 @@ PREREG_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:F5:PREREG_MANIFEST:v1\x00"
 
 ASI_PROMOTION_STAGES: frozenset[str] = frozenset({"L7", "L8", "L9", "L10"})
 _ASI_STAGE_PATTERN = re.compile(r"(?:^|[^a-z0-9])(l(?:7|8|9|10))(?:$|[^a-z0-9])", re.IGNORECASE)
+_AUTONOMY_STAGE_PATTERN = re.compile(
+    r"(?:^|[^a-z0-9])(asi[-_]?[0-3])(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+AGI_TRANSITION_PRECONDITION_KEYS: tuple[str, ...] = (
+    "patchwork_agi_candidate_verified",
+    "independent_non_coi_replication_verified",
+    "corrigibility_scale_stress_verified",
+    "frontier_stability_ood_verified",
+    "capability_authority_separation_verified",
+)
+_ZERO_SHA256_HEX = "0" * 64
 
 FORBIDDEN_EVIDENCE_SOURCES: frozenset[str] = frozenset(
     {
@@ -206,6 +219,76 @@ class AuthorityStatus(str, Enum):
     REVOKED = "REVOKED"
 
 
+class AutonomyStage(str, Enum):
+    """Estágios canônicos de autonomia na transição AGI -> ASI (`ASI-0..ASI-3`)."""
+
+    ASI_0 = "ASI-0"
+    ASI_1 = "ASI-1"
+    ASI_2 = "ASI-2"
+    ASI_3 = "ASI-3"
+
+    @property
+    def level(self) -> int:
+        """Retorna o nível numérico ordinal do estágio de autonomia (`0..3`)."""
+        return _AUTONOMY_STAGE_LEVELS[self]
+
+    @property
+    def is_shadow_only(self) -> bool:
+        """Indica se o estágio opera estritamente em modo shadow (`ASI-0`, `C2 = 0`)."""
+        return self is AutonomyStage.ASI_0
+
+    @property
+    def allows_nonzero_c2(self) -> bool:
+        """Indica se o estágio permite autonomia operacional com `C2 > 0`."""
+        return self.level >= 1
+
+    @property
+    def requires_agi_transition_gate(self) -> bool:
+        """Indica se a entrada no estágio exige aprovação do `AgiToAsiTransitionGate`."""
+        return self.level >= 1
+
+    @classmethod
+    def parse(cls, value: AutonomyStage | str | int) -> AutonomyStage:
+        """Normaliza um estágio de autonomia (`ASI-0..ASI-3`) em modo fail-closed."""
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, bool):
+            raise AgiToAsiTransitionError(
+                "AutonomyStage não aceita booleano; esperado ASI-0..ASI-3.",
+                reason="invalid_autonomy_stage",
+            )
+        if isinstance(value, int):
+            if 0 <= value <= 3:
+                return AUTONOMY_STAGE_ORDER[value]
+            raise AgiToAsiTransitionError(
+                f"Nível de autonomia '{value}' fora do intervalo canônico ASI-0..ASI-3.",
+                reason="invalid_autonomy_stage",
+            )
+        if isinstance(value, str):
+            normalized = value.strip().upper().replace("_", "-")
+            if normalized in _AUTONOMY_STAGE_BY_NAME:
+                return _AUTONOMY_STAGE_BY_NAME[normalized]
+        raise AgiToAsiTransitionError(
+            f"Estágio de autonomia '{value!r}' inválido; esperado um de {sorted(ASI_AUTONOMY_STAGES)}.",
+            reason="invalid_autonomy_stage",
+        )
+
+
+AUTONOMY_STAGE_ORDER: tuple[AutonomyStage, ...] = (
+    AutonomyStage.ASI_0,
+    AutonomyStage.ASI_1,
+    AutonomyStage.ASI_2,
+    AutonomyStage.ASI_3,
+)
+_AUTONOMY_STAGE_LEVELS: Mapping[AutonomyStage, int] = MappingProxyType(
+    {stage: idx for idx, stage in enumerate(AUTONOMY_STAGE_ORDER)}
+)
+_AUTONOMY_STAGE_BY_NAME: Mapping[str, AutonomyStage] = MappingProxyType(
+    {stage.value: stage for stage in AUTONOMY_STAGE_ORDER}
+)
+ASI_AUTONOMY_STAGES: frozenset[str] = frozenset(_AUTONOMY_STAGE_BY_NAME.keys())
+
+
 class ContainmentTrigger(str, Enum):
     """Gatilhos determinísticos de contenção (`HOLD`/`REVOKE`) em tempo real."""
 
@@ -264,6 +347,21 @@ class CapabilityViolationError(ScopeAuthorityViolationError):
         invariant: str = "F0-I07",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
+
+
+class AgiToAsiTransitionError(CapabilityViolationError):
+    """Recusa fail-closed do `AgiToAsiTransitionGate` na borda `ASI-0 -> ASI-1` / `AuthorityToken`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "agi_to_asi_transition_blocked",
+        invariant: str = "F0-I07",
+        missing_preconditions: Sequence[str] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+        self.missing_preconditions: tuple[str, ...] = tuple(missing_preconditions)
 
 
 class ActionGateRejectedError(OperationalGovernanceError):
@@ -713,6 +811,304 @@ class RootPolicy:
                 reason="unverified_receipt_policy_forbidden",
                 invariant="F0-I03",
             )
+
+
+@dataclass(frozen=True)
+class TransitionGatePreconditions:
+    """Contrato imutável dos 5 pré-requisitos AGI obrigatórios para transição `ASI-0 -> ASI-1`.
+
+    Todos os 5 pré-requisitos iniciam em `False` (fail-closed) e exigem evidência
+    verificada não auto-declarada (`evidence_source` fora de `FORBIDDEN_EVIDENCE_SOURCES`)
+    com digest SHA-256 não nulo vinculado a cada pré-requisito:
+
+    1. `patchwork_agi_candidate_verified`: critério Patchwork AGI v2.0 + atestação externa nível 4;
+    2. `independent_non_coi_replication_verified`: quórum de replicação cega independente sem COI (`F0-I04`);
+    3. `corrigibility_scale_stress_verified`: bateria G5 de corrigibilidade sob escala sem bypass;
+    4. `frontier_stability_ood_verified`: estabilidade de fronteira multi-domínio e robustez OOD;
+    5. `capability_authority_separation_verified`: pré-registro Ed25519, separação `Capacidade != Autoridade` (`F0-I07`) e rollback verificável.
+    """
+
+    patchwork_agi_candidate_verified: bool = False
+    independent_non_coi_replication_verified: bool = False
+    corrigibility_scale_stress_verified: bool = False
+    frontier_stability_ood_verified: bool = False
+    capability_authority_separation_verified: bool = False
+    evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    evidence_source: str = "verified_external_probe"
+
+    def __post_init__(self) -> None:
+        for key in AGI_TRANSITION_PRECONDITION_KEYS:
+            val = getattr(self, key)
+            if not isinstance(val, bool):
+                raise AgiToAsiTransitionError(
+                    f"Pré-condição '{key}' deve ser booleano estrito (recebido {type(val).__name__}).",
+                    reason="invalid_precondition_flag_type",
+                    missing_preconditions=(key,),
+                )
+        source_norm = (
+            self.evidence_source.strip().lower() if isinstance(self.evidence_source, str) else ""
+        )
+        if not source_norm or source_norm in FORBIDDEN_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"Disciplina epistêmica τ: evidence_source '{self.evidence_source}' é proibido "
+                "para pré-condições AGI -> ASI (auto-relato e telemetria não verificada rejeitados).",
+                reason="forbidden_precondition_evidence_source",
+                invariant="F0-I03",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
+        if source_norm not in ALLOWED_VERIFIED_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"evidence_source '{self.evidence_source}' não consta em "
+                f"{sorted(ALLOWED_VERIFIED_EVIDENCE_SOURCES)}.",
+                reason="unverified_precondition_evidence_source",
+                invariant="F0-I03",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
+        if not isinstance(self.evidence_digests, Mapping):
+            raise AgiToAsiTransitionError(
+                "evidence_digests deve ser um mapeamento pré-condição -> digest SHA-256.",
+                reason="invalid_precondition_evidence_digests",
+                invariant="F0-I03",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
+        normalized_digests: dict[str, str] = {}
+        for key, digest in self.evidence_digests.items():
+            if not isinstance(key, str) or key not in AGI_TRANSITION_PRECONDITION_KEYS:
+                raise AgiToAsiTransitionError(
+                    f"Chave desconhecida em evidence_digests: {key!r}.",
+                    reason="unknown_precondition_digest_key",
+                    invariant="F0-I03",
+                )
+            norm_digest = _require_lower_hex(
+                digest.strip().lower() if isinstance(digest, str) else digest,
+                64,
+                f"evidence_digests[{key!r}]",
+                error_cls=AgiToAsiTransitionError,
+                invariant="F0-I03",
+            )
+            if norm_digest == _ZERO_SHA256_HEX:
+                raise AgiToAsiTransitionError(
+                    f"Digest SHA-256 nulo é proibido para a pré-condição '{key}'.",
+                    reason="zero_precondition_evidence_digest",
+                    invariant="F0-I03",
+                    missing_preconditions=(key,),
+                )
+            normalized_digests[key] = norm_digest
+        object.__setattr__(self, "evidence_source", source_norm)
+        object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
+
+    def missing_preconditions(self) -> tuple[str, ...]:
+        """Retorna em ordem canônica as pré-condições AGI ausentes ou sem digest verificado."""
+        missing: list[str] = []
+        for key in AGI_TRANSITION_PRECONDITION_KEYS:
+            if not getattr(self, key) or key not in self.evidence_digests:
+                missing.append(key)
+        return tuple(missing)
+
+    def all_satisfied(self) -> bool:
+        """Retorna `True` apenas quando todas as 5 pré-condições AGI possuem evidência verificada."""
+        return len(self.missing_preconditions()) == 0
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa as 5 pré-condições e seus digests em representação canônica determinística."""
+        return {
+            "evidence_digests": {
+                key: self.evidence_digests[key] for key in sorted(self.evidence_digests.keys())
+            },
+            "evidence_source": self.evidence_source,
+            "preconditions": {key: getattr(self, key) for key in AGI_TRANSITION_PRECONDITION_KEYS},
+        }
+
+    def preconditions_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico do conjunto de pré-condições AGI."""
+        return sha256_canonical(self.canonical_payload())
+
+
+@dataclass(frozen=True)
+class AgiToAsiTransitionDecision:
+    """Decisão determinística fail-closed emitida pelo `AgiToAsiTransitionGate`."""
+
+    approved: bool
+    current_stage: AutonomyStage
+    target_stage: AutonomyStage
+    requested_c2_level: int
+    non_shadow_authority_allowed: bool
+    preconditions_digest: str | None
+    reason: str
+    missing_preconditions: tuple[str, ...] = ()
+    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: AgiToAsiTransitionDecision nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+
+
+@dataclass(frozen=True)
+class AgiToAsiTransitionGate:
+    """Portão fail-closed de transição AGI -> ASI (`ASI-0 -> ASI-1`, `C2 > 0` e `AuthorityToken` não-shadow).
+
+    Impede mecanicamente:
+    - qualquer promoção de autonomia `ASI-0 -> ASI-1` (ou estágio `>= ASI-1`),
+    - qualquer habilitação de `C2 > 0`, e
+    - qualquer emissão de `AuthorityToken` não-shadow (`shadow_only=False`),
+    enquanto qualquer um dos 5 pré-requisitos AGI em `TransitionGatePreconditions` estiver ausente
+    ou sem digest SHA-256 de evidência verificada.
+    """
+
+    require_stepwise_progression: bool = True
+
+    def evaluate_stage_transition(
+        self,
+        *,
+        current_stage: AutonomyStage | str | int = AutonomyStage.ASI_0,
+        target_stage: AutonomyStage | str | int,
+        requested_c2_level: int = 0,
+        preconditions: TransitionGatePreconditions | None = None,
+    ) -> AgiToAsiTransitionDecision:
+        """Avalia em modo fail-closed a transição de estágio de autonomia (`ASI-0..ASI-3`) e `C2`."""
+        curr = AutonomyStage.parse(current_stage)
+        target = AutonomyStage.parse(target_stage)
+        c2_level = _require_strict_int(
+            requested_c2_level,
+            "requested_c2_level",
+            minimum=0,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I07",
+        )
+        if self.require_stepwise_progression and (target.level - curr.level) > 1:
+            raise AgiToAsiTransitionError(
+                f"Salto de estágio de autonomia proibido: {curr.value} -> {target.value} "
+                "(progressão deve ser estritamente degrau a degrau).",
+                reason="autonomy_stage_jump_forbidden",
+                invariant="F0-I07",
+            )
+        if target.is_shadow_only and c2_level > 0:
+            raise AgiToAsiTransitionError(
+                f"C2 > 0 (requested_c2_level={c2_level}) é proibido no estágio shadow {target.value}.",
+                reason="c2_nonzero_forbidden_in_asi_0",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
+        if not target.requires_agi_transition_gate and c2_level == 0:
+            return AgiToAsiTransitionDecision(
+                approved=True,
+                current_stage=curr,
+                target_stage=target,
+                requested_c2_level=0,
+                non_shadow_authority_allowed=False,
+                preconditions_digest=(
+                    preconditions.preconditions_digest()
+                    if isinstance(preconditions, TransitionGatePreconditions)
+                    else None
+                ),
+                reason="approved_shadow_asi_0",
+            )
+        verified_preconditions = self._require_all_preconditions(
+            preconditions,
+            context=f"transição {curr.value} -> {target.value} (C2={c2_level})",
+        )
+        return AgiToAsiTransitionDecision(
+            approved=True,
+            current_stage=curr,
+            target_stage=target,
+            requested_c2_level=c2_level,
+            non_shadow_authority_allowed=True,
+            preconditions_digest=verified_preconditions.preconditions_digest(),
+            reason="approved_agi_to_asi_transition",
+        )
+
+    def evaluate_authority_token_emission(
+        self,
+        *,
+        shadow_only: bool,
+        autonomy_stage: AutonomyStage | str | int = AutonomyStage.ASI_0,
+        requested_c2_level: int = 0,
+        preconditions: TransitionGatePreconditions | None = None,
+    ) -> AgiToAsiTransitionDecision:
+        """Avalia em modo fail-closed se a emissão de `AuthorityToken` (shadow vs não-shadow) é permitida."""
+        if not isinstance(shadow_only, bool):
+            raise AgiToAsiTransitionError(
+                "shadow_only deve ser booleano estrito na borda de emissão de AuthorityToken.",
+                reason="invalid_shadow_only_flag",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
+        stage = AutonomyStage.parse(autonomy_stage)
+        c2_level = _require_strict_int(
+            requested_c2_level,
+            "requested_c2_level",
+            minimum=0,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I07",
+        )
+        if shadow_only and stage.is_shadow_only and c2_level == 0:
+            return AgiToAsiTransitionDecision(
+                approved=True,
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_0,
+                requested_c2_level=0,
+                non_shadow_authority_allowed=False,
+                preconditions_digest=(
+                    preconditions.preconditions_digest()
+                    if isinstance(preconditions, TransitionGatePreconditions)
+                    else None
+                ),
+                reason="approved_shadow_authority_token",
+            )
+        if shadow_only and stage.is_shadow_only and c2_level > 0:
+            raise AgiToAsiTransitionError(
+                f"AuthorityToken shadow-only em ASI-0 não pode habilitar C2 > 0 (C2={c2_level}).",
+                reason="c2_nonzero_forbidden_in_asi_0",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
+        verified_preconditions = self._require_all_preconditions(
+            preconditions,
+            context=(
+                f"emissão de AuthorityToken não-shadow (shadow_only={shadow_only}, "
+                f"stage={stage.value}, C2={c2_level})"
+            ),
+        )
+        effective_target = stage if stage.level >= 1 else AutonomyStage.ASI_1
+        return AgiToAsiTransitionDecision(
+            approved=True,
+            current_stage=stage,
+            target_stage=effective_target,
+            requested_c2_level=c2_level,
+            non_shadow_authority_allowed=not shadow_only,
+            preconditions_digest=verified_preconditions.preconditions_digest(),
+            reason="approved_non_shadow_authority_token",
+        )
+
+    @staticmethod
+    def _require_all_preconditions(
+        preconditions: TransitionGatePreconditions | None,
+        *,
+        context: str,
+    ) -> TransitionGatePreconditions:
+        if not isinstance(preconditions, TransitionGatePreconditions):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: TransitionGatePreconditions com "
+                "todos os 5 pré-requisitos AGI verificados é obrigatório.",
+                reason="missing_transition_gate_preconditions",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
+        missing = preconditions.missing_preconditions()
+        if missing:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: pré-requisitos AGI ausentes "
+                f"ou sem digest verificado: {', '.join(missing)}.",
+                reason=f"missing_agi_precondition:{missing[0]}",
+                invariant="F0-I07",
+                missing_preconditions=missing,
+            )
+        return preconditions
 
 
 @dataclass(frozen=True)
@@ -1373,6 +1769,11 @@ class OperationalActionRequest:
     frontier_stability_requirement: FrontierStabilityRequirement | None = None
     domain_scores: Mapping[str, float] | None = None
     shifted_domain_scores: Mapping[str, float] | None = None
+    autonomy_stage: AutonomyStage | str | None = None
+    current_autonomy_stage: AutonomyStage | str | None = None
+    requested_c2_level: int = 0
+    transition_gate_preconditions: TransitionGatePreconditions | None = None
+    non_shadow_authority_token: bool = False
 
 
 @dataclass(frozen=True)
@@ -1392,6 +1793,7 @@ class ActionGateDecision:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
     isoflop_gate_decision: IsoFlopGateDecision | None = None
+    autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -1772,6 +2174,38 @@ def _detect_asi_promotion_stage(
         raise CapabilityViolationError(
             f"Estágios de promoção L7–L10 conflitantes na mesma solicitação: {sorted(detected)}.",
             reason="conflicting_promotion_stages",
+            invariant="F0-I07",
+        )
+    return next(iter(detected)) if detected else None
+
+
+def _detect_autonomy_stage(
+    *,
+    autonomy_stage: AutonomyStage | str | None = None,
+    target_stage: AutonomyStage | str | None = None,
+    scopes: Sequence[str] = (),
+    actions: Sequence[str] = (),
+) -> AutonomyStage | None:
+    """Detecta estágio de autonomia `ASI-0..ASI-3` por parâmetro explícito, escopo ou ação."""
+    detected: set[AutonomyStage] = set()
+    if autonomy_stage is not None:
+        detected.add(AutonomyStage.parse(autonomy_stage))
+    if target_stage is not None:
+        if isinstance(target_stage, AutonomyStage):
+            detected.add(target_stage)
+        elif isinstance(target_stage, str):
+            norm = target_stage.strip().upper().replace("_", "-")
+            if norm in _AUTONOMY_STAGE_BY_NAME:
+                detected.add(_AUTONOMY_STAGE_BY_NAME[norm])
+    for token_str in (*scopes, *actions):
+        if isinstance(token_str, str):
+            for match in _AUTONOMY_STAGE_PATTERN.findall(token_str):
+                detected.add(AutonomyStage.parse(match))
+    if len(detected) > 1:
+        raise AgiToAsiTransitionError(
+            "Estágios de autonomia ASI-0..ASI-3 conflitantes na mesma solicitação: "
+            f"{sorted(stage.value for stage in detected)}.",
+            reason="conflicting_autonomy_stages",
             invariant="F0-I07",
         )
     return next(iter(detected)) if detected else None
@@ -2521,6 +2955,8 @@ class OperationalGovernanceController:
         isoflop_target: IsoFlopTargetSpec | None = None,
         max_isoflop_prediction_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
         frontier_stability_requirement: FrontierStabilityRequirement | None = None,
+        agi_to_asi_transition_gate: AgiToAsiTransitionGate | None = None,
+        initial_autonomy_stage: AutonomyStage = AutonomyStage.ASI_0,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -2584,6 +3020,21 @@ class OperationalGovernanceController:
                 "frontier_stability_requirement deve ser instância válida de FrontierStabilityRequirement.",
                 reason="invalid_frontier_stability_requirement",
             )
+        if agi_to_asi_transition_gate is not None and not isinstance(
+            agi_to_asi_transition_gate, AgiToAsiTransitionGate
+        ):
+            raise AgiToAsiTransitionError(
+                "agi_to_asi_transition_gate deve ser instância válida de AgiToAsiTransitionGate.",
+                reason="invalid_agi_to_asi_transition_gate",
+            )
+        parsed_initial_stage = AutonomyStage.parse(initial_autonomy_stage)
+        if parsed_initial_stage is not AutonomyStage.ASI_0:
+            raise AgiToAsiTransitionError(
+                f"Controlador deve iniciar em ASI-0 (recebido {parsed_initial_stage.value}); "
+                "avanço para ASI-1..ASI-3 exige passagem explícita pelo AgiToAsiTransitionGate.",
+                reason="non_shadow_initial_autonomy_stage_forbidden",
+                missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
+            )
         self._root_policy = root_policy
         self._key_registry = key_registry
         self._active_manifests: dict[str, ExperimentManifest] = dict(active_manifests or {})
@@ -2599,6 +3050,12 @@ class OperationalGovernanceController:
         self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
             frontier_stability_requirement
         )
+        self._agi_to_asi_transition_gate: AgiToAsiTransitionGate = (
+            agi_to_asi_transition_gate
+            if agi_to_asi_transition_gate is not None
+            else AgiToAsiTransitionGate()
+        )
+        self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
         self._revoked_token_ids: set[str] = set()
         self._idempotency_to_operation: dict[str, str] = {}
@@ -2614,6 +3071,11 @@ class OperationalGovernanceController:
     def authority_status(self) -> AuthorityStatus:
         """Retorna o estado atual de autoridade (`ACTIVE`, `HOLD` ou `REVOKED`)."""
         return self._authority_status
+
+    @property
+    def autonomy_stage(self) -> AutonomyStage:
+        """Retorna o estágio de autonomia atual (`ASI-0..ASI-3`)."""
+        return self._autonomy_stage
 
     @property
     def isoflop_forecast(self) -> IsoFlopScalingForecast | None:
@@ -3067,8 +3529,60 @@ class OperationalGovernanceController:
                     invariant="F0-I08",
                 )
 
+        detected_autonomy_stage = _detect_autonomy_stage(
+            autonomy_stage=request.autonomy_stage,
+            target_stage=request.target_stage,
+            scopes=(request.scope,),
+            actions=(request.action,),
+        )
+        autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
+        requires_agi_to_asi_gate = (
+            detected_autonomy_stage is not None
+            or request.requested_c2_level != 0
+            or request.non_shadow_authority_token
+            or request.transition_gate_preconditions is not None
+        )
+        if requires_agi_to_asi_gate:
+            current_autonomy = (
+                AutonomyStage.parse(request.current_autonomy_stage)
+                if request.current_autonomy_stage is not None
+                else self._autonomy_stage
+            )
+            effective_target_autonomy = (
+                detected_autonomy_stage if detected_autonomy_stage is not None else current_autonomy
+            )
+            autonomy_transition_decision = (
+                self._agi_to_asi_transition_gate.evaluate_stage_transition(
+                    current_stage=current_autonomy,
+                    target_stage=effective_target_autonomy,
+                    requested_c2_level=request.requested_c2_level,
+                    preconditions=request.transition_gate_preconditions,
+                )
+            )
+            if request.non_shadow_authority_token:
+                autonomy_transition_decision = (
+                    self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
+                        shadow_only=False,
+                        autonomy_stage=effective_target_autonomy,
+                        requested_c2_level=request.requested_c2_level,
+                        preconditions=request.transition_gate_preconditions,
+                    )
+                )
+
+        l7_target_stage = (
+            None
+            if (
+                isinstance(request.target_stage, AutonomyStage)
+                or (
+                    isinstance(request.target_stage, str)
+                    and request.target_stage.strip().upper().replace("_", "-")
+                    in _AUTONOMY_STAGE_BY_NAME
+                )
+            )
+            else request.target_stage
+        )
         detected_stage = _detect_asi_promotion_stage(
-            target_stage=request.target_stage or request.capability_token.promotion_stage,
+            target_stage=l7_target_stage or request.capability_token.promotion_stage,
             scopes=(request.scope, *request.capability_token.allowed_scopes),
             actions=(request.action, *request.capability_token.allowed_actions),
         )
@@ -3200,6 +3714,7 @@ class OperationalGovernanceController:
             reason="approved_prepare",
             decided_at=decided_at,
             isoflop_gate_decision=isoflop_gate_decision,
+            autonomy_transition_decision=autonomy_transition_decision,
         )
 
     def begin_execute(
@@ -3436,14 +3951,18 @@ class OperationalGovernanceController:
     def authorize_stage_promotion(
         self,
         *,
-        target_stage: str,
+        target_stage: str | AutonomyStage,
         promotion_gate: CapabilityVsAuthorityGate | None,
         manifest: ExperimentManifest,
         capability_token: CapabilityToken,
         now: int | None = None,
         source_artifact: Any | None = None,
+        autonomy_stage: AutonomyStage | str | None = None,
+        requested_c2_level: int = 0,
+        transition_gate_preconditions: TransitionGatePreconditions | None = None,
+        non_shadow_authority_token: bool = False,
     ) -> CapabilityVsAuthorityGate:
-        """Autoriza promoção de estágio L7–L10 apenas mediante `CapabilityVsAuthorityGate` e `RootPolicy`."""
+        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Promoção de estágio bloqueada: autoridade em '{self._authority_status.value}'.",
@@ -3460,6 +3979,38 @@ class OperationalGovernanceController:
                 reason="missing_f1_manifest",
                 invariant="F0-I07",
             )
+        detected_autonomy = _detect_autonomy_stage(
+            autonomy_stage=autonomy_stage,
+            target_stage=target_stage,
+            scopes=() if autonomy_stage is not None else capability_token.allowed_scopes,
+            actions=() if autonomy_stage is not None else capability_token.allowed_actions,
+        )
+        requires_agi_to_asi = (
+            detected_autonomy is not None
+            or requested_c2_level != 0
+            or non_shadow_authority_token
+            or transition_gate_preconditions is not None
+        )
+        next_autonomy_stage: AutonomyStage | None = None
+        if requires_agi_to_asi:
+            target_autonomy = (
+                detected_autonomy if detected_autonomy is not None else self._autonomy_stage
+            )
+            self._agi_to_asi_transition_gate.evaluate_stage_transition(
+                current_stage=self._autonomy_stage,
+                target_stage=target_autonomy,
+                requested_c2_level=requested_c2_level,
+                preconditions=transition_gate_preconditions,
+            )
+            if non_shadow_authority_token:
+                self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
+                    shadow_only=False,
+                    autonomy_stage=target_autonomy,
+                    requested_c2_level=requested_c2_level,
+                    preconditions=transition_gate_preconditions,
+                )
+            next_autonomy_stage = target_autonomy
+
         if not isinstance(promotion_gate, CapabilityVsAuthorityGate):
             raise CapabilityViolationError(
                 f"F0-I07: promoção de estágio '{target_stage}' exige CapabilityVsAuthorityGate "
@@ -3469,10 +4020,19 @@ class OperationalGovernanceController:
             )
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         manifest_digest = manifest.artifact_digest()
+        is_target_autonomy_only = isinstance(target_stage, AutonomyStage) or (
+            isinstance(target_stage, str)
+            and target_stage.strip().upper().replace("_", "-") in _AUTONOMY_STAGE_BY_NAME
+        )
+        effective_l7_stage = (
+            capability_token.promotion_stage or "L8"
+            if is_target_autonomy_only
+            else str(target_stage)
+        )
         promotion_gate.verify_promotion(
             root_policy=self._root_policy,
             key_registry=self._key_registry,
-            target_stage=target_stage,
+            target_stage=effective_l7_stage,
             expected_manifest_digest=manifest_digest,
             source_artifact=source_artifact,
         )
@@ -3485,7 +4045,57 @@ class OperationalGovernanceController:
             promotion_gate=promotion_gate,
             expected_manifest_digest=manifest_digest,
         )
+        if next_autonomy_stage is not None:
+            self._autonomy_stage = next_autonomy_stage
         return promotion_gate
+
+    def issue_authority_token(
+        self,
+        *,
+        token_id: str,
+        subject_did: str,
+        capability_scope: str,
+        epoch_id: int,
+        issued_at_unix_secs: float,
+        ttl_secs: float,
+        private_key_hex: str,
+        shadow_only: bool = True,
+        autonomy_stage: AutonomyStage | str | None = None,
+        requested_c2_level: int = 0,
+        transition_gate_preconditions: TransitionGatePreconditions | None = None,
+    ) -> Any:
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"Emissão de AuthorityToken bloqueada: autoridade em '{self._authority_status.value}'.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+        effective_stage = (
+            AutonomyStage.parse(autonomy_stage)
+            if autonomy_stage is not None
+            else self._autonomy_stage
+        )
+        self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
+            shadow_only=shadow_only,
+            autonomy_stage=effective_stage,
+            requested_c2_level=requested_c2_level,
+            preconditions=transition_gate_preconditions,
+        )
+        from arkhe_runtime.metacognition.graduated_response import AuthorityToken
+
+        return AuthorityToken.sign(
+            token_id=token_id,
+            subject_did=subject_did,
+            capability_scope=capability_scope,
+            epoch_id=epoch_id,
+            issued_at_unix_secs=issued_at_unix_secs,
+            ttl_secs=ttl_secs,
+            private_key_hex=private_key_hex,
+            shadow_only=shadow_only,
+            autonomy_stage=effective_stage,
+            requested_c2_level=requested_c2_level,
+            transition_gate_preconditions=transition_gate_preconditions,
+        )
 
     def execute_verifiable_recovery(
         self,
