@@ -1,8 +1,6 @@
 {
   "ci": {
     "collect": {
-      "startServerCommand": "npm --prefix site run preview -- --host 127.0.0.1 --port 4173 --strictPort",
-      "startServerReadyPattern": "http://127.0.0.1:4173",
       "url": [
         "http://127.0.0.1:4173/arkhe-chain/",
         "http://127.0.0.1:3003/",
