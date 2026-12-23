@@ -92,4 +92,8 @@ export function paginateRows<T>(rows?: T[], requestedPage?: number, pageSize?: n
 export function escapeCsvCell(value: unknown): string;
 export function buildAuditCsv(rows?: AuditEvent[]): string;
 export function buildAuditJson(rows?: AuditEvent[], exportedAt?: string): string;
-export { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+export {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload,
+  type TriggerBlobDownloadOptions,
+} from '@arkhe/offline-web-policy/blob-download';

@@ -405,4 +405,7 @@ export function buildAuditJson(rows = [], exportedAt = new Date().toISOString())
   return JSON.stringify(payload, null, 2);
 }
 
-export { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+export {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload,
+} from '@arkhe/offline-web-policy/blob-download';

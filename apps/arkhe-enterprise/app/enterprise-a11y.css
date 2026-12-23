@@ -268,3 +268,140 @@
 .ent-proof-verdict.ent-alert > p {
   margin-bottom: 0;
 }
+
+/* Card de pré-validação da cadeia PEM antes da assinatura do challenge */
+.ent-pem-summary {
+  margin: 16px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--arkhe-input-border);
+  border-radius: 8px;
+  background: var(--arkhe-surface-low);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ent-pem-summary.invalid {
+  border-left: 3px solid var(--arkhe-error);
+  background: var(--arkhe-error-container);
+  color: var(--arkhe-on-error-container);
+}
+
+.ent-pem-summary.ready {
+  border-left: 3px solid var(--arkhe-primary);
+}
+
+.ent-pem-summary-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ent-pem-summary-header > h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--arkhe-on-surface);
+}
+
+.ent-pem-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--arkhe-input-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ent-pem-badge.invalid {
+  border-color: var(--arkhe-error);
+  color: var(--arkhe-on-error-container);
+}
+
+.ent-pem-badge.ready {
+  border-color: var(--arkhe-primary);
+  color: var(--arkhe-primary);
+}
+
+.ent-pem-metrics {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 16px;
+}
+
+.ent-pem-metrics > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+}
+
+.ent-pem-metrics dt {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.ent-pem-metrics dd {
+  margin: 0;
+  text-align: left;
+  font-size: 13px;
+  color: var(--arkhe-on-surface);
+  overflow-wrap: anywhere;
+}
+
+.ent-pem-order {
+  list-style: decimal;
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ent-pem-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: var(--arkhe-on-surface);
+}
+
+.ent-pem-entry-role {
+  font-weight: 600;
+}
+
+.ent-pem-entry-name {
+  overflow-wrap: anywhere;
+}
+
+.ent-pem-entry-meta {
+  font-size: 12px;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.ent-pem-entry.invalid .ent-pem-entry-meta {
+  color: var(--arkhe-on-error-container);
+  font-weight: 600;
+}
+
+.ent-pem-errors {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--arkhe-on-error-container);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}

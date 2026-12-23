@@ -1,9 +1,18 @@
 import {Injectable} from '@angular/core';
-import {triggerBlobDownload as triggerSharedBlobDownload} from '@arkhe/offline-web-policy/blob-download';
+import {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload as triggerSharedBlobDownload,
+} from '@arkhe/offline-web-policy/blob-download';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {AudioComparativeMetricsView} from '../models/tab-views.types';
 
 export type ReportExportFormat = 'json' | 'csv';
+
+export {DEFAULT_BLOB_REVOKE_DELAY_MS};
+
+export interface BlobDownloadOptions {
+  revokeDelayMs?: number;
+}
 
 export interface ReportExportContext {
   report: PreflightVerificationReport;
@@ -363,5 +372,13 @@ export class ReportExportService {
 
     window.addEventListener('afterprint', cleanup);
     window.print();
+  }
+  downloadBlob(blob: Blob, fileName: string, options?: BlobDownloadOptions): void {
+    triggerSharedBlobDownload(
+      blob,
+      blob.type,
+      fileName,
+      options?.revokeDelayMs !== undefined ? {revokeDelayMs: options.revokeDelayMs} : undefined,
+    );
   }
 }

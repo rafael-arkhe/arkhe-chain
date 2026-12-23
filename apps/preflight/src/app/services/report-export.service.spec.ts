@@ -110,11 +110,22 @@ describe('ReportExportService', () => {
       expect(document.body.querySelectorAll('a').length).toBe(initialAnchors);
       expect(revokeUrlSpy).not.toHaveBeenCalled();
 
-      vi.advanceTimersByTime(1000);
+      vi.advanceTimersByTime(999);
+      expect(revokeUrlSpy).not.toHaveBeenCalled();
 
+      vi.advanceTimersByTime(1);
       expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
       expect(revokeUrlSpy).toHaveBeenNthCalledWith(1, 'blob:mock-report-1');
       expect(revokeUrlSpy).toHaveBeenNthCalledWith(2, 'blob:mock-report-2');
+
+      service.downloadBlob(new Blob(['ok'], {type: 'text/plain'}), 'custom.txt', {revokeDelayMs: 250});
+      expect(document.body.querySelectorAll('a').length).toBe(initialAnchors);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(249);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(1);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(3);
+      expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-report-3');
     } finally {
       vi.useRealTimers();
     }

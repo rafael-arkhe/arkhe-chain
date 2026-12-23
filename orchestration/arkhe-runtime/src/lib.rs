@@ -44,7 +44,6 @@ pub mod federation_config;
 pub mod federation_pool;
 pub mod federation_wal;
 pub mod fleet_quarantine;
-pub mod governed_charge;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]

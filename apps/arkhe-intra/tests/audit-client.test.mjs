@@ -6,6 +6,7 @@ import {
   AUDIT_DATE_PRESETS,
   AUDIT_MAX_PEM_BYTES,
   DEFAULT_AUDIT_QUERY_STATE,
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
   buildAuditCsv,
   buildAuditJson,
   buildAuditQueryParams,
@@ -180,13 +181,15 @@ test('triggerBlobDownload revokes object URL asynchronously after timer and leav
   const scheduledTimers = [];
   let clicks = 0;
 
+  class MockBlob {
+    constructor(parts, opts) {
+      this.parts = parts;
+      this.opts = opts;
+    }
+  }
+
   const mockEnv = {
-    Blob: class MockBlob {
-      constructor(parts, opts) {
-        this.parts = parts;
-        this.opts = opts;
-      }
-    },
+    Blob: MockBlob,
     URL: {
       createObjectURL(blob) {
         created.push(blob);
@@ -230,7 +233,10 @@ test('triggerBlobDownload revokes object URL asynchronously after timer and leav
   };
 
   assert.equal(triggerBlobDownload('a,b', 'text/csv', 'first.csv', mockEnv), true);
-  assert.equal(triggerBlobDownload('c,d', 'text/csv', 'second.csv', mockEnv), true);
+  assert.equal(
+    triggerBlobDownload('c,d', 'text/csv', 'second.csv', { env: mockEnv, revokeDelayMs: 250 }),
+    true,
+  );
   assert.equal(triggerBlobDownload('ssr', 'text/csv', 'ssr.csv', {}), false);
 
   assert.equal(clicks, 2);
@@ -238,12 +244,31 @@ test('triggerBlobDownload revokes object URL asynchronously after timer and leav
   assert.equal(attachedAnchors.size, 0, 'repeated downloads must not leak orphan <a> elements');
   assert.deepEqual(revoked, [], 'URL.revokeObjectURL must not run synchronously before the download timer');
   assert.equal(scheduledTimers.length, 2);
-  assert.ok(scheduledTimers.every((entry) => entry.delayMs > 0));
+  assert.equal(scheduledTimers[0].delayMs, DEFAULT_BLOB_REVOKE_DELAY_MS);
+  assert.equal(scheduledTimers[1].delayMs, 250);
 
   for (const entry of scheduledTimers) {
     entry.callback();
   }
   assert.deepEqual(revoked, ['blob:mock-1', 'blob:mock-2']);
+});
+
+test('arkhe-intra consumers delegate blob downloads to triggerBlobDownload without inline URL.revokeObjectURL', () => {
+  const consumers = [
+    new URL('../components/pix-verifier.tsx', import.meta.url),
+    new URL('../components/solana-swap-verifier.tsx', import.meta.url),
+    new URL('../app/faturamento/page.tsx', import.meta.url),
+    new URL('../components/e02-verifier.tsx', import.meta.url),
+  ];
+  for (const fileUrl of consumers) {
+    const src = readFileSync(fileUrl, 'utf8');
+    assert.match(src, /triggerBlobDownload\(/, `${fileUrl.pathname} deve usar triggerBlobDownload`);
+    assert.doesNotMatch(
+      src,
+      /URL\.revokeObjectURL\(/,
+      `${fileUrl.pathname} não deve conter URL.revokeObjectURL síncrono inline`,
+    );
+  }
 });
 
 test('parseAuditQueryParams and buildAuditQueryParams round-trip all supported query filters faithfully', () => {

@@ -840,14 +840,49 @@ async fn pg_portable_wer_store_incremental_append_is_o1_and_uses_indexes() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connections() {
+    use arkhe_runtime::portable_wer::{validate_service_url, MAX_HTTP_RESPONSE_BYTES};
     use arkhe_wormgraph::anchor::SignedCheckpoint;
-    use axum::{body::Bytes, http::StatusCode, routing::post, Json, Router};
+    use axum::{
+        body::Bytes,
+        http::{header, HeaderMap, StatusCode},
+        routing::{any, post},
+        Json, Router,
+    };
     use ed25519_dalek::{Signer, VerifyingKey};
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
     use std::time::Duration;
+
+    // Fail-closed URL validation: reject SSRF / prefix-spoofing / link-local / metadata / userinfo.
+    for forbidden_url in [
+        "http://localhost.evil.com/kms",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/kms",
+        "https://[::ffff:169.254.169.254]/kms",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@kms.example/sign",
+        "http://kms.example/sign",
+    ] {
+        assert!(
+            validate_service_url(forbidden_url).is_err(),
+            "validate_service_url must reject {forbidden_url}"
+        );
+        assert!(
+            HttpKmsBackend::new(forbidden_url, None).is_err(),
+            "HttpKmsBackend::new must reject {forbidden_url}"
+        );
+        assert!(
+            Rfc3161TsaProvider::new("rfc-tsa@1", forbidden_url, None).is_err(),
+            "Rfc3161TsaProvider::new must reject {forbidden_url}"
+        );
+        assert!(
+            HttpTimestampProvider::new(forbidden_url, None).is_err(),
+            "HttpTimestampProvider::new must reject {forbidden_url}"
+        );
+    }
 
     let kms_key = SigningKey::from_bytes(&[0x61u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
@@ -864,8 +899,14 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
     .unwrap();
 
     let kms_key_arc = Arc::new(kms_key);
+    let kms_key_for_oversized = Arc::clone(&kms_key_arc);
     let tsa_leaf_for_rfc = tsa_leaf_der.clone();
     let tsa_leaf_for_http = tsa_leaf_der;
+
+    let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_leaked_auth = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_target_hits);
+    let leaked_clone = Arc::clone(&redirect_leaked_auth);
 
     let app = Router::new()
         .route(
@@ -931,6 +972,52 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
                     )
                 }
             }),
+        )
+        .route(
+            "/redirect-302",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            any(move |headers: HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (StatusCode::OK, "leaked")
+                }
+            }),
+        )
+        .route(
+            "/oversized/kms",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sk = kms_key_for_oversized.clone();
+                async move {
+                    let payload = hex::decode(body["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    let pad = "a".repeat(MAX_HTTP_RESPONSE_BYTES + 1024);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "signature_hex": hex::encode(sig.to_bytes()),
+                            "padding": pad
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized/raw",
+            post(|| async { (StatusCode::OK, vec![b'x'; MAX_HTTP_RESPONSE_BYTES + 1024]) }),
         );
 
     let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1016,6 +1103,92 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
         accepted_connections.load(Ordering::SeqCst),
         3,
         "HttpTimestampProvider must reuse 1 keep-alive TCP connection across 3 sequential requests"
+    );
+
+    // 4. HTTP 302 redirect must fail closed without following or leaking Authorization Bearer token.
+    const TEST_BEARER_ENV: &str = "ARKHE_TEST_PORTABLE_WER_REDIRECT_TOKEN";
+    std::env::set_var(TEST_BEARER_ENV, "super-secret-bearer-token");
+    let kms_redirect = HttpKmsBackend::new(
+        format!("http://{addr}/redirect-302"),
+        Some(TEST_BEARER_ENV.to_string()),
+    )
+    .unwrap()
+    .with_timeout(Duration::from_secs(5));
+    let kms_redir_signer = KmsHsmSigner::new("kms-redir", kms_pk, Arc::new(kms_redirect)).unwrap();
+    let kms_redir_err = kms_redir_signer.sign(&[0xAAu8; 32]).await.unwrap_err();
+    assert!(
+        kms_redir_err.contains("302") || kms_redir_err.to_lowercase().contains("redirect"),
+        "expected KMS redirect rejection, got: {kms_redir_err}"
+    );
+
+    let rfc_redirect = Rfc3161TsaProvider::new(
+        "rfc-redir@1",
+        format!("http://{addr}/redirect-302"),
+        Some(TEST_BEARER_ENV.to_string()),
+    )
+    .unwrap()
+    .with_timeout(Duration::from_secs(5));
+    let rfc_redir_err = rfc_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        rfc_redir_err.contains("302") || rfc_redir_err.to_lowercase().contains("redirect"),
+        "expected RFC 3161 TSA redirect rejection, got: {rfc_redir_err}"
+    );
+
+    let http_redirect = HttpTimestampProvider::new(
+        format!("http://{addr}/redirect-302"),
+        Some(TEST_BEARER_ENV.to_string()),
+    )
+    .unwrap();
+    let http_redir_err = http_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        http_redir_err.contains("302") || http_redir_err.to_lowercase().contains("redirect"),
+        "expected HTTP TSA redirect rejection, got: {http_redir_err}"
+    );
+    std::env::remove_var(TEST_BEARER_ENV);
+
+    assert_eq!(
+        redirect_target_hits.load(Ordering::SeqCst),
+        0,
+        "HTTP 302 redirect target must never be requested (Policy::none)"
+    );
+    assert!(
+        !redirect_leaked_auth.load(Ordering::SeqCst),
+        "Authorization header must never be sent to redirect target"
+    );
+
+    // 5. Response body > 2 MiB must fail closed on all three providers.
+    let kms_oversized = HttpKmsBackend::new(format!("http://{addr}/oversized/kms"), None)
+        .unwrap()
+        .with_timeout(Duration::from_secs(5));
+    let kms_over_signer = KmsHsmSigner::new("kms-over", kms_pk, Arc::new(kms_oversized)).unwrap();
+    let kms_over_err = kms_over_signer.sign(&[0xBBu8; 32]).await.unwrap_err();
+    assert!(
+        kms_over_err.to_lowercase().contains("exceed")
+            || kms_over_err.to_lowercase().contains("limit")
+            || kms_over_err.to_lowercase().contains("large"),
+        "expected KMS oversized body rejection, got: {kms_over_err}"
+    );
+
+    let rfc_oversized =
+        Rfc3161TsaProvider::new("rfc-over@1", format!("http://{addr}/oversized/raw"), None)
+            .unwrap()
+            .with_timeout(Duration::from_secs(5));
+    let rfc_over_err = rfc_oversized.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        rfc_over_err.to_lowercase().contains("exceed")
+            || rfc_over_err.to_lowercase().contains("limit")
+            || rfc_over_err.to_lowercase().contains("large"),
+        "expected RFC 3161 TSA oversized body rejection, got: {rfc_over_err}"
+    );
+
+    let http_oversized =
+        HttpTimestampProvider::new(format!("http://{addr}/oversized/raw"), None).unwrap();
+    let http_over_err = http_oversized.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        http_over_err.to_lowercase().contains("exceed")
+            || http_over_err.to_lowercase().contains("limit")
+            || http_over_err.to_lowercase().contains("large"),
+        "expected HTTP TSA oversized body rejection, got: {http_over_err}"
     );
 
     proxy_server.abort();
