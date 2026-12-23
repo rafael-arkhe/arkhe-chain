@@ -4,6 +4,57 @@
 //! `Candidate Act -> SINGLE_USE -> V1/H5 -> Ring 6 -> G0`,
 //! desacoplando o sink de PSP (`Stripe` e `Pix Automático / MED 2.0`)
 //! antes da conexão de webhooks reais.
+//!
+//! ## Contrato Canônico do Recibo `"arkhe-charge-receipt-v1-h5/v1"` (Passo 5)
+//!
+//! Todo recibo selado [`ChargeReceiptV1H5`] serializado em JSON segue estritamente
+//! `#[serde(deny_unknown_fields)]` com os 16 campos obrigatórios:
+//! - `schema`: `"arkhe-charge-receipt-v1-h5/v1"`
+//! - `receipt_id`: 64 hex minúsculos, idêntico a `receipt_digest_sha256`
+//! - `candidate_act_digest`: 64 hex minúsculos
+//! - `single_use_nonce_hex`: 32 hex minúsculos (128 bits)
+//! - `tenant_id`: identificador válido (`1..=64` caracteres `[a-z0-9-]`)
+//! - `psp_rail`: `"stripe"` ou `"pix_automatico_med2"`
+//! - `amount_minor`: inteiro estritamente positivo (`> 0`, nunca ponto flutuante)
+//! - `currency`: código ISO-4217 com 3 letras ASCII maiúsculas (`"BRL"` obrigatório em Pix Automático)
+//! - `settlement`: objeto [`PspSettlementProof`] coerente com `psp_rail`, `amount_minor` e `currency`
+//!   (`pix_end_to_end_id` no formato BCB de 32 caracteres iniciando em `'E'` e `med2_dispute_id`
+//!   não vazio quando `psp_rail == "pix_automatico_med2"`; campos opcionais ausentes são omitidos)
+//! - `fs_state`: `"consumed"` (recibos admitidos nunca permanecem em `"in_flight"`)
+//! - `v1_log_digest`: `SHA-256("ARKHE:CHARGE:V1_LOG:v1\0" || canonical_json({candidate_act_digest, issued_at_unix, settlement, single_use_nonce_hex}))`
+//! - `h5_anchor_digest`: `SHA-256("ARKHE:CHARGE:H5_ANCHOR:v1\0" || canonical_json({fs_state:"consumed", policy_epoch, reconciliation_route, safety_plane_epoch, single_use_nonce_hex, v1_log_digest}))`
+//! - `ring6`: objeto [`Ring6Attestation`] com `verdict == "admitted"`, `escalation_path == RING6_CANONICAL_ESCALATION_PATH`,
+//!   `reconciliation_route == V1_H5_RECONCILIATION_ROUTE`, `policy_epoch >= 1` e `safety_plane_epoch >= 1`
+//! - `g0_decision`: `{"decision":"allow","receipt_digest_sha256":"<receipt_digest_sha256>"}`
+//! - `issued_at_unix`: inteiro `>= 0`
+//! - `receipt_digest_sha256`: `SHA-256("ARKHE:CHARGE:RECEIPT_V1_H5:v1\0" || canonical_json({amount_minor, candidate_act_digest, currency, fs_state, h5_anchor_digest, issued_at_unix, psp_rail, ring6, schema, settlement, single_use_nonce_hex, tenant_id, v1_log_digest}))`
+//!
+//! Onde `canonical_json(...)` é UTF-8 compacto (`","` e `":"`, sem espaços) com chaves
+//! ordenadas lexicograficamente em todos os níveis (equivalente a `serde_json::Value`).
+//!
+//! ## Contrato de Saída do Verificador Externo Independente
+//!
+//! O verificador independente (`scripts/verify_charge_receipt_v1_h5.py`, biblioteca padrão Python,
+//! sem importar `arkhe-platform`) aceita um caminho de arquivo JSON ou `-` (stdin) e emite
+//! em `stdout` exatamente um objeto JSON no esquema `"arkhe-charge-receipt-v1-h5-verifier-result/v1"`:
+//!
+//! ```json
+//! {
+//!   "schema": "arkhe-charge-receipt-v1-h5-verifier-result/v1",
+//!   "receipt_schema": "arkhe-charge-receipt-v1-h5/v1",
+//!   "ok": true,
+//!   "verdict": "VALID",
+//!   "receipt_id": "<64-hex>",
+//!   "receipt_digest_sha256": "<64-hex>",
+//!   "v1_log_digest": "<64-hex>",
+//!   "h5_anchor_digest": "<64-hex>",
+//!   "errors": []
+//! }
+//! ```
+//!
+//! - **Aprovação:** código de saída `0`, `ok: true`, `verdict: "VALID"` e `errors: []`.
+//! - **Rejeição (*fail-closed*):** código de saída `1`, `ok: false`, `verdict: "FAIL_CLOSED"`
+//!   e lista `errors` não vazia com diagnósticos prefixados por `"FAIL_CLOSED: ..."`.
 
 use crate::{is_hex64, valid_id};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};

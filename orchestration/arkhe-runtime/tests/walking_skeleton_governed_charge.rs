@@ -1,5 +1,6 @@
 //! Testes consumidores E2E e casos negativos do Walking Skeleton "Cobrar R$ 1,00"
 //! (invariante `M-S22`) sobre `arkhe_runtime::governed_charge` e `arkhe_runtime::effect_ledger`.
+#![allow(deprecated)]
 
 use arkhe_runtime::effect_ledger::EffectLedgerState;
 use arkhe_runtime::governed_charge::{

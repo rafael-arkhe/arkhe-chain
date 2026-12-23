@@ -1,3 +1,8 @@
+#![deprecated(
+    since = "0.1.0",
+    note = "Motor paralelo legado com esquema incompatível \"arkhe.charge-receipt.v1-h5\"; utilize arkhe_platform::charge_skeleton (\"arkhe-charge-receipt-v1-h5/v1\") até a remoção completa."
+)]
+
 //! Contratos e pipeline de cobrança governada (Walking Skeleton "Cobrar R$ 1,00",
 //! invariante `M-S22`) integrados ao [`crate::effect_ledger`] (`arkhe.effect-ledger.v1`).
 //!
