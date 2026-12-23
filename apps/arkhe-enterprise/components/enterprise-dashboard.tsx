@@ -20,13 +20,22 @@ import { api } from '@intra/lib/client';
 import type { Dashboard, Document, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
 import {
+  describeEvidenceVerdict,
   formatProfileStatusNote,
+  type EvidenceVerdictPresentation,
+  type EvidenceVerdictTone,
   type RepresentationBasisLike,
 } from '@/lib/onboarding-draft';
 import { useEnterprise, useVocabulary } from './enterprise-context';
 import { PersonaFocus } from './enterprise-persona-focus';
 
-export { formatProfileStatusNote, type RepresentationBasisLike };
+export {
+  describeEvidenceVerdict,
+  formatProfileStatusNote,
+  type EvidenceVerdictPresentation,
+  type EvidenceVerdictTone,
+  type RepresentationBasisLike,
+};
 
 function EvidenceDialog({
   document,
