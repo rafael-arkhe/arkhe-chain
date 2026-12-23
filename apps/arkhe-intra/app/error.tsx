@@ -1,5 +1,24 @@
 'use client';
-import { WifiOff } from 'lucide-react';
-export default function ErrorPage({ reset }: { error: Error & { digest?: string }; reset: () => void }) {
-  return <section className="panel status-page"><WifiOff size={44} aria-hidden="true" /><p className="eyebrow">CONEXÃO INTERROMPIDA</p><h1>Não foi possível abrir esta página</h1><p>Confira a conexão com o servidor local e tente novamente. Os registros já salvos permanecem no banco.</p><button className="button" onClick={reset}>Tentar novamente</button></section>;
+import { ArkheErrorView } from '@arkhe/ui';
+import { INTRA_RECOVERY_SHORTCUTS } from '@/lib/client';
+
+export default function ErrorPage({
+  reset,
+}: {
+  error: Error & { digest?: string };
+  reset: () => void;
+}) {
+  return (
+    <ArkheErrorView
+      eyebrow="FALHA TEMPORÁRIA · ARKHE-INTRA"
+      title="Não foi possível carregar esta página"
+      description="Ocorreu uma falha inesperada ao exibir este conteúdo. Tente novamente agora ou acesse outro fluxo abaixo; os registros e documentos já salvos permanecem íntegros."
+      retryLabel="Tentar novamente"
+      onRetry={reset}
+      homeHref="/"
+      homeLabel="Voltar para o início"
+      shortcutsTitle="ACESSOS RÁPIDOS"
+      shortcuts={INTRA_RECOVERY_SHORTCUTS}
+    />
+  );
 }

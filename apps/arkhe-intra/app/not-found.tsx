@@ -1,3 +1,16 @@
-import Link from 'next/link';
-import { FileSearch } from 'lucide-react';
-export default function NotFound() { return <section className="panel status-page"><FileSearch size={46} aria-hidden="true" /><p className="eyebrow">PÁGINA NÃO ENCONTRADA</p><h1>Este endereço não está disponível</h1><p>Acesse a biblioteca para localizar o documento ou serviço desejado.</p><Link className="button" href="/documentos">Abrir biblioteca</Link></section>; }
+import { ArkheNotFoundView } from '@arkhe/ui';
+import { INTRA_RECOVERY_SHORTCUTS } from '@/lib/client';
+
+export default function NotFound() {
+  return (
+    <ArkheNotFoundView
+      eyebrow="PÁGINA NÃO ENCONTRADA · ARKHE-INTRA"
+      title="Este endereço não está disponível"
+      description="A rota solicitada não corresponde a um recurso ativo neste ambiente. Use os atalhos abaixo para retomar seu fluxo; os documentos e registros salvos permanecem íntegros."
+      homeHref="/"
+      homeLabel="Voltar para o início"
+      shortcutsTitle="ACESSOS RÁPIDOS"
+      shortcuts={INTRA_RECOVERY_SHORTCUTS}
+    />
+  );
+}
