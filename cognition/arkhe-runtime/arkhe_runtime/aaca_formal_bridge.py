@@ -12,6 +12,9 @@ Regras fail-closed inegociáveis:
 - Nenhuma promoção de modelo robusto é aprovada se `vanilla_gap` for omitido ou se o
   certificado formal Lean 4 (`VjpPreservationSpec`, `AttentionAbstractEnvelope`,
   `RlPolicySafetyBound`) falhar na validação ou apresentar digest divergente.
+- Contratos anti-vacuidade (Seam S2 + paridade Lean): `value_max_abs >= max(|value_lower|,
+  |value_upper|)`, `horizon_steps >= 1`, `discounted_safety_bound >= 0.0`,
+  `len(assumptions) > 0` (entradas não vazias) e `artifact_hash != "0" * 64`.
 - `epistemic_state` é derivado exclusivamente do artefato validado (Seam S4 / AACA-I9).
 """
 
@@ -34,6 +37,10 @@ AACA_LEAN_MODULE_CANONICAL: str = "AacaFormalVerification"
 AACA_FIXED_POINT_SCALE: int = 1_000_000
 AACA_MAX_SAFE_FIXED_U64: int = 1_000_000_000_000
 AACA_VANILLA_GAP_TOLERANCE: float = 1e-6
+AACA_ZERO_ARTIFACT_HASH: str = "0" * 64
+AACA_MIN_RL_HORIZON_STEPS: int = 1
+AACA_MIN_RL_DISCOUNTED_SAFETY_BOUND: float = 0.0
+AACA_MIN_FORMAL_ASSUMPTIONS: int = 1
 
 # Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AacaFormalVerification.lean`.
 AACA_LEAN_VERDICT_CODES: dict[int, str] = {
@@ -109,7 +116,10 @@ class VjpCertSpec:
 
 @dataclass(frozen=True)
 class AttentionEnvelopeCertSpec:
-    """Certificado correspondente a `AttentionAbstractEnvelope` em Lean 4."""
+    """Certificado correspondente a `AttentionAbstractEnvelope` em Lean 4.
+
+    Contrato anti-vacuidade: `value_max_abs >= max(abs(value_lower), abs(value_upper))`.
+    """
 
     value_lower: float
     value_upper: float
@@ -123,7 +133,10 @@ class AttentionEnvelopeCertSpec:
 
 @dataclass(frozen=True)
 class RlPolicySafetyCertSpec:
-    """Certificado correspondente a `RlPolicySafetyBound` em Lean 4."""
+    """Certificado correspondente a `RlPolicySafetyBound` em Lean 4.
+
+    Contrato anti-vacuidade: `horizon_steps >= 1` e `discounted_safety_bound >= 0.0`.
+    """
 
     kernel_sum: float
     safety_floor: float
@@ -135,7 +148,11 @@ class RlPolicySafetyCertSpec:
 
 @dataclass(frozen=True)
 class AacaFormalCertificate:
-    """Artefato formal completo do Plano C (Seam S2: `property_id`, `assumptions`, `artifact_hash`)."""
+    """Artefato formal completo do Plano C (Seam S2: `property_id`, `assumptions`, `artifact_hash`).
+
+    Contrato fail-closed (Seam S2): `len(assumptions) >= 1` (todas não vazias) e
+    `artifact_hash` hexadecimal de 64 caracteres diferente de `AACA_ZERO_ARTIFACT_HASH`.
+    """
 
     property_id: str
     artifact_hash: str
