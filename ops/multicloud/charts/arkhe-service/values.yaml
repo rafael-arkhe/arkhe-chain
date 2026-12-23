@@ -18,6 +18,17 @@ readinessPath: /readyz
 serviceAccount:
   annotations: {}
 podLabels: {}
+topologySpread:
+  zone:
+    enabled: true
+    maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+  hostname:
+    enabled: true
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
 resources:
   requests: { cpu: 100m, memory: 128Mi }
   limits: { cpu: "1", memory: 512Mi }
@@ -168,6 +179,10 @@ cnpg:
       archive_timeout: "60s"
   storage:
     size: 50Gi
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+    podAntiAffinityType: preferred
   backup:
     provider: s3
     destinationPath: ""

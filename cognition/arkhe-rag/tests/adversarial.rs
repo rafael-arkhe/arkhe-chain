@@ -310,6 +310,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 2) Chunk legítimo com papel exigido presente em principal_roles
         RetrievedChunkCandidate {
@@ -319,6 +320,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Internal),
             allowed_roles: BTreeSet::from(["analyst".to_string()]),
+            expires_at_ms: None,
         },
         // 3) Cross-tenant: tenant distinto deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -328,6 +330,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-beta".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 4) Sem tenant_id (None) deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -337,6 +340,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: None,
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 5) Com tenant_id vazio/espaços deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -346,6 +350,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("   ".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 6) Clearance acima do nível do contexto (Confidential > Internal) deve ser descartado
         RetrievedChunkCandidate {
@@ -355,6 +360,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Confidential),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 7) Sem clearance_level (None) deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -364,6 +370,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: None,
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 8) Papel restrito incompatível com principal_roles deve ser descartado
         RetrievedChunkCandidate {
@@ -373,6 +380,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Internal),
             allowed_roles: BTreeSet::from(["legal-admin".to_string()]),
+            expires_at_ms: None,
         },
         // 9) Score não finito deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -382,6 +390,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
     ];
 
@@ -432,6 +441,8 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
         tenant_id: "   ".into(),
         principal_roles: BTreeSet::from(["analyst".to_string()]),
         clearance_level: ClearanceLevel::Public,
+        now_ms: None,
+        tombstones: BTreeSet::new(),
     };
     assert_eq!(
         filter_authorized_chunks(&empty_tenant_ctx, &candidates).unwrap_err(),
@@ -447,6 +458,8 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
         tenant_id: "tenant-alpha".into(),
         principal_roles: BTreeSet::from([" ".to_string()]),
         clearance_level: ClearanceLevel::Public,
+        now_ms: None,
+        tombstones: BTreeSet::new(),
     };
     assert_eq!(
         filter_authorized_chunks(&invalid_role_ctx, &candidates).unwrap_err(),
@@ -458,4 +471,177 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
         rag_security_rejections_total() >= rejections_before + 9,
         "esperado incremento do contador arkhe_rag_security_rejections_total"
     );
+}
+
+#[test]
+fn egress_dlp_and_tombstone_filter_block_pii_and_expired_chunks() {
+    use arkhe_rag::retrieval::{
+        filter_authorized_chunks, rag_security_rejections_total, ChunkRejectionReason,
+        ClearanceLevel, RetrievalSecurityContext, RetrievedChunkCandidate,
+    };
+    use std::collections::BTreeSet;
+
+    const NOW_MS: u64 = 1_700_000_000_000;
+    let rejections_before = rag_security_rejections_total();
+
+    let tombstones = BTreeSet::from(["chunk-tombstoned".to_string()]);
+    let ctx = RetrievalSecurityContext::new("tenant-alpha", ["analyst"], ClearanceLevel::Internal)
+        .expect("contexto válido deve ser aceito")
+        .with_now_ms(NOW_MS)
+        .with_tombstones(tombstones);
+
+    let candidates = vec![
+        RetrievedChunkCandidate {
+            chunk_id: "chunk-live-ttl".into(),
+            score: 0.95,
+            text: "Documento válido com TTL futuro.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Internal),
+            allowed_roles: BTreeSet::from(["analyst".to_string()]),
+            expires_at_ms: Some(NOW_MS + 60_000),
+        },
+        RetrievedChunkCandidate {
+            chunk_id: "chunk-no-ttl".into(),
+            score: 0.92,
+            text: "Documento permanente sem expiração.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
+        },
+        RetrievedChunkCandidate {
+            chunk_id: "chunk-expired-past".into(),
+            score: 0.99,
+            text: "Documento expirado antes de now_ms.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+            expires_at_ms: Some(NOW_MS - 1),
+        },
+        RetrievedChunkCandidate {
+            chunk_id: "chunk-expired-boundary".into(),
+            score: 0.98,
+            text: "Documento expirado exatamente em now_ms.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+            expires_at_ms: Some(NOW_MS),
+        },
+        RetrievedChunkCandidate {
+            chunk_id: "chunk-tombstoned".into(),
+            score: 0.97,
+            text: "Documento revogado por tombstone LGPD.".into(),
+            tenant_id: Some("tenant-alpha".into()),
+            clearance_level: Some(ClearanceLevel::Public),
+            allowed_roles: BTreeSet::new(),
+            expires_at_ms: Some(NOW_MS + 60_000),
+        },
+    ];
+
+    let report = filter_authorized_chunks(&ctx, &candidates)
+        .expect("filtragem com TTL e tombstones deve retornar relatório");
+    let authorized_ids: Vec<&str> = report.authorized.iter().map(|c| c.chunk_id()).collect();
+    assert_eq!(authorized_ids, vec!["chunk-live-ttl", "chunk-no-ttl"]);
+
+    let rejected_reasons: Vec<(&str, ChunkRejectionReason)> = report
+        .rejections
+        .iter()
+        .map(|r| (r.chunk_id.as_str(), r.reason.clone()))
+        .collect();
+    assert_eq!(
+        rejected_reasons,
+        vec![
+            ("chunk-expired-past", ChunkRejectionReason::ExpiredTtl),
+            ("chunk-expired-boundary", ChunkRejectionReason::ExpiredTtl),
+            ("chunk-tombstoned", ChunkRejectionReason::Tombstoned),
+        ]
+    );
+
+    // Fail-closed: chunk com expires_at_ms definido é rejeitado se now_ms estiver ausente no contexto.
+    let ctx_without_clock =
+        RetrievalSecurityContext::new("tenant-alpha", ["analyst"], ClearanceLevel::Internal)
+            .expect("contexto sem relógio é estruturalmente válido");
+    let clockless_report = filter_authorized_chunks(&ctx_without_clock, &candidates[..2])
+        .expect("filtragem sem relógio deve falhar fechado para chunks com TTL");
+    assert_eq!(
+        clockless_report
+            .authorized
+            .iter()
+            .map(|c| c.chunk_id())
+            .collect::<Vec<_>>(),
+        vec!["chunk-no-ttl"]
+    );
+    assert_eq!(
+        clockless_report
+            .rejections
+            .iter()
+            .map(|r| (r.chunk_id.as_str(), r.reason.clone()))
+            .collect::<Vec<_>>(),
+        vec![("chunk-live-ttl", ChunkRejectionReason::ExpiredTtl)]
+    );
+
+    assert!(
+        rag_security_rejections_total() >= rejections_before + 4,
+        "esperado incremento do contador arkhe_rag_security_rejections_total para TTL e tombstones"
+    );
+
+    // EgressDlpPolicy bloqueia CPF, CNPJ e e-mail em scan_bytes, authorized_retrieval e bind_citations.
+    let policy = EgressDlpPolicy::default();
+    let pii_cases = [
+        ("Titular CPF 123.456.789-00 cadastrado.", "CPF"),
+        ("CPF sem mascara 52998224725 ativo.", "CPF"),
+        ("Empresa CNPJ 11.222.333/0001-81 regular.", "CNPJ"),
+        ("CNPJ sem mascara 11222333000181 ativo.", "CNPJ"),
+        (
+            "Contato financeiro: auditoria.lgpd@arkhe-example.org.",
+            "EMAIL",
+        ),
+    ];
+
+    for (payload, expected_pattern) in pii_cases {
+        assert_eq!(
+            policy.scan_bytes(payload.as_bytes()),
+            Err(DlpViolationReason::PiiDetected {
+                pattern: expected_pattern,
+            }),
+            "payload com PII ({expected_pattern}) deve ser bloqueado em scan_bytes"
+        );
+
+        let contaminated = vec![chunk("local", "alice", payload)];
+        assert_eq!(
+            authorized_retrieval("local", "alice", &contaminated).err(),
+            Some("chunk blocked by DLP/canary policy"),
+            "chunk com PII ({expected_pattern}) deve falhar fechado em authorized_retrieval"
+        );
+
+        let clean = vec![chunk(
+            "local",
+            "alice",
+            "Resumo público sem dados pessoais.",
+        )];
+        let allowed = authorized_retrieval("local", "alice", &clean).unwrap();
+        let citation = Citation {
+            source_ref: clean[0].source_ref,
+            chunk_digest: clean[0].expected_digest,
+        };
+        assert_eq!(
+            bind_citations(b"query", payload.as_bytes(), vec![citation], &allowed).unwrap_err(),
+            "answer blocked by DLP/canary policy",
+            "resposta com PII ({expected_pattern}) deve falhar fechado em bind_citations"
+        );
+    }
+
+    // Redação determinística de PII limpa o texto e libera a saída no scan_bytes.
+    let mixed_text = "Solicitante CPF 123.456.789-00, CNPJ 11.222.333/0001-81 e contato maria.silva@exemplo.com.br.";
+    let redacted = policy.redact_pii(mixed_text);
+    assert_eq!(
+        redacted,
+        "Solicitante CPF [REDACTED_CPF], CNPJ [REDACTED_CNPJ] e contato [REDACTED_EMAIL]."
+    );
+    assert!(policy.scan_bytes(redacted.as_bytes()).is_ok());
+
+    // Textos técnicos sem PII (como Recall@k e timestamps) não geram falso positivo.
+    assert!(policy
+        .scan_bytes(b"Avaliacao Recall@k=0.95 no instante 1700000000000 sem dados pessoais.")
+        .is_ok());
 }
