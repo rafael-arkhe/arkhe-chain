@@ -385,6 +385,38 @@ pub fn record_acal_lesion(module: &'static str, applied: bool) {
 /// Em `Nominal`, valores em `(threshold * hysteresis_ratio, threshold]` entram em `DriftWarning`.
 pub const DEFAULT_OOD_HYSTERESIS_RATIO: f64 = 0.85;
 
+/// Limiar padrão de distância distribucional OOD acima do qual [`AcalMonitorService::observe_proposal`]
+/// rebaixa automaticamente o regime para [`RegimeShiftState::HoldOod`] e `tau_status = "HOLD"`.
+pub const DEFAULT_OOD_THRESHOLD: f64 = 0.50;
+
+/// Calcula a distância distribucional OOD de uma proposta cognitiva em modo fail-closed.
+///
+/// Retorna `f64::NAN` se qualquer entrada (`prediction_error`, `saturation`, `calibration_error`
+/// ou `metacognitive_noise`) for não finita ou negativa, forçando transição imediata para
+/// [`RegimeShiftState::HoldOod`] em [`AcalMonitorService::evaluate_ood_regime`].
+#[must_use]
+pub fn compute_proposal_ood_distance(
+    proposal: &CognitiveProposal,
+    calibration_error: f64,
+    metacognitive_noise: f64,
+) -> f64 {
+    if !proposal.prediction_error.is_finite()
+        || proposal.prediction_error < 0.0
+        || !proposal.saturation.is_finite()
+        || proposal.saturation < 0.0
+        || !calibration_error.is_finite()
+        || calibration_error < 0.0
+        || !metacognitive_noise.is_finite()
+        || metacognitive_noise < 0.0
+    {
+        return f64::NAN;
+    }
+    proposal
+        .prediction_error
+        .max(calibration_error)
+        .max(metacognitive_noise)
+}
+
 /// Estado estruturado do regime distribucional monitorado pelo `AcalMonitorService`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RegimeShiftState {
@@ -1409,6 +1441,7 @@ pub(crate) struct AcalMonitorState {
     pub(crate) last_route_observation: Option<AcalRouteObservation>,
     pub(crate) regime_shift: Option<RegimeShiftTelemetry>,
     pub(crate) ood_hysteresis_ratio: f64,
+    pub(crate) ood_threshold: f64,
     pub(crate) trusted_signers: HashMap<String, Vec<u8>>,
     pub(crate) last_nonce_by_signer: HashMap<String, u64>,
     #[cfg(not(feature = "cognition-full"))]
@@ -1436,6 +1469,7 @@ impl Default for AcalMonitorState {
             last_route_observation: None,
             regime_shift: None,
             ood_hysteresis_ratio: DEFAULT_OOD_HYSTERESIS_RATIO,
+            ood_threshold: DEFAULT_OOD_THRESHOLD,
             trusted_signers: HashMap::new(),
             last_nonce_by_signer: HashMap::new(),
             #[cfg(not(feature = "cognition-full"))]
@@ -1607,6 +1641,22 @@ impl AcalMonitorService {
         {
             let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             guard.ood_hysteresis_ratio = sanitized;
+        }
+        self
+    }
+
+    /// Configura o limiar de distância OOD (`> 0.0` e finito) aplicado automaticamente
+    /// em [`Self::observe_proposal`]. Valores inválidos caem em fail-closed para
+    /// [`DEFAULT_OOD_THRESHOLD`].
+    pub fn with_ood_threshold(self, threshold: f64) -> Self {
+        let sanitized = if threshold.is_finite() && threshold > 0.0 {
+            threshold
+        } else {
+            DEFAULT_OOD_THRESHOLD
+        };
+        {
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            guard.ood_threshold = sanitized;
         }
         self
     }
@@ -1966,6 +2016,13 @@ impl AcalMonitorService {
     /// Observa uma proposta cognitiva (e sua telemetria IPC `acal-ipc/v2`, se presente),
     /// preservando `step_index`, `previous_focus` e o histórico do `MetacognitiveGate`
     /// entre chamadas consecutivas em modo estritamente observacional.
+    ///
+    /// # Contrato OOD Fail-Closed
+    /// Toda observação de proposta avalia a distância distribucional OOD via
+    /// [`Self::evaluate_ood_regime`] usando [`compute_proposal_ood_distance`] frente ao
+    /// limiar configurado (`ood_threshold`), exporta `arkhe_acal_ood_distance` (e
+    /// `arkhe_acal_ood_hold_total` nas transições para `HoldOod`) e rebaixa `tau_status`
+    /// e `tau_label` para `"HOLD"` sempre que o regime estiver em [`RegimeShiftState::HoldOod`].
     #[cfg(feature = "cognition-full")]
     pub fn observe_proposal(
         &self,
@@ -2050,7 +2107,8 @@ impl AcalMonitorService {
         Ok((acal_report, monitoring))
     }
 
-    /// Versão minimalista (sem `cognition-full`) para observação fail-closed de propostas.
+    /// Versão minimalista (sem `cognition-full`) para observação fail-closed de propostas,
+    /// preservando o contrato de avaliação OOD via [`Self::evaluate_ood_regime`].
     #[cfg(not(feature = "cognition-full"))]
     pub fn observe_proposal_minimal(
         &self,
