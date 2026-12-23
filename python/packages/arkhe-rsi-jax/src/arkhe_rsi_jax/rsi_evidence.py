@@ -953,6 +953,57 @@ def evaluate_acal_calibration_gate(
     ece_delta = cand_metrics.ece_bps - base_metrics.ece_bps
     brier_delta = cand_metrics.brier_ppm - base_metrics.brier_ppm
 
+    conformal = cand_metrics.conformal_shift
+    conformal_active = (
+        conformal is not None
+        or eff_policy.require_conformal_shift
+        or eff_policy.target_coverage_bps is not None
+        or eff_policy.max_coverage_erosion_bps is not None
+    )
+    eff_target_coverage_bps: int | None = None
+    eff_max_coverage_erosion_bps: int | None = None
+    empirical_coverage_bps: int | None = None
+    shift_coverage_bps: int | None = None
+    conformal_calibration_size: int | None = None
+    conformal_eroded = False
+
+    if conformal_active:
+        if conformal is None:
+            eff_target_coverage_bps = (
+                eff_policy.target_coverage_bps
+                if eff_policy.target_coverage_bps is not None
+                else DEFAULT_NOMINAL_COVERAGE_BPS
+            )
+            eff_max_coverage_erosion_bps = (
+                eff_policy.max_coverage_erosion_bps
+                if eff_policy.max_coverage_erosion_bps is not None
+                else DEFAULT_MAX_COVERAGE_EROSION_BPS
+            )
+            conformal_eroded = True
+        else:
+            eff_target_coverage_bps = (
+                eff_policy.target_coverage_bps
+                if eff_policy.target_coverage_bps is not None
+                else conformal.nominal_coverage_bps
+            )
+            eff_max_coverage_erosion_bps = (
+                eff_policy.max_coverage_erosion_bps
+                if eff_policy.max_coverage_erosion_bps is not None
+                else conformal.max_coverage_erosion_bps
+            )
+            empirical_coverage_bps = conformal.empirical_coverage_bps
+            shift_coverage_bps = conformal.shift_coverage_bps
+            conformal_calibration_size = conformal.calibration_size
+            min_required_coverage_bps = max(
+                0, eff_target_coverage_bps - eff_max_coverage_erosion_bps
+            )
+            if (
+                conformal.calibration_size < eff_policy.min_conformal_calibration_size
+                or conformal.shift_coverage_bps < min_required_coverage_bps
+                or conformal.empirical_coverage_bps < min_required_coverage_bps
+            ):
+                conformal_eroded = True
+
     reason: str | None = None
     if cand_metrics.seed_count < eff_policy.min_seed_count:
         reason = "acal_insufficient_seeds"
@@ -965,6 +1016,8 @@ def evaluate_acal_calibration_gate(
         and cand_metrics.ablation_delta_e6 < eff_policy.min_ablation_delta_e6
     ):
         reason = "acal_ablation_sensitivity_insufficient"
+    elif conformal_eroded:
+        reason = REJECTED_COVERAGE_EROSION_REASON
 
     rejected = reason is not None
     return AcalCalibrationGateVerdict(
@@ -976,6 +1029,11 @@ def evaluate_acal_calibration_gate(
         baseline_ece_bps=base_metrics.ece_bps,
         candidate_ece_bps=cand_metrics.ece_bps,
         max_ece_regression_bps=eff_policy.max_ece_regression_bps,
+        target_coverage_bps=eff_target_coverage_bps,
+        max_coverage_erosion_bps=eff_max_coverage_erosion_bps,
+        empirical_coverage_bps=empirical_coverage_bps,
+        shift_coverage_bps=shift_coverage_bps,
+        conformal_calibration_size=conformal_calibration_size,
     )
 
 

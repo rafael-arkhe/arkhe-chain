@@ -1401,6 +1401,55 @@ def validate_evidence_steps_with_lean(
     }
 
 
+def validate_conformal_shift_coverage(
+    acal_calibration: rsi_evidence.AcalCalibrationMetrics | Mapping[str, Any],
+    *,
+    policy: rsi_evidence.AcalCalibrationGatePolicy | None = None,
+    target_coverage_bps: int | None = None,
+    max_coverage_erosion_bps: int | None = None,
+    min_conformal_calibration_size: int | None = None,
+    require_conformal_shift: bool = True,
+) -> rsi_evidence.AcalCalibrationGateVerdict:
+    """Valida cobertura conformal sob shift de um bloco ``acal_calibration`` em modo fail-closed.
+
+    Retorna ``AcalCalibrationGateVerdict`` com ``accepted=False``, ``aborted=True`` e
+    ``reason="REJECTED_COVERAGE_EROSION"`` sempre que ``shift_coverage_bps`` ou
+    ``empirical_coverage_bps`` cair abaixo de ``target_coverage_bps - max_coverage_erosion_bps``
+    (ou se ``conformal_shift`` estiver ausente quando exigido).
+    """
+    metrics = rsi_evidence.AcalCalibrationMetrics.coerce(acal_calibration)
+    base_policy = policy if policy is not None else rsi_evidence.AcalCalibrationGatePolicy()
+    eff_policy = rsi_evidence.AcalCalibrationGatePolicy(
+        max_ece_regression_bps=10_000,
+        max_ece_bps=10_000,
+        min_seed_count=1,
+        min_ablation_delta_e6=None,
+        target_coverage_bps=(
+            base_policy.target_coverage_bps
+            if target_coverage_bps is None
+            else target_coverage_bps
+        ),
+        max_coverage_erosion_bps=(
+            base_policy.max_coverage_erosion_bps
+            if max_coverage_erosion_bps is None
+            else max_coverage_erosion_bps
+        ),
+        min_conformal_calibration_size=(
+            base_policy.min_conformal_calibration_size
+            if min_conformal_calibration_size is None
+            else min_conformal_calibration_size
+        ),
+        require_conformal_shift=(
+            bool(require_conformal_shift) or bool(base_policy.require_conformal_shift)
+        ),
+    )
+    return rsi_evidence.evaluate_acal_calibration_gate(
+        metrics,
+        metrics,
+        policy=eff_policy,
+    )
+
+
 def validate_artifact_bundle(
     artifact_dir: Path,
     *,
@@ -1415,6 +1464,9 @@ def validate_artifact_bundle(
     require_certificates: bool = False,
     require_alignment_metrics: bool = False,
     require_acal_calibration: bool = False,
+    require_conformal_shift: bool = False,
+    target_coverage_bps: int | None = None,
+    max_coverage_erosion_bps: int | None = None,
     trusted_pubkeys: Collection[str] | None = None,
     revoked_pubkeys: Collection[str] | None = None,
     min_seeds: int = 10,
@@ -1509,9 +1561,39 @@ def validate_artifact_bundle(
             raise ArtifactValidationError(
                 f"{rel_ev_path}: anexo {ext_path} encontrado sem tag ext_digest em nostr_event.tags"
             )
-        elif require_acal_calibration:
+        elif require_acal_calibration or require_conformal_shift:
             raise ArtifactValidationError(
-                f"{rel_ev_path}: acal_calibration obrigatório ausente (sem tag ext_digest)"
+                f"{rel_ev_path}: acal_calibration/conformal_shift obrigatório ausente "
+                f"(sem tag ext_digest; {rsi_evidence.REJECTED_COVERAGE_EROSION_REASON})"
+            )
+
+        conformal_verdict_dict: dict[str, Any] | None = None
+        raw_acal_cal = (
+            extensions_data.get("acal_calibration") if isinstance(extensions_data, dict) else None
+        )
+        if isinstance(raw_acal_cal, Mapping) and (
+            require_conformal_shift or "conformal_shift" in raw_acal_cal
+        ):
+            conformal_verdict = validate_conformal_shift_coverage(
+                raw_acal_cal,
+                target_coverage_bps=target_coverage_bps,
+                max_coverage_erosion_bps=max_coverage_erosion_bps,
+                require_conformal_shift=require_conformal_shift,
+            )
+            conformal_verdict_dict = conformal_verdict.to_dict()
+            if conformal_verdict.aborted:
+                raise ArtifactValidationError(
+                    f"{rel_ev_path}: cobertura conformal sob shift rejeitada "
+                    f"({conformal_verdict.reason}): "
+                    f"shift_coverage_bps={conformal_verdict.shift_coverage_bps}, "
+                    f"empirical_coverage_bps={conformal_verdict.empirical_coverage_bps}, "
+                    f"target_coverage_bps={conformal_verdict.target_coverage_bps}, "
+                    f"max_coverage_erosion_bps={conformal_verdict.max_coverage_erosion_bps}"
+                )
+        elif require_conformal_shift:
+            raise ArtifactValidationError(
+                f"{rel_ev_path}: conformal_shift obrigatório ausente em acal_calibration "
+                f"({rsi_evidence.REJECTED_COVERAGE_EROSION_REASON})"
             )
         lean_check = validate_evidence_steps_with_lean(
             bundle,
@@ -1571,6 +1653,7 @@ def validate_artifact_bundle(
                     and isinstance(extensions_data.get("acal_ipc_calibration"), dict)
                     else None
                 ),
+                "conformal_shift_gate": conformal_verdict_dict,
                 "agi_trajectory_compliance": trajectory_compliance,
             }
         )
@@ -1849,6 +1932,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--require-conformal-shift",
+        action="store_true",
+        help=(
+            "Exige cobertura conformal sob shift (ConformalShiftMetrics) válida em "
+            "acal_calibration, falhando fechado com REJECTED_COVERAGE_EROSION em caso de erosão."
+        ),
+    )
+    parser.add_argument(
         "--trusted-pubkey",
         action="append",
         default=None,
@@ -1918,6 +2009,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_certificates=args.require_certificates,
             require_alignment_metrics=args.require_alignment_metrics,
             require_acal_calibration=args.require_acal_calibration,
+            require_conformal_shift=args.require_conformal_shift,
             trusted_pubkeys=args.trusted_pubkey,
             revoked_pubkeys=args.revoked_pubkey,
             min_seeds=args.min_seeds,
