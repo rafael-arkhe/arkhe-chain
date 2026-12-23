@@ -26,6 +26,8 @@ pub const DEFAULT_CANARY_PREFIX: &str = "ARKHE_CANARY_";
 pub enum DlpViolationReason {
     /// Credencial ou segredo detectado no conteúdo (`AKIA*`, `ghp_*`, `sk-*`, `Bearer`, `PRIVATE KEY`).
     CredentialDetected { pattern: &'static str },
+    /// Dado pessoal sensível (PII: CPF, CNPJ ou e-mail) detectado no conteúdo.
+    PiiDetected { pattern: &'static str },
     /// Token canário sintético (`ARKHE_CANARY_*` ou registrado no `CanaryRegistry`) detectado.
     CanaryTokenDetected { canary_id: String },
     /// URL externa de imagem ou link Markdown exfiltrante fora da allowlist `GOV1`.
@@ -177,6 +179,7 @@ pub struct EgressDlpPolicy {
     pub block_credentials: bool,
     pub block_canaries: bool,
     pub block_markdown_exfil: bool,
+    pub block_pii: bool,
 }
 
 impl Default for EgressDlpPolicy {
@@ -189,12 +192,33 @@ impl Default for EgressDlpPolicy {
             block_credentials: true,
             block_canaries: true,
             block_markdown_exfil: true,
+            block_pii: true,
         }
     }
 }
 
 impl EgressDlpPolicy {
-    /// Inspeciona bytes de chunk ou resposta contra credenciais, tokens canário e URLs Markdown exfiltrantes.
+    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo.
+    pub fn redact_pii(&self, text: &str) -> String {
+        if !self.block_pii {
+            return text.to_string();
+        }
+        let spans = find_pii_spans(text);
+        if spans.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for (start, end, kind) in spans {
+            out.push_str(&text[cursor..start]);
+            out.push_str(kind.redaction_token());
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        out
+    }
+
+    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário e URLs Markdown exfiltrantes.
     pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
         let text = String::from_utf8_lossy(payload);
 
@@ -221,6 +245,12 @@ impl EgressDlpPolicy {
         if self.block_credentials {
             if let Some(pattern) = detect_credential_pattern(&text) {
                 return Err(DlpViolationReason::CredentialDetected { pattern });
+            }
+        }
+
+        if self.block_pii {
+            if let Some(pattern) = detect_pii_pattern(&text) {
+                return Err(DlpViolationReason::PiiDetected { pattern });
             }
         }
 
@@ -364,6 +394,276 @@ fn detect_credential_pattern(text: &str) -> Option<&'static str> {
         return Some("PRIVATE KEY");
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PiiKind {
+    Cpf,
+    Cnpj,
+    Email,
+}
+
+impl PiiKind {
+    fn pattern(self) -> &'static str {
+        match self {
+            Self::Cpf => "CPF",
+            Self::Cnpj => "CNPJ",
+            Self::Email => "EMAIL",
+        }
+    }
+
+    fn redaction_token(self) -> &'static str {
+        match self {
+            Self::Cpf => "[REDACTED_CPF]",
+            Self::Cnpj => "[REDACTED_CNPJ]",
+            Self::Email => "[REDACTED_EMAIL]",
+        }
+    }
+}
+
+fn is_valid_cpf_digits(digits: &[u8; 11]) -> bool {
+    if digits.iter().all(|&d| d == digits[0]) {
+        return false;
+    }
+    let sum1: u32 = digits[..9]
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| u32::from(d) * (10 - i as u32))
+        .sum();
+    let d1 = match (sum1 * 10) % 11 {
+        10 => 0,
+        v => v as u8,
+    };
+    if d1 != digits[9] {
+        return false;
+    }
+    let sum2: u32 = digits[..10]
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| u32::from(d) * (11 - i as u32))
+        .sum();
+    let d2 = match (sum2 * 10) % 11 {
+        10 => 0,
+        v => v as u8,
+    };
+    d2 == digits[10]
+}
+
+fn is_valid_cnpj_digits(digits: &[u8; 14]) -> bool {
+    if digits.iter().all(|&d| d == digits[0]) {
+        return false;
+    }
+    const W1: [u32; 12] = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    const W2: [u32; 13] = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    let sum1: u32 = digits[..12]
+        .iter()
+        .zip(W1.iter())
+        .map(|(&d, &w)| u32::from(d) * w)
+        .sum();
+    let rem1 = sum1 % 11;
+    let d1 = if rem1 < 2 { 0 } else { (11 - rem1) as u8 };
+    if d1 != digits[12] {
+        return false;
+    }
+    let sum2: u32 = digits[..13]
+        .iter()
+        .zip(W2.iter())
+        .map(|(&d, &w)| u32::from(d) * w)
+        .sum();
+    let rem2 = sum2 % 11;
+    let d2 = if rem2 < 2 { 0 } else { (11 - rem2) as u8 };
+    d2 == digits[13]
+}
+
+fn has_non_alnum_boundaries(bytes: &[u8], start: usize, end: usize) -> bool {
+    let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+    let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+    left_ok && right_ok
+}
+
+fn match_formatted_cnpj(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = start + 18;
+    if end > bytes.len() || !has_non_alnum_boundaries(bytes, start, end) {
+        return None;
+    }
+    let s = &bytes[start..end];
+    let ok = s[0].is_ascii_digit()
+        && s[1].is_ascii_digit()
+        && s[2] == b'.'
+        && s[3].is_ascii_digit()
+        && s[4].is_ascii_digit()
+        && s[5].is_ascii_digit()
+        && s[6] == b'.'
+        && s[7].is_ascii_digit()
+        && s[8].is_ascii_digit()
+        && s[9].is_ascii_digit()
+        && s[10] == b'/'
+        && s[11].is_ascii_digit()
+        && s[12].is_ascii_digit()
+        && s[13].is_ascii_digit()
+        && s[14].is_ascii_digit()
+        && s[15] == b'-'
+        && s[16].is_ascii_digit()
+        && s[17].is_ascii_digit();
+    ok.then_some(end)
+}
+
+fn match_unformatted_cnpj(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = start + 14;
+    if end > bytes.len() || !has_non_alnum_boundaries(bytes, start, end) {
+        return None;
+    }
+    let mut digits = [0u8; 14];
+    for (idx, &b) in bytes[start..end].iter().enumerate() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        digits[idx] = b - b'0';
+    }
+    is_valid_cnpj_digits(&digits).then_some(end)
+}
+
+fn match_formatted_cpf(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = start + 14;
+    if end > bytes.len() || !has_non_alnum_boundaries(bytes, start, end) {
+        return None;
+    }
+    let s = &bytes[start..end];
+    let ok = s[0].is_ascii_digit()
+        && s[1].is_ascii_digit()
+        && s[2].is_ascii_digit()
+        && s[3] == b'.'
+        && s[4].is_ascii_digit()
+        && s[5].is_ascii_digit()
+        && s[6].is_ascii_digit()
+        && s[7] == b'.'
+        && s[8].is_ascii_digit()
+        && s[9].is_ascii_digit()
+        && s[10].is_ascii_digit()
+        && s[11] == b'-'
+        && s[12].is_ascii_digit()
+        && s[13].is_ascii_digit();
+    ok.then_some(end)
+}
+
+fn match_unformatted_cpf(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = start + 11;
+    if end > bytes.len() || !has_non_alnum_boundaries(bytes, start, end) {
+        return None;
+    }
+    let mut digits = [0u8; 11];
+    for (idx, &b) in bytes[start..end].iter().enumerate() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        digits[idx] = b - b'0';
+    }
+    is_valid_cpf_digits(&digits).then_some(end)
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn match_email(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && (is_email_local_byte(bytes[start - 1]) || bytes[start - 1] == b'@') {
+        return None;
+    }
+    let mut i = start;
+    while i < bytes.len() && is_email_local_byte(bytes[i]) {
+        i += 1;
+    }
+    let local_len = i - start;
+    if local_len == 0 || local_len > 64 {
+        return None;
+    }
+    let local = &bytes[start..i];
+    if local[0] == b'.' || local[local_len - 1] == b'.' || local.windows(2).any(|w| w == b"..") {
+        return None;
+    }
+    if i >= bytes.len() || bytes[i] != b'@' {
+        return None;
+    }
+    i += 1;
+
+    let mut label_count = 0usize;
+    let (last_label_start, last_label_end) = loop {
+        let label_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        let label_len = i - label_start;
+        if label_len == 0 || label_len > 63 {
+            return None;
+        }
+        if bytes[label_start] == b'-' || bytes[i - 1] == b'-' {
+            return None;
+        }
+        label_count += 1;
+
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_alphanumeric() {
+            i += 1;
+        } else {
+            break (label_start, i);
+        }
+    };
+
+    if label_count < 2 {
+        return None;
+    }
+    let tld = &bytes[last_label_start..last_label_end];
+    if tld.len() < 2 || !tld.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        return None;
+    }
+    Some(i)
+}
+
+fn find_pii_spans(text: &str) -> Vec<(usize, usize, PiiKind)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = match_formatted_cnpj(bytes, i) {
+            spans.push((i, end, PiiKind::Cnpj));
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_unformatted_cnpj(bytes, i) {
+            spans.push((i, end, PiiKind::Cnpj));
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_formatted_cpf(bytes, i) {
+            spans.push((i, end, PiiKind::Cpf));
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_unformatted_cpf(bytes, i) {
+            spans.push((i, end, PiiKind::Cpf));
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_email(bytes, i) {
+            spans.push((i, end, PiiKind::Email));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn detect_pii_pattern(text: &str) -> Option<&'static str> {
+    find_pii_spans(text)
+        .first()
+        .map(|(_, _, kind)| kind.pattern())
 }
 
 fn extract_http_host(url: &str) -> Option<String> {
