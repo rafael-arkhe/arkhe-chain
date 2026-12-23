@@ -345,3 +345,79 @@ def test_poisoned_snapshot_rollback_and_symlink_fail_closed(tmp_path: Path) -> N
     with pytest.raises(PersistenceContinuityError, match="SYMLINK"):
         wg.recover_from_crash()
     assert anchor_1.anchor_seq == 1
+
+
+def test_epoch_drift_shredded_reinsert_and_symlink_storage_dir_fail_closed(tmp_path: Path) -> None:
+    """Valida deriva de epoch na retomada (TM-11/TM-14), bloqueio pós-shredding (OD-23) e storage_dir symlink (TM-02)."""
+    storage_dir = tmp_path / "wormgraph_extra_guards"
+    replay_secret = b"arkhe-softspace2-extra-secret-32"
+    sim, memory, receipt_hashes = _seed_anchored_receipts(count=2)
+
+    wg_s1 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-epoch-1",
+        replay_secret=replay_secret,
+    )
+    wg_s1.commit_atomic_snapshot(timestamp_unix=1_000)
+    token = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-epoch-2",
+        now_unix=1_050,
+        ttl_secs=120,
+    )
+
+    # TM-11/TM-14: deriva de policy_epoch na sessão de destino deve falhar em modo fail-closed.
+    drifted_memory = EpisodicMemoryAdapter(
+        transport=sim.rpc_transport,
+        policy_epoch=8,
+        safety_plane_epoch=3,
+    )
+    wg_drifted = EpisodicMemoryWormGraphAdapter(
+        drifted_memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-epoch-2",
+        replay_secret=replay_secret,
+    )
+    with pytest.raises(PersistenceContinuityError, match="EPOCH_DRIFT"):
+        wg_drifted.resume_session_with_replay_token(
+            token,
+            session_id="session-epoch-2",
+            now_unix=1_060,
+        )
+
+    # OD-23: nova gravação de PII para titular já submetido a crypto-shredding deve falhar em modo fail-closed.
+    subject_id = "titular-shred-guard-001"
+    wg_s1.store_subject_pii_payload(
+        receipt_hash=receipt_hashes[0],
+        subject_id=subject_id,
+        pii_payload={"nome": "Ana Souza"},
+        timestamp_unix=1_100,
+    )
+    wg_s1.apply_lgpd_tombstone(
+        target_record_hash=receipt_hashes[0],
+        subject_id=subject_id,
+        reason="LGPD Art. 18 VI: eliminacao irreversivel",
+        timestamp_unix=1_200,
+    )
+    with pytest.raises(PersistenceContinuityError, match="LGPD_TOMBSTONE_SHREDDED"):
+        wg_s1.store_subject_pii_payload(
+            receipt_hash=receipt_hashes[1],
+            subject_id=subject_id,
+            pii_payload={"nome": "Ana Souza"},
+            timestamp_unix=1_250,
+        )
+
+    # TM-02: diretório storage_dir apontando para symlink deve falhar em modo fail-closed.
+    symlink_dir = tmp_path / "wormgraph_symlink_dir"
+    os.symlink(storage_dir, symlink_dir)
+    wg_symlink = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=symlink_dir,
+        session_id="session-symlink",
+        replay_secret=replay_secret,
+    )
+    with pytest.raises(PersistenceContinuityError, match="SYMLINK"):
+        wg_symlink.recover_from_crash()
