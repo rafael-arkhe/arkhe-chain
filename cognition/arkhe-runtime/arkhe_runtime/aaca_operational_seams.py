@@ -402,6 +402,7 @@ class SeamS6ReconciliationStatus(str, Enum):
     DIGEST_DIVERGENCE = "DIGEST_DIVERGENCE"
     CARD_INVALIDATED = "CARD_INVALIDATED"
     MISSING_RECEIPT = "MISSING_RECEIPT"
+    MISSING_OBSERVED_DIGESTS = "MISSING_OBSERVED_DIGESTS"
 
 
 @dataclass(frozen=True)
@@ -446,7 +447,7 @@ class EpistemicStateBridgeProtocol(Protocol):
 
 @runtime_checkable
 class SeamS5ActionGateBinder(Protocol):
-    """Protocolo do Seam S5 (`D -> E`) que vincula `AacaCompetenceReceiptRef` ao `ActionGate`."""
+    """Protocolo fail-closed do Seam S5 (`D -> E`) que vincula `AacaCompetenceReceiptRef` ao `ActionGate`."""
 
     def bind_action_gate(
         self,
@@ -455,13 +456,22 @@ class SeamS5ActionGateBinder(Protocol):
         requested_containment_level: ContainmentLevel,
         algorithm_id: str | None = None,
     ) -> SeamS5BindingVerdict:
-        """Valida em modo fail-closed se o recibo AACA autoriza execução sob o nível `L0–L5`."""
+        """Valida em modo fail-closed se o recibo AACA autoriza execução sob o nível `L0–L5`.
+
+        Contrato fail-closed:
+        - Quando `algorithm_id` é solicitado pelo chamador, exige correspondência exata
+          (`receipt_ref.algorithm_id == algorithm_id`), rejeitando com
+          `REASON_REJECTED_ALGORITHM_MISMATCH` inclusive quando `receipt_ref.algorithm_id is None`.
+        - Para contenção efetiva em `("L3", "L4", "L5")` ou `derived_epistemic_state` em
+          `(BOUNDED_VERIFIED, FORMALLY_VERIFIED)`, exige `signed_finality_receipt_digest`
+          presente, válido em SHA-256 e não zerado (rejeitando com `REASON_REJECTED_NO_ADMISSION`).
+        """
         ...
 
 
 @runtime_checkable
 class SeamS6EffectLedgerReconciler(Protocol):
-    """Protocolo do Seam S6 (`E -> B`) para reconciliação pós-efeito no `Effect Ledger v1`."""
+    """Protocolo fail-closed do Seam S6 (`E -> B`) para reconciliação pós-efeito no `Effect Ledger v1`."""
 
     def reconcile_effect(
         self,
@@ -474,7 +484,16 @@ class SeamS6EffectLedgerReconciler(Protocol):
         invalidated_card_digests: frozenset[str] = frozenset(),
         compensate_on_divergence: bool = False,
     ) -> SeamS6ReconciliationRecord:
-        """Detecta divergência de digests ou invalidação do cartão algorítmico pós-efeito."""
+        """Verifica divergência de digests, ausência de digests observados ou invalidação pós-efeito.
+
+        Contrato fail-closed:
+        - Exige ambos `observed_algorithm_card_digest` e `observed_gate_verdicts_digest`
+          fornecidos (não-`None`) e coincidentes para emitir `RECONCILED` / `Commit`.
+        - Quando qualquer digest observado está ausente (`None`), emite
+          `SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS` com `reconciled=False`,
+          `requires_hold=True` e `recommended_ledger_state` igual a `Compensate` ou
+          `RECONCILIATION_REQUIRED`.
+        """
         ...
 
 
