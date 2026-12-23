@@ -16,6 +16,7 @@ registerHooks({
 import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
+  DEFAULT_GOV_BLOB_REVOKE_DELAY_MS,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -30,6 +31,7 @@ import {
   readGovSigningPem,
   readGovSourceDigest,
   readGovVerifyBundle,
+  triggerGovBlobDownload,
 } from '../lib/govtech-tabs.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1120,6 +1122,70 @@ test('govtech-app usa useClipboardCopy com transição idle -> error na falha e 
     /Não foi possível copiar o link do processo\./,
     'govtech-app.tsx deve configurar errorAnnouncement para o link do processo',
   );
+});
+
+test('triggerGovBlobDownload revokes object URL asynchronously after revokeDelayMs (not synchronously)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const created = [];
+  const revoked = [];
+  let appended = false;
+  let clicked = false;
+  let removed = false;
+
+  const mockEnv = {
+    URL: {
+      createObjectURL(blob) {
+        created.push(blob);
+        return `blob:gov-${created.length}`;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild() {
+          appended = true;
+        },
+      },
+      createElement() {
+        return {
+          style: {},
+          click() {
+            clicked = true;
+          },
+          remove() {
+            removed = true;
+          },
+        };
+      },
+    },
+  };
+
+  const blob = new Blob(['seq,at\n'], { type: 'text/csv;charset=utf-8' });
+  const ok = triggerGovBlobDownload(blob, 'arkhe-govtech-evidencias.csv', { env: mockEnv });
+  assert.equal(ok, true);
+  assert.equal(appended, true);
+  assert.equal(clicked, true);
+  assert.equal(removed, true);
+  assert.equal(created.length, 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado sincronamente');
+
+  t.mock.timers.tick(DEFAULT_GOV_BLOB_REVOKE_DELAY_MS - 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado antes do atraso configurado');
+
+  t.mock.timers.tick(1);
+  assert.deepEqual(revoked, ['blob:gov-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
+
+  for (const relPath of ['components/govtech-app.tsx', 'components/govtech-operations.tsx']) {
+    const src = readFileSync(resolve(root, relPath), 'utf8');
+    assert.match(src, /triggerGovBlobDownload\(/, `${relPath} deve usar triggerGovBlobDownload`);
+    assert.doesNotMatch(
+      src,
+      /URL\.revokeObjectURL\(/,
+      `${relPath} não deve conter URL.revokeObjectURL síncrono inline`,
+    );
+  }
 });
 
 
