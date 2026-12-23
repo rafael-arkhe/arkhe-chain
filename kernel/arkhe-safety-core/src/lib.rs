@@ -2655,9 +2655,9 @@ mod tests {
         for i in 0..DOF_COUNT {
             let name = canonical_joint_actuator_id(i as u8).expect("índice válido 0..33");
             assert!(!name.is_empty());
-            for j in (i + 1)..DOF_COUNT {
+            for &other in &CANONICAL_JOINT_ACTUATOR_IDS[(i + 1)..] {
                 assert_ne!(
-                    name, CANONICAL_JOINT_ACTUATOR_IDS[j],
+                    name, other,
                     "identificadores canônicos de atuadores devem ser únicos"
                 );
             }
