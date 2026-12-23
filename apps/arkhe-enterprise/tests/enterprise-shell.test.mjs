@@ -1024,3 +1024,33 @@ test('RepresentationDeclaration conecta validação PEM pré-challenge via readV
     'RepresentationDeclaration deve exibir erros de pré-validação em alerta acessível role="alert"',
   );
 });
+
+test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
+  const source = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+
+  // Etapa 1: botão "Usar sugestão" e radios de setor devem respeitar disabled={busy}
+  assert.match(
+    source,
+    /<button[^<]*disabled=\{busy\}[^<]*onClick=\{\(\) => setSectorId\(suggestion\.id\)\}[^<]*>Usar sugestão:/,
+    'Etapa 1 do EnterpriseOnboarding deve aplicar disabled={busy} no botão "Usar sugestão"',
+  );
+  assert.match(
+    source,
+    /<input[^<]*type="radio"[^<]*name="sector"[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 1 do EnterpriseOnboarding deve aplicar disabled={busy} nos inputs radio de setor',
+  );
+
+  // Etapa 4: checkboxes de integrações devem respeitar disabled={busy}
+  assert.match(
+    source,
+    /<input[^<]*type="checkbox"[^<]*checked=\{integrations\.includes\(item\.id\)\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 4 do EnterpriseOnboarding deve aplicar disabled={busy} nos checkboxes de integrações',
+  );
+
+  // Etapa 5: checkbox de confirmação final deve respeitar disabled={busy}
+  assert.match(
+    source,
+    /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 5 do EnterpriseOnboarding deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
