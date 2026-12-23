@@ -12,6 +12,7 @@ import {
   buildRecoveryLink,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
+  INTRA_RECOVERY_SHORTCUTS,
   MAX_GOVERNANCE_PEM_BYTES,
   parseApiResponsePayload,
   PEM_KEY_EMPTY_ERROR,
@@ -2333,5 +2334,138 @@ test('Certificate: buildCertificateExportHref, download na .print-toolbar, CopyB
     (certSrc.match(/<th scope="col">/g) || []).length,
     2,
     'tabela de conferência deve preservar <th scope="col"> nas duas colunas',
+  );
+});
+
+test('arkhe-intra recovery boundaries use shared @arkhe/ui views with home and workflow shortcuts', () => {
+  // 1. Contrato executável de INTRA_RECOVERY_SHORTCUTS
+  assert.ok(
+    Array.isArray(INTRA_RECOVERY_SHORTCUTS) && INTRA_RECOVERY_SHORTCUTS.length >= 4,
+    'INTRA_RECOVERY_SHORTCUTS deve exportar os atalhos tipados de recuperação',
+  );
+  const shortcutHrefs = INTRA_RECOVERY_SHORTCUTS.map((item) => item.href);
+  for (const requiredHref of ['/', '/documentos', '/verificar', '/login']) {
+    assert.ok(
+      shortcutHrefs.includes(requiredHref),
+      `INTRA_RECOVERY_SHORTCUTS deve incluir atalho para ${requiredHref}`,
+    );
+  }
+  for (const item of INTRA_RECOVERY_SHORTCUTS) {
+    assert.ok(
+      typeof item.title === 'string' && item.title.trim().length > 0,
+      `atalho ${item.href} deve declarar title não vazio`,
+    );
+    assert.ok(
+      typeof item.description === 'string' && item.description.trim().length > 0,
+      `atalho ${item.href} deve declarar description não vazia`,
+    );
+  }
+
+  // 2. Contrato nos consumidores error.tsx, not-found.tsx e loading.tsx
+  const errorSrc = readFileSync(join(root, 'app/error.tsx'), 'utf8');
+  const notFoundSrc = readFileSync(join(root, 'app/not-found.tsx'), 'utf8');
+  const loadingSrc = readFileSync(join(root, 'app/loading.tsx'), 'utf8');
+
+  // error.tsx
+  assert.match(errorSrc, /^['"]use client['"];/, 'app/error.tsx deve manter diretiva use client');
+  assert.match(
+    errorSrc,
+    /import\s*\{[^}]*\bArkheErrorView\b[^}]*\}\s*from\s*['"]@arkhe\/ui['"]/,
+    'app/error.tsx deve importar ArkheErrorView de @arkhe/ui',
+  );
+  assert.match(
+    errorSrc,
+    /import\s*\{[^}]*\bINTRA_RECOVERY_SHORTCUTS\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/error.tsx deve importar INTRA_RECOVERY_SHORTCUTS de @/lib/client',
+  );
+  assert.ok(errorSrc.includes('<ArkheErrorView'), 'app/error.tsx deve renderizar <ArkheErrorView>');
+  assert.match(errorSrc, /onRetry=\{reset\}/, 'app/error.tsx deve ligar onRetry={reset}');
+  assert.ok(errorSrc.includes('homeHref="/"'), 'app/error.tsx deve expor homeHref="/"');
+  assert.ok(
+    errorSrc.includes('homeLabel="Voltar para o início"'),
+    'app/error.tsx deve expor homeLabel="Voltar para o início"',
+  );
+  assert.ok(
+    errorSrc.includes('shortcuts={INTRA_RECOVERY_SHORTCUTS}'),
+    'app/error.tsx deve repassar shortcuts={INTRA_RECOVERY_SHORTCUTS}',
+  );
+  assert.equal(
+    errorSrc.includes('CONEXÃO INTERROMPIDA'),
+    false,
+    'app/error.tsx não deve classificar todo erro de runtime como CONEXÃO INTERROMPIDA',
+  );
+  assert.doesNotMatch(
+    errorSrc,
+    /error\.(message|stack|digest)/,
+    'app/error.tsx não deve vazar detalhes internos do erro na UI',
+  );
+  assert.equal(
+    errorSrc.includes('status-page'),
+    false,
+    'app/error.tsx deve substituir o fallback artesanal .status-page',
+  );
+  assert.equal(
+    /\bstyle=\{\{/.test(errorSrc),
+    false,
+    'app/error.tsx não deve usar inline styles',
+  );
+
+  // not-found.tsx
+  assert.match(
+    notFoundSrc,
+    /import\s*\{[^}]*\bArkheNotFoundView\b[^}]*\}\s*from\s*['"]@arkhe\/ui['"]/,
+    'app/not-found.tsx deve importar ArkheNotFoundView de @arkhe/ui',
+  );
+  assert.match(
+    notFoundSrc,
+    /import\s*\{[^}]*\bINTRA_RECOVERY_SHORTCUTS\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/not-found.tsx deve importar INTRA_RECOVERY_SHORTCUTS de @/lib/client',
+  );
+  assert.ok(
+    notFoundSrc.includes('<ArkheNotFoundView'),
+    'app/not-found.tsx deve renderizar <ArkheNotFoundView>',
+  );
+  assert.ok(notFoundSrc.includes('homeHref="/"'), 'app/not-found.tsx deve expor homeHref="/"');
+  assert.ok(
+    notFoundSrc.includes('shortcuts={INTRA_RECOVERY_SHORTCUTS}'),
+    'app/not-found.tsx deve repassar shortcuts={INTRA_RECOVERY_SHORTCUTS}',
+  );
+  assert.equal(
+    notFoundSrc.includes('status-page'),
+    false,
+    'app/not-found.tsx deve substituir o fallback artesanal .status-page',
+  );
+  assert.equal(
+    /\bstyle=\{\{/.test(notFoundSrc),
+    false,
+    'app/not-found.tsx não deve usar inline styles',
+  );
+
+  // loading.tsx
+  assert.match(
+    loadingSrc,
+    /import\s*\{[^}]*\bArkheLoadingSkeleton\b[^}]*\}\s*from\s*['"]@arkhe\/ui['"]/,
+    'app/loading.tsx deve importar ArkheLoadingSkeleton de @arkhe/ui',
+  );
+  assert.ok(
+    loadingSrc.includes('<ArkheLoadingSkeleton'),
+    'app/loading.tsx deve renderizar <ArkheLoadingSkeleton>',
+  );
+  assert.match(loadingSrc, /\beyebrow=/, 'app/loading.tsx deve passar eyebrow para ArkheLoadingSkeleton');
+  assert.match(loadingSrc, /\btitle=/, 'app/loading.tsx deve passar title em pt-BR para ArkheLoadingSkeleton');
+  assert.match(
+    loadingSrc,
+    /\bdescription=/,
+    'app/loading.tsx deve passar description em pt-BR para ArkheLoadingSkeleton',
+  );
+  assert.equal(
+    /\bstyle=\{\{/.test(loadingSrc),
+    false,
+    'app/loading.tsx não deve conter inline style={{ ... }}',
+  );
+  assert.equal(
+    loadingSrc.includes('status-page'),
+    false,
+    'app/loading.tsx deve substituir o fallback artesanal .status-page',
   );
 });

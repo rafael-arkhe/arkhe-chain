@@ -1,3 +1,5 @@
+import type { ArkheRecoveryShortcut } from '@arkhe/ui';
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -577,4 +579,27 @@ export async function copyTextToClipboard(
   }
   await clipboard.writeText(text);
 }
+
+export const INTRA_RECOVERY_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
+  {
+    href: '/',
+    title: 'Início e governança',
+    description: 'Retornar ao painel principal de documentos e atividades',
+  },
+  {
+    href: '/documentos',
+    title: 'Biblioteca de documentos',
+    description: 'Consultar, revisar e assinar documentos verificáveis',
+  },
+  {
+    href: '/verificar',
+    title: 'Verificação offline',
+    description: 'Validar pacotes de evidência e recibos localmente',
+  },
+  {
+    href: '/login',
+    title: 'Entrar na conta',
+    description: 'Iniciar sessão ou trocar de credencial no ambiente',
+  },
+] as const;
 
