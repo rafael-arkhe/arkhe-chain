@@ -1,3 +1,4 @@
+import { EnvironmentInjector, createEnvironmentInjector } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { PipelineService } from './pipeline.service';
@@ -182,6 +183,92 @@ describe('ReportExportStore', () => {
     expect(store.historyError()).toBe(true);
     expect(store.status()).toBe('Não foi possível copiar. Use o download.');
     expect(store.statusState()?.tone).toBe('error');
+  });
+
+  it('cancels previous copy timer on consecutive clicks and resets copied on subsequent error', async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await store.copyJson();
+    expect(store.copied()).toBe(true);
+
+    vi.advanceTimersByTime(1500);
+    expect(store.copied()).toBe(true);
+
+    await store.copyJson();
+    expect(store.copied()).toBe(true);
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(1000);
+    expect(store.copied()).toBe(true);
+
+    await store.copyJson();
+    expect(store.copied()).toBe(false);
+    expect(store.historyError()).toBe(true);
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(2000);
+    expect(store.copied()).toBe(false);
+  });
+
+  it('cancels pending copy timer when DestroyRef triggers onDestroy before 2000ms', async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const childInjector = createEnvironmentInjector(
+      [ReportExportStore],
+      TestBed.inject(EnvironmentInjector),
+    );
+    const scopedStore = childInjector.get(ReportExportStore);
+
+    await scopedStore.copyJson();
+    expect(scopedStore.copied()).toBe(true);
+
+    vi.advanceTimersByTime(500);
+    childInjector.destroy();
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(2000);
+    expect(scopedStore.copied()).toBe(true);
+  });
+
+  it('guards against missing navigator.clipboard.writeText and resets copied to false', async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const writeText = vi.fn().mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await store.copyJson();
+    expect(store.copied()).toBe(true);
+
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
+
+    await store.copyJson();
+    expect(store.copied()).toBe(false);
+    expect(store.historyError()).toBe(true);
+    expect(store.status()).toBe('Não foi possível copiar. Use o download.');
+    expect(store.statusState()?.tone).toBe('error');
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
   });
 
   it('downloads JSON and handles downloadJson failure', async () => {

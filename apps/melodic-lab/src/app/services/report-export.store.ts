@@ -1,6 +1,7 @@
-import { Injectable, Signal, WritableSignal, computed, inject, signal } from '@angular/core';
+import { DestroyRef, Injectable, Signal, WritableSignal, computed, inject, signal } from '@angular/core';
 import { PipelineReport } from '../models/pipeline.model';
 import { AsyncStatusState } from '../shared/async-state-primitives';
+import { createClipboardFeedbackController } from '../utils/clipboard-feedback';
 import { PipelineService } from './pipeline.service';
 import { reportPreimage } from './report-integrity';
 
@@ -30,6 +31,7 @@ export interface ReportExportStoreContract {
 @Injectable()
 export class ReportExportStore implements ReportExportStoreContract {
   protected readonly pipeline = inject(PipelineService);
+  private readonly clipboardFeedback = createClipboardFeedbackController(inject(DestroyRef));
 
   readonly busy: WritableSignal<boolean> = signal(false);
   readonly downloadingId: WritableSignal<string | null> = signal(null);
@@ -73,16 +75,22 @@ export class ReportExportStore implements ReportExportStoreContract {
   }
 
   async copyJson(): Promise<void> {
+    this.clipboardFeedback.cancel();
     try {
       const payload = await this.exportReport();
-      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      if (this.clipboardFeedback.isDestroyed()) return;
+      await this.clipboardFeedback.writeText(JSON.stringify(payload, null, 2));
+      if (this.clipboardFeedback.isDestroyed()) return;
       this.historyError.set(false);
       this.copied.set(true);
       const message = 'JSON do relatório copiado para a área de transferência.';
       this.status.set(message);
       this.statusState.set({ tone: 'success', message });
-      setTimeout(() => this.copied.set(false), 2000);
+      this.clipboardFeedback.schedule(() => this.copied.set(false));
     } catch {
+      this.clipboardFeedback.cancel();
+      if (this.clipboardFeedback.isDestroyed()) return;
+      this.copied.set(false);
       this.historyError.set(true);
       const message = 'Não foi possível copiar. Use o download.';
       this.status.set(message);
