@@ -428,7 +428,9 @@ pub struct AttestationRecord {
 impl AttestationRecord {
     /// Converte apenas o payload base sem assinatura (excluindo `record_hash` e campos de assinatura)
     /// em um [`Cbor::Map`] canônico. Campos opcionais ACAL (`acal_digest`, `acal_tau_status`,
-    /// `acal_provenance`) são incluídos apenas quando presentes, preservando paridade byte a byte com v1.
+    /// `acal_provenance`) e AACA (`aaca_epistemic_state`, `aaca_formal_proof_digest`,
+    /// `aaca_formal_proof_property_id`, `aaca_formal_proof_artifact_hash`) são incluídos apenas
+    /// quando presentes, preservando paridade byte a byte com v1 e v2.
     pub fn to_unsigned_cbor(&self) -> Cbor {
         let mut pairs = vec![
             ("name".into(), Cbor::Text(self.name.clone())),
@@ -461,6 +463,24 @@ impl AttestationRecord {
         }
         if let Some(ref p) = self.acal_provenance {
             pairs.push(("acal_provenance".into(), Cbor::Text(p.clone())));
+        }
+        if let Some(ref s) = self.aaca_epistemic_state {
+            pairs.push(("aaca_epistemic_state".into(), Cbor::Text(s.clone())));
+        }
+        if let Some(ref d) = self.aaca_formal_proof_digest {
+            pairs.push(("aaca_formal_proof_digest".into(), Cbor::Text(d.clone())));
+        }
+        if let Some(ref id) = self.aaca_formal_proof_property_id {
+            pairs.push((
+                "aaca_formal_proof_property_id".into(),
+                Cbor::Text(id.clone()),
+            ));
+        }
+        if let Some(ref h) = self.aaca_formal_proof_artifact_hash {
+            pairs.push((
+                "aaca_formal_proof_artifact_hash".into(),
+                Cbor::Text(h.clone()),
+            ));
         }
         Cbor::Map(pairs)
     }
@@ -542,6 +562,10 @@ impl AttestationRecord {
             "acal_digest",
             "acal_tau_status",
             "acal_provenance",
+            "aaca_epistemic_state",
+            "aaca_formal_proof_digest",
+            "aaca_formal_proof_property_id",
+            "aaca_formal_proof_artifact_hash",
         ];
 
         let mut map = BTreeMap::new();
@@ -602,10 +626,10 @@ impl AttestationRecord {
             acal_digest: get_opt_text("acal_digest")?,
             acal_tau_status: get_opt_text("acal_tau_status")?,
             acal_provenance: get_opt_text("acal_provenance")?,
-            aaca_epistemic_state: None,
-            aaca_formal_proof_digest: None,
-            aaca_formal_proof_property_id: None,
-            aaca_formal_proof_artifact_hash: None,
+            aaca_epistemic_state: get_opt_text("aaca_epistemic_state")?,
+            aaca_formal_proof_digest: get_opt_text("aaca_formal_proof_digest")?,
+            aaca_formal_proof_property_id: get_opt_text("aaca_formal_proof_property_id")?,
+            aaca_formal_proof_artifact_hash: get_opt_text("aaca_formal_proof_artifact_hash")?,
         };
 
         if let Some(ref rh) = rec.record_hash {
