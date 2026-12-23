@@ -142,7 +142,7 @@ deny contains msg if {
 	msg := sprintf("azurerm_network_security_group.%s regra %s não pode permitir tráfego Inbound de 0.0.0.0/0, *, ou Internet", [name, object.get(rule, "name", "<sem-nome>")])
 }
 
-# --- 3. Tags FinOps obrigatórias (cost_center e environment) ---
+# --- 3. Tags FinOps obrigatórias (cost_center, environment e module) ---
 
 finops_tagged_resource_types := {
 	"aws_s3_bucket",
@@ -150,6 +150,11 @@ finops_tagged_resource_types := {
 	"azurerm_kubernetes_cluster",
 	"aws_budgets_budget",
 	"aws_flow_log",
+	"aws_security_group",
+	"aws_cloudwatch_log_group",
+	"aws_iam_role",
+	"azurerm_network_security_group",
+	"azurerm_network_watcher_flow_log",
 }
 
 locals_has_finops_tags if {
@@ -157,12 +162,14 @@ locals_has_finops_tags if {
 	is_string(expr)
 	contains(expr, "cost_center")
 	contains(expr, "environment")
+	contains(expr, "module")
 }
 
 tags_valid(tags) if {
 	is_object(tags)
 	tags.cost_center
 	tags.environment
+	tags.module
 }
 
 tags_valid(tags) if {
@@ -175,7 +182,7 @@ deny contains msg if {
 	expr := input.locals.finops_tags
 	is_string(expr)
 	not locals_has_finops_tags
-	msg := "locals.finops_tags deve incluir as chaves obrigatórias cost_center e environment"
+	msg := "locals.finops_tags deve incluir as chaves obrigatórias cost_center, environment e module"
 }
 
 deny contains msg if {
@@ -183,7 +190,7 @@ deny contains msg if {
 	rtype in finops_tagged_resource_types
 	some name, res in resources
 	not tags_valid(object.get(res, "tags", null))
-	msg := sprintf("%s.%s deve declarar tags FinOps contendo cost_center e environment", [rtype, name])
+	msg := sprintf("%s.%s deve declarar tags FinOps contendo cost_center, environment e module", [rtype, name])
 }
 
 deny contains msg if {
@@ -191,5 +198,5 @@ deny contains msg if {
 	some name, res in resources
 	tags := res.tags
 	not tags_valid(tags)
-	msg := sprintf("%s.%s declara tags sem as chaves obrigatórias cost_center e environment", [rtype, name])
+	msg := sprintf("%s.%s declara tags sem as chaves obrigatórias cost_center, environment e module", [rtype, name])
 }
