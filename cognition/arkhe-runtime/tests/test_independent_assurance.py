@@ -3586,7 +3586,5 @@ def test_independent_assurance_enforces_m7_governance_gate_evidence_ladder():
     assert approved_decision.protocol_assurance_passed is True
     assert approved_decision.metadata["m7_governance"]["demoted"] is False
     assert (
-        approved_decision.metadata["m7_governance"]["effective_state"]
-        == "INDEPENDENTLY_REPRODUCED"
+        approved_decision.metadata["m7_governance"]["effective_state"] == "INDEPENDENTLY_REPRODUCED"
     )
-

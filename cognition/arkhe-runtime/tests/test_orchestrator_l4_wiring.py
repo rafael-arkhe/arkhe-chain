@@ -2560,4 +2560,3 @@ def test_orchestrator_zeroizes_kv_on_tenant_switch_and_authorizes_retrieval():
     assert len(auth_report.rejections) == 1
     assert auth_report.rejections[0].chunk_id == "chunk-alpha-leak"
     assert auth_report.rejections[0].reason is ChunkRejectionReason.CROSS_TENANT_MISMATCH
-

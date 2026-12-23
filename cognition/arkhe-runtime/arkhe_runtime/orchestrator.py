@@ -109,6 +109,8 @@ from arkhe_runtime.social import (
     TopologySelectionDecision,
     verify_topology_receipt,
 )
+from arkhe_runtime.softspace2_governance import RetrievedMemoryTaintGuard
+from arkhe_runtime.softspace2_kv_lifecycle import KvLifecycleError
 from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
@@ -815,7 +817,15 @@ class AgenticCognitiveCycle:
         new_security_context: RetrievalSecurityContextBinding,
     ) -> TenantSwitchReceipt:
         """Alterna o tenant ativo no controlador KV Softspace² e zera blocos anteriores."""
-        raise NotImplementedError("Softspace² KV switch_tenant wiring pendente (Commit 2).")
+        if self.kv_controller is None:
+            raise KvLifecycleError(
+                "kv_controller não configurado para troca de tenant.",
+                invariant="SS-I5",
+                mitigation="TM-02",
+            )
+        receipt = self.kv_controller.switch_tenant(new_security_context)
+        self._last_tenant_switch_receipt = receipt
+        return receipt
 
     def authorize_retrieval_for_kv(
         self,
@@ -824,8 +834,15 @@ class AgenticCognitiveCycle:
         security_context: RetrievalSecurityContextBinding,
     ) -> RetrievalAuthorizationReport:
         """Autoriza candidatos de recuperação row-level via Softspace2KvLifecycleController."""
-        raise NotImplementedError(
-            "Softspace² KV authorize_retrieval_for_kv wiring pendente (Commit 2)."
+        if self.kv_controller is None:
+            raise KvLifecycleError(
+                "kv_controller não configurado para autorização de recuperação KV.",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
+        return self.kv_controller.authorize_retrieval_for_kv(
+            candidates,
+            security_context=security_context,
         )
 
     def enforce_retrieved_memories(
@@ -835,7 +852,14 @@ class AgenticCognitiveCycle:
         allow_as_instruction: bool = False,
     ) -> tuple[MemoryIsolationDecision, ...]:
         """Aplica RetrievedMemoryTaintGuard.enforce() antes de injetar memória no ciclo."""
-        raise NotImplementedError("Softspace² RetrievedMemoryTaintGuard wiring pendente (Commit 2).")
+        guard = (
+            self.memory_taint_guard
+            if self.memory_taint_guard is not None
+            else RetrievedMemoryTaintGuard()
+        )
+        return tuple(
+            guard.enforce(record, allow_as_instruction=allow_as_instruction) for record in records
+        )
 
     def _latch_halt(self, reason: str) -> None:
         self._halted = True
@@ -1460,6 +1484,27 @@ class AgenticCognitiveCycle:
             if containment is not None:
                 raise RuntimeError(containment.reason)
 
+        # Softspace² M1/M1b/M2: zeragem KV na troca de tenant e filtragem row-level da recuperação.
+        tenant_switch_receipt: TenantSwitchReceipt | None = None
+        kv_retrieval_report: RetrievalAuthorizationReport | None = None
+        if self.kv_controller is not None:
+            active_ctx = self.kv_controller.state().active_epoch.security_context
+            effective_ctx = active_ctx
+            if security_context is not None:
+                if security_context != active_ctx:
+                    tenant_switch_receipt = self.switch_tenant(security_context)
+                effective_ctx = security_context
+            if retrieval_candidates is not None:
+                kv_retrieval_report = self.authorize_retrieval_for_kv(
+                    retrieval_candidates,
+                    security_context=effective_ctx,
+                )
+
+        # Softspace² M7 (SS-I17): bloqueia memória recuperada não sanitizada antes da injeção no ciclo.
+        memory_isolation_decisions: tuple[MemoryIsolationDecision, ...] = ()
+        if retrieved_memories:
+            memory_isolation_decisions = self.enforce_retrieved_memories(retrieved_memories)
+
         anchor = cognitive_anchor(telemetry)
         if task_embedding is None:
             source_obs = raw if raw is not None else telemetry
@@ -1681,6 +1726,9 @@ class AgenticCognitiveCycle:
             "social_context": social_context,
             "topology_proposal": topology_proposal,
             "signal_proposal": signal_proposal,
+            "memory_isolation_decisions": memory_isolation_decisions,
+            "tenant_switch_receipt": tenant_switch_receipt,
+            "kv_retrieval_report": kv_retrieval_report,
         }
 
     def _build_halt_payload(
@@ -1843,6 +1891,9 @@ class AgenticCognitiveCycle:
                 mutate=True,
                 task_encoder=task_encoder,
                 task_embedding=task_embedding,
+                retrieved_memories=retrieved_memories,
+                retrieval_candidates=retrieval_candidates,
+                security_context=security_context,
             )
             anchor = decision["anchor"]
             resolved_embedding: CanonicalTaskEmbedding = decision["task_embedding"]
@@ -2643,6 +2694,14 @@ class AgenticCognitiveCycle:
                 "c2_blocked": False,
                 "c2_score": 0,
                 "chain_guard": chain_guard_verdict.to_dict(),
+                "softspace2": {
+                    "memory_isolation_count": len(decision.get("memory_isolation_decisions") or ()),
+                    "memory_isolation_allowed": all(
+                        d.allowed for d in (decision.get("memory_isolation_decisions") or ())
+                    ),
+                    "tenant_switch_receipt": decision.get("tenant_switch_receipt"),
+                    "kv_retrieval_report": decision.get("kv_retrieval_report"),
+                },
             }
         except Exception as exc:
             self._latch_halt(f"cognitive step raised an error: {exc}")
