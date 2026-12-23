@@ -383,3 +383,52 @@ export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): s
   );
   return [header, ...rows].join('\n');
 }
+
+export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = 1000;
+
+export type GovBlobDownloadOptions = {
+  env?: typeof globalThis;
+  revokeDelayMs?: number;
+};
+
+export function triggerGovBlobDownload(
+  blob: Blob,
+  filename: string,
+  options: GovBlobDownloadOptions = {},
+): boolean {
+  const env = options.env ?? globalThis;
+  const UrlApi = env.URL;
+  const doc = env.document;
+  if (!UrlApi || !doc) return false;
+
+  const delayMs =
+    typeof options.revokeDelayMs === 'number' &&
+    Number.isFinite(options.revokeDelayMs) &&
+    options.revokeDelayMs >= 0
+      ? options.revokeDelayMs
+      : DEFAULT_GOV_BLOB_REVOKE_DELAY_MS;
+  const schedule =
+    typeof env.setTimeout === 'function'
+      ? (fn: () => void, ms: number) => env.setTimeout(fn, ms)
+      : (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms);
+
+  const objectUrl = UrlApi.createObjectURL(blob);
+  const link = doc.createElement('a');
+  try {
+    link.href = objectUrl;
+    link.download = filename;
+    link.style.display = 'none';
+    doc.body?.appendChild(link);
+    link.click();
+    return true;
+  } finally {
+    if (typeof link.remove === 'function') {
+      link.remove();
+    } else if (typeof doc.body?.removeChild === 'function') {
+      doc.body.removeChild(link);
+    }
+    schedule(() => {
+      UrlApi.revokeObjectURL(objectUrl);
+    }, delayMs);
+  }
+}
