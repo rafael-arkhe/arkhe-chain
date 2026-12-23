@@ -16,6 +16,7 @@ import copy
 import hashlib
 import hmac
 import inspect
+import ipaddress
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -1335,11 +1337,106 @@ class RuntimeBridge(Protocol):
 
 
 MAX_RUNTIME_RESPONSE_BYTES: int = 2 * 1024 * 1024
+_LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+_LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Handler HTTP fail-closed que bloqueia redirecionamentos 3xx sem vazar credenciais."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Redirecionamento HTTP {code} bloqueado (fail-closed)",
+            headers,
+            fp,
+        )
+
+
+def _read_bounded_response(
+    stream: Any,
+    *,
+    max_bytes: int = MAX_RUNTIME_RESPONSE_BYTES,
+    allow_truncate: bool = False,
+) -> bytes:
+    """Lê no máximo ``max_bytes`` de um stream HTTP, falhando fechado se exceder o limite."""
+    raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        if allow_truncate:
+            return raw[:max_bytes]
+        raise GovernanceError(
+            f"FAIL_CLOSED: resposta do arkhe-runtime excedeu o limite de {max_bytes} bytes."
+        )
+    return raw
 
 
 def validate_runtime_base_url(base_url: str) -> str:
     """Valida e normaliza a URL base do `arkhe-runtime` em modo fail-closed."""
-    raise NotImplementedError("validate_runtime_base_url ainda não implementado")
+    if not isinstance(base_url, str):
+        raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise GovernanceError(
+            "FAIL_CLOSED: esquema de URL não permitido para arkhe-runtime "
+            "(somente https:// ou http:// em loopback)."
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise GovernanceError(
+            "FAIL_CLOSED: credenciais embutidas na URL do arkhe-runtime são proibidas."
+        )
+    if parsed.query or parsed.fragment:
+        raise GovernanceError(
+            "FAIL_CLOSED: base_url do arkhe-runtime não pode conter query ou fragmento."
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise GovernanceError("FAIL_CLOSED: porta inválida na URL do arkhe-runtime.") from exc
+
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if not hostname:
+        raise GovernanceError("FAIL_CLOSED: host ausente na URL do arkhe-runtime.")
+    if hostname in _BLOCKED_METADATA_HOSTS or hostname.endswith(".metadata.google.internal"):
+        raise GovernanceError("FAIL_CLOSED: host de metadados bloqueado na URL do arkhe-runtime.")
+
+    host_for_ip = hostname.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(host_for_ip)
+    except ValueError:
+        is_loopback = hostname == "localhost"
+    else:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        if (
+            (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _LINK_LOCAL_V4)
+            or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _LINK_LOCAL_V6)
+            or ip_obj.is_link_local
+        ):
+            raise GovernanceError(
+                "FAIL_CLOSED: endereço link-local/metadados bloqueado na URL do arkhe-runtime."
+            )
+        is_loopback = ip_obj.is_loopback
+
+    if scheme == "http" and not is_loopback:
+        raise GovernanceError(
+            "FAIL_CLOSED: HTTP sem TLS é permitido apenas em loopback (localhost/127.0.0.0/8/::1)."
+        )
+    return cleaned
 
 
 class HttpRuntimeBridge:
@@ -1354,10 +1451,7 @@ class HttpRuntimeBridge:
         actor: str = "quadratic-agi",
         timeout_secs: float = 10.0,
     ) -> None:
-        cleaned = base_url.strip().rstrip("/")
-        if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-            raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
-        self.base_url = cleaned
+        self.base_url = validate_runtime_base_url(base_url)
         if isinstance(delegation_key, str):
             delegation_bytes = delegation_key.strip().encode("utf-8")
         elif delegation_key is not None:
@@ -1385,7 +1479,8 @@ class HttpRuntimeBridge:
         )
 
     def _post_json(self, path: str, body: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
+        base_url = validate_runtime_base_url(self.base_url)
+        url = f"{base_url}{path}"
         data = json.dumps(body, sort_keys=True).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -1397,18 +1492,36 @@ class HttpRuntimeBridge:
                 "Authorization": self._authorization_header(actor),
             },
         )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+            with opener.open(req, timeout=self.timeout_secs) as resp:
                 status = getattr(resp, "status", 200)
-                raw = resp.read().decode("utf-8")
+                raw = _read_bounded_response(
+                    resp,
+                    max_bytes=MAX_RUNTIME_RESPONSE_BYTES,
+                ).decode("utf-8")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            try:
+                if exc.fp is not None:
+                    detail = _read_bounded_response(
+                        exc.fp,
+                        max_bytes=MAX_RUNTIME_RESPONSE_BYTES,
+                        allow_truncate=True,
+                    ).decode("utf-8", errors="replace")
+                else:
+                    detail = str(exc)
+            finally:
+                exc.close()
             raise GovernanceError(
                 f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {path}: {detail}"
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise GovernanceError(
                 f"FAIL_CLOSED: arkhe-runtime indisponível em {url}: {exc}"
+            ) from exc
+        except UnicodeDecodeError as exc:
+            raise GovernanceError(
+                f"FAIL_CLOSED: resposta UTF-8 inválida do arkhe-runtime em {path}: {exc}"
             ) from exc
         if status < 200 or status >= 300:
             raise GovernanceError(f"FAIL_CLOSED: arkhe-runtime retornou HTTP {status} em {path}")
