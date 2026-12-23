@@ -367,13 +367,46 @@ test('SolanaSwapVerifier sincroniza URL, trata teclado no tablist e oferece Copy
   assert.ok(comp.includes('buildSolanaSwapQuery('), 'SolanaSwapVerifier must serialize query state with buildSolanaSwapQuery');
   assert.ok(page.includes('<Suspense'), 'page.tsx must wrap SolanaSwapVerifier in <Suspense> for useSearchParams');
 
-  // 2. Navegação por teclado WAI-ARIA no role="tablist"
+  // 2. Navegação por teclado e relação programática WAI-ARIA Tabs (WCAG 2.2 SC 1.3.1 / 4.1.2)
+  assert.ok(comp.includes('role="tablist"'), 'SolanaSwapVerifier must declare role="tablist"');
   assert.ok(comp.includes("'ArrowLeft'"), 'tablist must handle ArrowLeft key');
   assert.ok(comp.includes("'ArrowRight'"), 'tablist must handle ArrowRight key');
   assert.ok(comp.includes("'Home'"), 'tablist must handle Home key');
   assert.ok(comp.includes("'End'"), 'tablist must handle End key');
   assert.ok(comp.includes('onKeyDown='), 'tab buttons must attach onKeyDown handler');
-  assert.match(comp, /tabIndex=\{tab === 'evaluate' \? 0 : -1\}/, 'evaluate tab must use roving tabIndex');
+
+  const tabButtons = comp.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
+  const divOpenTags = comp.match(/<div\b[^>]*>/g) ?? [];
+
+  for (const tabName of ['evaluate', 'reconcile', 'gateway']) {
+    const tabId = `swap-tab-${tabName}`;
+    const panelId = `swap-tabpanel-${tabName}`;
+
+    const tabButton = tabButtons.find((btn) => btn.includes(`id="${tabId}"`));
+    assert.ok(tabButton, `${tabName} tab button must declare id="${tabId}"`);
+    assert.ok(tabButton.includes('role="tab"'), `${tabName} tab button must declare role="tab"`);
+    assert.ok(
+      tabButton.includes(`aria-controls="${panelId}"`),
+      `${tabName} tab button must declare aria-controls="${panelId}"`,
+    );
+    assert.ok(
+      tabButton.includes(`aria-selected={tab === '${tabName}'}`),
+      `${tabName} tab button must expose aria-selected`,
+    );
+    assert.ok(
+      tabButton.includes(`tabIndex={tab === '${tabName}' ? 0 : -1}`),
+      `${tabName} tab button must use roving tabIndex`,
+    );
+
+    const tabPanelTag = divOpenTags.find((tag) => tag.includes(`id="${panelId}"`));
+    assert.ok(tabPanelTag, `${tabName} tab content must declare id="${panelId}"`);
+    assert.ok(tabPanelTag.includes('role="tabpanel"'), `${tabName} tabpanel must declare role="tabpanel"`);
+    assert.ok(
+      tabPanelTag.includes(`aria-labelledby="${tabId}"`),
+      `${tabName} tabpanel must declare aria-labelledby="${tabId}"`,
+    );
+    assert.ok(tabPanelTag.includes('tabIndex={0}'), `${tabName} tabpanel must declare tabIndex={0}`);
+  }
 
   // 3. Ações de copiar (CopyButton) e exportar .json (Blob + createObjectURL + revokeObjectURL)
   assert.ok(comp.includes("from './copy-button'"), 'SolanaSwapVerifier must reuse CopyButton from ./copy-button');

@@ -1196,6 +1196,31 @@ jobs:
       uv_sync_args: "--package arkhe-rf --extra analytics --group dev"
       timeout_minutes: 15
 
+  openapi-contracts:
+    name: OpenAPI 3.1 Breaking-Change Compatibility Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with full history for base_ref diff
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run OpenAPI 3.1 compatibility tests and breaking-change gate
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          ALLOW_BREAKING: ${{ contains(github.event.pull_request.labels.*.name, 'contract-breaking-approved') }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v scripts/tests/test_check_openapi_breaking.py
+          args=(--check-breaking "${BASE_REF}")
+          if [ "${ALLOW_BREAKING}" = "true" ]; then
+            args+=(--allow-breaking)
+          fi
+          python3 scripts/check_openapi_breaking.py "${args[@]}"
+
   ci-evidence-gate:
     name: CI Fail-Closed Evidence Aggregator Gate
     needs:
@@ -1220,6 +1245,7 @@ jobs:
       - workflow-permissions-audit
       - pnpm-lockfile-guard
       - arkhe-rf-tests
+      - openapi-contracts
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1250,6 +1276,7 @@ jobs:
           ARKHE_NEED_WORKFLOW_PERMISSIONS_AUDIT: ${{ needs.workflow-permissions-audit.result }}
           ARKHE_NEED_PNPM_LOCKFILE_GUARD: ${{ needs.pnpm-lockfile-guard.result }}
           ARKHE_NEED_ARKHE_RF_TESTS: ${{ needs.arkhe-rf-tests.result }}
+          ARKHE_NEED_OPENAPI_CONTRACTS: ${{ needs.openapi-contracts.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -1274,7 +1301,8 @@ jobs:
             "pre-commit-validate:${ARKHE_NEED_PRE_COMMIT_VALIDATE:-}" \
             "workflow-permissions-audit:${ARKHE_NEED_WORKFLOW_PERMISSIONS_AUDIT:-}" \
             "pnpm-lockfile-guard:${ARKHE_NEED_PNPM_LOCKFILE_GUARD:-}" \
-            "arkhe-rf-tests:${ARKHE_NEED_ARKHE_RF_TESTS:-}"; do
+            "arkhe-rf-tests:${ARKHE_NEED_ARKHE_RF_TESTS:-}" \
+            "openapi-contracts:${ARKHE_NEED_OPENAPI_CONTRACTS:-}"; do
             job="${pair%%:*}"
             result="${pair#*:}"
             if [[ "$result" != "success" ]]; then
@@ -1285,4 +1313,4 @@ jobs:
           if [[ "$failed" -ne 0 ]]; then
             exit 1
           fi
-          echo "OK: todos os 21 jobs obrigatórios de evidência concluíram com result == 'success'."
+          echo "OK: todos os 22 jobs obrigatórios de evidência concluíram com result == 'success'."

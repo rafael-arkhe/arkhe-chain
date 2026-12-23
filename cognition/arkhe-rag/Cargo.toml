@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 llguidance = "1.2"
 # C++ binding: server target only, behind a feature so the default build
 # (and WASM) never needs CMake/C++. Compilation budget guard against
@@ -37,7 +38,6 @@ required-features = ["cross-encoder-onnx"]
 # NCM harness anchors under. No cycle: governance does not depend on rag.
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 ed25519-dalek.workspace = true
-tokio = { workspace = true, features = ["rt"] }
 
 [lints.rust]
 # `cargo kani` sets this cfg; registered per-crate as elsewhere in the workspace.

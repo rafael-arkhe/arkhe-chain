@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 pub use arkhe_core::WorkloadIdentity;
@@ -285,19 +285,46 @@ pub trait AnchorPersistence: Send + Sync {
     }
 }
 
+/// Linha JSONL tipada persistida pelo [`FileAnchorStore`], preservando o layout
+/// exato do contrato histórico sem alocação intermediária de `serde_json::Value`.
+#[derive(Debug, Serialize)]
+struct AnchorRecordLine<'a> {
+    record_hash: &'a str,
+    mmr_root: &'a str,
+    leaf_index: usize,
+    anchor_ref: &'a str,
+}
+
 /// Persistência de âncora em arquivo dedicado fora do banco SQLite WAL.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FileAnchorStore {
     path: PathBuf,
+    cached_file: Mutex<Option<File>>,
 }
 
 impl FileAnchorStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            cached_file: Mutex::new(None),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Invalida o descritor de arquivo em cache (por exemplo, após rotação,
+    /// reconciliação ou erro de I/O), forçando reabertura na próxima persistência.
+    pub fn invalidate_handle(&self) {
+        match self.cached_file.lock() {
+            Ok(mut guard) => {
+                *guard = None;
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = None;
+            }
+        }
     }
 }
 
@@ -308,52 +335,87 @@ impl AnchorPersistence for FileAnchorStore {
         mmr_root: Digest32,
         leaf_index: usize,
     ) -> Result<String, String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "falha ao criar diretório de âncora '{}': {e}",
-                        parent.display()
-                    )
-                })?;
-            }
-        }
-        let existed = self.path.exists();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("falha ao abrir âncora '{}': {e}", self.path.display()))?;
+        let record_hash_hex = record_hash.to_hex();
+        let mmr_root_hex = mmr_root.to_hex();
         let anchor_ref = format!(
             "file-anchor:{}:{}:{}",
             self.path.display(),
             leaf_index,
-            mmr_root.to_hex()
+            mmr_root_hex
         );
-        let line = serde_json::json!({
-            "record_hash": record_hash.to_hex(),
-            "mmr_root": mmr_root.to_hex(),
-            "leaf_index": leaf_index,
-            "anchor_ref": anchor_ref,
-        });
-        let serialized = serde_json::to_string(&line)
+        let record = AnchorRecordLine {
+            record_hash: &record_hash_hex,
+            mmr_root: &mmr_root_hex,
+            leaf_index,
+            anchor_ref: &anchor_ref,
+        };
+        let mut buf = Vec::with_capacity(256 + anchor_ref.len());
+        serde_json::to_writer(&mut buf, &record)
             .map_err(|e| format!("falha ao serializar registro de âncora: {e}"))?;
-        file.write_all(serialized.as_bytes())
-            .and_then(|_| file.write_all(b"\n"))
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("falha ao gravar âncora '{}': {e}", self.path.display()))?;
-        if !existed {
-            sync_parent_dir(&self.path).map_err(|e| {
-                format!(
+        buf.push(b'\n');
+
+        let mut guard = self
+            .cached_file
+            .lock()
+            .map_err(|_| "lock do arquivo de âncora envenenado".to_string())?;
+
+        let mut created_now = false;
+        if guard.is_none() {
+            if let Some(parent) = self.path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "falha ao criar diretório de âncora '{}': {e}",
+                            parent.display()
+                        )
+                    })?;
+                }
+            }
+            let existed = self.path.exists();
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let opened = options
+                .open(&self.path)
+                .map_err(|e| format!("falha ao abrir âncora '{}': {e}", self.path.display()))?;
+            *guard = Some(opened);
+            created_now = !existed;
+        }
+
+        let write_res = {
+            let file = guard
+                .as_mut()
+                .expect("arquivo de âncora inicializado acima");
+            file.write_all(&buf).and_then(|_| file.sync_data())
+        };
+        if let Err(e) = write_res {
+            *guard = None;
+            return Err(format!(
+                "falha ao gravar âncora '{}': {e}",
+                self.path.display()
+            ));
+        }
+
+        if created_now {
+            if let Err(e) = sync_parent_dir(&self.path) {
+                *guard = None;
+                return Err(format!(
                     "falha ao sincronizar diretório pai da âncora '{}': {e}",
                     self.path.display()
-                )
-            })?;
+                ));
+            }
         }
         Ok(anchor_ref)
     }
 
     fn reconcile_with_wal_tip(&self, committed_leaf_count: usize) -> Result<usize, String> {
+        // Fecha qualquer descritor em cache antes de ler ou substituir atomicamente o arquivo.
+        self.invalidate_handle();
+
         if !self.path.exists() || self.path.is_dir() {
             return Ok(0);
         }
@@ -421,17 +483,19 @@ impl AnchorPersistence for FileAnchorStore {
             );
             let tmp_path = self.path.with_file_name(tmp_name);
             {
-                let mut tmp_file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&tmp_path)
-                    .map_err(|e| {
-                        format!(
-                            "falha ao criar arquivo temporário de reconciliação '{}': {e}",
-                            tmp_path.display()
-                        )
-                    })?;
+                let mut tmp_options = OpenOptions::new();
+                tmp_options.create(true).write(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    tmp_options.mode(0o600);
+                }
+                let mut tmp_file = tmp_options.open(&tmp_path).map_err(|e| {
+                    format!(
+                        "falha ao criar arquivo temporário de reconciliação '{}': {e}",
+                        tmp_path.display()
+                    )
+                })?;
                 for line in &retained {
                     tmp_file
                         .write_all(line.as_bytes())
@@ -457,6 +521,7 @@ impl AnchorPersistence for FileAnchorStore {
                     self.path.display()
                 )
             })?;
+            self.invalidate_handle();
             sync_parent_dir(&self.path).map_err(|e| {
                 format!(
                     "falha ao sincronizar diretório pai após reconciliação de '{}': {e}",
