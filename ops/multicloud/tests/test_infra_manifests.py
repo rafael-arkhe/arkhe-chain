@@ -1970,6 +1970,33 @@ class InfraManifestTests(unittest.TestCase):
             self.assertIn("var.budget_alert_thresholds_pct", aws_budget_body)
             self.assertIn("aws_budgets_budget.monthly.id", module_texts[aws_mod])
 
+            cost_filter = re.search(
+                r"cost_filter\s*\{(?P<body>.*?)\n\s*\}",
+                aws_budget_body,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                cost_filter,
+                f"aws_budgets_budget.monthly em {aws_mod} deve declarar bloco cost_filter",
+            )
+            cost_filter_body = cost_filter.group("body")
+            self.assertRegex(cost_filter_body, r'name\s*=\s*"TagKeyValue"')
+            self.assertRegex(
+                cost_filter_body,
+                r'format\(\s*"user:cost_center\$%s"\s*,\s*var\.cost_center\s*\)',
+                f"cost_filter em {aws_mod} deve filtrar por user:cost_center",
+            )
+            self.assertRegex(
+                cost_filter_body,
+                r'format\(\s*"user:environment\$%s"\s*,\s*var\.environment\s*\)',
+                f"cost_filter em {aws_mod} deve filtrar por user:environment",
+            )
+            self.assertRegex(
+                cost_filter_body,
+                rf'(?:format\(\s*"user:module\$%s"\s*,\s*"{re.escape(aws_mod)}"\s*\)|"user:module\${re.escape(aws_mod)}")',
+                f"cost_filter em {aws_mod} deve isolar o orçamento por user:module${aws_mod}",
+            )
+
         azure_budget = re.search(
             r'resource\s+"azurerm_consumption_budget_resource_group"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
             module_texts["azure-aks"],
@@ -1987,6 +2014,113 @@ class InfraManifestTests(unittest.TestCase):
             "azurerm_consumption_budget_resource_group.monthly.id",
             module_texts["azure-aks"],
         )
+        azure_filter = re.search(
+            r"filter\s*\{(?P<body>.*?)\n\s{2}\}",
+            azure_budget_body,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            azure_filter,
+            "azurerm_consumption_budget_resource_group.monthly em azure-aks deve declarar bloco filter",
+        )
+        azure_filter_body = azure_filter.group("body")
+        self.assertRegex(
+            azure_filter_body,
+            r'tag\s*\{\s*name\s*=\s*"cost_center"\s*values\s*=\s*\[var\.cost_center\]\s*\}',
+            "filter em azure-aks deve filtrar por tag cost_center",
+        )
+        self.assertRegex(
+            azure_filter_body,
+            r'tag\s*\{\s*name\s*=\s*"environment"\s*values\s*=\s*\[var\.environment\]\s*\}',
+            "filter em azure-aks deve filtrar por tag environment",
+        )
+        self.assertRegex(
+            azure_filter_body,
+            r'tag\s*\{\s*name\s*=\s*"module"\s*values\s*=\s*\["azure-aks"\]\s*\}',
+            'filter em azure-aks deve isolar o orçamento com tag { name = "module" values = ["azure-aks"] }',
+        )
+
+        # 3b. Propagação de tags = local.finops_tags em recursos de rede/auditoria e política OPA
+        expected_tagged_resources = {
+            "aws-eks": (
+                ("aws_security_group", "workload_plane"),
+                ("aws_security_group", "data_plane"),
+                ("aws_cloudwatch_log_group", "vpc_flow_logs"),
+                ("aws_iam_role", "vpc_flow_logs"),
+                ("aws_flow_log", "this"),
+                ("aws_budgets_budget", "monthly"),
+            ),
+            "azure-aks": (
+                ("azurerm_kubernetes_cluster", "this"),
+                ("azurerm_network_security_group", "workload_plane"),
+                ("azurerm_network_security_group", "data_plane"),
+                ("azurerm_network_watcher_flow_log", "workload_plane"),
+                ("azurerm_network_watcher_flow_log", "data_plane"),
+            ),
+        }
+        for mod_name, resources in expected_tagged_resources.items():
+            tf_text = module_texts[mod_name]
+            for rtype, rname in resources:
+                res_match = re.search(
+                    rf'resource\s+"{re.escape(rtype)}"\s+"{re.escape(rname)}"\s*\{{(?P<body>.*?)\n\}}',
+                    tf_text,
+                    flags=re.DOTALL,
+                )
+                self.assertIsNotNone(
+                    res_match,
+                    f"Recurso {rtype}.{rname} ausente em {mod_name}/main.tf",
+                )
+                self.assertRegex(
+                    res_match.group("body"),
+                    r"\btags\s*=\s*local\.finops_tags\b",
+                    f"{rtype}.{rname} em {mod_name}/main.tf deve propagar tags = local.finops_tags",
+                )
+
+        tf_rego = TERRAFORM_REGO.read_text(encoding="utf-8")
+        tagged_types_match = re.search(
+            r"finops_tagged_resource_types\s*:=\s*\{(?P<body>.*?)\}",
+            tf_rego,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            tagged_types_match,
+            "terraform.rego deve declarar conjunto finops_tagged_resource_types",
+        )
+        tagged_types_body = tagged_types_match.group("body")
+        for required_rtype in (
+            "aws_s3_bucket",
+            "azurerm_storage_account",
+            "azurerm_kubernetes_cluster",
+            "aws_budgets_budget",
+            "aws_flow_log",
+            "aws_security_group",
+            "aws_cloudwatch_log_group",
+            "aws_iam_role",
+            "azurerm_network_security_group",
+            "azurerm_network_watcher_flow_log",
+        ):
+            self.assertIn(
+                f'"{required_rtype}"',
+                tagged_types_body,
+                f"terraform.rego finops_tagged_resource_types deve auditar {required_rtype}",
+            )
+
+        locals_finops_match = re.search(
+            r"locals_has_finops_tags\s+if\s*\{(?P<body>.*?)\}",
+            tf_rego,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            locals_finops_match,
+            "terraform.rego deve declarar regra locals_has_finops_tags",
+        )
+        locals_finops_body = locals_finops_match.group("body")
+        for required_key in ("cost_center", "environment", "module"):
+            self.assertIn(
+                f'"{required_key}"',
+                locals_finops_body,
+                f"terraform.rego locals_has_finops_tags deve exigir chave {required_key}",
+            )
 
         # 4. Propagação nos ambientes dev e routing
         dev_env = DEV_ENV_TF.read_text(encoding="utf-8")
