@@ -1,6 +1,7 @@
 'use client';
 
 import type { ReactNode } from 'react';
+import Link from 'next/link';
 import { LoadingCards, Notice } from '@arkhe/ui';
 
 export interface PublicMainProps {
@@ -33,9 +34,12 @@ export interface QueryPanelStateProps {
   errorMessage?: string;
   onRetry?: () => void;
   retryLabel?: string;
+  retryDisabled?: boolean;
+  fallbackHref?: string;
+  fallbackLabel?: string;
   isEmpty?: boolean;
   emptyMessage?: string;
-  children: ReactNode;
+  children?: ReactNode;
 }
 
 export function QueryPanelState({
@@ -45,6 +49,9 @@ export function QueryPanelState({
   errorMessage = 'Não foi possível carregar os dados deste painel.',
   onRetry,
   retryLabel = 'Tentar novamente',
+  retryDisabled = false,
+  fallbackHref,
+  fallbackLabel = 'Voltar',
   isEmpty = false,
   emptyMessage,
   children,
@@ -63,16 +70,26 @@ export function QueryPanelState({
       <div className="query-panel-error">
         <Notice error>
           <span className="query-panel-error-text">{resolvedMessage}</span>
-          {onRetry ? (
-            <button
-              type="button"
-              className="billing-retry-btn"
-              onClick={() => {
-                onRetry();
-              }}
-            >
-              {retryLabel}
-            </button>
+          {onRetry || fallbackHref ? (
+            <div className="query-panel-error-actions">
+              {onRetry ? (
+                <button
+                  type="button"
+                  className="billing-retry-btn"
+                  disabled={retryDisabled}
+                  onClick={() => {
+                    onRetry();
+                  }}
+                >
+                  {retryLabel}
+                </button>
+              ) : null}
+              {fallbackHref ? (
+                <Link href={fallbackHref} className="billing-retry-btn query-panel-fallback-link">
+                  {fallbackLabel}
+                </Link>
+              ) : null}
+            </div>
           ) : null}
         </Notice>
       </div>

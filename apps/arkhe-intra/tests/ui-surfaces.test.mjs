@@ -2431,3 +2431,88 @@ test('unauthenticated Shell preserves pathname and search in /login?next= redire
     'gate não autenticado em components/shell.tsx deve montar href via buildLoginRedirectHref(pathname, window.location.search)',
   );
 });
+
+test('arkhe-intra core workflows provide inline retry recovery via QueryPanelState', () => {
+  // 1. Contrato estendido em components/ui.tsx
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.match(
+    uiSrc,
+    /import\s+Link\s+from\s+['"]next\/link['"]/,
+    'components/ui.tsx deve importar Link de next/link para fallbackHref',
+  );
+  const propsMatch = uiSrc.match(/export interface QueryPanelStateProps\s*\{([\s\S]*?)\}/);
+  assert.ok(propsMatch, 'components/ui.tsx deve exportar QueryPanelStateProps');
+  const propsBody = propsMatch[1];
+  assert.match(propsBody, /\bretryDisabled\?:\s*boolean\b/, 'QueryPanelStateProps deve expor retryDisabled?: boolean');
+  assert.match(propsBody, /\bfallbackHref\?:\s*string\b/, 'QueryPanelStateProps deve expor fallbackHref?: string');
+  assert.match(propsBody, /\bfallbackLabel\?:\s*string\b/, 'QueryPanelStateProps deve expor fallbackLabel?: string');
+  assert.match(
+    uiSrc,
+    /disabled=\{retryDisabled\}/,
+    'QueryPanelState deve repassar disabled={retryDisabled} ao botão Tentar novamente',
+  );
+  assert.match(
+    uiSrc,
+    /<Link\b[^>]*href=\{fallbackHref\}[^>]*>[\s\S]*?\{fallbackLabel\}[\s\S]*?<\/Link>/,
+    'QueryPanelState deve renderizar Link do Next.js para fallbackHref com fallbackLabel',
+  );
+
+  const billingCss = readFileSync(join(root, 'app/billing.css'), 'utf8');
+  assert.match(
+    billingCss,
+    /\.billing-retry-btn:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'app/billing.css deve definir foco visível WCAG 2.2 com var(--arkhe-focus-ring) em .billing-retry-btn',
+  );
+
+  // 2. Home (app/page.tsx): QueryPanelState conectado a dashboard.refetch() e dashboard.isFetching
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.equal(
+    homeSrc.includes('{dashboard.error ? <Notice error>{dashboard.error.message}</Notice> : null}'),
+    false,
+    'app/page.tsx não deve renderizar bloco cru <Notice error> para dashboard.error',
+  );
+  assert.match(
+    homeSrc,
+    /<QueryPanelState[\s\S]*?isError=\{Boolean\(dashboard\.error\)\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}/,
+    'app/page.tsx deve usar QueryPanelState conectado a dashboard.refetch() e dashboard.isFetching',
+  );
+
+  // 3. Biblioteca de documentos (components/document-list.tsx)
+  const docListSrc = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
+  assert.equal(
+    docListSrc.includes('<Notice error>{dashboard.error.message}</Notice>'),
+    false,
+    'components/document-list.tsx não deve renderizar bloco cru <Notice error> para dashboard.error',
+  );
+  assert.match(
+    docListSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{dashboard\.isPending\}[\s\S]*?isError=\{Boolean\(dashboard\.error\)\}[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}/,
+    'components/document-list.tsx deve usar QueryPanelState conectado a dashboard.refetch() e dashboard.isFetching',
+  );
+
+  // 4. Detalhe do documento (components/document-detail.tsx)
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  assert.equal(
+    docDetailSrc.includes("if (!doc.data) return <Notice error>{doc.error?.message || 'Documento não encontrado.'}</Notice>;"),
+    false,
+    'components/document-detail.tsx não deve renderizar bloco cru <Notice error> para falha/ausência de doc.data',
+  );
+  assert.match(
+    docDetailSrc,
+    /<QueryPanelState[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+doc\.refetch\(\)\}[\s\S]*?retryDisabled=\{doc\.isFetching\}[\s\S]*?fallbackHref="\/documentos"/,
+    'components/document-detail.tsx deve usar QueryPanelState com doc.refetch(), doc.isFetching e fallbackHref="/documentos"',
+  );
+
+  // 5. Catálogo de planos em /faturamento (app/faturamento/page.tsx)
+  const billingSrc = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+  assert.equal(
+    /plansQuery\.isError\s*\?\s*<Notice error>/.test(billingSrc),
+    false,
+    'app/faturamento/page.tsx não deve renderizar bloco cru <Notice error> para plansQuery.isError',
+  );
+  assert.match(
+    billingSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{plansQuery\.isPending\}[\s\S]*?isError=\{plansQuery\.isError\}[\s\S]*?error=\{plansQuery\.error\}[\s\S]*?errorMessage="Não foi possível carregar o catálogo de planos comerciais\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+plansQuery\.refetch\(\)\}[\s\S]*?retryDisabled=\{plansQuery\.isFetching\}/,
+    'app/faturamento/page.tsx deve envolver o catálogo de planos em QueryPanelState conectado a plansQuery.refetch() e plansQuery.isFetching',
+  );
+});
