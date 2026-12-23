@@ -1,11 +1,13 @@
 'use client';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
 import { api } from '@/lib/client';
 import {
+  clearResettableTimer,
   DEFAULT_API_KEY_FILTERS,
   filterApiKeys,
+  scheduleResettableTimer,
   type ApiKeyEnvironmentFilter,
   type ApiKeyFilterState,
   type ApiKeyStatusFilter,
@@ -115,6 +117,15 @@ export function ApiKeysTab() {
   const [filters, setFilters] = useState<ApiKeyFilterState>({ ...DEFAULT_API_KEY_FILTERS });
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const secretCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const curlCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clearResettableTimer(secretCopyTimerRef);
+      clearResettableTimer(curlCopyTimerRef);
+    };
+  }, []);
 
   const keys = keysQuery.data?.keys ?? [];
   const filteredKeys = useMemo(() => filterApiKeys(keys, filters), [keys, filters]);
@@ -180,6 +191,8 @@ export function ApiKeysTab() {
         secret: created.secret,
       });
       setSecretVisible(false);
+      clearResettableTimer(secretCopyTimerRef);
+      clearResettableTimer(curlCopyTimerRef);
       setCopied(false);
       setCopiedCurl(false);
       setCopyAnnouncement(`Chave de API ${created.key.name} criada. Copie o segredo agora.`);
@@ -208,6 +221,8 @@ export function ApiKeysTab() {
         secret: rotated.secret,
       });
       setSecretVisible(false);
+      clearResettableTimer(secretCopyTimerRef);
+      clearResettableTimer(curlCopyTimerRef);
       setCopied(false);
       setCopiedCurl(false);
       setCopyAnnouncement(`Chave de API ${rotated.key.name} rotacionada. Copie o novo segredo agora.`);
@@ -246,10 +261,13 @@ export function ApiKeysTab() {
     if (!reveal) return;
     try {
       await navigator.clipboard.writeText(reveal.secret);
+      setError('');
       setCopied(true);
       setCopyAnnouncement('Chave de API copiada para a área de transferência.');
-      setTimeout(() => setCopied(false), 2000);
+      scheduleResettableTimer(secretCopyTimerRef, () => setCopied(false), 2000);
     } catch {
+      clearResettableTimer(secretCopyTimerRef);
+      setCopied(false);
       setError('Não foi possível copiar a chave. Confira a permissão do navegador.');
       setCopyAnnouncement('Não foi possível copiar a chave de API.');
     }
@@ -259,10 +277,13 @@ export function ApiKeysTab() {
     if (!reveal) return;
     try {
       await navigator.clipboard.writeText(buildVerifyCurlSnippet(reveal.secret, reveal.seat));
+      setError('');
       setCopiedCurl(true);
       setCopyAnnouncement('Comando curl copiado para a área de transferência.');
-      setTimeout(() => setCopiedCurl(false), 2000);
+      scheduleResettableTimer(curlCopyTimerRef, () => setCopiedCurl(false), 2000);
     } catch {
+      clearResettableTimer(curlCopyTimerRef);
+      setCopiedCurl(false);
       setError('Não foi possível copiar o comando curl. Confira a permissão do navegador.');
       setCopyAnnouncement('Não foi possível copiar o comando curl.');
     }
@@ -332,7 +353,13 @@ export function ApiKeysTab() {
               type="button"
               className="api-key-dismiss-btn"
               aria-label="Fechar aviso da chave"
-              onClick={() => setReveal(null)}
+              onClick={() => {
+                clearResettableTimer(secretCopyTimerRef);
+                clearResettableTimer(curlCopyTimerRef);
+                setCopied(false);
+                setCopiedCurl(false);
+                setReveal(null);
+              }}
             >
               <X size={16} />
             </button>

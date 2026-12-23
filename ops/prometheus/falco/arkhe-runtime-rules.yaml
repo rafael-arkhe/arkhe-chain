@@ -25,8 +25,31 @@
 - list: arkhe_allowed_egress_ports
   items: [53, 443, 5432, 6379, 8080, 8787, 9090, 9091, 4317, 4318]
 
+- list: arkhe_audit_evidence_paths
+  items:
+    - /var/log/arkhe
+    - "*.wal"
+    - "*-wal"
+    - "*.sqlite-wal"
+    - "witness*.db"
+    - /var/lib/arkhe/evidence
+    - /var/lib/arkhe/v1
+    - /var/lib/arkhe/h5
+
 - macro: arkhe_container
   condition: container.id != host
+
+- macro: arkhe_audit_evidence_target
+  condition: >
+    (fd.name pmatch (arkhe_audit_evidence_paths) or
+     fd.name startswith /var/log/arkhe or
+     fd.name startswith /var/lib/arkhe/evidence or
+     fd.name startswith /var/lib/arkhe/v1 or
+     fd.name startswith /var/lib/arkhe/h5 or
+     fd.name endswith .wal or
+     fd.name endswith -wal or
+     fd.name endswith .sqlite-wal or
+     (fd.name contains witness and fd.name endswith .db))
 
 - rule: Arkhe Terminal Shell in Container
   desc: Detecta execução interativa ou não interativa de shell dentro de container Arkhe.
@@ -92,4 +115,18 @@
     (user=%user.name uid=%user.uid pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmdline=%proc.cmdline)
   priority: CRITICAL
   tags: [arkhe, soc, siem, privilege_escalation, mitre_privilege_escalation]
+  enabled: true
+
+- rule: Arkhe Audit Log or Evidence Tampering
+  desc: Detecta remoção, truncamento ou adulteração de logs de auditoria, arquivos WAL, bancos SQLite de testemunha ou evidências V1/H5 em container Arkhe.
+  condition: >
+    arkhe_container and arkhe_audit_evidence_target and
+    (evt.type in (unlink, unlinkat, rename, renameat, renameat2, truncate, ftruncate) or
+     (open_write and (evt.arg.flags contains O_TRUNC or proc.name in (rm, shred, truncate, srm, wipe))))
+  output: >
+    Remoção, truncamento ou adulteração de log de auditoria ou evidência detectada em container Arkhe
+    (user=%user.name pod=%k8s.pod.name ns=%k8s.ns.name container=%container.name
+    file=%fd.name syscall=%evt.type proc=%proc.name cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [arkhe, soc, siem, container, mitre_defense_evasion, mitre_atlas_indicator_removal, arkhe_soc]
   enabled: true

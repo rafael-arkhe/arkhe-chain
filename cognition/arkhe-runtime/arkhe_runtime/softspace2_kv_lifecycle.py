@@ -1,71 +1,105 @@
-"""Contratos executáveis Softspace² (M1, M1b e M2) para ciclo de vida de KV cache.
+"""Contratos executáveis dos módulos Softspace² M1, M1b e M2 para ciclo de vida de KV cache.
 
-Define os tipos imutáveis, protocolos e o controlador fail-closed para:
-- **M1**: ciclo de vida de blocos KV e orçamento de memória em GB decimais
-  (`1 GB = 1_000_000_000 bytes`), com piso obrigatório de `13.5 GB` decimais para o
-  perfil `27b-4bit`;
-- **M1b**: paging (`HOT -> WARM -> COLD`) e eviction (`-> ZEROIZED`) determinísticos
-  guiados por `seed` fixa, sem dependência de relógio de parede ou entropia do SO;
-- **M2**: isolamento multi-tenant por época monotônica (`TenantIsolationEpoch`),
-  zeragem física de buffers na troca de tenant e acoplamento fail-closed ao
-  `RetrievalSecurityContext` de `cognition/arkhe-rag` (PR #1664) e aos contratos de
-  serving de `apps/arkhe-ask/src/providers/local_serving.rs`.
+Este módulo define e implementa os contratos fail-closed para:
+- **M1:** ciclo de vida de blocos KV (`HOT`, `WARM_PAGED`, `EVICTED`, `ZEROIZED`) sob
+  orçamento exato em **GB decimais** (`10^9` bytes, piso `13.5` GB decimais para `27b-4bit`);
+- **M1b:** paging e eviction determinísticos governados por seed fixa;
+- **M2:** isolamento multi-tenant com zeragem/invalidação na troca de tenant, acoplado
+  ao contrato `RetrievalSecurityContext` de `cognition/arkhe-rag/src/retrieval.rs` (PR #1664)
+  e ao contrato de serving local de `apps/arkhe-ask/src/providers/local_serving.rs`.
 
-A inicialização é condicionada ao fechamento integral da Phase 0 (`OD-01`–`OD-25`).
-Este módulo não instancia novo servidor de inferência nem índice RAG paralelo.
+Nenhuma implementação paralela de servidor de inferência ou índice RAG é introduzida aqui.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum, IntEnum
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
-# 1 GB decimal = 10^9 bytes (nunca confundir com GiB = 1024^3).
-DECIMAL_GB_BYTES: int = 1_000_000_000
+# ---------------------------------------------------------------------------
+# Constantes canônicas Softspace² (Phase 0, SS-I1..SS-I8, TM-01..TM-08)
+# ---------------------------------------------------------------------------
 
-# Perfil 27B 4-bit e piso normativo em GB decimais (SS-I2 / TM-03).
-PROFILE_27B_4BIT: str = "27b-4bit"
-MIN_DECIMAL_GB_27B_4BIT: Decimal = Decimal("13.5")
+BYTES_PER_DECIMAL_GB: int = 1_000_000_000
+MIN_27B_4BIT_DECIMAL_GB: Decimal = Decimal("13.5")
+MIN_27B_4BIT_BYTES: int = 13_500_000_000
 
-# Fechamento normativo obrigatório da Phase 0 (OD-01..OD-25).
-PHASE0_OPEN_DECISION_IDS: tuple[str, ...] = tuple(f"OD-{idx:02d}" for idx in range(1, 26))
+PHASE0_OPEN_DECISIONS: tuple[str, ...] = tuple(f"OD-{index:02d}" for index in range(1, 26))
 
-# Catálogo normativo de invariantes (SS-I1..SS-I8) e mitigações (TM-01..TM-08).
-SOFTSPACE2_INVARIANTS: tuple[str, ...] = tuple(f"SS-I{idx}" for idx in range(1, 9))
-SOFTSPACE2_MITIGATIONS: tuple[str, ...] = tuple(f"TM-{idx:02d}" for idx in range(1, 9))
+SOFTSPACE2_INVARIANTS: tuple[str, ...] = (
+    "SS-I1",
+    "SS-I2",
+    "SS-I3",
+    "SS-I4",
+    "SS-I5",
+    "SS-I6",
+    "SS-I7",
+    "SS-I8",
+)
 
-# Nome canônico da métrica compartilhada com cognition/arkhe-rag/src/retrieval.rs.
-METRIC_RAG_SECURITY_REJECTIONS_TOTAL: str = "arkhe_rag_security_rejections_total"
+SOFTSPACE2_THREAT_MITIGATIONS: tuple[str, ...] = (
+    "TM-01",
+    "TM-02",
+    "TM-03",
+    "TM-04",
+    "TM-05",
+    "TM-06",
+    "TM-07",
+    "TM-08",
+)
 
-_EPOCH_TOKEN_DOMAIN: bytes = b"ARKHE_SOFTSPACE2_TENANT_EPOCH_V1"
-
-
-class KvLifecycleError(ValueError):
-    """Erro fail-closed emitido por violações de contrato Softspace² (`SS-I1`–`SS-I8`)."""
-
-
-class Phase0GateError(KvLifecycleError):
-    """Erro fail-closed quando a Phase 0 (`OD-01`–`OD-25`) não está integralmente fechada."""
-
-
-class BudgetViolationError(KvLifecycleError):
-    """Erro fail-closed para violações de orçamento decimal ou exaustão por blocos pinados."""
-
-
-class TenantIsolationError(KvLifecycleError):
-    """Erro fail-closed para violações de isolamento multi-tenant ou segurança de retrieval."""
+SUPPORTED_SERVING_BACKENDS: tuple[str, ...] = ("ollama", "vllm", "azure")
 
 
-class IntegrityViolationError(KvLifecycleError):
-    """Erro fail-closed para adulteração de payload ou transição ilegal de estado de bloco KV."""
+# ---------------------------------------------------------------------------
+# Utilitários puros de validação, hashing e zeragem
+# ---------------------------------------------------------------------------
+
+
+def _is_non_empty_trimmed(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _is_sha256_hex(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_27b_4bit_profile(model_profile: str) -> bool:
+    normalized = model_profile.lower().replace("-", "").replace("_", "").replace(" ", "")
+    return "27b" in normalized and "4bit" in normalized
+
+
+def _zeroize_buffer(buffer: bytearray) -> bool:
+    """Sobrescreve o buffer de payload KV in-place com bytes `0x00` (`TM-02`)."""
+    if buffer:
+        buffer[:] = bytes(len(buffer))
+    return all(byte == 0 for byte in buffer)
+
+
+def _canonical_sha256(payload: object) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Enumerações e exceções fail-closed
+# ---------------------------------------------------------------------------
 
 
 class ClearanceLevel(IntEnum):
-    """Nível hierárquico de clearance em paridade com `cognition/arkhe-rag/src/retrieval.rs`."""
+    """Espelho canônico de `ClearanceLevel` em `cognition/arkhe-rag/src/retrieval.rs`."""
 
     PUBLIC = 0
     INTERNAL = 1
@@ -73,850 +107,1269 @@ class ClearanceLevel(IntEnum):
     RESTRICTED = 3
 
 
-class ServingBackendKind(str, Enum):
-    """Backends canônicos em paridade com `apps/arkhe-ask/src/providers/local_serving.rs`."""
+class ChunkRejectionReason(str, Enum):
+    """Espelho canônico de `ChunkRejectionReason` em `cognition/arkhe-rag/src/retrieval.rs`."""
 
-    OLLAMA = "ollama"
-    VLLM_OPENAI_COMPATIBLE = "vllm_openai_compatible"
-    AZURE = "azure"
+    MISSING_TENANT_ID = "MissingTenantId"
+    CROSS_TENANT_MISMATCH = "CrossTenantMismatch"
+    MISSING_CLEARANCE_LEVEL = "MissingClearanceLevel"
+    INSUFFICIENT_CLEARANCE = "InsufficientClearance"
+    INSUFFICIENT_ROLE = "InsufficientRole"
+    INVALID_CHUNK_METADATA = "InvalidChunkMetadata"
 
 
 class KvTier(str, Enum):
-    """Camadas válidas do ciclo de vida de blocos KV (M1/M1b/M2)."""
+    """Estados canônicos do ciclo de vida de um bloco KV (M1 / M1b / M2)."""
 
-    HOT = "hot"
-    WARM = "warm"
-    COLD = "cold"
-    EVICTED = "evicted"
-    ZEROIZED = "zeroized"
-
-
-def _validate_non_empty_trimmed(value: str, field_name: str) -> str:
-    if not isinstance(value, str):
-        raise KvLifecycleError(f"FAIL_CLOSED: {field_name} deve ser string")
-    trimmed = value.strip()
-    if not trimmed or value != trimmed:
-        raise TenantIsolationError(
-            f"FAIL_CLOSED: {field_name} obrigatório e sem espaços nas extremidades"
-        )
-    return value
+    HOT = "HOT"
+    WARM_PAGED = "WARM_PAGED"
+    EVICTED = "EVICTED"
+    ZEROIZED = "ZEROIZED"
 
 
-def _validate_sha256_hex(value: str, field_name: str) -> str:
-    cleaned = _validate_non_empty_trimmed(value, field_name)
-    raw_hex = cleaned[2:] if cleaned.startswith(("0x", "0X")) else cleaned
-    if len(raw_hex) != 64:
-        raise KvLifecycleError(f"FAIL_CLOSED: {field_name} deve conter digest SHA-256 de 64 hex")
-    try:
-        bytes.fromhex(raw_hex)
-    except ValueError as exc:
-        raise KvLifecycleError(f"FAIL_CLOSED: {field_name} contém hexadecimal inválido") from exc
-    return raw_hex.lower()
+class KvLifecycleError(ValueError):
+    """Erro fail-closed emitido quando um invariante `SS-I1..SS-I8` ou mitigação `TM-01..TM-08` é violado."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        invariant: str | None = None,
+        mitigation: str | None = None,
+    ) -> None:
+        self.invariant = invariant
+        self.mitigation = mitigation
+        prefix = "FAIL_CLOSED:"
+        tags = [tag for tag in (invariant, mitigation) if tag]
+        tag_str = f" [{'/'.join(tags)}]" if tags else ""
+        full_message = message if message.startswith(prefix) else f"{prefix}{tag_str} {message}"
+        super().__init__(full_message)
 
 
-def _parse_decimal_strict(value: Decimal | int | str, field_name: str) -> Decimal:
-    if isinstance(value, bool) or isinstance(value, float):
-        raise BudgetViolationError(
-            f"FAIL_CLOSED: {field_name} rejeita float/bool; utilize Decimal, int ou str decimal"
-        )
-    try:
-        parsed = value if isinstance(value, Decimal) else Decimal(str(value))
-    except (InvalidOperation, ValueError) as exc:
-        raise BudgetViolationError(f"FAIL_CLOSED: {field_name} decimal inválido") from exc
-    if not parsed.is_finite():
-        raise BudgetViolationError(f"FAIL_CLOSED: {field_name} deve ser decimal finito")
-    return parsed
+# ---------------------------------------------------------------------------
+# Contratos de acoplamento canônico (Phase 0, arkhe-rag, arkhe-ask)
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class Phase0ClosureGate:
-    """Portão fail-closed que condiciona M1/M1b/M2 ao fechamento de `OD-01`–`OD-25`."""
+    """Pré-condição fail-closed de fechamento da Phase 0 (`OD-01`–`OD-25`) para `SS-I1`/`TM-08`."""
 
     closed_decisions: frozenset[str]
-    artifact_digest: str
+    closure_manifest_sha256: str
 
     def validate(self) -> None:
-        """Valida que todas as decisões `OD-01`–`OD-25` estão fechadas com digest íntegro."""
-        _validate_sha256_hex(self.artifact_digest, "artifact_digest")
-        missing = sorted(set(PHASE0_OPEN_DECISION_IDS) - set(self.closed_decisions))
+        """Valida que todas as decisões `OD-01`–`OD-25` estão fechadas."""
+        if not _is_sha256_hex(self.closure_manifest_sha256):
+            raise KvLifecycleError(
+                "closure_manifest_sha256 inválido: esperado digest SHA-256 de 64 hex",
+                invariant="SS-I1",
+                mitigation="TM-08",
+            )
+        missing = [od for od in PHASE0_OPEN_DECISIONS if od not in self.closed_decisions]
         if missing:
-            raise Phase0GateError(
-                f"FAIL_CLOSED: Phase 0 incompleta; decisões abertas: {', '.join(missing)}"
+            raise KvLifecycleError(
+                f"Phase 0 incompleta; decisões abertas bloqueiam ativação de M1/M1b/M2: {', '.join(missing)}",
+                invariant="SS-I1",
+                mitigation="TM-08",
             )
 
 
 @dataclass(frozen=True)
-class ServingContractBinding:
-    """Vínculo ao contrato de serving canônico de `apps/arkhe-ask/src/providers/local_serving.rs`."""
-
-    backend: ServingBackendKind
-    model_id: str
-    model_digest: str
-    context_tokens: int
-    max_output_tokens: int
-    temperature: Decimal = Decimal("0")
-
-    def validate(self) -> None:
-        """Valida que o contrato de serving está fixado por digest e pronto para replay."""
-        if not isinstance(self.backend, ServingBackendKind):
-            raise KvLifecycleError("FAIL_CLOSED: backend de serving inválido")
-        _validate_non_empty_trimmed(self.model_id, "model_id")
-        _validate_non_empty_trimmed(self.model_digest, "model_digest")
-        if self.context_tokens <= 0 or self.max_output_tokens <= 0:
-            raise KvLifecycleError(
-                "FAIL_CLOSED: context_tokens e max_output_tokens devem ser positivos"
-            )
-        temp = _parse_decimal_strict(self.temperature, "temperature")
-        if temp != Decimal("0"):
-            raise KvLifecycleError(
-                "FAIL_CLOSED: temperature deve ser Decimal('0') para determinismo estrito"
-            )
-
-
-@dataclass(frozen=True)
-class RetrievalSecurityContext:
-    """Espelho fail-closed do `RetrievalSecurityContext` de `cognition/arkhe-rag` (PR #1664)."""
+class RetrievalSecurityContextBinding:
+    """Acoplamento contratual ao `RetrievalSecurityContext` de `cognition/arkhe-rag/src/retrieval.rs`."""
 
     tenant_id: str
     principal_roles: frozenset[str]
     clearance_level: ClearanceLevel
 
     def validate(self) -> None:
-        """Valida invariantes estruturais em paridade com `arkhe-rag/src/retrieval.rs`."""
-        _validate_non_empty_trimmed(self.tenant_id, "tenant_id")
+        """Valida invariantes estruturais de tenant e papéis em modo fail-closed."""
+        if not _is_non_empty_trimmed(self.tenant_id):
+            raise KvLifecycleError(
+                "tenant_id obrigatório e sem espaços nas extremidades",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
         if not isinstance(self.clearance_level, ClearanceLevel):
-            raise TenantIsolationError("FAIL_CLOSED: clearance_level inválido")
+            raise KvLifecycleError(
+                "clearance_level inválido para RetrievalSecurityContext",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
         for role in self.principal_roles:
-            _validate_non_empty_trimmed(role, "principal_roles")
+            if not _is_non_empty_trimmed(role):
+                raise KvLifecycleError(
+                    "principal_roles não pode conter papéis vazios ou com espaços",
+                    invariant="SS-I7",
+                    mitigation="TM-06",
+                )
 
 
 @dataclass(frozen=True)
-class RetrievalChunkRef:
-    """Referência de chunk candidato submetido à filtragem row-level antes do binding ao KV."""
+class RetrievalChunkBinding:
+    """Espelho contratual de `RetrievedChunkCandidate` de `cognition/arkhe-rag/src/retrieval.rs`."""
 
     chunk_id: str
+    score: float
+    text: str
     tenant_id: str | None
     clearance_level: ClearanceLevel | None
     allowed_roles: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
-class KvBlockId:
-    """Identificador canônico imutável de um bloco KV vinculado a tenant e época."""
+class RetrievalRejectionAudit:
+    """Registro de auditoria emitido para chunk rejeitado pelo filtro fail-closed."""
 
+    chunk_id: str
+    reason: ChunkRejectionReason
+
+
+@dataclass(frozen=True)
+class RetrievalAuthorizationReport:
+    """Resultado da autorização de chunks para hidratação segura de KV cache."""
+
+    authorized: tuple[RetrievalChunkBinding, ...]
+    rejections: tuple[RetrievalRejectionAudit, ...]
+
+
+@dataclass(frozen=True)
+class LocalServingContractBinding:
+    """Acoplamento contratual a `apps/arkhe-ask/src/providers/local_serving.rs` (`ServingBackendConfig`)."""
+
+    backend: Literal["ollama", "vllm", "azure"]
+    model_id: str
+    model_profile: str
+    model_digest: str
+    context_tokens: int
+    max_output_tokens: int
+
+    def validate(self) -> None:
+        """Valida pinagem de `model_digest` e limites de contexto em modo fail-closed."""
+        if self.backend not in SUPPORTED_SERVING_BACKENDS:
+            raise KvLifecycleError(
+                f"backend de serving não suportado: {self.backend!r}",
+                invariant="SS-I8",
+                mitigation="TM-07",
+            )
+        if not _is_non_empty_trimmed(self.model_id):
+            raise KvLifecycleError(
+                "model_id obrigatório e sem espaços nas extremidades",
+                invariant="SS-I8",
+                mitigation="TM-07",
+            )
+        if not _is_non_empty_trimmed(self.model_profile):
+            raise KvLifecycleError(
+                "model_profile obrigatório e sem espaços nas extremidades",
+                invariant="SS-I8",
+                mitigation="TM-07",
+            )
+        if not _is_non_empty_trimmed(self.model_digest):
+            raise KvLifecycleError(
+                "model_digest/snapshot_id fixado é obrigatório em local_serving.rs",
+                invariant="SS-I8",
+                mitigation="TM-07",
+            )
+        if (
+            isinstance(self.context_tokens, bool)
+            or isinstance(self.max_output_tokens, bool)
+            or self.context_tokens <= 0
+            or self.max_output_tokens <= 0
+            or self.max_output_tokens > self.context_tokens
+        ):
+            raise KvLifecycleError(
+                "context_tokens e max_output_tokens devem ser positivos com max_output_tokens <= context_tokens",
+                invariant="SS-I8",
+                mitigation="TM-07",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Contratos de interface obrigatórios (Commit 1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class KvBlockId:
+    """Identificador imutável de um bloco KV vinculado a tenant e época de isolamento."""
+
+    block_id: str
     tenant_id: str
     epoch: int
-    sequence_id: str
-    block_index: int
+    layer_index: int
+    sequence_slot: int
+    content_digest: str
 
-    def __post_init__(self) -> None:
-        _validate_non_empty_trimmed(self.tenant_id, "tenant_id")
-        _validate_non_empty_trimmed(self.sequence_id, "sequence_id")
+    def validate(self) -> None:
+        """Valida invariantes estruturais do identificador de bloco KV."""
+        if not _is_non_empty_trimmed(self.block_id):
+            raise KvLifecycleError(
+                "block_id obrigatório e sem espaços nas extremidades",
+                invariant="SS-I3",
+                mitigation="TM-01",
+            )
+        if not _is_non_empty_trimmed(self.tenant_id):
+            raise KvLifecycleError(
+                "tenant_id do KvBlockId obrigatório e sem espaços nas extremidades",
+                invariant="SS-I5",
+                mitigation="TM-01",
+            )
         if isinstance(self.epoch, bool) or self.epoch < 1:
-            raise KvLifecycleError("FAIL_CLOSED: epoch deve ser inteiro >= 1")
-        if isinstance(self.block_index, bool) or self.block_index < 0:
-            raise KvLifecycleError("FAIL_CLOSED: block_index deve ser inteiro >= 0")
-
-    def canonical_key(self) -> str:
-        """Retorna chave textual determinística para indexação e auditoria."""
-        return f"{self.tenant_id}:e{self.epoch}:{self.sequence_id}:{self.block_index}"
-
-    def digest(self) -> str:
-        """Retorna digest SHA-256 determinístico da identidade do bloco."""
-        return hashlib.sha256(self.canonical_key().encode("utf-8")).hexdigest()
+            raise KvLifecycleError(
+                "epoch do KvBlockId deve ser inteiro >= 1",
+                invariant="SS-I5",
+                mitigation="TM-05",
+            )
+        if isinstance(self.layer_index, bool) or self.layer_index < 0:
+            raise KvLifecycleError(
+                "layer_index do KvBlockId deve ser inteiro >= 0",
+                invariant="SS-I3",
+                mitigation="TM-01",
+            )
+        if isinstance(self.sequence_slot, bool) or self.sequence_slot < 0:
+            raise KvLifecycleError(
+                "sequence_slot do KvBlockId deve ser inteiro >= 0",
+                invariant="SS-I3",
+                mitigation="TM-01",
+            )
+        if not _is_sha256_hex(self.content_digest):
+            raise KvLifecycleError(
+                "content_digest do KvBlockId deve ser SHA-256 hexadecimal de 64 caracteres",
+                invariant="SS-I3",
+                mitigation="TM-01",
+            )
 
 
 @dataclass(frozen=True)
 class TenantIsolationEpoch:
-    """Época monotônica de isolamento de tenant vinculada ao `RetrievalSecurityContext`."""
+    """Época monotônica de isolamento multi-tenant acoplada a RAG e serving local."""
 
     tenant_id: str
     epoch: int
-    security_context: RetrievalSecurityContext
-    epoch_token: str = ""
-
-    def __post_init__(self) -> None:
-        _validate_non_empty_trimmed(self.tenant_id, "tenant_id")
-        if isinstance(self.epoch, bool) or self.epoch < 1:
-            raise TenantIsolationError("FAIL_CLOSED: epoch de tenant deve ser inteiro >= 1")
-        self.security_context.validate()
-        if self.security_context.tenant_id != self.tenant_id:
-            raise TenantIsolationError(
-                "FAIL_CLOSED: divergência entre tenant_id da época e RetrievalSecurityContext"
-            )
-        expected_token = self.compute_token(self.tenant_id, self.epoch, self.security_context)
-        if not self.epoch_token:
-            object.__setattr__(self, "epoch_token", expected_token)
-        elif self.epoch_token != expected_token:
-            raise TenantIsolationError("FAIL_CLOSED: epoch_token divergente do contexto canônico")
-
-    @staticmethod
-    def compute_token(
-        tenant_id: str,
-        epoch: int,
-        security_context: RetrievalSecurityContext,
-    ) -> str:
-        """Calcula token SHA-256 determinístico separando domínio, tenant, época e clearance."""
-        roles_joined = ",".join(sorted(security_context.principal_roles))
-        payload = (
-            _EPOCH_TOKEN_DOMAIN
-            + b"|"
-            + tenant_id.encode("utf-8")
-            + b"|"
-            + str(epoch).encode("ascii")
-            + b"|"
-            + str(int(security_context.clearance_level)).encode("ascii")
-            + b"|"
-            + roles_joined.encode("utf-8")
-        )
-        return hashlib.sha256(payload).hexdigest()
+    security_context: RetrievalSecurityContextBinding
+    serving_binding: LocalServingContractBinding
+    epoch_nonce_sha256: str
 
 
 @dataclass(frozen=True)
 class DecimalMemoryBudget:
-    """Orçamento de memória em GB decimais (`1 GB = 10^9 bytes`) com piso para `27b-4bit`."""
+    """Orçamento de memória exato em GB decimais (`10^9` bytes), com piso `13.5` GB para `27b-4bit`."""
 
-    profile: str
+    model_profile: str
     total_decimal_gb: Decimal
+    weights_decimal_gb: Decimal
     hot_tier_decimal_gb: Decimal
     warm_tier_decimal_gb: Decimal
-    cold_tier_decimal_gb: Decimal = Decimal("0")
-    block_size_bytes: int = 16_000_000
-
-    def __post_init__(self) -> None:
-        _validate_non_empty_trimmed(self.profile, "profile")
-        total = _parse_decimal_strict(self.total_decimal_gb, "total_decimal_gb")
-        hot = _parse_decimal_strict(self.hot_tier_decimal_gb, "hot_tier_decimal_gb")
-        warm = _parse_decimal_strict(self.warm_tier_decimal_gb, "warm_tier_decimal_gb")
-        cold = _parse_decimal_strict(self.cold_tier_decimal_gb, "cold_tier_decimal_gb")
-
-        object.__setattr__(self, "total_decimal_gb", total)
-        object.__setattr__(self, "hot_tier_decimal_gb", hot)
-        object.__setattr__(self, "warm_tier_decimal_gb", warm)
-        object.__setattr__(self, "cold_tier_decimal_gb", cold)
-
-        if (
-            total <= Decimal("0")
-            or hot <= Decimal("0")
-            or warm < Decimal("0")
-            or cold < Decimal("0")
-        ):
-            raise BudgetViolationError(
-                "FAIL_CLOSED: limites decimais de memória devem ser positivos (hot/total) e não negativos (warm/cold)"
-            )
-        if hot + warm + cold != total:
-            raise BudgetViolationError(
-                "FAIL_CLOSED: soma hot + warm + cold em GB decimais deve igualar total_decimal_gb"
-            )
-        if isinstance(self.block_size_bytes, bool) or self.block_size_bytes <= 0:
-            raise BudgetViolationError("FAIL_CLOSED: block_size_bytes deve ser inteiro positivo")
-        if self.profile == PROFILE_27B_4BIT and total < MIN_DECIMAL_GB_27B_4BIT:
-            raise BudgetViolationError(
-                f"FAIL_CLOSED: perfil {PROFILE_27B_4BIT} exige piso mínimo de "
-                f"{MIN_DECIMAL_GB_27B_4BIT} GB decimais (recebido: {total} GB)"
-            )
 
     @property
     def total_bytes(self) -> int:
-        return int(self.total_decimal_gb * DECIMAL_GB_BYTES)
+        return int(self.total_decimal_gb * BYTES_PER_DECIMAL_GB)
 
     @property
-    def hot_tier_bytes(self) -> int:
-        return int(self.hot_tier_decimal_gb * DECIMAL_GB_BYTES)
+    def weights_bytes(self) -> int:
+        return int(self.weights_decimal_gb * BYTES_PER_DECIMAL_GB)
 
     @property
-    def warm_tier_bytes(self) -> int:
-        return int(self.warm_tier_decimal_gb * DECIMAL_GB_BYTES)
+    def hot_tier_cap_bytes(self) -> int:
+        return int(self.hot_tier_decimal_gb * BYTES_PER_DECIMAL_GB)
 
     @property
-    def cold_tier_bytes(self) -> int:
-        return int(self.cold_tier_decimal_gb * DECIMAL_GB_BYTES)
+    def warm_tier_cap_bytes(self) -> int:
+        return int(self.warm_tier_decimal_gb * BYTES_PER_DECIMAL_GB)
+
+    @property
+    def kv_total_cap_bytes(self) -> int:
+        return self.hot_tier_cap_bytes + self.warm_tier_cap_bytes
+
+    def validate(self) -> None:
+        """Valida o orçamento decimal e o piso obrigatório de `13.5` GB decimais para `27b-4bit`."""
+        if not _is_non_empty_trimmed(self.model_profile):
+            raise KvLifecycleError(
+                "model_profile obrigatório no orçamento decimal",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+
+        decimal_fields = (
+            ("total_decimal_gb", self.total_decimal_gb),
+            ("weights_decimal_gb", self.weights_decimal_gb),
+            ("hot_tier_decimal_gb", self.hot_tier_decimal_gb),
+            ("warm_tier_decimal_gb", self.warm_tier_decimal_gb),
+        )
+        for field_name, value in decimal_fields:
+            if not isinstance(value, Decimal) or not value.is_finite():
+                raise KvLifecycleError(
+                    f"{field_name} deve ser Decimal finito (float/GiB rejeitado para evitar drift)",
+                    invariant="SS-I2",
+                    mitigation="TM-03",
+                )
+
+        if self.total_decimal_gb <= Decimal("0"):
+            raise KvLifecycleError(
+                "total_decimal_gb deve ser estritamente positivo",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+        if self.weights_decimal_gb < Decimal("0"):
+            raise KvLifecycleError(
+                "weights_decimal_gb não pode ser negativo",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+        if self.hot_tier_decimal_gb <= Decimal("0") or self.hot_tier_cap_bytes <= 0:
+            raise KvLifecycleError(
+                "hot_tier_decimal_gb deve reservar ao menos 1 byte decimal",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+        if self.warm_tier_decimal_gb < Decimal("0") or self.warm_tier_cap_bytes < 0:
+            raise KvLifecycleError(
+                "warm_tier_decimal_gb não pode ser negativo",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+
+        allocated_gb = (
+            self.weights_decimal_gb + self.hot_tier_decimal_gb + self.warm_tier_decimal_gb
+        )
+        if allocated_gb > self.total_decimal_gb:
+            raise KvLifecycleError(
+                f"soma dos partitions ({allocated_gb} GB) excede total_decimal_gb ({self.total_decimal_gb} GB)",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+
+        if (
+            _is_27b_4bit_profile(self.model_profile)
+            and self.total_decimal_gb < MIN_27B_4BIT_DECIMAL_GB
+        ):
+            raise KvLifecycleError(
+                f"orçamento decimal {self.total_decimal_gb} GB abaixo do piso obrigatório "
+                f"de {MIN_27B_4BIT_DECIMAL_GB} GB decimais ({MIN_27B_4BIT_BYTES} bytes) para perfil 27B 4-bit",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
 
 
-@dataclass
+@dataclass(frozen=True)
 class KvBlockRecord:
-    """Registro executável de um bloco KV com buffer zerável e digest de integridade."""
+    """Metadados públicos imutáveis de um bloco KV gerenciado pelo controlador."""
 
     block_id: KvBlockId
     tier: KvTier
     size_bytes: int
-    payload: bytearray
-    payload_sha256: str
     clearance_level: ClearanceLevel
-    allowed_roles: frozenset[str]
-    created_step: int
-    last_access_step: int
-    access_count: int = 1
-    pinned: bool = False
-    zeroized: bool = False
-    audit_chunk_ids: tuple[str, ...] = field(default_factory=tuple)
+    pinned: bool
+    last_access_tick: int
+    payload_sha256: str
+
+
+@dataclass(frozen=True)
+class EvictionDecision:
+    """Registro determinístico de paging (`HOT -> WARM_PAGED`) ou eviction/zeragem."""
+
+    block_id: KvBlockId
+    from_tier: KvTier
+    to_tier: KvTier
+    freed_bytes: int
+    tiebreak_digest: str
+    zeroized: bool
+
+
+@dataclass(frozen=True)
+class TenantSwitchReceipt:
+    """Recibo verificável de troca de tenant com contagem e comprovação de zeragem."""
+
+    previous_tenant_id: str
+    previous_epoch: int
+    new_tenant_id: str
+    new_epoch: int
+    invalidated_blocks: tuple[KvBlockId, ...]
+    zeroized_bytes: int
+    all_buffers_zeroized: bool
+    receipt_sha256: str
+
+
+@dataclass(frozen=True)
+class InvariantVerificationReport:
+    """Relatório executável de conformidade de `SS-I1..SS-I8` e `TM-01..TM-08`."""
+
+    passed: bool
+    checked_invariants: tuple[str, ...]
+    checked_mitigations: tuple[str, ...]
+    violations: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class KvLifecycleState:
-    """Instantâneo imutável do estado do controlador KV (M1/M1b/M2)."""
+    """Snapshot imutável e determinístico do estado do controlador de ciclo de vida KV."""
 
+    phase0_closed: bool
     active_epoch: TenantIsolationEpoch
     budget: DecimalMemoryBudget
-    hot_bytes_used: int
-    warm_bytes_used: int
-    cold_bytes_used: int
-    step: int
-    seed: int
-    block_tiers: dict[str, KvTier]
-    eviction_log: tuple[str, ...]
-    zeroized_blocks_total: int
-    security_rejections_total: int
-    invariants_verified: tuple[str, ...]
-    mitigations_verified: tuple[str, ...]
+    hot_bytes: int
+    warm_bytes: int
+    hot_blocks: tuple[KvBlockId, ...]
+    warm_blocks: tuple[KvBlockId, ...]
+    zeroized_block_count: int
+    eviction_count: int
+    paging_count: int
+    deterministic_seed: int
+    state_digest_sha256: str
+    enforced_invariants: tuple[str, ...] = SOFTSPACE2_INVARIANTS
+    active_mitigations: tuple[str, ...] = SOFTSPACE2_THREAT_MITIGATIONS
 
 
 @runtime_checkable
 class KvLifecycleController(Protocol):
-    """Protocolo canônico Softspace² cobrindo os módulos M1, M1b e M2."""
+    """Protocolo canônico dos módulos Softspace² M1, M1b e M2."""
 
     def state(self) -> KvLifecycleState:
-        """Retorna instantâneo imutável do estado atual do ciclo de vida KV."""
+        """Retorna o snapshot imutável do estado atual do ciclo de vida KV."""
         ...
 
     def allocate_block(
         self,
+        block_id: KvBlockId,
         *,
-        sequence_id: str,
-        block_index: int,
         payload: bytes,
-        security_context: RetrievalSecurityContext,
-        retrieval_chunks: Sequence[RetrievalChunkRef] = (),
+        security_context: RetrievalSecurityContextBinding,
+        clearance_level: ClearanceLevel = ClearanceLevel.INTERNAL,
         pinned: bool = False,
-        size_bytes_override: int | None = None,
     ) -> KvBlockRecord:
-        """Aloca um bloco KV no tier HOT respeitando SS-I1..SS-I8 e TM-01..TM-08."""
+        """Aloca um bloco KV no tier `HOT`, acionando paging/eviction determinístico se necessário."""
         ...
 
-    def read_block(
+    def access_block(
         self,
         block_id: KvBlockId,
-        security_context: RetrievalSecurityContext,
-    ) -> bytes:
-        """Lê um bloco KV validando época ativa, tenant, clearance, papéis e SHA-256."""
+        *,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> KvBlockRecord:
+        """Registra acesso a um bloco KV ativo após validação fail-closed de tenant e época."""
         ...
 
     def promote_block(
         self,
         block_id: KvBlockId,
-        security_context: RetrievalSecurityContext,
+        *,
+        security_context: RetrievalSecurityContextBinding,
     ) -> KvBlockRecord:
-        """Promove um bloco WARM/COLD para HOT com paging determinístico se necessário."""
+        """Promove um bloco de `WARM_PAGED` para `HOT` preservando os tetos decimais."""
         ...
 
-    def page_out_deterministic(self, required_hot_bytes: int) -> tuple[KvBlockId, ...]:
-        """Executa paging determinístico (HOT -> WARM/COLD) por seed fixa."""
+    def page_out_deterministic(self, required_bytes: int) -> tuple[EvictionDecision, ...]:
+        """Executa paging/eviction determinístico governado por seed fixa para liberar `required_bytes`."""
         ...
 
-    def evict_deterministic(self, required_total_bytes: int) -> tuple[KvBlockId, ...]:
-        """Executa eviction determinística (-> ZEROIZED) com zeragem física de buffer."""
-        ...
-
-    def switch_tenant(self, new_context: RetrievalSecurityContext) -> TenantIsolationEpoch:
-        """Incrementa a época monotônica e zera/invalida todos os blocos do tenant anterior."""
-        ...
-
-    def authorize_retrieval_chunks(
+    def switch_tenant(
         self,
-        chunks: Sequence[RetrievalChunkRef],
-        security_context: RetrievalSecurityContext,
-    ) -> tuple[RetrievalChunkRef, ...]:
-        """Filtra chunks candidatos em paridade fail-closed com `arkhe-rag` (PR #1664)."""
+        new_security_context: RetrievalSecurityContextBinding,
+    ) -> TenantSwitchReceipt:
+        """Alterna o tenant ativo, incrementa a época e zera/invalida todos os blocos anteriores."""
         ...
 
-    def verify_invariants(self) -> dict[str, bool]:
-        """Executa auto-verificação executável das invariantes `SS-I1`–`SS-I8`."""
+    def authorize_retrieval_for_kv(
+        self,
+        candidates: Sequence[RetrievalChunkBinding],
+        *,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> RetrievalAuthorizationReport:
+        """Aplica filtragem row-level fail-closed acoplada a `RetrievalSecurityContext`."""
         ...
+
+    def verify_invariants(self) -> InvariantVerificationReport:
+        """Verifica em tempo de execução os invariantes `SS-I1..SS-I8` e mitigações `TM-01..TM-08`."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Implementação executável Softspace² M1, M1b e M2 (Commit 2)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ManagedKvEntry:
+    """Entrada interna mutável que mantém o buffer de payload KV para zeragem in-place."""
+
+    record: KvBlockRecord
+    buffer: bytearray
 
 
 class Softspace2KvLifecycleController:
-    """Implementação canônica do protocolo `KvLifecycleController` (M1, M1b, M2)."""
+    """Controlador determinístico e fail-closed de ciclo de vida KV Softspace² (M1, M1b e M2)."""
 
     def __init__(
         self,
         *,
         phase0_gate: Phase0ClosureGate,
         budget: DecimalMemoryBudget,
-        serving_binding: ServingContractBinding,
-        initial_context: RetrievalSecurityContext,
-        seed: int,
+        initial_security_context: RetrievalSecurityContextBinding,
+        serving_binding: LocalServingContractBinding,
+        deterministic_seed: int,
     ) -> None:
+        if isinstance(deterministic_seed, bool) or not isinstance(deterministic_seed, int):
+            raise KvLifecycleError(
+                "deterministic_seed deve ser inteiro determinístico",
+                invariant="SS-I4",
+                mitigation="TM-04",
+            )
+
+        # SS-I1 / TM-08: pré-condição de fechamento da Phase 0 (OD-01..OD-25)
         phase0_gate.validate()
+        # SS-I2 / TM-03: orçamento decimal exato (piso 13.5 GB para 27b-4bit)
+        budget.validate()
+        # SS-I7 / TM-06: contexto de segurança RAG válido
+        initial_security_context.validate()
+        # SS-I8 / TM-07: contrato de serving local válido e pinado
         serving_binding.validate()
-        initial_context.validate()
-        if isinstance(seed, bool) or not isinstance(seed, int):
-            raise KvLifecycleError("FAIL_CLOSED: seed determinística deve ser inteiro")
+
+        if serving_binding.model_profile != budget.model_profile:
+            raise KvLifecycleError(
+                f"model_profile divergente entre budget ({budget.model_profile!r}) "
+                f"e serving_binding ({serving_binding.model_profile!r})",
+                invariant="SS-I8",
+                mitigation="TM-07",
+            )
+
         self._phase0_gate = phase0_gate
         self._budget = budget
         self._serving_binding = serving_binding
-        self._seed = seed
-        self._active_epoch = TenantIsolationEpoch(
-            tenant_id=initial_context.tenant_id,
+        self._deterministic_seed = deterministic_seed
+        self._tick: int = 0
+        self._hot_entries: dict[str, _ManagedKvEntry] = {}
+        self._warm_entries: dict[str, _ManagedKvEntry] = {}
+        self._zeroized_block_keys: set[tuple[str, str, int]] = set()
+        self._zeroized_block_count: int = 0
+        self._eviction_count: int = 0
+        self._paging_count: int = 0
+        self._all_zeroizations_verified: bool = True
+
+        self._active_epoch = self._build_epoch(
             epoch=1,
-            security_context=initial_context,
-        )
-        self._blocks: dict[str, KvBlockRecord] = {}
-        self._tombstones: set[str] = set()
-        self._eviction_log: list[str] = []
-        self._step: int = 0
-        self._hot_bytes_used: int = 0
-        self._warm_bytes_used: int = 0
-        self._cold_bytes_used: int = 0
-        self._zeroized_blocks_total: int = 0
-        self._security_rejections_total: int = 0
-
-    def _next_step(self) -> int:
-        self._step += 1
-        return self._step
-
-    def _total_bytes_used(self) -> int:
-        return self._hot_bytes_used + self._warm_bytes_used + self._cold_bytes_used
-
-    def _seeded_tie_break(self, block_id: KvBlockId) -> str:
-        raw = f"{self._seed}|{block_id.canonical_key()}".encode()
-        return hashlib.sha256(raw).hexdigest()
-
-    def _victim_sort_key(self, record: KvBlockRecord) -> tuple[int, int, str]:
-        return (
-            record.last_access_step,
-            record.access_count,
-            self._seeded_tie_break(record.block_id),
+            security_context=initial_security_context,
         )
 
-    def _decrement_tier_bytes(self, tier: KvTier, size_bytes: int) -> None:
-        if tier == KvTier.HOT:
-            self._hot_bytes_used -= size_bytes
-        elif tier == KvTier.WARM:
-            self._warm_bytes_used -= size_bytes
-        elif tier == KvTier.COLD:
-            self._cold_bytes_used -= size_bytes
-
-    def _increment_tier_bytes(self, tier: KvTier, size_bytes: int) -> None:
-        if tier == KvTier.HOT:
-            self._hot_bytes_used += size_bytes
-        elif tier == KvTier.WARM:
-            self._warm_bytes_used += size_bytes
-        elif tier == KvTier.COLD:
-            self._cold_bytes_used += size_bytes
-
-    def _zeroize_record(self, record: KvBlockRecord, reason: str) -> None:
-        if record.tier in (KvTier.HOT, KvTier.WARM, KvTier.COLD):
-            self._decrement_tier_bytes(record.tier, record.size_bytes)
-        for idx in range(len(record.payload)):
-            record.payload[idx] = 0
-        record.tier = KvTier.ZEROIZED
-        record.zeroized = True
-        key = record.block_id.canonical_key()
-        self._tombstones.add(key)
-        self._zeroized_blocks_total += 1
-        self._eviction_log.append(f"ZEROIZE:{reason}:{key}")
-
-    def _verify_active_context(self, security_context: RetrievalSecurityContext) -> None:
-        security_context.validate()
-        if security_context.tenant_id != self._active_epoch.tenant_id:
-            self._security_rejections_total += 1
-            raise TenantIsolationError(
-                "FAIL_CLOSED: contexto de tenant divergente da época ativa (TM-01)"
-            )
-
-    def _verify_block_access(
+    def _build_epoch(
         self,
-        block_id: KvBlockId,
-        security_context: RetrievalSecurityContext,
-    ) -> KvBlockRecord:
-        self._verify_active_context(security_context)
+        *,
+        epoch: int,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> TenantIsolationEpoch:
+        nonce = _canonical_sha256(
+            {
+                "seed": self._deterministic_seed,
+                "tenant_id": security_context.tenant_id,
+                "epoch": epoch,
+                "model_digest": self._serving_binding.model_digest,
+                "phase0_manifest": self._phase0_gate.closure_manifest_sha256,
+            }
+        )
+        return TenantIsolationEpoch(
+            tenant_id=security_context.tenant_id,
+            epoch=epoch,
+            security_context=security_context,
+            serving_binding=self._serving_binding,
+            epoch_nonce_sha256=nonce,
+        )
+
+    def _next_tick(self) -> int:
+        self._tick += 1
+        return self._tick
+
+    def _tiebreak_digest(self, block_id: str) -> str:
+        return hashlib.sha256(f"{self._deterministic_seed}:{block_id}".encode()).hexdigest()
+
+    def _hot_bytes(self) -> int:
+        return sum(entry.record.size_bytes for entry in self._hot_entries.values())
+
+    def _warm_bytes(self) -> int:
+        return sum(entry.record.size_bytes for entry in self._warm_entries.values())
+
+    def _assert_active_security_context(
+        self,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> None:
+        security_context.validate()
+        active_ctx = self._active_epoch.security_context
+        if security_context.tenant_id != active_ctx.tenant_id:
+            raise KvLifecycleError(
+                f"acesso cross-tenant bloqueado: contexto {security_context.tenant_id!r} "
+                f"!= tenant ativo {active_ctx.tenant_id!r}",
+                invariant="SS-I6",
+                mitigation="TM-01",
+            )
         if (
-            block_id.tenant_id != self._active_epoch.tenant_id
-            or block_id.epoch != self._active_epoch.epoch
+            security_context.clearance_level != active_ctx.clearance_level
+            or security_context.principal_roles != active_ctx.principal_roles
         ):
-            self._security_rejections_total += 1
-            raise TenantIsolationError(
-                "FAIL_CLOSED: bloco pertence a tenant distinto ou época expirada (TM-01/TM-06)"
+            raise KvLifecycleError(
+                "contexto de segurança divergente da época ativa; execute switch_tenant",
+                invariant="SS-I7",
+                mitigation="TM-06",
             )
-        key = block_id.canonical_key()
-        if key in self._tombstones or key not in self._blocks:
-            self._security_rejections_total += 1
-            raise TenantIsolationError(
-                "FAIL_CLOSED: bloco KV inexistente, desalojado ou zerado (TM-06)"
-            )
-        record = self._blocks[key]
-        if record.zeroized or record.tier not in (KvTier.HOT, KvTier.WARM, KvTier.COLD):
-            self._security_rejections_total += 1
-            raise IntegrityViolationError("FAIL_CLOSED: bloco KV fora de estado ativo (SS-I3)")
-        if record.clearance_level > security_context.clearance_level:
-            self._security_rejections_total += 1
-            raise TenantIsolationError(
-                "FAIL_CLOSED: clearance insuficiente para acessar bloco KV (TM-07)"
-            )
-        if record.allowed_roles and record.allowed_roles.isdisjoint(
-            security_context.principal_roles
-        ):
-            self._security_rejections_total += 1
-            raise TenantIsolationError(
-                "FAIL_CLOSED: principal_roles insuficiente para acessar bloco KV (TM-07)"
-            )
-        actual_sha256 = hashlib.sha256(bytes(record.payload)).hexdigest()
-        if actual_sha256 != record.payload_sha256:
-            raise IntegrityViolationError(
-                "FAIL_CLOSED: divergência SHA-256 detectada no payload KV (SS-I7/TM-05)"
-            )
-        return record
 
-    def _ensure_cold_capacity(self, needed_bytes: int) -> None:
-        while self._cold_bytes_used + needed_bytes > self._budget.cold_tier_bytes:
-            victims = sorted(
-                (r for r in self._blocks.values() if r.tier == KvTier.COLD and not r.pinned),
-                key=self._victim_sort_key,
+    def _assert_block_belongs_to_active_epoch(self, block_id: KvBlockId) -> None:
+        block_id.validate()
+        if block_id.tenant_id != self._active_epoch.tenant_id:
+            raise KvLifecycleError(
+                f"reuso cross-tenant de bloco KV bloqueado: bloco {block_id.block_id!r} "
+                f"pertence a {block_id.tenant_id!r}, ativo={self._active_epoch.tenant_id!r}",
+                invariant="SS-I5",
+                mitigation="TM-01",
             )
-            if not victims:
-                raise BudgetViolationError(
-                    "FAIL_CLOSED: capacidade COLD esgotada por blocos pinados (SS-I8/TM-08)"
-                )
-            self._zeroize_record(victims[0], "EVICT_COLD")
+        if block_id.epoch != self._active_epoch.epoch:
+            raise KvLifecycleError(
+                f"replay de época obsoleta bloqueado: bloco {block_id.block_id!r} "
+                f"usa época {block_id.epoch}, época ativa={self._active_epoch.epoch}",
+                invariant="SS-I6",
+                mitigation="TM-05",
+            )
 
-    def _ensure_warm_capacity(self, needed_bytes: int) -> None:
-        while self._warm_bytes_used + needed_bytes > self._budget.warm_tier_bytes:
-            victims = sorted(
-                (r for r in self._blocks.values() if r.tier == KvTier.WARM and not r.pinned),
-                key=self._victim_sort_key,
-            )
-            if not victims:
-                raise BudgetViolationError(
-                    "FAIL_CLOSED: capacidade WARM esgotada por blocos pinados (SS-I8/TM-08)"
+    def _zeroize_entry(self, entry: _ManagedKvEntry) -> bool:
+        cleared = _zeroize_buffer(entry.buffer)
+        if not cleared:
+            self._all_zeroizations_verified = False
+        blk = entry.record.block_id
+        self._zeroized_block_keys.add((blk.block_id, blk.tenant_id, blk.epoch))
+        self._zeroized_block_count += 1
+        return cleared
+
+    def _evict_warm_for_bytes(self, required_bytes: int) -> list[EvictionDecision]:
+        decisions: list[EvictionDecision] = []
+        while self._warm_bytes() + required_bytes > self._budget.warm_tier_cap_bytes:
+            if not self._warm_entries:
+                raise KvLifecycleError(
+                    "capacidade WARM_PAGED insuficiente para comportar o bloco selecionado",
+                    invariant="SS-I2",
+                    mitigation="TM-03",
                 )
-            victim = victims[0]
-            if self._budget.cold_tier_bytes >= victim.size_bytes:
-                self._ensure_cold_capacity(victim.size_bytes)
-                self._decrement_tier_bytes(KvTier.WARM, victim.size_bytes)
-                self._increment_tier_bytes(KvTier.COLD, victim.size_bytes)
-                victim.tier = KvTier.COLD
-                self._eviction_log.append(f"PAGE:WARM->COLD:{victim.block_id.canonical_key()}")
-            else:
-                self._zeroize_record(victim, "EVICT_WARM")
+            victim_key, victim_entry, tiebreak = self._select_deterministic_victim(
+                self._warm_entries,
+                allow_pinned=False,
+            )
+            del self._warm_entries[victim_key]
+            cleared = self._zeroize_entry(victim_entry)
+            self._eviction_count += 1
+            decisions.append(
+                EvictionDecision(
+                    block_id=victim_entry.record.block_id,
+                    from_tier=KvTier.WARM_PAGED,
+                    to_tier=KvTier.ZEROIZED,
+                    freed_bytes=victim_entry.record.size_bytes,
+                    tiebreak_digest=tiebreak,
+                    zeroized=cleared,
+                )
+            )
+        return decisions
+
+    def _select_deterministic_victim(
+        self,
+        pool: dict[str, _ManagedKvEntry],
+        *,
+        allow_pinned: bool,
+    ) -> tuple[str, _ManagedKvEntry, str]:
+        candidates: list[tuple[tuple[int, str, str], str, _ManagedKvEntry, str]] = []
+        for key, entry in pool.items():
+            if not allow_pinned and entry.record.pinned:
+                continue
+            tiebreak = self._tiebreak_digest(entry.record.block_id.block_id)
+            sort_key = (entry.record.last_access_tick, tiebreak, entry.record.block_id.block_id)
+            candidates.append((sort_key, key, entry, tiebreak))
+        if not candidates:
+            raise KvLifecycleError(
+                "nenhum bloco elegível para paging/eviction (todos estão pinned)",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+        candidates.sort(key=lambda item: item[0])
+        _, chosen_key, chosen_entry, chosen_tiebreak = candidates[0]
+        return chosen_key, chosen_entry, chosen_tiebreak
+
+    def _compute_state_digest(
+        self,
+        *,
+        hot_blocks: tuple[KvBlockId, ...],
+        warm_blocks: tuple[KvBlockId, ...],
+        hot_bytes: int,
+        warm_bytes: int,
+    ) -> str:
+        return _canonical_sha256(
+            {
+                "phase0_manifest": self._phase0_gate.closure_manifest_sha256,
+                "tenant_id": self._active_epoch.tenant_id,
+                "epoch": self._active_epoch.epoch,
+                "epoch_nonce": self._active_epoch.epoch_nonce_sha256,
+                "seed": self._deterministic_seed,
+                "hot_bytes": hot_bytes,
+                "warm_bytes": warm_bytes,
+                "hot_blocks": [
+                    (
+                        b.block_id,
+                        b.tenant_id,
+                        b.epoch,
+                        b.layer_index,
+                        b.sequence_slot,
+                        b.content_digest,
+                    )
+                    for b in hot_blocks
+                ],
+                "warm_blocks": [
+                    (
+                        b.block_id,
+                        b.tenant_id,
+                        b.epoch,
+                        b.layer_index,
+                        b.sequence_slot,
+                        b.content_digest,
+                    )
+                    for b in warm_blocks
+                ],
+                "zeroized_block_count": self._zeroized_block_count,
+                "eviction_count": self._eviction_count,
+                "paging_count": self._paging_count,
+            }
+        )
 
     def state(self) -> KvLifecycleState:
-        invariants = self.verify_invariants()
-        verified_invariants = tuple(k for k, ok in invariants.items() if ok)
+        hot_blocks = tuple(
+            entry.record.block_id
+            for entry in sorted(
+                self._hot_entries.values(),
+                key=lambda e: (e.record.block_id.block_id, e.record.block_id.sequence_slot),
+            )
+        )
+        warm_blocks = tuple(
+            entry.record.block_id
+            for entry in sorted(
+                self._warm_entries.values(),
+                key=lambda e: (e.record.block_id.block_id, e.record.block_id.sequence_slot),
+            )
+        )
+        hot_bytes = self._hot_bytes()
+        warm_bytes = self._warm_bytes()
+        digest = self._compute_state_digest(
+            hot_blocks=hot_blocks,
+            warm_blocks=warm_blocks,
+            hot_bytes=hot_bytes,
+            warm_bytes=warm_bytes,
+        )
         return KvLifecycleState(
+            phase0_closed=True,
             active_epoch=self._active_epoch,
             budget=self._budget,
-            hot_bytes_used=self._hot_bytes_used,
-            warm_bytes_used=self._warm_bytes_used,
-            cold_bytes_used=self._cold_bytes_used,
-            step=self._step,
-            seed=self._seed,
-            block_tiers={key: rec.tier for key, rec in sorted(self._blocks.items())},
-            eviction_log=tuple(self._eviction_log),
-            zeroized_blocks_total=self._zeroized_blocks_total,
-            security_rejections_total=self._security_rejections_total,
-            invariants_verified=verified_invariants,
-            mitigations_verified=SOFTSPACE2_MITIGATIONS,
+            hot_bytes=hot_bytes,
+            warm_bytes=warm_bytes,
+            hot_blocks=hot_blocks,
+            warm_blocks=warm_blocks,
+            zeroized_block_count=self._zeroized_block_count,
+            eviction_count=self._eviction_count,
+            paging_count=self._paging_count,
+            deterministic_seed=self._deterministic_seed,
+            state_digest_sha256=digest,
         )
-
-    def authorize_retrieval_chunks(
-        self,
-        chunks: Sequence[RetrievalChunkRef],
-        security_context: RetrievalSecurityContext,
-    ) -> tuple[RetrievalChunkRef, ...]:
-        self._verify_active_context(security_context)
-        authorized: list[RetrievalChunkRef] = []
-        for candidate in chunks:
-            if (
-                not isinstance(candidate.chunk_id, str)
-                or not candidate.chunk_id.strip()
-                or candidate.chunk_id != candidate.chunk_id.strip()
-            ):
-                self._security_rejections_total += 1
-                continue
-            if candidate.tenant_id is None or not candidate.tenant_id.strip():
-                self._security_rejections_total += 1
-                continue
-            if (
-                candidate.tenant_id != candidate.tenant_id.strip()
-                or candidate.tenant_id != security_context.tenant_id
-            ):
-                self._security_rejections_total += 1
-                continue
-            if candidate.clearance_level is None or not isinstance(
-                candidate.clearance_level, ClearanceLevel
-            ):
-                self._security_rejections_total += 1
-                continue
-            if candidate.clearance_level > security_context.clearance_level:
-                self._security_rejections_total += 1
-                continue
-            if candidate.allowed_roles:
-                invalid_role = any(
-                    not isinstance(role, str) or not role.strip() or role != role.strip()
-                    for role in candidate.allowed_roles
-                )
-                if invalid_role or candidate.allowed_roles.isdisjoint(
-                    security_context.principal_roles
-                ):
-                    self._security_rejections_total += 1
-                    continue
-            authorized.append(candidate)
-        return tuple(authorized)
 
     def allocate_block(
         self,
+        block_id: KvBlockId,
         *,
-        sequence_id: str,
-        block_index: int,
         payload: bytes,
-        security_context: RetrievalSecurityContext,
-        retrieval_chunks: Sequence[RetrievalChunkRef] = (),
+        security_context: RetrievalSecurityContextBinding,
+        clearance_level: ClearanceLevel = ClearanceLevel.INTERNAL,
         pinned: bool = False,
-        size_bytes_override: int | None = None,
     ) -> KvBlockRecord:
-        self._verify_active_context(security_context)
+        self._assert_active_security_context(security_context)
+        self._assert_block_belongs_to_active_epoch(block_id)
+
+        if not isinstance(clearance_level, ClearanceLevel):
+            raise KvLifecycleError(
+                "clearance_level inválido para bloco KV",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
+        if clearance_level > security_context.clearance_level:
+            raise KvLifecycleError(
+                f"clearance do bloco ({clearance_level.name}) excede clearance do principal "
+                f"({security_context.clearance_level.name})",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
         if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
-            raise KvLifecycleError("FAIL_CLOSED: payload KV não pode ser vazio")
-
-        size_bytes = (
-            self._budget.block_size_bytes if size_bytes_override is None else size_bytes_override
-        )
-        if isinstance(size_bytes, bool) or size_bytes <= 0:
-            raise BudgetViolationError("FAIL_CLOSED: size_bytes deve ser inteiro positivo")
-        if size_bytes > self._budget.hot_tier_bytes or size_bytes > self._budget.total_bytes:
-            raise BudgetViolationError(
-                "FAIL_CLOSED: bloco excede capacidade do tier HOT ou orçamento decimal total"
+            raise KvLifecycleError(
+                "payload KV deve ser não vazio",
+                invariant="SS-I3",
+                mitigation="TM-01",
+            )
+        size_bytes = len(payload)
+        if size_bytes > self._budget.hot_tier_cap_bytes:
+            raise KvLifecycleError(
+                f"bloco KV ({size_bytes} B) excede capacidade HOT ({self._budget.hot_tier_cap_bytes} B)",
+                invariant="SS-I2",
+                mitigation="TM-03",
             )
 
-        block_id = KvBlockId(
-            tenant_id=self._active_epoch.tenant_id,
-            epoch=self._active_epoch.epoch,
-            sequence_id=sequence_id,
-            block_index=block_index,
-        )
-        key = block_id.canonical_key()
-        if key in self._tombstones or key in self._blocks:
-            raise IntegrityViolationError(
-                "FAIL_CLOSED: bloco KV duplicado ou já zerado/desalojado na época (TM-06)"
+        payload_sha256 = hashlib.sha256(payload).hexdigest()
+        if payload_sha256 != block_id.content_digest:
+            raise KvLifecycleError(
+                "content_digest do KvBlockId diverge do SHA-256 do payload",
+                invariant="SS-I3",
+                mitigation="TM-01",
             )
 
-        authorized_chunks = self.authorize_retrieval_chunks(retrieval_chunks, security_context)
+        block_key = block_id.block_id
+        zeroized_tuple = (block_id.block_id, block_id.tenant_id, block_id.epoch)
+        if (
+            block_key in self._hot_entries
+            or block_key in self._warm_entries
+            or zeroized_tuple in self._zeroized_block_keys
+        ):
+            raise KvLifecycleError(
+                f"bloco KV {block_key!r} já existe ou foi zerado nesta época",
+                invariant="SS-I3",
+                mitigation="TM-05",
+            )
 
-        if self._total_bytes_used() + size_bytes > self._budget.total_bytes:
-            self.evict_deterministic(size_bytes)
-        if self._hot_bytes_used + size_bytes > self._budget.hot_tier_bytes:
-            self.page_out_deterministic(size_bytes)
+        overflow = (self._hot_bytes() + size_bytes) - self._budget.hot_tier_cap_bytes
+        if overflow > 0:
+            self.page_out_deterministic(overflow)
 
-        step = self._next_step()
-        raw_payload = bytearray(payload)
-        digest = hashlib.sha256(bytes(raw_payload)).hexdigest()
         record = KvBlockRecord(
             block_id=block_id,
             tier=KvTier.HOT,
             size_bytes=size_bytes,
-            payload=raw_payload,
-            payload_sha256=digest,
-            clearance_level=security_context.clearance_level,
-            allowed_roles=security_context.principal_roles,
-            created_step=step,
-            last_access_step=step,
-            access_count=1,
+            clearance_level=clearance_level,
             pinned=pinned,
-            zeroized=False,
-            audit_chunk_ids=tuple(c.chunk_id for c in authorized_chunks),
+            last_access_tick=self._next_tick(),
+            payload_sha256=payload_sha256,
         )
-        self._blocks[key] = record
-        self._increment_tier_bytes(KvTier.HOT, size_bytes)
+        self._hot_entries[block_key] = _ManagedKvEntry(record=record, buffer=bytearray(payload))
         return record
 
-    def read_block(
+    def _assert_entry_integrity(self, entry: _ManagedKvEntry) -> None:
+        actual_sha256 = hashlib.sha256(entry.buffer).hexdigest()
+        if actual_sha256 != entry.record.payload_sha256:
+            raise KvLifecycleError(
+                f"adulteração detectada no payload KV {entry.record.block_id.block_id!r} "
+                "(divergência SHA-256)",
+                invariant="SS-I3",
+                mitigation="TM-05",
+            )
+
+    def access_block(
         self,
         block_id: KvBlockId,
-        security_context: RetrievalSecurityContext,
-    ) -> bytes:
-        record = self._verify_block_access(block_id, security_context)
-        record.last_access_step = self._next_step()
-        record.access_count += 1
-        return bytes(record.payload)
+        *,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> KvBlockRecord:
+        self._assert_active_security_context(security_context)
+        self._assert_block_belongs_to_active_epoch(block_id)
+
+        block_key = block_id.block_id
+        entry = self._hot_entries.get(block_key) or self._warm_entries.get(block_key)
+        if entry is None or entry.record.block_id != block_id:
+            raise KvLifecycleError(
+                f"bloco KV {block_key!r} inexistente, evictado ou zerado na época ativa",
+                invariant="SS-I3",
+                mitigation="TM-05",
+            )
+        if entry.record.clearance_level > security_context.clearance_level:
+            raise KvLifecycleError(
+                "clearance insuficiente para leitura do bloco KV",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
+        self._assert_entry_integrity(entry)
+
+        updated = KvBlockRecord(
+            block_id=entry.record.block_id,
+            tier=entry.record.tier,
+            size_bytes=entry.record.size_bytes,
+            clearance_level=entry.record.clearance_level,
+            pinned=entry.record.pinned,
+            last_access_tick=self._next_tick(),
+            payload_sha256=entry.record.payload_sha256,
+        )
+        entry.record = updated
+        return updated
 
     def promote_block(
         self,
         block_id: KvBlockId,
-        security_context: RetrievalSecurityContext,
+        *,
+        security_context: RetrievalSecurityContextBinding,
     ) -> KvBlockRecord:
-        record = self._verify_block_access(block_id, security_context)
-        if record.tier == KvTier.HOT:
-            record.last_access_step = self._next_step()
-            record.access_count += 1
-            return record
+        self._assert_active_security_context(security_context)
+        self._assert_block_belongs_to_active_epoch(block_id)
 
-        old_tier = record.tier
-        # Remove temporariamente do tier de origem para evitar auto-desalojamento durante paging.
-        self._decrement_tier_bytes(old_tier, record.size_bytes)
-        record.tier = KvTier.HOT
+        block_key = block_id.block_id
+        if block_key in self._hot_entries:
+            return self.access_block(block_id, security_context=security_context)
+
+        entry = self._warm_entries.get(block_key)
+        if entry is None or entry.record.block_id != block_id:
+            raise KvLifecycleError(
+                f"não é possível promover bloco KV {block_key!r}: ausente de WARM_PAGED ou já zerado",
+                invariant="SS-I3",
+                mitigation="TM-05",
+            )
+        if entry.record.clearance_level > security_context.clearance_level:
+            raise KvLifecycleError(
+                "clearance insuficiente para promover bloco KV",
+                invariant="SS-I7",
+                mitigation="TM-06",
+            )
+        self._assert_entry_integrity(entry)
+
+        # Remove temporariamente de WARM_PAGED para impedir auto-eviction durante o paging de HOT.
+        del self._warm_entries[block_key]
         try:
-            if self._hot_bytes_used + record.size_bytes > self._budget.hot_tier_bytes:
-                # Mantém `record` fora da seleção de vítimas pois ainda não foi somado em HOT.
-                self._page_out_hot_excluding(
-                    record.size_bytes, exclude_key=block_id.canonical_key()
-                )
+            overflow = (
+                self._hot_bytes() + entry.record.size_bytes
+            ) - self._budget.hot_tier_cap_bytes
+            if overflow > 0:
+                self.page_out_deterministic(overflow)
         except Exception:
-            record.tier = old_tier
-            self._increment_tier_bytes(old_tier, record.size_bytes)
+            self._warm_entries[block_key] = entry
             raise
 
-        self._increment_tier_bytes(KvTier.HOT, record.size_bytes)
-        record.last_access_step = self._next_step()
-        record.access_count += 1
-        self._eviction_log.append(
-            f"PROMOTE:{old_tier.value.upper()}->HOT:{block_id.canonical_key()}"
+        promoted = KvBlockRecord(
+            block_id=entry.record.block_id,
+            tier=KvTier.HOT,
+            size_bytes=entry.record.size_bytes,
+            clearance_level=entry.record.clearance_level,
+            pinned=entry.record.pinned,
+            last_access_tick=self._next_tick(),
+            payload_sha256=entry.record.payload_sha256,
         )
-        return record
+        entry.record = promoted
+        self._hot_entries[block_key] = entry
+        return promoted
 
-    def _page_out_hot_excluding(
-        self,
-        required_hot_bytes: int,
-        *,
-        exclude_key: str | None = None,
-    ) -> tuple[KvBlockId, ...]:
-        if isinstance(required_hot_bytes, bool) or required_hot_bytes < 0:
-            raise BudgetViolationError("FAIL_CLOSED: required_hot_bytes deve ser >= 0")
-        if required_hot_bytes > self._budget.hot_tier_bytes:
-            raise BudgetViolationError(
-                "FAIL_CLOSED: required_hot_bytes excede capacidade do tier HOT"
+    def page_out_deterministic(self, required_bytes: int) -> tuple[EvictionDecision, ...]:
+        if isinstance(required_bytes, bool) or required_bytes < 0:
+            raise KvLifecycleError(
+                "required_bytes deve ser inteiro >= 0",
+                invariant="SS-I4",
+                mitigation="TM-04",
             )
-        paged: list[KvBlockId] = []
-        while self._hot_bytes_used + required_hot_bytes > self._budget.hot_tier_bytes:
-            victims = sorted(
-                (
-                    r
-                    for k, r in self._blocks.items()
-                    if r.tier == KvTier.HOT and not r.pinned and k != exclude_key
-                ),
-                key=self._victim_sort_key,
+        if required_bytes == 0:
+            return ()
+
+        decisions: list[EvictionDecision] = []
+        freed_hot_bytes = 0
+        while freed_hot_bytes < required_bytes:
+            victim_key, victim_entry, tiebreak = self._select_deterministic_victim(
+                self._hot_entries,
+                allow_pinned=False,
             )
-            if not victims:
-                raise BudgetViolationError(
-                    "FAIL_CLOSED: capacidade HOT esgotada por blocos pinados (SS-I8/TM-08)"
+            del self._hot_entries[victim_key]
+            size_bytes = victim_entry.record.size_bytes
+            freed_hot_bytes += size_bytes
+
+            if size_bytes <= self._budget.warm_tier_cap_bytes:
+                decisions.extend(self._evict_warm_for_bytes(size_bytes))
+                paged_record = KvBlockRecord(
+                    block_id=victim_entry.record.block_id,
+                    tier=KvTier.WARM_PAGED,
+                    size_bytes=size_bytes,
+                    clearance_level=victim_entry.record.clearance_level,
+                    pinned=victim_entry.record.pinned,
+                    last_access_tick=victim_entry.record.last_access_tick,
+                    payload_sha256=victim_entry.record.payload_sha256,
                 )
-            victim = victims[0]
-            if self._budget.warm_tier_bytes >= victim.size_bytes:
-                self._ensure_warm_capacity(victim.size_bytes)
-                self._decrement_tier_bytes(KvTier.HOT, victim.size_bytes)
-                self._increment_tier_bytes(KvTier.WARM, victim.size_bytes)
-                victim.tier = KvTier.WARM
-                self._eviction_log.append(f"PAGE:HOT->WARM:{victim.block_id.canonical_key()}")
-            elif self._budget.cold_tier_bytes >= victim.size_bytes:
-                self._ensure_cold_capacity(victim.size_bytes)
-                self._decrement_tier_bytes(KvTier.HOT, victim.size_bytes)
-                self._increment_tier_bytes(KvTier.COLD, victim.size_bytes)
-                victim.tier = KvTier.COLD
-                self._eviction_log.append(f"PAGE:HOT->COLD:{victim.block_id.canonical_key()}")
+                victim_entry.record = paged_record
+                self._warm_entries[victim_key] = victim_entry
+                self._paging_count += 1
+                decisions.append(
+                    EvictionDecision(
+                        block_id=paged_record.block_id,
+                        from_tier=KvTier.HOT,
+                        to_tier=KvTier.WARM_PAGED,
+                        freed_bytes=size_bytes,
+                        tiebreak_digest=tiebreak,
+                        zeroized=False,
+                    )
+                )
             else:
-                self._zeroize_record(victim, "EVICT_HOT")
-            paged.append(victim.block_id)
-        return tuple(paged)
-
-    def page_out_deterministic(self, required_hot_bytes: int) -> tuple[KvBlockId, ...]:
-        return self._page_out_hot_excluding(required_hot_bytes)
-
-    def evict_deterministic(self, required_total_bytes: int) -> tuple[KvBlockId, ...]:
-        if isinstance(required_total_bytes, bool) or required_total_bytes < 0:
-            raise BudgetViolationError("FAIL_CLOSED: required_total_bytes deve ser >= 0")
-        if required_total_bytes > self._budget.total_bytes:
-            raise BudgetViolationError(
-                "FAIL_CLOSED: required_total_bytes excede orçamento decimal total"
-            )
-        tier_priority = {KvTier.COLD: 0, KvTier.WARM: 1, KvTier.HOT: 2}
-        evicted: list[KvBlockId] = []
-        while self._total_bytes_used() + required_total_bytes > self._budget.total_bytes:
-            victims = sorted(
-                (r for r in self._blocks.values() if r.tier in tier_priority and not r.pinned),
-                key=lambda rec: (tier_priority[rec.tier], *self._victim_sort_key(rec)),
-            )
-            if not victims:
-                raise BudgetViolationError(
-                    "FAIL_CLOSED: orçamento decimal esgotado por blocos pinados (SS-I8/TM-08)"
+                cleared = self._zeroize_entry(victim_entry)
+                self._eviction_count += 1
+                decisions.append(
+                    EvictionDecision(
+                        block_id=victim_entry.record.block_id,
+                        from_tier=KvTier.HOT,
+                        to_tier=KvTier.ZEROIZED,
+                        freed_bytes=size_bytes,
+                        tiebreak_digest=tiebreak,
+                        zeroized=cleared,
+                    )
                 )
-            victim = victims[0]
-            self._zeroize_record(victim, "EVICT_BUDGET")
-            evicted.append(victim.block_id)
-        return tuple(evicted)
 
-    def switch_tenant(self, new_context: RetrievalSecurityContext) -> TenantIsolationEpoch:
-        new_context.validate()
-        for key in sorted(self._blocks.keys()):
-            record = self._blocks[key]
-            if record.tier in (KvTier.HOT, KvTier.WARM, KvTier.COLD):
-                self._zeroize_record(record, "TENANT_SWITCH")
-        self._active_epoch = TenantIsolationEpoch(
-            tenant_id=new_context.tenant_id,
-            epoch=self._active_epoch.epoch + 1,
-            security_context=new_context,
+        return tuple(decisions)
+
+    def switch_tenant(
+        self,
+        new_security_context: RetrievalSecurityContextBinding,
+    ) -> TenantSwitchReceipt:
+        new_security_context.validate()
+
+        previous_epoch = self._active_epoch
+        all_entries = sorted(
+            [*self._hot_entries.values(), *self._warm_entries.values()],
+            key=lambda e: (e.record.block_id.block_id, e.record.block_id.sequence_slot),
         )
-        return self._active_epoch
 
-    def verify_invariants(self) -> dict[str, bool]:
-        live_tiers = (KvTier.HOT, KvTier.WARM, KvTier.COLD)
-        live_records = [r for r in self._blocks.values() if r.tier in live_tiers]
+        invalidated_blocks: list[KvBlockId] = []
+        zeroized_bytes = 0
+        all_buffers_zeroized = True
+        for entry in all_entries:
+            cleared = self._zeroize_entry(entry)
+            all_buffers_zeroized = all_buffers_zeroized and cleared
+            invalidated_blocks.append(entry.record.block_id)
+            zeroized_bytes += entry.record.size_bytes
 
-        ss_i1 = True
+        self._hot_entries.clear()
+        self._warm_entries.clear()
+
+        next_epoch = self._build_epoch(
+            epoch=previous_epoch.epoch + 1,
+            security_context=new_security_context,
+        )
+        self._active_epoch = next_epoch
+
+        receipt_sha256 = _canonical_sha256(
+            {
+                "previous_tenant_id": previous_epoch.tenant_id,
+                "previous_epoch": previous_epoch.epoch,
+                "new_tenant_id": next_epoch.tenant_id,
+                "new_epoch": next_epoch.epoch,
+                "invalidated_block_ids": [b.block_id for b in invalidated_blocks],
+                "zeroized_bytes": zeroized_bytes,
+                "all_buffers_zeroized": all_buffers_zeroized,
+            }
+        )
+        return TenantSwitchReceipt(
+            previous_tenant_id=previous_epoch.tenant_id,
+            previous_epoch=previous_epoch.epoch,
+            new_tenant_id=next_epoch.tenant_id,
+            new_epoch=next_epoch.epoch,
+            invalidated_blocks=tuple(invalidated_blocks),
+            zeroized_bytes=zeroized_bytes,
+            all_buffers_zeroized=all_buffers_zeroized,
+            receipt_sha256=receipt_sha256,
+        )
+
+    def authorize_retrieval_for_kv(
+        self,
+        candidates: Sequence[RetrievalChunkBinding],
+        *,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> RetrievalAuthorizationReport:
+        """Filtra candidatos pós-recuperação em paridade exata com `cognition/arkhe-rag/src/retrieval.rs`."""
+        self._assert_active_security_context(security_context)
+
+        authorized: list[RetrievalChunkBinding] = []
+        rejections: list[RetrievalRejectionAudit] = []
+
+        for candidate in candidates:
+            if not _is_non_empty_trimmed(candidate.chunk_id) or not math.isfinite(candidate.score):
+                rejections.append(
+                    RetrievalRejectionAudit(
+                        chunk_id=candidate.chunk_id,
+                        reason=ChunkRejectionReason.INVALID_CHUNK_METADATA,
+                    )
+                )
+                continue
+
+            if candidate.tenant_id is None or not candidate.tenant_id.strip():
+                rejections.append(
+                    RetrievalRejectionAudit(
+                        chunk_id=candidate.chunk_id,
+                        reason=ChunkRejectionReason.MISSING_TENANT_ID,
+                    )
+                )
+                continue
+
+            if (
+                candidate.tenant_id != candidate.tenant_id.strip()
+                or candidate.tenant_id != security_context.tenant_id
+            ):
+                rejections.append(
+                    RetrievalRejectionAudit(
+                        chunk_id=candidate.chunk_id,
+                        reason=ChunkRejectionReason.CROSS_TENANT_MISMATCH,
+                    )
+                )
+                continue
+
+            if candidate.clearance_level is None:
+                rejections.append(
+                    RetrievalRejectionAudit(
+                        chunk_id=candidate.chunk_id,
+                        reason=ChunkRejectionReason.MISSING_CLEARANCE_LEVEL,
+                    )
+                )
+                continue
+
+            if not isinstance(candidate.clearance_level, ClearanceLevel):
+                rejections.append(
+                    RetrievalRejectionAudit(
+                        chunk_id=candidate.chunk_id,
+                        reason=ChunkRejectionReason.INVALID_CHUNK_METADATA,
+                    )
+                )
+                continue
+
+            if candidate.clearance_level > security_context.clearance_level:
+                rejections.append(
+                    RetrievalRejectionAudit(
+                        chunk_id=candidate.chunk_id,
+                        reason=ChunkRejectionReason.INSUFFICIENT_CLEARANCE,
+                    )
+                )
+                continue
+
+            if candidate.allowed_roles:
+                if any(not _is_non_empty_trimmed(role) for role in candidate.allowed_roles):
+                    rejections.append(
+                        RetrievalRejectionAudit(
+                            chunk_id=candidate.chunk_id,
+                            reason=ChunkRejectionReason.INVALID_CHUNK_METADATA,
+                        )
+                    )
+                    continue
+                if candidate.allowed_roles.isdisjoint(security_context.principal_roles):
+                    rejections.append(
+                        RetrievalRejectionAudit(
+                            chunk_id=candidate.chunk_id,
+                            reason=ChunkRejectionReason.INSUFFICIENT_ROLE,
+                        )
+                    )
+                    continue
+
+            authorized.append(candidate)
+
+        return RetrievalAuthorizationReport(
+            authorized=tuple(authorized),
+            rejections=tuple(rejections),
+        )
+
+    def verify_invariants(self) -> InvariantVerificationReport:
+        violations: list[str] = []
+
+        # SS-I1: Phase 0 closure
         try:
             self._phase0_gate.validate()
-            self._serving_binding.validate()
-        except KvLifecycleError:
-            ss_i1 = False
+        except KvLifecycleError as exc:
+            violations.append(f"SS-I1: {exc}")
 
-        ss_i2 = (
-            self._hot_bytes_used <= self._budget.hot_tier_bytes
-            and self._warm_bytes_used <= self._budget.warm_tier_bytes
-            and self._cold_bytes_used <= self._budget.cold_tier_bytes
-            and self._total_bytes_used() <= self._budget.total_bytes
-            and (
-                self._budget.profile != PROFILE_27B_4BIT
-                or self._budget.total_decimal_gb >= MIN_DECIMAL_GB_27B_4BIT
+        # SS-I2: Decimal memory budget & runtime caps
+        try:
+            self._budget.validate()
+        except KvLifecycleError as exc:
+            violations.append(f"SS-I2: {exc}")
+        hot_bytes = self._hot_bytes()
+        warm_bytes = self._warm_bytes()
+        if hot_bytes > self._budget.hot_tier_cap_bytes:
+            violations.append(
+                f"SS-I2: hot_bytes ({hot_bytes}) excede teto ({self._budget.hot_tier_cap_bytes})"
             )
+        if warm_bytes > self._budget.warm_tier_cap_bytes:
+            violations.append(
+                f"SS-I2: warm_bytes ({warm_bytes}) excede teto ({self._budget.warm_tier_cap_bytes})"
+            )
+        if hot_bytes + warm_bytes > self._budget.kv_total_cap_bytes:
+            violations.append("SS-I2: soma HOT+WARM excede kv_total_cap_bytes")
+
+        # SS-I3: Valid tier states & disjointness
+        overlap = set(self._hot_entries).intersection(self._warm_entries)
+        if overlap:
+            violations.append(f"SS-I3: blocos duplicados em HOT e WARM_PAGED: {sorted(overlap)}")
+        for entry in self._hot_entries.values():
+            if entry.record.tier is not KvTier.HOT:
+                violations.append(
+                    f"SS-I3: bloco {entry.record.block_id.block_id} em HOT com tier {entry.record.tier}"
+                )
+            if hashlib.sha256(entry.buffer).hexdigest() != entry.record.payload_sha256:
+                violations.append(
+                    f"SS-I3: adulteração SHA-256 detectada no bloco {entry.record.block_id.block_id} (TM-05)"
+                )
+        for entry in self._warm_entries.values():
+            if entry.record.tier is not KvTier.WARM_PAGED:
+                violations.append(
+                    f"SS-I3: bloco {entry.record.block_id.block_id} em WARM com tier {entry.record.tier}"
+                )
+            if hashlib.sha256(entry.buffer).hexdigest() != entry.record.payload_sha256:
+                violations.append(
+                    f"SS-I3: adulteração SHA-256 detectada no bloco {entry.record.block_id.block_id} (TM-05)"
+                )
+
+        # SS-I4: Deterministic seed integrity
+        if isinstance(self._deterministic_seed, bool) or not isinstance(
+            self._deterministic_seed, int
+        ):
+            violations.append("SS-I4: deterministic_seed inválido")
+
+        # SS-I5 & SS-I6: Single-tenant epoch ownership & verified zeroization
+        for entry in (*self._hot_entries.values(), *self._warm_entries.values()):
+            blk = entry.record.block_id
+            if blk.tenant_id != self._active_epoch.tenant_id:
+                violations.append(
+                    f"SS-I5: bloco {blk.block_id} pertence a tenant divergente {blk.tenant_id}"
+                )
+            if blk.epoch != self._active_epoch.epoch:
+                violations.append(
+                    f"SS-I6: bloco {blk.block_id} pertence a época divergente {blk.epoch}"
+                )
+        if not self._all_zeroizations_verified:
+            violations.append("SS-I6: falha na comprovação de zeragem de buffer KV (TM-02)")
+
+        # SS-I7: RetrievalSecurityContext validity
+        try:
+            self._active_epoch.security_context.validate()
+        except KvLifecycleError as exc:
+            violations.append(f"SS-I7: {exc}")
+
+        # SS-I8: LocalServingContractBinding validity
+        try:
+            self._serving_binding.validate()
+        except KvLifecycleError as exc:
+            violations.append(f"SS-I8: {exc}")
+
+        return InvariantVerificationReport(
+            passed=len(violations) == 0,
+            checked_invariants=SOFTSPACE2_INVARIANTS,
+            checked_mitigations=SOFTSPACE2_THREAT_MITIGATIONS,
+            violations=tuple(violations),
         )
 
-        ss_i3 = all(
-            r.block_id.canonical_key() not in self._tombstones and not r.zeroized
-            for r in live_records
-        )
 
-        ss_i4 = not isinstance(self._seed, bool) and isinstance(self._seed, int) and self._step >= 0
-
-        ss_i5 = all(
-            r.block_id.tenant_id == self._active_epoch.tenant_id
-            and r.block_id.epoch == self._active_epoch.epoch
-            for r in live_records
-        ) and all(
-            r.zeroized and all(byte == 0 for byte in r.payload)
-            for r in self._blocks.values()
-            if r.tier == KvTier.ZEROIZED
-        )
-
-        ss_i6 = self._active_epoch.security_context.tenant_id == self._active_epoch.tenant_id
-
-        ss_i7 = all(
-            hashlib.sha256(bytes(r.payload)).hexdigest() == r.payload_sha256 for r in live_records
-        )
-
-        hot_sum = sum(r.size_bytes for r in live_records if r.tier == KvTier.HOT)
-        warm_sum = sum(r.size_bytes for r in live_records if r.tier == KvTier.WARM)
-        cold_sum = sum(r.size_bytes for r in live_records if r.tier == KvTier.COLD)
-        ss_i8 = (
-            hot_sum == self._hot_bytes_used
-            and warm_sum == self._warm_bytes_used
-            and cold_sum == self._cold_bytes_used
-        )
-
-        return {
-            "SS-I1": ss_i1,
-            "SS-I2": ss_i2,
-            "SS-I3": ss_i3,
-            "SS-I4": ss_i4,
-            "SS-I5": ss_i5,
-            "SS-I6": ss_i6,
-            "SS-I7": ss_i7,
-            "SS-I8": ss_i8,
-        }
+__all__ = [
+    "BYTES_PER_DECIMAL_GB",
+    "ChunkRejectionReason",
+    "ClearanceLevel",
+    "DecimalMemoryBudget",
+    "EvictionDecision",
+    "InvariantVerificationReport",
+    "KvBlockId",
+    "KvBlockRecord",
+    "KvLifecycleController",
+    "KvLifecycleError",
+    "KvLifecycleState",
+    "KvTier",
+    "LocalServingContractBinding",
+    "MIN_27B_4BIT_BYTES",
+    "MIN_27B_4BIT_DECIMAL_GB",
+    "PHASE0_OPEN_DECISIONS",
+    "Phase0ClosureGate",
+    "RetrievalAuthorizationReport",
+    "RetrievalChunkBinding",
+    "RetrievalRejectionAudit",
+    "RetrievalSecurityContextBinding",
+    "SOFTSPACE2_INVARIANTS",
+    "SOFTSPACE2_THREAT_MITIGATIONS",
+    "SUPPORTED_SERVING_BACKENDS",
+    "Softspace2KvLifecycleController",
+    "TenantIsolationEpoch",
+    "TenantSwitchReceipt",
+]

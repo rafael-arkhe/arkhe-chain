@@ -1,328 +1,443 @@
-"""Testes consumidores executáveis Softspace² (M1, M1b, M2: SS-I1..SS-I8 e TM-01..TM-08)."""
+"""Testes consumidores dos contratos Softspace² M1, M1b e M2 (`SS-I1..SS-I8`, `TM-01..TM-08`)."""
 
 from __future__ import annotations
 
+import hashlib
 from decimal import Decimal
 
 import pytest
 from arkhe_runtime.softspace2_kv_lifecycle import (
-    DECIMAL_GB_BYTES,
-    MIN_DECIMAL_GB_27B_4BIT,
-    PHASE0_OPEN_DECISION_IDS,
-    PROFILE_27B_4BIT,
+    BYTES_PER_DECIMAL_GB,
+    MIN_27B_4BIT_DECIMAL_GB,
+    PHASE0_OPEN_DECISIONS,
     SOFTSPACE2_INVARIANTS,
-    SOFTSPACE2_MITIGATIONS,
-    BudgetViolationError,
+    SOFTSPACE2_THREAT_MITIGATIONS,
+    ChunkRejectionReason,
     ClearanceLevel,
     DecimalMemoryBudget,
-    IntegrityViolationError,
     KvBlockId,
     KvLifecycleController,
+    KvLifecycleError,
     KvTier,
+    LocalServingContractBinding,
     Phase0ClosureGate,
-    Phase0GateError,
-    RetrievalChunkRef,
-    RetrievalSecurityContext,
-    ServingBackendKind,
-    ServingContractBinding,
+    RetrievalChunkBinding,
+    RetrievalSecurityContextBinding,
     Softspace2KvLifecycleController,
-    TenantIsolationEpoch,
-    TenantIsolationError,
 )
 
 
-def _valid_phase0_gate() -> Phase0ClosureGate:
+def _closed_phase0_gate() -> Phase0ClosureGate:
+    digest = hashlib.sha256(",".join(PHASE0_OPEN_DECISIONS).encode("utf-8")).hexdigest()
     return Phase0ClosureGate(
-        closed_decisions=frozenset(PHASE0_OPEN_DECISION_IDS),
-        artifact_digest="a" * 64,
+        closed_decisions=frozenset(PHASE0_OPEN_DECISIONS),
+        closure_manifest_sha256=digest,
     )
 
 
-def _valid_serving_binding() -> ServingContractBinding:
-    return ServingContractBinding(
-        backend=ServingBackendKind.OLLAMA,
-        model_id="qwen2.5:27b-q4_K_M",
-        model_digest="sha256:" + ("b" * 64),
+def _serving_27b_4bit() -> LocalServingContractBinding:
+    return LocalServingContractBinding(
+        backend="vllm",
+        model_id="qwen2.5-27b-4bit",
+        model_profile="27b-4bit",
+        model_digest="sha256:" + ("a" * 64),
         context_tokens=8192,
         max_output_tokens=1024,
-        temperature=Decimal("0"),
     )
 
 
-def _valid_27b_budget() -> DecimalMemoryBudget:
-    return DecimalMemoryBudget(
-        profile=PROFILE_27B_4BIT,
-        total_decimal_gb=Decimal("13.5"),
-        hot_tier_decimal_gb=Decimal("6.0"),
-        warm_tier_decimal_gb=Decimal("5.5"),
-        cold_tier_decimal_gb=Decimal("2.0"),
-        block_size_bytes=2_000_000_000,
-    )
-
-
-def _tenant_context(
+def _tenant_ctx(
     tenant_id: str,
-    roles: tuple[str, ...] = ("analyst",),
+    *,
+    roles: frozenset[str] = frozenset({"analyst"}),
     clearance: ClearanceLevel = ClearanceLevel.CONFIDENTIAL,
-) -> RetrievalSecurityContext:
-    return RetrievalSecurityContext(
+) -> RetrievalSecurityContextBinding:
+    return RetrievalSecurityContextBinding(
         tenant_id=tenant_id,
-        principal_roles=frozenset(roles),
+        principal_roles=roles,
         clearance_level=clearance,
     )
 
 
-def _run_seeded_trace(seed: int) -> tuple[tuple[str, ...], dict[str, KvTier]]:
-    budget = _valid_27b_budget()
-    ctx = _tenant_context("tenant-alpha")
-    controller = Softspace2KvLifecycleController(
-        phase0_gate=_valid_phase0_gate(),
-        budget=budget,
-        serving_binding=_valid_serving_binding(),
-        initial_context=ctx,
-        seed=seed,
+def _budget_27b_4bit(
+    *,
+    total_gb: Decimal = Decimal("13.5"),
+    weights_gb: Decimal = Decimal("13.499997"),
+    hot_gb: Decimal = Decimal("0.000002"),
+    warm_gb: Decimal = Decimal("0.000001"),
+) -> DecimalMemoryBudget:
+    """Cria orçamento decimal exato >= 13.5 GB com tiers compactos para exercitar paging/eviction."""
+    return DecimalMemoryBudget(
+        model_profile="27b-4bit",
+        total_decimal_gb=total_gb,
+        weights_decimal_gb=weights_gb,
+        hot_tier_decimal_gb=hot_gb,
+        warm_tier_decimal_gb=warm_gb,
     )
-    # 8 blocos de 2.0 GB decimais (= 16.0 GB > 13.5 GB) forçam paging HOT->WARM->COLD e eviction.
-    for idx in range(8):
-        controller.allocate_block(
-            sequence_id="seq-deterministic",
-            block_index=idx,
-            payload=f"kv-payload-{idx}".encode(),
-            security_context=ctx,
-            size_bytes_override=2_000_000_000,
-        )
-    snap = controller.state()
-    return snap.eviction_log, snap.block_tiers
+
+
+def _make_block(
+    block_id: str,
+    *,
+    tenant_id: str,
+    epoch: int,
+    payload: bytes,
+    layer_index: int = 0,
+    sequence_slot: int = 0,
+) -> KvBlockId:
+    return KvBlockId(
+        block_id=block_id,
+        tenant_id=tenant_id,
+        epoch=epoch,
+        layer_index=layer_index,
+        sequence_slot=sequence_slot,
+        content_digest=hashlib.sha256(payload).hexdigest(),
+    )
 
 
 def test_kv_lifecycle_enforces_ss_i1_through_ss_i8_and_blocks_cross_tenant_reuse() -> None:
-    """Teste consumidor obrigatório: exercita M1, M1b, M2, SS-I1..SS-I8 e TM-01..TM-08."""
-    # SS-I1: Phase 0 incompleta falha fechado antes de inicializar o controlador.
-    incomplete_gate = Phase0ClosureGate(
-        closed_decisions=frozenset(PHASE0_OPEN_DECISION_IDS[:-1]),
-        artifact_digest="a" * 64,
+    """Teste consumidor obrigatório que exercita M1, M1b, M2, SS-I1..SS-I8 e TM-01..TM-08."""
+    # SS-I2 / TM-03: piso decimal estrito de 13.5 GB decimais para perfil 27b-4bit
+    under_floor_budget = DecimalMemoryBudget(
+        model_profile="27b-4bit",
+        total_decimal_gb=Decimal("13.499"),
+        weights_decimal_gb=Decimal("13.0"),
+        hot_tier_decimal_gb=Decimal("0.3"),
+        warm_tier_decimal_gb=Decimal("0.199"),
     )
-    with pytest.raises(Phase0GateError, match="FAIL_CLOSED"):
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I2"):
         Softspace2KvLifecycleController(
-            phase0_gate=incomplete_gate,
-            budget=_valid_27b_budget(),
-            serving_binding=_valid_serving_binding(),
-            initial_context=_tenant_context("tenant-alpha"),
-            seed=42,
+            phase0_gate=_closed_phase0_gate(),
+            budget=under_floor_budget,
+            initial_security_context=_tenant_ctx("tenant-alpha"),
+            serving_binding=_serving_27b_4bit(),
+            deterministic_seed=42,
         )
 
-    # SS-I2 / TM-03: orçamento decimal < 13.5 GB para perfil 27b-4bit falha fechado.
-    with pytest.raises(BudgetViolationError, match="FAIL_CLOSED"):
-        DecimalMemoryBudget(
-            profile=PROFILE_27B_4BIT,
-            total_decimal_gb=Decimal("13.49"),
-            hot_tier_decimal_gb=Decimal("6.00"),
-            warm_tier_decimal_gb=Decimal("5.49"),
-            cold_tier_decimal_gb=Decimal("2.00"),
+    # SS-I1 / TM-08: bloqueia ativação se qualquer decisão OD-01..OD-25 estiver aberta
+    incomplete_phase0 = Phase0ClosureGate(
+        closed_decisions=frozenset(PHASE0_OPEN_DECISIONS[:-1]),
+        closure_manifest_sha256="b" * 64,
+    )
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I1"):
+        Softspace2KvLifecycleController(
+            phase0_gate=incomplete_phase0,
+            budget=_budget_27b_4bit(),
+            initial_security_context=_tenant_ctx("tenant-alpha"),
+            serving_binding=_serving_27b_4bit(),
+            deterministic_seed=42,
         )
 
-    # Verifica aritmética decimal estrita (13.5 GB decimais == 13_500_000_000 bytes, não GiB).
-    budget = _valid_27b_budget()
-    assert budget.total_decimal_gb == MIN_DECIMAL_GB_27B_4BIT
-    assert budget.total_bytes == int(Decimal("13.5") * DECIMAL_GB_BYTES)
-
-    ctx_alpha = _tenant_context("tenant-alpha", roles=("analyst", "ops"))
-    ctx_beta = _tenant_context("tenant-beta", roles=("analyst",))
-
-    controller = Softspace2KvLifecycleController(
-        phase0_gate=_valid_phase0_gate(),
-        budget=budget,
-        serving_binding=_valid_serving_binding(),
-        initial_context=ctx_alpha,
-        seed=1337,
+    # Inicialização canônica com 13.5 GB decimais (hot=2000 B, warm=1000 B)
+    ctx_alpha = _tenant_ctx("tenant-alpha", roles=frozenset({"analyst", "finance"}))
+    controller_a = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),
+        initial_security_context=ctx_alpha,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=20261222,
     )
-    assert isinstance(controller, KvLifecycleController)
+    controller_b = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),
+        initial_security_context=ctx_alpha,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=20261222,
+    )
+    assert isinstance(controller_a, KvLifecycleController)
 
-    # SS-I6 / TM-07: filtragem row-level em paridade com arkhe-rag::RetrievalSecurityContext.
-    retrieval_candidates = [
-        RetrievalChunkRef(
-            chunk_id="chunk-ok",
-            tenant_id="tenant-alpha",
-            clearance_level=ClearanceLevel.INTERNAL,
-            allowed_roles=frozenset({"analyst"}),
-        ),
-        RetrievalChunkRef(
-            chunk_id="chunk-cross-tenant",
-            tenant_id="tenant-beta",
-            clearance_level=ClearanceLevel.PUBLIC,
-            allowed_roles=frozenset({"analyst"}),
-        ),
-        RetrievalChunkRef(
-            chunk_id="chunk-high-clearance",
-            tenant_id="tenant-alpha",
-            clearance_level=ClearanceLevel.RESTRICTED,
-            allowed_roles=frozenset({"analyst"}),
-        ),
-        RetrievalChunkRef(
-            chunk_id="chunk-missing-tenant",
-            tenant_id=None,
-            clearance_level=ClearanceLevel.PUBLIC,
-        ),
-        RetrievalChunkRef(
-            chunk_id="chunk-wrong-role",
-            tenant_id="tenant-alpha",
-            clearance_level=ClearanceLevel.PUBLIC,
-            allowed_roles=frozenset({"security-admin"}),
-        ),
-    ]
-    authorized = controller.authorize_retrieval_chunks(retrieval_candidates, ctx_alpha)
-    assert [c.chunk_id for c in authorized] == ["chunk-ok"]
+    # M1 + M1b: alocação, paging determinístico HOT->WARM e promoção WARM->HOT
+    p1 = b"A" * 1000
+    p2 = b"B" * 1000
+    p3 = b"C" * 1000
+    b1 = _make_block("blk-1", tenant_id="tenant-alpha", epoch=1, payload=p1, sequence_slot=0)
+    b2 = _make_block("blk-2", tenant_id="tenant-alpha", epoch=1, payload=p2, sequence_slot=1)
+    b3 = _make_block("blk-3", tenant_id="tenant-alpha", epoch=1, payload=p3, sequence_slot=2)
 
-    # M1: alocação de blocos KV com paging determinístico ao ultrapassar hot_tier (6.0 GB).
-    b0 = controller.allocate_block(
-        sequence_id="seq-1",
-        block_index=0,
-        payload=b"secret-alpha-prefix-0",
+    for ctrl in (controller_a, controller_b):
+        r1 = ctrl.allocate_block(b1, payload=p1, security_context=ctx_alpha)
+        r2 = ctrl.allocate_block(b2, payload=p2, security_context=ctx_alpha)
+        assert r1.tier is KvTier.HOT
+        assert r2.tier is KvTier.HOT
+        # Alocar b3 excede HOT (2000 B) -> paging determinístico para WARM (1000 B)
+        r3 = ctrl.allocate_block(b3, payload=p3, security_context=ctx_alpha)
+        assert r3.tier is KvTier.HOT
+
+    state_a = controller_a.state()
+    state_b = controller_b.state()
+    # SS-I4 / TM-04: determinismo bit-a-bit sob seed fixa
+    assert state_a.state_digest_sha256 == state_b.state_digest_sha256
+    assert state_a.hot_blocks == state_b.hot_blocks
+    assert state_a.warm_blocks == state_b.warm_blocks
+    assert state_a.hot_bytes <= state_a.budget.hot_tier_cap_bytes
+    assert state_a.warm_bytes <= state_a.budget.warm_tier_cap_bytes
+    assert len(state_a.warm_blocks) == 1
+
+    # Promoção WARM -> HOT mantendo limites decimais
+    paged_block_id = state_a.warm_blocks[0]
+    promoted_a = controller_a.promote_block(paged_block_id, security_context=ctx_alpha)
+    promoted_b = controller_b.promote_block(paged_block_id, security_context=ctx_alpha)
+    assert promoted_a.tier is KvTier.HOT
+    assert promoted_b.tier is KvTier.HOT
+    assert controller_a.state().state_digest_sha256 == controller_b.state().state_digest_sha256
+
+    # SS-I7 / TM-06: acoplamento fail-closed ao RetrievalSecurityContext (arkhe-rag PR #1664)
+    auth_report = controller_a.authorize_retrieval_for_kv(
+        [
+            RetrievalChunkBinding(
+                chunk_id="chunk-ok",
+                score=0.91,
+                text="memória autorizada do tenant alpha",
+                tenant_id="tenant-alpha",
+                clearance_level=ClearanceLevel.INTERNAL,
+                allowed_roles=frozenset({"analyst"}),
+            ),
+            RetrievalChunkBinding(
+                chunk_id="chunk-cross-tenant",
+                score=0.99,
+                text="segredo de outro tenant",
+                tenant_id="tenant-beta",
+                clearance_level=ClearanceLevel.PUBLIC,
+                allowed_roles=frozenset(),
+            ),
+            RetrievalChunkBinding(
+                chunk_id="chunk-restricted",
+                score=0.88,
+                text="acima do clearance",
+                tenant_id="tenant-alpha",
+                clearance_level=ClearanceLevel.RESTRICTED,
+                allowed_roles=frozenset({"analyst"}),
+            ),
+            RetrievalChunkBinding(
+                chunk_id="chunk-wrong-role",
+                score=0.77,
+                text="papel não autorizado",
+                tenant_id="tenant-alpha",
+                clearance_level=ClearanceLevel.INTERNAL,
+                allowed_roles=frozenset({"auditor-only"}),
+            ),
+        ],
         security_context=ctx_alpha,
-        retrieval_chunks=retrieval_candidates,
-        size_bytes_override=2_000_000_000,
     )
-    assert b0.audit_chunk_ids == ("chunk-ok",)
-    b1 = controller.allocate_block(
-        sequence_id="seq-1",
-        block_index=1,
-        payload=b"secret-alpha-prefix-1",
-        security_context=ctx_alpha,
-        size_bytes_override=2_000_000_000,
+    assert [c.chunk_id for c in auth_report.authorized] == ["chunk-ok"]
+    assert {r.chunk_id: r.reason for r in auth_report.rejections} == {
+        "chunk-cross-tenant": ChunkRejectionReason.CROSS_TENANT_MISMATCH,
+        "chunk-restricted": ChunkRejectionReason.INSUFFICIENT_CLEARANCE,
+        "chunk-wrong-role": ChunkRejectionReason.INSUFFICIENT_ROLE,
+    }
+
+    # SS-I5 / SS-I6 / TM-01 / TM-02 / TM-05: troca de tenant zera/invalida blocos e bloqueia reuso
+    ctx_beta = _tenant_ctx("tenant-beta", roles=frozenset({"analyst"}))
+    switch_receipt = controller_a.switch_tenant(ctx_beta)
+    assert switch_receipt.previous_tenant_id == "tenant-alpha"
+    assert switch_receipt.previous_epoch == 1
+    assert switch_receipt.new_tenant_id == "tenant-beta"
+    assert switch_receipt.new_epoch == 2
+    assert switch_receipt.all_buffers_zeroized is True
+    assert switch_receipt.zeroized_bytes == 3000
+    assert len(switch_receipt.invalidated_blocks) == 3
+
+    post_switch_state = controller_a.state()
+    assert post_switch_state.hot_bytes == 0
+    assert post_switch_state.warm_bytes == 0
+    assert post_switch_state.hot_blocks == ()
+    assert post_switch_state.warm_blocks == ()
+    assert post_switch_state.zeroized_block_count >= 3
+
+    # Tentativa de reuso cross-tenant ou replay de época obsoleta deve falhar closed
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        controller_a.access_block(b1, security_context=ctx_beta)
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        controller_a.access_block(b1, security_context=ctx_alpha)
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        controller_a.promote_block(paged_block_id, security_context=ctx_beta)
+
+    # Mesmo voltando para tenant-alpha, época 1 continua bloqueada (TM-05)
+    controller_a.switch_tenant(ctx_alpha)
+    assert controller_a.state().active_epoch.epoch == 3
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        controller_a.access_block(b1, security_context=ctx_alpha)
+
+    # Verificação integral dos invariantes SS-I1..SS-I8 e mitigações TM-01..TM-08
+    report = controller_a.verify_invariants()
+    assert report.passed is True
+    assert report.checked_invariants == SOFTSPACE2_INVARIANTS
+    assert report.checked_mitigations == SOFTSPACE2_THREAT_MITIGATIONS
+    assert report.violations == ()
+
+
+def test_decimal_memory_budget_rejects_float_and_enforces_decimal_gb_units() -> None:
+    """Garante aritmética decimal exata (10^9 bytes) e rejeição de float/GiB (SS-I2 / TM-03)."""
+    budget = _budget_27b_4bit(total_gb=MIN_27B_4BIT_DECIMAL_GB)
+    budget.validate()
+    assert budget.total_bytes == 13_500_000_000
+    assert BYTES_PER_DECIMAL_GB == 1_000_000_000
+
+    # Float não é aceito para evitar drift binário e ambiguidade GiB vs GB decimal
+    bad_float_budget = DecimalMemoryBudget(
+        model_profile="27b-4bit",
+        total_decimal_gb=13.5,  # type: ignore[arg-type]
+        weights_decimal_gb=Decimal("13.0"),
+        hot_tier_decimal_gb=Decimal("0.3"),
+        warm_tier_decimal_gb=Decimal("0.2"),
     )
-    b2 = controller.allocate_block(
-        sequence_id="seq-1",
-        block_index=2,
-        payload=b"secret-alpha-prefix-2",
-        security_context=ctx_alpha,
-        size_bytes_override=2_000_000_000,
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I2"):
+        bad_float_budget.validate()
+
+
+def test_serving_contract_binding_rejects_unpinned_model_digest() -> None:
+    """Garante que `local_serving.rs` exija `model_digest` fixado em modo fail-closed (SS-I8 / TM-07)."""
+    unpinned = LocalServingContractBinding(
+        backend="ollama",
+        model_id="qwen2.5:27b-q4_K_M",
+        model_profile="27b-4bit",
+        model_digest="   ",
+        context_tokens=8192,
+        max_output_tokens=1024,
     )
-    # 4º bloco excede hot_tier (6.0 GB) -> dispara paging determinístico (HOT -> WARM).
-    b3 = controller.allocate_block(
-        sequence_id="seq-1",
-        block_index=3,
-        payload=b"secret-alpha-prefix-3",
-        security_context=ctx_alpha,
-        size_bytes_override=2_000_000_000,
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I8"):
+        Softspace2KvLifecycleController(
+            phase0_gate=_closed_phase0_gate(),
+            budget=_budget_27b_4bit(),
+            initial_security_context=_tenant_ctx("tenant-alpha"),
+            serving_binding=unpinned,
+            deterministic_seed=7,
+        )
+
+
+def test_deterministic_eviction_zeroizes_warm_blocks_under_pressure() -> None:
+    """Valida que eviction de WARM_PAGED zera buffers e preserva determinismo sob seed fixa (SS-I3/SS-I4/TM-02)."""
+    ctx = _tenant_ctx("tenant-evict")
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),  # hot=2000 B, warm=1000 B
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=99,
     )
-    assert b3.tier == KvTier.HOT
-    assert b0.tier == KvTier.WARM
-    assert b1.tier == KvTier.HOT
-    assert b2.tier == KvTier.HOT
+    for idx in range(4):
+        payload = bytes([65 + idx]) * 1000
+        blk = _make_block(
+            f"blk-evict-{idx}",
+            tenant_id="tenant-evict",
+            epoch=1,
+            payload=payload,
+            sequence_slot=idx,
+        )
+        ctrl.allocate_block(blk, payload=payload, security_context=ctx)
 
-    # Promoção WARM -> HOT preserva integridade (SS-I3 / SS-I7).
-    promoted = controller.promote_block(b0.block_id, ctx_alpha)
-    assert promoted.tier == KvTier.HOT
-    assert controller.read_block(b0.block_id, ctx_alpha) == b"secret-alpha-prefix-0"
-
-    # SS-I4 / TM-04: determinismo bit-a-bit por seed fixa.
-    log_run_1, tiers_run_1 = _run_seeded_trace(seed=2026)
-    log_run_2, tiers_run_2 = _run_seeded_trace(seed=2026)
-    assert log_run_1 == log_run_2
-    assert tiers_run_1 == tiers_run_2
-    assert len(log_run_1) > 0
-
-    # SS-I1..SS-I8 todas verdadeiras antes da troca de tenant.
-    invariants = controller.verify_invariants()
-    assert tuple(invariants.keys()) == SOFTSPACE2_INVARIANTS
-    assert all(invariants.values())
-    snap_before_switch = controller.state()
-    assert snap_before_switch.mitigations_verified == SOFTSPACE2_MITIGATIONS
-    assert snap_before_switch.security_rejections_total >= 4
-
-    # SS-I5 / TM-01 / TM-02 / TM-06: troca de tenant incrementa época, invalida e zera buffers.
-    previous_buffers = [b0.payload, b1.payload, b2.payload, b3.payload]
-    new_epoch = controller.switch_tenant(ctx_beta)
-    assert isinstance(new_epoch, TenantIsolationEpoch)
-    assert new_epoch.tenant_id == "tenant-beta"
-    assert new_epoch.epoch == 2
-
-    # Todos os buffers físicos do tenant anterior devem estar zerados (0x00).
-    for buf in previous_buffers:
-        assert all(byte == 0 for byte in buf)
-
-    # Qualquer tentativa de leitura ou promoção cross-tenant / época antiga falha fechado.
-    with pytest.raises(TenantIsolationError, match="FAIL_CLOSED"):
-        controller.read_block(b0.block_id, ctx_beta)
-    with pytest.raises(TenantIsolationError, match="FAIL_CLOSED"):
-        controller.promote_block(b0.block_id, ctx_beta)
-    with pytest.raises(TenantIsolationError, match="FAIL_CLOSED"):
-        controller.read_block(b0.block_id, ctx_alpha)
-
-    snap_after_switch = controller.state()
-    assert snap_after_switch.hot_bytes_used == 0
-    assert snap_after_switch.warm_bytes_used == 0
-    assert snap_after_switch.cold_bytes_used == 0
-    assert snap_after_switch.zeroized_blocks_total >= 4
-    assert all(controller.verify_invariants().values())
+    st = ctrl.state()
+    assert st.hot_bytes == 2000
+    assert st.warm_bytes == 1000
+    assert st.eviction_count >= 1
+    assert st.zeroized_block_count >= 1
+    assert ctrl.verify_invariants().passed is True
 
 
-def test_tm05_payload_tampering_detected_fail_closed() -> None:
-    """TM-05 / SS-I7: adulteração em memória no buffer KV falha fechado na leitura e promoção."""
-    ctx = _tenant_context("tenant-integrity")
-    controller = Softspace2KvLifecycleController(
-        phase0_gate=_valid_phase0_gate(),
-        budget=_valid_27b_budget(),
-        serving_binding=_valid_serving_binding(),
-        initial_context=ctx,
-        seed=7,
+def test_pinned_hot_blocks_fail_closed_when_eviction_impossible() -> None:
+    """Garante falha fechada quando todos os blocos HOT estão pinned e há pressão de memória (SS-I2/TM-03)."""
+    ctx = _tenant_ctx("tenant-pinned")
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),  # hot=2000 B, warm=1000 B
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=11,
     )
-    record = controller.allocate_block(
-        sequence_id="seq-tamper",
-        block_index=0,
-        payload=b"authentic-kv-tensor",
+    for idx in range(2):
+        payload = bytes([80 + idx]) * 1000
+        blk = _make_block(
+            f"pin-{idx}", tenant_id="tenant-pinned", epoch=1, payload=payload, sequence_slot=idx
+        )
+        ctrl.allocate_block(blk, payload=payload, security_context=ctx, pinned=True)
+
+    overflow_payload = b"Z" * 1000
+    overflow_blk = _make_block(
+        "pin-overflow", tenant_id="tenant-pinned", epoch=1, payload=overflow_payload
+    )
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I2"):
+        ctrl.allocate_block(overflow_blk, payload=overflow_payload, security_context=ctx)
+
+
+def test_rag_coupling_rejects_missing_tenant_clearance_and_non_finite_scores() -> None:
+    """Valida paridade fail-closed com `cognition/arkhe-rag/src/retrieval.rs` (SS-I7/TM-06)."""
+    ctx = _tenant_ctx("tenant-rag", roles=frozenset({"ops"}), clearance=ClearanceLevel.INTERNAL)
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=5,
+    )
+    report = ctrl.authorize_retrieval_for_kv(
+        [
+            RetrievalChunkBinding(
+                chunk_id="chunk-nan",
+                score=float("nan"),
+                text="inválido",
+                tenant_id="tenant-rag",
+                clearance_level=ClearanceLevel.PUBLIC,
+            ),
+            RetrievalChunkBinding(
+                chunk_id="chunk-no-tenant",
+                score=0.5,
+                text="sem tenant",
+                tenant_id=None,
+                clearance_level=ClearanceLevel.PUBLIC,
+            ),
+            RetrievalChunkBinding(
+                chunk_id="chunk-no-clearance",
+                score=0.5,
+                text="sem clearance",
+                tenant_id="tenant-rag",
+                clearance_level=None,
+            ),
+        ],
         security_context=ctx,
-        size_bytes_override=1_000_000_000,
     )
-    # Adultera 1 byte diretamente no buffer sem atualizar payload_sha256.
-    record.payload[0] ^= 0xFF
-    with pytest.raises(IntegrityViolationError, match="FAIL_CLOSED"):
-        controller.read_block(record.block_id, ctx)
+    assert report.authorized == ()
+    assert {r.chunk_id: r.reason for r in report.rejections} == {
+        "chunk-nan": ChunkRejectionReason.INVALID_CHUNK_METADATA,
+        "chunk-no-tenant": ChunkRejectionReason.MISSING_TENANT_ID,
+        "chunk-no-clearance": ChunkRejectionReason.MISSING_CLEARANCE_LEVEL,
+    }
 
 
-def test_tm08_pinned_blocks_exhaustion_fails_closed_without_overflow() -> None:
-    """TM-08 / SS-I8: blocos pinados não são desalojados e excesso de orçamento falha fechado."""
-    ctx = _tenant_context("tenant-pinned")
-    controller = Softspace2KvLifecycleController(
-        phase0_gate=_valid_phase0_gate(),
-        budget=_valid_27b_budget(),
-        serving_binding=_valid_serving_binding(),
-        initial_context=ctx,
-        seed=99,
+def test_access_and_promote_detect_payload_tampering_fail_closed() -> None:
+    """Garante detecção fail-closed de adulteração de buffer KV em leitura, promoção e auditoria (SS-I3/TM-05)."""
+    ctx = _tenant_ctx("tenant-integrity")
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),  # hot=2000 B, warm=1000 B
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=19,
     )
-    # 3 blocos pinados de 2.0 GB ocupam 100% do tier HOT (6.0 GB).
-    for idx in range(3):
-        controller.allocate_block(
-            sequence_id="seq-pin",
-            block_index=idx,
-            payload=f"pinned-{idx}".encode(),
-            security_context=ctx,
-            pinned=True,
-            size_bytes_override=2_000_000_000,
-        )
-    # Alocar mais 2.0 GB em HOT deve falhar fechado sem violar o teto nem desalojar pinados.
-    with pytest.raises(BudgetViolationError, match="FAIL_CLOSED"):
-        controller.allocate_block(
-            sequence_id="seq-pin",
-            block_index=3,
-            payload=b"overflow",
-            security_context=ctx,
-            size_bytes_override=2_000_000_000,
-        )
-    snap = controller.state()
-    assert snap.hot_bytes_used == 6_000_000_000
-    assert all(controller.verify_invariants().values())
+    payload_hot = b"H" * 1000
+    blk_hot = _make_block("blk-hot", tenant_id="tenant-integrity", epoch=1, payload=payload_hot)
+    ctrl.allocate_block(blk_hot, payload=payload_hot, security_context=ctx)
 
+    payload_warm = b"W" * 1000
+    blk_warm = _make_block(
+        "blk-warm", tenant_id="tenant-integrity", epoch=1, payload=payload_warm, sequence_slot=1
+    )
+    ctrl.allocate_block(blk_warm, payload=payload_warm, security_context=ctx)
 
-def test_tm03_rejects_float_budget_and_invalid_block_id() -> None:
-    """TM-03: rejeita float no orçamento decimal e valida invariantes de KvBlockId."""
-    with pytest.raises(BudgetViolationError, match="FAIL_CLOSED"):
-        DecimalMemoryBudget(
-            profile=PROFILE_27B_4BIT,
-            total_decimal_gb=13.5,  # type: ignore[arg-type]
-            hot_tier_decimal_gb=Decimal("6.0"),
-            warm_tier_decimal_gb=Decimal("5.5"),
-            cold_tier_decimal_gb=Decimal("2.0"),
-        )
-    with pytest.raises(TenantIsolationError, match="FAIL_CLOSED"):
-        KvBlockId(tenant_id=" tenant-space ", epoch=1, sequence_id="s", block_index=0)
+    # Força paging determinístico de um bloco para WARM_PAGED
+    decisions = ctrl.page_out_deterministic(1000)
+    assert len(decisions) == 1
+    warm_block_id = decisions[0].block_id
+    hot_block_id = blk_hot if warm_block_id == blk_warm else blk_warm
+
+    # Adultera 1 byte no buffer HOT
+    ctrl._hot_entries[hot_block_id.block_id].buffer[0] ^= 0xFF
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I3.*TM-05"):
+        ctrl.access_block(hot_block_id, security_context=ctx)
+    report = ctrl.verify_invariants()
+    assert report.passed is False
+    assert any("TM-05" in violation for violation in report.violations)
+
+    # Adultera 1 byte no buffer WARM_PAGED e garante bloqueio na promoção
+    ctrl._warm_entries[warm_block_id.block_id].buffer[0] ^= 0xFF
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I3.*TM-05"):
+        ctrl.promote_block(warm_block_id, security_context=ctx)

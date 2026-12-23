@@ -1,6 +1,8 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { CopyButton } from './copy-button';
 import { Notice } from './ui';
 
 type WasmModule = {
@@ -10,7 +12,7 @@ type WasmModule = {
   reconcile_solana_swap_confirmation: (requestJson: string) => string;
 };
 
-type Tab = 'evaluate' | 'reconcile' | 'gateway';
+export type SolanaSwapTab = 'evaluate' | 'reconcile' | 'gateway';
 
 let wasmPromise: Promise<WasmModule> | undefined;
 
@@ -79,8 +81,89 @@ export async function readGatewayResponse(
   };
 }
 
+export type SolanaSwapQuery = {
+  readonly tab: SolanaSwapTab;
+  readonly receiptId: string;
+};
+
+export type SolanaSwapQueryInput =
+  | URLSearchParams
+  | { get(name: string): string | null }
+  | string
+  | Record<string, string | null | undefined>
+  | null
+  | undefined;
+
+const SOLANA_SWAP_TAB_ALIASES: Record<string, SolanaSwapTab> = {
+  evaluate: 'evaluate',
+  payload: 'evaluate',
+  reconcile: 'reconcile',
+  gateway: 'gateway',
+  receipt: 'gateway',
+};
+
+function readSolanaSwapParam(input: SolanaSwapQueryInput, key: string): string | null {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const cleaned = input.startsWith('?') ? input.slice(1) : input;
+    return new URLSearchParams(cleaned).get(key);
+  }
+  if (typeof (input as { get?: unknown }).get === 'function') {
+    return (input as { get(name: string): string | null }).get(key);
+  }
+  const value = (input as Record<string, string | null | undefined>)[key];
+  return typeof value === 'string' ? value : null;
+}
+
+function normalizeSolanaSwapTab(raw: string | null | undefined): SolanaSwapTab | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return SOLANA_SWAP_TAB_ALIASES[normalized] ?? null;
+}
+
+export function parseSolanaSwapQuery(searchParams: SolanaSwapQueryInput): SolanaSwapQuery {
+  const rawReceiptId = readSolanaSwapParam(searchParams, 'receiptId');
+  const receiptId = typeof rawReceiptId === 'string' ? rawReceiptId.trim() : '';
+  const parsedTab = normalizeSolanaSwapTab(readSolanaSwapParam(searchParams, 'tab'));
+  const tab: SolanaSwapTab = parsedTab ?? (receiptId ? 'gateway' : 'evaluate');
+  return { tab, receiptId };
+}
+
+export function buildSolanaSwapQuery(state: Partial<SolanaSwapQuery>): string {
+  const params = new URLSearchParams();
+  const receiptId = typeof state.receiptId === 'string' ? state.receiptId.trim() : '';
+  const tab = normalizeSolanaSwapTab(state.tab) ?? (receiptId ? 'gateway' : 'evaluate');
+
+  if (tab !== 'evaluate' || receiptId) {
+    params.set('tab', tab);
+  }
+  if (receiptId) {
+    params.set('receiptId', receiptId);
+  }
+  return params.toString();
+}
+
+export function buildSolanaSwapExportFilename(receiptId?: string | null): string {
+  const trimmed = typeof receiptId === 'string' ? receiptId.trim() : '';
+  const sanitized = trimmed
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+
+  return sanitized ? `solana-swap-recibo-${sanitized}.json` : 'solana-swap-resultado.json';
+}
+
+const TAB_ORDER: readonly SolanaSwapTab[] = ['evaluate', 'reconcile', 'gateway'];
+
 export function SolanaSwapVerifier() {
-  const [tab, setTab] = useState<Tab>('evaluate');
+  const router = useRouter();
+  const pathname = usePathname() || '/verificar/solana-swap';
+  const searchParams = useSearchParams();
+  const currentSearchString = searchParams.toString();
+  const queryState = useMemo(() => parseSolanaSwapQuery(searchParams), [searchParams]);
+
+  const [tab, setTab] = useState<SolanaSwapTab>(queryState.tab);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<unknown>(null);
@@ -95,11 +178,19 @@ export function SolanaSwapVerifier() {
   const [reconcileJson, setReconcileJson] = useState('');
 
   // Tab 3: Server-proxied Gateway /v1/solana/swap/*
-  const [receiptId, setReceiptId] = useState('');
+  const [receiptId, setReceiptId] = useState(queryState.receiptId);
   const [bundleJson, setBundleJson] = useState('');
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    setTab(queryState.tab);
+    setReceiptId((current) =>
+      current.trim() === queryState.receiptId ? current : queryState.receiptId,
+    );
+  }, [queryState.tab, queryState.receiptId]);
 
   useEffect(() => {
     return () => {
@@ -108,6 +199,16 @@ export function SolanaSwapVerifier() {
       abortControllerRef.current = null;
     };
   }, []);
+
+  const syncUrlQuery = useCallback(
+    (nextTab: SolanaSwapTab, nextReceiptId: string) => {
+      const serialized = buildSolanaSwapQuery({ tab: nextTab, receiptId: nextReceiptId });
+      if (serialized === currentSearchString) return;
+      const nextUrl = serialized ? `${pathname}?${serialized}` : pathname;
+      router.replace(nextUrl, { scroll: false });
+    },
+    [currentSearchString, pathname, router],
+  );
 
   function clearOutput() {
     setError('');
@@ -122,10 +223,45 @@ export function SolanaSwapVerifier() {
     setBusy(false);
   }
 
-  function selectTab(nextTab: Tab) {
+  function selectTab(nextTab: SolanaSwapTab) {
     cancelInFlightRequests();
     setTab(nextTab);
     clearOutput();
+    syncUrlQuery(nextTab, receiptId);
+  }
+
+  function handleReceiptIdChange(nextValue: string) {
+    setReceiptId(nextValue);
+    syncUrlQuery(tab, nextValue);
+  }
+
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % TAB_ORDER.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = TAB_ORDER.length - 1;
+    if (nextIndex !== null) {
+      event.preventDefault();
+      selectTab(TAB_ORDER[nextIndex]);
+      tabRefs.current[nextIndex]?.focus();
+    }
+  }
+
+  const formattedResult = useMemo(() => (result ? JSON.stringify(result, null, 2) : ''), [result]);
+
+  function downloadResultJson() {
+    if (!formattedResult) return;
+    const blob = new Blob([`${formattedResult}\n`], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = buildSolanaSwapExportFilename(receiptId);
+      link.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   }
 
   async function runWasmCompile() {
@@ -249,29 +385,44 @@ export function SolanaSwapVerifier() {
     <section className="panel pix-panel">
       <div className="page-actions" role="tablist" aria-label="Modos do verificador Solana Swap">
         <button
+          ref={(el) => {
+            tabRefs.current[0] = el;
+          }}
           type="button"
           role="tab"
+          tabIndex={tab === 'evaluate' ? 0 : -1}
           aria-selected={tab === 'evaluate'}
           className={tab === 'evaluate' ? 'button' : 'button secondary'}
           onClick={() => selectTab('evaluate')}
+          onKeyDown={(event) => handleTabKeyDown(event, 0)}
         >
           1. Compilar &amp; Avaliar MessageV0 (WASM)
         </button>
         <button
+          ref={(el) => {
+            tabRefs.current[1] = el;
+          }}
           type="button"
           role="tab"
+          tabIndex={tab === 'reconcile' ? 0 : -1}
           aria-selected={tab === 'reconcile'}
           className={tab === 'reconcile' ? 'button' : 'button secondary'}
           onClick={() => selectTab('reconcile')}
+          onKeyDown={(event) => handleTabKeyDown(event, 1)}
         >
           2. Reconciliação On-Chain (Evidência #3)
         </button>
         <button
+          ref={(el) => {
+            tabRefs.current[2] = el;
+          }}
           type="button"
           role="tab"
+          tabIndex={tab === 'gateway' ? 0 : -1}
           aria-selected={tab === 'gateway'}
           className={tab === 'gateway' ? 'button' : 'button secondary'}
           onClick={() => selectTab('gateway')}
+          onKeyDown={(event) => handleTabKeyDown(event, 2)}
         >
           3. Gateway /v1/solana/swap/*
         </button>
@@ -378,7 +529,7 @@ export function SolanaSwapVerifier() {
             id="swap-receipt-id"
             value={receiptId}
             disabled={busy}
-            onChange={(e) => setReceiptId(e.target.value)}
+            onChange={(e) => handleReceiptIdChange(e.target.value)}
             placeholder="rcpt-..."
             spellCheck={false}
           />
@@ -435,7 +586,20 @@ export function SolanaSwapVerifier() {
       {result ? (
         <>
           {source ? <p>{source}</p> : null}
-          <pre className="pix-result">{JSON.stringify(result, null, 2)}</pre>
+          <div className="page-actions">
+            <CopyButton
+              value={formattedResult}
+              label="Copiar JSON"
+              copiedLabel="JSON copiado"
+              ariaLabel="Copiar resultado JSON da verificação Solana Swap"
+              copiedAnnouncement="Resultado JSON copiado para a área de transferência."
+              failedAnnouncement="Não foi possível copiar o resultado JSON."
+            />
+            <button type="button" className="button secondary" onClick={downloadResultJson}>
+              Baixar JSON
+            </button>
+          </div>
+          <pre className="pix-result">{formattedResult}</pre>
         </>
       ) : null}
     </section>

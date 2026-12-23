@@ -306,6 +306,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         correlated_audit_path: Some(audit_path_b),
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b, None)
         .expect("hub-b deve inicializar em modo produção");
@@ -351,6 +352,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         correlated_audit_path: Some(audit_path_a.clone()),
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -537,6 +539,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         correlated_audit_path: Some(audit_path_c),
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     let coord_c = FederationCoordinator::try_new_production(cfg_c, None)
         .expect("hub-c deve inicializar para reconciliação");
@@ -725,6 +728,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         correlated_audit_path: Some(audit_path_b.clone()),
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b.clone(), None)
         .expect("hub-b deve inicializar em modo produção");
@@ -759,6 +763,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         correlated_audit_path: Some(audit_path_a.clone()),
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
+        fleet_ood_reporter: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");

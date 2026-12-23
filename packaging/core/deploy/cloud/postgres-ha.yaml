@@ -15,6 +15,8 @@ spec:
       log_disconnections: "on"
       shared_preload_libraries: "pg_stat_statements"
       max_connections: "200"
+      wal_level: "replica"
+      archive_timeout: "60s"
   bootstrap:
     initdb:
       database: arkhe
@@ -31,6 +33,8 @@ spec:
     retentionPolicy: "35d"
     barmanObjectStore:
       destinationPath: s3://arkhe-verify-pg-backups/prod
+      s3Credentials:
+        inheritFromIAMRole: true
       wal:
         compression: gzip
         maxParallel: 4
@@ -46,5 +50,34 @@ metadata:
 spec:
   schedule: "0 0 2 * * *"
   backupOwnerReference: self
+  method: barmanObjectStore
   cluster:
     name: arkhe-postgres
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: arkhe-postgres-pooler-rw
+  namespace: arkhe-verify-cloud
+spec:
+  cluster:
+    name: arkhe-postgres
+  instances: 2
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+    parameters:
+      max_client_conn: "1000"
+      default_pool_size: "25"
+      ignore_startup_parameters: "extra_float_digits,options"
+  template:
+    spec:
+      containers:
+        - name: pgbouncer
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

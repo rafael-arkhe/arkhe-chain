@@ -72,3 +72,21 @@ scrape_configs:
           component: pb-ir-05
           confinement: cg-7-loopback
 
+  - job_name: arkhe-serving-gateway
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["arkhe-serving-gateway:8000"]
+        labels:
+          service: arkhe-serving-gateway
+          component: ai-security-atlas
+
+  - job_name: arkhe-ask
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["arkhe-ask:3000"]
+        labels:
+          service: arkhe-ask
+          component: ai-security-atlas
+
