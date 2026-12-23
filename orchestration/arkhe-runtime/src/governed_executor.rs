@@ -14,6 +14,9 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
+/// Teto máximo de tamanho do corpo de resposta HTTP aceito de webhooks de capacidade (2 MiB).
+pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Host-configured target for a single allowlisted capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

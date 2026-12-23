@@ -15,7 +15,7 @@ use arkhe_kernel::governed_execution::{
 use arkhe_runtime::authenticated_dispatch;
 use arkhe_runtime::governed_executor::{
     AllowlistedCapabilitiesConfig, AllowlistedCapabilityEntry, AllowlistedCapabilityExecutor,
-    CapabilityTarget,
+    CapabilityTarget, MAX_WEBHOOK_RESPONSE_BYTES,
 };
 use arkhe_runtime::governed_gateway::{
     build_mounted_router, build_router_from_env, replay_pending_mirrors, router,
@@ -885,25 +885,54 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
     let observed_headers: Arc<Mutex<Vec<(Option<String>, Option<String>, Value)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let observed_clone = Arc::clone(&observed_headers);
+    let secret_redirect_hits = Arc::new(AtomicUsize::new(0));
+    let secret_redirect_hits_route = Arc::clone(&secret_redirect_hits);
 
-    let mock_app = Router::new().route(
-        "/dispatch",
-        post(move |headers: HeaderMap, Json(body): Json<Value>| {
-            let observed = Arc::clone(&observed_clone);
-            async move {
-                let idem = headers
-                    .get("idempotency-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let op_hdr = headers
-                    .get("x-arkhe-operation-id")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                observed.lock().unwrap().push((idem, op_hdr, body));
-                (StatusCode::OK, "provider-accepted")
-            }
-        }),
-    );
+    let mock_app = Router::new()
+        .route(
+            "/dispatch",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let observed = Arc::clone(&observed_clone);
+                async move {
+                    let idem = headers
+                        .get("idempotency-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let op_hdr = headers
+                        .get("x-arkhe-operation-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    observed.lock().unwrap().push((idem, op_hdr, body));
+                    (StatusCode::OK, "provider-accepted")
+                }
+            }),
+        )
+        .route(
+            "/redirect",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, "/secret-sink")],
+                )
+            }),
+        )
+        .route(
+            "/secret-sink",
+            post(move || {
+                let hits = Arc::clone(&secret_redirect_hits_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "leaked-redirect-target")
+                }
+            }),
+        )
+        .route(
+            "/oversized",
+            post(|| async {
+                let oversized = vec![b'z'; MAX_WEBHOOK_RESPONSE_BYTES + 1];
+                (StatusCode::OK, oversized)
+            }),
+        );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -987,6 +1016,94 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
     assert_eq!(captured[0].0.as_deref(), Some(expected_op_id.as_str()));
     assert_eq!(captured[0].1.as_deref(), Some(expected_op_id.as_str()));
     assert_eq!(captured[0].2["operation_id"], expected_op_id);
+
+    // Strict URL validation via reqwest::Url::parse rejects prefix-bypass, plaintext non-loopback,
+    // embedded credentials, and non-HTTP(S) schemes.
+    for invalid_url in [
+        "http://localhost.evil.com/dispatch",
+        "http://127.0.0.1.evil.com/dispatch",
+        "http://webhook.example.com/dispatch",
+        "https://user:pass@webhook.example.com/dispatch",
+        "https://",
+        "ftp://webhook.example.com/dispatch",
+    ] {
+        let bad_cfg = AllowlistedCapabilitiesConfig {
+            capabilities: vec![AllowlistedCapabilityEntry {
+                intent_type: WorkIntentType::Publish,
+                target: CapabilityTarget::HttpWebhook {
+                    url: invalid_url.into(),
+                    timeout_ms: 5_000,
+                    authorization_header: None,
+                },
+            }],
+        };
+        assert!(
+            AllowlistedCapabilityExecutor::new(bad_cfg).is_err(),
+            "AllowlistedCapabilityExecutor must reject invalid/bypass webhook URL: {invalid_url}"
+        );
+    }
+
+    // Policy::none() blocks HTTP 307 redirects on both sync and async execution paths without hitting /secret-sink.
+    let redirect_cfg = AllowlistedCapabilitiesConfig {
+        capabilities: vec![AllowlistedCapabilityEntry {
+            intent_type: WorkIntentType::Publish,
+            target: CapabilityTarget::HttpWebhook {
+                url: format!("http://{addr}/redirect"),
+                timeout_ms: 5_000,
+                authorization_header: Some("Bearer upstream-secret".into()),
+            },
+        }],
+    };
+    let redirect_executor = AllowlistedCapabilityExecutor::new(redirect_cfg).unwrap();
+    let sync_redirect_err = redirect_executor
+        .execute_with_agi_metrics(&allowed_intent, b"hello-webhook", &verified_metrics)
+        .unwrap_err();
+    assert!(
+        sync_redirect_err.contains("307"),
+        "sync webhook dispatch must fail on 307 redirect without following: {sync_redirect_err}"
+    );
+    let async_redirect_err = redirect_executor
+        .execute_with_agi_metrics_async(&allowed_intent, b"hello-webhook", &verified_metrics)
+        .await
+        .unwrap_err();
+    assert!(
+        async_redirect_err.contains("307"),
+        "async webhook dispatch must fail on 307 redirect without following: {async_redirect_err}"
+    );
+    assert_eq!(
+        secret_redirect_hits.load(Ordering::SeqCst),
+        0,
+        "Policy::none() must prevent webhook executor from following redirects to /secret-sink"
+    );
+
+    // 2 MiB response body cap rejects oversized upstream webhook responses on sync and async paths.
+    assert_eq!(MAX_WEBHOOK_RESPONSE_BYTES, 2 * 1024 * 1024);
+    let oversized_cfg = AllowlistedCapabilitiesConfig {
+        capabilities: vec![AllowlistedCapabilityEntry {
+            intent_type: WorkIntentType::Publish,
+            target: CapabilityTarget::HttpWebhook {
+                url: format!("http://{addr}/oversized"),
+                timeout_ms: 5_000,
+                authorization_header: None,
+            },
+        }],
+    };
+    let oversized_executor = AllowlistedCapabilityExecutor::new(oversized_cfg).unwrap();
+    let sync_oversized_err = oversized_executor
+        .execute_with_agi_metrics(&allowed_intent, b"hello-webhook", &verified_metrics)
+        .unwrap_err();
+    assert!(
+        sync_oversized_err.contains("exceeds maximum allowed size"),
+        "sync webhook dispatch must reject responses > 2 MiB: {sync_oversized_err}"
+    );
+    let async_oversized_err = oversized_executor
+        .execute_with_agi_metrics_async(&allowed_intent, b"hello-webhook", &verified_metrics)
+        .await
+        .unwrap_err();
+    assert!(
+        async_oversized_err.contains("exceeds maximum allowed size"),
+        "async webhook dispatch must reject responses > 2 MiB: {async_oversized_err}"
+    );
 
     server.abort();
 }
