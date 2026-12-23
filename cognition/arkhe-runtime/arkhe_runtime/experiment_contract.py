@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from arkhe_runtime.aaca_algorithm_card import AlgorithmCardV1
     from arkhe_runtime.pretraining_arch_contract import PretrainingArchitectureOptimizerContract
 
 from cryptography.exceptions import InvalidSignature
@@ -3459,6 +3460,7 @@ class ExperimentManifest:
     latency_budget_ms: LatencyBudgetSpec | None = None
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
     harness_attribution: HarnessAttributionSummary | None = None
+    algorithm_card: AlgorithmCardV1 | None = None
 
     def validate(
         self,
@@ -3595,9 +3597,21 @@ class ExperimentManifest:
                     reason="invalid_harness_attribution",
                 )
             self.harness_attribution.validate()
+        if self.algorithm_card is not None:
+            from arkhe_runtime.aaca_algorithm_card import validate_algorithm_card
+
+            validate_algorithm_card(self.algorithm_card)
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
+        code_digest = self.code.code_digest
+        if self.algorithm_card is not None:
+            code_digest = sha256_canonical(
+                {
+                    "algorithm_card_digest": self.algorithm_card.canonical_digest(),
+                    "code_digest": code_digest,
+                }
+            )
         dataset_seed_digest = self.dataset.combined_digest()
         if self.pretraining_data_contract is not None:
             dataset_seed_digest = sha256_canonical(
@@ -3610,7 +3624,7 @@ class ExperimentManifest:
             )
         return DependencyGraph(
             model_digest=self.model.model_digest,
-            code_digest=self.code.code_digest,
+            code_digest=code_digest,
             prompt_config_digest=self.prompt_config.combined_digest(),
             dataset_seed_digest=dataset_seed_digest,
             environment_digest=self.environment.combined_digest(),
@@ -3668,6 +3682,9 @@ class ExperimentManifest:
             canonical["humanoid_envelope_prereg_digest"] = (
                 self.humanoid_envelope_prereg.canonical_digest()
             )
+        if self.algorithm_card is not None:
+            canonical["algorithm_card"] = self.algorithm_card.to_canonical_dict()
+            canonical["algorithm_card_digest"] = self.algorithm_card.canonical_digest()
         return canonical
 
     def artifact_digest(self) -> str:
