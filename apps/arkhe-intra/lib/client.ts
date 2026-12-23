@@ -450,6 +450,47 @@ export function normalizeHexPublicKey(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
+export const PIX_RECEIPT_MAX_BYTES = 32768;
+
+export type PixReceiptFileSizeValidation =
+  | { ok: true }
+  | { ok: false; error: string };
+
+export function validatePixReceiptFileSize(byteLength: number): PixReceiptFileSizeValidation {
+  if (!Number.isFinite(byteLength) || byteLength < 0) {
+    return { ok: false, error: 'Tamanho de arquivo inválido.' };
+  }
+  if (byteLength === 0) {
+    return { ok: false, error: 'O arquivo de recibo está vazio.' };
+  }
+  if (byteLength > PIX_RECEIPT_MAX_BYTES) {
+    return { ok: false, error: 'Recibo excede 32 KiB.' };
+  }
+  return { ok: true };
+}
+
+export function buildPixVerificationExportFilename(
+  result?: Readonly<Record<string, unknown>> | null,
+): string {
+  const rawToken =
+    result && typeof result === 'object'
+      ? typeof result.decision === 'string' && result.decision.trim()
+        ? result.decision
+        : typeof result.verdict === 'string' && result.verdict.trim()
+          ? result.verdict
+          : ''
+      : '';
+  const sanitized = rawToken
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+
+  return sanitized ? `laudo-pix-${sanitized}.json` : 'laudo-pix.json';
+}
+
 export type AssistantShortcutEventLike = {
   key: string;
   ctrlKey?: boolean;
