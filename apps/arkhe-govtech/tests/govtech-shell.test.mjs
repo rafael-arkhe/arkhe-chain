@@ -46,9 +46,10 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.match(nextConfig, /connect-src 'none'/);
   assert.doesNotMatch(nextConfig, /script-src[^;'"`]*'unsafe-inline'/);
   assert.match(nextConfig, /Reporting-Endpoints/);
-  assert.match(nextConfig, /Content-Security-Policy-Report-Only/);
+  assert.doesNotMatch(nextConfig, /key:\s*['"]Content-Security-Policy-Report-Only['"]/);
+  assert.match(middleware, /Content-Security-Policy-Report-Only/);
   assert.match(
-    nextConfig,
+    middleware,
     /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler; report-to csp-endpoint/,
   );
   assert.match(middleware, /script-src-attr 'none'/);
