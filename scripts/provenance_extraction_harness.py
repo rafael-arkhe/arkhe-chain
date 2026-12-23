@@ -22,6 +22,15 @@ from provenance_broker_host import FrozenHost, HostVerificationError
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / "tests/provenance-broker/v3.1"
 EXPERIMENT = ROOT / "tests/provenance-broker/extraction-harness"
+MODEL_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def validate_model_revision(rev: str) -> str:
+    if not isinstance(rev, str) or not MODEL_REVISION_RE.fullmatch(rev):
+        raise ValueError(
+            f"FAIL_CLOSED: model_revision deve ser um SHA hex de 40 caracteres; recebido: {rev!r}"
+        )
+    return rev
 
 
 def read(path):
