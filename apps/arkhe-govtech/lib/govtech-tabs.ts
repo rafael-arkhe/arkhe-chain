@@ -358,3 +358,35 @@ export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): s
   );
   return [header, ...rows].join('\n');
 }
+
+export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = 1000;
+
+export type GovBlobDownloadOptions = {
+  env?: typeof globalThis;
+  revokeDelayMs?: number;
+};
+
+export function triggerGovBlobDownload(
+  blob: Blob,
+  filename: string,
+  options: GovBlobDownloadOptions = {},
+): boolean {
+  const env = options.env ?? globalThis;
+  const UrlApi = env.URL;
+  const doc = env.document;
+  if (!UrlApi || !doc) return false;
+
+  const objectUrl = UrlApi.createObjectURL(blob);
+  try {
+    const link = doc.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    link.style.display = 'none';
+    doc.body?.appendChild(link);
+    link.click();
+    link.remove?.();
+    return true;
+  } finally {
+    UrlApi.revokeObjectURL(objectUrl);
+  }
+}

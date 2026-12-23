@@ -4,6 +4,12 @@ import {AudioComparativeMetricsView} from '../models/tab-views.types';
 
 export type ReportExportFormat = 'json' | 'csv';
 
+export const DEFAULT_BLOB_REVOKE_DELAY_MS = 1000;
+
+export interface BlobDownloadOptions {
+  revokeDelayMs?: number;
+}
+
 export interface ReportExportContext {
   report: PreflightVerificationReport;
   ledger: ArkheLedger;
@@ -364,15 +370,23 @@ export class ReportExportService {
     window.print();
   }
 
+  downloadBlob(blob: Blob, fileName: string, options: BlobDownloadOptions = {}): void {
+    this.triggerRawBlobDownload(blob, fileName, options);
+  }
+
   private triggerBlobDownload(content: string, fileName: string, mimeType: string): void {
     if (typeof document === 'undefined' || typeof URL === 'undefined') {
       return;
     }
     const blob = new Blob([content], {type: mimeType});
-    this.triggerRawBlobDownload(blob, fileName);
+    this.downloadBlob(blob, fileName);
   }
 
-  private triggerRawBlobDownload(blob: Blob, fileName: string): void {
+  private triggerRawBlobDownload(
+    blob: Blob,
+    fileName: string,
+    _options: BlobDownloadOptions = {},
+  ): void {
     if (typeof document === 'undefined' || typeof URL === 'undefined') {
       return;
     }

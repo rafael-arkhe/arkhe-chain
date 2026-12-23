@@ -6,6 +6,7 @@ import {
   AUDIT_DATE_PRESETS,
   AUDIT_MAX_PEM_BYTES,
   DEFAULT_AUDIT_QUERY_STATE,
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
   buildAuditCsv,
   buildAuditJson,
   buildAuditQueryParams,
@@ -173,23 +174,27 @@ test('buildAuditCsv and buildAuditJson include localized request_changes label a
   assert.equal(parsed.events[0].documentId, null);
 });
 
-test('triggerBlobDownload immediately revokes created object URL', () => {
+test('triggerBlobDownload revokes object URL asynchronously after revokeDelayMs (not synchronously)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const created = [];
   const revoked = [];
+  let appended = false;
   let clicked = false;
   let removed = false;
 
+  class MockBlob {
+    constructor(parts, opts) {
+      this.parts = parts;
+      this.opts = opts;
+    }
+  }
+
   const mockEnv = {
-    Blob: class MockBlob {
-      constructor(parts, opts) {
-        this.parts = parts;
-        this.opts = opts;
-      }
-    },
+    Blob: MockBlob,
     URL: {
       createObjectURL(blob) {
         created.push(blob);
-        return 'blob:mock-1';
+        return `blob:mock-${created.length}`;
       },
       revokeObjectURL(url) {
         revoked.push(url);
@@ -197,7 +202,9 @@ test('triggerBlobDownload immediately revokes created object URL', () => {
     },
     document: {
       body: {
-        appendChild() {},
+        appendChild() {
+          appended = true;
+        },
       },
       createElement() {
         return {
@@ -213,12 +220,35 @@ test('triggerBlobDownload immediately revokes created object URL', () => {
     },
   };
 
-  const ok = triggerBlobDownload('a,b', 'text/csv', 'test.csv', mockEnv);
-  assert.equal(ok, true);
+  // 1) Assinatura legada (content, mimeType, filename, env)
+  const okLegacy = triggerBlobDownload('a,b', 'text/csv', 'test.csv', mockEnv);
+  assert.equal(okLegacy, true);
+  assert.equal(appended, true);
   assert.equal(clicked, true);
   assert.equal(removed, true);
   assert.equal(created.length, 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado sincronamente');
+
+  t.mock.timers.tick(DEFAULT_BLOB_REVOKE_DELAY_MS - 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado antes do atraso configurado');
+
+  t.mock.timers.tick(1);
+  assert.deepEqual(revoked, ['blob:mock-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
+
+  // 2) Nova assinatura (blob, filename, { revokeDelayMs, env })
+  const directBlob = new MockBlob(['{"ok":true}'], { type: 'application/json' });
+  const okDirect = triggerBlobDownload(directBlob, 'report.json', {
+    env: mockEnv,
+    revokeDelayMs: 250,
+  });
+  assert.equal(okDirect, true);
+  assert.equal(created.length, 2);
+  assert.deepEqual(revoked, ['blob:mock-1'], 'nova assinatura não deve revogar sincronamente');
+
+  t.mock.timers.tick(249);
   assert.deepEqual(revoked, ['blob:mock-1']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(revoked, ['blob:mock-1', 'blob:mock-2']);
 });
 
 test('parseAuditQueryParams and buildAuditQueryParams round-trip all supported query filters faithfully', () => {
