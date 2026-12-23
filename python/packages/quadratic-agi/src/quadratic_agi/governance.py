@@ -24,8 +24,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1334,6 +1332,16 @@ class RuntimeBridge(Protocol):
         ...
 
 
+def _load_http_egress() -> Any:
+    try:
+        from arkhe_runtime import http_egress
+    except ImportError as exc:
+        raise GovernanceError(
+            "FAIL_CLOSED: helper HTTP compartilhado arkhe_runtime.http_egress indisponível."
+        ) from exc
+    return http_egress
+
+
 class HttpRuntimeBridge:
     """Adaptador HTTP fail-closed apontando para `/v1/work` e `/v1/cognition/handoff` do `arkhe-runtime`."""
 
@@ -1346,9 +1354,16 @@ class HttpRuntimeBridge:
         actor: str = "quadratic-agi",
         timeout_secs: float = 10.0,
     ) -> None:
+        http_egress = _load_http_egress()
         cleaned = base_url.strip().rstrip("/")
-        if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        if not cleaned:
             raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
+        try:
+            http_egress.validate_egress_url(cleaned, allow_loopback_http=True)
+        except http_egress.HttpEgressError as exc:
+            raise GovernanceError(
+                f"FAIL_CLOSED: base_url do arkhe-runtime inválida: {exc}"
+            ) from exc
         self.base_url = cleaned
         if isinstance(delegation_key, str):
             delegation_bytes = delegation_key.strip().encode("utf-8")
@@ -1377,44 +1392,28 @@ class HttpRuntimeBridge:
         )
 
     def _post_json(self, path: str, body: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
+        http_egress = _load_http_egress()
         url = f"{self.base_url}{path}"
-        data = json.dumps(body, sort_keys=True).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": self._authorization_header(actor),
-            },
-        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
-                status = getattr(resp, "status", 200)
-                raw = resp.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            return http_egress.post_bounded_json_object(
+                url,
+                body,
+                headers={"Authorization": self._authorization_header(actor)},
+                timeout_secs=self.timeout_secs,
+                allow_loopback_http=True,
+            )
+        except http_egress.HttpStatusError as exc:
             raise GovernanceError(
-                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {path}: {detail}"
+                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.status_code} em {path}: {exc.detail}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except http_egress.HttpTransportUnavailableError as exc:
             raise GovernanceError(
                 f"FAIL_CLOSED: arkhe-runtime indisponível em {url}: {exc}"
             ) from exc
-        if status < 200 or status >= 300:
-            raise GovernanceError(f"FAIL_CLOSED: arkhe-runtime retornou HTTP {status} em {path}")
-        try:
-            parsed = json.loads(raw)
-        except Exception as exc:
+        except http_egress.HttpEgressError as exc:
             raise GovernanceError(
-                f"FAIL_CLOSED: resposta JSON inválida do arkhe-runtime em {path}: {exc}"
+                f"FAIL_CLOSED: violação de egress HTTP do arkhe-runtime em {path}: {exc}"
             ) from exc
-        if not isinstance(parsed, dict):
-            raise GovernanceError(
-                f"FAIL_CLOSED: resposta do arkhe-runtime em {path} não é objeto JSON."
-            )
-        return parsed
 
     @staticmethod
     def _blake3_bytes(domain: bytes, payload: bytes) -> list[int]:

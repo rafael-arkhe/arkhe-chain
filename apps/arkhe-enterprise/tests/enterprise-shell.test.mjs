@@ -6,13 +6,20 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   MAX_ICP_PEM_BYTES,
+  MAX_REPRESENTATION_CERT_PEM_BYTES,
+  MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
   describeEvidenceVerdict,
+  executeRepresentationFlow,
   filterEnterpriseProfiles,
   formatProfileStatusNote,
   mergeIntermediateFiles,
+  mergeIntermediatePems,
   persistProfilePreference,
+  validateCertificatePemFile,
   validatePemChainDraft,
+  validatePrivateKeyPemFile,
+  validateRepresentationPemInputs,
 } from '../lib/onboarding-draft.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -636,8 +643,8 @@ test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evi
   // Acúmulo cumulativo de intermediários e card visual de pré-validação (blocos, ordem, prontidão).
   assert.match(
     source,
-    /setIntermediateFiles\(values => mergeIntermediateFiles\(values, selected\)\)/,
-    'enterprise-representation.tsx must accumulate intermediates via mergeIntermediateFiles',
+    /setIntermediateFiles\(current => mergeIntermediatePems\(current, selected\)\)/,
+    'enterprise-representation.tsx must accumulate intermediates via mergeIntermediatePems',
   );
   assert.match(
     source,
@@ -706,4 +713,314 @@ test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evi
   assert.equal(validOutcome.blocked, false);
   assert.equal(validOutcome.check.blockCount, 3);
   assert.equal(fetchCalls, 1);
+});
+
+test('mergeIntermediatePems acumula e deduplica intermediários preservando ordem até remoção explícita', () => {
+  const interA = { name: 'ac-intermediaria-a.pem', size: 1420, lastModified: 1_700_000_000_001 };
+  const interB = { name: 'ac-intermediaria-b.pem', size: 1580, lastModified: 1_700_000_000_002 };
+  const interC = { name: 'ac-intermediaria-c.crt', size: 1610, lastModified: 1_700_000_000_003 };
+
+  // Primeira seleção: anexa intermediário A.
+  const step1 = mergeIntermediatePems([], [interA]);
+  assert.deepEqual(step1, [interA]);
+
+  // Segunda seleção: anexa intermediário B sem sobrescrever A.
+  const step2 = mergeIntermediatePems(step1, [interB]);
+  assert.deepEqual(step2, [interA, interB]);
+
+  // Reseleção de A junto com C deduplica A e preserva ordem [A, B, C].
+  const step3 = mergeIntermediatePems(step2, [{ ...interA }, interC, { ...interC }]);
+  assert.deepEqual(
+    step3.map(file => file.name),
+    ['ac-intermediaria-a.pem', 'ac-intermediaria-b.pem', 'ac-intermediaria-c.crt'],
+  );
+
+  // Remoção explícita por índice remove apenas o item escolhido.
+  const afterRemoveA = step3.filter((_, index) => index !== 0);
+  assert.deepEqual(
+    afterRemoveA.map(file => file.name),
+    ['ac-intermediaria-b.pem', 'ac-intermediaria-c.crt'],
+  );
+
+  // Não muta os arrays de entrada.
+  assert.equal(step1.length, 1);
+  assert.equal(step2.length, 2);
+});
+
+test('executeRepresentationFlow valida certificado, intermediários e chave PEM antes de chamar fetch(/challenge)', async () => {
+  const { readValidatedPemFile } = await import('../../arkhe-intra/lib/client.ts');
+
+  const validCertPem =
+    '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END CERTIFICATE-----';
+  const validInterPem =
+    '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AINTERMEDIATE\n-----END CERTIFICATE-----';
+  const validKeyPem =
+    '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIH8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n-----END PRIVATE KEY-----';
+
+  const makePemFile = (name, content, overrides = {}) => ({
+    name,
+    type: '',
+    size: content.length,
+    text: async () => content,
+    ...overrides,
+  });
+  const makeDocFile = content => ({
+    size: content.length,
+    arrayBuffer: async () => new TextEncoder().encode(content).buffer,
+  });
+
+  const baseFiles = {
+    constitution: makeDocFile('contrato-social-pdf'),
+    identity: makeDocFile('documento-identidade-pdf'),
+  };
+
+  // Instrumenta globalThis.fetch para comprovar que /challenge nunca é chamado em PEM inválido/vazio.
+  const originalFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url: String(url), init });
+    if (String(url).endsWith('enterprise/representation/challenge')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ id: 'chal-1', statement: 'declaro-teste' }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ id: 'rep-ok-1' }),
+    };
+  };
+
+  const requestChallengeViaFetch = async payload => {
+    const res = await fetch('/api/enterprise/representation/challenge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return JSON.parse(await res.text());
+  };
+  const recordViaFetch = async payload => {
+    const res = await fetch('/api/enterprise/representation/record', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return JSON.parse(await res.text());
+  };
+
+  try {
+    // (a1) Chave PEM vazia -> falha antes de fetch e nunca chama /challenge.
+    await assert.rejects(
+      () =>
+        executeRepresentationFlow({
+          supported: true,
+          previewHash: 'hash-1',
+          kind: 'ECnpj',
+          capacity: 'administrator',
+          accepted: true,
+          required: ['constitution', 'identity'],
+          files: baseFiles,
+          certificateFile: makePemFile('icp.pem', validCertPem),
+          intermediateFiles: [],
+          keyFile: makePemFile('chave.pem', '', { size: 0 }),
+          readPem: readValidatedPemFile,
+          requestChallenge: requestChallengeViaFetch,
+          signStatement: async () => 'sig-never',
+          recordRepresentation: recordViaFetch,
+        }),
+      /vazio/i,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado para chave PEM vazia');
+
+    // (a2) Chave PEM sem marcadores PRIVATE KEY (ex.: texto arbitrário ou certificado) -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        executeRepresentationFlow({
+          supported: true,
+          previewHash: 'hash-1',
+          kind: 'ECnpj',
+          capacity: 'administrator',
+          accepted: true,
+          required: ['constitution', 'identity'],
+          files: baseFiles,
+          certificateFile: makePemFile('icp.pem', validCertPem),
+          intermediateFiles: [],
+          keyFile: makePemFile('chave.pem', validCertPem),
+          readPem: readValidatedPemFile,
+          requestChallenge: requestChallengeViaFetch,
+          signStatement: async () => 'sig-never',
+          recordRepresentation: recordViaFetch,
+        }),
+      /BEGIN PRIVATE KEY/,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado para chave PEM sem marcadores PKCS#8');
+
+    // (a3) Chave com extensão/MIME inválido (.pdf / application/pdf) -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        validatePrivateKeyPemFile(
+          makePemFile('chave.pdf', validKeyPem, { type: 'application/pdf' }),
+          { readPem: readValidatedPemFile },
+        ),
+      /\.pem válido/i,
+    );
+
+    // (a4) Chave excedendo 2 KiB -> rejeita via readValidatedPemFile sem chamar text().
+    let oversizedKeyRead = false;
+    await assert.rejects(
+      () =>
+        validatePrivateKeyPemFile(
+          makePemFile('grande.pem', validKeyPem, {
+            size: MAX_REPRESENTATION_KEY_PEM_BYTES + 1,
+            text: async () => {
+              oversizedKeyRead = true;
+              return validKeyPem;
+            },
+          }),
+          { readPem: readValidatedPemFile },
+        ),
+      /2 KiB/i,
+    );
+    assert.equal(oversizedKeyRead, false, 'chave > 2 KiB não deve chamar file.text()');
+
+    // (a5) Certificado sem -----END CERTIFICATE----- ou tipo inválido -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        executeRepresentationFlow({
+          supported: true,
+          previewHash: 'hash-1',
+          kind: 'ECnpj',
+          capacity: 'administrator',
+          accepted: true,
+          required: ['constitution', 'identity'],
+          files: baseFiles,
+          certificateFile: makePemFile('icp.pem', '-----BEGIN CERTIFICATE-----\nTRUNCADO'),
+          intermediateFiles: [],
+          keyFile: makePemFile('chave.pem', validKeyPem),
+          readPem: readValidatedPemFile,
+          requestChallenge: requestChallengeViaFetch,
+          signStatement: async () => 'sig-never',
+          recordRepresentation: recordViaFetch,
+        }),
+      /formato PEM válido/i,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado para certificado PEM truncado');
+
+    await assert.rejects(
+      () =>
+        validateCertificatePemFile(
+          makePemFile('cert.png', validCertPem, { type: 'image/png' }),
+          { readPem: readValidatedPemFile },
+        ),
+      /\.pem, \.crt ou \.cer/i,
+    );
+
+    await assert.rejects(
+      () =>
+        validateCertificatePemFile(
+          makePemFile('gigante.pem', validCertPem, {
+            size: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+          }),
+          { readPem: readValidatedPemFile },
+        ),
+      /64 KiB/i,
+    );
+
+    // (a6) Certificado intermediário inválido -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        validateRepresentationPemInputs({
+          certificateFile: makePemFile('icp.pem', validCertPem),
+          intermediateFiles: [makePemFile('inter-bad.pem', 'NAO-E-PEM')],
+          keyFile: makePemFile('chave.pem', validKeyPem),
+          readPem: readValidatedPemFile,
+        }),
+      /intermediário/i,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado quando intermediário é inválido');
+
+    // (a7) Fluxo completo válido: lê chave uma única vez ANTES de /challenge e conclui /record.
+    let keyTextReads = 0;
+    const result = await executeRepresentationFlow({
+      supported: true,
+      previewHash: 'hash-1',
+      kind: 'ECnpj',
+      capacity: 'administrator',
+      accepted: true,
+      required: ['constitution', 'identity'],
+      files: baseFiles,
+      certificateFile: makePemFile('icp.pem', validCertPem),
+      intermediateFiles: [makePemFile('inter-a.pem', validInterPem)],
+      keyFile: makePemFile('chave.pem', validKeyPem, {
+        text: async () => {
+          keyTextReads += 1;
+          assert.equal(fetchCalls.length, 0, 'leitura da chave PEM deve ocorrer antes do challenge');
+          return validKeyPem;
+        },
+      }),
+      readPem: readValidatedPemFile,
+      requestChallenge: requestChallengeViaFetch,
+      signStatement: async (pem, statement) => {
+        assert.equal(pem, validKeyPem);
+        assert.equal(statement, 'declaro-teste');
+        return 'assinatura-ed25519-base64';
+      },
+      recordRepresentation: recordViaFetch,
+    });
+    assert.equal(result.id, 'rep-ok-1');
+    assert.equal(keyTextReads, 1, 'chave PEM deve ser lida uma única vez na pré-validação');
+    assert.deepEqual(
+      fetchCalls.map(call => call.url),
+      ['/api/enterprise/representation/challenge', '/api/enterprise/representation/record'],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('RepresentationDeclaration conecta validação PEM pré-challenge via readValidatedPemFile e append deduplicado de intermediários', () => {
+  const source = readFileSync(join(root, 'components/enterprise-representation.tsx'), 'utf8');
+
+  assert.match(
+    source,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'enterprise-representation.tsx deve importar readValidatedPemFile de @intra/lib/client',
+  );
+  assert.match(
+    source,
+    /executeRepresentationFlow\s*\(\s*\{[\s\S]*?readPem:\s*readValidatedPemFile/,
+    'enterprise-representation.tsx deve delegar record() para executeRepresentationFlow com readPem: readValidatedPemFile',
+  );
+  assert.equal(
+    /\bawait\s+key\.text\s*\(\s*\)/.test(source),
+    false,
+    'enterprise-representation.tsx não pode manter leitura tardia inline await key.text()',
+  );
+  assert.equal(
+    source.includes('key.size > 16384'),
+    false,
+    'enterprise-representation.tsx não pode manter guarda tardia key.size > 16384 pós-challenge',
+  );
+  assert.equal(
+    /onSelect=\{\s*selected\s*=>\s*setIntermediateFiles\(\s*selected\s*\)\s*\}/.test(source),
+    false,
+    'enterprise-representation.tsx não pode sobrescrever intermediateFiles diretamente com setIntermediateFiles(selected)',
+  );
+  assert.match(
+    source,
+    /id="ent-cert-intermediates"[\s\S]*?multiple[\s\S]*?onSelect=\{\s*selected\s*=>\s*setIntermediateFiles\(\s*current\s*=>\s*mergeIntermediatePems\(\s*current,\s*selected\s*\)\s*\)\s*\}/,
+    'input de certificados intermediários deve acumular e deduplicar seleções via mergeIntermediatePems',
+  );
+  assert.match(
+    source,
+    /event\.target\.value\s*=\s*''/,
+    'AttachmentField deve limpar event.target.value para permitir reseleção',
+  );
+  assert.match(
+    source,
+    /role="alert"[\s\S]*?\{error\}/,
+    'RepresentationDeclaration deve exibir erros de pré-validação em alerta acessível role="alert"',
+  );
 });

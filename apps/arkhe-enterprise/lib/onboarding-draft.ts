@@ -661,15 +661,320 @@ export function mergeIntermediateFiles<T extends IntermediateFileLike>(
   existing: readonly T[],
   incoming: readonly T[],
 ): T[] {
-  const result = [...existing];
-  const seen = new Set(
-    existing.map(file => `${file.name}::${file.size}::${file.lastModified ?? ''}`),
-  );
-  for (const file of incoming) {
-    const key = `${file.name}::${file.size}::${file.lastModified ?? ''}`;
+  return mergeIntermediatePems(existing, incoming);
+}
+
+export const MAX_REPRESENTATION_CERT_PEM_BYTES = 65536;
+export const MAX_REPRESENTATION_KEY_PEM_BYTES = 2048;
+export const MAX_REPRESENTATION_DOCUMENT_BYTES = 20 * 1024 * 1024;
+
+export const REPRESENTATION_KEY_EMPTY_ERROR =
+  'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 2 KiB.';
+export const REPRESENTATION_KEY_MAX_BYTES_ERROR = 'Selecione uma chave PEM de até 2 KiB.';
+export const REPRESENTATION_KEY_TYPE_ERROR =
+  'A chave Ed25519 deve ser um arquivo .pem válido.';
+export const REPRESENTATION_KEY_MARKER_ERROR =
+  'A chave Ed25519 deve estar em formato PEM PKCS#8 válido (-----BEGIN PRIVATE KEY-----).';
+
+const CERT_ALLOWED_EXTENSIONS = ['.pem', '.crt', '.cer'] as const;
+const KEY_ALLOWED_EXTENSIONS = ['.pem'] as const;
+
+const CERT_ALLOWED_MIME_TYPES = new Set([
+  '',
+  'application/x-pem-file',
+  'application/x-x509-ca-cert',
+  'application/x-x509-user-cert',
+  'application/pkix-cert',
+  'text/plain',
+  'application/octet-stream',
+]);
+
+const KEY_ALLOWED_MIME_TYPES = new Set([
+  '',
+  'application/x-pem-file',
+  'application/pkcs8',
+  'text/plain',
+  'application/octet-stream',
+]);
+
+export type PemFileLike = {
+  name?: string;
+  type?: string;
+  size: number;
+  lastModified?: number;
+  text: () => Promise<string>;
+};
+
+export type IntermediatePemFileLike = Pick<PemFileLike, 'name' | 'size' | 'lastModified'>;
+
+export type ReadPemFileFn = (
+  file: PemFileLike | null | undefined,
+  maxBytes?: number,
+) => Promise<string>;
+
+export type RepresentationDocumentFileLike = {
+  size: number;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+};
+
+export type RepresentationPreFlightInput = {
+  certificateFile: PemFileLike | null | undefined;
+  intermediateFiles: readonly PemFileLike[];
+  keyFile: PemFileLike | null | undefined;
+  readPem?: ReadPemFileFn;
+};
+
+export type RepresentationPreFlightResult = {
+  certificatePem: string;
+  intermediatePems: string[];
+  keyPem: string;
+};
+
+export type RepresentationDocumentDigest = {
+  kind: string;
+  sha256: string;
+};
+
+export type RepresentationChallengePayload = {
+  previewHash: string;
+  kind: 'ECnpj' | 'PowerOfAttorney';
+  capacity: 'administrator' | 'director' | 'attorney';
+  documents: RepresentationDocumentDigest[];
+};
+
+export type RepresentationRecordPayload = {
+  challengeId: string;
+  signature: string;
+  certificatePem: string;
+  intermediatePems: string[];
+};
+
+export type RepresentationFlowInput = {
+  supported: boolean;
+  previewHash: string;
+  kind: 'ECnpj' | 'PowerOfAttorney';
+  capacity: 'administrator' | 'director' | 'attorney';
+  accepted: boolean;
+  required: readonly string[];
+  files: Readonly<Record<string, RepresentationDocumentFileLike | undefined>>;
+  certificateFile: PemFileLike | null | undefined;
+  intermediateFiles: readonly PemFileLike[];
+  keyFile: PemFileLike | null | undefined;
+  readPem?: ReadPemFileFn;
+  requestChallenge: (
+    payload: RepresentationChallengePayload,
+  ) => Promise<{ id: string; statement: string }>;
+  signStatement: (keyPem: string, statement: string) => Promise<string>;
+  recordRepresentation: (payload: RepresentationRecordPayload) => Promise<{ id: string }>;
+  digestDocument?: (file: RepresentationDocumentFileLike) => Promise<string>;
+};
+
+function normalizeMediaType(rawType?: string): string {
+  if (typeof rawType !== 'string') return '';
+  return rawType.split(';')[0].trim().toLowerCase();
+}
+
+function hasAllowedExtension(name: string | undefined, allowed: readonly string[]): boolean {
+  if (typeof name !== 'string') return true;
+  const normalized = name.trim().toLowerCase();
+  if (!normalized) return true;
+  return allowed.some(ext => normalized.endsWith(ext));
+}
+
+function hasValidPemBlock(pem: string, beginMarker: string, endMarker: string): boolean {
+  const beginIdx = pem.indexOf(beginMarker);
+  if (beginIdx === -1) return false;
+  const endIdx = pem.indexOf(endMarker, beginIdx + beginMarker.length);
+  if (endIdx === -1) return false;
+  const body = pem.slice(beginIdx + beginMarker.length, endIdx).replace(/\s+/g, '');
+  return body.length > 0;
+}
+
+async function defaultReadValidatedPemFile(
+  file: PemFileLike | null | undefined,
+  maxBytes = MAX_REPRESENTATION_KEY_PEM_BYTES,
+): Promise<string> {
+  if (!file || !Number.isFinite(file.size) || file.size < 0 || file.size > maxBytes) {
+    throw new Error(REPRESENTATION_KEY_MAX_BYTES_ERROR);
+  }
+  if (file.size === 0) {
+    throw new Error(REPRESENTATION_KEY_EMPTY_ERROR);
+  }
+  try {
+    return await file.text();
+  } catch {
+    throw new Error(REPRESENTATION_KEY_MAX_BYTES_ERROR);
+  }
+}
+
+function intermediateFileKey(file: IntermediatePemFileLike): string {
+  const name = typeof file.name === 'string' ? file.name.trim() : '';
+  const size = typeof file.size === 'number' && Number.isFinite(file.size) ? file.size : 0;
+  const modified =
+    typeof file.lastModified === 'number' && Number.isFinite(file.lastModified)
+      ? file.lastModified
+      : '';
+  return `${name}\0${size}\0${modified}`;
+}
+
+export function mergeIntermediatePems<T extends IntermediatePemFileLike>(
+  existing: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const file of existing) {
+    const key = intermediateFileKey(file);
     if (seen.has(key)) continue;
     seen.add(key);
-    result.push(file);
+    merged.push(file);
   }
-  return result;
+  for (const file of incoming) {
+    const key = intermediateFileKey(file);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(file);
+  }
+  return merged;
+}
+
+export async function validateCertificatePemFile(
+  file: PemFileLike | null | undefined,
+  options: {
+    label?: string;
+    maxBytes?: number;
+    readPem?: ReadPemFileFn;
+  } = {},
+): Promise<string> {
+  const label = options.label ?? 'O certificado ICP-Brasil';
+  const maxBytes = options.maxBytes ?? MAX_REPRESENTATION_CERT_PEM_BYTES;
+  const readPem = options.readPem ?? defaultReadValidatedPemFile;
+
+  if (!file) {
+    throw new Error(`${label} deve estar em formato PEM válido.`);
+  }
+  if (
+    !hasAllowedExtension(file.name, CERT_ALLOWED_EXTENSIONS) ||
+    !CERT_ALLOWED_MIME_TYPES.has(normalizeMediaType(file.type))
+  ) {
+    throw new Error(`${label} deve ser um arquivo PEM (.pem, .crt ou .cer) válido.`);
+  }
+  if (!Number.isFinite(file.size) || file.size <= 0 || file.size > maxBytes) {
+    throw new Error(`${label} PEM deve ter entre 1 byte e 64 KiB.`);
+  }
+  const pem = (await readPem(file, maxBytes)).trim();
+  if (!hasValidPemBlock(pem, '-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----')) {
+    throw new Error(`${label} deve estar em formato PEM válido.`);
+  }
+  return pem;
+}
+
+export async function validatePrivateKeyPemFile(
+  file: PemFileLike | null | undefined,
+  options: {
+    maxBytes?: number;
+    readPem?: ReadPemFileFn;
+  } = {},
+): Promise<string> {
+  const maxBytes = options.maxBytes ?? MAX_REPRESENTATION_KEY_PEM_BYTES;
+  const readPem = options.readPem ?? defaultReadValidatedPemFile;
+
+  if (file) {
+    if (
+      !hasAllowedExtension(file.name, KEY_ALLOWED_EXTENSIONS) ||
+      !KEY_ALLOWED_MIME_TYPES.has(normalizeMediaType(file.type))
+    ) {
+      throw new Error(REPRESENTATION_KEY_TYPE_ERROR);
+    }
+  }
+  const pem = (await readPem(file, maxBytes)).trim();
+  if (!hasValidPemBlock(pem, '-----BEGIN PRIVATE KEY-----', '-----END PRIVATE KEY-----')) {
+    throw new Error(REPRESENTATION_KEY_MARKER_ERROR);
+  }
+  return pem;
+}
+
+export async function validateRepresentationPemInputs(
+  input: RepresentationPreFlightInput,
+): Promise<RepresentationPreFlightResult> {
+  const readPem = input.readPem ?? defaultReadValidatedPemFile;
+  const certificatePem = await validateCertificatePemFile(input.certificateFile, {
+    label: 'O certificado ICP-Brasil',
+    readPem,
+  });
+  const intermediatePems = await Promise.all(
+    input.intermediateFiles.map(file =>
+      validateCertificatePemFile(file, {
+        label: 'Cada certificado intermediário',
+        readPem,
+      }),
+    ),
+  );
+  const keyPem = await validatePrivateKeyPemFile(input.keyFile, { readPem });
+  return { certificatePem, intermediatePems, keyPem };
+}
+
+async function defaultDigestDocument(file: RepresentationDocumentFileLike): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function executeRepresentationFlow(
+  input: RepresentationFlowInput,
+): Promise<{ id: string }> {
+  if (!input.supported) {
+    throw new Error(
+      'Os serviços de verificação ICP-Brasil e carimbo de tempo RFC 3161 não estão configurados no servidor.',
+    );
+  }
+  if (
+    !input.keyFile ||
+    !input.certificateFile ||
+    !input.accepted ||
+    input.required.some(docKind => !input.files[docKind])
+  ) {
+    throw new Error(
+      'Selecione todos os documentos obrigatórios, o certificado ICP-Brasil (.pem), sua chave Ed25519 e confirme a declaração.',
+    );
+  }
+
+  // Pré-validação obrigatória de certificado, intermediários e chave PEM antes de chamar /challenge.
+  const { certificatePem, intermediatePems, keyPem } = await validateRepresentationPemInputs({
+    certificateFile: input.certificateFile,
+    intermediateFiles: input.intermediateFiles,
+    keyFile: input.keyFile,
+    readPem: input.readPem,
+  });
+
+  const digestDocument = input.digestDocument ?? defaultDigestDocument;
+  const documents = await Promise.all(
+    input.required.map(async docKind => {
+      const docFile = input.files[docKind]!;
+      if (
+        !Number.isFinite(docFile.size) ||
+        docFile.size <= 0 ||
+        docFile.size > MAX_REPRESENTATION_DOCUMENT_BYTES
+      ) {
+        throw new Error('Cada documento deve ter entre 1 byte e 20 MiB.');
+      }
+      return {
+        kind: docKind,
+        sha256: await digestDocument(docFile),
+      };
+    }),
+  );
+
+  const challenge = await input.requestChallenge({
+    previewHash: input.previewHash,
+    kind: input.kind,
+    capacity: input.capacity,
+    documents,
+  });
+  const signature = await input.signStatement(keyPem, challenge.statement);
+  return input.recordRepresentation({
+    challengeId: challenge.id,
+    signature,
+    certificatePem,
+    intermediatePems,
+  });
 }

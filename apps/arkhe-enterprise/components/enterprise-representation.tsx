@@ -1,15 +1,19 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { api, signLocally } from '@intra/lib/client';
+import { api, readValidatedPemFile, signLocally } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
 import {
+  executeRepresentationFlow,
   formatAttachmentSummary,
-  mergeIntermediateFiles,
+  mergeIntermediatePems,
   validatePemChainDraft,
+  validateRepresentationPemInputs,
   type PemChainDraft,
   type PemChainFileDraft,
 } from '@/lib/onboarding-draft';
 import { useEnterprise } from './enterprise-context';
+
+export { executeRepresentationFlow, mergeIntermediatePems, validateRepresentationPemInputs };
 
 async function readPemFileDraft(file: File): Promise<PemChainFileDraft> {
   try {
@@ -172,51 +176,39 @@ export function RepresentationDeclaration({
     setBusy(true);
     setError('');
     try {
-      if (!supported) {
-        throw new Error(
-          'Os serviços de verificação ICP-Brasil e carimbo de tempo RFC 3161 não estão configurados no servidor.',
-        );
+      if (supported && certificateFile) {
+        const validatedChain = validatePemChainDraft({
+          leaf: await readPemFileDraft(certificateFile),
+          intermediates: await Promise.all(intermediateFiles.map(readPemFileDraft)),
+        });
+        if (!validatedChain.ready || !validatedChain.certificatePem) {
+          throw new Error(
+            validatedChain.errors[0] || 'Cadeia PEM ICP-Brasil inválida antes do challenge.',
+          );
+        }
       }
-      if (!key || !certificateFile || !accepted || required.some(docKind => !files[docKind])) {
-        throw new Error(
-          'Selecione todos os documentos obrigatórios, o certificado ICP-Brasil (.pem), sua chave Ed25519 e confirme a declaração.',
-        );
-      }
-      const validatedChain = validatePemChainDraft({
-        leaf: await readPemFileDraft(certificateFile),
-        intermediates: await Promise.all(intermediateFiles.map(readPemFileDraft)),
-      });
-      if (!validatedChain.ready || !validatedChain.certificatePem) {
-        throw new Error(
-          validatedChain.errors[0] || 'Cadeia PEM ICP-Brasil inválida antes do challenge.',
-        );
-      }
-      const { certificatePem, intermediatePems } = validatedChain;
-      const documents = await Promise.all(
-        required.map(async docKind => {
-          if (files[docKind].size === 0 || files[docKind].size > 20 * 1024 * 1024) {
-            throw new Error('Cada documento deve ter entre 1 byte e 20 MiB.');
-          }
-          const digest = await crypto.subtle.digest('SHA-256', await files[docKind].arrayBuffer());
-          return {
-            kind: docKind,
-            sha256: [...new Uint8Array(digest)]
-              .map(byte => byte.toString(16).padStart(2, '0'))
-              .join(''),
-          };
-        }),
-      );
-      const challenge = await api<{ id: string; statement: string }>(
-        'enterprise/representation/challenge',
-        { previewHash: preview.previewHash, kind, capacity, documents },
-      );
-      if (key.size > 16384) throw new Error('Chave inválida.');
-      const signature = await signLocally(await key.text(), challenge.statement);
-      const result = await api<{ id: string }>('enterprise/representation/record', {
-        challengeId: challenge.id,
-        signature,
-        certificatePem,
-        ...(intermediatePems.length ? { intermediatePems } : {}),
+      const result = await executeRepresentationFlow({
+        supported,
+        previewHash: preview.previewHash,
+        kind,
+        capacity,
+        accepted,
+        required,
+        files,
+        certificateFile,
+        intermediateFiles,
+        keyFile: key,
+        readPem: readValidatedPemFile,
+        requestChallenge: payload =>
+          api<{ id: string; statement: string }>('enterprise/representation/challenge', payload),
+        signStatement: signLocally,
+        recordRepresentation: ({ challengeId, signature, certificatePem, intermediatePems }) =>
+          api<{ id: string }>('enterprise/representation/record', {
+            challengeId,
+            signature,
+            certificatePem,
+            ...(intermediatePems.length ? { intermediatePems } : {}),
+          }),
       });
       onRecorded(result.id);
       setRecorded(true);
@@ -338,7 +330,7 @@ export function RepresentationDeclaration({
               fileInputRefs.current.intermediates = node;
             }}
             onSelect={selected =>
-              setIntermediateFiles(values => mergeIntermediateFiles(values, selected))
+              setIntermediateFiles(current => mergeIntermediatePems(current, selected))
             }
             onRemove={index => {
               setIntermediateFiles(values => values.filter((_, itemIndex) => itemIndex !== index));
