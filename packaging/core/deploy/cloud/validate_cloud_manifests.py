@@ -262,6 +262,9 @@ def main() -> int:
         "ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS",
         "ARKHE_BILLING_SYNC_INTERVAL_SECS",
         "ARKHE_ENFORCE_BILLING_STATUS",
+        "arkhe-postgres-pooler-rw",
+        ":6432",
+        "ARKHE_PG_TRANSACTION_POOLING",
     ]:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
@@ -269,13 +272,18 @@ def main() -> int:
     netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
     for token in [
         "app: arkhe-verify-api",
-        "port: 5432",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
+        "port: 6432",
         "port: 4222",
         "app: arkhe-nats",
         "port: 443",
     ]:
         if token not in netpol:
             errors.append(f"networkpolicy.yaml missing required setting: {token}")
+    if "port: 5432" in netpol:
+        errors.append(
+            "networkpolicy.yaml must not allow direct egress to PostgreSQL port 5432; route via CNPG Pooler port 6432"
+        )
 
     nats = (CLOUD_DIR / "nats-jetstream.yaml").read_text(encoding="utf-8")
     for token in ["--jetstream", "port: 4222", "name: arkhe-nats", "readOnlyRootFilesystem: true"]:
@@ -287,6 +295,10 @@ def main() -> int:
         "TLSv1.3",
         'enable-modsecurity: "true"',
         'enable-owasp-core-rules: "true"',
+        'nginx.ingress.kubernetes.io/proxy-connect-timeout: "5"',
+        'nginx.ingress.kubernetes.io/proxy-read-timeout: "30"',
+        'nginx.ingress.kubernetes.io/proxy-send-timeout: "30"',
+        'nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503"',
         "/v1/verify",
         "/v1/billing",
     ]:
@@ -307,8 +319,18 @@ def main() -> int:
     for token in [
         "instances: 3",
         "enableSuperuserAccess: false",
+        'wal_level: "replica"',
+        'archive_timeout: "60s"',
         "barmanObjectStore",
+        "inheritFromIAMRole: true",
         "ScheduledBackup",
+        "method: barmanObjectStore",
+        "kind: Pooler",
+        "name: arkhe-postgres-pooler-rw",
+        "poolMode: transaction",
+        'max_client_conn: "1000"',
+        'default_pool_size: "25"',
+        'ignore_startup_parameters: "extra_float_digits,options"',
     ]:
         if token not in pg_ha:
             errors.append(f"postgres-ha.yaml missing required setting: {token}")

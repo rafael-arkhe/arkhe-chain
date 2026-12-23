@@ -6387,7 +6387,7 @@ class PretrainingPromotionGate:
 
 @dataclass(frozen=True)
 class FineTuningPromotionBundle:
-    """Contrato único e imutável da ponte fail-closed F1/F2/F6 para promoção de fine-tuning (`SFT/QLoRA/DPO`)."""
+    """Contrato canônico e imutável da ponte fail-closed F1/F2/F6 para promoção de fine-tuning (SFT/QLoRA/DPO)."""
 
     method: FineTuningMethod
     base_model_id: str
@@ -6403,24 +6403,21 @@ class FineTuningPromotionBundle:
     f6_decision_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = FINETUNING_PROMOTION_GATE_VERSION
-    # Campos opcionais de rastreabilidade Ray / MLflow / DVC (cobertos pelo digest e assinatura quando presentes)
+    mlflow_run_id: str | None = None
+    mlflow_record_digest: str | None = None
     job_id: str | None = None
     target_model_id: str | None = None
     target_model_version: str | None = None
     f1_experiment_hash: str | None = None
     dvc_manifest_sha256: str | None = None
-    mlflow_run_id: str | None = None
-    mlflow_record_digest: str | None = None
     ray_backend: str | None = None
     train_loss: float | None = None
     eval_loss: float | None = None
-    # Bloco de assinatura Ed25519 (não incluído no payload não assinado)
-    signer_id: str | None = None
-    signer_public_key_hex: str | None = None
     signature_hex: str | None = None
-    signed_at: int | None = None
+    signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
-    signature_algorithm: str = "ed25519"
+    signer_id: str | None = None
+    signed_at: int | None = None
 
     def canonical_payload(self) -> dict[str, Any]:
         verdict_val = (
@@ -6499,7 +6496,7 @@ class FineTuningPromotionBundle:
 
     def to_registry_payload(self) -> dict[str, Any]:
         payload = self.canonical_payload()
-        payload["bundle_digest"] = self.bundle_digest or self.compute_digest()
+        payload["bundle_digest"] = self.compute_digest()
         if self.signature_hex is not None:
             payload["signature_hex"] = str(self.signature_hex).strip().lower()
         if self.signer_public_key_hex is not None:
@@ -6517,17 +6514,12 @@ class FineTuningPromotionBundle:
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
     ) -> PretrainingPromotionBundle:
-        """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` usando o `tokenizer_digest` explícito do bundle."""
+        """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
-        f1_exp = canonical.get("f1_experiment_hash") or canonical["f1_dataset_digest"]
-        forecast_label = isoflop_forecast_id or (
-            f"finetune-{canonical['job_id']}"
-            if "job_id" in canonical and canonical["job_id"]
-            else f"finetune-{canonical['method'].lower()}"
-        )
+        forecast_suffix = canonical.get("job_id") or canonical["base_model_id"]
         return PretrainingPromotionBundle(
-            f1_experiment_hash=f1_exp,
-            isoflop_forecast_id=forecast_label,
+            f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
+            isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
             f2_independent_eval_digest=canonical["f2_independent_eval_digest"],
             f6_assurance_verdict=self.f6_assurance_verdict,
             weights_sha256=canonical["adapter_sha256"],
@@ -6537,7 +6529,7 @@ class FineTuningPromotionBundle:
             shard_report_digest=shard_report_digest,
             mup_evidence_digest=mup_evidence_digest,
             tokenizer_digest=canonical["tokenizer_digest"],
-            global_agi_validated=False,
+            global_agi_validated=bool(self.global_agi_validated),
         )
 
 

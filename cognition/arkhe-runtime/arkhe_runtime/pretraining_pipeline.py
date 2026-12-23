@@ -1091,9 +1091,9 @@ class PretrainingModelRegistry:
                     promotion_bundle,
                     key_registry=self._key_registry,
                     expected_weights_sha256=pin_record.weights_sha256,
-                    expected_tokenizer_digest=pinned_manifest.tokenizer_digest,
                     expected_f1_dataset_blake3=pinned_manifest.dataset_manifest_blake3,
                     expected_dvc_manifest_sha256=expected_dvc_manifest_sha256,
+                    expected_tokenizer_digest=pinned_manifest.tokenizer_digest,
                     min_ood_f6_score=min_ood_f6_score,
                     require_signature=True,
                 )
@@ -1502,11 +1502,12 @@ class PretrainingModelRegistry:
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
 
-        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AibomDocument válido verificado offline (H5 -> V2)
+        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido e verificação offline H5 -> V2.
         verified_aibom_digest: str | None = None
         if require_aibom and aibom_document is None:
             raise ModelRegistryLifecycleError(
-                "INV-ARKHE-09: promote_finetuned_adapter exige AibomDocument (A1/GOV3) verificado offline em H5 -> V2.",
+                "INV-ARKHE-09: promote_finetuned_adapter exige AibomDocument (A1/GOV3) "
+                "verificado offline em H5 -> V2.",
                 reason="aibom_document_required",
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
@@ -1520,17 +1521,18 @@ class PretrainingModelRegistry:
             try:
                 verified_aibom_digest = aibom_document.verify_offline(
                     expected_model_id=adapter_artifact.adapter_id.strip(),
-                    expected_weights_sha256=adapter_artifact.adapter_sha256.strip().lower(),
+                    expected_weights_sha256=adapter_artifact.adapter_sha256,
                     require_consumed_fs_state=True,
                 )
             except ModelArtifactManifestError as exc:
                 raise ModelRegistryLifecycleError(
-                    f"INV-ARKHE-09: promote_finetuned_adapter bloqueado na validação offline do AIBOM (H5 -> V2) — {exc}",
+                    "INV-ARKHE-09: promote_finetuned_adapter bloqueado na validação offline "
+                    f"do AIBOM (H5 -> V2) — {exc}",
                     reason=exc.reason,
                     invariant=MODEL_ARTIFACT_INVARIANT,
                 ) from exc
 
-        # Portão criptográfico Ed25519: exige assinatura válida e confiável no FineTuningPromotionBundle
+        # Portão Ed25519 (INV-ARKHE-09): exige assinatura criptográfica válida e confiável no bundle.
         try:
             verify_finetuning_promotion_bundle_signature(
                 promotion_bundle,
@@ -1538,7 +1540,8 @@ class PretrainingModelRegistry:
             )
         except FineTuningPipelineError as exc:
             raise ModelRegistryLifecycleError(
-                f"INV-ARKHE-09: promote_finetuned_adapter bloqueado na verificação Ed25519 — {exc}",
+                "INV-ARKHE-09: promote_finetuned_adapter bloqueado na verificação de "
+                f"assinatura Ed25519 do bundle — {exc}",
                 reason=exc.reason,
                 reasons=exc.reasons,
                 invariant=MODEL_ARTIFACT_INVARIANT,

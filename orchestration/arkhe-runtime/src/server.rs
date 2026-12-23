@@ -3687,6 +3687,7 @@ mod probe_tests {
                 correlated_audit_path: None,
                 emergent_policy_budget: crate::emergent_aggregator::EmergentPolicyBudget::default(),
                 seam_s7: None,
+                fleet_ood_reporter: None,
             })
             .expect("valid test federation config"),
         )

@@ -17,7 +17,7 @@ route:
         - soc="true"
         - pager="oncall-soc"
       receiver: soc-webhook-critical
-      group_by: ["alertname", "category", "siem", "k8s_ns_name", "k8s_pod_name"]
+      group_by: ["alertname", "category", "siem", "k8s_ns_name", "k8s_pod_name", "tenant_id"]
       group_wait: 5s
       group_interval: 1m
       repeat_interval: 30m

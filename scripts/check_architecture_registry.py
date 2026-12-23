@@ -1603,6 +1603,140 @@ def validate_git_dependency_ancestry(
     return errors
 
 
+def validate_reserved_crate_min_rev_pins(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    known_repo_roots: dict[str, Path] | None = None,
+) -> list[str]:
+    """Verifica fail-closed que pinos Git de `[reserved_crates]` satisfazem `min_rev <= pinned_rev`.
+
+    Quando o repositório proprietário do crate reservado estiver disponível localmente via
+    `known_repo_roots` (`--compare-repo` / `--ecosystem-dir`), exige que
+    `git merge-base --is-ancestor <reserved_crates.<dep>.min_rev> <pinned_rev>` retorne 0,
+    exceto para revisões explicitamente declaradas em allowlist transitória.
+    """
+    errors: list[str] = []
+    reserved = registry.get("reserved_crates", {})
+    if not isinstance(reserved, dict) or not reserved:
+        return errors
+    if not known_repo_roots:
+        return errors
+
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root)
+
+    cm = registry.get("constitutional_manifest", {})
+    legacy_core_by_repo = (
+        cm.get("allowed_legacy_arkhe_core_revs", {}) if isinstance(cm, dict) else {}
+    )
+    legacy_core_revs: set[str] = set()
+    if isinstance(legacy_core_by_repo, dict):
+        repo_legacy = legacy_core_by_repo.get(repo_name)
+        if isinstance(repo_legacy, list):
+            legacy_core_revs.update(str(r).strip() for r in repo_legacy)
+
+    checked_pairs: dict[tuple[str, str, str], bool] = {}
+
+    for _crate_name, rel_dir, manifest in parsed_manifests:
+        rel_path = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+        dep_tables: list[tuple[str, object]] = [
+            ("workspace.dependencies", manifest.get("workspace", {}).get("dependencies", {})),
+            ("dependencies", manifest.get("dependencies", {})),
+            ("dev-dependencies", manifest.get("dev-dependencies", {})),
+            ("build-dependencies", manifest.get("build-dependencies", {})),
+        ]
+        target_tables = manifest.get("target", {})
+        if isinstance(target_tables, dict):
+            for target_cfg, target_spec in target_tables.items():
+                if isinstance(target_spec, dict):
+                    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        dep_tables.append(
+                            (f"target.{target_cfg}.{key}", target_spec.get(key, {}))
+                        )
+        patch_tables = manifest.get("patch", {})
+        if isinstance(patch_tables, dict):
+            for patch_src, patch_deps in patch_tables.items():
+                if isinstance(patch_deps, dict):
+                    dep_tables.append((f"patch.{patch_src}", patch_deps))
+
+        for section_name, deps in dep_tables:
+            if not isinstance(deps, dict):
+                continue
+            for dep_name, dep_spec in sorted(deps.items()):
+                if not isinstance(dep_spec, dict):
+                    continue
+                git_url = dep_spec.get("git")
+                if not isinstance(git_url, str) or not git_url.strip():
+                    continue
+                pkg_name = dep_spec.get("package")
+                canonical_crate = (
+                    pkg_name.strip()
+                    if isinstance(pkg_name, str) and pkg_name.strip()
+                    else dep_name
+                )
+                spec = reserved.get(canonical_crate)
+                if not isinstance(spec, dict):
+                    continue
+                owner_repo = spec.get("owner_repo", "").strip()
+                min_rev = spec.get("min_rev", "").strip()
+                if not owner_repo or not min_rev:
+                    continue
+                target_repo = _normalize_git_repo_key(git_url)
+                if target_repo != owner_repo:
+                    continue
+
+                owner_dir = known_repo_roots.get(owner_repo)
+                if owner_dir is None or not (owner_dir / ".git").exists():
+                    continue
+
+                rev = dep_spec.get("rev")
+                if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                    errors.append(
+                        f"{rel_path} [{section_name}]: dependência reservada {canonical_crate!r} "
+                        f"({owner_repo}) deve fixar 'rev' completo de 40 hex >= min_rev={min_rev} "
+                        f"(obtido: {rev!r})"
+                    )
+                    continue
+
+                if canonical_crate == "arkhe-core" and rev in legacy_core_revs:
+                    continue
+                spec_legacy = spec.get("allowed_legacy_revs")
+                if isinstance(spec_legacy, dict):
+                    repo_spec_legacy = spec_legacy.get(repo_name)
+                    if isinstance(repo_spec_legacy, list) and rev in {
+                        str(r).strip() for r in repo_spec_legacy
+                    }:
+                        continue
+
+                pair = (owner_repo, min_rev, rev)
+                if pair not in checked_pairs:
+                    proc = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(owner_dir),
+                            "merge-base",
+                            "--is-ancestor",
+                            min_rev,
+                            rev,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    checked_pairs[pair] = proc.returncode == 0
+                if not checked_pairs[pair]:
+                    errors.append(
+                        f"{rel_path} [{section_name}]: pino Git obsoleto de crate reservado "
+                        f"{canonical_crate!r} em {repo_name} (rev={rev} < min_rev={min_rev} em "
+                        f"{owner_repo}; git merge-base --is-ancestor {min_rev} {rev} falhou)"
+                    )
+
+    return errors
+
+
 def _get_repo_default_branch(registry: dict | None, repo_name: str) -> str | None:
     """Retorna `default_branch` declarado em `[repositories.<nome>]` para `repo_name`, se existir."""
     if not isinstance(registry, dict):
@@ -2185,6 +2319,17 @@ def validate_repository(
             parsed_manifests=parsed_manifests,
             known_repo_roots=known_repo_roots,
             ancestry_checker=ancestry_checker,
+        )
+    )
+
+    # 14a. Validar fail-closed que pinos Git de [reserved_crates] satisfazem min_rev <= pinned_rev.
+    errors.extend(
+        validate_reserved_crate_min_rev_pins(
+            repo_root,
+            repo_name,
+            registry,
+            parsed_manifests=parsed_manifests,
+            known_repo_roots=known_repo_roots,
         )
     )
 
