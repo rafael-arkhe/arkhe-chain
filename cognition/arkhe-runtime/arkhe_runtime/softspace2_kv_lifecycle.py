@@ -946,6 +946,16 @@ class Softspace2KvLifecycleController:
         self._hot_entries[block_key] = _ManagedKvEntry(record=record, buffer=bytearray(payload))
         return record
 
+    def _assert_entry_integrity(self, entry: _ManagedKvEntry) -> None:
+        actual_sha256 = hashlib.sha256(entry.buffer).hexdigest()
+        if actual_sha256 != entry.record.payload_sha256:
+            raise KvLifecycleError(
+                f"adulteração detectada no payload KV {entry.record.block_id.block_id!r} "
+                "(divergência SHA-256)",
+                invariant="SS-I3",
+                mitigation="TM-05",
+            )
+
     def access_block(
         self,
         block_id: KvBlockId,
@@ -969,6 +979,7 @@ class Softspace2KvLifecycleController:
                 invariant="SS-I7",
                 mitigation="TM-06",
             )
+        self._assert_entry_integrity(entry)
 
         updated = KvBlockRecord(
             block_id=entry.record.block_id,
@@ -1008,6 +1019,7 @@ class Softspace2KvLifecycleController:
                 invariant="SS-I7",
                 mitigation="TM-06",
             )
+        self._assert_entry_integrity(entry)
 
         # Remove temporariamente de WARM_PAGED para impedir auto-eviction durante o paging de HOT.
         del self._warm_entries[block_key]
@@ -1278,10 +1290,18 @@ class Softspace2KvLifecycleController:
                 violations.append(
                     f"SS-I3: bloco {entry.record.block_id.block_id} em HOT com tier {entry.record.tier}"
                 )
+            if hashlib.sha256(entry.buffer).hexdigest() != entry.record.payload_sha256:
+                violations.append(
+                    f"SS-I3: adulteração SHA-256 detectada no bloco {entry.record.block_id.block_id} (TM-05)"
+                )
         for entry in self._warm_entries.values():
             if entry.record.tier is not KvTier.WARM_PAGED:
                 violations.append(
                     f"SS-I3: bloco {entry.record.block_id.block_id} em WARM com tier {entry.record.tier}"
+                )
+            if hashlib.sha256(entry.buffer).hexdigest() != entry.record.payload_sha256:
+                violations.append(
+                    f"SS-I3: adulteração SHA-256 detectada no bloco {entry.record.block_id.block_id} (TM-05)"
                 )
 
         # SS-I4: Deterministic seed integrity
