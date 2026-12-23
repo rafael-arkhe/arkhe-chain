@@ -19,6 +19,11 @@ import {
  * de CPF ou e-mail são rejeitados com HTTP 400 sem alterar o schema append-only de `gov_events`.
  */
 export const GOVTECH_PII_GUARD_STATUS = 400;
+/**
+ * Limite canônico de eventos recentes retornados por `govState` para papéis elevados
+ * (`owner` e `reviewer`), lidos em ordem decrescente de `seq`.
+ */
+export const GOV_STATE_EVENT_LIMIT = 100;
 export const govtechRetentionPolicy = createRetentionPolicy({
   id: 'govtech-cases-crypto-shred',
   scope: 'govtech',
@@ -59,7 +64,7 @@ function init(connection = db()) {
   const value = { revision:1, stopped:false, policies:agencies.map(a => ({ agency:a.id, limit:10000000, humanAbove:500000, maxItems:256 })) };
   connection.prepare('INSERT OR IGNORE INTO gov_config VALUES(1,?)').run(JSON.stringify(value));
   connection.prepare('INSERT OR IGNORE INTO gov_pilot VALUES(1,?)').run(JSON.stringify({revision:1,owner:'',targetDate:'',notes:'',controls:['problem','identity','connector','data','recovery'].map(id=>({id,state:'pending',evidence:''}))}));
-  initializedConnections.add(connection);
+  if (!connection.isTransaction) initializedConnections.add(connection);
 }
 const config = () => JSON.parse(db().prepare('SELECT value FROM gov_config WHERE id=1').get().value);
 const save = (c, expiresAtMs = c.expiresAt ? Date.parse(c.expiresAt) : null, connection = db()) =>
@@ -67,7 +72,7 @@ const save = (c, expiresAtMs = c.expiresAt ? Date.parse(c.expiresAt) : null, con
     .run(c.id, JSON.stringify(c), Number.isFinite(expiresAtMs) ? expiresAtMs : null);
 const all = () => db().prepare('SELECT value FROM gov_cases ORDER BY rowid DESC').all().map(r=>JSON.parse(r.value));
 function read(user, id) {
-  const row = db().prepare('SELECT value FROM gov_cases WHERE id=?').get(id);
+  const row = db().prepare('SELECT value FROM gov_cases WHERE id = ?').get(id);
   const c = row ? JSON.parse(row.value) : null;
   fail(c && (elevated(user) || c.authorId === user.id), 404, 'Processo não encontrado.');
   return c;
@@ -118,43 +123,34 @@ function rejectExplicitPii(value, name) {
   fail(!containsExplicitPii(value), GOVTECH_PII_GUARD_STATUS, `Campo ${name} não pode conter CPF ou e-mail explícito.`);
 }
 function text(value,min,max,name,{allowPii=false}={}) { fail(typeof value==='string'&&value.trim().length>=min&&value.length<=max,400,`Campo ${name} inválido.`);const trimmed=value.trim();if(!allowPii)rejectExplicitPii(trimmed,name);return trimmed; }
+/**
+ * Verifica a integridade da cadeia SHA-256 append-only de `gov_events` por conexão SQLite.
+ * Contrato: verificação incremental via watermark em `WeakMap` por conexão, com fallback
+ * para varredura completa quando `count`/`maxSeq` encolhe ou há divergência na contagem,
+ * sem avançar ou invalidar o watermark persistido enquanto `connection.isTransaction` estiver ativa.
+ */
+export function govEventIntegrity(connection = db()) {
+  init(connection);
+  return checkGovEventsIntegrity(connection);
+}
 export function govState(user) {
   const connection = db();
   init(connection);
   const cfg = config();
-  const cases = all().filter(c => elevated(user) || c.authorId === user.id);
-  const caseIds = new Set(cases.map(c => c.id));
-  const integrity = checkGovEventsIntegrity(connection);
+  const isElevated = elevated(user);
+  const cases = all().filter(c => isElevated || c.authorId === user.id);
+  const visibleCaseIds = new Set(cases.map(c => c.id));
+  const integrity = govEventIntegrity(connection);
   const eventCount = connection.prepare('SELECT COUNT(*) AS count FROM gov_events').get().count;
-  const events = elevated(user)
-    ? connection.prepare('SELECT * FROM gov_events ORDER BY seq DESC LIMIT 100').all().map(e => ({ ...e, event: JSON.parse(e.payload) }))
+  const events = isElevated
+    ? connection.prepare('SELECT * FROM gov_events ORDER BY seq DESC LIMIT ?').all(GOV_STATE_EVENT_LIMIT).map(e => ({ ...e, event: JSON.parse(e.payload) }))
     : [];
   const journal = connection
     .prepare('SELECT value FROM gov_journal ORDER BY rowid DESC')
     .all()
     .map(r => JSON.parse(r.value))
-    .filter(j => caseIds.has(j.caseId));
-  return {
-    user,
-    agencies,
-    kinds,
-    config: cfg,
-    cases,
-    pilot: elevated(user) ? JSON.parse(connection.prepare('SELECT value FROM gov_pilot WHERE id=1').get().value) : null,
-    integrity,
-    eventCount,
-    events,
-    journal,
-    mode: 'synthetic',
-    organizationMode: 'single-org',
-    qualifications,
-    connectors: [
-      { name: 'SIAFE / e-GP / SEI', state: 'Simulado', detail: 'Execução local persistente; nenhum ato enviado ao Estado.' },
-      { name: 'gov.br / ICP-Brasil', state: 'Pendente', detail: 'Sessão local e assinatura Ed25519; sem identidade jurídica validada.' },
-      { name: 'TEE / HSM nacional', state: 'Pendente', detail: 'Infraestrutura protegida não provisionada.' },
-      { name: 'SCITT / WIMSE / pós-quântica', state: 'Planejado', detail: 'Sem declaração de conformidade ou envelope híbrido.' },
-    ],
-  };
+    .filter(j => visibleCaseIds.has(j.caseId));
+  return { user, agencies, kinds, config: cfg, cases, pilot: isElevated ? JSON.parse(connection.prepare('SELECT value FROM gov_pilot WHERE id=1').get().value) : null, integrity, eventCount, events, journal, mode: 'synthetic', organizationMode: 'single-org', qualifications, connectors: [{ name: 'SIAFE / e-GP / SEI', state: 'Simulado', detail: 'Execução local persistente; nenhum ato enviado ao Estado.' }, { name: 'gov.br / ICP-Brasil', state: 'Pendente', detail: 'Sessão local e assinatura Ed25519; sem identidade jurídica validada.' }, { name: 'TEE / HSM nacional', state: 'Pendente', detail: 'Infraestrutura protegida não provisionada.' }, { name: 'SCITT / WIMSE / pós-quântica', state: 'Planejado', detail: 'Sem declaração de conformidade ou envelope híbrido.' }] };
 }
 export function govPilot(user,input) {
   init();fail(user.role==='owner',403,'Plano de piloto exige governança.');

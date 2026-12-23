@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { sign,createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-govtech-test-'));
 const cwd=fileURLToPath(new URL('..',import.meta.url));
 execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
 const {handle}=await import('../lib/http.mjs');
-const {db}=await import('../lib/store.mjs');
-const {purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
+const {db,transaction}=await import('../lib/store.mjs');
+const {govEventIntegrity,GOV_STATE_EVENT_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
 const {verifyGovBundle}=await import('../public/govtech/verify.mjs');
 const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
 const cookies={},origin='http://127.0.0.1:3003';
@@ -164,40 +165,110 @@ test('GovTech: authenticated, signed, durable local workflow',async t=>{
   assert.deepEqual(cols,['seq','case_id','payload','previous','hash']);
   assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
  });
- await t.test('incremental gov_events integrity, PK lookup 404, descending event slice and journal Set filter',async()=>{
-  const ownerState=await request('govtech','owner');
-  assert.equal(ownerState.status,200);
-  assert.equal(ownerState.value.integrity,true);
-  assert.equal(ownerState.value.eventCount,db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n);
-  assert.ok(ownerState.value.events.length>1&&ownerState.value.events.length<=100);
-  assert.ok(ownerState.value.events[0].seq>ownerState.value.events[1].seq);
-  assert.ok(ownerState.value.journal.length>=1);
+ await t.test('incremental govEventIntegrity handles rollback, tampering and bounded event queries',async()=>{
+  assert.equal(GOV_STATE_EVENT_LIMIT,100);
+  const sha256=value=>createHash('sha256').update(value).digest('hex');
+  const appendChained=(caseId,actionName)=>{
+   const prev=db().prepare('SELECT hash FROM gov_events ORDER BY seq DESC LIMIT 1').get()?.hash||'0'.repeat(64);
+   const payload=JSON.stringify({domain:'arkhe-govtech/event/v1',at:new Date().toISOString(),actor:'owner-test',action:actionName,caseId});
+   db().prepare('INSERT INTO gov_events(case_id,payload,previous,hash) VALUES(?,?,?,?)').run(caseId,payload,prev,sha256(prev+'\n'+payload));
+  };
 
-  const authorState=await request('govtech','author');
-  assert.equal(authorState.status,200);
-  assert.equal(authorState.value.integrity,true);
-  assert.deepEqual(authorState.value.events,[]);
-  const authorCaseIds=new Set(authorState.value.cases.map(item=>item.id));
-  assert.ok(authorState.value.journal.every(entry=>authorCaseIds.has(entry.caseId)));
+  // Lookup indexado na PK (404 para UUID ausente ou caso fora da visibilidade do autor)
+  assert.equal((await request('govtech/cases/00000000-0000-4000-8000-000000000000/challenge','reviewer')).status,404);
+  const ownerCase=(await request('govtech/cases','owner',{...proposal,reference:'SYNTH-2026/PK-OWNER',title:'Processo restrito governança'})).value;
+  assert.equal((await action(ownerCase,'author','submit')).status,404);
 
-  // PK lookup returns 404 for unknown case id
-  assert.equal((await request('govtech/cases/00000000-0000-0000-0000-000000000000/challenge','reviewer')).status,404);
+  // Integridade inicial e filtragem de gov_journal via visibleCaseIds
+  assert.equal(govEventIntegrity(db()),true);
+  const ownerInitial=(await request('govtech','owner')).value;
+  const authorInitial=(await request('govtech','author')).value;
+  const authorCaseIds=new Set(authorInitial.cases.map(item=>item.id));
+  assert.ok(ownerInitial.journal.length>=1);
+  assert.equal(authorInitial.journal.every(j=>authorCaseIds.has(j.caseId)),true);
+  assert.equal(authorCaseIds.has(ownerCase.id),false);
 
-  // Tampered newly appended gov_events row invalidates integrity immediately, then removing it resets watermark
-  const seqBefore=db().prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM gov_events').get().seq;
-  db().prepare("INSERT INTO gov_events(case_id, payload, previous, hash) VALUES(?, ?, ?, ?)").run(
-   c.id,
-   JSON.stringify({ domain:'arkhe-govtech/event/v1', at:new Date().toISOString(), actor:'mallory', action:'forged' }),
+  // Transação revertida (rollback) não pode avançar o watermark incremental
+  const countBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n;
+  assert.throws(()=>{
+   transaction(()=>{
+    appendChained(ownerCase.id,'rollback-probe');
+    assert.equal(govEventIntegrity(db()),true);
+    throw new Error('rollback-govtech-test');
+   });
+  },/rollback-govtech-test/);
+  assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n,countBefore);
+  assert.equal(govEventIntegrity(db()),true);
+  // Restaura sqlite_sequence na base compartilhada para manter seq contíguo ao verificador offline do próximo teste
+  db().exec("UPDATE sqlite_sequence SET seq = (SELECT COALESCE(MAX(seq), 0) FROM gov_events) WHERE name = 'gov_events'");
+
+  // Append válido pós-rollback e consulta limitada a GOV_STATE_EVENT_LIMIT (100) eventos para papéis elevados
+  const targetTotal=GOV_STATE_EVENT_LIMIT+15;
+  const toAppend=Math.max(1,targetTotal-countBefore);
+  transaction(()=>{
+   for(let i=0;i<toAppend;i++) appendChained(ownerCase.id,`synthetic-batch-${i}`);
+  });
+  const totalEvents=db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n;
+  const maxSeq=db().prepare('SELECT MAX(seq) AS seq FROM gov_events').get().seq;
+  assert.ok(totalEvents>GOV_STATE_EVENT_LIMIT);
+  assert.equal(govEventIntegrity(db()),true);
+
+  const ownerState=(await request('govtech','owner')).value;
+  const reviewerState=(await request('govtech','reviewer')).value;
+  const authorState=(await request('govtech','author')).value;
+  assert.equal(ownerState.integrity,true);
+  assert.equal(ownerState.eventCount,totalEvents);
+  assert.equal(ownerState.events.length,GOV_STATE_EVENT_LIMIT);
+  assert.equal(ownerState.events[0].seq,maxSeq);
+  assert.ok(ownerState.events[0].seq>ownerState.events.at(-1).seq);
+  assert.equal(reviewerState.integrity,true);
+  assert.equal(reviewerState.eventCount,totalEvents);
+  assert.equal(reviewerState.events.length,GOV_STATE_EVENT_LIMIT);
+  assert.equal(authorState.integrity,true);
+  assert.equal(authorState.eventCount,totalEvents);
+  assert.deepEqual(authorState.events,[]);
+
+  // Adulteração recém-inserida é detectada imediatamente; remoção (encolhimento) reseta o watermark
+  db().prepare('INSERT INTO gov_events(case_id,payload,previous,hash) VALUES(?,?,?,?)').run(
+   ownerCase.id,
+   JSON.stringify({domain:'arkhe-govtech/event/v1',at:new Date().toISOString(),actor:'mallory',action:'forged',caseId:ownerCase.id}),
    'f'.repeat(64),
    'e'.repeat(64),
   );
+  assert.equal(govEventIntegrity(db()),false);
   assert.equal((await request('govtech','owner')).value.integrity,false);
+
   db().exec('DROP TRIGGER gov_event_no_delete');
-  const maxGovSeq=db().prepare('SELECT MAX(seq) AS seq FROM gov_events').get().seq;
-  db().prepare('DELETE FROM gov_events WHERE seq = ?').run(maxGovSeq);
-  db().prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'gov_events'").run(seqBefore);
+  const forgedSeq=db().prepare('SELECT MAX(seq) AS seq FROM gov_events').get().seq;
+  db().prepare('DELETE FROM gov_events WHERE seq = ?').run(forgedSeq);
+  db().exec("UPDATE sqlite_sequence SET seq = (SELECT COALESCE(MAX(seq), 0) FROM gov_events) WHERE name = 'gov_events'");
   db().exec("CREATE TRIGGER IF NOT EXISTS gov_event_no_delete BEFORE DELETE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;");
-  assert.equal((await request('govtech','owner')).value.integrity,true);
+  assert.equal(govEventIntegrity(db()),true);
+  const recoveredState=(await request('govtech','owner')).value;
+  assert.equal(recoveredState.integrity,true);
+  assert.equal(recoveredState.eventCount,totalEvents);
+
+  // Memoização de init(connection), watermark isolado e lacuna de AUTOINCREMENT pós-rollback em conexão independente
+  const memDb=new DatabaseSync(':memory:');
+  try {
+   assert.equal(govEventIntegrity(memDb),true);
+   const appendMem=(actionName)=>{
+    const prev=memDb.prepare('SELECT hash FROM gov_events ORDER BY seq DESC LIMIT 1').get()?.hash||'0'.repeat(64);
+    const payload=JSON.stringify({domain:'arkhe-govtech/event/v1',at:new Date().toISOString(),actor:'mem-test',action:actionName,caseId:'mem-1'});
+    memDb.prepare('INSERT INTO gov_events(case_id,payload,previous,hash) VALUES(?,?,?,?)').run('mem-1',payload,prev,sha256(prev+'\n'+payload));
+   };
+   appendMem('mem-init');
+   assert.equal(govEventIntegrity(memDb),true);
+   memDb.exec('BEGIN IMMEDIATE');
+   appendMem('mem-rolled-back');
+   assert.equal(govEventIntegrity(memDb),true);
+   memDb.exec('ROLLBACK');
+   assert.equal(govEventIntegrity(memDb),true);
+   appendMem('mem-after-rollback-gap');
+   assert.equal(govEventIntegrity(memDb),true);
+  } finally {
+   memDb.close();
+  }
  });
 });
 
