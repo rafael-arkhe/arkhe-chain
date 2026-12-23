@@ -2,6 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { db, transaction } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
 import { externalRelease, qualifications } from './govtech-gates.mjs';
+/**
+ * Contrato de bloqueio fail-closed na entrada de `govtech.mjs`: padrões explícitos
+ * de CPF ou e-mail são rejeitados com HTTP 400 sem alterar o schema append-only de `gov_events`.
+ */
+export const GOVTECH_PII_GUARD_STATUS = 400;
 const fail = (ok, status, message) => { if (!ok) throw Object.assign(new Error(message), { status }); };
 const hash = value => createHash('sha256').update(value).digest('hex');
 const zero = '0'.repeat(64);

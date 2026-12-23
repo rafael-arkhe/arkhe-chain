@@ -7,6 +7,20 @@ import { normalizeCnpj, validCnpj } from './cnpj.mjs';
 export { validCnpj } from './cnpj.mjs';
 import { requireRepresentation, representationPolicy } from './enterprise-representation.mjs';
 
+/**
+ * Contrato de expurgo determinístico por TTL nas tabelas mutáveis do fluxo Enterprise
+ * (`enterprise_preview_requests`, `enterprise_previews` e `enterprise_representation_challenges`).
+ *
+ * @typedef {{
+ *   purgedAt: number,
+ *   previewRequests: number,
+ *   previews: number,
+ *   representationChallenges: number,
+ *   totalDeleted: number,
+ * }} EnterprisePurgeResult
+ */
+export const ENTERPRISE_TTL_MS = 15 * 60 * 1000;
+
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function tables() {
   db().exec(`CREATE TABLE IF NOT EXISTS enterprise_profile(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);

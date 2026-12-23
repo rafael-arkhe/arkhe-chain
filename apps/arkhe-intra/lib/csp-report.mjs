@@ -6,9 +6,25 @@ export const DEDUP_WINDOW_MS = 10 * 60 * 1000;
 export const MAX_SUMMARY_PATTERNS_PER_DAY = 512;
 export const LOW_VOLUME_THRESHOLD = 5;
 export const PROMOTION_WINDOW_DAYS = 7;
+export const CSP_RETENTION_DAYS = 30;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const MAX_CSP_REPORT_BYTES = 64 * 1024;
 export const MAX_REPORTS_PER_BATCH = 64;
+
+/**
+ * Contrato de retorno do expurgo determinístico por TTL em `csp_report_summaries`
+ * e `csp_report_days`.
+ *
+ * @typedef {{
+ *   purgedAt: number,
+ *   retentionDays: number,
+ *   cutoffMs: number,
+ *   cutoffDay: string,
+ *   summaries: number,
+ *   days: number,
+ *   totalDeleted: number,
+ * }} CspPurgeResult
+ */
 
 const EXTENSION_SCHEMES = [
   'chrome-extension://',
