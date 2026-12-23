@@ -99,7 +99,18 @@ function loadAccountSnapshot() {
 export function accounts() {
   return [...loadAccountSnapshot().byId.values()].map(cloneAccount);
 }
-export function login(email, password) {
+/**
+ * Autentica uma conta por e-mail e senha de forma assíncrona.
+ *
+ * Contrato assíncrono: retorna uma `Promise` resolvida com `{ token, user }`
+ * ou rejeitada com erro contendo `status` HTTP (`401` para credenciais
+ * inválidas ou conta revogada, `429` para limite de tentativas excedido).
+ *
+ * @param {string} email
+ * @param {string} password
+ * @returns {Promise<{ token: string, user: ReturnType<typeof publicUser> }>}
+ */
+export async function login(email, password) {
   const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
   const subject = hash('login:' + normalizedEmail);
   db().prepare('DELETE FROM login_attempts WHERE until_ms <= ?').run(Date.now());
