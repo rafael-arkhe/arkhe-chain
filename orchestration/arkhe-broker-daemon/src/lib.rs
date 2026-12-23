@@ -14,6 +14,7 @@ pub mod kms;
 pub mod providers;
 pub mod queue;
 pub mod reconciler;
+pub mod temporal_guard;
 
 use std::time::Duration;
 use tokio::task::JoinHandle;
