@@ -827,3 +827,88 @@ test('test_api_tokens_panel_wcag22_semantics_and_css_controls', () => {
   }
 });
 
+test('test_api_tokens_panel_clears_error_and_guards_clipboard_on_copy', async () => {
+  const { CLIPBOARD_UNAVAILABLE_ERROR, copyTextToClipboard } = await import('../lib/client.ts');
+
+  // 1. Helper puro copia o texto exato preservando o contexto `this` do objeto clipboard.
+  const copiedValues = [];
+  const clipboardStub = {
+    marker: 'clipboard-instance',
+    async writeText(value) {
+      assert.equal(this.marker, 'clipboard-instance');
+      copiedValues.push(value);
+    },
+  };
+  await copyTextToClipboard('Bearer arkhe_ct_guard_test_123', clipboardStub);
+  assert.deepEqual(copiedValues, ['Bearer arkhe_ct_guard_test_123']);
+
+  // 2. Helper falha de forma controlada (sem TypeError) quando clipboard.writeText estiver indisponível.
+  for (const unavailable of [undefined, null, {}, { writeText: null }]) {
+    await assert.rejects(
+      () => copyTextToClipboard('Bearer arkhe_ct_guard_test_123', unavailable),
+      err => {
+        assert.equal(err instanceof TypeError, false);
+        assert.equal(err instanceof Error, true);
+        assert.equal(err.message, CLIPBOARD_UNAVAILABLE_ERROR);
+        return true;
+      },
+    );
+  }
+
+  // Sem segundo argumento em ambiente sem navigator.clipboard?.writeText, rejeita com erro controlado.
+  if (typeof globalThis.navigator?.clipboard?.writeText !== 'function') {
+    await assert.rejects(
+      () => copyTextToClipboard('Bearer arkhe_ct_guard_test_123'),
+      err => {
+        assert.equal(err instanceof TypeError, false);
+        assert.equal(err instanceof Error, true);
+        assert.equal(err.message, CLIPBOARD_UNAVAILABLE_ERROR);
+        return true;
+      },
+    );
+  }
+
+  // 3. Helper propaga erro quando clipboard.writeText rejeita (ex.: permissão negada).
+  await assert.rejects(
+    () =>
+      copyTextToClipboard('Bearer arkhe_ct_guard_test_123', {
+        async writeText() {
+          throw new Error('NotAllowedError');
+        },
+      }),
+    /NotAllowedError/,
+  );
+
+  // 4. Contrato consumidor em ApiTokensPanel.handleCopyBearer:
+  //    usa copyTextToClipboard (sem acesso direto a navigator.clipboard.writeText) e limpa setError('') no sucesso.
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+  assert.match(
+    panelSource,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'api-tokens-panel.tsx deve importar copyTextToClipboard de @/lib/client',
+  );
+  assert.equal(
+    panelSource.includes('navigator.clipboard.writeText'),
+    false,
+    'api-tokens-panel.tsx não deve chamar navigator.clipboard.writeText diretamente sem guarda',
+  );
+
+  const handleCopyMatch = panelSource.match(
+    /async function handleCopyBearer\(\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(handleCopyMatch, 'api-tokens-panel.tsx deve definir handleCopyBearer');
+  const handleCopyBody = handleCopyMatch[1];
+
+  assert.match(
+    handleCopyBody,
+    /try\s*\{[\s\S]*?await copyTextToClipboard\(`Bearer \$\{issued\.token\}`\);[\s\S]*?setError\(''\);[\s\S]*?setCopied\(true\);/,
+    'handleCopyBearer deve usar copyTextToClipboard e limpar setError(\'\') ao copiar com sucesso',
+  );
+  assert.match(
+    handleCopyBody,
+    /catch\s*\{[\s\S]*?setCopied\(false\);[\s\S]*?setError\(/,
+    'handleCopyBearer deve tratar falha controlada no bloco catch',
+  );
+});
+
+
