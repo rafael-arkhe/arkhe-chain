@@ -124,13 +124,13 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
           <table class="w-full text-left text-xs">
             <thead class="bg-slate-950/80 text-slate-400 font-mono uppercase text-[10px] border-b border-slate-800">
               <tr>
-                <th class="py-3 px-4">Status</th>
-                <th class="py-3 px-4">ID</th>
-                <th class="py-3 px-4">Nome da Verificação</th>
-                <th class="py-3 px-4">Severidade</th>
-                <th class="py-3 px-4">Categoria</th>
-                <th class="py-3 px-4">Detalhes Criptográficos</th>
-                <th class="py-3 px-4 text-right">Ação</th>
+                <th scope="col" class="py-3 px-4">Status</th>
+                <th scope="col" class="py-3 px-4">ID</th>
+                <th scope="col" class="py-3 px-4">Nome da Verificação</th>
+                <th scope="col" class="py-3 px-4">Severidade</th>
+                <th scope="col" class="py-3 px-4">Categoria</th>
+                <th scope="col" class="py-3 px-4">Detalhes Criptográficos</th>
+                <th scope="col" class="py-3 px-4 text-right">Ação</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-800/60 font-sans">
