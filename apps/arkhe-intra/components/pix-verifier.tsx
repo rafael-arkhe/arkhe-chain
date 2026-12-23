@@ -5,13 +5,15 @@ import { Notice } from './ui';
 import {
   api,
   buildPixVerificationExportFilename,
+  classifyPixOutcome,
   normalizeHexPublicKey,
+  type PixOutcomeInput,
   validatePixReceiptFileSize,
 } from '../lib/client';
 
-export { normalizeHexPublicKey };
+export { classifyPixOutcome, normalizeHexPublicKey };
 
-type Outcome = { verdict?: string; [key: string]: unknown };
+type Outcome = PixOutcomeInput;
 let engine: Promise<typeof import('/pix/arkhe_pix_wasm.js')> | undefined;
 
 function loadEngine() {
@@ -115,15 +117,19 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
     }
   }
 
-  const positive = result?.verdict === 'signature_valid_synthetic';
-  const isNegativeOutcome = !positive && !result?.decision;
+  const outcome = result ? classifyPixOutcome(result) : null;
 
   return (
     <section className="panel pix-panel">
-      <h2>Assinatura do recibo · synthetic-poc</h2>
+      <h2>
+        {enterprise
+          ? 'Verificação de recibo Pix · política do operador'
+          : 'Assinatura do recibo · synthetic-poc'}
+      </h2>
       <p>
-        Liquidação, identidade das partes e autorização KYA não verificadas. Propósito e passaporte
-        são declarações assinadas; seus hashes não validam os artefatos referenciados.
+        {enterprise
+          ? 'A avaliação pelo operador valida liquidação Pix via gateway ao vivo com isolamento multi-tenant. A verificação local no navegador valida apenas a assinatura criptográfica (synthetic-poc); autorização KYA requer verificação externa.'
+          : 'Liquidação, identidade das partes e autorização KYA não verificadas. Propósito e passaporte são declarações assinadas; seus hashes não validam os artefatos referenciados.'}
       </p>
       <label htmlFor="pix-receipt-file">Carregar recibo JSON (.json, máximo 32 KiB)</label>
       <input
@@ -192,15 +198,9 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
       </div>
       {busy ? <p role="status">Verificando…</p> : null}
       {error ? <Notice error>Não verificável. {error}</Notice> : null}
-      {result ? (
+      {result && outcome ? (
         <>
-          <Notice error={isNegativeOutcome}>
-            {positive
-              ? 'Assinatura válida · synthetic-poc. Pagamento e autorização KYA não confirmados.'
-              : result.decision
-                ? 'Avaliação do operador · consulte a decisão abaixo. Pagamento e autorização KYA não confirmados.'
-                : 'Não verificável.'}
-          </Notice>
+          <Notice error={outcome.isError}>{outcome.message}</Notice>
           <p>{source}</p>
           <div className="page-actions">
             <CopyButton

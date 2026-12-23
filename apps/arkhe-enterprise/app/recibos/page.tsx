@@ -17,9 +17,9 @@ export default function Page() {
     <>
       <PageTitle eyebrow="RECIBOS / EXPERIMENTAL" title="Verifique a assinatura do recibo" />
       <p>
-        Uma organização por instalação. Sem arquivo de recibos ou isolamento multi-tenant.
-        Avaliação não ativa onboarding; se a política exigir liquidação, o recibo sintético será
-        rejeitado.
+        Isolamento multi-tenant aplicado pelo CNPJ do perfil empresarial, sem armazenamento do
+        recibo bruto. A avaliação pela política do operador verifica a liquidação Pix via gateway
+        ao vivo e rejeita recibos não liquidados, devolvidos ou de outro tenant.
       </p>
       <PixVerifier enterprise />
     </>

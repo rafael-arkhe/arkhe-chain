@@ -456,6 +456,47 @@ export function normalizeHexPublicKey(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
+export type PixOutcomeInput = {
+  verdict?: string;
+  decision?: string;
+  paymentConfirmed?: boolean;
+  [key: string]: unknown;
+};
+
+export type PixOutcomeClassification = {
+  isError: boolean;
+  message: string;
+};
+
+export function classifyPixOutcome(
+  result: PixOutcomeInput | null | undefined,
+): PixOutcomeClassification {
+  const decision = typeof result?.decision === 'string' ? result.decision.trim() : '';
+  if (decision.startsWith('REJECT_')) {
+    return {
+      isError: true,
+      message: `Recibo rejeitado pela política do operador (${decision}). Pagamento não confirmado.`,
+    };
+  }
+  if (decision === 'SETTLEMENT_CONFIRMED' || result?.paymentConfirmed === true) {
+    return {
+      isError: false,
+      message:
+        'Liquidação Pix confirmada pela política do operador. Autorização KYA ainda requer verificação externa.',
+    };
+  }
+  if (result?.verdict === 'signature_valid_synthetic') {
+    return {
+      isError: false,
+      message: 'Assinatura válida · synthetic-poc. Pagamento e autorização KYA não confirmados.',
+    };
+  }
+  return {
+    isError: true,
+    message: 'Não verificável.',
+  };
+}
+
 export const PIX_RECEIPT_MAX_BYTES = 32768;
 
 export type PixReceiptFileSizeValidation =
