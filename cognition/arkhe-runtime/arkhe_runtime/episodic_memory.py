@@ -32,6 +32,10 @@ if TYPE_CHECKING:
     from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 from arkhe_runtime.http_egress import fetch_bounded_json
+from arkhe_runtime.model_artifact_manifest import (
+    RING6_CANONICAL_ESCALATION_PATH,
+    RING6_REQUIRED_STAGES,
+)
 
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
 RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
@@ -202,7 +206,8 @@ class LgpdTombstoneRecord:
     shredded_key_fingerprint: str
 
 
-CANONICAL_RECONCILIATION_PATH = "L4->RING6(R1-R7)"
+CANONICAL_RECONCILIATION_PATH = RING6_CANONICAL_ESCALATION_PATH
+CANONICAL_RECONCILIATION_STAGES = RING6_REQUIRED_STAGES
 SUBSTRATE_ATTESTATION_CONTRACT = "MTACE->{H4,FS}"
 FORMAL_VERIFICATION_ANCHOR = "V0->H5"
 DUPLICATE_HANDLE_ESCALATION = "FS->R6->H5+L5+V1"
@@ -267,15 +272,43 @@ class HandleState(str, Enum):
 
 
 class ReconciliationStage(str, Enum):
-    """Estágios canônicos de reconciliação `L4 -> RING 6 (R1–R7)`."""
+    """Estágios canônicos de reconciliação `L4 -> RING 6 (R1-R9)`."""
 
     R1_EFFECTUATED = "R1"
     R2_UNCERTAIN = "R2"
+    R3_SAFE_REENTRY = "R3"
     R3_RETRY_AUTHORIZED = "R3"
     R4_GOV2_RECOVERY = "R4"
     R5_RETRY_BLOCKED = "R5"
     R6_DUPLICATE_CONFIRMED = "R6"
     R7_LATE_RECEIPT_RECLASSIFIED = "R7"
+    R8_RFC3161_FRESHNESS = "R8"
+    R9_POLICY_VALIDATION = "R9"
+
+
+@dataclass(frozen=True)
+class Rfc3161TimestampProof:
+    """Prova de frescor temporal RFC 3161 avaliada em `V1 -> R8` (`R8_RFC3161_FRESHNESS`)."""
+
+    receipt_hash: str
+    tsa_timestamp_unix: int | None
+    token_sha256: str = ""
+    tsa_authority: str = "RFC3161_TSA"
+    max_age_secs: int = 300
+    max_future_skew_secs: int = 30
+
+
+@dataclass(frozen=True)
+class Gov1PolicyBundleCheck:
+    """Pacote de validação de política externa `GOV1 -> R9` (`R9_POLICY_VALIDATION`)."""
+
+    bundle_id: str
+    policy_epoch: int
+    bundle_sha256: str
+    signature_valid: bool = False
+    signature_hex: str = ""
+    issuer: str = "GOV1"
+    safety_plane_epoch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -335,7 +368,7 @@ class ContextTriageResult:
 
 @dataclass(frozen=True)
 class ReconciliationMetadata:
-    """Alinhamento Ring 0–6 v7 de recibo e reconciliação (`H5 <-> FS`, dual-epoch, `R1–R7`)."""
+    """Alinhamento Ring 0–6 v7 de recibo e reconciliação (`H5 <-> FS`, dual-epoch, `R1-R9`)."""
 
     handle_state: HandleState = HandleState.CONSUMED
     reconciliation_stage: ReconciliationStage = ReconciliationStage.R1_EFFECTUATED
@@ -345,6 +378,9 @@ class ReconciliationMetadata:
     policy_epoch: int = 0
     safety_plane_epoch: int = 0
     duplicate_escalation: str | None = None
+    r8_freshness_verified: bool = False
+    r9_policy_verified: bool = False
+    reentry_gate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -934,6 +970,38 @@ class EpisodicMemoryAdapter:
             self.containment_level, reconciled=reconciled
         )
         return self.containment_level
+
+    def verify_r8_rfc3161_freshness(
+        self,
+        receipt_hash: str,
+        proof: Rfc3161TimestampProof | None,
+        *,
+        now_unix: int | None = None,
+        policy_epoch: int | None = None,
+        safety_plane_epoch: int | None = None,
+    ) -> ReconciliationMetadata:
+        """Executa o estágio `R8_RFC3161_FRESHNESS` (`V1 -> R8`: `stale -> R5`, `fresh -> R3`)."""
+        raise NotImplementedError("R8_RFC3161_FRESHNESS será implementado no commit de lógica")
+
+    def verify_r9_gov1_policy(
+        self,
+        receipt_hash: str,
+        bundle: Gov1PolicyBundleCheck | None,
+        *,
+        policy_epoch: int | None = None,
+        safety_plane_epoch: int | None = None,
+    ) -> ReconciliationMetadata:
+        """Executa o estágio `R9_POLICY_VALIDATION` (`GOV1 -> R9`: `invalid -> L5 + V1`, `valid -> R3`)."""
+        raise NotImplementedError("R9_POLICY_VALIDATION será implementado no commit de lógica")
+
+    def can_reenter_g0(
+        self,
+        receipt_hash: str,
+        *,
+        stage: ReconciliationStage | None = None,
+    ) -> bool:
+        """Gate explícito de re-entrada `R3/R4 -> G0` em modo fail-closed."""
+        raise NotImplementedError("Gate R3/R4 -> G0 será implementado no commit de lógica")
 
     def _rpc_call(self, method: str, params: list[Any]) -> Any:
         if self._transport is not None:
