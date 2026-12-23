@@ -470,3 +470,23 @@ export function shouldSubmitAssistantShortcut(
   if (state.busy) return false;
   return state.prompt.trim().length > 0;
 }
+
+export type ClipboardLike = {
+  writeText?: (text: string) => Promise<void>;
+};
+
+export const CLIPBOARD_UNAVAILABLE_ERROR =
+  'A área de transferência não está disponível neste navegador.';
+
+export async function copyTextToClipboard(
+  text: string,
+  clipboard: ClipboardLike | null | undefined = typeof navigator !== 'undefined'
+    ? navigator.clipboard
+    : undefined,
+): Promise<void> {
+  if (typeof clipboard?.writeText !== 'function') {
+    throw new Error(CLIPBOARD_UNAVAILABLE_ERROR);
+  }
+  await clipboard.writeText(text);
+}
+
