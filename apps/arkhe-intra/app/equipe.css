@@ -844,26 +844,6 @@
   align-items: center;
   gap: 8px;
 }
-.equipe-action-btn {
-  border: 1px solid var(--arkhe-input-border);
-  background: #ffffff;
-  color: #131b2e;
-  font-size: 12px;
-  font-weight: 500;
-  padding: 5px 10px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-.equipe-action-btn:hover {
-  background: #f2f4fa;
-}
-.equipe-action-btn.danger {
-  border-color: var(--arkhe-fail);
-  color: #93000a;
-}
-.equipe-action-btn.danger:hover {
-  background: #ffdad6;
-}
 
 @media (max-width: 1080px) {
   .equipe-split.has-drawer {

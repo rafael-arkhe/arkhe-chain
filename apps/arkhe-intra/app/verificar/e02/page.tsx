@@ -10,9 +10,14 @@ export const metadata: Metadata = {
 
 export default function Page() {
   return (
-    <main className="e02-page">
-      <PageTitle eyebrow="EVIDÊNCIA / COMPROMISSO E02" title="Verifique o compromisso, não a promessa" />
-      <E02Verifier />
-    </main>
+    <>
+      <a className="skip" href="#conteudo">
+        Pular para o conteúdo
+      </a>
+      <main id="conteudo" tabIndex={-1} className="e02-page">
+        <PageTitle eyebrow="EVIDÊNCIA / COMPROMISSO E02" title="Verifique o compromisso, não a promessa" />
+        <E02Verifier />
+      </main>
+    </>
   );
 }
