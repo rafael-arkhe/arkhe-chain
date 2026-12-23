@@ -1,5 +1,7 @@
 {{- if .Values.autoscaling.enabled }}
 {{- $name := .Release.Name -}}
+{{- $rollout := .Values.rollout | default dict -}}
+{{- $strategy := default "deployment" $rollout.strategy -}}
 {{- $minReplicas := int .Values.autoscaling.minReplicas -}}
 {{- $maxReplicas := int .Values.autoscaling.maxReplicas -}}
 {{- if lt $minReplicas 1 }}
