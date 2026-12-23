@@ -525,3 +525,186 @@ fn onnx_reranker_scores_query_document_pairs() {
         ))
         .is_err());
 }
+
+#[cfg(feature = "cross-encoder-onnx")]
+#[test]
+fn onnx_reranker_async_offloads_inference_without_blocking_tokio_executor() {
+    use arkhe_rag::onnx_reranker::build_canonical_cross_encoder_reranker;
+    use arkhe_rag::retrieval::AsyncReranker;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut docs = corpus();
+    for i in 0..24 {
+        docs.push(Document {
+            id: format!("bg-{i}"),
+            text: format!(
+                "Registro operacional auxiliar numero {i} sobre telemetria e auditoria periodica."
+            ),
+        });
+    }
+    let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
+    let reranker = build_canonical_cross_encoder_reranker().expect("carregar reranker ONNX");
+
+    let mut hits: Vec<Hit> = (0..24)
+        .map(|i| Hit {
+            id: format!("bg-{i}"),
+            score: 0.5,
+        })
+        .collect();
+    hits.push(Hit {
+        id: "pay".into(),
+        score: 0.01,
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime tokio single-thread");
+
+    let (ranked, ticks_during_rerank) = rt.block_on(async {
+        let done = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let done_clone = Arc::clone(&done);
+        let ticks_clone = Arc::clone(&ticks);
+
+        let ticker = tokio::spawn(async move {
+            while !done_clone.load(Ordering::Acquire) {
+                ticks_clone.fetch_add(1, Ordering::AcqRel);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut last_ranked = Vec::new();
+        for _ in 0..4 {
+            last_ranked = reranker
+                .rerank_async("pagamento aprovação", hits.clone(), &index)
+                .await
+                .expect("rerank_async ONNX deve suceder sem bloquear worker Tokio");
+        }
+
+        done.store(true, Ordering::Release);
+        ticker.await.expect("tarefa concorrente no executor Tokio");
+        (last_ranked, ticks.load(Ordering::Acquire))
+    });
+
+    assert!(
+        ticks_during_rerank > 0,
+        "rerank_async deve liberar a thread worker do Tokio via spawn_blocking (ticks={ticks_during_rerank})"
+    );
+    assert_eq!(ranked[0].id, "pay");
+    assert!(ranked.iter().all(|h| h.score.is_finite()));
+}
+
+#[test]
+fn tenant_chaff_guard_delta_staging_rolls_back_atomically_across_batches() {
+    use arkhe_rag::retrieval::{ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy};
+
+    let policy = TenantIngestionPolicy {
+        max_chunks_per_window: 5,
+        max_duplicate_chunks: 1,
+        ..TenantIngestionPolicy::default()
+    };
+    let mut guard = TenantChaffGuard::new(policy).unwrap();
+
+    // 1. Admissão inicial constrói histórico no tenant.
+    let initial = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar.",
+                "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204.",
+            ],
+        )
+        .expect("lote inicial válido deve ser admitido");
+    assert_eq!(initial.admitted_chunks, 2);
+    assert_eq!(initial.unique_content_hashes, 2);
+
+    // 2. Lote misto com item válido seguido de duplicata do lote anterior deve falhar fechado
+    //    e fazer rollback atômico (sem vazar o item válido para o estado do tenant).
+    let staged_valid = "Inclusão de chunks verificáveis é ancorada em raiz MMR autenticada.";
+    let dup_err = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                staged_valid,
+                "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar.",
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(dup_err.reason, ChaffRejectionReason::DuplicateFlood);
+
+    // 3. Lote misto com item válido seguido de quase-duplicata também deve fazer rollback atômico.
+    let near_err = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                staged_valid,
+                "RECIBOS   AFiR, utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204!!!",
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(near_err.reason, ChaffRejectionReason::NearDuplicateFlood);
+
+    // 4. Lote misto com item válido seguido de chaff de baixa entropia deve fazer rollback atômico.
+    let chaff_err = guard
+        .admit_texts(
+            "tenant-delta",
+            [staged_valid, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        )
+        .unwrap_err();
+    assert_eq!(chaff_err.reason, ChaffRejectionReason::LowEntropyChaff);
+
+    // 5. Como os lotes rejeitados sofreram rollback atômico, `staged_valid` ainda não consta
+    //    no histórico e a cota restante da janela permanece intacta (2 usados de 5).
+    let admitted_after_rollback = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                staged_valid,
+                "Exportação de dados pessoais sob LGPD exige consentimento explícito revogável.",
+                "Monitoramento Prometheus SOC detecta anomalias de latência e saturação.",
+            ],
+        )
+        .expect("lote válido após rollbacks deve ser admitido integralmente");
+    assert_eq!(admitted_after_rollback.admitted_chunks, 3);
+    assert_eq!(admitted_after_rollback.unique_content_hashes, 5);
+
+    // 6. Janela agora está exatamente cheia (5/5): próximo lote deve estourar cota.
+    let quota_err = guard
+        .admit_texts(
+            "tenant-delta",
+            ["Sexto documento técnico distinto que excede a cota configurada da janela."],
+        )
+        .unwrap_err();
+    assert_eq!(quota_err.reason, ChaffRejectionReason::WindowQuotaExceeded);
+
+    // 7. Acumulação entre lotes quando max_duplicate_chunks = 2: 2ª cópia passa, 3ª falha.
+    let multi_dup_policy = TenantIngestionPolicy {
+        max_chunks_per_window: 10,
+        max_duplicate_chunks: 2,
+        ..TenantIngestionPolicy::default()
+    };
+    let mut multi_guard = TenantChaffGuard::new(multi_dup_policy).unwrap();
+    let repeated = "Auditoria contínua de integridade criptográfica para pipelines RAG.";
+    multi_guard.admit_texts("tenant-dup2", [repeated]).unwrap();
+    multi_guard.admit_texts("tenant-dup2", [repeated]).unwrap();
+    let third_err = multi_guard
+        .admit_texts(
+            "tenant-dup2",
+            [
+                "Documento inédito descartado pelo rollback da terceira cópia.",
+                repeated,
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(third_err.reason, ChaffRejectionReason::DuplicateFlood);
+    // O documento inédito do lote rejeitado ainda pode ser admitido depois.
+    let recovered = multi_guard
+        .admit_texts(
+            "tenant-dup2",
+            ["Documento inédito descartado pelo rollback da terceira cópia."],
+        )
+        .unwrap();
+    assert_eq!(recovered.admitted_chunks, 1);
+    assert_eq!(recovered.unique_content_hashes, 2);
+}
