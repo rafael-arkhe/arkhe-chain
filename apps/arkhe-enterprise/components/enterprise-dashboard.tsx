@@ -39,7 +39,6 @@ function EvidenceDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
-  const [technical, setTechnical] = useState(false);
   const query = useQuery({
     queryKey: ['enterprise-proof', document.id],
     queryFn: () => api<Record<string, unknown>>(`documents/${document.id}/verify`),
@@ -139,17 +138,10 @@ function EvidenceDialog({
               </div>
             ))}
           </div>
-          <button
-            type="button"
-            className="ent-text-link"
-            aria-expanded={technical}
-            onClick={() => setTechnical(value => !value)}
-          >
-            {technical ? 'Ocultar' : 'Mostrar'} resultado técnico JSON
-          </button>
-          {technical ? (
+          <details>
+            <summary className="ent-text-link">Resultado técnico JSON</summary>
             <pre aria-label="Resultado da verificação">{JSON.stringify(query.data, null, 2)}</pre>
-          ) : null}
+          </details>
         </>
       )}
       <div className="ent-actions">

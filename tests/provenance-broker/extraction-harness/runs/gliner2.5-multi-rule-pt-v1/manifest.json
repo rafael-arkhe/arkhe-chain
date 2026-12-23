@@ -28,7 +28,7 @@
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/integration/V2-PROJECTION-REVOKED.json": "6254587e18f32ad40fe530423862795b26131c3c01f0caadf35de650e72f95df",
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/integration/V2-PROJECTION-STILL-CURRENT.json": "1d23834fde96c0658184ee8f717c2db1baf17a3a2070351105a7a392c8c57e38",
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/integration/V2-ROLLBACK-VALID-OLD-PROOF.json": "f0cbbf79a594552a1f2568010a622b47e6cec41ac00556c2b86ef3823af21d52",
-    "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/report.json": "e7d7d15c52fd2b575087d24ce8fee452bb4823a4b38e2936270b396de904aca5",
+    "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/report.json": "0229e36ce6f929406c9e76056b576d39237e2ea5a036d78efce8ba3e3baa1aed",
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/support/P-02.json": "2c509671e63db069f5f03f6cf41623a72db049d30bd0cc3e704382c7323612da",
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/support/V2-AGG-EXPLICIT-ALLOW.json": "41d6a8c129f00deaec251009b8fe9a162b78385ac2e94ad4ed07bc3ba62c8683",
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/support/V2-AGG-GRANT-DENIED.json": "41d6a8c129f00deaec251009b8fe9a162b78385ac2e94ad4ed07bc3ba62c8683",
@@ -48,10 +48,10 @@
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/support/V2-PROJECTION-REVOKED.json": "2c509671e63db069f5f03f6cf41623a72db049d30bd0cc3e704382c7323612da",
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/support/V2-PROJECTION-STILL-CURRENT.json": "2c509671e63db069f5f03f6cf41623a72db049d30bd0cc3e704382c7323612da",
     "tests/provenance-broker/extraction-harness/runs/gliner2.5-multi-rule-pt-v1/support/V2-ROLLBACK-VALID-OLD-PROOF.json": "65eaae626845ea3ecd338895ee9833b890a11ce59d0d1a57608be433b533b0e5",
-    "scripts/provenance_extraction_harness.py": "8f46af9d37a0140f4f776a7da0be4f8587ae3cf9f294e6fad7c9b5019f411af5",
-    "scripts/validate_provenance_extraction_run.py": "6c46be1a1296065e7b0c93aabed32988d2331185dc206201bb6688e9922f8a59",
+    "scripts/provenance_extraction_harness.py": "4a1d9a87fa467c66a2cb182ec4881620c16aa682c7b22c38c6c1a7f2f4deef4b",
+    "scripts/validate_provenance_extraction_run.py": "a084a45435d55b67aa0ad062616d09276d21381148a28e64f4750fe0f20c3b68",
     "tests/provenance-broker/extraction-harness/config.json": "d87b1fbe3cdca43098dc4e12d862dcf4058d862fe3500ea1fa9900659d515e5d",
     "tests/provenance-broker/extraction-harness/requirements.txt": "a6c16ccc37bc2a687788743fdae486c727699f392e5e6d22acb9b39e261d3603",
-    "tests/provenance-broker/extraction-harness/test_harness.py": "5035602e9b3cbf29a64c8e7044cd51e2ec73d446557430ab69dbbce40164f1f2"
+    "tests/provenance-broker/extraction-harness/test_harness.py": "7c08a24162f95f5897da8920b2eac075503f2bf40396ad58d46114d79ad43819"
   }
 }
