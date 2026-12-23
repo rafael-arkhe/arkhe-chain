@@ -774,11 +774,22 @@ impl RecordingAlertNotifier {
 }
 
 impl arkhe_provenance_mcp::meter_worker::AlertNotifier for RecordingAlertNotifier {
-    fn notify(&self, notification: &arkhe_provenance_mcp::meter_worker::QuotaAlertNotification) {
+    fn notify<'a>(
+        &'a self,
+        notification: &'a arkhe_provenance_mcp::meter_worker::QuotaAlertNotification,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), arkhe_provenance_mcp::meter_worker::AlertDeliveryError>,
+                > + Send
+                + 'a,
+        >,
+    > {
         self.notifications
             .lock()
             .unwrap()
             .push(notification.clone());
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -1993,8 +2004,19 @@ async fn quota_alert_evaluator_batches_multi_tenant_reads_under_app_role() {
 
     struct RecordingNotifier(Mutex<Vec<QuotaAlertNotification>>);
     impl AlertNotifier for RecordingNotifier {
-        fn notify(&self, notification: &QuotaAlertNotification) {
+        fn notify<'a>(
+            &'a self,
+            notification: &'a QuotaAlertNotification,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), arkhe_provenance_mcp::meter_worker::AlertDeliveryError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
             self.0.lock().unwrap().push(notification.clone());
+            Box::pin(async { Ok(()) })
         }
     }
 
