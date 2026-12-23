@@ -16,7 +16,7 @@ import { check, sleep } from 'k6';
  * - AUTH_TOKEN: token Bearer obrigatório em perfis com `fail_on_missing_auth: true` (`load`/`stress`) ou com `REQUIRE_AUTH_ROUTES=1` para rotas `requires_auth: true` (opcional em `smoke`); também serve como fallback em rotas `auth_mode: "session_cookie"`
  * - SESSION_COOKIE: valor do cookie `arkhe_session` para rotas `auth_mode: "session_cookie"` (ex.: `arkhe-intra`); quando ausente, faz fallback para `AUTH_TOKEN`
  * - REQUIRE_AUTH_ROUTES: defina `1` para exigir rotas autenticadas também em `smoke`
- * - <body_env> / <body_env>_JSON (ex.: `CUSTODY_COMMIT_BODY_FILE` / `CUSTODY_COMMIT_BODY_FILE_JSON`): caminho de arquivo JSON (lido na fase `init` via `open()`) ou payload JSON inline contendo fixture assinada para rotas marcadas com `requires_signed_body: true`; obrigatório em `load`/`stress` ou `REQUIRE_AUTH_ROUTES=1`
+ * - <BODY_ENV> / <BODY_ENV>_JSON (ex.: `CUSTODY_COMMIT_BODY_FILE` / `CUSTODY_COMMIT_BODY_FILE_JSON`): caminho de arquivo JSON lido via `open()` na fase `init` ou JSON inline com fixture assinada para rotas `requires_signed_body: true` (obrigatório em `load`/`stress` ou com `REQUIRE_AUTH_ROUTES=1`)
  */
 
 const rawBudgets = open('./slo-budgets.json');
@@ -66,75 +66,78 @@ function interpolateHeaderTemplate(value) {
   return String(value).replace(/\$\{VU\}/g, vu).replace(/\$\{ITER\}/g, iter);
 }
 
-
-function hasAllZeroSignatureHex(node) {
-  if (Array.isArray(node)) {
-    return node.some((item) => hasAllZeroSignatureHex(item));
+function hasAllZeroHexSignature(value) {
+  if (Array.isArray(value)) {
+    return value.some((item) => hasAllZeroHexSignature(item));
   }
-  if (!node || typeof node !== 'object') {
+  if (!value || typeof value !== 'object') {
     return false;
   }
-  for (const [key, val] of Object.entries(node)) {
-    if (typeof val === 'string' && /signature/i.test(key) && /^0+$/.test(val.trim())) {
+  for (const [key, propVal] of Object.entries(value)) {
+    if (/signature/i.test(key) && typeof propVal === 'string' && /^0+$/.test(propVal.trim())) {
       return true;
     }
-    if (val && typeof val === 'object' && hasAllZeroSignatureHex(val)) {
+    if (propVal && typeof propVal === 'object' && hasAllZeroHexSignature(propVal)) {
       return true;
     }
   }
   return false;
 }
 
-function loadSignedBodyForRoute(route) {
-  const routeLabel = route.name || route.path;
-  const bodyEnv = typeof route.body_env === 'string' ? route.body_env.trim() : '';
-  if (!bodyEnv) {
+function routeKeyOf(route, index) {
+  return `${index}:${route.name || route.path || 'route'}`;
+}
+
+function loadSignedRouteBody(route) {
+  const bodyEnvName = String(route.body_env || '').trim();
+  if (!bodyEnvName) {
     throw new Error(
-      `FAIL_CLOSED: rota requires_signed_body "${routeLabel}" de "${TARGET_SERVICE}" não declara body_env em scripts/load/slo-budgets.json.`,
+      `FAIL_CLOSED: rota "${route.name || route.path}" de "${TARGET_SERVICE}" declara requires_signed_body=true sem body_env.`,
     );
   }
-  const inlineEnv = `${bodyEnv}_JSON`;
-  const bodyFilePath = String(__ENV[bodyEnv] || '').trim();
-  const bodyInlineJson = String(__ENV[inlineEnv] || '').trim();
-  if (!bodyFilePath && !bodyInlineJson) {
-    return { provided: false, bodyEnv, inlineEnv, body: null };
+  const inlineEnvName = `${bodyEnvName}_JSON`;
+  const filePath = String(__ENV[bodyEnvName] || '').trim();
+  const inlineJson = String(__ENV[inlineEnvName] || '').trim();
+  if (!filePath && !inlineJson) {
+    return null;
   }
 
-  let rawBody;
-  let sourceLabel;
-  if (bodyFilePath) {
-    sourceLabel = `${bodyEnv} (${bodyFilePath})`;
+  let rawPayload = '';
+  const sourceLabel = filePath ? `${bodyEnvName} ("${filePath}")` : inlineEnvName;
+  if (filePath) {
     try {
-      rawBody = open(bodyFilePath);
+      rawPayload = open(filePath);
     } catch (err) {
       throw new Error(
-        `FAIL_CLOSED: falha ao ler fixture assinada em ${sourceLabel} para "${TARGET_SERVICE}:${routeLabel}": ${err.message || err}`,
+        `FAIL_CLOSED: falha ao abrir fixture assinada em ${sourceLabel} para "${TARGET_SERVICE}:${route.name || route.path}": ${err.message || err}`,
       );
     }
   } else {
-    sourceLabel = inlineEnv;
-    rawBody = bodyInlineJson;
+    rawPayload = inlineJson;
   }
 
-  let parsedBody;
+  let parsed;
   try {
-    parsedBody = JSON.parse(rawBody);
+    parsed = JSON.parse(rawPayload);
   } catch (err) {
     throw new Error(
-      `FAIL_CLOSED: JSON inválido na fixture assinada de ${sourceLabel} para "${TARGET_SERVICE}:${routeLabel}": ${err.message || err}`,
+      `FAIL_CLOSED: JSON inválido na fixture assinada de ${sourceLabel} para "${TARGET_SERVICE}:${route.name || route.path}": ${err.message || err}`,
     );
   }
-  if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(
-      `FAIL_CLOSED: fixture assinada de ${sourceLabel} para "${TARGET_SERVICE}:${routeLabel}" deve ser um objeto JSON válido.`,
+      `FAIL_CLOSED: fixture assinada em ${sourceLabel} para "${TARGET_SERVICE}:${route.name || route.path}" deve ser um objeto JSON.`,
     );
   }
-  if (hasAllZeroSignatureHex(parsedBody)) {
+
+  if (hasAllZeroHexSignature(parsed)) {
     throw new Error(
-      `FAIL_CLOSED: fixture assinada de ${sourceLabel} para "${TARGET_SERVICE}:${routeLabel}" contém signature_hex zerada (assinatura all-zero proibida).`,
+      `FAIL_CLOSED: fixture assinada em ${sourceLabel} para "${TARGET_SERVICE}:${route.name || route.path}" contém signature_hex zerada (all-zero) proibida.`,
     );
   }
-  return { provided: true, bodyEnv, inlineEnv, body: parsedBody };
+
+  return parsed;
 }
 
 const REQUIRE_AUTH_ROUTES =
@@ -157,53 +160,47 @@ if (missingAuthRoutes.length > 0 && REQUIRE_AUTH_ROUTES) {
   );
 }
 
-const signedBodiesByRoute = {};
+const signedRouteBodies = {};
 const missingSignedBodyRoutes = [];
-for (const route of routes) {
+routes.forEach((route, index) => {
   if (route.requires_signed_body === true) {
-    const loaded = loadSignedBodyForRoute(route);
-    if (loaded.provided) {
-      signedBodiesByRoute[route.name || route.path] = loaded.body;
+    const loadedBody = loadSignedRouteBody(route);
+    if (loadedBody === null) {
+      missingSignedBodyRoutes.push(route);
     } else {
-      missingSignedBodyRoutes.push({
-        route,
-        bodyEnv: loaded.bodyEnv,
-        inlineEnv: loaded.inlineEnv,
-      });
+      signedRouteBodies[routeKeyOf(route, index)] = loadedBody;
     }
   }
-}
-
-if (missingSignedBodyRoutes.length > 0) {
-  const missingDetails = missingSignedBodyRoutes
-    .map((item) => `${item.route.name || item.route.path} (${item.bodyEnv} ou ${item.inlineEnv})`)
-    .join(', ');
-  if (REQUIRE_AUTH_ROUTES) {
-    throw new Error(
-      `FAIL_CLOSED: fixture assinada ausente para rotas requires_signed_body obrigatórias de "${TARGET_SERVICE}" ` +
-        `no perfil "${PROFILE}": ${missingDetails}. ` +
-        `Forneça o arquivo JSON na variável de ambiente correspondente ou use PROFILE=smoke sem REQUIRE_AUTH_ROUTES=1.`,
-    );
-  }
-  if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-    console.warn(
-      `[WARN] Perfil "${PROFILE}" sem fixture assinada para "${TARGET_SERVICE}"; pulando apenas rota(s) assinada(s): ${missingDetails}.`,
-    );
-  }
-}
-
-const activeRoutes = routes.filter((route) => {
-  if (route.requires_auth && !resolveRouteCredential(route)) {
-    return false;
-  }
-  if (
-    route.requires_signed_body === true &&
-    !Object.prototype.hasOwnProperty.call(signedBodiesByRoute, route.name || route.path)
-  ) {
-    return false;
-  }
-  return true;
 });
+
+if (missingSignedBodyRoutes.length > 0 && REQUIRE_AUTH_ROUTES) {
+  const missingDetails = missingSignedBodyRoutes
+    .map((route) => `${route.name || route.path} (${route.body_env} ou ${route.body_env}_JSON)`)
+    .join(', ');
+  throw new Error(
+    `FAIL_CLOSED: fixture assinada ausente para rotas obrigatórias de "${TARGET_SERVICE}" ` +
+      `no perfil "${PROFILE}" (${missingDetails}); carga sem assinatura válida bloqueada. ` +
+      `Forneça a fixture assinada ou use PROFILE=smoke sem REQUIRE_AUTH_ROUTES=1.`,
+  );
+}
+
+const activeRoutes = routes
+  .map((route, index) => ({ route, key: routeKeyOf(route, index) }))
+  .filter(({ route, key }) => {
+    if (route.requires_auth && !resolveRouteCredential(route)) {
+      return false;
+    }
+    if (route.requires_signed_body === true && !signedRouteBodies[key]) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(
+          `[http-slo.k6] Perfil "${PROFILE}": pulando rota assinada "${TARGET_SERVICE}:${route.name || route.path}" ` +
+            `porque ${route.body_env} / ${route.body_env}_JSON não foi fornecido; mantendo probes ativos.`,
+        );
+      }
+      return false;
+    }
+    return true;
+  });
 
 if (activeRoutes.length === 0) {
   throw new Error(`Nenhuma rota ativa disponível para "${TARGET_SERVICE}" (verifique AUTH_TOKEN/SESSION_COOKIE)`);
@@ -232,7 +229,7 @@ export const options = {
 };
 
 export default function runSloIteration() {
-  for (const route of activeRoutes) {
+  for (const { route, key } of activeRoutes) {
     const url = `${BASE_URL}${route.path}`;
     const headers = {
       Accept: 'application/json',
@@ -259,13 +256,10 @@ export default function runSloIteration() {
     }
 
     let payload = null;
-    const requestBody =
-      route.requires_signed_body === true
-        ? signedBodiesByRoute[route.name || route.path]
-        : route.body;
-    if (requestBody !== undefined) {
+    const resolvedBody = route.requires_signed_body === true ? signedRouteBodies[key] : route.body;
+    if (resolvedBody !== undefined && resolvedBody !== null) {
       headers['Content-Type'] = 'application/json';
-      payload = JSON.stringify(requestBody);
+      payload = JSON.stringify(resolvedBody);
     }
 
     const res = http.request(route.method, url, payload, {

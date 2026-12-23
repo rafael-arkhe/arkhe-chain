@@ -12,7 +12,17 @@ import {
   extractDompurifyVersionsFromLockfile,
 } from '../scripts/check-sanitizer-version.mjs';
 import { checkRootLayoutSource } from '../scripts/check-root-layout-dynamic.mjs';
-import { auditSecurityHeaders, scanSourceText } from '../scripts/xss-gate.mjs';
+import {
+  auditSecurityHeaders,
+  exportTelemetry7d,
+  run,
+  scanSourceText,
+} from '../scripts/xss-gate.mjs';
+import {
+  DAY_MS,
+  closeCspReportStore,
+  persistSummaryRecord,
+} from '../lib/csp-report.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -576,4 +586,310 @@ test('G0/G2 deterministic calibration: 1 synthetic sink increments sinks_mapped 
   assert.equal(dirtyRes.sinksMapped, 1);
   assert.ok(dirtyRes.violations.length > 0);
   assert.equal(dirtyRes.violations[0].code, 'REJECTED_UNSAFE_SINK');
+});
+
+test('G10/G16: exportTelemetry7d filtra por appScope e não vaza violações de arkhe-enterprise para arkhe-intra', () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-scope-data-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-scope-out-'));
+  const intraOut = path.join(outDir, 'intra-telemetry.json');
+  const enterpriseOut = path.join(outDir, 'enterprise-telemetry.json');
+  const originOut = path.join(outDir, 'origin-telemetry.json');
+  const t0 = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const tDay7 = t0 + 7 * DAY_MS;
+  const intraOrigin = 'https://intra.arkhe.local';
+  const enterpriseOrigin = 'https://enterprise.arkhe.local';
+
+  try {
+    // 1) Ruído legítimo de extensão em arkhe-intra ao longo de 7 dias
+    persistSummaryRecord(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'inline',
+        'source-file': 'chrome-extension://intra-ext/content.js',
+        'document-uri': `${intraOrigin}/assistente`,
+      },
+      intraOrigin,
+      { dataDir, now: t0, appScope: 'arkhe-intra' },
+    );
+
+    // 2) Violação LEGITIMATE_FIRST_PARTY em arkhe-enterprise no mesmo SQLite
+    persistSummaryRecord(
+      {
+        'effective-directive': 'require-trusted-types-for',
+        'blocked-uri': 'trusted-types-sink',
+        'source-file': `${enterpriseOrigin}/_next/static/chunks/app.js`,
+        'document-uri': `${enterpriseOrigin}/onboarding`,
+      },
+      enterpriseOrigin,
+      { dataDir, now: t0 + 2 * DAY_MS, appScope: 'arkhe-enterprise' },
+    );
+    closeCspReportStore(dataDir);
+
+    // Export padrão (default appScope = 'arkhe-intra') NÃO pode vazar violação de arkhe-enterprise
+    const intraExport = exportTelemetry7d({
+      dataDir,
+      outputPath: intraOut,
+      now: tDay7,
+    });
+    assert.equal(intraExport.payload.app_scope, 'arkhe-intra');
+    assert.equal(intraExport.payload.violations_legitimate, 0);
+    assert.equal(intraExport.payload.eligible_for_enforce, true);
+
+    // Export explícito para arkhe-enterprise via CLI (--app-scope) captura a violação isoladamente
+    execFileSync(
+      'node',
+      [
+        XSS_GATE,
+        '--export-telemetry',
+        '--data-dir',
+        dataDir,
+        '--out',
+        enterpriseOut,
+        '--now',
+        String(tDay7),
+        '--app-scope',
+        'arkhe-enterprise',
+      ],
+      { cwd: APP_ROOT, encoding: 'utf8', stdio: 'pipe' },
+    );
+    const enterprisePayload = JSON.parse(fs.readFileSync(enterpriseOut, 'utf8'));
+    assert.equal(enterprisePayload.app_scope, 'arkhe-enterprise');
+    assert.equal(enterprisePayload.violations_legitimate, 1);
+    assert.equal(enterprisePayload.eligible_for_enforce, false);
+
+    // Export via CLI com --origin filtra pela origem especificada
+    execFileSync(
+      'node',
+      [
+        XSS_GATE,
+        '--export-telemetry',
+        '--data-dir',
+        dataDir,
+        '--out',
+        originOut,
+        '--now',
+        String(tDay7),
+        '--app-scope',
+        'arkhe-intra',
+        '--origin',
+        intraOrigin,
+      ],
+      { cwd: APP_ROOT, encoding: 'utf8', stdio: 'pipe' },
+    );
+    const originPayload = JSON.parse(fs.readFileSync(originOut, 'utf8'));
+    assert.equal(originPayload.app_scope, 'arkhe-intra');
+    assert.equal(originPayload.origin_filter, intraOrigin);
+    assert.equal(originPayload.violations_legitimate, 0);
+    assert.equal(originPayload.eligible_for_enforce, true);
+  } finally {
+    closeCspReportStore(dataDir);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("G4/G14: auditSecurityHeaders rejeita base-uri ausente ou base-uri 'self', e run() falha fechado sem Cache-Control: no-store ou Vary: Cookie, Authorization", () => {
+  const makeConfig = (baseUriDirective) => `
+    export default {
+      async headers() {
+        return [{
+          source: '/:path*',
+          headers: [
+            { key: 'X-Content-Type-Options', value: 'nosniff' },
+            {
+              key: 'Content-Security-Policy',
+              value: "default-src 'self'; script-src-attr 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; ${baseUriDirective} require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler app-html",
+            },
+          ],
+        }];
+      },
+    };
+  `;
+
+  // 1) base-uri ausente -> fail-closed
+  const missingBaseUri = auditSecurityHeaders(makeConfig(''));
+  assert.equal(missingBaseUri.hasBaseUri, false);
+  assert.ok(
+    missingBaseUri.violations.some(v => v.gate === 'G4' && v.code === 'REJECTED_BASE_URI'),
+    'auditSecurityHeaders must emit G4 REJECTED_BASE_URI when base-uri is missing',
+  );
+
+  // 2) base-uri 'self' -> fail-closed (apenas base-uri 'none' é aceito)
+  const selfBaseUri = auditSecurityHeaders(makeConfig("base-uri 'self';"));
+  assert.equal(selfBaseUri.hasBaseUri, false);
+  assert.ok(
+    selfBaseUri.violations.some(v => v.gate === 'G4' && v.code === 'REJECTED_BASE_URI'),
+    "auditSecurityHeaders must reject base-uri 'self' with G4 REJECTED_BASE_URI",
+  );
+
+  // 3) base-uri 'none' -> aceito sem violação
+  const noneBaseUri = auditSecurityHeaders(makeConfig("base-uri 'none';"));
+  assert.equal(noneBaseUri.hasBaseUri, true);
+  assert.equal(noneBaseUri.violations.length, 0);
+
+  // 4) run() falha fechado sem Cache-Control: no-store ou sem Vary: Cookie, Authorization
+  const tmpApp = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-g14-'));
+  const tmpEvidence = path.join(tmpApp, 'tt-evidence.json');
+  const prevEvidence = process.env.ARKHE_TT_EVIDENCE_PATH;
+  const prevTelemetry = process.env.ARKHE_TT_TELEMETRY_PATH;
+  try {
+    fs.mkdirSync(path.join(tmpApp, 'app'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpApp, 'package.json'),
+      JSON.stringify({ name: 'fixture-g14', dependencies: { next: '15.5.28', react: '19.3.0' } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpApp, 'app', 'layout.tsx'),
+      `import { headers } from 'next/headers';\nexport default async function RootLayout({ children }: { children: React.ReactNode }) { await headers(); return <html><body>{children}</body></html>; }\n`,
+      'utf8',
+    );
+    fs.writeFileSync(path.join(tmpApp, 'next.config.mjs'), makeConfig("base-uri 'none';"), 'utf8');
+    fs.writeFileSync(
+      tmpEvidence,
+      JSON.stringify({
+        schema: 'arkhe-intra/trusted-types-e2e/v1',
+        timestamp: new Date().toISOString(),
+        hydration_violations: 0,
+        isolated_worlds: {
+          iframe_about_blank_probed: true,
+          inner_html_blocked: true,
+          script_text_blocked: true,
+          worker_plain_string_blocked: true,
+          without_tt: 0,
+        },
+      }),
+      'utf8',
+    );
+    process.env.ARKHE_TT_EVIDENCE_PATH = tmpEvidence;
+    process.env.ARKHE_TT_TELEMETRY_PATH = path.join(tmpApp, 'no-telemetry.json');
+
+    // Sem Cache-Control: no-store
+    fs.writeFileSync(
+      path.join(tmpApp, 'middleware.ts'),
+      `export function middleware(res) { res.headers.set('Vary', 'Cookie, Authorization'); }\n`,
+      'utf8',
+    );
+    const noCacheRes = run({ appRoot: tmpApp, exitOnFail: false });
+    assert.ok(
+      noCacheRes.violations.some(v => v.gate === 'G14' && v.code === 'REJECTED_MISSING_CACHE_CONTROL_NO_STORE'),
+      'run() must fail closed when Cache-Control: no-store is absent',
+    );
+    assert.equal(noCacheRes.verdict, 'FAIL_HEADERS');
+
+    // Sem Vary: Cookie, Authorization
+    fs.writeFileSync(
+      path.join(tmpApp, 'middleware.ts'),
+      `export function middleware(res) { res.headers.set('Cache-Control', 'no-store'); }\n`,
+      'utf8',
+    );
+    const noVaryRes = run({ appRoot: tmpApp, exitOnFail: false });
+    assert.ok(
+      noVaryRes.violations.some(v => v.gate === 'G14' && v.code === 'REJECTED_MISSING_VARY_COOKIE_AUTH'),
+      'run() must fail closed when Vary: Cookie, Authorization is absent',
+    );
+    assert.equal(noVaryRes.verdict, 'FAIL_HEADERS');
+  } finally {
+    if (prevEvidence === undefined) delete process.env.ARKHE_TT_EVIDENCE_PATH;
+    else process.env.ARKHE_TT_EVIDENCE_PATH = prevEvidence;
+    if (prevTelemetry === undefined) delete process.env.ARKHE_TT_TELEMETRY_PATH;
+    else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
+    fs.rmSync(tmpApp, { recursive: true, force: true });
+  }
+});
+
+test('G0/G2: xss-gate varre public/offline/*.mjs e falha ao detectar sink bruto ou serviceWorker.register sem política nomeada', () => {
+  const tmpApp = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-offline-'));
+  const tmpEvidence = path.join(tmpApp, 'tt-evidence.json');
+  const prevEvidence = process.env.ARKHE_TT_EVIDENCE_PATH;
+  const prevTelemetry = process.env.ARKHE_TT_TELEMETRY_PATH;
+
+  try {
+    fs.mkdirSync(path.join(tmpApp, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(tmpApp, 'public', 'offline'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpApp, 'package.json'),
+      JSON.stringify({ name: 'fixture-offline', dependencies: { next: '15.5.28', react: '19.3.0' } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpApp, 'app', 'layout.tsx'),
+      `import { headers } from 'next/headers';\nexport default async function RootLayout({ children }: { children: React.ReactNode }) { await headers(); return <html><body>{children}</body></html>; }\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpApp, 'next.config.mjs'),
+      `export default { async headers() { return [{ source: '/:path*', headers: [{ key: 'X-Content-Type-Options', value: 'nosniff' }, { key: 'Content-Security-Policy', value: "default-src 'self'; script-src-attr 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler app-html" }] }]; } };\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpApp, 'middleware.ts'),
+      `export function middleware(res) { res.headers.set('Cache-Control', 'no-store'); res.headers.set('Vary', 'Cookie, Authorization'); }\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      tmpEvidence,
+      JSON.stringify({
+        schema: 'arkhe-intra/trusted-types-e2e/v1',
+        timestamp: new Date().toISOString(),
+        hydration_violations: 0,
+        isolated_worlds: {
+          iframe_about_blank_probed: true,
+          inner_html_blocked: true,
+          script_text_blocked: true,
+          worker_plain_string_blocked: true,
+          without_tt: 0,
+        },
+      }),
+      'utf8',
+    );
+    process.env.ARKHE_TT_EVIDENCE_PATH = tmpEvidence;
+    process.env.ARKHE_TT_TELEMETRY_PATH = path.join(tmpApp, 'no-telemetry.json');
+
+    // 1) Sink bruto em public/offline/app.mjs -> detectado e falha fechado (FAIL_SINK)
+    fs.writeFileSync(
+      path.join(tmpApp, 'public', 'offline', 'app.mjs'),
+      `export function render(el, html) { el.innerHTML = html; }\n`,
+      'utf8',
+    );
+    const sinkRes = run({ appRoot: tmpApp, exitOnFail: false });
+    assert.ok(
+      sinkRes.violations.some(
+        v => v.gate === 'G2' && v.code === 'REJECTED_UNSAFE_SINK' && v.file === 'public/offline/app.mjs',
+      ),
+      'run() must scan public/offline/*.mjs and reject raw DOM sinks',
+    );
+    assert.equal(sinkRes.verdict, 'FAIL_SINK');
+
+    // 2) serviceWorker.register sem política nomeada em public/offline/app.mjs -> detectado e falha fechado
+    fs.writeFileSync(
+      path.join(tmpApp, 'public', 'offline', 'app.mjs'),
+      `export async function registerSw() { return navigator.serviceWorker.register('/offline/sw.js', { scope: '/offline/' }); }\n`,
+      'utf8',
+    );
+    const swRes = run({ appRoot: tmpApp, exitOnFail: false });
+    assert.ok(
+      swRes.violations.some(
+        v => v.gate === 'G2' && v.code === 'REJECTED_UNSAFE_SW_REGISTER' && v.file === 'public/offline/app.mjs',
+      ),
+      'run() must reject serviceWorker.register without a named Trusted Types policy in public/offline/*.mjs',
+    );
+    assert.equal(swRes.verdict, 'FAIL_SINK');
+
+    // 3) serviceWorker.register com política nomeada (createScriptURL) -> PASS
+    fs.writeFileSync(
+      path.join(tmpApp, 'public', 'offline', 'app.mjs'),
+      `const policy = window.trustedTypes.createPolicy('app-html', { createScriptURL: (u) => u });\nexport async function registerSw() { return navigator.serviceWorker.register(policy.createScriptURL('/offline/sw.js')); }\n`,
+      'utf8',
+    );
+    const safeRes = run({ appRoot: tmpApp, exitOnFail: false });
+    assert.equal(safeRes.violations.length, 0);
+    assert.equal(safeRes.verdict, 'PASS');
+  } finally {
+    if (prevEvidence === undefined) delete process.env.ARKHE_TT_EVIDENCE_PATH;
+    else process.env.ARKHE_TT_EVIDENCE_PATH = prevEvidence;
+    if (prevTelemetry === undefined) delete process.env.ARKHE_TT_TELEMETRY_PATH;
+    else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
+    fs.rmSync(tmpApp, { recursive: true, force: true });
+  }
 });
