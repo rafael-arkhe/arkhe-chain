@@ -12,21 +12,40 @@ Valida o acoplamento ponta a ponta entre:
 from __future__ import annotations
 
 import json
+from enum import Enum
 from typing import Any
 
 import pytest
+from arkhe_runtime.aaca_gates import (
+    AacaEpistemicState as GateAacaEpistemicState,
+)
+from arkhe_runtime.aaca_gates import (
+    AacaGateId,
+    AacaGateVerdict,
+    CalibrationEvidence,
+    ContainmentReceipt,
+    EpistemicStateDerivation,
+    GateEvidenceBundle,
+    derive_epistemic_state,
+    sign_formal_proof_artifact,
+    sign_gate_evidence,
+)
 from arkhe_runtime.aaca_operational_seams import (
+    GATE_TO_OPERATIONAL_EPISTEMIC_STATE,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
     REASON_REJECTED_NO_ADMISSION,
     REASON_REJECTED_UNRECONCILED_FAILURE,
     AacaCompetenceReceiptRef,
     AacaEpistemicState,
     AacaOperationalSeamError,
+    DefaultEpistemicStateBridge,
     DefaultSeamS5ActionGateBinder,
     DefaultSeamS6EffectLedgerReconciler,
+    EpistemicStateBridgeProtocol,
     SeamS5ActionGateBinder,
     SeamS6EffectLedgerReconciler,
     SeamS6ReconciliationStatus,
+    bridge_gate_epistemic_state,
 )
 from arkhe_runtime.action_gate_client import (
     REASON_APPROVED_HEX,
@@ -576,3 +595,343 @@ def test_aaca_protocol_and_validation_invariants() -> None:
             algorithm_card_digest=_hex64("1"),
             gate_verdicts_digest=None,
         )
+
+
+def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
+    """Guardrail 1: testa a ponte fail-closed S4 -> S5 de `aaca_gates.AacaEpistemicState`."""
+    bridge = DefaultEpistemicStateBridge()
+    assert isinstance(bridge, EpistemicStateBridgeProtocol)
+
+    # 1. Cobertura exaustiva do mapeamento canônico de todos os 5 estados de `aaca_gates`.
+    assert set(GATE_TO_OPERATIONAL_EPISTEMIC_STATE.keys()) == set(GateAacaEpistemicState)
+    assert bridge.translate(GateAacaEpistemicState.HYPOTHESIS) is AacaEpistemicState.UNVERIFIED
+    assert (
+        bridge.translate(GateAacaEpistemicState.EMPIRICALLY_TESTED)
+        is AacaEpistemicState.EMPIRICALLY_TESTED
+    )
+    assert (
+        bridge.translate(GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT)
+        is AacaEpistemicState.EMPIRICALLY_CALIBRATED
+    )
+    assert (
+        bridge.translate(GateAacaEpistemicState.FORMALLY_VERIFIED)
+        is AacaEpistemicState.FORMALLY_VERIFIED
+    )
+    assert (
+        bridge.translate(GateAacaEpistemicState.PRODUCTION_CONTAINED)
+        is AacaEpistemicState.FORMALLY_VERIFIED
+    )
+
+    # Normalização explícita por string e idempotência para o enum operacional.
+    assert (
+        bridge_gate_epistemic_state("  calibrated_under_shift  ")
+        is AacaEpistemicState.EMPIRICALLY_CALIBRATED
+    )
+    assert (
+        bridge_gate_epistemic_state("PRODUCTION_CONTAINED") is AacaEpistemicState.FORMALLY_VERIFIED
+    )
+    assert (
+        bridge_gate_epistemic_state(AacaEpistemicState.BOUNDED_VERIFIED)
+        is AacaEpistemicState.BOUNDED_VERIFIED
+    )
+
+    # Sem a ponte adaptadora, `AacaEpistemicState.parse` continua rejeitando estados de `aaca_gates`.
+    with pytest.raises(AacaOperationalSeamError) as exc_direct:
+        AacaEpistemicState.parse(GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT)
+    assert exc_direct.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    # 2. Fail-closed para valores desconhecidos, tipos inválidos e enums incompatíveis.
+    class _UnrelatedEpistemicEnum(str, Enum):
+        CALIBRATED_UNDER_SHIFT = "CALIBRATED_UNDER_SHIFT"
+        UNKNOWN_STATE = "UNKNOWN_STATE"
+
+    for invalid_state in (
+        "UNKNOWN_STATE",
+        "",
+        "   ",
+        None,
+        42,
+        _UnrelatedEpistemicEnum.CALIBRATED_UNDER_SHIFT,
+        _UnrelatedEpistemicEnum.UNKNOWN_STATE,
+    ):
+        with pytest.raises(AacaOperationalSeamError) as exc_invalid:
+            bridge.translate(invalid_state)  # type: ignore[arg-type]
+        assert exc_invalid.value.reason == REASON_REJECTED_NO_ADMISSION
+        assert exc_invalid.value.invariant == "AACA-I9"
+
+    with pytest.raises(AacaOperationalSeamError):
+        bridge_gate_epistemic_state(
+            GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT,
+            bridge=object(),  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(AacaOperationalSeamError):
+        bridge.translate_derivation("not-a-derivation")  # type: ignore[arg-type]
+
+    # Derivação inconsistente marcada como transitivamente invalidada mas com estado elevado falha fechado.
+    tampered_derivation = EpistemicStateDerivation(
+        epistemic_state=GateAacaEpistemicState.FORMALLY_VERIFIED,
+        tau_label="DERIVADO",
+        gate_matrix={},
+        formal_proof_verified=False,
+        calibration_verified=False,
+        containment_verified=False,
+        transitively_invalidated=True,
+        ignored_self_declared_state=None,
+        reasons=(),
+        derivation_digest=_hex64("e"),
+    )
+    with pytest.raises(AacaOperationalSeamError) as exc_tampered:
+        bridge.translate_derivation(tampered_derivation)
+    assert exc_tampered.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_tampered.value.invariant == "AACA-I9"
+
+    # 3. Fluxo E2E Seam S4 (`derive_epistemic_state`) -> Ponte -> Seam S5 (`ActionGate`).
+    fixture_l2 = _make_governance_fixture(containment_level="L2", aaca_algorithm_id="A3")
+    manifest = fixture_l2["manifest"]
+    dep_graph = manifest.dependency_graph()
+    dep_root = dep_graph.root_digest()
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    proof_priv, proof_pub = generate_evaluator_keypair()
+    s4_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub, proof_pub])
+
+    # Caso A: S4 deriva `CALIBRATED_UNDER_SHIFT` -> traduz para `EMPIRICALLY_CALIBRATED` ->
+    # admitido em L2 e rejeitado em L3/L4 no Seam S5.
+    ag2_evidence = sign_gate_evidence(
+        evidence_id="ev-s4-s5-ag2",
+        algorithm_id="A3",
+        gate_id=AacaGateId.A_G2,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("3"),
+        metrics={"ece": 0.02, "conformal_coverage": 0.94},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-aaca",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+    )
+    cal_evidence = CalibrationEvidence(
+        ece=0.02,
+        max_ece=0.05,
+        conformal_coverage=0.94,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("4"),
+    )
+    s4_calibrated = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G2: ag2_evidence},
+            calibration=cal_evidence,
+        ),
+        key_registry=s4_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G2,),
+    )
+    assert s4_calibrated.epistemic_state is GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT
+
+    receipt_calibrated = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_calibrated,
+        algorithm_card_digest=_hex64("5"),
+        required_containment_level="L2",
+        algorithm_id="A3",
+        gate_id="A-G2",
+        bridge=bridge,
+    )
+    assert receipt_calibrated.derived_epistemic_state is AacaEpistemicState.EMPIRICALLY_CALIBRATED
+    assert receipt_calibrated.gate_verdicts_digest == s4_calibrated.derivation_digest
+
+    req_l2_ok = _make_request(
+        fixture_l2,
+        op_char="a",
+        prepare_id="prep-s4-s5-l2",
+        idempotency_key="idem-s4-s5-l2",
+        aaca_receipt=receipt_calibrated,
+        containment_level="L2",
+        aaca_algorithm_id="A3",
+    )
+    decision_l2 = fixture_l2["controller"].prepare_action(req_l2_ok, now=NOW)
+    assert decision_l2.approved is True
+    assert decision_l2.aaca_binding_verdict is not None
+    assert decision_l2.aaca_binding_verdict.admitted is True
+    assert (
+        decision_l2.aaca_binding_verdict.derived_epistemic_state
+        is AacaEpistemicState.EMPIRICALLY_CALIBRATED
+    )
+
+    req_l3_rejected = _make_request(
+        fixture_l2,
+        op_char="b",
+        prepare_id="prep-s4-s5-l3-fail",
+        idempotency_key="idem-s4-s5-l3-fail",
+        aaca_receipt=receipt_calibrated,
+        containment_level="L3",
+        aaca_algorithm_id="A3",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_l3:
+        fixture_l2["controller"].prepare_action(req_l3_rejected, now=NOW)
+    assert exc_l3.value.reason == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
+    assert exc_l3.value.invariant == "AACA-S5"
+
+    # Caso B: S4 deriva `PRODUCTION_CONTAINED` -> traduz para `FORMALLY_VERIFIED` ->
+    # admitido em L4/L5 no `OperationalGovernanceController` e no `EvmActionGateAdapter`.
+    fixture_l4 = _make_governance_fixture(containment_level="L4", aaca_algorithm_id="A23")
+    ag8_evidence = sign_gate_evidence(
+        evidence_id="ev-s4-s5-ag8",
+        algorithm_id="A23",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("6"),
+        metrics={"ece": 0.01, "conformal_coverage": 0.96},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-aaca",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+        provenance="hardware_attested",
+    )
+    formal_proof = sign_formal_proof_artifact(
+        proof_id="proof-a23-safety",
+        property_id="AACA-A23-POLICY-BOUND",
+        assumptions=("bounded_state_space", "lipschitz_reward"),
+        artifact_hash=_hex64("7"),
+        verifier_tool="lean4-torchlean",
+        dependency_root_digest=dep_root,
+        contains_sorry=False,
+        verified_at=NOW - 5,
+        verifier_private_key_hex=proof_priv,
+        expires_at=NOW + 600,
+    )
+    containment_receipt = ContainmentReceipt(
+        receipt_id="rcpt-prod-l5-001",
+        gate_decision_digest=_hex64("8"),
+        finality_receipt_hash=_hex64("9"),
+        dependency_root_digest=dep_root,
+        containment_level="L5",
+        hardware_attested=True,
+        reconciled=True,
+    )
+    s4_production = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A23",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G8: ag8_evidence},
+            calibration=cal_evidence,
+            formal_proof=formal_proof,
+            containment_receipt=containment_receipt,
+        ),
+        key_registry=s4_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    assert s4_production.epistemic_state is GateAacaEpistemicState.PRODUCTION_CONTAINED
+
+    receipt_production = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_production,
+        algorithm_card_digest=_hex64("a"),
+        required_containment_level="L5",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=containment_receipt.finality_receipt_hash,
+        bridge=bridge,
+    )
+    assert receipt_production.derived_epistemic_state is AacaEpistemicState.FORMALLY_VERIFIED
+
+    req_l5_ok = _make_request(
+        fixture_l4,
+        op_char="c",
+        prepare_id="prep-s4-s5-l5",
+        idempotency_key="idem-s4-s5-l5",
+        aaca_receipt=receipt_production,
+        containment_level="L5",
+        aaca_algorithm_id="A23",
+    )
+    decision_l5 = fixture_l4["controller"].prepare_action(req_l5_ok, now=NOW)
+    assert decision_l5.approved is True
+    assert decision_l5.aaca_binding_verdict is not None
+    assert decision_l5.aaca_binding_verdict.effective_containment_level == "L5"
+    assert (
+        decision_l5.aaca_binding_verdict.derived_epistemic_state
+        is AacaEpistemicState.FORMALLY_VERIFIED
+    )
+
+    sim = LocalActionGateSimulator()
+    adapter = EvmActionGateAdapter(
+        ActionGateClient(
+            model_id=sim.model_id,
+            executor=sim.execute,
+            require_aaca_receipt=True,
+            default_containment_level="L4",
+        )
+    )
+    evm_approved = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:ready",
+        action="apply_aaca_a23_policy",
+        telemetry={"cpu_usage": 0.25, "network_latency": 8.0},
+        step_index=0,
+        aaca_competence_receipt=receipt_production,
+        containment_level="L5",
+    )
+    assert evm_approved.approved is True
+    assert evm_approved.reason_code == REASON_APPROVED_HEX
+    assert evm_approved.metadata["aaca_epistemic_state"] == "FORMALLY_VERIFIED"
+    assert evm_approved.metadata["aaca_containment_level"] == "L5"
+
+    # Caso C: Invalidação transitiva em S4 (`HYPOTHESIS`) -> traduz para `UNVERIFIED` ->
+    # bloqueado fail-closed até mesmo em L0.
+    stale_evidence = sign_gate_evidence(
+        evidence_id="ev-s4-s5-stale",
+        algorithm_id="A3",
+        gate_id=AacaGateId.A_G2,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=_hex64("f"),
+        artifact_digest=_hex64("3"),
+        metrics={"ece": 0.02},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-aaca",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+    )
+    s4_invalidated = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G2: stale_evidence},
+            calibration=cal_evidence,
+        ),
+        key_registry=s4_registry,
+        now=NOW,
+    )
+    assert s4_invalidated.transitively_invalidated is True
+    assert s4_invalidated.epistemic_state is GateAacaEpistemicState.HYPOTHESIS
+
+    receipt_unverified = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_invalidated,
+        algorithm_card_digest=_hex64("5"),
+        required_containment_level="L0",
+        algorithm_id="A3",
+        gate_id="A-G2",
+        bridge=bridge,
+    )
+    assert receipt_unverified.derived_epistemic_state is AacaEpistemicState.UNVERIFIED
+
+    fixture_l0 = _make_governance_fixture(containment_level="L0", aaca_algorithm_id="A3")
+    req_l0_rejected = _make_request(
+        fixture_l0,
+        op_char="d",
+        prepare_id="prep-s4-s5-l0-fail",
+        idempotency_key="idem-s4-s5-l0-fail",
+        aaca_receipt=receipt_unverified,
+        containment_level="L0",
+        aaca_algorithm_id="A3",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_l0:
+        fixture_l0["controller"].prepare_action(req_l0_rejected, now=NOW)
+    assert exc_l0.value.reason == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
+    assert exc_l0.value.invariant == "AACA-S5"

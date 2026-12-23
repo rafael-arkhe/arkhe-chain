@@ -24,6 +24,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_gates import (
@@ -122,6 +123,24 @@ _EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
 _EPISTEMIC_STATE_BY_NAME: Mapping[str, AacaEpistemicState] = {
     state.value: state for state in AacaEpistemicState
 }
+
+GATE_TO_OPERATIONAL_EPISTEMIC_STATE: Mapping[GateAacaEpistemicState, AacaEpistemicState] = (
+    MappingProxyType(
+        {
+            GateAacaEpistemicState.HYPOTHESIS: AacaEpistemicState.UNVERIFIED,
+            GateAacaEpistemicState.EMPIRICALLY_TESTED: AacaEpistemicState.EMPIRICALLY_TESTED,
+            GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT: (
+                AacaEpistemicState.EMPIRICALLY_CALIBRATED
+            ),
+            GateAacaEpistemicState.FORMALLY_VERIFIED: AacaEpistemicState.FORMALLY_VERIFIED,
+            GateAacaEpistemicState.PRODUCTION_CONTAINED: AacaEpistemicState.FORMALLY_VERIFIED,
+        }
+    )
+)
+
+_GATE_EPISTEMIC_STATE_BY_NAME: Mapping[str, GateAacaEpistemicState] = MappingProxyType(
+    {state.value: state for state in GateAacaEpistemicState}
+)
 
 MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL: Mapping[ContainmentLevel, AacaEpistemicState] = {
     "L0": AacaEpistemicState.EMPIRICALLY_TESTED,
@@ -330,6 +349,37 @@ class AacaCompetenceReceiptRef:
         effective_level = max_containment_level(self.required_containment_level, requested_level)
         return epistemic_state_satisfies_containment(self.derived_epistemic_state, effective_level)
 
+    @classmethod
+    def from_s4_derivation(
+        cls,
+        derivation: EpistemicStateDerivation,
+        *,
+        algorithm_card_digest: str,
+        required_containment_level: ContainmentLevel,
+        gate_verdicts_digest: str | None = None,
+        algorithm_id: str | None = None,
+        gate_id: str | None = None,
+        signed_finality_receipt_digest: str | None = None,
+        bridge: EpistemicStateBridgeProtocol | None = None,
+    ) -> AacaCompetenceReceiptRef:
+        """Constrói `AacaCompetenceReceiptRef` a partir de `EpistemicStateDerivation` (Seam S4 -> S5)."""
+        active_bridge = _resolve_epistemic_state_bridge(bridge)
+        translated_state = active_bridge.translate_derivation(derivation)
+        verdicts_digest = (
+            gate_verdicts_digest
+            if gate_verdicts_digest is not None
+            else derivation.derivation_digest
+        )
+        return cls(
+            algorithm_card_digest=algorithm_card_digest,
+            gate_verdicts_digest=verdicts_digest,
+            derived_epistemic_state=translated_state,
+            required_containment_level=required_containment_level,
+            algorithm_id=algorithm_id,
+            gate_id=gate_id,
+            signed_finality_receipt_digest=signed_finality_receipt_digest,
+        )
+
 
 @dataclass(frozen=True)
 class SeamS5BindingVerdict:
@@ -426,6 +476,104 @@ class SeamS6EffectLedgerReconciler(Protocol):
     ) -> SeamS6ReconciliationRecord:
         """Detecta divergência de digests ou invalidação do cartão algorítmico pós-efeito."""
         ...
+
+
+class DefaultEpistemicStateBridge:
+    """Implementação canônica fail-closed do protocolo `EpistemicStateBridgeProtocol`.
+
+    Mapeia explicitamente todos os estados de `aaca_gates.AacaEpistemicState` para
+    `aaca_operational_seams.AacaEpistemicState` sem promover níveis epistêmicos e
+    rejeitando qualquer valor não mapeado ou de enum incompatível.
+    """
+
+    def translate(
+        self,
+        source_state: GateAacaEpistemicState | AacaEpistemicState | str,
+    ) -> AacaEpistemicState:
+        """Traduz `source_state` para `aaca_operational_seams.AacaEpistemicState` em modo fail-closed."""
+        if isinstance(source_state, GateAacaEpistemicState):
+            mapped = GATE_TO_OPERATIONAL_EPISTEMIC_STATE.get(source_state)
+            if mapped is not None:
+                return mapped
+            raise AacaOperationalSeamError(
+                f"Estado epistêmico de gate AACA não mapeado: {source_state!r}.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-I9",
+            )
+        if isinstance(source_state, AacaEpistemicState):
+            return source_state
+        if isinstance(source_state, Enum):
+            raise AacaOperationalSeamError(
+                "Enum epistêmico incompatível com a ponte S4 -> S5: "
+                f"{type(source_state).__name__}.{source_state.name}.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-I9",
+            )
+        if isinstance(source_state, str):
+            normalized = source_state.strip().upper()
+            if normalized in _GATE_EPISTEMIC_STATE_BY_NAME:
+                return GATE_TO_OPERATIONAL_EPISTEMIC_STATE[
+                    _GATE_EPISTEMIC_STATE_BY_NAME[normalized]
+                ]
+            if normalized in _EPISTEMIC_STATE_BY_NAME:
+                return _EPISTEMIC_STATE_BY_NAME[normalized]
+        raise AacaOperationalSeamError(
+            f"Estado epistêmico AACA inválido ou não mapeado na ponte S4 -> S5: {source_state!r}.",
+            reason=REASON_REJECTED_NO_ADMISSION,
+            invariant="AACA-I9",
+        )
+
+    def translate_derivation(
+        self,
+        derivation: EpistemicStateDerivation,
+    ) -> AacaEpistemicState:
+        """Traduz `EpistemicStateDerivation` (Seam S4) para `AacaEpistemicState` operacional."""
+        if not isinstance(derivation, EpistemicStateDerivation):
+            raise AacaOperationalSeamError(
+                "derivation deve ser instância válida de EpistemicStateDerivation (Seam S4).",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-I9",
+            )
+        if not isinstance(derivation.epistemic_state, GateAacaEpistemicState):
+            raise AacaOperationalSeamError(
+                "derivation.epistemic_state deve ser instância de aaca_gates.AacaEpistemicState.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-I9",
+            )
+        if (
+            derivation.transitively_invalidated
+            and derivation.epistemic_state is not GateAacaEpistemicState.HYPOTHESIS
+        ):
+            raise AacaOperationalSeamError(
+                "Derivação S4 marcada como transitively_invalidated não pode manter estado "
+                f"elevado ({derivation.epistemic_state.value}).",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-I9",
+            )
+        return self.translate(derivation.epistemic_state)
+
+
+def _resolve_epistemic_state_bridge(
+    bridge: EpistemicStateBridgeProtocol | None,
+) -> EpistemicStateBridgeProtocol:
+    if bridge is None:
+        return DefaultEpistemicStateBridge()
+    if not isinstance(bridge, EpistemicStateBridgeProtocol):
+        raise AacaOperationalSeamError(
+            "bridge deve implementar o protocolo EpistemicStateBridgeProtocol.",
+            reason=REASON_REJECTED_NO_ADMISSION,
+            invariant="AACA-I9",
+        )
+    return bridge
+
+
+def bridge_gate_epistemic_state(
+    source_state: GateAacaEpistemicState | AacaEpistemicState | str,
+    *,
+    bridge: EpistemicStateBridgeProtocol | None = None,
+) -> AacaEpistemicState:
+    """Traduz `aaca_gates.AacaEpistemicState` para `aaca_operational_seams.AacaEpistemicState`."""
+    return _resolve_epistemic_state_bridge(bridge).translate(source_state)
 
 
 class DefaultSeamS5ActionGateBinder:
