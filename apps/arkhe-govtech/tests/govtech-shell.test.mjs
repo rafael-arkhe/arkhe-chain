@@ -961,6 +961,56 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
     /<input[^>]*value=\{checkpoint\}[^>]*disabled=\{busy\}[^>]*onChange=/,
     'Aba verify deve aplicar disabled={busy} no <input value={checkpoint}>',
   );
+
+  // 4. GovPilotScreen modal em components/govtech-operations.tsx: 5 controles internos e rótulo de loading
+  const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const pilotStart = opsSrc.indexOf('export function GovPilotScreen');
+  const inspectStart = opsSrc.indexOf('export function GovInspect');
+  assert.ok(
+    pilotStart !== -1 && inspectStart > pilotStart,
+    'GovPilotScreen deve existir antes de GovInspect em components/govtech-operations.tsx',
+  );
+  const pilotScreenSrc = opsSrc.slice(pilotStart, inspectStart);
+
+  assert.match(
+    pilotScreenSrc,
+    /<input[^<]*value=\{draft\.owner\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no input draft.owner',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<input[^<]*type="date"[^<]*value=\{draft\.targetDate\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no input draft.targetDate',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<select[^<]*value=\{c\.state\}[^<]*disabled=\{busy\}[^<]*>/,
+    'GovPilotScreen deve aplicar disabled={busy} no select c.state',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<textarea[^<]*value=\{c\.evidence\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no textarea c.evidence',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<textarea[^<]*value=\{draft\.notes\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no textarea draft.notes',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<button[^>]*className="gov-primary"[^>]*disabled=\{busy\}[^>]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
+    'GovPilotScreen deve exibir rótulo de carregamento "Salvando…" no botão Salvar enquanto busy',
+  );
+
+  // 5. Handler save do GovPilotScreen em components/govtech-app.tsx deve limpar banners obsoletos de error/success
+  const pilotTabMatch = appSrc.match(/tab === 'pilot' && <GovPilotScreen[\s\S]*?\/>\}/);
+  assert.ok(pilotTabMatch, "Aba 'pilot' com GovPilotScreen deve existir em components/govtech-app.tsx");
+  assert.match(
+    pilotTabMatch[0],
+    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);/,
+    'GovPilotScreen save deve limpar error e success antes de chamar api("govtech/pilot", plan)',
+  );
 });
 
 test('triggerGovBlobDownload revokes object URL asynchronously after revokeDelayMs (not synchronously)', (t) => {

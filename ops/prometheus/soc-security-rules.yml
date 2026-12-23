@@ -144,6 +144,7 @@ groups:
           soc: "true"
           siem: arkhe-jules
           category: l10-quarantine
+          mitre_atlas_tactic: impact
           pager: oncall-soc
         annotations:
           summary: "Quarentena L10 ativa no arkhe-jules-daemon ({{ $labels.instance }})"
@@ -236,6 +237,7 @@ groups:
           category: ai-cost-harvesting
           pager: oncall-soc
           mitre_atlas: AML.T0029
+          mitre_atlas_tactic: impact
         annotations:
           summary: "Pico de consumo de tokens (Cost Harvesting) no tenant {{ $labels.tenant_id }}"
           description: "O contador arkhe_gateway_tenant_tokens_total registrou >=100000 tokens em 5 minutos para o tenant {{ $labels.tenant_id }}. Validar orçamento dual-epoch, transições L1/L2 e âncora FS -> H5 + V1."
@@ -255,6 +257,7 @@ groups:
           category: ai-dos-saturation
           pager: oncall-soc
           mitre_atlas: AML.T0029
+          mitre_atlas_tactic: impact
         annotations:
           summary: "Saturação / Denial of AI Service no tenant {{ $labels.tenant_id }} ({{ $labels.reason }})"
           description: "O contador arkhe_gateway_quota_rejections_total registrou >=20 rejeições (HTTP 429 / saturação de concorrência ou orçamento) em 5 minutos. Acionar caminho canônico L4 -> RING 6 (R1–R9) e preservar evidências FS -> H5 + V1."
@@ -274,6 +277,7 @@ groups:
           category: rag-chaff-poisoning
           pager: oncall-soc
           mitre_atlas: AML.T0043
+          mitre_atlas_tactic: impact
         annotations:
           summary: "Pico de rejeições anti-chaff / RAG Poisoning ({{ $labels.tenant_id }})"
           description: "O contador arkhe_rag_chaff_rejections_total registrou >=10 rejeições fail-closed de chaff/duplicação em 5 minutos. Auditar lotes de ingestão do tenant e preservar trilha imutável FS -> H5 + V1."

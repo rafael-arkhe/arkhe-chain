@@ -32,6 +32,26 @@ _ACAL_OPTIONAL_FIELDS = (
     "acal_provenance",
 )
 
+AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
+AACA_EPISTEMIC_STATES = (
+    "UNVERIFIED",
+    "NOT_DEMONSTRATED",
+    "HYPOTHESIS",
+    "EMPIRICALLY_TESTED",
+    "EMPIRICALLY_VALIDATED",
+    "EMPIRICALLY_MEASURED",
+    "CALIBRATED_UNDER_SHIFT",
+    AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+    "PRODUCTION_CONTAINED",
+)
+
+_AACA_OPTIONAL_FIELDS = (
+    "aaca_epistemic_state",
+    "aaca_formal_proof_digest",
+    "aaca_formal_proof_property_id",
+    "aaca_formal_proof_artifact_hash",
+)
+
 _ATTESTATION_FIELDS = (
     "name",
     "item_count",
@@ -101,6 +121,10 @@ class VerificationRecordV2:
     acal_digest: str | None = None
     acal_tau_status: str | None = None
     acal_provenance: str | None = None
+    aaca_epistemic_state: str | None = None
+    aaca_formal_proof_digest: str | None = None
+    aaca_formal_proof_property_id: str | None = None
+    aaca_formal_proof_artifact_hash: str | None = None
 
     def to_rfc0002_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -114,12 +138,13 @@ class VerificationRecordV2:
             "counterexamples_survived": self.counterexamples_survived,
             "counterexamples_equivalent": self.counterexamples_equivalent,
         }
-        has_acal = any(
-            getattr(self, field_name) is not None for field_name in _ACAL_OPTIONAL_FIELDS
+        extension_fields = (*_ACAL_OPTIONAL_FIELDS, *_AACA_OPTIONAL_FIELDS)
+        has_extensions = any(
+            getattr(self, field_name) is not None for field_name in extension_fields
         )
-        if has_acal:
+        if has_extensions:
             record["schema_version"] = self.schema_version
-            for field_name in _ACAL_OPTIONAL_FIELDS:
+            for field_name in extension_fields:
                 value = getattr(self, field_name)
                 if value is not None:
                     record[field_name] = value
@@ -156,6 +181,10 @@ class Attestation:
     acal_digest: str | None = None
     acal_tau_status: str | None = None
     acal_provenance: str | None = None
+    aaca_epistemic_state: str | None = None
+    aaca_formal_proof_digest: str | None = None
+    aaca_formal_proof_property_id: str | None = None
+    aaca_formal_proof_artifact_hash: str | None = None
 
     @property
     def public_key(self) -> bytes | None:
@@ -178,6 +207,10 @@ class Attestation:
             acal_digest=self.acal_digest,
             acal_tau_status=self.acal_tau_status,
             acal_provenance=self.acal_provenance,
+            aaca_epistemic_state=self.aaca_epistemic_state,
+            aaca_formal_proof_digest=self.aaca_formal_proof_digest,
+            aaca_formal_proof_property_id=self.aaca_formal_proof_property_id,
+            aaca_formal_proof_artifact_hash=self.aaca_formal_proof_artifact_hash,
         )
 
     def to_rfc0002_record(self) -> dict[str, Any]:
@@ -212,6 +245,10 @@ class Attestation:
             self.acal_digest,
             self.acal_tau_status,
             self.acal_provenance,
+            self.aaca_epistemic_state,
+            self.aaca_formal_proof_digest,
+            self.aaca_formal_proof_property_id,
+            self.aaca_formal_proof_artifact_hash,
         )
 
     @classmethod
@@ -251,6 +288,10 @@ class Attestation:
             self.acal_digest,
             self.acal_tau_status,
             self.acal_provenance,
+            self.aaca_epistemic_state,
+            self.aaca_formal_proof_digest,
+            self.aaca_formal_proof_property_id,
+            self.aaca_formal_proof_artifact_hash,
         )
 
     def signing_message(self) -> bytes:
@@ -276,6 +317,10 @@ class Attestation:
             self.acal_digest,
             self.acal_tau_status,
             self.acal_provenance,
+            self.aaca_epistemic_state,
+            self.aaca_formal_proof_digest,
+            self.aaca_formal_proof_property_id,
+            self.aaca_formal_proof_artifact_hash,
         )
 
     def sign_ed25519(self, secret_key: bytes) -> bytes:
@@ -385,7 +430,7 @@ class Attestation:
             value = getattr(self, field_name)
             if value is not None:
                 out[field_name] = value.hex()
-        for field_name in _ACAL_OPTIONAL_FIELDS:
+        for field_name in (*_ACAL_OPTIONAL_FIELDS, *_AACA_OPTIONAL_FIELDS):
             value = getattr(self, field_name)
             if value is not None:
                 out[field_name] = value
@@ -472,7 +517,7 @@ class SignedAttestation:
             value = getattr(att, field_name)
             if value is not None:
                 att_dict[field_name] = value.hex()
-        for field_name in _ACAL_OPTIONAL_FIELDS:
+        for field_name in (*_ACAL_OPTIONAL_FIELDS, *_AACA_OPTIONAL_FIELDS):
             value = getattr(att, field_name)
             if value is not None:
                 att_dict[field_name] = value
@@ -526,7 +571,10 @@ class SignedAttestation:
             raise ValueError(f"campos obrigatórios ausentes na atestação: {', '.join(att_missing)}")
 
         att_allowed = (
-            set(_ATTESTATION_FIELDS) | set(_HYBRID_BYTES_FIELDS) | set(_ACAL_OPTIONAL_FIELDS)
+            set(_ATTESTATION_FIELDS)
+            | set(_HYBRID_BYTES_FIELDS)
+            | set(_ACAL_OPTIONAL_FIELDS)
+            | set(_AACA_OPTIONAL_FIELDS)
         )
         att_extra = sorted(set(att_data.keys()) - att_allowed)
         if att_extra:
@@ -544,14 +592,14 @@ class SignedAttestation:
             except ValueError as exc:
                 raise ValueError(f"campo '{field_name}' inválido (hex): {exc}") from exc
 
-        acal_kwargs: dict[str, str] = {}
-        for field_name in _ACAL_OPTIONAL_FIELDS:
+        extension_kwargs: dict[str, str] = {}
+        for field_name in (*_ACAL_OPTIONAL_FIELDS, *_AACA_OPTIONAL_FIELDS):
             raw_val = att_data.get(field_name)
             if raw_val is None:
                 continue
             if not isinstance(raw_val, str) or not raw_val.strip():
                 raise ValueError(f"campo '{field_name}' da atestação deve ser string não vazia")
-            acal_kwargs[field_name] = raw_val
+            extension_kwargs[field_name] = raw_val
 
         algorithm = data["algorithm"]
         if not isinstance(algorithm, str) or not algorithm.strip():
@@ -581,7 +629,7 @@ class SignedAttestation:
         attestation = attestation_cls(
             **{f: att_data[f] for f in _ATTESTATION_FIELDS},
             **hybrid_kwargs,
-            **acal_kwargs,
+            **extension_kwargs,
         )
         return cls(
             attestation=attestation,

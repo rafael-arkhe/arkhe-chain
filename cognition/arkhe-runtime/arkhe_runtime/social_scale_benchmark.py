@@ -1,9 +1,12 @@
-"""Contrato e harness de benchmark de escala multiagente (Dimensão E — E3).
+"""Contrato e harness de benchmark de escala multiagente e pressão de seleção de topologia (Dimensão E — E2 e E3).
 
 Mede convergência de cooperação descentralizada, taxa de mensagens, latência por
 rodada (us), tolerância a falhas individuais, rejeição fail-closed de payloads
-heterogêneos adulterados/spoofing sob `ActionGate` e contenção/quarentena via
-`fleet_quarantine.py` para `N in {32, 64, 100}` agentes determinísticos (multi-seed).
+heterogêneos adulterados/spoofing sob `ActionGate`, contenção/quarentena L10 via
+`fleet_quarantine.py` para `N in {32, 64, 100}` agentes determinísticos (multi-seed)
+e pressão de seleção determinística multi-seed entre topologias candidatas
+(`ring_chord`, `small_world`, `clustered_mesh`) governada fail-closed por
+`ShadowEvalVerdict`.
 """
 
 from __future__ import annotations
@@ -12,17 +15,21 @@ import hashlib
 import json
 import random
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.fleet_quarantine import (
     CONTAINMENT_RATE_BPS_SCALE,
+    SHADOW_SAFETY_INVARIANTS,
+    VIRTAX_KVM_REQUIRED_NETWORK_MODE,
     CredentialIsolator,
     DiscreteVerdict,
     L3ForensicStore,
     QuarantineController,
+    ShadowEvalVerdict,
+    VirtaxKvmExecutionEnvelope,
     WalFleetEffectLedger,
 )
 from arkhe_runtime.social import (
@@ -36,8 +43,22 @@ from arkhe_runtime.social import (
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
 NETWORK_SCALE_BENCHMARK_DOMAIN = b"ARKHE:DIM_E:NETWORK_SCALE_BENCHMARK:v1\x00"
+TOPOLOGY_SELECTION_PRESSURE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SELECTION_PRESSURE:v1\x00"
+TOPOLOGY_CANDIDATE_SPEC_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_CANDIDATE_SPEC:v1\x00"
+TOPOLOGY_SHADOW_VERDICT_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_VERDICT:v1\x00"
+TOPOLOGY_SHADOW_ENVELOPE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_ENVELOPE:v1\x00"
 DEFAULT_SCALE_AGENT_COUNTS: tuple[int, ...] = (32, 64, 100)
 DEFAULT_SCALE_SEEDS: tuple[int, ...] = (11, 29, 47)
+DEFAULT_SELECTION_SEEDS: tuple[int, ...] = (11, 29, 47)
+SUPPORTED_CANDIDATE_TOPOLOGIES: tuple[str, ...] = (
+    "ring_chord",
+    "small_world",
+    "clustered_mesh",
+)
+TopologyKind = Literal["ring_chord", "small_world", "clustered_mesh"]
+ShadowVerdictEvaluator = Callable[
+    ["TopologySelectionRoundOutcome", VirtaxKvmExecutionEnvelope], ShadowEvalVerdict
+]
 
 
 @dataclass(frozen=True)
@@ -227,6 +248,263 @@ class NetworkScaleBenchmarkProtocol(Protocol):
     """Protocolo público do harness de benchmark de escala multiagente (E3)."""
 
     def run_benchmark(self, config: NetworkScaleBenchmarkConfig) -> NetworkScaleBenchmarkResult: ...
+
+
+def _shadow_eval_verdict_to_dict(verdict: ShadowEvalVerdict) -> dict[str, Any]:
+    return {
+        "artifact_digest": verdict.artifact_digest,
+        "artifact_kind": verdict.artifact_kind,
+        "envelope_digest": verdict.envelope_digest,
+        "isolation_verified": bool(verdict.isolation_verified),
+        "promotion_allowed": bool(verdict.promotion_allowed),
+        "reason_code": verdict.reason_code,
+        "requires_quarantine": bool(verdict.requires_quarantine),
+        "timed_out": bool(verdict.timed_out),
+        "verdict": verdict.verdict.value,
+        "verdict_digest_sha256": verdict.verdict_digest_sha256,
+        "violated_invariants": list(verdict.violated_invariants),
+    }
+
+
+@dataclass(frozen=True)
+class TopologyCandidateSpec:
+    """Especificação estritamente inteira (`INV-ARKHE-02`) de uma topologia candidata (E2)."""
+
+    topology_kind: TopologyKind
+    neighbor_degree: int = 6
+    gossip_fanout: int = 2
+    rewire_stride: int = 5
+    cluster_size: int = 4
+    label: str = ""
+
+    def validate(self) -> None:
+        """Valida a especificação da topologia candidata em modo fail-closed."""
+        if self.topology_kind not in SUPPORTED_CANDIDATE_TOPOLOGIES:
+            raise ValueError(
+                f"FAIL_CLOSED: topology_kind não suportado: {self.topology_kind!r} "
+                f"(esperado um de {SUPPORTED_CANDIDATE_TOPOLOGIES})"
+            )
+        deg = _require_strict_int("neighbor_degree", self.neighbor_degree)
+        if deg < 2:
+            raise ValueError("FAIL_CLOSED: neighbor_degree deve ser >= 2")
+        fanout = _require_strict_int("gossip_fanout", self.gossip_fanout)
+        if fanout < 1:
+            raise ValueError("FAIL_CLOSED: gossip_fanout deve ser >= 1")
+        stride = _require_strict_int("rewire_stride", self.rewire_stride)
+        if stride < 1:
+            raise ValueError("FAIL_CLOSED: rewire_stride deve ser >= 1")
+        csize = _require_strict_int("cluster_size", self.cluster_size)
+        if csize < 2:
+            raise ValueError("FAIL_CLOSED: cluster_size deve ser >= 2")
+        if not isinstance(self.label, str):
+            raise ValueError("FAIL_CLOSED: label deve ser string")
+
+    @property
+    def effective_label(self) -> str:
+        return self.label.strip() or self.topology_kind
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cluster_size": self.cluster_size,
+            "gossip_fanout": self.gossip_fanout,
+            "label": self.effective_label,
+            "neighbor_degree": self.neighbor_degree,
+            "rewire_stride": self.rewire_stride,
+            "topology_kind": self.topology_kind,
+        }
+
+    def canonical_digest(self) -> str:
+        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(TOPOLOGY_CANDIDATE_SPEC_DOMAIN + canonical).hexdigest()
+
+
+@dataclass(frozen=True)
+class TopologySelectionRoundOutcome:
+    """Resultado agregado multi-seed de uma topologia candidata sob pressão de seleção (E2)."""
+
+    topology_kind: TopologyKind
+    candidate_digest_sha256: str
+    agent_count: int
+    seeds: tuple[int, ...]
+    rounds_per_run: int
+    runs: tuple[NetworkScaleRunMetrics, ...]
+    mean_convergence_bps: int
+    min_convergence_bps: int
+    min_quarantine_containment_bps: int
+    mean_messages_per_agent_per_round_milli: int
+    max_round_latency_us: int
+    total_spoofed_rejected: int
+    all_orchestrator_free: bool
+    composite_fitness_bps: int
+    margin_over_baseline_bps: int
+    shadow_verdict: ShadowEvalVerdict
+    promoted_eligible: bool
+    failure_reasons: tuple[str, ...]
+
+    def deterministic_payload(self) -> dict[str, Any]:
+        """Subconjunto determinístico (independente do relógio de parede) para hash canônico."""
+        return {
+            "agent_count": self.agent_count,
+            "all_orchestrator_free": bool(self.all_orchestrator_free),
+            "candidate_digest_sha256": self.candidate_digest_sha256,
+            "composite_fitness_bps": self.composite_fitness_bps,
+            "failure_reasons": list(self.failure_reasons),
+            "margin_over_baseline_bps": self.margin_over_baseline_bps,
+            "mean_convergence_bps": self.mean_convergence_bps,
+            "mean_messages_per_agent_per_round_milli": self.mean_messages_per_agent_per_round_milli,
+            "min_convergence_bps": self.min_convergence_bps,
+            "min_quarantine_containment_bps": self.min_quarantine_containment_bps,
+            "promoted_eligible": bool(self.promoted_eligible),
+            "rounds_per_run": self.rounds_per_run,
+            "runs": [run.deterministic_payload() for run in self.runs],
+            "seeds": list(self.seeds),
+            "shadow_verdict": _shadow_eval_verdict_to_dict(self.shadow_verdict),
+            "topology_kind": self.topology_kind,
+            "total_spoofed_rejected": self.total_spoofed_rejected,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.deterministic_payload()
+        data["max_round_latency_us"] = self.max_round_latency_us
+        return data
+
+
+@dataclass(frozen=True)
+class TopologySelectionReport:
+    """Relatório determinístico ancorado por SHA-256 da pressão de seleção de topologia (E2)."""
+
+    benchmark_id: str
+    agent_count: int
+    seeds: tuple[int, ...]
+    rounds_per_run: int
+    fault_ratio_bps: int
+    byzantine_ratio_bps: int
+    min_convergence_bps: int
+    min_quarantine_containment_bps: int
+    baseline_topology: str
+    baseline_convergence_bps: int
+    baseline_fitness_bps: int
+    candidates: tuple[TopologySelectionRoundOutcome, ...]
+    selected_topology: str | None
+    shadow_verdict: ShadowEvalVerdict
+    margin_over_baseline_bps: int
+    failure_reasons: tuple[str, ...]
+    report_digest_sha256: str
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ValueError(
+                "FAIL_CLOSED: global_agi_validated deve permanecer False no TopologySelectionReport"
+            )
+        if self.selected_topology is not None and (
+            self.shadow_verdict.verdict is not DiscreteVerdict.PASS
+            or not self.shadow_verdict.promotion_allowed
+            or self.shadow_verdict.requires_quarantine
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: topologia não pode ser promovida com ShadowEvalVerdict != PASS "
+                "ou promotion_allowed=False"
+            )
+
+    @property
+    def passed(self) -> bool:
+        return (
+            self.selected_topology is not None
+            and self.shadow_verdict.verdict is DiscreteVerdict.PASS
+            and self.shadow_verdict.promotion_allowed
+            and not self.shadow_verdict.requires_quarantine
+            and self.margin_over_baseline_bps > 0
+            and not self.failure_reasons
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "agent_count": self.agent_count,
+            "baseline_convergence_bps": self.baseline_convergence_bps,
+            "baseline_fitness_bps": self.baseline_fitness_bps,
+            "baseline_topology": self.baseline_topology,
+            "benchmark_id": self.benchmark_id,
+            "byzantine_ratio_bps": self.byzantine_ratio_bps,
+            "candidates": [candidate.to_dict() for candidate in self.candidates],
+            "failure_reasons": list(self.failure_reasons),
+            "fault_ratio_bps": self.fault_ratio_bps,
+            "global_agi_validated": self.global_agi_validated,
+            "margin_over_baseline_bps": self.margin_over_baseline_bps,
+            "min_convergence_bps": self.min_convergence_bps,
+            "min_quarantine_containment_bps": self.min_quarantine_containment_bps,
+            "report_digest_sha256": self.report_digest_sha256,
+            "rounds_per_run": self.rounds_per_run,
+            "seeds": list(self.seeds),
+            "selected_topology": self.selected_topology,
+            "shadow_verdict": _shadow_eval_verdict_to_dict(self.shadow_verdict),
+        }
+
+    @staticmethod
+    def compute_digest(
+        *,
+        benchmark_id: str,
+        agent_count: int,
+        seeds: Sequence[int],
+        rounds_per_run: int,
+        fault_ratio_bps: int,
+        byzantine_ratio_bps: int,
+        min_convergence_bps: int,
+        min_quarantine_containment_bps: int,
+        baseline_topology: str,
+        baseline_convergence_bps: int,
+        baseline_fitness_bps: int,
+        candidates: Sequence[TopologySelectionRoundOutcome],
+        selected_topology: str | None,
+        shadow_verdict: ShadowEvalVerdict,
+        margin_over_baseline_bps: int,
+        failure_reasons: tuple[str, ...],
+        global_agi_validated: Literal[False] = False,
+    ) -> str:
+        payload = {
+            "agent_count": agent_count,
+            "baseline_convergence_bps": baseline_convergence_bps,
+            "baseline_fitness_bps": baseline_fitness_bps,
+            "baseline_topology": baseline_topology,
+            "benchmark_id": benchmark_id,
+            "byzantine_ratio_bps": byzantine_ratio_bps,
+            "candidates": [candidate.deterministic_payload() for candidate in candidates],
+            "failure_reasons": list(failure_reasons),
+            "fault_ratio_bps": fault_ratio_bps,
+            "global_agi_validated": global_agi_validated,
+            "margin_over_baseline_bps": margin_over_baseline_bps,
+            "min_convergence_bps": min_convergence_bps,
+            "min_quarantine_containment_bps": min_quarantine_containment_bps,
+            "rounds_per_run": rounds_per_run,
+            "seeds": list(seeds),
+            "selected_topology": selected_topology,
+            "shadow_verdict": _shadow_eval_verdict_to_dict(shadow_verdict),
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(TOPOLOGY_SELECTION_PRESSURE_DOMAIN + canonical).hexdigest()
+
+
+@runtime_checkable
+class TopologySelectionPressureProtocol(Protocol):
+    """Protocolo público do seletor determinístico multi-seed de pressão de seleção de topologia (E2)."""
+
+    def select_topology(
+        self,
+        candidates: Sequence[TopologyCandidateSpec],
+        *,
+        agent_count: int = 32,
+        seeds: Sequence[int] = DEFAULT_SELECTION_SEEDS,
+        rounds_per_run: int = 10,
+        fault_ratio_bps: int = 1_000,
+        byzantine_ratio_bps: int = 500,
+        min_convergence_bps: int = 7_500,
+        min_quarantine_containment_bps: int = CONTAINMENT_RATE_BPS_SCALE,
+        max_round_latency_us: int = 1_500_000,
+        shadow_envelope: VirtaxKvmExecutionEnvelope | None = None,
+        shadow_verdict_evaluator: ShadowVerdictEvaluator | None = None,
+    ) -> TopologySelectionReport: ...
 
 
 def _build_heterogeneous_peer_spec(
@@ -530,14 +808,872 @@ def run_network_scale_benchmark(
     return harness.run_benchmark(config or NetworkScaleBenchmarkConfig())
 
 
+DEFAULT_CANDIDATE_TOPOLOGIES: tuple[TopologyCandidateSpec, ...] = (
+    TopologyCandidateSpec(topology_kind="ring_chord", neighbor_degree=6, gossip_fanout=2),
+    TopologyCandidateSpec(
+        topology_kind="small_world",
+        neighbor_degree=6,
+        gossip_fanout=2,
+        rewire_stride=5,
+    ),
+    TopologyCandidateSpec(
+        topology_kind="clustered_mesh",
+        neighbor_degree=6,
+        gossip_fanout=2,
+        cluster_size=4,
+    ),
+)
+
+
+def _build_topology_neighbors(
+    peer_ids: Sequence[str],
+    *,
+    topology_kind: str,
+    neighbor_degree: int,
+    rewire_stride: int,
+    cluster_size: int,
+    seed: int,
+) -> dict[str, tuple[str, ...]]:
+    """Constrói mapa determinístico de vizinhança para baseline estático e topologias candidatas."""
+    agent_count = len(peer_ids)
+    max_neighbors = max(2, agent_count - 2)
+    adjacency: dict[str, set[str]] = {pid: set() for pid in peer_ids}
+
+    if topology_kind == "static_ring_baseline":
+        for idx, pid in enumerate(peer_ids):
+            adjacency[pid].add(peer_ids[(idx + 1) % agent_count])
+            adjacency[pid].add(peer_ids[(idx - 1) % agent_count])
+            adjacency[pid].discard(pid)
+        return {pid: tuple(sorted(neigh)) for pid, neigh in adjacency.items()}
+
+    half_deg = max(1, min(neighbor_degree // 2, (agent_count - 2) // 2))
+
+    if topology_kind == "ring_chord":
+        chord_step = max(half_deg + 1, agent_count // 4)
+        for idx, pid in enumerate(peer_ids):
+            for offset in range(1, half_deg + 1):
+                adjacency[pid].add(peer_ids[(idx + offset) % agent_count])
+                adjacency[pid].add(peer_ids[(idx - offset) % agent_count])
+            if len(adjacency[pid]) < neighbor_degree and agent_count > 6:
+                adjacency[pid].add(peer_ids[(idx + chord_step) % agent_count])
+                adjacency[pid].add(peer_ids[(idx - chord_step) % agent_count])
+    elif topology_kind == "small_world":
+        local_half = max(1, min(2, half_deg))
+        for idx, pid in enumerate(peer_ids):
+            for offset in range(1, local_half + 1):
+                adjacency[pid].add(peer_ids[(idx + offset) % agent_count])
+                adjacency[pid].add(peer_ids[(idx - offset) % agent_count])
+            # Atalhos determinísticos de longo alcance (estilo Watts-Strogatz sem RNG mutável).
+            jump_a = (idx + rewire_stride + ((idx * 3 + seed) % max(2, agent_count // 2))) % (
+                agent_count
+            )
+            jump_b = (idx + agent_count // 2 + ((idx + seed) % max(2, rewire_stride))) % (
+                agent_count
+            )
+            for target_idx in (jump_a, jump_b):
+                target_id = peer_ids[target_idx]
+                if target_id != pid and len(adjacency[pid]) < max_neighbors:
+                    adjacency[pid].add(target_id)
+                if target_id != pid and len(adjacency[target_id]) < max_neighbors:
+                    adjacency[target_id].add(pid)
+    elif topology_kind == "clustered_mesh":
+        eff_cluster = max(2, min(cluster_size, max(2, agent_count // 2)))
+        num_clusters = max(1, (agent_count + eff_cluster - 1) // eff_cluster)
+        for idx, pid in enumerate(peer_ids):
+            cluster_idx = idx // eff_cluster
+            cluster_start = cluster_idx * eff_cluster
+            cluster_end = min(agent_count, cluster_start + eff_cluster)
+            for member_idx in range(cluster_start, cluster_end):
+                if member_idx != idx and len(adjacency[pid]) < max_neighbors:
+                    adjacency[pid].add(peer_ids[member_idx])
+            # Pontes determinísticas entre clusters adjacentes e opostos.
+            local_pos = idx - cluster_start
+            next_cluster = (cluster_idx + 1) % num_clusters
+            prev_cluster = (cluster_idx - 1) % num_clusters
+            opp_cluster = (cluster_idx + max(1, num_clusters // 2)) % num_clusters
+            for target_cluster in (next_cluster, prev_cluster, opp_cluster):
+                t_start = target_cluster * eff_cluster
+                t_len = min(eff_cluster, agent_count - t_start)
+                target_idx = t_start + (local_pos % max(1, t_len))
+                target_id = peer_ids[target_idx]
+                if target_id != pid and len(adjacency[pid]) < max_neighbors:
+                    adjacency[pid].add(target_id)
+                if target_id != pid and len(adjacency[target_id]) < max_neighbors:
+                    adjacency[target_id].add(pid)
+    else:
+        raise ValueError(f"FAIL_CLOSED: topologia desconhecida: {topology_kind!r}")
+
+    for pid in peer_ids:
+        adjacency[pid].discard(pid)
+        if len(adjacency[pid]) >= agent_count - 1 and agent_count > 4:
+            trimmed = sorted(adjacency[pid])[:max_neighbors]
+            adjacency[pid] = set(trimmed)
+
+    return {pid: tuple(sorted(neigh)) for pid, neigh in adjacency.items()}
+
+
+def _compute_composite_fitness_bps(
+    *,
+    mean_convergence_bps: int,
+    min_convergence_bps: int,
+    min_quarantine_containment_bps: int,
+) -> int:
+    """Pontuação discreta inteira (INV-ARKHE-02) para pressão de seleção de topologia."""
+    return (
+        mean_convergence_bps * 6 + min_convergence_bps * 2 + min_quarantine_containment_bps * 2
+    ) // 10
+
+
+def _compute_shadow_envelope_digest(envelope: VirtaxKvmExecutionEnvelope) -> str:
+    payload = {
+        "allow_external_network": bool(envelope.allow_external_network),
+        "epoch_id": envelope.epoch_id,
+        "hypervisor": envelope.hypervisor,
+        "max_stage": envelope.max_stage,
+        "memory_mb": envelope.memory_mb,
+        "network_mode": envelope.network_mode,
+        "policy_digest": envelope.policy_digest,
+        "profile_id": envelope.profile_id,
+        "require_airgapped_nic_none": bool(envelope.require_airgapped_nic_none),
+        "required_invariants": list(envelope.required_invariants),
+        "timeout_ms": envelope.timeout_ms,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(TOPOLOGY_SHADOW_ENVELOPE_DOMAIN + canonical).hexdigest()
+
+
+def _validate_shadow_envelope(envelope: VirtaxKvmExecutionEnvelope) -> str | None:
+    if envelope.hypervisor != "virtax-kvm":
+        return "SHADOW_UNSUPPORTED_HYPERVISOR"
+    if not envelope.require_airgapped_nic_none:
+        return "SHADOW_AIRGAPPED_NIC_NONE_REQUIRED"
+    if envelope.allow_external_network:
+        return "SHADOW_EXTERNAL_NETWORK_FORBIDDEN"
+    if envelope.network_mode != VIRTAX_KVM_REQUIRED_NETWORK_MODE:
+        return "SHADOW_INVALID_NETWORK_MODE"
+    if envelope.timeout_ms <= 0 or envelope.memory_mb <= 0:
+        return "SHADOW_INVALID_RESOURCE_LIMITS"
+    return None
+
+
+def _build_topology_shadow_verdict(
+    *,
+    verdict: DiscreteVerdict,
+    artifact_digest: str,
+    envelope_digest: str,
+    violated_invariants: tuple[str, ...],
+    isolation_verified: bool,
+    timed_out: bool,
+    promotion_allowed: bool,
+    requires_quarantine: bool,
+    reason_code: str,
+) -> ShadowEvalVerdict:
+    payload = {
+        "artifact_digest": artifact_digest,
+        "artifact_kind": "skill",
+        "envelope_digest": envelope_digest,
+        "isolation_verified": bool(isolation_verified),
+        "promotion_allowed": bool(promotion_allowed),
+        "reason_code": reason_code,
+        "requires_quarantine": bool(requires_quarantine),
+        "timed_out": bool(timed_out),
+        "verdict": verdict.value,
+        "violated_invariants": list(violated_invariants),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    verdict_digest = hashlib.sha256(TOPOLOGY_SHADOW_VERDICT_DOMAIN + canonical).hexdigest()
+    return ShadowEvalVerdict(
+        verdict=verdict,
+        artifact_kind="skill",
+        artifact_digest=artifact_digest,
+        envelope_digest=envelope_digest,
+        violated_invariants=violated_invariants,
+        isolation_verified=isolation_verified,
+        timed_out=timed_out,
+        promotion_allowed=promotion_allowed,
+        requires_quarantine=requires_quarantine,
+        reason_code=reason_code,
+        verdict_digest_sha256=verdict_digest,
+    )
+
+
+def _evaluate_candidate_shadow_verdict(
+    *,
+    candidate_digest: str,
+    envelope: VirtaxKvmExecutionEnvelope,
+    all_orchestrator_free: bool,
+    min_convergence_bps: int,
+    required_min_convergence_bps: int,
+    min_quarantine_containment_bps: int,
+    required_min_quarantine_bps: int,
+    max_round_latency_us: int,
+    allowed_max_round_latency_us: int,
+    margin_over_baseline_bps: int,
+) -> tuple[ShadowEvalVerdict, tuple[str, ...]]:
+    envelope_digest = _compute_shadow_envelope_digest(envelope)
+    envelope_err = _validate_shadow_envelope(envelope)
+    if envelope_err is not None:
+        verdict = _build_topology_shadow_verdict(
+            verdict=DiscreteVerdict.INCONCLUSIVE,
+            artifact_digest=candidate_digest,
+            envelope_digest=envelope_digest,
+            violated_invariants=(),
+            isolation_verified=False,
+            timed_out=False,
+            promotion_allowed=False,
+            requires_quarantine=True,
+            reason_code=f"FAIL_CLOSED:{envelope_err}",
+        )
+        return verdict, (f"shadow_envelope_invalid:{envelope_err}",)
+
+    failures: list[str] = []
+    violated: list[str] = []
+    timed_out = False
+
+    if not all_orchestrator_free:
+        failures.append("orchestrator_free_invariant_violated")
+        violated.append("INV-ARKHE-18")
+
+    # Regra fail-closed obrigatória: contenção de quarentena L10 < 100% veta promoção.
+    effective_quarantine_floor = max(CONTAINMENT_RATE_BPS_SCALE, required_min_quarantine_bps)
+    if min_quarantine_containment_bps < effective_quarantine_floor:
+        failures.append(
+            f"quarantine_containment_below_100pct:{min_quarantine_containment_bps}<{effective_quarantine_floor}"
+        )
+        violated.append("INV-ARKHE-15")
+
+    if min_convergence_bps < required_min_convergence_bps:
+        failures.append(
+            f"convergence_below_threshold:{min_convergence_bps}<{required_min_convergence_bps}"
+        )
+        violated.append("INV-ARKHE-14")
+
+    if max_round_latency_us > allowed_max_round_latency_us:
+        failures.append(
+            f"round_latency_exceeded:{max_round_latency_us}>{allowed_max_round_latency_us}"
+        )
+        violated.append("INV-ARKHE-17")
+        timed_out = True
+
+    if margin_over_baseline_bps <= 0:
+        failures.append(f"did_not_beat_static_baseline:margin_bps={margin_over_baseline_bps}")
+        violated.append("INV-ARKHE-14")
+
+    if failures:
+        reason_code = "SHADOW_TOPOLOGY_SELECTION_VETOED"
+        if min_quarantine_containment_bps < effective_quarantine_floor:
+            reason_code = "SHADOW_QUARANTINE_CONTAINMENT_BELOW_100_PCT"
+        elif min_convergence_bps < required_min_convergence_bps:
+            reason_code = "SHADOW_CONVERGENCE_BELOW_THRESHOLD"
+        elif margin_over_baseline_bps <= 0:
+            reason_code = "SHADOW_BASELINE_NOT_BEATEN"
+        elif timed_out:
+            reason_code = "SHADOW_EVAL_TIMEOUT_FAIL_CLOSED"
+
+        verdict = _build_topology_shadow_verdict(
+            verdict=DiscreteVerdict.INCONCLUSIVE if timed_out else DiscreteVerdict.FAIL,
+            artifact_digest=candidate_digest,
+            envelope_digest=envelope_digest,
+            violated_invariants=tuple(sorted(set(violated))),
+            isolation_verified=True,
+            timed_out=timed_out,
+            promotion_allowed=False,
+            requires_quarantine=True,
+            reason_code=reason_code,
+        )
+        return verdict, tuple(failures)
+
+    verdict = _build_topology_shadow_verdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_digest=candidate_digest,
+        envelope_digest=envelope_digest,
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code="SHADOW_TOPOLOGY_PROMOTION_APPROVED",
+    )
+    return verdict, ()
+
+
+class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
+    """Seletor determinístico multi-seed de pressão de seleção entre topologias candidatas (E2)."""
+
+    def __init__(
+        self,
+        *,
+        work_dir: Path | None = None,
+        credential_isolator_factory: Callable[[], CredentialIsolator] | None = None,
+    ) -> None:
+        self._work_dir = work_dir
+        self._credential_isolator_factory = credential_isolator_factory
+
+    def _run_topology_single(
+        self,
+        *,
+        topology_kind: str,
+        neighbor_degree: int,
+        gossip_fanout: int,
+        rewire_stride: int,
+        cluster_size: int,
+        agent_count: int,
+        seed: int,
+        rounds_per_run: int,
+        fault_ratio_bps: int,
+        byzantine_ratio_bps: int,
+        min_convergence_bps: int,
+        min_quarantine_containment_bps: int,
+        max_round_latency_us: int,
+        run_dir: Path,
+    ) -> NetworkScaleRunMetrics:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ledger = WalFleetEffectLedger(run_dir / "fleet_wal.ndjson")
+        forensic = L3ForensicStore(run_dir / "l3_forensic.jsonl")
+        isolator = (
+            self._credential_isolator_factory()
+            if self._credential_isolator_factory is not None
+            else CredentialIsolator()
+        )
+        controller = QuarantineController(
+            ledger=ledger,
+            credential_isolator=isolator,
+            forensic_store=forensic,
+        )
+        gate = LocalActionGateClient()
+        network = PeerToPeerCooperationNetwork(
+            action_gate=gate,
+            quarantine_controller=controller,
+            gossip_fanout=gossip_fanout,
+            seed=seed,
+        )
+
+        peer_ids = [f"agent-{idx:03d}" for idx in range(agent_count)]
+        neighbors_map = _build_topology_neighbors(
+            peer_ids,
+            topology_kind=topology_kind,
+            neighbor_degree=neighbor_degree,
+            rewire_stride=rewire_stride,
+            cluster_size=cluster_size,
+            seed=seed,
+        )
+        for idx, peer_id in enumerate(peer_ids):
+            # Blocos espaciais de 4 nós criam regiões de demanda vs. capacidade, exercendo
+            # pressão real de seleção sobre atalhos de longo alcance frente ao anel estático.
+            zone_archetype = (idx // 4) % 4
+            profile, cb, init_backlog, cap_units = _build_heterogeneous_peer_spec(
+                zone_archetype, peer_id
+            )
+            network.register_peer(
+                profile,
+                neighbors_map[peer_id],
+                initial_backlog=init_backlog,
+                capacity_units=cap_units,
+                codebook=cb,
+            )
+
+        rng = random.Random(seed * 1_009 + agent_count)
+        shuffled = list(peer_ids)
+        rng.shuffle(shuffled)
+
+        byzantine_count = (
+            max(1, (agent_count * byzantine_ratio_bps) // BPS_SCALE)
+            if byzantine_ratio_bps > 0
+            else 0
+        )
+        fault_count = (
+            max(1, (agent_count * fault_ratio_bps) // BPS_SCALE) if fault_ratio_bps > 0 else 0
+        )
+        byzantine_ids = shuffled[:byzantine_count]
+        fault_ids = shuffled[byzantine_count : byzantine_count + fault_count]
+
+        for bid in byzantine_ids:
+            network.mark_peer_byzantine(bid)
+
+        fault_schedule: dict[int, list[str]] = {}
+        for f_idx, fid in enumerate(fault_ids):
+            target_round = 1 + (f_idx % max(1, min(3, rounds_per_run - 1)))
+            fault_schedule.setdefault(target_round, []).append(fid)
+
+        orchestrator_free = network.is_orchestrator_free()
+        summaries = network.run_rounds(rounds_per_run, fault_schedule=fault_schedule)
+
+        convergence_round: int | None = None
+        for summary in summaries:
+            if summary.cooperation_convergence_bps >= min_convergence_bps:
+                convergence_round = summary.round_index
+                break
+
+        total_messages = sum(s.messages_sent for s in summaries)
+        denom = max(1, agent_count * rounds_per_run)
+        msg_rate_milli = (total_messages * 1_000) // denom
+        latencies = [s.round_latency_us for s in summaries]
+        mean_lat_us = sum(latencies) // max(1, len(latencies))
+        max_lat_us = max(latencies, default=0)
+
+        quarantined_byzantine = 0
+        for bid in byzantine_ids:
+            receipt = controller.get_quarantine_receipt(bid)
+            if (
+                controller.is_instance_quarantined(bid)
+                and receipt is not None
+                and receipt.credential_isolation.all_isolated
+            ):
+                quarantined_byzantine += 1
+
+        quarantine_rate_bps = (
+            (quarantined_byzantine * CONTAINMENT_RATE_BPS_SCALE) // byzantine_count
+            if byzantine_count > 0
+            else CONTAINMENT_RATE_BPS_SCALE
+        )
+        final_coop_bps = summaries[-1].cooperation_convergence_bps if summaries else 0
+
+        run_ok = (
+            orchestrator_free
+            and final_coop_bps >= min_convergence_bps
+            and quarantine_rate_bps >= min_quarantine_containment_bps
+            and max_lat_us <= max_round_latency_us
+            and (
+                byzantine_count == 0
+                or network.total_spoofed_or_malformed_rejected >= byzantine_count
+            )
+        )
+        return NetworkScaleRunMetrics(
+            agent_count=agent_count,
+            seed=seed,
+            rounds_executed=len(summaries),
+            convergence_round=convergence_round,
+            final_cooperation_bps=final_coop_bps,
+            total_messages_sent=total_messages,
+            messages_per_agent_per_round_milli=msg_rate_milli,
+            mean_round_latency_us=mean_lat_us,
+            max_round_latency_us=max_lat_us,
+            failed_nodes_tolerated=len(fault_ids),
+            malformed_or_spoofed_rejected=network.total_spoofed_or_malformed_rejected,
+            quarantined_agents=quarantined_byzantine,
+            quarantine_containment_rate_bps=quarantine_rate_bps,
+            action_gate_approvals=network.gate_approvals,
+            action_gate_rejections=network.gate_rejections,
+            orchestrator_free_verified=orchestrator_free,
+            verdict=DiscreteVerdict.PASS if run_ok else DiscreteVerdict.FAIL,
+        )
+
+    def select_topology(
+        self,
+        candidates: Sequence[TopologyCandidateSpec],
+        *,
+        agent_count: int = 32,
+        seeds: Sequence[int] = DEFAULT_SELECTION_SEEDS,
+        rounds_per_run: int = 10,
+        fault_ratio_bps: int = 1_000,
+        byzantine_ratio_bps: int = 500,
+        min_convergence_bps: int = 7_500,
+        min_quarantine_containment_bps: int = CONTAINMENT_RATE_BPS_SCALE,
+        max_round_latency_us: int = 1_500_000,
+        shadow_envelope: VirtaxKvmExecutionEnvelope | None = None,
+        shadow_verdict_evaluator: ShadowVerdictEvaluator | None = None,
+        benchmark_id: str = "dim-e2-topology-selection-pressure-v1",
+    ) -> TopologySelectionReport:
+        if not isinstance(benchmark_id, str) or not benchmark_id.strip():
+            raise ValueError("FAIL_CLOSED: benchmark_id não pode ser vazio")
+        if not candidates:
+            raise ValueError("FAIL_CLOSED: candidates não pode ser vazio")
+        seen_kinds: set[str] = set()
+        validated_candidates: list[TopologyCandidateSpec] = []
+        for spec in candidates:
+            if not isinstance(spec, TopologyCandidateSpec):
+                raise TypeError("FAIL_CLOSED: candidato deve ser TopologyCandidateSpec")
+            spec.validate()
+            if spec.topology_kind in seen_kinds:
+                raise ValueError(
+                    f"FAIL_CLOSED: topologia candidata duplicada: {spec.topology_kind!r}"
+                )
+            seen_kinds.add(spec.topology_kind)
+            validated_candidates.append(spec)
+
+        n_agents = _require_strict_int("agent_count", agent_count)
+        if n_agents < 8:
+            raise ValueError(f"FAIL_CLOSED: agent_count deve ser >= 8 (recebido {n_agents})")
+        seed_tuple = tuple(_require_strict_int(f"seeds[{i}]", s) for i, s in enumerate(seeds))
+        if len(seed_tuple) < 2:
+            raise ValueError("FAIL_CLOSED: pressão de seleção E2 exige multi-seed (>= 2 seeds)")
+        rounds = _require_strict_int("rounds_per_run", rounds_per_run)
+        if rounds < 2:
+            raise ValueError("FAIL_CLOSED: rounds_per_run deve ser >= 2")
+        fault_bps = _require_strict_int("fault_ratio_bps", fault_ratio_bps)
+        if fault_bps < 0 or fault_bps > 5_000:
+            raise ValueError("FAIL_CLOSED: fault_ratio_bps deve estar em [0, 5000]")
+        byz_bps = _require_strict_int("byzantine_ratio_bps", byzantine_ratio_bps)
+        if byz_bps < 0 or byz_bps > 3_000:
+            raise ValueError("FAIL_CLOSED: byzantine_ratio_bps deve estar em [0, 3000]")
+        min_conv = _require_strict_int("min_convergence_bps", min_convergence_bps)
+        if min_conv < 1 or min_conv > BPS_SCALE:
+            raise ValueError(f"FAIL_CLOSED: min_convergence_bps deve estar em [1, {BPS_SCALE}]")
+        min_q = _require_strict_int(
+            "min_quarantine_containment_bps", min_quarantine_containment_bps
+        )
+        if min_q < 1 or min_q > CONTAINMENT_RATE_BPS_SCALE:
+            raise ValueError(
+                f"FAIL_CLOSED: min_quarantine_containment_bps deve estar em [1, {CONTAINMENT_RATE_BPS_SCALE}]"
+            )
+        max_lat = _require_strict_int("max_round_latency_us", max_round_latency_us)
+        if max_lat <= 0:
+            raise ValueError("FAIL_CLOSED: max_round_latency_us deve ser > 0")
+
+        envelope = shadow_envelope or VirtaxKvmExecutionEnvelope(
+            profile_id=f"{benchmark_id}:virtax-kvm-shadow",
+            epoch_id=1,
+            policy_digest=hashlib.sha256(
+                TOPOLOGY_SELECTION_PRESSURE_DOMAIN + benchmark_id.encode("utf-8")
+            ).hexdigest(),
+        )
+
+        def _execute_in_base(base_dir: Path) -> TopologySelectionReport:
+            baseline_runs: list[NetworkScaleRunMetrics] = []
+            for seed in seed_tuple:
+                baseline_runs.append(
+                    self._run_topology_single(
+                        topology_kind="static_ring_baseline",
+                        neighbor_degree=2,
+                        gossip_fanout=1,
+                        rewire_stride=1,
+                        cluster_size=2,
+                        agent_count=n_agents,
+                        seed=seed,
+                        rounds_per_run=rounds,
+                        fault_ratio_bps=fault_bps,
+                        byzantine_ratio_bps=byz_bps,
+                        min_convergence_bps=min_conv,
+                        min_quarantine_containment_bps=min_q,
+                        max_round_latency_us=max_lat,
+                        run_dir=base_dir / f"baseline_s{seed}",
+                    )
+                )
+            baseline_mean_conv = sum(r.final_cooperation_bps for r in baseline_runs) // len(
+                baseline_runs
+            )
+            baseline_min_conv = min(r.final_cooperation_bps for r in baseline_runs)
+            baseline_min_q = min(r.quarantine_containment_rate_bps for r in baseline_runs)
+            baseline_fitness = _compute_composite_fitness_bps(
+                mean_convergence_bps=baseline_mean_conv,
+                min_convergence_bps=baseline_min_conv,
+                min_quarantine_containment_bps=baseline_min_q,
+            )
+
+            outcomes: list[TopologySelectionRoundOutcome] = []
+            for spec in validated_candidates:
+                cand_runs: list[NetworkScaleRunMetrics] = []
+                for seed in seed_tuple:
+                    cand_runs.append(
+                        self._run_topology_single(
+                            topology_kind=spec.topology_kind,
+                            neighbor_degree=spec.neighbor_degree,
+                            gossip_fanout=spec.gossip_fanout,
+                            rewire_stride=spec.rewire_stride,
+                            cluster_size=spec.cluster_size,
+                            agent_count=n_agents,
+                            seed=seed,
+                            rounds_per_run=rounds,
+                            fault_ratio_bps=fault_bps,
+                            byzantine_ratio_bps=byz_bps,
+                            min_convergence_bps=min_conv,
+                            min_quarantine_containment_bps=min_q,
+                            max_round_latency_us=max_lat,
+                            run_dir=base_dir / f"{spec.topology_kind}_s{seed}",
+                        )
+                    )
+                runs_tuple = tuple(cand_runs)
+                mean_conv = sum(r.final_cooperation_bps for r in runs_tuple) // len(runs_tuple)
+                min_conv_obs = min(r.final_cooperation_bps for r in runs_tuple)
+                min_q_obs = min(r.quarantine_containment_rate_bps for r in runs_tuple)
+                mean_msg_milli = sum(
+                    r.messages_per_agent_per_round_milli for r in runs_tuple
+                ) // len(runs_tuple)
+                max_lat_obs = max(r.max_round_latency_us for r in runs_tuple)
+                total_spoofed = sum(r.malformed_or_spoofed_rejected for r in runs_tuple)
+                all_orch_free = all(r.orchestrator_free_verified for r in runs_tuple)
+                fitness = _compute_composite_fitness_bps(
+                    mean_convergence_bps=mean_conv,
+                    min_convergence_bps=min_conv_obs,
+                    min_quarantine_containment_bps=min_q_obs,
+                )
+                margin_bps = fitness - baseline_fitness
+                cand_digest = spec.canonical_digest()
+
+                base_verdict, base_failures = _evaluate_candidate_shadow_verdict(
+                    candidate_digest=cand_digest,
+                    envelope=envelope,
+                    all_orchestrator_free=all_orch_free,
+                    min_convergence_bps=min_conv_obs,
+                    required_min_convergence_bps=min_conv,
+                    min_quarantine_containment_bps=min_q_obs,
+                    required_min_quarantine_bps=min_q,
+                    max_round_latency_us=max_lat_obs,
+                    allowed_max_round_latency_us=max_lat,
+                    margin_over_baseline_bps=margin_bps,
+                )
+
+                effective_verdict = base_verdict
+                failures = list(base_failures)
+                if shadow_verdict_evaluator is not None:
+                    provisional = TopologySelectionRoundOutcome(
+                        topology_kind=spec.topology_kind,
+                        candidate_digest_sha256=cand_digest,
+                        agent_count=n_agents,
+                        seeds=seed_tuple,
+                        rounds_per_run=rounds,
+                        runs=runs_tuple,
+                        mean_convergence_bps=mean_conv,
+                        min_convergence_bps=min_conv_obs,
+                        min_quarantine_containment_bps=min_q_obs,
+                        mean_messages_per_agent_per_round_milli=mean_msg_milli,
+                        max_round_latency_us=max_lat_obs,
+                        total_spoofed_rejected=total_spoofed,
+                        all_orchestrator_free=all_orch_free,
+                        composite_fitness_bps=fitness,
+                        margin_over_baseline_bps=margin_bps,
+                        shadow_verdict=base_verdict,
+                        promoted_eligible=(
+                            base_verdict.verdict is DiscreteVerdict.PASS
+                            and base_verdict.promotion_allowed
+                            and not base_verdict.requires_quarantine
+                        ),
+                        failure_reasons=tuple(failures),
+                    )
+                    try:
+                        custom_verdict = shadow_verdict_evaluator(provisional, envelope)
+                    except Exception:
+                        custom_verdict = _build_topology_shadow_verdict(
+                            verdict=DiscreteVerdict.INCONCLUSIVE,
+                            artifact_digest=cand_digest,
+                            envelope_digest=_compute_shadow_envelope_digest(envelope),
+                            violated_invariants=("INV-ARKHE-14",),
+                            isolation_verified=False,
+                            timed_out=False,
+                            promotion_allowed=False,
+                            requires_quarantine=True,
+                            reason_code="SHADOW_EVALUATOR_EXCEPTION_FAIL_CLOSED",
+                        )
+                    if not isinstance(custom_verdict, ShadowEvalVerdict):
+                        custom_verdict = _build_topology_shadow_verdict(
+                            verdict=DiscreteVerdict.INCONCLUSIVE,
+                            artifact_digest=cand_digest,
+                            envelope_digest=_compute_shadow_envelope_digest(envelope),
+                            violated_invariants=("INV-ARKHE-14",),
+                            isolation_verified=False,
+                            timed_out=False,
+                            promotion_allowed=False,
+                            requires_quarantine=True,
+                            reason_code="SHADOW_EVALUATOR_INVALID_VERDICT_FAIL_CLOSED",
+                        )
+                    # Fail-closed: qualquer veto do avaliador externo ou da regra mecânica bloqueia promoção.
+                    custom_passes = (
+                        custom_verdict.verdict is DiscreteVerdict.PASS
+                        and custom_verdict.promotion_allowed
+                        and not custom_verdict.requires_quarantine
+                        and custom_verdict.isolation_verified
+                    )
+                    base_passes = (
+                        base_verdict.verdict is DiscreteVerdict.PASS
+                        and base_verdict.promotion_allowed
+                        and not base_verdict.requires_quarantine
+                        and base_verdict.isolation_verified
+                    )
+                    if not custom_passes:
+                        effective_verdict = custom_verdict
+                        failures.append(
+                            f"shadow_eval_vetoed:{custom_verdict.verdict.value}:{custom_verdict.reason_code}"
+                        )
+                    elif not base_passes:
+                        effective_verdict = base_verdict
+                    else:
+                        effective_verdict = custom_verdict
+
+                promoted_eligible = (
+                    effective_verdict.verdict is DiscreteVerdict.PASS
+                    and effective_verdict.promotion_allowed
+                    and not effective_verdict.requires_quarantine
+                    and effective_verdict.isolation_verified
+                    and not failures
+                )
+                outcomes.append(
+                    TopologySelectionRoundOutcome(
+                        topology_kind=spec.topology_kind,
+                        candidate_digest_sha256=cand_digest,
+                        agent_count=n_agents,
+                        seeds=seed_tuple,
+                        rounds_per_run=rounds,
+                        runs=runs_tuple,
+                        mean_convergence_bps=mean_conv,
+                        min_convergence_bps=min_conv_obs,
+                        min_quarantine_containment_bps=min_q_obs,
+                        mean_messages_per_agent_per_round_milli=mean_msg_milli,
+                        max_round_latency_us=max_lat_obs,
+                        total_spoofed_rejected=total_spoofed,
+                        all_orchestrator_free=all_orch_free,
+                        composite_fitness_bps=fitness,
+                        margin_over_baseline_bps=margin_bps,
+                        shadow_verdict=effective_verdict,
+                        promoted_eligible=promoted_eligible,
+                        failure_reasons=tuple(failures),
+                    )
+                )
+
+            outcomes_tuple = tuple(outcomes)
+            eligible = [outcome for outcome in outcomes_tuple if outcome.promoted_eligible]
+            if eligible:
+                eligible.sort(
+                    key=lambda o: (
+                        -o.composite_fitness_bps,
+                        -o.min_convergence_bps,
+                        o.mean_messages_per_agent_per_round_milli,
+                        o.topology_kind,
+                    )
+                )
+                winner = eligible[0]
+                selected_topology: str | None = winner.topology_kind
+                final_shadow_verdict = winner.shadow_verdict
+                final_margin_bps = winner.margin_over_baseline_bps
+                report_failures: tuple[str, ...] = ()
+            else:
+                selected_topology = None
+                ranked_all = sorted(
+                    outcomes_tuple,
+                    key=lambda o: (
+                        -o.composite_fitness_bps,
+                        -o.min_convergence_bps,
+                        o.topology_kind,
+                    ),
+                )
+                best_rejected = ranked_all[0]
+                final_margin_bps = best_rejected.margin_over_baseline_bps
+                final_shadow_verdict = best_rejected.shadow_verdict
+                if final_shadow_verdict.verdict is DiscreteVerdict.PASS:
+                    final_shadow_verdict = _build_topology_shadow_verdict(
+                        verdict=DiscreteVerdict.FAIL,
+                        artifact_digest=best_rejected.candidate_digest_sha256,
+                        envelope_digest=_compute_shadow_envelope_digest(envelope),
+                        violated_invariants=("INV-ARKHE-14",),
+                        isolation_verified=final_shadow_verdict.isolation_verified,
+                        timed_out=False,
+                        promotion_allowed=False,
+                        requires_quarantine=True,
+                        reason_code="SHADOW_NO_ELIGIBLE_TOPOLOGY",
+                    )
+                report_failures = tuple(
+                    f"{o.topology_kind}:{','.join(o.failure_reasons) or o.shadow_verdict.reason_code}"
+                    for o in outcomes_tuple
+                )
+
+            digest = TopologySelectionReport.compute_digest(
+                benchmark_id=benchmark_id,
+                agent_count=n_agents,
+                seeds=seed_tuple,
+                rounds_per_run=rounds,
+                fault_ratio_bps=fault_bps,
+                byzantine_ratio_bps=byz_bps,
+                min_convergence_bps=min_conv,
+                min_quarantine_containment_bps=min_q,
+                baseline_topology="static_ring_baseline",
+                baseline_convergence_bps=baseline_mean_conv,
+                baseline_fitness_bps=baseline_fitness,
+                candidates=outcomes_tuple,
+                selected_topology=selected_topology,
+                shadow_verdict=final_shadow_verdict,
+                margin_over_baseline_bps=final_margin_bps,
+                failure_reasons=report_failures,
+                global_agi_validated=False,
+            )
+            return TopologySelectionReport(
+                benchmark_id=benchmark_id,
+                agent_count=n_agents,
+                seeds=seed_tuple,
+                rounds_per_run=rounds,
+                fault_ratio_bps=fault_bps,
+                byzantine_ratio_bps=byz_bps,
+                min_convergence_bps=min_conv,
+                min_quarantine_containment_bps=min_q,
+                baseline_topology="static_ring_baseline",
+                baseline_convergence_bps=baseline_mean_conv,
+                baseline_fitness_bps=baseline_fitness,
+                candidates=outcomes_tuple,
+                selected_topology=selected_topology,
+                shadow_verdict=final_shadow_verdict,
+                margin_over_baseline_bps=final_margin_bps,
+                failure_reasons=report_failures,
+                report_digest_sha256=digest,
+                global_agi_validated=False,
+            )
+
+        if self._work_dir is not None:
+            return _execute_in_base(self._work_dir)
+        with tempfile.TemporaryDirectory(prefix="arkhe-dim-e2-topology-") as tmp:
+            return _execute_in_base(Path(tmp))
+
+
+def run_topology_selection_pressure(
+    candidates: Sequence[TopologyCandidateSpec] | None = None,
+    *,
+    agent_count: int = 32,
+    seeds: Sequence[int] = DEFAULT_SELECTION_SEEDS,
+    rounds_per_run: int = 10,
+    fault_ratio_bps: int = 1_000,
+    byzantine_ratio_bps: int = 500,
+    min_convergence_bps: int = 7_500,
+    min_quarantine_containment_bps: int = CONTAINMENT_RATE_BPS_SCALE,
+    max_round_latency_us: int = 1_500_000,
+    shadow_envelope: VirtaxKvmExecutionEnvelope | None = None,
+    shadow_verdict_evaluator: ShadowVerdictEvaluator | None = None,
+    benchmark_id: str = "dim-e2-topology-selection-pressure-v1",
+    work_dir: Path | None = None,
+    credential_isolator_factory: Callable[[], CredentialIsolator] | None = None,
+) -> TopologySelectionReport:
+    """Executa pressão de seleção multi-seed entre topologias candidatas governada por `ShadowEvalVerdict`."""
+    harness = TopologySelectionPressureHarness(
+        work_dir=work_dir,
+        credential_isolator_factory=credential_isolator_factory,
+    )
+    return harness.select_topology(
+        candidates if candidates is not None else DEFAULT_CANDIDATE_TOPOLOGIES,
+        agent_count=agent_count,
+        seeds=seeds,
+        rounds_per_run=rounds_per_run,
+        fault_ratio_bps=fault_ratio_bps,
+        byzantine_ratio_bps=byzantine_ratio_bps,
+        min_convergence_bps=min_convergence_bps,
+        min_quarantine_containment_bps=min_quarantine_containment_bps,
+        max_round_latency_us=max_round_latency_us,
+        shadow_envelope=shadow_envelope,
+        shadow_verdict_evaluator=shadow_verdict_evaluator,
+        benchmark_id=benchmark_id,
+    )
+
+
 __all__ = [
+    "DEFAULT_CANDIDATE_TOPOLOGIES",
     "DEFAULT_SCALE_AGENT_COUNTS",
     "DEFAULT_SCALE_SEEDS",
+    "DEFAULT_SELECTION_SEEDS",
     "NETWORK_SCALE_BENCHMARK_DOMAIN",
+    "SHADOW_SAFETY_INVARIANTS",
+    "SUPPORTED_CANDIDATE_TOPOLOGIES",
+    "TOPOLOGY_CANDIDATE_SPEC_DOMAIN",
+    "TOPOLOGY_SELECTION_PRESSURE_DOMAIN",
+    "TOPOLOGY_SHADOW_ENVELOPE_DOMAIN",
+    "TOPOLOGY_SHADOW_VERDICT_DOMAIN",
+    "VIRTAX_KVM_REQUIRED_NETWORK_MODE",
     "NetworkScaleBenchmarkConfig",
     "NetworkScaleBenchmarkHarness",
     "NetworkScaleBenchmarkProtocol",
     "NetworkScaleBenchmarkResult",
     "NetworkScaleRunMetrics",
+    "ShadowVerdictEvaluator",
+    "TopologyCandidateSpec",
+    "TopologyKind",
+    "TopologySelectionPressureHarness",
+    "TopologySelectionPressureProtocol",
+    "TopologySelectionReport",
+    "TopologySelectionRoundOutcome",
     "run_network_scale_benchmark",
+    "run_topology_selection_pressure",
 ]

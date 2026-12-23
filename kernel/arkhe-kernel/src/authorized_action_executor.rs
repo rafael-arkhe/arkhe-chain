@@ -50,6 +50,7 @@ pub use arkhe_metacognition::{
     AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
     TauEpistemicStatus, NOISE_THRESHOLD,
 };
+pub use arkhe_safety_core::{canonical_joint_actuator_id, CANONICAL_JOINT_ACTUATOR_IDS};
 use arkhe_safety_mcu::REJECTED_INVALID_JOINT_INDEX;
 use arkhe_safety_mcu::{
     compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
