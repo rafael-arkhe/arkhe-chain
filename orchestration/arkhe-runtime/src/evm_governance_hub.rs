@@ -246,15 +246,17 @@ impl EvmGovernanceHubClient {
             "method": method,
             "params": params,
         });
-        let resp: Value = self
-            .http
-            .post(&self.rpc_url)
-            .json(&payload)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let req = self.http.post(&self.rpc_url).json(&payload);
+        let resp: Value = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
