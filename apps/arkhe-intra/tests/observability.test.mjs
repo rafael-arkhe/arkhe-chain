@@ -584,10 +584,11 @@ test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e
   );
 });
 
-test('Makefile acopla observability.test.mjs no alvo check-contracts', () => {
+test('Makefile e ci.yml acoplam observability.test.mjs', () => {
   const makefileText = readFileSync(new URL('../../../Makefile', import.meta.url), 'utf8');
   const packageJson = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
-  const match = makefileText.match(/^check-contracts:\s*\n((?:\t[^\n]*\n?)+)/m);
+  const ciWorkflowText = readFileSync(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const match = makefileText.match(/^check-contracts:\s*\r?\n((?:\t[^\r\n]*\r?\n?)+)/m);
   assert.ok(match, 'Alvo `check-contracts:` não encontrado no Makefile.');
   assert.match(
     match[1],
@@ -598,6 +599,26 @@ test('Makefile acopla observability.test.mjs no alvo check-contracts', () => {
     String(packageJson.scripts?.['test:load:budgets'] ?? ''),
     /node --test apps\/arkhe-intra\/tests\/observability\.test\.mjs/,
     'Script `test:load:budgets` no package.json deve invocar `node --test apps/arkhe-intra/tests/observability.test.mjs`.',
+  );
+
+  const surfacesJobMatch = ciWorkflowText.match(
+    /^  surfaces-and-wasm:\r?\n([\s\S]*?)(?=^  [a-zA-Z0-9_-]+:\r?\n|(?![\s\S]))/m,
+  );
+  assert.ok(surfacesJobMatch, 'Job `surfaces-and-wasm` não encontrado em .github/workflows/ci.yml.');
+  assert.match(
+    surfacesJobMatch[1],
+    /^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm test:load:budgets\b/m,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `pnpm test:load:budgets`.',
+  );
+
+  const aggregatorMatch = ciWorkflowText.match(
+    /^  ci-evidence-gate:\r?\n([\s\S]*?)(?=^  [a-zA-Z0-9_-]+:\r?\n|(?![\s\S]))/m,
+  );
+  assert.ok(aggregatorMatch, 'Job agregador `ci-evidence-gate` não encontrado em .github/workflows/ci.yml.');
+  assert.match(
+    aggregatorMatch[1],
+    /^[ \t]*-[ \t]+surfaces-and-wasm\b/m,
+    'Job agregador `ci-evidence-gate` em .github/workflows/ci.yml deve listar `surfaces-and-wasm` em `needs`.',
   );
 });
 
