@@ -513,6 +513,7 @@ owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_harness_root = "cognition/arkhe-runtime/arkhe_runtime"
 allowed_paths = [
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/__init__.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_harness/agent_suite_50.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/decomposition.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/harness_ratio.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/instrument.py",

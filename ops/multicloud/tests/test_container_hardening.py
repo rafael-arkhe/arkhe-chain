@@ -40,6 +40,8 @@ NONROOT_DOCKERFILES = (
     "ops/solana-swap-firewall/Dockerfile.gateway",
     "deploy/federation/Dockerfile.arkhe-runtime",
     "testnet/docker/Dockerfile",
+    "kernel/arkhe-chain/testnet/docker/Dockerfile",
+    "integration/arkhe-crm-bridge/receipt-receiver/deploy/Dockerfile",
     "packaging/core/deploy/Dockerfile",
     "apps/arkhe-ask/Dockerfile",
     "apps/arkhe-intra/Dockerfile",

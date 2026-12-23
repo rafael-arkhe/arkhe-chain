@@ -239,5 +239,5 @@
     "tests\\provenance-broker\\v3.1\\extensions-v2\\fixtures\\V2-ROLLBACK-VALID-OLD-PROOF.json": "9cb5070fd802a904d00720c41e82f42a19fc0f96869971774cd09e409e0090de",
     "tests\\provenance-broker\\v3.1\\fixtures\\P-02.json": "ede213fbbc78dc6df722e4afb36a28597286ae7c428e1c016eaeef0fd9d77ef7"
   },
-  "source_code_sha256": "8f46af9d37a0140f4f776a7da0be4f8587ae3cf9f294e6fad7c9b5019f411af5"
+  "source_code_sha256": "4a1d9a87fa467c66a2cb182ec4881620c16aa682c7b22c38c6c1a7f2f4deef4b"
 }
