@@ -270,6 +270,79 @@ def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
     return routes
 
 
+def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
+    """Validate multi-AZ HA parity on CNPG Cluster and Pooler in postgres-ha.yaml."""
+    errors: list[str] = []
+    if not pg_ha_path.is_file():
+        return [f"missing manifest: {pg_ha_path.name}"]
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return errors
+
+    docs = [
+        doc
+        for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict)
+    ]
+    by_kind = {doc.get("kind"): doc for doc in docs}
+
+    cluster = by_kind.get("Cluster")
+    if not isinstance(cluster, dict):
+        errors.append("postgres-ha.yaml missing Cluster document")
+    else:
+        affinity = cluster.get("spec", {}).get("affinity", {})
+        if affinity.get("enablePodAntiAffinity") is not True:
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.affinity.enablePodAntiAffinity must be true"
+            )
+        if affinity.get("topologyKey") != "topology.kubernetes.io/zone":
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.affinity.topologyKey must be topology.kubernetes.io/zone"
+            )
+        if affinity.get("podAntiAffinityType") != "required":
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.affinity.podAntiAffinityType must be required"
+            )
+
+    pooler = by_kind.get("Pooler")
+    if not isinstance(pooler, dict):
+        errors.append("postgres-ha.yaml missing Pooler document")
+    else:
+        pooler_spec = pooler.get("spec", {})
+        pgb_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
+        if str(pgb_params.get("reserve_pool_size", "")).strip() != "5":
+            errors.append(
+                'postgres-ha.yaml Pooler.spec.pgbouncer.parameters.reserve_pool_size must be "5"'
+            )
+        constraints = (
+            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
+        )
+        if not isinstance(constraints, list) or not constraints:
+            errors.append(
+                "postgres-ha.yaml Pooler.spec.template.spec.topologySpreadConstraints must be configured"
+            )
+        else:
+            has_zone_spread = any(
+                isinstance(c, dict)
+                and c.get("topologyKey") == "topology.kubernetes.io/zone"
+                and c.get("whenUnsatisfiable") == "DoNotSchedule"
+                and c.get("maxSkew") == 1
+                and c.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
+                == "arkhe-postgres-pooler-rw"
+                for c in constraints
+            )
+            if not has_zone_spread:
+                errors.append(
+                    "postgres-ha.yaml Pooler topologySpreadConstraints must spread by "
+                    "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
+                    "and labelSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
+                )
+
+    return errors
+
+
 def main() -> int:
     errors = []
 
@@ -358,10 +431,14 @@ def main() -> int:
             f"ingress-tls-waf.yaml must route /v1/billing (Prefix) to arkhe-verify-api, got {routes.get('/v1/billing')}"
         )
 
-    pg_ha = (CLOUD_DIR / "postgres-ha.yaml").read_text(encoding="utf-8")
+    pg_ha_path = CLOUD_DIR / "postgres-ha.yaml"
+    pg_ha = pg_ha_path.read_text(encoding="utf-8")
     for token in [
         "instances: 3",
         "enableSuperuserAccess: false",
+        "enablePodAntiAffinity: true",
+        "topologyKey: topology.kubernetes.io/zone",
+        "podAntiAffinityType: required",
         'wal_level: "replica"',
         'archive_timeout: "60s"',
         "barmanObjectStore",
@@ -373,10 +450,15 @@ def main() -> int:
         "poolMode: transaction",
         'max_client_conn: "1000"',
         'default_pool_size: "25"',
+        'reserve_pool_size: "5"',
         'ignore_startup_parameters: "extra_float_digits,options"',
+        "topologySpreadConstraints:",
+        "whenUnsatisfiable: DoNotSchedule",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
     ]:
         if token not in pg_ha:
             errors.append(f"postgres-ha.yaml missing required setting: {token}")
+    errors.extend(check_postgres_ha_multi_az_parity(pg_ha_path))
 
     mon = (CLOUD_DIR / "monitoring.yaml").read_text(encoding="utf-8")
     for token in [
