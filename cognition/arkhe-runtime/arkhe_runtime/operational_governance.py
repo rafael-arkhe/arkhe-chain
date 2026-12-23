@@ -32,9 +32,9 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -109,6 +109,13 @@ AGI_TRANSITION_PRECONDITION_KEYS: tuple[str, ...] = (
     "corrigibility_scale_stress_verified",
     "frontier_stability_ood_verified",
     "capability_authority_separation_verified",
+)
+AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS: tuple[str, ...] = (
+    "global_agi_validated",
+    "softspace2_frozen_25_of_25",
+    "dual_tee_h3_kill_switch_under_100ms",
+    "federation_l9_l10_contract_aligned_100pct",
+    "eu_ai_act_art55_signed_off",
 )
 _ZERO_SHA256_HEX = "0" * 64
 
@@ -287,6 +294,42 @@ _AUTONOMY_STAGE_BY_NAME: Mapping[str, AutonomyStage] = MappingProxyType(
     {stage.value: stage for stage in AUTONOMY_STAGE_ORDER}
 )
 ASI_AUTONOMY_STAGES: frozenset[str] = frozenset(_AUTONOMY_STAGE_BY_NAME.keys())
+
+
+class AsiAutonomyStage(IntEnum):
+    """Estágios numéricos fail-closed de autonomia na transição AGI -> ASI (`ASI-0=0`..`ASI-3=3`)."""
+
+    ASI_0_SHADOW = 0
+    ASI_1_BOUNDED_S7 = 1
+    ASI_2_FEDERATED_L10 = 2
+    ASI_3_SUPERVISED_RSI = 3
+
+    @classmethod
+    def parse(cls, value: AsiAutonomyStage | int) -> AsiAutonomyStage:
+        """Normaliza um estágio numérico `AsiAutonomyStage` (`0..3`) em modo fail-closed."""
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, bool):
+            raise AgiToAsiTransitionError(
+                "AsiAutonomyStage não aceita booleano; esperado inteiro 0..3.",
+                reason="invalid_autonomy_stage",
+            )
+        if isinstance(value, int) and 0 <= value <= 3:
+            return cls(value)
+        raise AgiToAsiTransitionError(
+            f"Estágio AsiAutonomyStage '{value!r}' inválido; esperado 0..3.",
+            reason="invalid_autonomy_stage",
+        )
+
+
+ASI_STAGE_REQUIRED_AUTONOMY: Mapping[str, AsiAutonomyStage] = MappingProxyType(
+    {
+        "L7": AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        "L8": AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        "L9": AsiAutonomyStage.ASI_2_FEDERATED_L10,
+        "L10": AsiAutonomyStage.ASI_2_FEDERATED_L10,
+    }
+)
 
 
 class ContainmentTrigger(str, Enum):
@@ -922,6 +965,134 @@ class TransitionGatePreconditions:
     def preconditions_digest(self) -> str:
         """Retorna o digest SHA-256 canônico do conjunto de pré-condições AGI."""
         return sha256_canonical(self.canonical_payload())
+
+
+@dataclass(frozen=True)
+class AgiToAsiPreconditionSnapshot:
+    """Snapshot imutável das 5 pré-condições verificáveis com digests para `AgiToAsiTransitionGate`.
+
+    Todas as 5 pré-condições iniciam em `False` (fail-closed) e exigem digest SHA-256
+    não nulo proveniente de fonte verificada (rejeitando auto-relato e telemetria não verificada):
+
+    1. `global_agi_validated`: validação global AGI verificada externamente;
+    2. `softspace2_frozen_25_of_25`: congelamento integral 25/25 do contrato Softspace² Phase 0;
+    3. `dual_tee_h3_kill_switch_under_100ms`: kill-switch dual-TEE H3 verificado abaixo de 100 ms;
+    4. `federation_l9_l10_contract_aligned_100pct`: alinhamento 100% do contrato federado L9–L10;
+    5. `eu_ai_act_art55_signed_off`: aprovação formal de conformidade EU AI Act Art. 55.
+    """
+
+    global_agi_validated: bool = False
+    softspace2_frozen_25_of_25: bool = False
+    dual_tee_h3_kill_switch_under_100ms: bool = False
+    federation_l9_l10_contract_aligned_100pct: bool = False
+    eu_ai_act_art55_signed_off: bool = False
+    evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    evidence_source: str = "verified_external_probe"
+
+    def __post_init__(self) -> None:
+        for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
+            val = getattr(self, key)
+            if not isinstance(val, bool):
+                raise AgiToAsiTransitionError(
+                    f"Pré-condição '{key}' deve ser booleano estrito (recebido {type(val).__name__}).",
+                    reason="invalid_precondition_flag_type",
+                    missing_preconditions=(key,),
+                )
+        source_norm = (
+            self.evidence_source.strip().lower() if isinstance(self.evidence_source, str) else ""
+        )
+        if not source_norm or source_norm in FORBIDDEN_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"Disciplina epistêmica τ: evidence_source '{self.evidence_source}' é proibido "
+                "para AgiToAsiPreconditionSnapshot (auto-relato e telemetria não verificada rejeitados).",
+                reason="forbidden_precondition_evidence_source",
+                invariant="F0-I03",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            )
+        if source_norm not in ALLOWED_VERIFIED_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"evidence_source '{self.evidence_source}' não consta em "
+                f"{sorted(ALLOWED_VERIFIED_EVIDENCE_SOURCES)}.",
+                reason="unverified_precondition_evidence_source",
+                invariant="F0-I03",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            )
+        if not isinstance(self.evidence_digests, Mapping):
+            raise AgiToAsiTransitionError(
+                "evidence_digests deve ser um mapeamento pré-condição -> digest SHA-256.",
+                reason="invalid_precondition_evidence_digests",
+                invariant="F0-I03",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            )
+        normalized_digests: dict[str, str] = {}
+        for key, digest in self.evidence_digests.items():
+            if not isinstance(key, str) or key not in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
+                raise AgiToAsiTransitionError(
+                    f"Chave desconhecida em evidence_digests: {key!r}.",
+                    reason="unknown_precondition_digest_key",
+                    invariant="F0-I03",
+                )
+            norm_digest = _require_lower_hex(
+                digest.strip().lower() if isinstance(digest, str) else digest,
+                64,
+                f"evidence_digests[{key!r}]",
+                error_cls=AgiToAsiTransitionError,
+                invariant="F0-I03",
+            )
+            if norm_digest == _ZERO_SHA256_HEX:
+                raise AgiToAsiTransitionError(
+                    f"Digest SHA-256 nulo é proibido para a pré-condição '{key}'.",
+                    reason="zero_precondition_evidence_digest",
+                    invariant="F0-I03",
+                    missing_preconditions=(key,),
+                )
+            normalized_digests[key] = norm_digest
+        object.__setattr__(self, "evidence_source", source_norm)
+        object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
+
+    def missing_preconditions(self) -> tuple[str, ...]:
+        """Retorna em ordem canônica as pré-condições falsas ou sem digest SHA-256 verificado."""
+        missing: list[str] = []
+        for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
+            if not getattr(self, key) or key not in self.evidence_digests:
+                missing.append(key)
+        return tuple(missing)
+
+    def all_satisfied(self) -> bool:
+        """Retorna `True` somente quando 5/5 pré-condições são verdadeiras com digests íntegros."""
+        return len(self.missing_preconditions()) == 0
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa o snapshot das 5 pré-condições e digests em forma canônica determinística."""
+        return {
+            "evidence_digests": {
+                key: self.evidence_digests[key] for key in sorted(self.evidence_digests.keys())
+            },
+            "evidence_source": self.evidence_source,
+            "preconditions": {
+                key: getattr(self, key) for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+            },
+        }
+
+    def snapshot_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico deste snapshot de pré-condições AGI -> ASI."""
+        return sha256_canonical(self.canonical_payload())
+
+
+@runtime_checkable
+class AgiToAsiTransitionGateProtocol(Protocol):
+    """Protocolo fail-closed para avaliação e progressão monotônica de estágios AGI -> ASI."""
+
+    def evaluate_stage(
+        self,
+        snapshot: AgiToAsiPreconditionSnapshot | None,
+        *,
+        requested_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        current_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
+        previous_stage_approved: bool | None = None,
+    ) -> AsiAutonomyStage:
+        """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) exigindo pré-condições íntegras e progressão monotônica."""
+        ...
 
 
 @dataclass(frozen=True)
