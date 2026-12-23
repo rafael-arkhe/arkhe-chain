@@ -233,7 +233,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
   assert.match(appSrc, /router\.push\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
   assert.match(appSrc, /missingCaseNotice/);
   assert.match(appSrc, /Copiar link do processo/);
-  assert.match(appSrc, /navigator\.clipboard\.writeText/);
+  assert.match(appSrc, /copyTextToClipboard/);
+  assert.doesNotMatch(appSrc, /navigator\.clipboard\.writeText/);
   assert.match(appSrc, /role="status" aria-live="polite" aria-atomic="true">\{linkStatus\}/);
 });
 
@@ -957,6 +958,88 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
     verifyTabSrc,
     /<input[^>]*value=\{checkpoint\}[^>]*disabled=\{busy\}[^>]*onChange=/,
     'Aba verify deve aplicar disabled={busy} no <input value={checkpoint}>',
+  );
+});
+
+test('test_govtech_app_copy_case_link_handles_clipboard_failure_and_cleans_timers', async () => {
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../../arkhe-intra/lib/client.ts');
+
+  // 1. Simula navigator.clipboard = undefined e writeText rejeitado sem rejeição não tratada
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+
+  // 2. Contrato consumidor em components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-app.tsx deve importar copyTextToClipboard de @intra/lib/client',
+  );
+  assert.equal(
+    appSrc.includes('navigator.clipboard'),
+    false,
+    'govtech-app.tsx não deve acessar navigator.clipboard diretamente',
+  );
+
+  const copyCaseMatch = appSrc.match(
+    /async function copyCaseLink\s*\([\s\S]*?\n  \}/,
+  );
+  assert.ok(copyCaseMatch, 'copyCaseLink deve existir em components/govtech-app.tsx');
+  const copyCaseBody = copyCaseMatch[0];
+
+  assert.match(
+    copyCaseBody,
+    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*canonicalUrl\s*\);/,
+    'copyCaseLink deve usar copyTextToClipboard(canonicalUrl)',
+  );
+  assert.match(
+    copyCaseBody,
+    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setLinkCopied\(\s*true\s*\)[\s\S]*?setLinkStatus\(\s*'Link do processo copiado\.'\s*\)/,
+    'copyCaseLink deve atualizar linkCopied = true e linkStatus ao copiar com sucesso',
+  );
+  assert.match(
+    copyCaseBody,
+    /else\s*\{[\s\S]*?setLinkCopied\(\s*false\s*\)[\s\S]*?setLinkStatus\(/,
+    'copyCaseLink deve resetar linkCopied = false e exibir erro amigável em pt-BR quando falhar',
+  );
+  assert.match(
+    appSrc,
+    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*linkTimerRef\.current\s*\)/,
+    'govtech-app.tsx deve limpar linkTimerRef.current no useEffect de desmontagem',
   );
 });
 
