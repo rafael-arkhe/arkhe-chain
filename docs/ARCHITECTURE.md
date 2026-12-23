@@ -131,10 +131,11 @@ Os movimentos são registrados em `docs/architecture/moves.json` e
 
 ## Gates de alinhamento
 
-`python scripts/check_architecture.py` compara `Cargo.toml` com
-`rust_members`, os `package.json` com `node_packages`, e os `Cargo.toml`
-descobertos com o workspace único depois de excluir `vendor_roots` e
-`independent_workspaces`. Também exige nomes únicos, dependências locais dentro
+`python scripts/check_architecture.py` deriva os membros ativos do workspace
+Rust a partir de `architecture-registry.toml` (fonte canônica única, sem
+duplicação de `rust_members` em `config/architecture.json`), compara os
+`package.json` com `node_packages`, e valida os `Cargo.toml` descobertos com o
+workspace único depois de excluir `vendor_roots` e `independent_workspaces`. Também exige nomes únicos, dependências locais dentro
 da raiz, ausência dos workspaces e locks antigos, e hashes das migrações
 publicadas. Os hashes dos scripts de migração são independentes da posição dos
 arquivos e continuam compatíveis com SQLx.
