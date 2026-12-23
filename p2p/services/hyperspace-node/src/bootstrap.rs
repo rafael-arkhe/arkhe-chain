@@ -9,8 +9,10 @@ use arkhe_crypto::{
     GatewayTrustPolicy, GatewayTrustRoot, MlDsa65PublicKey, MLDSA65_PUBLIC_KEY_LEN,
 };
 use ed25519_dalek::VerifyingKey;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,8 @@ pub enum BootstrapConfigError {
     InvalidGatewayPolicy(String),
     #[error("comitê inválido no campo '{field}': {detail}")]
     InvalidCommittee { field: String, detail: String },
+    #[error("validador inválido em '{field}': {detail}")]
+    InvalidValidator { field: String, detail: String },
 }
 
 /// Especificação serializável de um peer autenticado no manifesto JSON.
@@ -77,7 +81,63 @@ pub struct BootstrapGatewayPolicySpec {
     pub required_quorum: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Especificação serializável de um validador L1 (ML-DSA-65) no manifesto JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapValidatorSpec {
+    pub node_id: String,
+    pub mldsa65_pubkey_hex: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RawValidators(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for RawValidators {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawValidatorsVisitor;
+
+        impl<'de> Visitor<'de> for RawValidatorsVisitor {
+            type Value = RawValidators;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "um mapa JSON {node_id: mldsa65_pubkey_hex} ou lista de objetos {node_id, mldsa65_pubkey_hex}",
+                )
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some((node_id, pubkey_hex)) = map.next_entry::<String, String>()? {
+                    entries.push((node_id, pubkey_hex));
+                }
+                Ok(RawValidators(entries))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some(spec) = seq.next_element::<BootstrapValidatorSpec>()? {
+                    entries.push((spec.node_id, spec.mldsa65_pubkey_hex));
+                }
+                Ok(RawValidators(entries))
+            }
+        }
+
+        deserializer
+            .deserialize_any(RawValidatorsVisitor)
+            .map_err(de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBootstrapManifest {
     #[serde(default)]
@@ -92,6 +152,8 @@ struct RawBootstrapManifest {
     trusted_mmr_ed25519_keys: Vec<String>,
     #[serde(default)]
     gateway_policy: Option<BootstrapGatewayPolicySpec>,
+    #[serde(default)]
+    validators: RawValidators,
 }
 
 /// Configuração validada de bootstrap P2P aplicada ao [`crate::consensus::MysticetiConsensusEngine`].
@@ -103,6 +165,7 @@ pub struct HyperspaceBootstrapConfig {
     pub trusted_mmr_pqc_keys: Vec<MlDsa65PublicKey>,
     pub trusted_mmr_ed25519_keys: Vec<[u8; 32]>,
     pub gateway_policy: Option<GatewayTrustPolicy>,
+    pub validators: BTreeMap<String, MlDsa65PublicKey>,
 }
 
 fn decode_ed25519_pubkey_hex(field: &str, raw_hex: &str) -> Result<[u8; 32], BootstrapConfigError> {
@@ -246,6 +309,28 @@ impl HyperspaceBootstrapConfig {
             None
         };
 
+        let mut validators = BTreeMap::new();
+        for (idx, (node_id, pubkey_hex)) in manifest.validators.0.into_iter().enumerate() {
+            let field = format!("validators[{idx}]");
+            if node_id.trim().is_empty() {
+                return Err(BootstrapConfigError::InvalidValidator {
+                    field,
+                    detail: "node_id não pode ser vazio".to_string(),
+                });
+            }
+            if validators.contains_key(&node_id) {
+                return Err(BootstrapConfigError::InvalidValidator {
+                    field,
+                    detail: format!("node_id duplicado: '{node_id}'"),
+                });
+            }
+            let pk = decode_mldsa65_pubkey_hex(
+                &format!("validators.{node_id}.mldsa65_pubkey_hex"),
+                &pubkey_hex,
+            )?;
+            validators.insert(node_id, pk);
+        }
+
         Ok(Self {
             peers,
             allowed_clients,
@@ -253,6 +338,7 @@ impl HyperspaceBootstrapConfig {
             trusted_mmr_pqc_keys,
             trusted_mmr_ed25519_keys,
             gateway_policy,
+            validators,
         })
     }
 }
@@ -481,5 +567,76 @@ mod tests {
 
         let missing = CommitteeManifest::from_file("/tmp/nao-existe-hyperspace-committee.json");
         assert!(matches!(missing, Err(BootstrapConfigError::Io { .. })));
+    }
+
+    #[test]
+    fn test_bootstrap_config_parses_validators_map_and_list_and_rejects_invalid_entries() {
+        let val_a = MlDsa65KeyPair::generate();
+        let val_b = MlDsa65KeyPair::generate();
+        let pk_a_hex = hex::encode(&val_a.public.key_bytes);
+        let pk_b_hex = hex::encode(&val_b.public.key_bytes);
+
+        let map_json = serde_json::json!({
+            "validators": {
+                "node-a": pk_a_hex,
+                "node-b": pk_b_hex
+            }
+        });
+        let cfg_map = HyperspaceBootstrapConfig::from_json_str(&map_json.to_string())
+            .expect("mapa de validadores válido deve ser aceito");
+        assert_eq!(cfg_map.validators.len(), 2);
+        assert_eq!(cfg_map.validators.get("node-a"), Some(&val_a.public));
+        assert_eq!(cfg_map.validators.get("node-b"), Some(&val_b.public));
+
+        let list_json = serde_json::json!({
+            "validators": [
+                { "node_id": "node-a", "mldsa65_pubkey_hex": pk_a_hex },
+                { "node_id": "node-b", "mldsa65_pubkey_hex": pk_b_hex }
+            ]
+        });
+        let cfg_list = HyperspaceBootstrapConfig::from_json_str(&list_json.to_string())
+            .expect("lista de validadores válida deve ser aceita");
+        assert_eq!(cfg_list.validators, cfg_map.validators);
+
+        // Chave ML-DSA-65 com tamanho diferente de 1952 bytes deve falhar fechado.
+        assert!(matches!(
+            HyperspaceBootstrapConfig::from_json_str(r#"{"validators": {"node-a": "0011"}}"#),
+            Err(BootstrapConfigError::InvalidKeyLength {
+                expected: MLDSA65_PUBLIC_KEY_LEN,
+                actual: 2,
+                ..
+            })
+        ));
+
+        // node_id vazio deve falhar fechado.
+        let empty_id_json = serde_json::json!({
+            "validators": {
+                "   ": pk_a_hex
+            }
+        });
+        assert!(matches!(
+            HyperspaceBootstrapConfig::from_json_str(&empty_id_json.to_string()),
+            Err(BootstrapConfigError::InvalidValidator { .. })
+        ));
+
+        // node_id duplicado em mapa JSON deve falhar fechado.
+        let dup_map_raw =
+            format!(r#"{{"validators": {{"node-a": "{pk_a_hex}", "node-a": "{pk_b_hex}"}}}}"#);
+        assert!(matches!(
+            HyperspaceBootstrapConfig::from_json_str(&dup_map_raw),
+            Err(BootstrapConfigError::InvalidValidator { .. })
+        ));
+
+        // node_id duplicado em lista JSON deve falhar fechado.
+        let dup_list_json = serde_json::json!({
+            "validators": [
+                { "node_id": "node-a", "mldsa65_pubkey_hex": pk_a_hex },
+                { "node_id": "node-a", "mldsa65_pubkey_hex": pk_b_hex }
+            ]
+        });
+        assert!(matches!(
+            HyperspaceBootstrapConfig::from_json_str(&dup_list_json.to_string()),
+            Err(BootstrapConfigError::InvalidValidator { .. })
+        ));
     }
 }

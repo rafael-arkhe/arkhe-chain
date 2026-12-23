@@ -100,6 +100,55 @@ async fn main() {
         None
     };
 
+    let bootstrap_config: Option<(PathBuf, HyperspaceBootstrapConfig)> =
+        if let Some(config_path) = bootstrap_config_path {
+            match HyperspaceBootstrapConfig::from_file(&config_path) {
+                Ok(cfg) => Some((config_path, cfg)),
+                Err(err) => {
+                    tracing::error!(
+                        service = "hyperspace-node",
+                        bootstrap_config_path = %config_path.display(),
+                        error = %err,
+                        "Falha fail-closed ao carregar manifesto de bootstrap P2P"
+                    );
+                    eprintln!(
+                        "Falha ao carregar manifesto de bootstrap P2P '{}': {err}",
+                        config_path.display()
+                    );
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+    let bootstrap_validators = bootstrap_config
+        .as_ref()
+        .filter(|(_, cfg)| !cfg.validators.is_empty())
+        .map(|(_, cfg)| cfg.validators.clone());
+
+    let explicit_validators = match (committee_validators, bootstrap_validators) {
+        (Some(committee), Some(bootstrap)) => {
+            if committee != bootstrap {
+                tracing::error!(
+                    service = "hyperspace-node",
+                    committee_validators = committee.len(),
+                    bootstrap_validators = bootstrap.len(),
+                    "Conflito fail-closed: HYPERSPACE_COMMITTEE_PATH e validators de HYPERSPACE_BOOTSTRAP_CONFIG_PATH divergem"
+                );
+                eprintln!(
+                    "Conflito fail-closed: HYPERSPACE_COMMITTEE_PATH e o campo validators de HYPERSPACE_BOOTSTRAP_CONFIG_PATH divergem"
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+            Some(committee)
+        }
+        (Some(committee), None) => Some(committee),
+        (None, Some(bootstrap)) => Some(bootstrap),
+        (None, None) => None,
+    };
+
     let mut engine = if let Some(ref path) = state_path {
         let key_provider: Arc<dyn ValidatorKeyProvider> = if std::env::var(VALIDATOR_KEY_HEX_ENV)
             .ok()
@@ -139,7 +188,7 @@ async fn main() {
             path,
             key_provider,
             transport_key_provider,
-            committee_validators,
+            explicit_validators,
         ) {
             Ok(engine) => engine,
             Err(err) => {
@@ -162,7 +211,7 @@ async fn main() {
             service = "hyperspace-node",
             "Iniciando serviço Arkhe Hyperspace Node em modo volátil explícito (--allow-volatile-state); defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL"
         );
-        if let Some(validators) = committee_validators {
+        if let Some(validators) = explicit_validators {
             let store = match SqliteConsensusStateStore::in_memory() {
                 Ok(store) => Arc::new(store),
                 Err(err) => {
@@ -188,7 +237,7 @@ async fn main() {
                     tracing::error!(
                         service = "hyperspace-node",
                         error = %err,
-                        "Falha ao inicializar motor de consenso volátil com comitê explícito"
+                        "Falha fail-closed ao inicializar motor de consenso volátil com comitê explícito"
                     );
                     eprintln!(
                         "Falha ao inicializar Hyperspace Node volátil com comitê explícito: {err}"
@@ -208,25 +257,8 @@ async fn main() {
         std::process::exit(1);
     };
 
-    if let Some(ref config_path) = bootstrap_config_path {
-        let cfg = match HyperspaceBootstrapConfig::from_file(config_path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                tracing::error!(
-                    service = "hyperspace-node",
-                    bootstrap_config_path = %config_path.display(),
-                    error = %err,
-                    "Falha fail-closed ao carregar manifesto de bootstrap P2P"
-                );
-                eprintln!(
-                    "Falha ao carregar manifesto de bootstrap P2P '{}': {err}",
-                    config_path.display()
-                );
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        if let Err(err) = engine.apply_bootstrap_config(&cfg) {
+    if let Some((ref config_path, ref cfg)) = bootstrap_config {
+        if let Err(err) = engine.apply_bootstrap_config(cfg) {
             tracing::error!(
                 service = "hyperspace-node",
                 bootstrap_config_path = %config_path.display(),
@@ -249,6 +281,7 @@ async fn main() {
             trusted_mmr_pqc_keys = cfg.trusted_mmr_pqc_keys.len(),
             trusted_mmr_ed25519_keys = cfg.trusted_mmr_ed25519_keys.len(),
             gateway_policy_configured = cfg.gateway_policy.is_some(),
+            validators = cfg.validators.len(),
             "Manifesto de bootstrap P2P aplicado com sucesso"
         );
     } else {

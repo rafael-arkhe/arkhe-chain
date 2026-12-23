@@ -1001,8 +1001,8 @@ impl MysticetiConsensusEngine {
     }
 
     /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path` com provedores
-    /// externos para a chave ML-DSA-65 de validador, para a chave Ed25519 de transporte P2P
-    /// e um comitê Mysticeti explícito opcional.
+    /// externos para a chave ML-DSA-65 de validador, chave Ed25519 de transporte P2P e comitê
+    /// Mysticeti explícito opcional de validadores L1 (`validators`).
     pub fn open_with_key_providers_and_validators(
         node_id: String,
         state_path: impl AsRef<Path>,
@@ -1097,6 +1097,11 @@ impl MysticetiConsensusEngine {
                         KeystoreError::CommitteeMismatch { node_id }.to_string(),
                     ));
                 }
+            }
+            if !snapshot.committee.is_empty() && snapshot.committee != explicit {
+                return Err(ConsensusStateError::Persistence(
+                    KeystoreError::CommitteeMismatch { node_id }.to_string(),
+                ));
             }
             state_store.save_committee(&explicit)?;
             explicit

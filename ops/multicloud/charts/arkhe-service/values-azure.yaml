@@ -6,6 +6,12 @@ podLabels:
 # Set workload-specific azure.workload.identity/client-id in environment values.
 serviceAccount:
   annotations: {}
+topologySpread:
+  zone:
+    enabled: true
+    maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
 ingress:
   className: azure-application-gateway
 serviceMesh:
