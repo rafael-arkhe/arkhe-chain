@@ -435,3 +435,202 @@ async fn billing_put_alerts_rejects_unconfigured_email_and_private_webhook_urls(
         .unwrap();
     assert_eq!(ok_email.status(), 200);
 }
+
+#[test]
+fn test_cobrar_1_real_simulated_sink_e2e() {
+    use arkhe_platform::{
+        ChargeCandidateAct, ChargeError, DeterministicChargeEngine, FinalitySinkState,
+        G0GateDecision, Med2DisputePolicy, PspRail, Ring6PolicyContext, Ring6Verdict,
+        SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink, SingleUseChargeToken,
+        RING6_CANONICAL_ESCALATION_PATH, V1_H5_RECONCILIATION_ROUTE, WALKING_SKELETON_AMOUNT_MINOR,
+        WALKING_SKELETON_CURRENCY,
+    };
+    use arkhe_provenance_mcp::billing_api::execute_cobrar_1_real_skeleton;
+
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[99u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let now = 1_766_500_000i64;
+    let purpose_digest = "b".repeat(64);
+    let ledger = BillingLedger::new();
+    let engine = DeterministicChargeEngine::new(
+        verifying_key,
+        Ring6PolicyContext::cobrar_1_real_default(11, 5),
+    );
+
+    // 1. Trilho Stripe simulado: "Cobrar R$ 1,00" (100 centavos BRL) com falha transitória inicial.
+    let stripe_sink = SimulatedStripeSink::with_transient_failures(1);
+    let stripe_act = ChargeCandidateAct::cobrar_1_real(
+        "act-cobrar-1-real-stripe",
+        "org-acme-br",
+        PspRail::Stripe,
+        &purpose_digest,
+        11,
+        5,
+        now - 5,
+        None,
+    );
+    let stripe_nonce = "11111111111111111111111111111111";
+    let stripe_token = SingleUseChargeToken::issue(
+        stripe_nonce,
+        &stripe_act,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+
+    // Primeira tentativa falha no sink PSP -> token SINGLE_USE permanece intacto e ledger não registra.
+    let transient_err = execute_cobrar_1_real_skeleton(
+        &engine,
+        &ledger,
+        &stripe_act,
+        &stripe_token,
+        &stripe_sink,
+        now,
+    )
+    .expect_err("falha transitória do PSP deve falhar fechado sem consumir SINGLE_USE");
+    assert!(matches!(
+        transient_err,
+        ChargeError::PspSinkFailure {
+            rail: PspRail::Stripe,
+            retryable: true,
+            ..
+        }
+    ));
+    assert_eq!(engine.single_use_state(stripe_nonce), None);
+    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 0);
+
+    // Retentativa executa toda a cadeia Candidate Act -> SINGLE_USE -> V1/H5 -> Ring 6 -> G0.
+    let stripe_receipt = execute_cobrar_1_real_skeleton(
+        &engine,
+        &ledger,
+        &stripe_act,
+        &stripe_token,
+        &stripe_sink,
+        now + 1,
+    )
+    .expect("cobrança simulada Stripe de R$ 1,00 deve selar recibo V1/H5");
+    assert_eq!(stripe_receipt.amount_minor, WALKING_SKELETON_AMOUNT_MINOR);
+    assert_eq!(stripe_receipt.currency, WALKING_SKELETON_CURRENCY);
+    assert_eq!(stripe_receipt.fs_state, FinalitySinkState::Consumed);
+    assert_eq!(stripe_receipt.ring6.verdict, Ring6Verdict::Admitted);
+    assert_eq!(
+        stripe_receipt.ring6.escalation_path,
+        RING6_CANONICAL_ESCALATION_PATH
+    );
+    assert_eq!(
+        stripe_receipt.ring6.reconciliation_route,
+        V1_H5_RECONCILIATION_ROUTE
+    );
+    assert!(matches!(
+        stripe_receipt.g0_decision,
+        G0GateDecision::Allow { ref receipt_digest_sha256 }
+            if receipt_digest_sha256 == &stripe_receipt.receipt_digest_sha256
+    ));
+    assert!(stripe_receipt.settlement.simulated);
+    assert!(stripe_receipt
+        .settlement
+        .provider_tx_id
+        .starts_with("pi_sim_"));
+    stripe_receipt
+        .verify_integrity()
+        .expect("recibo V1/H5 Stripe deve passar verificação offline");
+    assert_eq!(stripe_sink.executed_tx_ids().len(), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 1);
+
+    // Replay do token SINGLE_USE já consumido falha fechado sem cobrar novamente.
+    let stripe_replay = execute_cobrar_1_real_skeleton(
+        &engine,
+        &ledger,
+        &stripe_act,
+        &stripe_token,
+        &stripe_sink,
+        now + 2,
+    )
+    .expect_err("replay de token SINGLE_USE deve ser bloqueado");
+    assert_eq!(
+        stripe_replay,
+        ChargeError::SingleUseReplay {
+            nonce_hex: stripe_nonce.to_string(),
+        }
+    );
+    assert_eq!(stripe_sink.executed_tx_ids().len(), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 1);
+
+    // 2. Trilho Pix Automático / MED 2.0 simulado: "Cobrar R$ 1,00" com mandato e E2E BCB.
+    let pix_sink = SimulatedPixAutomaticoMed2Sink::new();
+    let pix_act = ChargeCandidateAct::cobrar_1_real(
+        "act-cobrar-1-real-pix-med2",
+        "org-acme-br",
+        PspRail::PixAutomaticoMed2,
+        &purpose_digest,
+        11,
+        5,
+        now + 3,
+        Some(Med2DisputePolicy {
+            mandate_id: "mandato-acme-br-001".to_string(),
+            med2_enabled: true,
+            dispute_window_hours: 1920,
+            max_auto_debit_minor: WALKING_SKELETON_AMOUNT_MINOR,
+        }),
+    );
+    let pix_nonce = "22222222222222222222222222222222";
+    let pix_token = SingleUseChargeToken::issue(
+        pix_nonce,
+        &pix_act,
+        now,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+
+    let pix_receipt =
+        execute_cobrar_1_real_skeleton(&engine, &ledger, &pix_act, &pix_token, &pix_sink, now + 4)
+            .expect("cobrança simulada Pix Automático/MED 2.0 de R$ 1,00 deve selar recibo V1/H5");
+    assert_eq!(pix_receipt.amount_minor, WALKING_SKELETON_AMOUNT_MINOR);
+    assert_eq!(pix_receipt.currency, WALKING_SKELETON_CURRENCY);
+    assert_eq!(pix_receipt.fs_state, FinalitySinkState::Consumed);
+    assert_eq!(pix_receipt.ring6.verdict, Ring6Verdict::Admitted);
+    let e2e = pix_receipt
+        .settlement
+        .pix_end_to_end_id
+        .as_deref()
+        .expect("Pix Automático deve emitir end_to_end_id BCB");
+    assert_eq!(e2e.len(), 32);
+    assert!(e2e.starts_with('E'));
+    assert!(pix_receipt
+        .settlement
+        .med2_dispute_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("med2_sim_")));
+    pix_receipt
+        .verify_integrity()
+        .expect("recibo V1/H5 Pix Automático/MED 2.0 deve passar verificação offline");
+    assert_eq!(pix_sink.executed_e2e_ids().len(), 1);
+    assert_eq!(engine.v1_journal().len(), 2);
+    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 2);
+
+    // 3. Rejeição fail-closed quando o valor excede o teto do mandato MED 2.0.
+    let mut over_cap_act = pix_act.clone();
+    over_cap_act.act_id = "act-cobrar-over-cap".to_string();
+    over_cap_act.amount_minor = 101;
+    let over_cap_token = SingleUseChargeToken::issue(
+        "33333333333333333333333333333333",
+        &over_cap_act,
+        now,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+    let over_cap_err = execute_cobrar_1_real_skeleton(
+        &engine,
+        &ledger,
+        &over_cap_act,
+        &over_cap_token,
+        &pix_sink,
+        now + 5,
+    )
+    .expect_err("valor acima do teto MED 2.0 deve falhar fechado");
+    assert!(matches!(over_cap_err, ChargeError::Med2PolicyViolation(_)));
+    assert_eq!(pix_sink.executed_e2e_ids().len(), 1);
+}

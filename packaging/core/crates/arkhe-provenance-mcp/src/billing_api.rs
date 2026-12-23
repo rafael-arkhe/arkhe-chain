@@ -1276,6 +1276,45 @@ pub async fn billing_put_alerts_http(
         .into_response()
 }
 
+/// Consumidor de billing do Walking Skeleton "Cobrar R$ 1,00".
+///
+/// Executa a cadeia determinística `Candidate Act -> SINGLE_USE -> V1/H5 -> Ring 6 -> G0`
+/// contra um [`arkhe_platform::ChargeSink`] (Stripe ou Pix Automático / MED 2.0) e registra
+/// o evento de medição idempotente no [`arkhe_platform::BillingLedger`] apenas após a
+/// aprovação `G0GateDecision::Allow`.
+pub fn execute_cobrar_1_real_skeleton(
+    engine: &arkhe_platform::DeterministicChargeEngine,
+    ledger: &arkhe_platform::BillingLedger,
+    act: &arkhe_platform::ChargeCandidateAct,
+    token: &arkhe_platform::SingleUseChargeToken,
+    sink: &dyn arkhe_platform::ChargeSink,
+    now_unix: i64,
+) -> Result<arkhe_platform::ChargeReceiptV1H5, arkhe_platform::ChargeError> {
+    let receipt = engine.execute(act, token, sink, now_unix)?;
+    receipt.verify_integrity()?;
+    let recorded_at = DateTime::<Utc>::from_timestamp(now_unix, 0).unwrap_or_else(Utc::now);
+    let rail_seat = match receipt.psp_rail {
+        arkhe_platform::PspRail::Stripe => "walking-skeleton-stripe",
+        arkhe_platform::PspRail::PixAutomaticoMed2 => "walking-skeleton-pix-med2",
+    };
+    let meter_event = LedgerMeterEvent {
+        tenant_id: receipt.tenant_id.clone(),
+        seat: rail_seat.to_string(),
+        idempotency_key: format!("single_use:{}", receipt.single_use_nonce_hex),
+        receipt_id: receipt.receipt_id.clone(),
+        overall: "PASS".to_string(),
+        units: 1,
+        recorded_at,
+        stripe_usage_record_id: Some(receipt.settlement.provider_tx_id.clone()),
+    };
+    ledger.record_event(meter_event).map_err(|err| {
+        arkhe_platform::ChargeError::ReceiptIntegrityFailure(format!(
+            "falha ao registrar recibo V1/H5 no BillingLedger: {err}"
+        ))
+    })?;
+    Ok(receipt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -607,16 +607,6 @@ pub fn validate_stripe_hosted_url(raw_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Append `client_reference_id=<tenant_id>` to a validated Stripe Payment Link URL.
-pub fn build_payment_link_url(base_url: &str, tenant_id: &str) -> anyhow::Result<String> {
-    validate_stripe_hosted_url(base_url)?;
-    if !valid_id(tenant_id) {
-        anyhow::bail!("tenant_id '{tenant_id}' is not a valid tenant identifier");
-    }
-    let sep = if base_url.contains('?') { '&' } else { '?' };
-    Ok(format!("{base_url}{sep}client_reference_id={tenant_id}"))
-}
-
 /// Configuration for Stripe metered billing, static Payment Links, Customer Portal,
 /// and webhook verification.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
