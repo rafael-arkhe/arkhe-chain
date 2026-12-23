@@ -3,6 +3,12 @@
 import type { ReactNode } from 'react';
 import { LoadingCards, Notice } from '@arkhe/ui';
 
+export interface PublicMainProps {
+  children: ReactNode;
+  className?: string;
+  skipLabel?: string;
+}
+
 export interface QueryPanelStateProps {
   isPending: boolean;
   isError: boolean;

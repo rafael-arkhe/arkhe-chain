@@ -493,3 +493,101 @@ test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.
     );
   }
 });
+
+function collectFilesByExtension(dir, extensions) {
+  const results = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.next' || entry.name === 'dist') continue;
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectFilesByExtension(fullPath, extensions));
+    } else if (
+      extensions.some((ext) => entry.name.endsWith(ext)) &&
+      !entry.name.endsWith('.spec.ts') &&
+      !entry.name.endsWith('.test.ts') &&
+      !entry.name.endsWith('.test.tsx')
+    ) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+test('PublicMain contract renders skip-link + <main id="conteudo" tabIndex={-1}> and wraps publicAccess routes (WCAG 2.2 SC 2.4.1)', () => {
+  const intraUi = stripComments(readFileSync(join(root, 'components/ui.tsx'), 'utf8'));
+  assert.match(
+    intraUi,
+    /export\s+interface\s+PublicMainProps\b/,
+    'components/ui.tsx must export PublicMainProps interface',
+  );
+  assert.match(
+    intraUi,
+    /export\s+function\s+PublicMain\s*\(/,
+    'components/ui.tsx must implement and export PublicMain wrapper',
+  );
+  assert.match(
+    intraUi,
+    /<a\s+className="skip"\s+href="#conteudo">/,
+    'PublicMain must render <a className="skip" href="#conteudo"> skip-link (SC 2.4.1)',
+  );
+  assert.match(
+    intraUi,
+    /<main\s+id="conteudo"\s+tabIndex=\{-1\}[^>]*>/,
+    'PublicMain must render <main id="conteudo" tabIndex={-1}> skip-link target (SC 2.4.1)',
+  );
+
+  for (const relPath of [
+    'app/recuperar/page.tsx',
+    'app/verificar/e02/page.tsx',
+    'app/verificar/pix/page.tsx',
+    'app/login/login-form.tsx',
+  ]) {
+    const source = stripComments(readFileSync(join(root, relPath), 'utf8'));
+    assert.ok(
+      source.includes('<PublicMain'),
+      `${relPath} must use <PublicMain> for consistent skip-link and main landmark (SC 2.4.1)`,
+    );
+    assert.equal(
+      /<main\b/.test(source),
+      false,
+      `${relPath} must not render an ad-hoc <main> wrapper alongside PublicMain`,
+    );
+  }
+});
+
+test('Data table <th> headers across arkhe-intra, arkhe-govtech, preflight, and melodic-lab declare explicit scope (WCAG 2.2 SC 1.3.1)', () => {
+  const targets = [
+    ...collectFilesByExtension(root, ['.tsx']),
+    ...collectFilesByExtension(join(repoRoot, 'apps/arkhe-govtech'), ['.tsx']),
+    ...collectFilesByExtension(join(repoRoot, 'apps/preflight/src'), ['.ts']),
+    ...collectFilesByExtension(join(repoRoot, 'apps/melodic-lab/src'), ['.ts']),
+  ];
+  assert.ok(targets.length > 0, 'Expected source files across target apps');
+
+  const missingScope = [];
+  const missingColgroup = [];
+  for (const filePath of targets) {
+    const source = stripComments(readFileSync(filePath, 'utf8'));
+    for (const tag of extractOpeningTags(source, 'th')) {
+      const hasValidScope = /\bscope\s*=\s*["'](?:col|row|colgroup|rowgroup)["']/.test(tag);
+      if (!hasValidScope) {
+        missingScope.push(`${filePath}: ${tag.replace(/\s+/g, ' ')}`);
+      }
+      if (/\bcolSpan\s*=|\bcolspan\s*=/i.test(tag) && !/\bscope\s*=\s*["']colgroup["']/.test(tag)) {
+        missingColgroup.push(`${filePath}: ${tag.replace(/\s+/g, ' ')}`);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    missingScope,
+    [],
+    `<th> elements missing explicit scope ("col" | "row" | "colgroup" | "rowgroup") (SC 1.3.1):\n${missingScope.join('\n')}`,
+  );
+  assert.deepEqual(
+    missingColgroup,
+    [],
+    `<th colSpan=...> elements missing scope="colgroup" (SC 1.3.1):\n${missingColgroup.join('\n')}`,
+  );
+});
+
