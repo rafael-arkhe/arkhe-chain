@@ -53,6 +53,7 @@ from arkhe_runtime.aaca_operational_seams import (
     SeamS5BindingVerdict,
     SeamS6EffectLedgerReconciler,
     SeamS6ReconciliationRecord,
+    SeamS6ReconciliationStatus,
     max_containment_level,
     validate_aaca_algorithm_id,
     validate_aaca_digest_hex,
@@ -4395,8 +4396,17 @@ class OperationalGovernanceController:
                     reason=record.reason,
                 )
             if record.requires_hold:
+                trigger = (
+                    ContainmentTrigger.UNVERIFIED_EFFECT
+                    if record.status
+                    in (
+                        SeamS6ReconciliationStatus.MISSING_RECEIPT,
+                        SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS,
+                    )
+                    else ContainmentTrigger.DIGEST_MISMATCH
+                )
                 self._record_containment(
-                    trigger=ContainmentTrigger.DIGEST_MISMATCH,
+                    trigger=trigger,
                     new_status=AuthorityStatus.HOLD,
                     reason=record.reason,
                     triggered_at=observed_at,

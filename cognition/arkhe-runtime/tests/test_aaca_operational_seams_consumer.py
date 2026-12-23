@@ -317,6 +317,7 @@ def test_operational_governance_rejects_action_without_aaca_receipt_and_reconcil
         required_containment_level="L2",
         algorithm_id="A3",
         gate_id="A-G2",
+        signed_finality_receipt_digest=_hex64("e"),
     )
     req_valid = _make_request(
         fixture,
@@ -404,6 +405,7 @@ def test_seam_s6_card_invalidation_triggers_compensate_and_hold() -> None:
         required_containment_level="L4",
         algorithm_id="A19",
         gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("c"),
     )
     req = _make_request(
         fixture,
@@ -448,6 +450,7 @@ def test_seam_s6_happy_path_commit_propagates_aaca_digests_and_keeps_rust_wire_p
         required_containment_level="L3",
         algorithm_id="A10",
         gate_id="A-G6",
+        signed_finality_receipt_digest=_hex64("4"),
     )
     req = _make_request(
         fixture,
@@ -550,6 +553,7 @@ def test_action_gate_client_enforces_seam_s5_fail_closed_before_executor() -> No
         required_containment_level="L4",
         algorithm_id="A23",
         gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("9"),
     )
     approved = adapter.execute_action(
         goal="stabilize_cluster",
@@ -744,6 +748,7 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         required_containment_level="L2",
         algorithm_id="A3",
         gate_id="A-G2",
+        signed_finality_receipt_digest=_hex64("d"),
         bridge=bridge,
     )
     assert receipt_calibrated.derived_epistemic_state is AacaEpistemicState.EMPIRICALLY_CALIBRATED
@@ -782,7 +787,8 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
     assert exc_l3.value.invariant == "AACA-S5"
 
     # Caso B: S4 deriva `PRODUCTION_CONTAINED` -> traduz para `FORMALLY_VERIFIED` ->
-    # admitido em L4/L5 no `OperationalGovernanceController` e no `EvmActionGateAdapter`.
+    # admitido em L4 no `OperationalGovernanceController` e no `EvmActionGateAdapter`,
+    # enquanto `L5` permanece absorvente e rejeita execução autônoma em modo fail-closed.
     fixture_l4 = _make_governance_fixture(containment_level="L4", aaca_algorithm_id="A23")
     ag8_evidence = sign_gate_evidence(
         evidence_id="ev-s4-s5-ag8",
@@ -838,7 +844,7 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
     receipt_production = AacaCompetenceReceiptRef.from_s4_derivation(
         s4_production,
         algorithm_card_digest=_hex64("a"),
-        required_containment_level="L5",
+        required_containment_level="L4",
         algorithm_id="A23",
         gate_id="A-G8",
         signed_finality_receipt_digest=containment_receipt.finality_receipt_hash,
@@ -846,21 +852,21 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
     )
     assert receipt_production.derived_epistemic_state is AacaEpistemicState.FORMALLY_VERIFIED
 
-    req_l5_ok = _make_request(
+    req_l4_ok = _make_request(
         fixture_l4,
         op_char="c",
-        prepare_id="prep-s4-s5-l5",
-        idempotency_key="idem-s4-s5-l5",
+        prepare_id="prep-s4-s5-l4",
+        idempotency_key="idem-s4-s5-l4",
         aaca_receipt=receipt_production,
-        containment_level="L5",
+        containment_level="L4",
         aaca_algorithm_id="A23",
     )
-    decision_l5 = fixture_l4["controller"].prepare_action(req_l5_ok, now=NOW)
-    assert decision_l5.approved is True
-    assert decision_l5.aaca_binding_verdict is not None
-    assert decision_l5.aaca_binding_verdict.effective_containment_level == "L5"
+    decision_l4 = fixture_l4["controller"].prepare_action(req_l4_ok, now=NOW)
+    assert decision_l4.approved is True
+    assert decision_l4.aaca_binding_verdict is not None
+    assert decision_l4.aaca_binding_verdict.effective_containment_level == "L4"
     assert (
-        decision_l5.aaca_binding_verdict.derived_epistemic_state
+        decision_l4.aaca_binding_verdict.derived_epistemic_state
         is AacaEpistemicState.FORMALLY_VERIFIED
     )
 
@@ -880,12 +886,24 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         telemetry={"cpu_usage": 0.25, "network_latency": 8.0},
         step_index=0,
         aaca_competence_receipt=receipt_production,
-        containment_level="L5",
+        containment_level="L4",
     )
     assert evm_approved.approved is True
     assert evm_approved.reason_code == REASON_APPROVED_HEX
     assert evm_approved.metadata["aaca_epistemic_state"] == "FORMALLY_VERIFIED"
-    assert evm_approved.metadata["aaca_containment_level"] == "L5"
+    assert evm_approved.metadata["aaca_containment_level"] == "L4"
+
+    evm_l5_rejected = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:ready",
+        action="apply_aaca_a23_policy",
+        telemetry={"cpu_usage": 0.25, "network_latency": 8.0},
+        step_index=1,
+        aaca_competence_receipt=receipt_production,
+        containment_level="L5",
+    )
+    assert evm_l5_rejected.approved is False
+    assert evm_l5_rejected.reason_code == REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX
 
     # Caso C: Invalidação transitiva em S4 (`HYPOTHESIS`) -> traduz para `UNVERIFIED` ->
     # bloqueado fail-closed até mesmo em L0.
