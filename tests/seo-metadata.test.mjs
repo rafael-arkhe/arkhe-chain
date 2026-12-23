@@ -174,6 +174,35 @@ test('site/ declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Card
   }
 });
 
+test('apps/melodic-lab declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
+  const melodicDir = path.join(ROOT_DIR, 'apps', 'melodic-lab');
+  const robotsPath = path.join(melodicDir, 'public', 'robots.txt');
+  const sitemapPath = path.join(melodicDir, 'public', 'sitemap.xml');
+  const indexPath = path.join(melodicDir, 'src', 'index.html');
+
+  assert.ok(existsSync(robotsPath), 'apps/melodic-lab/public/robots.txt ausente');
+  assert.ok(existsSync(sitemapPath), 'apps/melodic-lab/public/sitemap.xml ausente');
+
+  const robots = readFileSync(robotsPath, 'utf8');
+  assert.match(robots, /User-agent:/i, 'apps/melodic-lab/public/robots.txt deve declarar User-agent');
+  assert.match(robots, /Sitemap:\s*https?:\/\/\S+/i, 'apps/melodic-lab/public/robots.txt deve declarar Sitemap');
+
+  const sitemap = readFileSync(sitemapPath, 'utf8');
+  assert.match(sitemap, /<urlset\b/i, 'apps/melodic-lab/public/sitemap.xml deve declarar <urlset>');
+  assert.match(sitemap, /<loc>https?:\/\/[^<]+<\/loc>/i, 'apps/melodic-lab/public/sitemap.xml deve declarar <loc>');
+
+  const indexHtml = readFileSync(indexPath, 'utf8');
+  assertHtmlSeoTags(indexHtml, 'apps/melodic-lab/src/index.html');
+
+  const distBrowserDir = path.join(melodicDir, 'dist', 'app', 'browser');
+  const distIndexPath = path.join(distBrowserDir, 'index.html');
+  if (existsSync(distIndexPath)) {
+    assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'apps/melodic-lab/dist/app/browser/index.html');
+    assert.ok(existsSync(path.join(distBrowserDir, 'robots.txt')), 'apps/melodic-lab/dist/app/browser/robots.txt ausente');
+    assert.ok(existsSync(path.join(distBrowserDir, 'sitemap.xml')), 'apps/melodic-lab/dist/app/browser/sitemap.xml ausente');
+  }
+});
+
 for (const app of NEXT_APPS) {
   test(`${app.name}: declara robots.ts, sitemap.ts, metadataBase/OG/canonical e metadata por rota`, () => {
     const robotsPath = path.join(app.dir, 'app', 'robots.ts');
