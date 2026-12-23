@@ -209,6 +209,23 @@ impl RetrievalSecurityContext {
                 }
             }
 
+            if self.tombstones.contains(&candidate.chunk_id) {
+                record_rejection(&candidate.chunk_id, ChunkRejectionReason::Tombstoned);
+                continue;
+            }
+
+            if let Some(expires_at_ms) = candidate.expires_at_ms {
+                let expired = match self.now_ms {
+                    Some(now_ms) => expires_at_ms <= now_ms,
+                    // Fail-closed: chunk com TTL explícito exige relógio `now_ms` no contexto.
+                    None => true,
+                };
+                if expired {
+                    record_rejection(&candidate.chunk_id, ChunkRejectionReason::ExpiredTtl);
+                    continue;
+                }
+            }
+
             authorized.push(AuthorizedChunk {
                 chunk_id: candidate.chunk_id.clone(),
                 score: candidate.score,
