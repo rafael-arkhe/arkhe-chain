@@ -20,6 +20,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -54,6 +56,64 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(encoded: str) -> bytes:
     padding = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + padding)
+
+
+_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
+
+
+def validate_webhook_url(url: str) -> str:
+    """Validate dead-letter webhook URL against SSRF, link-local/metadata targets, and embedded credentials."""
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("Webhook URL must not be empty.")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported webhook URL scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Webhook URL must not contain embedded credentials.")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Webhook URL must include a hostname.")
+
+    host_clean = host.rstrip(".").lower()
+    if host_clean in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Webhook URL targets blocked metadata host: {host!r}")
+
+    is_loopback = False
+    try:
+        ip = ipaddress.ip_address(host_clean)
+    except ValueError:
+        is_loopback = host_clean == "localhost"
+    else:
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if (
+            ip.is_link_local
+            or ip.is_unspecified
+            or ip.is_multicast
+            or (
+                mapped is not None
+                and (mapped.is_link_local or mapped.is_unspecified or mapped.is_multicast)
+            )
+        ):
+            raise ValueError(f"Webhook URL targets blocked link-local or reserved IP: {ip}")
+        is_loopback = ip.is_loopback or (mapped is not None and mapped.is_loopback)
+
+    if not is_loopback and parsed.scheme != "https":
+        raise ValueError("Non-loopback webhook URLs must use https://.")
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler that blocks all HTTP 3xx webhook redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirects are disabled for webhook egress ({code})",
+            headers,
+            fp,
+        )
 
 
 @dataclass

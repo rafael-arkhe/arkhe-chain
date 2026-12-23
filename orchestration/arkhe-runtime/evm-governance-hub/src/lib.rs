@@ -8,11 +8,22 @@
 //!   monotônicos via instrução `post_mmr_root(root: [u8; 32], leaf_count: u64)` no programa
 //!   Solana `arkhe-verify`.
 
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
+use std::time::Duration;
 use thiserror::Error;
+
+/// Timeout padrão de conexão HTTP para o cliente EVM e o relayer Solana.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão total de requisição HTTP para o cliente EVM e o relayer Solana.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Limite máximo (4 MiB) para o corpo de respostas JSON-RPC.
+pub const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Identificador canônico do programa Solana `arkhe-verify` (`arkhe-solana/programs/arkhe-verify/src/lib.rs`).
 pub const ARKHE_VERIFY_PROGRAM_ID: &str = "85bCURXZaXqGuFG6iwAUVnjexm5FwNZwUj9odzUAJwaY";
@@ -49,6 +60,112 @@ pub enum EvmHubError {
 
     #[error("checkpoint MMR rejeitado pelos invariantes fail-closed: {0}")]
     InvalidCheckpoint(String),
+
+    #[error("URL RPC inválida ou bloqueada pela política de egresso: {0}")]
+    InvalidUrl(String),
+
+    #[error("resposta JSON-RPC excede o limite máximo de {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
+}
+
+/// Valida uma URL RPC contra credenciais embutidas, esquemas não suportados e
+/// endereços link-local/metadata (SSRF fail-closed).
+pub fn validate_rpc_url(raw: &str) -> Result<String, EvmHubError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EvmHubError::InvalidUrl("URL RPC não pode ser vazia".into()));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| EvmHubError::InvalidUrl(format!("falha ao analisar URL '{trimmed}': {e}")))?;
+
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(EvmHubError::InvalidUrl(format!(
+                "esquema '{scheme}' não permitido (apenas http/https)"
+            )));
+        }
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EvmHubError::InvalidUrl(
+            "credenciais embutidas na URL RPC não são permitidas".into(),
+        ));
+    }
+
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| EvmHubError::InvalidUrl("URL RPC sem host".into()))?;
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let host_lower = host_clean.to_ascii_lowercase();
+
+    if matches!(
+        host_lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data"
+    ) {
+        return Err(EvmHubError::InvalidUrl(format!(
+            "host de metadata bloqueado: {host_clean}"
+        )));
+    }
+
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        let is_blocked = match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            IpAddr::V6(v6) => {
+                let is_link_local_v6 = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                let mapped_blocked = v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+                });
+                is_link_local_v6 || v6.is_unspecified() || v6.is_multicast() || mapped_blocked
+            }
+        };
+        if is_blocked {
+            return Err(EvmHubError::InvalidUrl(format!(
+                "endereço IP link-local ou reservado bloqueado: {ip}"
+            )));
+        }
+    }
+
+    Ok(parsed.to_string())
+}
+
+/// Constrói um cliente HTTP endurecido com timeouts explícitos e redirecionamentos desabilitados.
+pub fn build_hardened_http_client() -> Result<Client, EvmHubError> {
+    Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .redirect(Policy::none())
+        .build()
+        .map_err(EvmHubError::Transport)
+}
+
+#[allow(dead_code)]
+async fn read_json_bounded(response: Response, max_bytes: usize) -> Result<Value, EvmHubError> {
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(EvmHubError::InvalidResponse(format!(
+            "redirecionamento HTTP bloqueado (status={})",
+            status.as_u16()
+        )));
+    }
+    let mut response = response.error_for_status()?;
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(EvmHubError::ResponseTooLarge { max_bytes });
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(EvmHubError::ResponseTooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| EvmHubError::InvalidResponse(format!("JSON inválido na resposta RPC: {e}")))
 }
 
 /// Endereços implantados dos contratos do hub de governança EVM (`contracts/agievm/src/`).
@@ -107,6 +224,21 @@ pub struct EvmGovernanceHubClient {
 }
 
 impl EvmGovernanceHubClient {
+    /// Cria uma nova instância endurecida do cliente único validando `rpc_url` e
+    /// desabilitando redirecionamentos HTTP (fail-closed).
+    pub fn try_new(
+        rpc_url: impl Into<String>,
+        addresses: EvmHubAddresses,
+    ) -> Result<Self, EvmHubError> {
+        let validated_url = validate_rpc_url(&rpc_url.into())?;
+        let http = build_hardened_http_client()?;
+        Ok(Self {
+            rpc_url: validated_url,
+            addresses,
+            http,
+        })
+    }
+
     /// Cria uma nova instância do cliente único apontando para `rpc_url` e os endereços do hub EVM.
     pub fn new(rpc_url: impl Into<String>, addresses: EvmHubAddresses) -> Self {
         Self {
@@ -413,11 +545,25 @@ pub struct SolanaMmrRelayer {
 }
 
 impl SolanaMmrRelayer {
-    /// Cria um novo relayer apontando para `solana_rpc_url` e o programa `arkhe-verify`.
-    pub fn new(
+    /// Cria um novo relayer endurecido validando `solana_rpc_url` e desabilitando
+    /// redirecionamentos HTTP (fail-closed).
+    pub fn try_new(
         solana_rpc_url: impl Into<String>,
         authority_pubkey: impl Into<String>,
-    ) -> Self {
+    ) -> Result<Self, EvmHubError> {
+        let validated_url = validate_rpc_url(&solana_rpc_url.into())?;
+        let http = build_hardened_http_client()?;
+        Ok(Self {
+            solana_rpc_url: validated_url,
+            program_id: ARKHE_VERIFY_PROGRAM_ID.to_string(),
+            authority_pubkey: authority_pubkey.into(),
+            last_relayed_leaf_count: 0,
+            http,
+        })
+    }
+
+    /// Cria um novo relayer apontando para `solana_rpc_url` e o programa `arkhe-verify`.
+    pub fn new(solana_rpc_url: impl Into<String>, authority_pubkey: impl Into<String>) -> Self {
         Self {
             solana_rpc_url: solana_rpc_url.into(),
             program_id: ARKHE_VERIFY_PROGRAM_ID.to_string(),

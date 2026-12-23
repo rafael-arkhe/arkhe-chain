@@ -155,6 +155,16 @@ impl OllamaLlmProvider {
         })
     }
 
+    /// Constrói o adapter envolvendo um [`OllamaClient`] já inicializado com cliente
+    /// HTTP de streaming endurecido (fail-closed, sem fallback silencioso).
+    pub fn try_from_client(client: OllamaClient) -> Result<Self, String> {
+        let stream_client = build_streaming_http_client(client.config().timeout_seconds)?;
+        Ok(Self {
+            client,
+            stream_client,
+        })
+    }
+
     /// Constrói o adapter envolvendo um [`OllamaClient`] já inicializado.
     pub fn from_client(client: OllamaClient) -> Self {
         let stream_client = build_streaming_http_client(client.config().timeout_seconds)
