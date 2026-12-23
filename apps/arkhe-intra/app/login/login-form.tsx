@@ -6,7 +6,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2 } from 'lucide-react';
 import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import { api } from '@/lib/client';
-import { Notice, PasswordField } from '@/components/ui';
+import { Notice, PasswordField, PublicMain } from '@/components/ui';
 
 function resolvePostLoginDestination(
   rawNext: string | null,
@@ -43,7 +43,7 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
   const router = useRouter(), client = useQueryClient();
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   return (
-    <main className="login-layout">
+    <PublicMain className="login-layout">
       <section className="login-story">
         <span className="brand"><ShieldCheck size={34} />Arkhe-Intra</span>
         <div>
@@ -106,6 +106,6 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
         <p className="registration-entry">Recebeu um convite? <Link href="/registro">Registrar minha credencial <ArrowRight size={13} /></Link></p>
         <small>As contas são criadas na primeira configuração. Consulte <code>credentials.json</code> no diretório privado de dados. No Windows, use <code>arkhe-cli.exe data</code> para localizar esse diretório.</small>
       </section>
-    </main>
+    </PublicMain>
   );
 }

@@ -1636,6 +1636,21 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
         )
     assert exc_no_aibom.value.reason == "aibom_document_required"
 
+    # 1b. Tentativa de bypass com require_aibom=False -> rejeitada imediatamente com TypeError (sem parâmetro de bypass)
+    for candidate_aibom in (None, valid_aibom):
+        with pytest.raises(TypeError):
+            registry.promote_finetuned_adapter(  # type: ignore[call-arg]
+                base_model_id,
+                adapter_artifact=run_result.artifact,
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=signed_bundle,
+                actor_id="governance-promoter-aibom",
+                adapter_bytes=run_result.adapter_bytes,
+                aibom_document=candidate_aibom,
+                require_aibom=False,
+                now=FIXED_NOW + 10,
+            )
+
     # 2. AibomDocument sem estado FS consumed (GOV4) -> bloqueado fail-closed
     unconsumed_aibom = _make_valid_aibom_document(
         run_result.artifact.adapter_id,
@@ -1966,7 +1981,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         )
 
         # 1a. tokenizer_digest=None em tempo de execução -> rejeitado fail-closed
-        with pytest.raises(FineTuningPipelineError) as exc_null_tok:
+        with pytest.raises(FineTuningPipelineError) as exc_missing_tok:
             pipeline.run(
                 replace(qlora_spec, tokenizer_digest=None),  # type: ignore[arg-type]
                 base_manifest=base_1b.manifest,
@@ -1975,7 +1990,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 signer_id="arkhe-ft-worker-01",
                 recorded_at=FIXED_NOW + 9,
             )
-        assert exc_null_tok.value.reason == "invalid_tokenizer_digest"
+        assert exc_missing_tok.value.reason == "missing_tokenizer_digest"
 
         with pytest.raises(FineTuningPipelineError) as exc_missing_ood:
             pipeline.run(
@@ -2044,8 +2059,10 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 recorded_at=FIXED_NOW + 13,
             )
         assert exc_contam.value.reason == "finetuning_eval_contamination_detected"
+        assert tracker.read_records()[-1].tags["arkhe.eval_gate_status"] == "independent_fail"
+        assert tracker.read_records()[-1].metrics["eval_contamination_rate_pct"] == 0.25
 
-        # 2. Com avaliação OOD F6 aprovada e taxa de contaminação verificada -> emite bundle assinado
+        # 2. Com avaliação OOD F6 aprovada e taxa de contaminação verificada -> emite bundle assinado para SFT, QLoRA e DPO
         approved_ood = OodF6EvaluationEvidence(
             f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
             f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,

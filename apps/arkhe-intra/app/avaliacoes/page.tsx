@@ -43,7 +43,7 @@ function resolveCycleTau(cycle:Cycle, compatible:boolean):{tauStatus:Tau;degrade
   if (cycle.report?.reproducible) return { tauStatus: 'DERIVADO', degraded: false };
   return { tauStatus: 'HIPÓTESE', degraded: false };
 }
-function ScoreTable({values}:{values:Scores}) {return <div className="table-wrap"><table><caption>Acertos por capacidade e conjunto</caption><thead><tr><th>Capacidade</th>{['retention','fresh','generalization'].map(split=><th key={split}>{names[split]}</th>)}</tr></thead><tbody>{['reasoning','planning','learning','tools'].map(domain=><tr key={domain}><th>{names[domain]}</th>{['retention','fresh','generalization'].map(split=><td key={split}>{values[split]?.[domain]?.passed}/{values[split]?.[domain]?.total} · {Math.round((values[split]?.[domain]?.score||0)*100)}%</td>)}</tr>)}</tbody></table></div>;}
+function ScoreTable({values}:{values:Scores}) {return <div className="table-wrap"><table><caption>Acertos por capacidade e conjunto</caption><thead><tr><th scope="col">Capacidade</th>{['retention','fresh','generalization'].map(split=><th key={split} scope="col">{names[split]}</th>)}</tr></thead><tbody>{['reasoning','planning','learning','tools'].map(domain=><tr key={domain}><th scope="row">{names[domain]}</th>{['retention','fresh','generalization'].map(split=><td key={split}>{values[split]?.[domain]?.passed}/{values[split]?.[domain]?.total} · {Math.round((values[split]?.[domain]?.score||0)*100)}%</td>)}</tr>)}</tbody></table></div>;}
 export default function Evaluations() {
   const client=useQueryClient();
   const user=useQuery({queryKey:['me'],queryFn:()=>api<User>('me')}),owner=user.data?.role==='owner';
