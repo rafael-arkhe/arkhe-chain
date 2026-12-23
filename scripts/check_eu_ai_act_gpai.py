@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""Contrato e validador fail-closed de conformidade EU AI Act (GPAI — Art. 53 e Art. 55).
+
+Define o schema canônico (`EU_AI_ACT_GPAI_SCHEMA`), os códigos de erro determinísticos
+e a interface de validação para o pacote formal de conformidade GPAI em
+`docs/compliance/eu-ai-act-gpai-package.json`.
+
+Usa apenas a biblioteca padrão do Python 3.10+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PACKAGE_REL = "docs/compliance/eu-ai-act-gpai-package.json"
+EU_AI_ACT_GPAI_SCHEMA_VERSION = "arkhe.eu-ai-act.gpai-compliance.v1"
+
+ALLOWED_EPISTEMIC_STATUSES: frozenset[str] = frozenset(
+    {
+        "TECHNICAL_EVIDENCE_ONLY",
+        "PENDING_LEGAL_REVIEW",
+    }
+)
+
+REQUIRED_TOP_LEVEL_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "package_id",
+    "regulation",
+    "epistemic_scope",
+    "art_53_1_a_b_technical_dossier",
+    "art_53_1_c_d_training_data_and_copyright",
+    "art_55_systemic_risk_mitigation",
+    "governance_integration",
+)
+
+REQUIRED_ART_53_1_A_B_FIELDS: tuple[str, ...] = (
+    "architecture",
+    "parameter_scale_ladder",
+    "pretraining_isoflop",
+    "compute_budget_flops",
+    "usage_limits",
+    "empirical_evaluation",
+    "artifacts",
+    "scripts",
+    "tests",
+)
+
+REQUIRED_ART_53_1_C_D_FIELDS: tuple[str, ...] = (
+    "public_training_data_summary",
+    "copyright_tdm_compliance",
+    "tdm_opt_out_policy",
+    "f1_sha256_manifests",
+    "lgpd_m6_retention",
+    "artifacts",
+    "scripts",
+    "tests",
+)
+
+REQUIRED_ART_55_FIELDS: tuple[str, ...] = (
+    "systemic_risk_classification",
+    "trace_l0_l5",
+    "action_gate_g0_g6",
+    "ring_0_6",
+    "mitre_atlas_redteam",
+    "incident_response",
+    "artifacts",
+    "scripts",
+    "tests",
+)
+
+REQUIRED_GOVERNANCE_INTEGRATION_FIELDS: tuple[str, ...] = (
+    "compliance_model_card",
+    "regulatory_alignment",
+    "artifacts",
+    "tests",
+)
+
+ERR_PACKAGE_MISSING = "EU_AI_ACT_PACKAGE_MISSING"
+ERR_INVALID_JSON = "EU_AI_ACT_INVALID_JSON"
+ERR_SCHEMA_VERSION_MISMATCH = "EU_AI_ACT_SCHEMA_VERSION_MISMATCH"
+ERR_MISSING_REQUIRED_FIELD = "EU_AI_ACT_MISSING_REQUIRED_FIELD"
+ERR_INVALID_FIELD_VALUE = "EU_AI_ACT_INVALID_FIELD_VALUE"
+ERR_EMPTY_REFERENCE_LIST = "EU_AI_ACT_EMPTY_REFERENCE_LIST"
+ERR_PATH_TRAVERSAL = "EU_AI_ACT_PATH_TRAVERSAL"
+ERR_REFERENCED_PATH_MISSING = "EU_AI_ACT_REFERENCED_PATH_MISSING"
+ERR_REFERENCED_PATH_EMPTY = "EU_AI_ACT_REFERENCED_PATH_EMPTY"
+ERR_VALIDATOR_NOT_IMPLEMENTED = "EU_AI_ACT_VALIDATOR_NOT_IMPLEMENTED"
+
+EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://arkhe.dev/schemas/eu-ai-act-gpai-compliance-v1.json",
+    "title": "Pacote de Conformidade EU AI Act (GPAI — Art. 53 e Art. 55)",
+    "description": (
+        "Contrato fail-closed para o dossiê técnico GPAI (Art. 53(1)(a)/(b)), resumo público "
+        "de dados de treinamento e copyright/TDM (Art. 53(1)(c)/(d)) e mitigação de risco "
+        "sistêmico (Art. 55) ancorados em artefatos verificáveis do repositório."
+    ),
+    "type": "object",
+    "required": list(REQUIRED_TOP_LEVEL_FIELDS),
+    "properties": {
+        "schema_version": {"type": "string", "const": EU_AI_ACT_GPAI_SCHEMA_VERSION},
+        "package_id": {"type": "string", "minLength": 1},
+        "regulation": {"type": "string", "minLength": 1},
+        "epistemic_scope": {
+            "type": "object",
+            "required": ["status", "legal_certification_claimed", "statement"],
+        },
+        "art_53_1_a_b_technical_dossier": {
+            "type": "object",
+            "required": list(REQUIRED_ART_53_1_A_B_FIELDS),
+        },
+        "art_53_1_c_d_training_data_and_copyright": {
+            "type": "object",
+            "required": list(REQUIRED_ART_53_1_C_D_FIELDS),
+        },
+        "art_55_systemic_risk_mitigation": {
+            "type": "object",
+            "required": list(REQUIRED_ART_55_FIELDS),
+        },
+        "governance_integration": {
+            "type": "object",
+            "required": list(REQUIRED_GOVERNANCE_INTEGRATION_FIELDS),
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class ComplianceViolation:
+    """Violação determinística emitida pelo validador fail-closed do EU AI Act GPAI."""
+
+    code: str
+    field: str
+    message: str
+    path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "field": self.field,
+            "message": self.message,
+        }
+        if self.path is not None:
+            payload["path"] = self.path
+        return payload
+
+
+def _is_non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_positive_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _validate_repo_relative_path(
+    raw_path: Any,
+    *,
+    field: str,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    if not _is_non_empty_str(raw_path):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=field,
+                message="Caminho referenciado deve ser uma string não vazia.",
+            )
+        )
+        return
+
+    rel = raw_path.strip()
+    if rel.startswith("/") or "\\" in rel:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_PATH_TRAVERSAL,
+                field=field,
+                path=rel,
+                message="Caminho referenciado deve ser relativo ao repositório e usar separador '/'.",
+            )
+        )
+        return
+
+    parts = Path(rel).parts
+    if ".." in parts:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_PATH_TRAVERSAL,
+                field=field,
+                path=rel,
+                message="Path traversal ('..') proibido em caminhos referenciados.",
+            )
+        )
+        return
+
+    resolved_root = repo_root.resolve()
+    candidate = (resolved_root / rel).resolve()
+    try:
+        candidate.relative_to(resolved_root)
+    except ValueError:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_PATH_TRAVERSAL,
+                field=field,
+                path=rel,
+                message="Caminho referenciado escapa da raiz do repositório.",
+            )
+        )
+        return
+
+    if not candidate.is_file():
+        violations.append(
+            ComplianceViolation(
+                code=ERR_REFERENCED_PATH_MISSING,
+                field=field,
+                path=rel,
+                message=f"Arquivo referenciado não existe no repositório: {rel}",
+            )
+        )
+        return
+
+    if candidate.stat().st_size == 0:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_REFERENCED_PATH_EMPTY,
+                field=field,
+                path=rel,
+                message=f"Arquivo referenciado está vazio (0 bytes): {rel}",
+            )
+        )
+        return
+
+    checked_paths.add(rel)
+
+
+def _validate_path_list(
+    section: Mapping[str, Any],
+    *,
+    section_name: str,
+    key: str,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    field = f"{section_name}.{key}"
+    raw_list = section.get(key)
+    if not isinstance(raw_list, list):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=field,
+                message=f"Campo '{field}' deve ser uma lista de caminhos relativos.",
+            )
+        )
+        return
+
+    if not raw_list:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_EMPTY_REFERENCE_LIST,
+                field=field,
+                message=f"Lista obrigatória '{field}' não pode estar vazia.",
+            )
+        )
+        return
+
+    for idx, item in enumerate(raw_list):
+        _validate_repo_relative_path(
+            item,
+            field=f"{field}[{idx}]",
+            repo_root=repo_root,
+            violations=violations,
+            checked_paths=checked_paths,
+        )
+
+
+def _validate_required_section_fields(
+    section: Any,
+    *,
+    section_name: str,
+    required_fields: tuple[str, ...],
+    violations: list[ComplianceViolation],
+) -> Mapping[str, Any] | None:
+    if not isinstance(section, Mapping):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=section_name,
+                message=f"Seção '{section_name}' deve ser um objeto JSON.",
+            )
+        )
+        return None
+
+    for key in required_fields:
+        if key not in section:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{section_name}.{key}",
+                    message=f"Campo obrigatório ausente: {section_name}.{key}",
+                )
+            )
+            continue
+        value = section[key]
+        if value is None or (isinstance(value, str) and not value.strip()):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=f"{section_name}.{key}",
+                    message=f"Campo obrigatório '{section_name}.{key}' não pode ser nulo ou vazio.",
+                )
+            )
+        elif isinstance(value, Mapping) and not value:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=f"{section_name}.{key}",
+                    message=f"Objeto obrigatório '{section_name}.{key}' não pode estar vazio.",
+                )
+            )
+    return section
+
+
+def _validate_package_internal(
+    payload: Mapping[str, Any],
+    *,
+    repo_root: Path = ROOT,
+) -> tuple[list[ComplianceViolation], set[str]]:
+    violations: list[ComplianceViolation] = []
+    checked_paths: set[str] = set()
+
+    for key in REQUIRED_TOP_LEVEL_FIELDS:
+        if key not in payload:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=key,
+                    message=f"Campo de topo obrigatório ausente: {key}",
+                )
+            )
+
+    schema_version = payload.get("schema_version")
+    if schema_version != EU_AI_ACT_GPAI_SCHEMA_VERSION:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_SCHEMA_VERSION_MISMATCH,
+                field="schema_version",
+                message=(
+                    f"schema_version inválido: esperado '{EU_AI_ACT_GPAI_SCHEMA_VERSION}', "
+                    f"obtido '{schema_version}'."
+                ),
+            )
+        )
+
+    for text_key in ("package_id", "regulation"):
+        if text_key in payload and not _is_non_empty_str(payload.get(text_key)):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=text_key,
+                    message=f"Campo '{text_key}' deve ser uma string não vazia.",
+                )
+            )
+
+    epistemic = _validate_required_section_fields(
+        payload.get("epistemic_scope"),
+        section_name="epistemic_scope",
+        required_fields=("status", "legal_certification_claimed", "statement"),
+        violations=violations,
+    )
+    if epistemic is not None:
+        if epistemic.get("status") not in ALLOWED_EPISTEMIC_STATUSES:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field="epistemic_scope.status",
+                    message=(
+                        f"Status epistêmico inválido: '{epistemic.get('status')}'. "
+                        f"Permitidos: {sorted(ALLOWED_EPISTEMIC_STATUSES)}."
+                    ),
+                )
+            )
+        if epistemic.get("legal_certification_claimed") is not False:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field="epistemic_scope.legal_certification_claimed",
+                    message=(
+                        "epistemic_scope.legal_certification_claimed deve ser false "
+                        "(evidência técnica não equivale a certificação jurídica)."
+                    ),
+                )
+            )
+
+    # Art. 53(1)(a)/(b): Dossiê técnico GPAI
+    art53_ab = _validate_required_section_fields(
+        payload.get("art_53_1_a_b_technical_dossier"),
+        section_name="art_53_1_a_b_technical_dossier",
+        required_fields=REQUIRED_ART_53_1_A_B_FIELDS,
+        violations=violations,
+    )
+    if art53_ab is not None:
+        compute = art53_ab.get("compute_budget_flops")
+        if isinstance(compute, Mapping):
+            for num_key in (
+                "eu_art_51_systemic_risk_threshold_flops",
+                "declared_local_ladder_ceiling_flops",
+            ):
+                if not _is_positive_number(compute.get(num_key)):
+                    violations.append(
+                        ComplianceViolation(
+                            code=ERR_INVALID_FIELD_VALUE,
+                            field=f"art_53_1_a_b_technical_dossier.compute_budget_flops.{num_key}",
+                            message=f"Campo '{num_key}' deve ser um número estritamente positivo.",
+                        )
+                    )
+        pretraining = art53_ab.get("pretraining_isoflop")
+        if isinstance(pretraining, Mapping) and "scaling_modules" in pretraining:
+            _validate_path_list(
+                pretraining,
+                section_name="art_53_1_a_b_technical_dossier.pretraining_isoflop",
+                key="scaling_modules",
+                repo_root=repo_root,
+                violations=violations,
+                checked_paths=checked_paths,
+            )
+        empirical = art53_ab.get("empirical_evaluation")
+        if isinstance(empirical, Mapping) and "verification_entrypoint" in empirical:
+            _validate_repo_relative_path(
+                empirical.get("verification_entrypoint"),
+                field="art_53_1_a_b_technical_dossier.empirical_evaluation.verification_entrypoint",
+                repo_root=repo_root,
+                violations=violations,
+                checked_paths=checked_paths,
+            )
+        for ref_key in ("artifacts", "scripts", "tests"):
+            if ref_key in art53_ab:
+                _validate_path_list(
+                    art53_ab,
+                    section_name="art_53_1_a_b_technical_dossier",
+                    key=ref_key,
+                    repo_root=repo_root,
+                    violations=violations,
+                    checked_paths=checked_paths,
+                )
+
+    # Art. 53(1)(c)/(d): Resumo público de dados de treinamento e copyright/TDM
+    art53_cd = _validate_required_section_fields(
+        payload.get("art_53_1_c_d_training_data_and_copyright"),
+        section_name="art_53_1_c_d_training_data_and_copyright",
+        required_fields=REQUIRED_ART_53_1_C_D_FIELDS,
+        violations=violations,
+    )
+    if art53_cd is not None:
+        f1 = art53_cd.get("f1_sha256_manifests")
+        if isinstance(f1, Mapping):
+            for path_key in (
+                "root_manifest",
+                "manifest_generator",
+                "f1_contract_module",
+                "artifact_pinning_module",
+            ):
+                if path_key not in f1:
+                    violations.append(
+                        ComplianceViolation(
+                            code=ERR_MISSING_REQUIRED_FIELD,
+                            field=f"art_53_1_c_d_training_data_and_copyright.f1_sha256_manifests.{path_key}",
+                            message=f"Campo obrigatório ausente em f1_sha256_manifests: {path_key}",
+                        )
+                    )
+                else:
+                    _validate_repo_relative_path(
+                        f1.get(path_key),
+                        field=f"art_53_1_c_d_training_data_and_copyright.f1_sha256_manifests.{path_key}",
+                        repo_root=repo_root,
+                        violations=violations,
+                        checked_paths=checked_paths,
+                    )
+        lgpd = art53_cd.get("lgpd_m6_retention")
+        if isinstance(lgpd, Mapping):
+            for path_key in (
+                "rag_retention_and_tombstones",
+                "wormgraph_retention_policy",
+                "regulatory_alignment_doc",
+            ):
+                if path_key not in lgpd:
+                    violations.append(
+                        ComplianceViolation(
+                            code=ERR_MISSING_REQUIRED_FIELD,
+                            field=f"art_53_1_c_d_training_data_and_copyright.lgpd_m6_retention.{path_key}",
+                            message=f"Campo obrigatório ausente em lgpd_m6_retention: {path_key}",
+                        )
+                    )
+                else:
+                    _validate_repo_relative_path(
+                        lgpd.get(path_key),
+                        field=f"art_53_1_c_d_training_data_and_copyright.lgpd_m6_retention.{path_key}",
+                        repo_root=repo_root,
+                        violations=violations,
+                        checked_paths=checked_paths,
+                    )
+        for ref_key in ("artifacts", "scripts", "tests"):
+            if ref_key in art53_cd:
+                _validate_path_list(
+                    art53_cd,
+                    section_name="art_53_1_c_d_training_data_and_copyright",
+                    key=ref_key,
+                    repo_root=repo_root,
+                    violations=violations,
+                    checked_paths=checked_paths,
+                )
+
+    # Art. 55: Mitigação de risco sistêmico
+    art55 = _validate_required_section_fields(
+        payload.get("art_55_systemic_risk_mitigation"),
+        section_name="art_55_systemic_risk_mitigation",
+        required_fields=REQUIRED_ART_55_FIELDS,
+        violations=violations,
+    )
+    if art55 is not None:
+        nested_path_lists = (
+            ("trace_l0_l5", "modules"),
+            ("action_gate_g0_g6", "contracts_and_clients"),
+            ("ring_0_6", "references"),
+            ("mitre_atlas_redteam", "runners_and_corpora"),
+            ("incident_response", "runbooks_and_controls"),
+        )
+        for sub_key, list_key in nested_path_lists:
+            sub_obj = art55.get(sub_key)
+            if isinstance(sub_obj, Mapping):
+                _validate_path_list(
+                    sub_obj,
+                    section_name=f"art_55_systemic_risk_mitigation.{sub_key}",
+                    key=list_key,
+                    repo_root=repo_root,
+                    violations=violations,
+                    checked_paths=checked_paths,
+                )
+        for ref_key in ("artifacts", "scripts", "tests"):
+            if ref_key in art55:
+                _validate_path_list(
+                    art55,
+                    section_name="art_55_systemic_risk_mitigation",
+                    key=ref_key,
+                    repo_root=repo_root,
+                    violations=violations,
+                    checked_paths=checked_paths,
+                )
+
+    # Integração com arkhe-governance e alinhamento regulatório
+    gov = _validate_required_section_fields(
+        payload.get("governance_integration"),
+        section_name="governance_integration",
+        required_fields=REQUIRED_GOVERNANCE_INTEGRATION_FIELDS,
+        violations=violations,
+    )
+    if gov is not None:
+        for path_key in ("compliance_model_card", "regulatory_alignment"):
+            if path_key in gov:
+                _validate_repo_relative_path(
+                    gov.get(path_key),
+                    field=f"governance_integration.{path_key}",
+                    repo_root=repo_root,
+                    violations=violations,
+                    checked_paths=checked_paths,
+                )
+        for ref_key in ("artifacts", "tests"):
+            if ref_key in gov:
+                _validate_path_list(
+                    gov,
+                    section_name="governance_integration",
+                    key=ref_key,
+                    repo_root=repo_root,
+                    violations=violations,
+                    checked_paths=checked_paths,
+                )
+
+    return violations, checked_paths
+
+
+def validate_package_structure(
+    payload: Mapping[str, Any],
+    *,
+    repo_root: Path = ROOT,
+) -> list[ComplianceViolation]:
+    """Valida o contrato estrutural e a existência real dos caminhos referenciados."""
+    violations, _ = _validate_package_internal(payload, repo_root=repo_root)
+    return violations
+
+
+def validate_package_file(
+    package_path: Path,
+    *,
+    repo_root: Path = ROOT,
+) -> tuple[list[ComplianceViolation], dict[str, Any]]:
+    """Carrega e valida o arquivo de pacote EU AI Act GPAI em modo fail-closed."""
+    resolved_package = package_path if package_path.is_absolute() else repo_root / package_path
+    if not resolved_package.is_file():
+        return (
+            [
+                ComplianceViolation(
+                    code=ERR_PACKAGE_MISSING,
+                    field="$",
+                    path=str(package_path),
+                    message=f"Pacote EU AI Act GPAI ausente: {package_path}",
+                )
+            ],
+            {"checked_paths": 0, "package_path": str(package_path)},
+        )
+
+    try:
+        raw = json.loads(resolved_package.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return (
+            [
+                ComplianceViolation(
+                    code=ERR_INVALID_JSON,
+                    field="$",
+                    path=str(package_path),
+                    message=f"JSON inválido no pacote EU AI Act GPAI: {exc}",
+                )
+            ],
+            {"checked_paths": 0, "package_path": str(package_path)},
+        )
+
+    if not isinstance(raw, Mapping):
+        return (
+            [
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field="$",
+                    path=str(package_path),
+                    message="Raiz do pacote EU AI Act GPAI deve ser um objeto JSON.",
+                )
+            ],
+            {"checked_paths": 0, "package_path": str(package_path)},
+        )
+
+    violations, checked_paths = _validate_package_internal(raw, repo_root=repo_root)
+    return violations, {"checked_paths": len(checked_paths), "package_path": str(package_path)}
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Validador determinístico fail-closed do pacote de conformidade "
+            "EU AI Act (GPAI — Art. 53 e Art. 55)."
+        )
+    )
+    parser.add_argument(
+        "--root",
+        default=str(ROOT),
+        help="Diretório raiz do repositório (padrão: raiz atual do repositório).",
+    )
+    parser.add_argument(
+        "--package",
+        default=DEFAULT_PACKAGE_REL,
+        help=f"Caminho do pacote EU AI Act GPAI (padrão: {DEFAULT_PACKAGE_REL}).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Executa a validação fail-closed (comportamento padrão).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emite o relatório determinístico em formato JSON no stdout.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    repo_root = Path(args.root).resolve()
+    violations, summary = validate_package_file(Path(args.package), repo_root=repo_root)
+    report = {
+        "schema_version": EU_AI_ACT_GPAI_SCHEMA_VERSION,
+        "status": "PASS" if not violations else "FAIL",
+        "package_path": summary["package_path"],
+        "checked_paths": summary["checked_paths"],
+        "violation_count": len(violations),
+        "violations": [v.to_dict() for v in violations],
+    }
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    elif violations:
+        for violation in violations:
+            loc = f" ({violation.path})" if violation.path else ""
+            print(
+                f"FAIL_CLOSED [{violation.code}] {violation.field}{loc}: {violation.message}",
+                file=sys.stderr,
+            )
+    else:
+        print(
+            f"OK: pacote EU AI Act GPAI validado ({summary['checked_paths']} "
+            f"caminhos verificados em {summary['package_path']})."
+        )
+    return 0 if not violations else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
