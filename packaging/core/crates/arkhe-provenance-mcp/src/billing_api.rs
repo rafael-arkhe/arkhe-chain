@@ -23,235 +23,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::meter_worker::{current_cycle_window, QuotaAlertRule};
 use crate::{AppState, BillingManage, BillingRead, ScopedCaller};
 
-/// SQL statement executed at the start of every tenant-scoped billing transaction
-/// to satisfy `FORCE ROW LEVEL SECURITY` (`arkhe_assert_tenant()`) in `001_cloud_billing_rls.sql`.
-/// `set_config('app.tenant_id', $1, true)` is the parameterized equivalent of `SET LOCAL app.tenant_id`.
-pub const SQL_SET_LOCAL_TENANT: &str = "SELECT set_config('app.tenant_id', $1, true)";
-
-pub const SQL_SELECT_BILLING_ACCOUNT: &str = "\
-SELECT tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, updated_at \
-FROM tenant_billing_accounts \
-WHERE tenant_id = $1";
-
-pub const SQL_UPSERT_BILLING_ACCOUNT: &str = "\
-INSERT INTO tenant_billing_accounts \
-  (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, updated_at) \
-VALUES ($1, $2, $3, $4, $5, clock_timestamp()) \
-ON CONFLICT (tenant_id) DO UPDATE SET \
-  stripe_customer_id = EXCLUDED.stripe_customer_id, \
-  stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, tenant_billing_accounts.stripe_subscription_id), \
-  plan_tier = EXCLUDED.plan_tier, \
-  status = EXCLUDED.status, \
-  updated_at = clock_timestamp() \
-RETURNING tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, updated_at";
-
-pub const SQL_INSERT_WEBHOOK_EVENT: &str = "\
-INSERT INTO stripe_webhook_events (stripe_event_id, tenant_id, event_type, payload_sha256) \
-VALUES ($1, $2, $3, $4) \
-ON CONFLICT (stripe_event_id) DO NOTHING \
-RETURNING stripe_event_id";
-
-pub const SQL_UPSERT_BILLING_ACCOUNT_STRICT: &str = "\
-INSERT INTO tenant_billing_accounts \
-  (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, updated_at) \
-VALUES ($1, $2, $3, $4, $5, $6) \
-ON CONFLICT (tenant_id) DO UPDATE SET \
-  stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, tenant_billing_accounts.stripe_subscription_id), \
-  plan_tier = EXCLUDED.plan_tier, \
-  status = EXCLUDED.status, \
-  updated_at = EXCLUDED.updated_at \
-WHERE tenant_billing_accounts.stripe_customer_id = EXCLUDED.stripe_customer_id";
-
-pub const SQL_UPSERT_STRIPE_INVOICE: &str = "\
-INSERT INTO stripe_invoices ( \
-  stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id, \
-  status, collects_payment, currency, total_minor, settled_at, \
-  hosted_invoice_url, invoice_pdf_url, updated_at \
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp()) \
-ON CONFLICT (stripe_invoice_id) DO UPDATE SET \
-  stripe_payment_intent_id = COALESCE(EXCLUDED.stripe_payment_intent_id, stripe_invoices.stripe_payment_intent_id), \
-  status = EXCLUDED.status, \
-  total_minor = EXCLUDED.total_minor, \
-  settled_at = COALESCE(EXCLUDED.settled_at, stripe_invoices.settled_at), \
-  hosted_invoice_url = COALESCE(EXCLUDED.hosted_invoice_url, stripe_invoices.hosted_invoice_url), \
-  invoice_pdf_url = COALESCE(EXCLUDED.invoice_pdf_url, stripe_invoices.invoice_pdf_url), \
-  updated_at = clock_timestamp()";
-
-pub const SQL_INSERT_METER_EVENT: &str = "\
-INSERT INTO billing_meter_events \
-  (tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at) \
-VALUES ($1, $2, $3, $4, $5, $6, $7) \
-ON CONFLICT (tenant_id, idempotency_key) DO NOTHING \
-RETURNING id";
-
-pub const SQL_SELECT_METER_EVENT_BY_KEY: &str = "\
-SELECT seat, receipt_id \
-FROM billing_meter_events \
-WHERE tenant_id = $1 AND idempotency_key = $2";
-
-pub const SQL_DISCOVER_UNSENT_METER_TENANTS: &str = "\
-SELECT tenant_id, stripe_customer_id \
-FROM arkhe_discover_unsent_meter_tenants($1)";
-
-pub const SQL_CLAIM_UNSENT_METER_TENANTS: &str = "\
-SELECT tenant_id, stripe_customer_id, claim_expires_at \
-FROM arkhe_claim_unsent_meter_tenants($1, $2, $3)";
-
-pub const SQL_RELEASE_METER_TENANT_LEASE: &str = "\
-SELECT arkhe_release_meter_tenant_lease($1, $2)";
-
-/// Maximum number of tenant IDs passed to a single PostgreSQL batch helper call.
-pub const BATCH_TENANT_CHUNK_SIZE: usize = 250;
-
-pub const SQL_BATCH_GET_TENANT_ENTITLEMENTS: &str = "\
-SELECT tenant_id, plan_tier, status, updated_at \
-FROM arkhe_batch_get_tenant_entitlements($1)";
-
-pub const SQL_BATCH_EVAL_QUOTA_ALERTS: &str = "\
-SELECT tenant_id, threshold_percent, channel, destination, \
-       last_triggered_cycle, last_triggered_at, plan_tier, current_units \
-FROM arkhe_batch_eval_quota_alerts($1, $2, $3)";
-
-pub const SQL_LIST_QUOTA_ALERT_TENANTS: &str = "\
-SELECT tenant_id \
-FROM arkhe_list_quota_alert_tenants($1)";
-
-pub const SQL_SELECT_UNSENT_METER_EVENTS: &str = "\
-SELECT tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at, stripe_usage_record_id \
-FROM billing_meter_events \
-WHERE tenant_id = $1 AND stripe_usage_record_id IS NULL \
-ORDER BY id ASC \
-LIMIT $2";
-
-pub const SQL_MARK_METER_EVENT_SYNCED: &str = "\
-UPDATE billing_meter_events \
-SET stripe_usage_record_id = $1 \
-WHERE tenant_id = $2 AND idempotency_key = $3 AND stripe_usage_record_id IS NULL";
-
-pub const SQL_MARK_METER_EVENTS_SYNCED_BATCH: &str = "\
-UPDATE billing_meter_events AS bme \
-SET stripe_usage_record_id = v.stripe_usage_record_id \
-FROM UNNEST($2::text[], $3::text[]) AS v(idempotency_key, stripe_usage_record_id) \
-WHERE bme.tenant_id = $1 \
-  AND bme.idempotency_key = v.idempotency_key \
-  AND bme.stripe_usage_record_id IS NULL";
-
-pub const SQL_SELECT_USAGE_BUCKETS_DAY: &str = "\
-SELECT to_char(date_trunc('day', recorded_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS bucket, \
-       COALESCE(SUM(units), 0)::bigint AS total \
-FROM billing_meter_events \
-WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3 \
-GROUP BY 1 \
-ORDER BY 1 ASC";
-
-pub const SQL_SELECT_USAGE_BUCKETS_MONTH: &str = "\
-SELECT to_char(date_trunc('month', recorded_at AT TIME ZONE 'UTC'), 'YYYY-MM') AS bucket, \
-       COALESCE(SUM(units), 0)::bigint AS total \
-FROM billing_meter_events \
-WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3 \
-GROUP BY 1 \
-ORDER BY 1 ASC";
-
-pub const SQL_SELECT_INVOICES_FIRST_PAGE: &str = "\
-SELECT stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id, \
-       status, collects_payment, currency, total_minor, settled_at, updated_at, \
-       hosted_invoice_url, invoice_pdf_url \
-FROM stripe_invoices \
-WHERE tenant_id = $1 \
-ORDER BY COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC \
-LIMIT $2";
-
-pub const SQL_SELECT_INVOICES_NEXT_PAGE: &str = "\
-SELECT stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id, \
-       status, collects_payment, currency, total_minor, settled_at, updated_at, \
-       hosted_invoice_url, invoice_pdf_url \
-FROM stripe_invoices \
-WHERE tenant_id = $1 \
-  AND (COALESCE(settled_at, updated_at), stripe_invoice_id) < ($2, $3) \
-ORDER BY COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC \
-LIMIT $4";
-
-/// Aggregated metered usage bucket for a UTC day (`YYYY-MM-DD`) or month (`YYYY-MM`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UsageBucket {
-    pub bucket: String,
-    pub units: u64,
-}
-
-/// Invoice row projected from `stripe_invoices` under PostgreSQL RLS.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InvoiceRecord {
-    pub stripe_invoice_id: String,
-    pub tenant_id: String,
-    pub stripe_customer_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stripe_payment_intent_id: Option<String>,
-    pub status: String,
-    pub collects_payment: bool,
-    pub currency: String,
-    pub total_minor: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settled_at: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosted_invoice_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invoice_pdf_url: Option<String>,
-}
-
-/// Request parameters for querying Stripe Billing Meter Event Summaries
-/// (`GET /v1/billing/meters/{id}/event_summaries`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeterEventSummaryRequest {
-    pub meter_id: String,
-    pub stripe_customer_id: String,
-    pub start_time: i64,
-    pub end_time: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_grouping_window: Option<String>,
-}
-
-/// One time-bucketed summary returned by Stripe Billing Meter Event Summaries.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeterEventSummaryBucket {
-    pub start_time: i64,
-    pub end_time: i64,
-    pub aggregated_value: u64,
-}
-
-/// Aggregated Stripe meter summary response for a tenant billing window.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeterEventSummaryResponse {
-    pub total_units: u64,
-    pub buckets: Vec<MeterEventSummaryBucket>,
-    pub fetched_at: i64,
-}
-
-/// Invoice metadata fetched from Stripe (`GET /v1/invoices`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StripeInvoiceRecord {
-    pub stripe_invoice_id: String,
-    pub stripe_customer_id: String,
-    pub status: String,
-    pub currency: String,
-    pub total_minor: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosted_invoice_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invoice_pdf_url: Option<String>,
-    pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settled_at: Option<i64>,
-}
-
-/// Outcome of a cached Stripe meter summary read with stale-while-revalidate fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedSummaryResult {
-    pub summary: Option<MeterEventSummaryResponse>,
-    pub stale: bool,
-    pub last_reconciled_at: Option<i64>,
-    pub error: Option<String>,
-}
+pub use crate::billing_pg::{
+    BatchQuotaAlertEvalRow, DailyUsageRow, InvoiceRecord, PersistWebhookError,
+    QuotaAlertDeliveryCandidate, QuotaAlertDeliveryInput, QuotaAlertRow, TenantQuotaContext,
+    UsageBucket, UsageRollupRecord, BATCH_TENANT_CHUNK_SIZE, SQL_BATCH_EVAL_QUOTA_ALERTS,
+    SQL_BATCH_GET_TENANT_ENTITLEMENTS, SQL_CLAIM_UNSENT_METER_TENANTS,
+    SQL_DISCOVER_UNSENT_METER_TENANTS, SQL_INSERT_METER_EVENT, SQL_INSERT_WEBHOOK_EVENT,
+    SQL_LIST_QUOTA_ALERT_TENANTS, SQL_MARK_METER_EVENTS_SYNCED_BATCH, SQL_MARK_METER_EVENT_SYNCED,
+    SQL_RELEASE_METER_TENANT_LEASE, SQL_SELECT_BILLING_ACCOUNT, SQL_SELECT_INVOICES_FIRST_PAGE,
+    SQL_SELECT_INVOICES_NEXT_PAGE, SQL_SELECT_METER_EVENT_BY_KEY, SQL_SELECT_UNSENT_METER_EVENTS,
+    SQL_SELECT_USAGE_BUCKETS_DAY, SQL_SELECT_USAGE_BUCKETS_MONTH, SQL_SET_LOCAL_TENANT,
+    SQL_UPSERT_BILLING_ACCOUNT, SQL_UPSERT_BILLING_ACCOUNT_STRICT, SQL_UPSERT_STRIPE_INVOICE,
+};
+pub use crate::billing_stripe::{
+    CachedSummaryResult, CreateCheckoutParams, MeterEventSummaryBucket, MeterEventSummaryRequest,
+    MeterEventSummaryResponse, StripeApiClient, StripeApiError, StripeCheckoutSession,
+    StripeCustomer, StripeInvoiceRecord, StripePortalSession,
+};
 
 #[derive(Debug, Clone)]
 struct SummaryCacheEntry {
@@ -375,123 +163,6 @@ fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// Error returned by Stripe API calls, distinguishing retryable transient failures
-/// (429 rate-limit, 5xx server error, transport timeout) from permanent 4xx errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StripeApiError {
-    pub message: String,
-    pub status_code: Option<u16>,
-    pub retryable: bool,
-}
-
-impl StripeApiError {
-    pub fn transient(status_code: Option<u16>, message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            status_code,
-            retryable: true,
-        }
-    }
-
-    pub fn permanent(status_code: Option<u16>, message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            status_code,
-            retryable: false,
-        }
-    }
-}
-
-impl std::fmt::Display for StripeApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.status_code {
-            Some(code) => write!(f, "stripe api error ({code}): {}", self.message),
-            None => write!(f, "stripe api error: {}", self.message),
-        }
-    }
-}
-
-impl std::error::Error for StripeApiError {}
-
-/// Created Stripe Customer reference.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StripeCustomer {
-    pub id: String,
-}
-
-/// Parameters for creating a Stripe Checkout Session.
-#[derive(Debug, Clone)]
-pub struct CreateCheckoutParams {
-    pub tenant_id: String,
-    pub stripe_customer_id: String,
-    pub plan_tier: String,
-    pub price_id: String,
-    pub success_url: String,
-    pub cancel_url: String,
-    pub currency: Option<String>,
-}
-
-/// Created Stripe Checkout Session reference.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StripeCheckoutSession {
-    pub id: String,
-    pub url: String,
-}
-
-/// Created Stripe Billing Portal Session reference.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StripePortalSession {
-    pub id: String,
-    pub url: String,
-}
-
-/// Trait abstracting Stripe REST API calls so unit and integration tests can
-/// inject a deterministic mock client without live network calls.
-pub trait StripeApiClient: Send + Sync {
-    fn create_customer<'a>(
-        &'a self,
-        tenant_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCustomer>> + Send + 'a>>;
-
-    fn create_checkout_session<'a>(
-        &'a self,
-        params: CreateCheckoutParams,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCheckoutSession>> + Send + 'a>>;
-
-    fn create_portal_session<'a>(
-        &'a self,
-        customer_id: &'a str,
-        return_url: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripePortalSession>> + Send + 'a>>;
-
-    fn send_meter_event<'a>(
-        &'a self,
-        payload: &'a StripeUsagePayload,
-    ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>>;
-
-    fn get_meter_event_summaries<'a>(
-        &'a self,
-        _req: &'a MeterEventSummaryRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<MeterEventSummaryResponse, StripeApiError>> + Send + 'a>>
-    {
-        Box::pin(async {
-            Err(StripeApiError::permanent(
-                None,
-                "meter event summaries not supported by this stripe client",
-            ))
-        })
-    }
-
-    fn list_customer_invoices<'a>(
-        &'a self,
-        _stripe_customer_id: &'a str,
-        _limit: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<StripeInvoiceRecord>, StripeApiError>> + Send + 'a>>
-    {
-        Box::pin(async { Ok(Vec::new()) })
-    }
 }
 
 /// Live Stripe REST API client over HTTPS (rustls). Never logs secret keys or card data.
@@ -943,12 +614,6 @@ pub async fn pg_record_webhook_and_account(
     Ok(true)
 }
 
-#[derive(Debug)]
-pub enum PersistWebhookError {
-    Conflict(String),
-    Database(sqlx::Error),
-}
-
 /// Atomically persist a verified Stripe webhook audit record (`stripe_webhook_events`)
 /// along with any updated `tenant_billing_accounts` and/or `stripe_invoices` rows inside
 /// a single PostgreSQL transaction scoped by `SET LOCAL app.tenant_id`.
@@ -1367,13 +1032,6 @@ pub async fn pg_count_meter_events_in_window(
     Ok(u64::try_from(total).unwrap_or(0))
 }
 
-/// Daily bucket returned from `billing_meter_events`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DailyUsageRow {
-    pub day_start: DateTime<Utc>,
-    pub local_units: u64,
-}
-
 /// Aggregate daily local metered units for `tenant_id` inside `[period_start, period_end)` under RLS.
 pub async fn pg_daily_meter_events_in_window(
     pool: &PgPool,
@@ -1439,18 +1097,6 @@ pub fn usage_buckets_from_daily(
         .collect()
 }
 
-/// Rollup row to upsert into `billing_usage_rollups`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageRollupRecord<'a> {
-    pub tenant_id: &'a str,
-    pub granularity: &'a str,
-    pub period_start: DateTime<Utc>,
-    pub period_end: DateTime<Utc>,
-    pub local_units: u64,
-    pub stripe_units: Option<u64>,
-    pub last_reconciled_at: Option<DateTime<Utc>>,
-}
-
 /// Upsert a pre-aggregated usage rollup row in `billing_usage_rollups` under PostgreSQL RLS.
 pub async fn pg_upsert_usage_rollup(
     pool: &PgPool,
@@ -1488,18 +1134,6 @@ pub async fn pg_upsert_usage_rollup(
     .await?;
     tx.commit().await?;
     Ok(())
-}
-
-/// Quota alert threshold row stored in `billing_quota_alerts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuotaAlertRow {
-    pub tenant_id: String,
-    pub threshold_percent: u8,
-    pub enabled: bool,
-    pub channel: String,
-    pub destination: String,
-    pub last_triggered_cycle: Option<String>,
-    pub last_triggered_at: Option<DateTime<Utc>>,
 }
 
 /// Fetch configured quota alert thresholds for `tenant_id` under PostgreSQL RLS.
@@ -1622,28 +1256,6 @@ pub async fn pg_record_quota_alert_delivery(
     }
     tx.commit().await?;
     Ok(inserted.is_some())
-}
-
-/// Row returned by `arkhe_batch_eval_quota_alerts` for one enabled alert rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchQuotaAlertEvalRow {
-    pub tenant_id: String,
-    pub threshold_percent: u8,
-    pub channel: String,
-    pub destination: String,
-    pub last_triggered_cycle: Option<String>,
-    pub last_triggered_at: Option<DateTime<Utc>>,
-    pub plan_tier: Option<String>,
-    pub current_units: u64,
-}
-
-/// Triggered quota alert delivery entry to persist under a single tenant RLS transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuotaAlertDeliveryInput<'a> {
-    pub threshold_percent: u8,
-    pub channel: &'a str,
-    pub destination: &'a str,
-    pub idempotency_key: &'a str,
 }
 
 /// Batch-fetch tenant entitlements for `tenant_ids` in chunks of at most
@@ -1779,15 +1391,6 @@ pub async fn pg_record_quota_alert_deliveries_for_tenant(
     Ok(results)
 }
 
-/// Consolidated single-transaction snapshot of a tenant's quota alert rules, billing account,
-/// and metered cycle usage under PostgreSQL `FORCE ROW LEVEL SECURITY`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TenantQuotaContext {
-    pub rules: Vec<QuotaAlertRow>,
-    pub account: Option<TenantBillingAccount>,
-    pub current_units: u64,
-}
-
 /// Load a tenant's quota alert rules, billing account, and metered usage sum for
 /// `[period_start, period_end)` inside a single PostgreSQL RLS transaction.
 pub async fn pg_load_tenant_quota_context(
@@ -1864,15 +1467,6 @@ pub async fn pg_load_tenant_quota_context(
         account,
         current_units,
     })
-}
-
-/// Candidate quota alert delivery to persist idempotently inside a single per-tenant RLS transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuotaAlertDeliveryCandidate {
-    pub threshold_percent: u8,
-    pub channel: String,
-    pub destination: String,
-    pub idempotency_key: String,
 }
 
 /// Record all newly crossed quota alert deliveries for `tenant_id` in a single
