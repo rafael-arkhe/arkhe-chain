@@ -89,14 +89,8 @@ fn cite_document(document: &Document) -> Citation {
 #[test]
 fn hybrid_hit_grounds_and_an_indexed_non_hit_does_not() {
     let documents = vec![
-        Document {
-            id: "pay".into(),
-            text: "pagamento exige aprovação humana".into(),
-        },
-        Document {
-            id: "export".into(),
-            text: "exportação exige consentimento explícito".into(),
-        },
+        Document::new("pay", "pagamento exige aprovação humana"),
+        Document::new("export", "exportação exige consentimento explícito"),
     ];
     let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
     let hybrid = HybridRetriever::new(index, 60, 1).unwrap();
@@ -141,14 +135,8 @@ fn hybrid_hit_grounds_and_an_indexed_non_hit_does_not() {
 #[test]
 fn included_hit_grounds_and_a_different_root_does_not() {
     let documents = vec![
-        Document {
-            id: "pay".into(),
-            text: "pagamento exige aprovacao humana".into(),
-        },
-        Document {
-            id: "export".into(),
-            text: "exportacao exige consentimento explicito".into(),
-        },
+        Document::new("pay", "pagamento exige aprovacao humana"),
+        Document::new("export", "exportacao exige consentimento explicito"),
     ];
     let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
     let hits = vec![
@@ -261,14 +249,8 @@ fn included_hit_grounds_and_a_different_root_does_not() {
 #[test]
 fn ground_included_with_checkpoint_rejects_unauthenticated_roots_and_accepts_signed() {
     let documents = vec![
-        Document {
-            id: "pay".into(),
-            text: "pagamento exige aprovacao humana".into(),
-        },
-        Document {
-            id: "export".into(),
-            text: "exportacao exige consentimento explicito".into(),
-        },
+        Document::new("pay", "pagamento exige aprovacao humana"),
+        Document::new("export", "exportacao exige consentimento explicito"),
     ];
     let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
     let hits = vec![
@@ -387,10 +369,7 @@ fn ground_included_with_checkpoint_rejects_unauthenticated_roots_and_accepts_sig
 
 #[test]
 fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
-    let documents = vec![Document {
-        id: "pay".into(),
-        text: "pagamento exige aprovacao humana".into(),
-    }];
+    let documents = vec![Document::new("pay", "pagamento exige aprovacao humana")];
     let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
     let hits = vec![Hit {
         id: "pay".into(),
@@ -488,10 +467,7 @@ fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
 
 #[test]
 fn empty_hit_and_blank_identity_fail_closed() {
-    let documents = vec![Document {
-        id: "pay".into(),
-        text: "pagamento exige aprovacao humana".into(),
-    }];
+    let documents = vec![Document::new("pay", "pagamento exige aprovacao humana")];
     let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
     let empty = Hit {
         id: String::new(),

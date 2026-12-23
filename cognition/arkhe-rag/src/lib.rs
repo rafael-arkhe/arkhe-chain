@@ -14,8 +14,9 @@ pub mod retrieval;
 pub mod vq_tokenv;
 
 pub use lgpd_retention::{
-    ChunkRetentionMetadata, LgpdTombstoneStore, PiiRedactionPolicy, PiiRedactionReceipt,
-    PiiSanitizer,
+    ChunkRetentionMetadata, InMemoryTombstoneStore, LgpdTombstoneStore, PiiRedactionPolicy,
+    PiiRedactionReceipt, PiiSanitizer, TombstoneRegistry, REDACTED_CNPJ_PLACEHOLDER,
+    REDACTED_CPF_PLACEHOLDER, REDACTED_EMAIL_PLACEHOLDER, REDACTED_PHONE_PLACEHOLDER,
 };
 pub use retrieval::{
     rag_chaff_rejections_total, shannon_entropy_bits, ChaffGuardError, ChaffGuardReport,
