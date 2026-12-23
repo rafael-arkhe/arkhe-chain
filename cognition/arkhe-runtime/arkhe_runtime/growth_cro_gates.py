@@ -11,12 +11,16 @@ Ancora os invariantes `M-S1`–`M-S4`, `M-S15`–`M-S18` e `M-S26`–`M-S28`:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal, InvalidOperation, localcontext
 from enum import Enum
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 GROWTH_CRO_GATES_SCHEMA_VERSION = "arkhe.growth-cro-gates.v1"
 CAPI_EVENT_ID_DOMAIN = "ARKHE:CAPI:EVENT_ID:v1"
@@ -25,6 +29,7 @@ DEFAULT_CAPI_DEDUP_WINDOW_SECONDS = 172_800  # 48 horas (janela padrão browser/
 MAX_PMF_MONTHLY_CHURN_RATE = Decimal("0.005")  # 0,5% ao mês (bloqueia >= 0,5%)
 MAX_PMF_ANNUAL_CHURN_RATE = Decimal("0.06")  # 6,0% ao ano (bloqueia >= 6,0%)
 DEFAULT_MIN_ICP_EVIDENCE_COUNT = 5
+_CHURN_CONSISTENCY_TOLERANCE = Decimal("0.001")
 
 CANONICAL_UTM_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
@@ -37,6 +42,74 @@ CANONICAL_UTM_ALLOWED_KEYS: frozenset[str] = frozenset(
         "ref",
         "landing_path",
     }
+)
+
+_FORBIDDEN_PII_NORMALIZED_KEYS: frozenset[str] = frozenset(
+    {
+        "email",
+        "mail",
+        "useremail",
+        "leademail",
+        "customeremail",
+        "cpf",
+        "cnpj",
+        "rg",
+        "phone",
+        "telefone",
+        "tel",
+        "cel",
+        "celular",
+        "whatsapp",
+        "mobile",
+        "name",
+        "nome",
+        "fullname",
+        "firstname",
+        "lastname",
+        "sobrenome",
+        "address",
+        "endereco",
+        "cep",
+        "ssn",
+        "passport",
+        "creditcard",
+        "cardnumber",
+        "ip",
+        "ipaddress",
+    }
+)
+
+_PII_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "email",
+        re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    ),
+    (
+        "cpf",
+        re.compile(r"(?<!\d)\d{3}\.\d{3}\.\d{3}-\d{2}(?!\d)|(?<!\d)\d{11}(?!\d)"),
+    ),
+    (
+        "cnpj",
+        re.compile(r"(?<!\d)\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}(?!\d)|(?<!\d)\d{14}(?!\d)"),
+    ),
+    (
+        "phone",
+        re.compile(
+            r"(?<!\w)\+\d{1,3}[\s.-]?\(?\d{2,3}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}(?!\d)"
+            r"|(?<!\d)\(\d{2,3}\)\s?\d{4,5}-\d{4}(?!\d)"
+            r"|(?<!\d)\d{2}[\s.-]\d{4,5}-\d{4}(?!\d)"
+        ),
+    ),
+    (
+        "ipv4",
+        re.compile(
+            r"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d)"
+        ),
+    ),
+    (
+        "credit_card",
+        re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)"),
+    ),
 )
 
 
@@ -101,6 +174,84 @@ class PmfGateStatus(str, Enum):
     REJECTED_INVALID_COHORT = "REJECTED_INVALID_COHORT"
 
 
+def _to_finite_decimal(value: Any, field_name: str, *, invariant: str) -> Decimal:
+    """Converte número para `Decimal` finito, rejeitando `bool`, `NaN` e `Inf`."""
+    if isinstance(value, bool) or not isinstance(value, (Decimal, int, float, str)):
+        raise GrowthCroGateError(
+            f"Campo '{field_name}' exige valor numérico finito; recebido {type(value).__name__}.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except InvalidOperation as exc:
+        raise GrowthCroGateError(
+            f"Campo '{field_name}' não pôde ser convertido para Decimal: {value!r}.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        ) from exc
+    if not dec.is_finite():
+        raise GrowthCroGateError(
+            f"Campo '{field_name}' deve ser finito (NaN/Inf proibido): {value!r}.",
+            reason=f"non_finite_{field_name}",
+            invariant=invariant,
+        )
+    return dec
+
+
+def _require_non_empty_str(value: Any, field_name: str, *, invariant: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise GrowthCroGateError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return value.strip()
+
+
+def _require_int(value: Any, field_name: str, *, min_value: int, invariant: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise GrowthCroGateError(
+            f"Campo '{field_name}' deve ser inteiro >= {min_value}; recebido {value!r}.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return value
+
+
+def _normalize_key_for_pii(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", key.strip().lower())
+
+
+def _iterative_unquote(raw: str, *, max_rounds: int = 3) -> str:
+    current = raw
+    for _ in range(max_rounds):
+        decoded = unquote_plus(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
+def _detect_pii_in_text(text: str) -> tuple[str, ...]:
+    """Detecta categorias de PII no texto bruto e decodificado (percent-encoding)."""
+    candidates = (text, _iterative_unquote(text))
+    hits: list[str] = []
+    for label, pattern in _PII_VALUE_PATTERNS:
+        for candidate in candidates:
+            match = pattern.search(candidate)
+            if match is None:
+                continue
+            if label == "credit_card":
+                digits_only = re.sub(r"\D", "", match.group(0))
+                if not (13 <= len(digits_only) <= 19):
+                    continue
+            if label not in hits:
+                hits.append(label)
+            break
+    return tuple(hits)
+
+
 @dataclass(frozen=True)
 class CapiEventEnvelope:
     """Envelope canônico de evento CAPI com `event_id` determinístico (`M-S15`)."""
@@ -113,6 +264,53 @@ class CapiEventEnvelope:
     dedup_window_seconds: int = DEFAULT_CAPI_DEDUP_WINDOW_SECONDS
     payload_metadata: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
+    def __post_init__(self) -> None:
+        cleaned_name = _require_non_empty_str(self.event_name, "event_name", invariant="M-S15")
+        if not isinstance(self.source_channel, CapiSourceChannel):
+            raise GrowthCroGateError(
+                f"Canal CAPI inválido: {self.source_channel!r}.",
+                reason="invalid_source_channel",
+                invariant="M-S15",
+            )
+        _require_int(self.event_time_utc, "event_time_utc", min_value=1, invariant="M-S15")
+        cleaned_key = _require_non_empty_str(
+            self.session_or_transaction_key,
+            "session_or_transaction_key",
+            invariant="M-S15",
+        )
+        if not isinstance(self.event_id, str):
+            raise GrowthCroGateError(
+                "Campo 'event_id' deve ser string.",
+                reason="invalid_event_id",
+                invariant="M-S15",
+            )
+        _require_int(
+            self.dedup_window_seconds,
+            "dedup_window_seconds",
+            min_value=1,
+            invariant="M-S15",
+        )
+        if not isinstance(self.payload_metadata, Mapping):
+            raise GrowthCroGateError(
+                "Campo 'payload_metadata' deve ser um mapeamento.",
+                reason="invalid_payload_metadata",
+                invariant="M-S15",
+            )
+        normalized_meta: dict[str, str] = {}
+        for k, v in self.payload_metadata.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise GrowthCroGateError(
+                    "Metadados CAPI aceitam apenas pares string -> string.",
+                    reason="invalid_payload_metadata_entry",
+                    invariant="M-S15",
+                )
+            normalized_meta[k] = v
+
+        object.__setattr__(self, "event_name", cleaned_name)
+        object.__setattr__(self, "session_or_transaction_key", cleaned_key)
+        object.__setattr__(self, "event_id", self.event_id.strip().lower())
+        object.__setattr__(self, "payload_metadata", MappingProxyType(normalized_meta))
+
     @staticmethod
     def compute_deterministic_event_id(
         event_name: str,
@@ -121,7 +319,38 @@ class CapiEventEnvelope:
         domain: str = CAPI_EVENT_ID_DOMAIN,
     ) -> str:
         """Calcula o `event_id` SHA-256 determinístico compartilhado por browser e server."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        clean_domain = _require_non_empty_str(domain, "domain", invariant="M-S15")
+        clean_name = _require_non_empty_str(event_name, "event_name", invariant="M-S15").lower()
+        clean_key = _require_non_empty_str(
+            session_or_transaction_key,
+            "session_or_transaction_key",
+            invariant="M-S15",
+        )
+        canonical = f"{clean_domain}\x00{clean_name}\x00{clean_key}".encode()
+        return hashlib.sha256(canonical).hexdigest()
+
+    @classmethod
+    def from_canonical(
+        cls,
+        *,
+        event_name: str,
+        source_channel: CapiSourceChannel,
+        event_time_utc: int,
+        session_or_transaction_key: str,
+        dedup_window_seconds: int = DEFAULT_CAPI_DEDUP_WINDOW_SECONDS,
+        payload_metadata: Mapping[str, str] | None = None,
+    ) -> CapiEventEnvelope:
+        """Constrói um envelope CAPI já vinculado ao `event_id` determinístico canônico."""
+        event_id = cls.compute_deterministic_event_id(event_name, session_or_transaction_key)
+        return cls(
+            event_name=event_name,
+            source_channel=source_channel,
+            event_time_utc=event_time_utc,
+            session_or_transaction_key=session_or_transaction_key,
+            event_id=event_id,
+            dedup_window_seconds=dedup_window_seconds,
+            payload_metadata=payload_metadata or {},
+        )
 
 
 @dataclass(frozen=True)
@@ -150,6 +379,35 @@ class AbExperimentSpec:
     fixed_horizon_n: int
     allow_peeking: bool = False
 
+    def __post_init__(self) -> None:
+        cleaned_id = _require_non_empty_str(self.experiment_id, "experiment_id", invariant="M-S16")
+        baseline = _to_finite_decimal(self.baseline_rate, "baseline_rate", invariant="M-S16")
+        mde = _to_finite_decimal(
+            self.minimum_detectable_effect,
+            "minimum_detectable_effect",
+            invariant="M-S16",
+        )
+        z_a = _to_finite_decimal(self.z_alpha, "z_alpha", invariant="M-S16")
+        z_b = _to_finite_decimal(self.z_beta, "z_beta", invariant="M-S16")
+        horizon_n = _require_int(
+            self.fixed_horizon_n,
+            "fixed_horizon_n",
+            min_value=0,
+            invariant="M-S16",
+        )
+        if not isinstance(self.allow_peeking, bool):
+            raise GrowthCroGateError(
+                "Campo 'allow_peeking' deve ser booleano explícito.",
+                reason="invalid_allow_peeking",
+                invariant="M-S17",
+            )
+        object.__setattr__(self, "experiment_id", cleaned_id)
+        object.__setattr__(self, "baseline_rate", baseline)
+        object.__setattr__(self, "minimum_detectable_effect", mde)
+        object.__setattr__(self, "z_alpha", z_a)
+        object.__setattr__(self, "z_beta", z_b)
+        object.__setattr__(self, "fixed_horizon_n", horizon_n)
+
 
 @dataclass(frozen=True)
 class AbExperimentObservation:
@@ -162,6 +420,28 @@ class AbExperimentObservation:
     treatment_conversions: int
     interim_look_count: int = 0
     early_stop_requested: bool = False
+
+    def __post_init__(self) -> None:
+        cleaned_id = _require_non_empty_str(self.experiment_id, "experiment_id", invariant="M-S16")
+        _require_int(self.control_n, "control_n", min_value=0, invariant="M-S17")
+        _require_int(self.treatment_n, "treatment_n", min_value=0, invariant="M-S17")
+        _require_int(
+            self.control_conversions, "control_conversions", min_value=0, invariant="M-S17"
+        )
+        _require_int(
+            self.treatment_conversions,
+            "treatment_conversions",
+            min_value=0,
+            invariant="M-S17",
+        )
+        _require_int(self.interim_look_count, "interim_look_count", min_value=0, invariant="M-S17")
+        if not isinstance(self.early_stop_requested, bool):
+            raise GrowthCroGateError(
+                "Campo 'early_stop_requested' deve ser booleano explícito.",
+                reason="invalid_early_stop_requested",
+                invariant="M-S17",
+            )
+        object.__setattr__(self, "experiment_id", cleaned_id)
 
 
 @dataclass(frozen=True)
@@ -192,6 +472,51 @@ class PmfGateEvidence:
     active_cohort_months: int
     cohort_customer_count: int
     pmf_claimed: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.icp_segment_id, str):
+            raise GrowthCroGateError(
+                "Campo 'icp_segment_id' deve ser string.",
+                reason="invalid_icp_segment_id",
+                invariant="M-S1",
+            )
+        _require_int(
+            self.icp_pain_evidence_count,
+            "icp_pain_evidence_count",
+            min_value=0,
+            invariant="M-S2",
+        )
+        monthly = _to_finite_decimal(
+            self.monthly_churn_rate,
+            "monthly_churn_rate",
+            invariant="M-S3",
+        )
+        annual = _to_finite_decimal(
+            self.annual_churn_rate,
+            "annual_churn_rate",
+            invariant="M-S4",
+        )
+        _require_int(
+            self.active_cohort_months,
+            "active_cohort_months",
+            min_value=0,
+            invariant="M-S3",
+        )
+        _require_int(
+            self.cohort_customer_count,
+            "cohort_customer_count",
+            min_value=0,
+            invariant="M-S3",
+        )
+        if not isinstance(self.pmf_claimed, bool):
+            raise GrowthCroGateError(
+                "Campo 'pmf_claimed' deve ser booleano explícito.",
+                reason="invalid_pmf_claimed",
+                invariant="M-S4",
+            )
+        object.__setattr__(self, "icp_segment_id", self.icp_segment_id.strip())
+        object.__setattr__(self, "monthly_churn_rate", monthly)
+        object.__setattr__(self, "annual_churn_rate", annual)
 
 
 @dataclass(frozen=True)
@@ -229,19 +554,118 @@ class UtmAttributionSanitizer:
         *,
         allowed_keys: frozenset[str] = CANONICAL_UTM_ALLOWED_KEYS,
     ) -> None:
-        self.allowed_keys = allowed_keys
+        self.allowed_keys = frozenset(k.strip().lower() for k in allowed_keys if k.strip())
 
     def sanitize_params(self, params: Mapping[str, Any]) -> UtmSanitizationResult:
         """Remove chaves e valores contaminados por PII preservando UTMs limpos."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        if not isinstance(params, Mapping):
+            raise GrowthCroGateError(
+                "Parâmetros de atribuição devem ser um mapeamento.",
+                reason="invalid_attribution_params",
+                invariant="M-S26",
+            )
+        sanitized: dict[str, str] = {}
+        stripped_keys: list[str] = []
+        findings: list[str] = []
+        violated: list[str] = []
+        pii_detected = False
+
+        for raw_key, raw_value in params.items():
+            key_str = str(raw_key).strip()
+            key_lower = key_str.lower()
+            normalized_key = _normalize_key_for_pii(key_str)
+            val_str = "" if raw_value is None else str(raw_value).strip()
+
+            if normalized_key in _FORBIDDEN_PII_NORMALIZED_KEYS:
+                pii_detected = True
+                stripped_keys.append(key_str)
+                findings.append(f"chave_pii_removida:{key_lower}")
+                if "M-S26" not in violated:
+                    violated.append("M-S26")
+                continue
+
+            value_pii = _detect_pii_in_text(val_str)
+            if value_pii:
+                pii_detected = True
+                stripped_keys.append(key_str)
+                findings.append(f"valor_pii_removido:{key_lower}:{','.join(value_pii)}")
+                if "M-S27" not in violated:
+                    violated.append("M-S27")
+                continue
+
+            if key_lower not in self.allowed_keys:
+                stripped_keys.append(key_str)
+                findings.append(f"chave_nao_permitida_removida:{key_lower}")
+                if "M-S28" not in violated:
+                    violated.append("M-S28")
+                continue
+
+            sanitized[key_lower] = val_str
+
+        return UtmSanitizationResult(
+            sanitized_params=MappingProxyType(sanitized),
+            stripped_keys=tuple(stripped_keys),
+            pii_detected=pii_detected,
+            findings=tuple(findings),
+            sanitized_url=None,
+            violated_invariants=tuple(violated),
+        )
 
     def sanitize_url(self, url: str) -> UtmSanitizationResult:
         """Sanitiza query string e fragmento de uma URL removendo qualquer PII."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        clean_url = _require_non_empty_str(url, "url", invariant="M-S28")
+        parsed = urlsplit(clean_url)
+        query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        params_dict: dict[str, str] = {}
+        for k, v in query_pairs:
+            params_dict[k] = v
+
+        base_result = self.sanitize_params(params_dict)
+        findings = list(base_result.findings)
+        violated = list(base_result.violated_invariants)
+        stripped_keys = list(base_result.stripped_keys)
+        pii_detected = base_result.pii_detected
+
+        fragment = parsed.fragment
+        if fragment:
+            frag_pii = _detect_pii_in_text(fragment)
+            frag_keys_have_pii = any(
+                _normalize_key_for_pii(k) in _FORBIDDEN_PII_NORMALIZED_KEYS
+                for k, _ in parse_qsl(fragment, keep_blank_values=True)
+            )
+            if frag_pii or frag_keys_have_pii:
+                pii_detected = True
+                stripped_keys.append("#fragment")
+                findings.append(
+                    f"fragmento_pii_removido:{','.join(frag_pii) if frag_pii else 'key'}"
+                )
+                if "M-S28" not in violated:
+                    violated.append("M-S28")
+                fragment = ""
+
+        rebuilt_query = urlencode(sorted(base_result.sanitized_params.items()))
+        rebuilt_url = urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path, rebuilt_query, fragment)
+        )
+
+        return UtmSanitizationResult(
+            sanitized_params=base_result.sanitized_params,
+            stripped_keys=tuple(stripped_keys),
+            pii_detected=pii_detected,
+            findings=tuple(findings),
+            sanitized_url=rebuilt_url,
+            violated_invariants=tuple(violated),
+        )
 
     def assert_no_pii(self, params: Mapping[str, Any]) -> None:
         """Falha de forma fechada (`GrowthCroGateError`) se houver PII em `params`."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        result = self.sanitize_params(params)
+        if result.pii_detected:
+            raise GrowthCroGateError(
+                f"PII detectada em parâmetros de atribuição/UTM: {', '.join(result.findings)}.",
+                reason="pii_detected_in_attribution",
+                invariant=result.violated_invariants[0] if result.violated_invariants else "M-S26",
+            )
 
 
 def compute_fixed_horizon_sample_size(
@@ -250,8 +674,70 @@ def compute_fixed_horizon_sample_size(
     z_alpha: Decimal | float | int | str,
     z_beta: Decimal | float | int | str,
 ) -> int:
-    """Calcula `n` mínimo por variante usando $z_{\\alpha/2}$ e $z_\\beta$ (`M-S16`)."""
-    raise NotImplementedError("Implementado no commit de implementação dos portões.")
+    """Calcula `n` mínimo por variante usando $z_{\\alpha/2}$ e $z_\\beta$ (`M-S16`).
+
+    Fórmula canônica para teste bilateral de duas proporções (Fixed Horizon):
+        n = ceil( (z_alpha * sqrt(2 * p_bar * (1 - p_bar))
+                   + z_beta * sqrt(p1 * (1 - p1) + p2 * (1 - p2)))^2 / mde^2 )
+    """
+    p1 = _to_finite_decimal(baseline_rate, "baseline_rate", invariant="M-S16")
+    mde = _to_finite_decimal(
+        minimum_detectable_effect,
+        "minimum_detectable_effect",
+        invariant="M-S16",
+    )
+    z_a = _to_finite_decimal(z_alpha, "z_alpha", invariant="M-S16")
+    z_b = _to_finite_decimal(z_beta, "z_beta", invariant="M-S16")
+
+    if not (Decimal(0) < p1 < Decimal(1)):
+        raise GrowthCroGateError(
+            f"baseline_rate deve estar em (0, 1); recebido {p1}.",
+            reason="invalid_baseline_rate",
+            invariant="M-S16",
+        )
+    if mde <= Decimal(0):
+        raise GrowthCroGateError(
+            f"minimum_detectable_effect deve ser > 0; recebido {mde}.",
+            reason="invalid_mde",
+            invariant="M-S16",
+        )
+    p2 = p1 + mde
+    if not (Decimal(0) < p2 < Decimal(1)):
+        raise GrowthCroGateError(
+            f"baseline_rate + minimum_detectable_effect deve estar em (0, 1); obtido {p2}.",
+            reason="invalid_target_rate",
+            invariant="M-S16",
+        )
+    if z_a <= Decimal(0):
+        raise GrowthCroGateError(
+            f"z_alpha deve ser estritamente positivo; recebido {z_a}.",
+            reason="invalid_z_alpha",
+            invariant="M-S16",
+        )
+    if z_b <= Decimal(0):
+        raise GrowthCroGateError(
+            f"z_beta (poder estatístico) é obrigatório e deve ser > 0; recebido {z_b}.",
+            reason="missing_or_invalid_z_beta",
+            invariant="M-S16",
+        )
+
+    with localcontext() as ctx:
+        ctx.prec = 34
+        one = Decimal(1)
+        two = Decimal(2)
+        p_bar = (p1 + p2) / two
+        pooled_sd = (two * p_bar * (one - p_bar)).sqrt()
+        unpooled_sd = (p1 * (one - p1) + p2 * (one - p2)).sqrt()
+        numerator = (z_a * pooled_sd + z_b * unpooled_sd) ** 2
+        n_exact = numerator / (mde**2)
+        return int(n_exact.to_integral_value(rounding=ROUND_CEILING))
+
+
+@dataclass
+class _CapiSeenRecord:
+    first_seen_time_utc: int
+    dedup_window_seconds: int
+    channels: set[CapiSourceChannel]
 
 
 class CapiDeduplicationGate:
@@ -263,15 +749,97 @@ class CapiDeduplicationGate:
         sanitizer: UtmAttributionSanitizer | None = None,
     ) -> None:
         self._sanitizer = sanitizer or UtmAttributionSanitizer()
+        self._seen: dict[str, _CapiSeenRecord] = {}
 
     @property
     def unique_event_count(self) -> int:
         """Quantidade de eventos únicos contabilizados após deduplicação."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        return len(self._seen)
 
     def ingest(self, envelope: CapiEventEnvelope) -> CapiDedupVerdict:
         """Valida `event_id` determinístico, PII e janela de deduplicação browser/server."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        expected_id = CapiEventEnvelope.compute_deterministic_event_id(
+            envelope.event_name,
+            envelope.session_or_transaction_key,
+        )
+        if not envelope.event_id or not hmac.compare_digest(envelope.event_id, expected_id):
+            return CapiDedupVerdict(
+                accepted=False,
+                deduplicated=False,
+                status=CapiDedupStatus.REJECTED_NON_DETERMINISTIC_EVENT_ID,
+                event_id=envelope.event_id,
+                source_channel=envelope.source_channel,
+                unique_event_count=self.unique_event_count,
+                reason="event_id ausente ou divergente do hash determinístico canônico",
+                invariant="M-S15",
+            )
+
+        if envelope.payload_metadata:
+            sanitization = self._sanitizer.sanitize_params(envelope.payload_metadata)
+            if sanitization.pii_detected:
+                return CapiDedupVerdict(
+                    accepted=False,
+                    deduplicated=False,
+                    status=CapiDedupStatus.REJECTED_PII_IN_PAYLOAD,
+                    event_id=envelope.event_id,
+                    source_channel=envelope.source_channel,
+                    unique_event_count=self.unique_event_count,
+                    reason=(
+                        "PII detectada em payload_metadata do evento CAPI: "
+                        f"{', '.join(sanitization.findings)}"
+                    ),
+                    invariant="M-S26",
+                )
+
+        existing = self._seen.get(envelope.event_id)
+        if existing is None:
+            self._seen[envelope.event_id] = _CapiSeenRecord(
+                first_seen_time_utc=envelope.event_time_utc,
+                dedup_window_seconds=envelope.dedup_window_seconds,
+                channels={envelope.source_channel},
+            )
+            return CapiDedupVerdict(
+                accepted=True,
+                deduplicated=False,
+                status=CapiDedupStatus.ACCEPTED_PRIMARY,
+                event_id=envelope.event_id,
+                source_channel=envelope.source_channel,
+                unique_event_count=self.unique_event_count,
+                reason="evento primário aceito e registrado na janela de deduplicação",
+                invariant="M-S15",
+            )
+
+        effective_window = min(existing.dedup_window_seconds, envelope.dedup_window_seconds)
+        delta_seconds = abs(envelope.event_time_utc - existing.first_seen_time_utc)
+        if delta_seconds <= effective_window:
+            existing.channels.add(envelope.source_channel)
+            return CapiDedupVerdict(
+                accepted=True,
+                deduplicated=True,
+                status=CapiDedupStatus.DEDUPLICATED_WITHIN_WINDOW,
+                event_id=envelope.event_id,
+                source_channel=envelope.source_channel,
+                unique_event_count=self.unique_event_count,
+                reason=(
+                    f"evento deduplicado dentro da janela de {effective_window}s "
+                    f"(delta={delta_seconds}s)"
+                ),
+                invariant="M-S15",
+            )
+
+        return CapiDedupVerdict(
+            accepted=False,
+            deduplicated=False,
+            status=CapiDedupStatus.REJECTED_OUTSIDE_DEDUP_WINDOW,
+            event_id=envelope.event_id,
+            source_channel=envelope.source_channel,
+            unique_event_count=self.unique_event_count,
+            reason=(
+                f"replay de event_id fora da janela de deduplicação "
+                f"(delta={delta_seconds}s > janela={effective_window}s)"
+            ),
+            invariant="M-S15",
+        )
 
 
 class AbExperimentGate:
@@ -283,7 +851,145 @@ class AbExperimentGate:
         observation: AbExperimentObservation,
     ) -> AbGateVerdict:
         """Valida dimensionamento prévio com $z_\\beta$ e bloqueia peeking/parada antecipada."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        if spec.experiment_id != observation.experiment_id:
+            return AbGateVerdict(
+                passed=False,
+                status=AbGateStatus.REJECTED_INVALID_SPEC,
+                experiment_id=spec.experiment_id,
+                required_n_per_variant=0,
+                declared_fixed_horizon_n=spec.fixed_horizon_n,
+                observed_control_n=observation.control_n,
+                observed_treatment_n=observation.treatment_n,
+                z_statistic=None,
+                reason=(
+                    f"experiment_id divergente entre spec ({spec.experiment_id}) "
+                    f"e observação ({observation.experiment_id})"
+                ),
+                violated_invariants=("M-S16",),
+            )
+
+        try:
+            required_n = compute_fixed_horizon_sample_size(
+                spec.baseline_rate,
+                spec.minimum_detectable_effect,
+                spec.z_alpha,
+                spec.z_beta,
+            )
+        except GrowthCroGateError as exc:
+            return AbGateVerdict(
+                passed=False,
+                status=AbGateStatus.REJECTED_INVALID_SPEC,
+                experiment_id=spec.experiment_id,
+                required_n_per_variant=0,
+                declared_fixed_horizon_n=spec.fixed_horizon_n,
+                observed_control_n=observation.control_n,
+                observed_treatment_n=observation.treatment_n,
+                z_statistic=None,
+                reason=str(exc),
+                violated_invariants=(exc.invariant,),
+            )
+
+        if spec.fixed_horizon_n < required_n:
+            return AbGateVerdict(
+                passed=False,
+                status=AbGateStatus.REJECTED_UNDERPOWERED_SAMPLE_SIZE,
+                experiment_id=spec.experiment_id,
+                required_n_per_variant=required_n,
+                declared_fixed_horizon_n=spec.fixed_horizon_n,
+                observed_control_n=observation.control_n,
+                observed_treatment_n=observation.treatment_n,
+                z_statistic=None,
+                reason=(
+                    f"fixed_horizon_n ({spec.fixed_horizon_n}) é inferior ao mínimo "
+                    f"exigido com z_alpha={spec.z_alpha} e z_beta={spec.z_beta} ({required_n})"
+                ),
+                violated_invariants=("M-S16",),
+            )
+
+        if (
+            spec.allow_peeking
+            or observation.early_stop_requested
+            or observation.interim_look_count > 0
+        ):
+            return AbGateVerdict(
+                passed=False,
+                status=AbGateStatus.REJECTED_PEEKING_OR_EARLY_STOP,
+                experiment_id=spec.experiment_id,
+                required_n_per_variant=required_n,
+                declared_fixed_horizon_n=spec.fixed_horizon_n,
+                observed_control_n=observation.control_n,
+                observed_treatment_n=observation.treatment_n,
+                z_statistic=None,
+                reason=(
+                    "peeking ou parada antecipada bloqueada sob protocolo Fixed Horizon "
+                    f"(allow_peeking={spec.allow_peeking}, "
+                    f"interim_look_count={observation.interim_look_count}, "
+                    f"early_stop_requested={observation.early_stop_requested})"
+                ),
+                violated_invariants=("M-S17",),
+            )
+
+        if (
+            observation.control_n < spec.fixed_horizon_n
+            or observation.treatment_n < spec.fixed_horizon_n
+        ):
+            return AbGateVerdict(
+                passed=False,
+                status=AbGateStatus.REJECTED_HORIZON_NOT_REACHED,
+                experiment_id=spec.experiment_id,
+                required_n_per_variant=required_n,
+                declared_fixed_horizon_n=spec.fixed_horizon_n,
+                observed_control_n=observation.control_n,
+                observed_treatment_n=observation.treatment_n,
+                z_statistic=None,
+                reason=(
+                    f"horizonte fixo não atingido (control_n={observation.control_n}, "
+                    f"treatment_n={observation.treatment_n}, exigido={spec.fixed_horizon_n})"
+                ),
+                violated_invariants=("M-S17",),
+            )
+
+        if (
+            observation.control_conversions > observation.control_n
+            or observation.treatment_conversions > observation.treatment_n
+        ):
+            return AbGateVerdict(
+                passed=False,
+                status=AbGateStatus.REJECTED_INVALID_SPEC,
+                experiment_id=spec.experiment_id,
+                required_n_per_variant=required_n,
+                declared_fixed_horizon_n=spec.fixed_horizon_n,
+                observed_control_n=observation.control_n,
+                observed_treatment_n=observation.treatment_n,
+                z_statistic=None,
+                reason="número de conversões excede o tamanho amostral observado",
+                violated_invariants=("M-S16",),
+            )
+
+        with localcontext() as ctx:
+            ctx.prec = 28
+            n_c = Decimal(observation.control_n)
+            n_t = Decimal(observation.treatment_n)
+            p_c = Decimal(observation.control_conversions) / n_c
+            p_t = Decimal(observation.treatment_conversions) / n_t
+            p_pool = Decimal(
+                observation.control_conversions + observation.treatment_conversions
+            ) / (n_c + n_t)
+            se_sq = p_pool * (Decimal(1) - p_pool) * (Decimal(1) / n_c + Decimal(1) / n_t)
+            z_stat = Decimal("0") if se_sq <= Decimal(0) else (p_t - p_c) / se_sq.sqrt()
+
+        return AbGateVerdict(
+            passed=True,
+            status=AbGateStatus.APPROVED_FIXED_HORIZON,
+            experiment_id=spec.experiment_id,
+            required_n_per_variant=required_n,
+            declared_fixed_horizon_n=spec.fixed_horizon_n,
+            observed_control_n=observation.control_n,
+            observed_treatment_n=observation.treatment_n,
+            z_statistic=z_stat.quantize(Decimal("0.0001")),
+            reason="experimento A/B aprovado com poder z_beta e horizonte fixo concluído",
+            violated_invariants=(),
+        )
 
 
 class PmfDiscoveryGate:
@@ -296,13 +1002,146 @@ class PmfDiscoveryGate:
         max_monthly_churn_rate: Decimal = MAX_PMF_MONTHLY_CHURN_RATE,
         max_annual_churn_rate: Decimal = MAX_PMF_ANNUAL_CHURN_RATE,
     ) -> None:
-        self.min_icp_evidence_count = min_icp_evidence_count
-        self.max_monthly_churn_rate = max_monthly_churn_rate
-        self.max_annual_churn_rate = max_annual_churn_rate
+        self.min_icp_evidence_count = _require_int(
+            min_icp_evidence_count,
+            "min_icp_evidence_count",
+            min_value=1,
+            invariant="M-S2",
+        )
+        self.max_monthly_churn_rate = _to_finite_decimal(
+            max_monthly_churn_rate,
+            "max_monthly_churn_rate",
+            invariant="M-S3",
+        )
+        self.max_annual_churn_rate = _to_finite_decimal(
+            max_annual_churn_rate,
+            "max_annual_churn_rate",
+            invariant="M-S4",
+        )
 
     def evaluate(self, evidence: PmfGateEvidence) -> PmfGateVerdict:
         """Avalia evidências de ICP, movimento GTM e limiares de churn para PMF."""
-        raise NotImplementedError("Implementado no commit de implementação dos portões.")
+        if not evidence.icp_segment_id:
+            return PmfGateVerdict(
+                passed=False,
+                pmf_allowed=False,
+                status=PmfGateStatus.REJECTED_MISSING_ICP_DECLARATION,
+                icp_segment_id=evidence.icp_segment_id,
+                gtm_motion=evidence.gtm_motion,
+                monthly_churn_rate=evidence.monthly_churn_rate,
+                annual_churn_rate=evidence.annual_churn_rate,
+                reason="declaração de segmento ICP (icp_segment_id) obrigatória",
+                violated_invariants=("M-S1",),
+            )
+
+        if evidence.icp_pain_evidence_count < self.min_icp_evidence_count:
+            return PmfGateVerdict(
+                passed=False,
+                pmf_allowed=False,
+                status=PmfGateStatus.REJECTED_INSUFFICIENT_DISCOVERY_EVIDENCE,
+                icp_segment_id=evidence.icp_segment_id,
+                gtm_motion=evidence.gtm_motion,
+                monthly_churn_rate=evidence.monthly_churn_rate,
+                annual_churn_rate=evidence.annual_churn_rate,
+                reason=(
+                    f"evidências de descoberta insuficientes ({evidence.icp_pain_evidence_count} "
+                    f"< mínimo {self.min_icp_evidence_count})"
+                ),
+                violated_invariants=("M-S2",),
+            )
+
+        if not isinstance(evidence.gtm_motion, GtmMotion):
+            return PmfGateVerdict(
+                passed=False,
+                pmf_allowed=False,
+                status=PmfGateStatus.REJECTED_MISSING_GTM_MOTION,
+                icp_segment_id=evidence.icp_segment_id,
+                gtm_motion=None,
+                monthly_churn_rate=evidence.monthly_churn_rate,
+                annual_churn_rate=evidence.annual_churn_rate,
+                reason="declaração explícita de movimento GTM (PLG ou SLG) obrigatória",
+                violated_invariants=("M-S18",),
+            )
+
+        if evidence.active_cohort_months < 1 or evidence.cohort_customer_count < 1:
+            return PmfGateVerdict(
+                passed=False,
+                pmf_allowed=False,
+                status=PmfGateStatus.REJECTED_INVALID_COHORT,
+                icp_segment_id=evidence.icp_segment_id,
+                gtm_motion=evidence.gtm_motion,
+                monthly_churn_rate=evidence.monthly_churn_rate,
+                annual_churn_rate=evidence.annual_churn_rate,
+                reason="coorte ativa e contagem de clientes devem ser >= 1",
+                violated_invariants=("M-S3",),
+            )
+
+        if not (Decimal(0) <= evidence.monthly_churn_rate <= Decimal(1)) or not (
+            Decimal(0) <= evidence.annual_churn_rate <= Decimal(1)
+        ):
+            return PmfGateVerdict(
+                passed=False,
+                pmf_allowed=False,
+                status=PmfGateStatus.REJECTED_INCONSISTENT_CHURN_METRICS,
+                icp_segment_id=evidence.icp_segment_id,
+                gtm_motion=evidence.gtm_motion,
+                monthly_churn_rate=evidence.monthly_churn_rate,
+                annual_churn_rate=evidence.annual_churn_rate,
+                reason="taxas de churn mensal e anual devem estar no intervalo [0, 1]",
+                violated_invariants=("M-S3", "M-S4"),
+            )
+
+        compounded_annual_floor = Decimal(1) - (Decimal(1) - evidence.monthly_churn_rate) ** 12
+        if evidence.annual_churn_rate + _CHURN_CONSISTENCY_TOLERANCE < compounded_annual_floor:
+            return PmfGateVerdict(
+                passed=False,
+                pmf_allowed=False,
+                status=PmfGateStatus.REJECTED_INCONSISTENT_CHURN_METRICS,
+                icp_segment_id=evidence.icp_segment_id,
+                gtm_motion=evidence.gtm_motion,
+                monthly_churn_rate=evidence.monthly_churn_rate,
+                annual_churn_rate=evidence.annual_churn_rate,
+                reason=(
+                    f"churn anual ({evidence.annual_churn_rate}) incompatível com "
+                    f"composição anual do churn mensal ({compounded_annual_floor:.4f})"
+                ),
+                violated_invariants=("M-S4",),
+            )
+
+        violated_churn: list[str] = []
+        if evidence.monthly_churn_rate >= self.max_monthly_churn_rate:
+            violated_churn.append("M-S3")
+        if evidence.annual_churn_rate >= self.max_annual_churn_rate:
+            violated_churn.append("M-S4")
+
+        if violated_churn:
+            return PmfGateVerdict(
+                passed=False,
+                pmf_allowed=False,
+                status=PmfGateStatus.REJECTED_CHURN_ABOVE_PMF_THRESHOLD,
+                icp_segment_id=evidence.icp_segment_id,
+                gtm_motion=evidence.gtm_motion,
+                monthly_churn_rate=evidence.monthly_churn_rate,
+                annual_churn_rate=evidence.annual_churn_rate,
+                reason=(
+                    "declaração de PMF bloqueada: churn acima do teto permitido "
+                    f"(mensal={evidence.monthly_churn_rate:.4%} >= {self.max_monthly_churn_rate:.2%} "
+                    f"ou anual={evidence.annual_churn_rate:.2%} >= {self.max_annual_churn_rate:.2%})"
+                ),
+                violated_invariants=tuple(violated_churn),
+            )
+
+        return PmfGateVerdict(
+            passed=True,
+            pmf_allowed=True,
+            status=PmfGateStatus.APPROVED_PMF_GATE,
+            icp_segment_id=evidence.icp_segment_id,
+            gtm_motion=evidence.gtm_motion,
+            monthly_churn_rate=evidence.monthly_churn_rate,
+            annual_churn_rate=evidence.annual_churn_rate,
+            reason="portões ICP, PMF e PLG/SLG aprovados dentro dos limiares de retenção",
+            violated_invariants=(),
+        )
 
 
 __all__ = [
