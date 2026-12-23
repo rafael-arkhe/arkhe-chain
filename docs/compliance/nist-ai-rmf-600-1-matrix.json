@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "document_id": "ARKHE-NIST-AI-RMF-1.0-AI-600-1-MATRIX",
+  "repository": "rafael-arkhe/arkhe-chain",
+  "standards": [
+    {
+      "id": "NIST-AI-100-1",
+      "title": "Artificial Intelligence Risk Management Framework (AI RMF 1.0)",
+      "version": "1.0"
+    },
+    {
+      "id": "NIST-AI-600-1",
+      "title": "Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile",
+      "version": "1.0"
+    }
+  ],
+  "epistemic_scope_disclaimer": "Esqueleto de contrato inicial (Commit 1). A matriz completa com evidências verificadas em disco será preenchida no Commit 2.",
+  "cross_repo_references": [],
+  "nist_ai_rmf_1_0": {
+    "Govern": [],
+    "Map": [],
+    "Measure": [],
+    "Manage": []
+  },
+  "nist_ai_600_1_genai_profile": {}
+}
