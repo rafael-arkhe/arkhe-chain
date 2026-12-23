@@ -1432,42 +1432,186 @@ class VersionedInstrumentationSpec:
 
 def validate_mvp_kill_criteria(spec: MvpKillCriteriaSpec) -> None:
     """Valida fail-closed o contrato `M-S5` (critério de kill/pivot de MVP)."""
-    del spec
-    raise GrowthCroGateError(
-        "validador M-S5 ainda não implementado (contrato de interface).",
-        reason="not_implemented_ms5",
-        invariant="M-S5",
+    _require_non_empty_str(spec.experiment_id, "experiment_id", invariant="M-S5")
+    _require_non_empty_str(spec.hypothesis, "hypothesis", invariant="M-S5")
+    _require_non_empty_str(spec.kill_metric_name, "kill_metric_name", invariant="M-S5")
+    kill_threshold = _require_int(
+        spec.kill_threshold_bps, "kill_threshold_bps", min_value=1, invariant="M-S5"
     )
+    if kill_threshold > 10_000:
+        raise GrowthCroGateError(
+            f"kill_threshold_bps ({kill_threshold}) deve estar em 1..=10000.",
+            reason="invalid_kill_threshold_bps",
+            invariant="M-S5",
+        )
+    observed = _require_int(
+        spec.observed_metric_bps, "observed_metric_bps", min_value=0, invariant="M-S5"
+    )
+    if observed > 10_000:
+        raise GrowthCroGateError(
+            f"observed_metric_bps ({observed}) deve estar em 0..=10000.",
+            reason="invalid_observed_metric_bps",
+            invariant="M-S5",
+        )
+    window = _require_int(
+        spec.evaluation_window_days, "evaluation_window_days", min_value=1, invariant="M-S5"
+    )
+    elapsed = _require_int(spec.elapsed_days, "elapsed_days", min_value=0, invariant="M-S5")
+    if not isinstance(spec.kill_or_pivot_executed, bool):
+        raise GrowthCroGateError(
+            "kill_or_pivot_executed deve ser booleano explícito.",
+            reason="invalid_kill_or_pivot_executed",
+            invariant="M-S5",
+        )
+    if elapsed >= window and observed < kill_threshold and not spec.kill_or_pivot_executed:
+        raise GrowthCroGateError(
+            f"janela de avaliação encerrada ({elapsed}/{window} dias) com métrica "
+            f"'{spec.kill_metric_name}' abaixo do limiar ({observed} < {kill_threshold} bps) "
+            "sem execução de kill/pivot.",
+            reason="mvp_kill_criteria_breached",
+            invariant="M-S5",
+        )
 
 
 def validate_discovery_icp(spec: DiscoveryIcpSpec) -> None:
     """Valida fail-closed o contrato `M-S6` (ICP e evidência primária de descoberta)."""
-    del spec
-    raise GrowthCroGateError(
-        "validador M-S6 ainda não implementado (contrato de interface).",
-        reason="not_implemented_ms6",
+    _require_non_empty_str(spec.icp_segment_id, "icp_segment_id", invariant="M-S6")
+    _require_non_empty_str(spec.problem_statement, "problem_statement", invariant="M-S6")
+    min_interviews = _require_int(
+        spec.min_primary_interviews, "min_primary_interviews", min_value=1, invariant="M-S6"
+    )
+    min_wtp = _require_int(
+        spec.min_willingness_to_pay_evidence,
+        "min_willingness_to_pay_evidence",
+        min_value=1,
         invariant="M-S6",
     )
+    interviews = _require_int(
+        spec.primary_interviews_count, "primary_interviews_count", min_value=0, invariant="M-S6"
+    )
+    wtp = _require_int(
+        spec.willingness_to_pay_evidence_count,
+        "willingness_to_pay_evidence_count",
+        min_value=0,
+        invariant="M-S6",
+    )
+    if interviews < min_interviews:
+        raise GrowthCroGateError(
+            f"entrevistas primárias insuficientes ({interviews} < mínimo {min_interviews}).",
+            reason="insufficient_primary_interviews",
+            invariant="M-S6",
+        )
+    if wtp < min_wtp:
+        raise GrowthCroGateError(
+            f"evidências de disposição a pagar insuficientes ({wtp} < mínimo {min_wtp}).",
+            reason="insufficient_wtp_evidence",
+            invariant="M-S6",
+        )
 
 
 def validate_gtm_motion_declaration(spec: GtmMotionDeclaration) -> None:
     """Valida fail-closed os contratos `M-S7` e `M-S8` (PLG/SLG declarado e escala)."""
-    del spec
-    raise GrowthCroGateError(
-        "validador M-S7/M-S8 ainda não implementado (contrato de interface).",
-        reason="not_implemented_ms7_ms8",
-        invariant="M-S7",
+    if not isinstance(spec.motion, GtmMotion):
+        raise GrowthCroGateError(
+            "movimento GTM (PLG ou SLG) deve ser explicitamente declarado.",
+            reason="missing_gtm_motion",
+            invariant="M-S7",
+        )
+    if not isinstance(spec.self_serve_activation_enabled, bool):
+        raise GrowthCroGateError(
+            "self_serve_activation_enabled deve ser booleano explícito.",
+            reason="invalid_self_serve_flag",
+            invariant="M-S7",
+        )
+    _require_int(spec.target_acv_minor, "target_acv_minor", min_value=1, invariant="M-S7")
+    if spec.motion is GtmMotion.PLG and not spec.self_serve_activation_enabled:
+        raise GrowthCroGateError(
+            "movimento PLG exige self_serve_activation_enabled=True.",
+            reason="plg_requires_self_serve",
+            invariant="M-S7",
+        )
+    if spec.motion is GtmMotion.SLG and (
+        not isinstance(spec.sales_playbook_ref, str) or not spec.sales_playbook_ref.strip()
+    ):
+        raise GrowthCroGateError(
+            "movimento SLG exige sales_playbook_ref não vazio.",
+            reason="slg_requires_sales_playbook",
+            invariant="M-S7",
+        )
+
+    min_cohort = _require_int(
+        spec.min_cohort_size, "min_cohort_size", min_value=1, invariant="M-S8"
     )
+    min_activation = _require_int(
+        spec.min_activation_rate_bps, "min_activation_rate_bps", min_value=1, invariant="M-S8"
+    )
+    if min_activation > 10_000:
+        raise GrowthCroGateError(
+            f"min_activation_rate_bps ({min_activation}) deve estar em 1..=10000.",
+            reason="invalid_min_activation_rate_bps",
+            invariant="M-S8",
+        )
+    observed_cohort = _require_int(
+        spec.observed_cohort_size, "observed_cohort_size", min_value=0, invariant="M-S8"
+    )
+    observed_activation = _require_int(
+        spec.observed_activation_rate_bps,
+        "observed_activation_rate_bps",
+        min_value=0,
+        invariant="M-S8",
+    )
+    if observed_activation > 10_000:
+        raise GrowthCroGateError(
+            f"observed_activation_rate_bps ({observed_activation}) deve estar em 0..=10000.",
+            reason="invalid_observed_activation_rate_bps",
+            invariant="M-S8",
+        )
+    if observed_cohort < min_cohort:
+        raise GrowthCroGateError(
+            f"amostra de coorte insuficiente ({observed_cohort} < mínimo {min_cohort}).",
+            reason="insufficient_gtm_cohort_size",
+            invariant="M-S8",
+        )
+    if observed_activation < min_activation:
+        raise GrowthCroGateError(
+            f"taxa de ativação abaixo do mínimo para escala "
+            f"({observed_activation} < {min_activation} bps).",
+            reason="insufficient_gtm_activation_rate",
+            invariant="M-S8",
+        )
 
 
 def validate_versioned_instrumentation(spec: VersionedInstrumentationSpec) -> None:
     """Valida fail-closed o contrato `M-S9` (instrumentação versionada)."""
-    del spec
-    raise GrowthCroGateError(
-        "validador M-S9 ainda não implementado (contrato de interface).",
-        reason="not_implemented_ms9",
-        invariant="M-S9",
-    )
+    _require_non_empty_str(spec.event_name, "event_name", invariant="M-S9")
+    schema_version = _require_non_empty_str(spec.schema_version, "schema_version", invariant="M-S9")
+    if not schema_version.startswith("v") and "." not in schema_version:
+        raise GrowthCroGateError(
+            f"schema_version '{schema_version}' inválido (esperado formato versionado como 'v1' ou '1.0.0').",
+            reason="invalid_schema_version",
+            invariant="M-S9",
+        )
+    _require_non_empty_str(spec.owner, "owner", invariant="M-S9")
+    if not isinstance(spec.pii_scrubbed, bool) or not spec.pii_scrubbed:
+        raise GrowthCroGateError(
+            "pii_scrubbed deve ser True para qualquer evento instrumentado.",
+            reason="pii_not_scrubbed",
+            invariant="M-S9",
+        )
+    if not spec.required_fields:
+        raise GrowthCroGateError(
+            "required_fields deve declarar ao menos um campo obrigatório.",
+            reason="empty_required_fields",
+            invariant="M-S9",
+        )
+    for field_name in spec.required_fields:
+        cleaned = _require_non_empty_str(field_name, "required_fields[]", invariant="M-S9")
+        if _normalize_key_for_pii(cleaned) in _FORBIDDEN_PII_NORMALIZED_KEYS:
+            raise GrowthCroGateError(
+                f"campo de PII proibido na instrumentação: '{cleaned}'.",
+                reason="pii_field_in_instrumentation",
+                invariant="M-S9",
+            )
 
 
 def validate_instrumentation_evolution(
@@ -1477,12 +1621,30 @@ def validate_instrumentation_evolution(
     breaking_change_approved: bool = False,
 ) -> None:
     """Valida fail-closed o contrato `M-S10` (evolução de schema sem drift silencioso)."""
-    del previous, next_spec, breaking_change_approved
-    raise GrowthCroGateError(
-        "validador M-S10 ainda não implementado (contrato de interface).",
-        reason="not_implemented_ms10",
-        invariant="M-S10",
-    )
+    validate_versioned_instrumentation(previous)
+    validate_versioned_instrumentation(next_spec)
+    if previous.event_name.strip() != next_spec.event_name.strip():
+        raise GrowthCroGateError(
+            f"event_name divergente na evolução ('{previous.event_name}' vs '{next_spec.event_name}').",
+            reason="instrumentation_event_mismatch",
+            invariant="M-S10",
+        )
+    fields_changed = previous.required_fields != next_spec.required_fields
+    if fields_changed and previous.schema_version.strip() == next_spec.schema_version.strip():
+        raise GrowthCroGateError(
+            f"drift silencioso detectado em '{next_spec.event_name}': required_fields mudou sem "
+            f"incremento de schema_version ('{next_spec.schema_version}').",
+            reason="silent_schema_drift",
+            invariant="M-S10",
+        )
+    removed_fields = previous.required_fields - next_spec.required_fields
+    if removed_fields and not breaking_change_approved:
+        raise GrowthCroGateError(
+            f"remoção não aprovada de campos obrigatórios em '{next_spec.event_name}': "
+            f"{sorted(removed_fields)}.",
+            reason="unapproved_breaking_schema_removal",
+            invariant="M-S10",
+        )
 
 
 __all__ = [

@@ -85,6 +85,8 @@ pub struct CloudState {
     /// Optional HTTP email relay endpoint (`ARKHE_ALERT_EMAIL_RELAY_URL`) enabling `channel = "email"`.
     pub alert_email_relay_url: Option<String>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
+    /// Configuração opcional de pricing, grandfathering, grants e feature flags validada no boot (`M-S19`–`M-S21`).
+    pub pricing_boot_config: Option<arkhe_platform::PricingBootConfig>,
     /// When `true`, `/v1/verify` enforces `tenant_billing_accounts.status` (`active` or `trialing`)
     /// even when Stripe keys are not mounted locally (e.g., via `ARKHE_ENFORCE_BILLING_STATUS`).
     pub enforce_billing_status: bool,

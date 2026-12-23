@@ -3,10 +3,14 @@
 //! e validação de boot (`M-S11`–`M-S14`, `M-S19`–`M-S21`).
 
 use arkhe_platform::{
-    resolve_effective_entitlements, validate_pricing_boot_config, CacPaybackInput,
-    CohortPricingPolicy, ContributionMarginInput, ExpiringGrant, LtvCacInput, LtvMethod,
-    MetricDefinitionVersion, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
-    RetentionCohortInput, SaasGovernanceError, SaasMetricsRegistry,
+    resolve_effective_entitlements, revenue_gate_descriptor, validate_discovery_icp,
+    validate_gtm_motion, validate_instrumentation_evolution, validate_mvp_kill_criteria,
+    validate_pricing_boot_config, validate_versioned_instrumentation, CacPaybackInput,
+    CohortPricingPolicy, ContributionMarginInput, DiscoveryIcpSpec, ExpiringGrant, GtmMotionKind,
+    GtmMotionSpec, InstrumentationEvolutionSpec, LtvCacInput, LtvMethod, MetricDefinitionVersion,
+    MvpKillCriteriaSpec, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
+    RetentionCohortInput, RevenueGateId, SaasGovernanceError, SaasMetricsRegistry,
+    VersionedInstrumentationSpec, REVENUE_GATE_CATALOG,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::collections::{BTreeMap, BTreeSet};
@@ -415,4 +419,170 @@ fn test_boot_fails_on_redundant_grandfathering_or_flag_without_owner_expiry() {
             boot_at,
         })
     );
+}
+
+#[test]
+fn test_revenue_gates_sg1_sg15_and_ms5_ms10_fail_closed() {
+    // 1. Catálogo canônico S-G1..S-G15 completo, sem lacunas e com mapeamento módulo/teste.
+    assert_eq!(RevenueGateId::ALL.len(), 15);
+    assert_eq!(REVENUE_GATE_CATALOG.len(), 15);
+    let mut seen_ids = BTreeSet::new();
+    for (idx, gate_id) in RevenueGateId::ALL.iter().enumerate() {
+        let expected_code = format!("S-G{}", idx + 1);
+        assert_eq!(gate_id.as_str(), expected_code);
+        assert!(seen_ids.insert(*gate_id));
+        let desc = revenue_gate_descriptor(*gate_id);
+        assert_eq!(desc.id, *gate_id);
+        assert!(!desc.phase.is_empty());
+        assert!(!desc.title.is_empty());
+        assert!(!desc.invariants.is_empty());
+        assert!(!desc.canonical_module.is_empty());
+        assert!(desc.consumer_test.contains("::"));
+    }
+
+    // 2. M-S5 (F1 — Critério de kill/pivot de MVP): falha fechado se janela expirou abaixo do limiar sem kill/pivot.
+    let valid_mvp = MvpKillCriteriaSpec {
+        experiment_id: "mvp-pix-auto-01".to_string(),
+        hypothesis: "Checkout PIX Automático eleva ativação D7 acima de 25%".to_string(),
+        kill_metric_name: "d7_activation_rate".to_string(),
+        kill_threshold_bps: 2_500,
+        observed_metric_bps: 2_800,
+        evaluation_window_days: 14,
+        elapsed_days: 14,
+        kill_or_pivot_executed: false,
+    };
+    validate_mvp_kill_criteria(&valid_mvp).expect("MVP acima do limiar passa");
+
+    let breached_mvp = MvpKillCriteriaSpec {
+        observed_metric_bps: 1_900,
+        ..valid_mvp.clone()
+    };
+    assert!(matches!(
+        validate_mvp_kill_criteria(&breached_mvp),
+        Err(SaasGovernanceError::InvalidMvpKillCriteria(_))
+    ));
+
+    let killed_mvp = MvpKillCriteriaSpec {
+        kill_or_pivot_executed: true,
+        ..breached_mvp
+    };
+    validate_mvp_kill_criteria(&killed_mvp).expect("MVP com kill/pivot executado passa");
+
+    // 3. M-S6 (F1 — Qualificação de ICP e evidência primária): falha fechado com entrevistas ou WTP insuficientes.
+    let valid_icp = DiscoveryIcpSpec {
+        icp_segment_id: "fintech-compliance-br".to_string(),
+        problem_statement: "Auditoria criptográfica de recibos de IA sob Decreto 13.135/2026"
+            .to_string(),
+        primary_interviews_count: 8,
+        willingness_to_pay_evidence_count: 4,
+        min_primary_interviews: 5,
+        min_willingness_to_pay_evidence: 3,
+    };
+    validate_discovery_icp(&valid_icp).expect("ICP qualificado passa");
+
+    let weak_icp = DiscoveryIcpSpec {
+        willingness_to_pay_evidence_count: 1,
+        ..valid_icp
+    };
+    assert!(matches!(
+        validate_discovery_icp(&weak_icp),
+        Err(SaasGovernanceError::InvalidDiscoveryIcp(_))
+    ));
+
+    // 4. M-S7 / M-S8 (F7 — PLG/SLG declarado e escala): falha fechado sem motion, sem self-serve/playbook ou abaixo da escala.
+    let valid_plg = GtmMotionSpec {
+        motion: Some(GtmMotionKind::Plg),
+        self_serve_activation_enabled: true,
+        sales_playbook_ref: None,
+        target_acv_minor: 480_000,
+        observed_cohort_size: 45,
+        observed_activation_rate_bps: 3_200,
+        min_cohort_size: 20,
+        min_activation_rate_bps: 2_000,
+    };
+    validate_gtm_motion(&valid_plg).expect("PLG declarado e com escala passa");
+
+    let missing_motion = GtmMotionSpec {
+        motion: None,
+        ..valid_plg.clone()
+    };
+    assert!(matches!(
+        validate_gtm_motion(&missing_motion),
+        Err(SaasGovernanceError::InvalidGtmMotion(_))
+    ));
+
+    let slg_without_playbook = GtmMotionSpec {
+        motion: Some(GtmMotionKind::Slg),
+        sales_playbook_ref: Some("   ".to_string()),
+        ..valid_plg.clone()
+    };
+    assert!(matches!(
+        validate_gtm_motion(&slg_without_playbook),
+        Err(SaasGovernanceError::InvalidGtmMotion(_))
+    ));
+
+    let under_scale = GtmMotionSpec {
+        observed_activation_rate_bps: 1_200,
+        ..valid_plg
+    };
+    assert!(matches!(
+        validate_gtm_motion(&under_scale),
+        Err(SaasGovernanceError::InvalidGtmMotion(_))
+    ));
+
+    // 5. M-S9 / M-S10 (F8 — Instrumentação versionada e anti-drift): falha fechado em PII, falta de versão ou drift silencioso.
+    let v1 = VersionedInstrumentationSpec {
+        event_name: "checkout_completed".to_string(),
+        schema_version: "v1.0.0".to_string(),
+        owner: "time-growth@arkhe.cloud".to_string(),
+        required_fields: BTreeSet::from([
+            "event_id".to_string(),
+            "plan_tier".to_string(),
+            "currency".to_string(),
+        ]),
+        pii_scrubbed: true,
+    };
+    validate_versioned_instrumentation(&v1).expect("instrumentação v1 válida");
+
+    let mut pii_spec = v1.clone();
+    pii_spec.required_fields.insert("email".to_string());
+    assert!(matches!(
+        validate_versioned_instrumentation(&pii_spec),
+        Err(SaasGovernanceError::InvalidInstrumentationContract(_))
+    ));
+
+    let mut silent_drift = v1.clone();
+    silent_drift.required_fields.insert("cohort_id".to_string());
+    assert!(matches!(
+        validate_instrumentation_evolution(&InstrumentationEvolutionSpec {
+            previous: v1.clone(),
+            next: silent_drift,
+            breaking_change_approved: false,
+        }),
+        Err(SaasGovernanceError::InvalidInstrumentationContract(_))
+    ));
+
+    let mut unapproved_removal = v1.clone();
+    unapproved_removal.schema_version = "v2.0.0".to_string();
+    unapproved_removal.required_fields.remove("currency");
+    assert!(matches!(
+        validate_instrumentation_evolution(&InstrumentationEvolutionSpec {
+            previous: v1.clone(),
+            next: unapproved_removal.clone(),
+            breaking_change_approved: false,
+        }),
+        Err(SaasGovernanceError::InvalidInstrumentationContract(_))
+    ));
+
+    let mut additive_v1_1 = v1.clone();
+    additive_v1_1.schema_version = "v1.1.0".to_string();
+    additive_v1_1
+        .required_fields
+        .insert("cohort_id".to_string());
+    validate_instrumentation_evolution(&InstrumentationEvolutionSpec {
+        previous: v1,
+        next: additive_v1_1,
+        breaking_change_approved: false,
+    })
+    .expect("evolução aditiva com bump de versão passa");
 }

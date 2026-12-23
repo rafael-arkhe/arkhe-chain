@@ -516,11 +516,50 @@ pub struct AppState {
     pub wormgraph: Arc<WormGraph>,
 }
 
+impl AppState {
+    /// Valida fail-closed a configuração de pricing, grandfathering e feature flags no boot (`M-S21`).
+    pub fn validate_boot_at(
+        &self,
+        boot_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), arkhe_platform::SaasGovernanceError> {
+        if let Some(cfg) = &self.cloud.pricing_boot_config {
+            arkhe_platform::validate_pricing_boot_config(cfg, boot_at)?;
+        }
+        Ok(())
+    }
+
+    /// Anexa e valida `PricingBootConfig` no `AppState`, falhando fechado em caso de flag expirada,
+    /// sem `owner`/`expiry`, ou grandfathering redundante (`M-S21`).
+    pub fn try_with_pricing_boot_config(
+        mut self,
+        config: arkhe_platform::PricingBootConfig,
+        boot_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self, arkhe_platform::SaasGovernanceError> {
+        arkhe_platform::validate_pricing_boot_config(&config, boot_at)?;
+        self.cloud.pricing_boot_config = Some(config);
+        Ok(self)
+    }
+}
+
 pub fn router(pool: Option<PgPool>) -> Router {
     router_with(AppState {
         pool,
         ..AppState::default()
     })
+}
+
+/// Constrói o [`Router`] executando primeiro a validação fail-closed de boot em `boot_at` (`M-S21`).
+pub fn try_router_with_at(
+    state: AppState,
+    boot_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Router, arkhe_platform::SaasGovernanceError> {
+    state.validate_boot_at(boot_at)?;
+    Ok(router_with(state))
+}
+
+/// Constrói o [`Router`] executando a validação fail-closed de boot no instante atual (`M-S21`).
+pub fn try_router_with(state: AppState) -> Result<Router, arkhe_platform::SaasGovernanceError> {
+    try_router_with_at(state, chrono::Utc::now())
 }
 
 pub fn router_with(state: AppState) -> Router {

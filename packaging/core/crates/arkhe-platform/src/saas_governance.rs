@@ -1372,41 +1372,278 @@ pub struct InstrumentationEvolutionSpec {
     pub breaking_change_approved: bool,
 }
 
+fn is_forbidden_pii_field(field: &str) -> bool {
+    let normalized: String = field
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "email"
+            | "mail"
+            | "useremail"
+            | "leademail"
+            | "customeremail"
+            | "cpf"
+            | "cnpj"
+            | "rg"
+            | "phone"
+            | "telefone"
+            | "tel"
+            | "cel"
+            | "celular"
+            | "whatsapp"
+            | "mobile"
+            | "name"
+            | "nome"
+            | "fullname"
+            | "firstname"
+            | "lastname"
+            | "sobrenome"
+            | "address"
+            | "endereco"
+            | "cep"
+            | "ssn"
+            | "passport"
+            | "creditcard"
+            | "cardnumber"
+            | "ip"
+            | "ipaddress"
+    )
+}
+
 /// Valida fail-closed o contrato `M-S5` (critério objetivo de kill/pivot de MVP).
-pub fn validate_mvp_kill_criteria(_spec: &MvpKillCriteriaSpec) -> Result<(), SaasGovernanceError> {
-    Err(SaasGovernanceError::InvalidMvpKillCriteria(
-        "validador M-S5 ainda não implementado (contrato de interface)".into(),
-    ))
+pub fn validate_mvp_kill_criteria(spec: &MvpKillCriteriaSpec) -> Result<(), SaasGovernanceError> {
+    if !is_valid_token(&spec.experiment_id, 64) {
+        return Err(SaasGovernanceError::InvalidMvpKillCriteria(
+            "experiment_id deve ser não vazio, ASCII gráfico e <= 64 caracteres".into(),
+        ));
+    }
+    if spec.hypothesis.trim().is_empty() {
+        return Err(SaasGovernanceError::InvalidMvpKillCriteria(
+            "hypothesis é obrigatória antes do lançamento do MVP".into(),
+        ));
+    }
+    if !is_valid_token(&spec.kill_metric_name, 64) {
+        return Err(SaasGovernanceError::InvalidMvpKillCriteria(
+            "kill_metric_name deve ser não vazio e ASCII gráfico".into(),
+        ));
+    }
+    if spec.kill_threshold_bps <= 0 || spec.kill_threshold_bps > 10_000 {
+        return Err(SaasGovernanceError::InvalidMvpKillCriteria(format!(
+            "kill_threshold_bps ({}) deve estar em 1..=10000",
+            spec.kill_threshold_bps
+        )));
+    }
+    if spec.observed_metric_bps < 0 || spec.observed_metric_bps > 10_000 {
+        return Err(SaasGovernanceError::InvalidMvpKillCriteria(format!(
+            "observed_metric_bps ({}) deve estar em 0..=10000",
+            spec.observed_metric_bps
+        )));
+    }
+    if spec.evaluation_window_days == 0 {
+        return Err(SaasGovernanceError::InvalidMvpKillCriteria(
+            "evaluation_window_days deve ser >= 1".into(),
+        ));
+    }
+    if spec.elapsed_days >= spec.evaluation_window_days
+        && spec.observed_metric_bps < spec.kill_threshold_bps
+        && !spec.kill_or_pivot_executed
+    {
+        return Err(SaasGovernanceError::InvalidMvpKillCriteria(format!(
+            "janela de avaliação encerrada ({}/{} dias) com métrica '{}' abaixo do limiar ({} < {} bps) sem execução de kill/pivot",
+            spec.elapsed_days,
+            spec.evaluation_window_days,
+            spec.kill_metric_name,
+            spec.observed_metric_bps,
+            spec.kill_threshold_bps
+        )));
+    }
+    Ok(())
 }
 
 /// Valida fail-closed o contrato `M-S6` (ICP e evidência primária de descoberta).
-pub fn validate_discovery_icp(_spec: &DiscoveryIcpSpec) -> Result<(), SaasGovernanceError> {
-    Err(SaasGovernanceError::InvalidDiscoveryIcp(
-        "validador M-S6 ainda não implementado (contrato de interface)".into(),
-    ))
+pub fn validate_discovery_icp(spec: &DiscoveryIcpSpec) -> Result<(), SaasGovernanceError> {
+    if !is_valid_token(&spec.icp_segment_id, 64) {
+        return Err(SaasGovernanceError::InvalidDiscoveryIcp(
+            "icp_segment_id deve ser não vazio, ASCII gráfico e <= 64 caracteres".into(),
+        ));
+    }
+    if spec.problem_statement.trim().is_empty() {
+        return Err(SaasGovernanceError::InvalidDiscoveryIcp(
+            "problem_statement é obrigatório para qualificação de ICP".into(),
+        ));
+    }
+    if spec.min_primary_interviews == 0 || spec.min_willingness_to_pay_evidence == 0 {
+        return Err(SaasGovernanceError::InvalidDiscoveryIcp(
+            "limiares mínimos de entrevistas primárias e disposição a pagar devem ser >= 1".into(),
+        ));
+    }
+    if spec.primary_interviews_count < spec.min_primary_interviews {
+        return Err(SaasGovernanceError::InvalidDiscoveryIcp(format!(
+            "entrevistas primárias insuficientes ({} < mínimo {})",
+            spec.primary_interviews_count, spec.min_primary_interviews
+        )));
+    }
+    if spec.willingness_to_pay_evidence_count < spec.min_willingness_to_pay_evidence {
+        return Err(SaasGovernanceError::InvalidDiscoveryIcp(format!(
+            "evidências de disposição a pagar insuficientes ({} < mínimo {})",
+            spec.willingness_to_pay_evidence_count, spec.min_willingness_to_pay_evidence
+        )));
+    }
+    Ok(())
 }
 
 /// Valida fail-closed os contratos `M-S7` e `M-S8` (movimento GTM PLG/SLG e escala).
-pub fn validate_gtm_motion(_spec: &GtmMotionSpec) -> Result<(), SaasGovernanceError> {
-    Err(SaasGovernanceError::InvalidGtmMotion(
-        "validador M-S7/M-S8 ainda não implementado (contrato de interface)".into(),
-    ))
+pub fn validate_gtm_motion(spec: &GtmMotionSpec) -> Result<(), SaasGovernanceError> {
+    let Some(motion) = spec.motion else {
+        return Err(SaasGovernanceError::InvalidGtmMotion(
+            "M-S7: movimento GTM (PLG ou SLG) deve ser explicitamente declarado".into(),
+        ));
+    };
+    if spec.target_acv_minor <= 0 {
+        return Err(SaasGovernanceError::InvalidGtmMotion(format!(
+            "M-S7: target_acv_minor ({}) deve ser estritamente positivo",
+            spec.target_acv_minor
+        )));
+    }
+    match motion {
+        GtmMotionKind::Plg => {
+            if !spec.self_serve_activation_enabled {
+                return Err(SaasGovernanceError::InvalidGtmMotion(
+                    "M-S7: movimento PLG exige self_serve_activation_enabled = true".into(),
+                ));
+            }
+        }
+        GtmMotionKind::Slg => {
+            let valid_playbook = spec
+                .sales_playbook_ref
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !valid_playbook {
+                return Err(SaasGovernanceError::InvalidGtmMotion(
+                    "M-S7: movimento SLG exige sales_playbook_ref não vazio".into(),
+                ));
+            }
+        }
+    }
+    if spec.min_cohort_size == 0 {
+        return Err(SaasGovernanceError::InvalidGtmMotion(
+            "M-S8: min_cohort_size deve ser >= 1".into(),
+        ));
+    }
+    if spec.min_activation_rate_bps <= 0 || spec.min_activation_rate_bps > 10_000 {
+        return Err(SaasGovernanceError::InvalidGtmMotion(format!(
+            "M-S8: min_activation_rate_bps ({}) deve estar em 1..=10000",
+            spec.min_activation_rate_bps
+        )));
+    }
+    if spec.observed_activation_rate_bps < 0 || spec.observed_activation_rate_bps > 10_000 {
+        return Err(SaasGovernanceError::InvalidGtmMotion(format!(
+            "M-S8: observed_activation_rate_bps ({}) deve estar em 0..=10000",
+            spec.observed_activation_rate_bps
+        )));
+    }
+    if spec.observed_cohort_size < spec.min_cohort_size {
+        return Err(SaasGovernanceError::InvalidGtmMotion(format!(
+            "M-S8: amostra de coorte insuficiente ({} < mínimo {})",
+            spec.observed_cohort_size, spec.min_cohort_size
+        )));
+    }
+    if spec.observed_activation_rate_bps < spec.min_activation_rate_bps {
+        return Err(SaasGovernanceError::InvalidGtmMotion(format!(
+            "M-S8: taxa de ativação abaixo do mínimo para escala ({} < {} bps)",
+            spec.observed_activation_rate_bps, spec.min_activation_rate_bps
+        )));
+    }
+    Ok(())
 }
 
 /// Valida fail-closed o contrato `M-S9` (instrumentação versionada).
 pub fn validate_versioned_instrumentation(
-    _spec: &VersionedInstrumentationSpec,
+    spec: &VersionedInstrumentationSpec,
 ) -> Result<(), SaasGovernanceError> {
-    Err(SaasGovernanceError::InvalidInstrumentationContract(
-        "validador M-S9 ainda não implementado (contrato de interface)".into(),
-    ))
+    if !is_valid_token(&spec.event_name, 64) {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(
+            "M-S9: event_name deve ser não vazio, ASCII gráfico e <= 64 caracteres".into(),
+        ));
+    }
+    if !is_valid_token(&spec.schema_version, 32)
+        || (!spec.schema_version.starts_with('v') && !spec.schema_version.contains('.'))
+    {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(
+            format!(
+            "M-S9: schema_version '{}' inválido (esperado formato versionado como 'v1' ou '1.0.0')",
+            spec.schema_version
+        ),
+        ));
+    }
+    if spec.owner.trim().is_empty() {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(
+            "M-S9: owner da instrumentação é obrigatório".into(),
+        ));
+    }
+    if !spec.pii_scrubbed {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(
+            "M-S9: pii_scrubbed deve ser true para qualquer evento instrumentado".into(),
+        ));
+    }
+    if spec.required_fields.is_empty() {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(
+            "M-S9: required_fields deve declarar ao menos um campo obrigatório".into(),
+        ));
+    }
+    for field in &spec.required_fields {
+        if !is_valid_token(field, 64) {
+            return Err(SaasGovernanceError::InvalidInstrumentationContract(
+                format!("M-S9: campo obrigatório inválido '{field}'"),
+            ));
+        }
+        if is_forbidden_pii_field(field) {
+            return Err(SaasGovernanceError::InvalidInstrumentationContract(
+                format!("M-S9: campo de PII proibido na instrumentação: '{field}'"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Valida fail-closed o contrato `M-S10` (evolução de schema de instrumentação sem drift).
 pub fn validate_instrumentation_evolution(
-    _spec: &InstrumentationEvolutionSpec,
+    spec: &InstrumentationEvolutionSpec,
 ) -> Result<(), SaasGovernanceError> {
-    Err(SaasGovernanceError::InvalidInstrumentationContract(
-        "validador M-S10 ainda não implementado (contrato de interface)".into(),
-    ))
+    validate_versioned_instrumentation(&spec.previous)?;
+    validate_versioned_instrumentation(&spec.next)?;
+
+    if spec.previous.event_name != spec.next.event_name {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(
+            format!(
+                "M-S10: event_name divergente na evolução ('{}' vs '{}')",
+                spec.previous.event_name, spec.next.event_name
+            ),
+        ));
+    }
+    let fields_changed = spec.previous.required_fields != spec.next.required_fields;
+    if fields_changed && spec.previous.schema_version == spec.next.schema_version {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(format!(
+            "M-S10: drift silencioso detectado em '{}' — required_fields mudou sem incremento de schema_version ('{}')",
+            spec.next.event_name, spec.next.schema_version
+        )));
+    }
+    let removed_fields: Vec<&String> = spec
+        .previous
+        .required_fields
+        .difference(&spec.next.required_fields)
+        .collect();
+    if !removed_fields.is_empty() && !spec.breaking_change_approved {
+        return Err(SaasGovernanceError::InvalidInstrumentationContract(
+            format!(
+                "M-S10: remoção não aprovada de campos obrigatórios em '{}': {:?}",
+                spec.next.event_name, removed_fields
+            ),
+        ));
+    }
+    Ok(())
 }

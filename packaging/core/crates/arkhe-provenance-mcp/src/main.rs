@@ -1,7 +1,7 @@
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
-    connect_if_configured, judge, router_with, runtime_client_from_env, serve_stdio_async,
+    connect_if_configured, judge, runtime_client_from_env, serve_stdio_async, try_router_with,
     AppState, TenantRosters, VerifyRequest,
 };
 use clap::{Parser, Subcommand};
@@ -743,41 +743,62 @@ async fn main() -> anyhow::Result<()> {
                     shutdown_rx.clone(),
                 ),
             );
+            let pricing_boot_config = match std::env::var("ARKHE_PRICING_BOOT_CONFIG") {
+                Ok(path) if !path.trim().is_empty() => {
+                    let raw = std::fs::read(std::path::Path::new(path.trim())).map_err(|err| {
+                        anyhow::anyhow!(
+                            "falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
+                            path.trim()
+                        )
+                    })?;
+                    let parsed: arkhe_platform::PricingBootConfig = serde_json::from_slice(&raw)
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
+                                path.trim()
+                            )
+                        })?;
+                    Some(parsed)
+                }
+                _ => None,
+            };
+            let app_state = AppState {
+                pool,
+                platform,
+                caller_auth,
+                tenant_rosters,
+                wormgraph: std::sync::Arc::new(arkhe_wormgraph::WormGraph::new()),
+                cloud: arkhe_provenance_mcp::CloudState {
+                    oidc,
+                    kms_keyring,
+                    caller_token_signing_seed,
+                    revocations,
+                    rate_limiter,
+                    entitlement_cache,
+                    meter_publisher,
+                    broker,
+                    stripe_billing,
+                    stripe_checkout,
+                    stripe_client,
+                    stripe_meter_id,
+                    summary_cache,
+                    quota_alerts,
+                    alert_email_relay_url,
+                    billing_ledger,
+                    pricing_boot_config,
+                    enforce_billing_status,
+                    api_keys,
+                    metrics: std::sync::Arc::clone(&metrics),
+                },
+            };
+            let app_router = try_router_with(app_state).map_err(|err| {
+                anyhow::anyhow!("falha de governança de pricing/flags no boot (M-S21): {err}")
+            })?;
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
-            axum::serve(
-                listener,
-                router_with(AppState {
-                    pool,
-                    platform,
-                    caller_auth,
-                    tenant_rosters,
-                    wormgraph: std::sync::Arc::new(arkhe_wormgraph::WormGraph::new()),
-                    cloud: arkhe_provenance_mcp::CloudState {
-                        oidc,
-                        kms_keyring,
-                        caller_token_signing_seed,
-                        revocations,
-                        rate_limiter,
-                        entitlement_cache,
-                        meter_publisher,
-                        broker,
-                        stripe_billing,
-                        stripe_checkout,
-                        stripe_client,
-                        stripe_meter_id,
-                        summary_cache,
-                        quota_alerts,
-                        alert_email_relay_url,
-                        billing_ledger,
-                        enforce_billing_status,
-                        api_keys,
-                        metrics: std::sync::Arc::clone(&metrics),
-                    },
-                }),
-            )
-            .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
-            .await?;
+            axum::serve(listener, app_router)
+                .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
+                .await?;
             let shutdown_report = supervisor.shutdown().await;
             tracing::info!(
                 completed = shutdown_report.completed,
