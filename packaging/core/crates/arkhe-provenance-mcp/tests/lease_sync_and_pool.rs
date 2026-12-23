@@ -2375,3 +2375,160 @@ async fn batch_billing_200_tenant_benchmark() {
          QuotaAlertEvaluator::evaluate_at:  queries={qae_queries}, elapsed={qae_elapsed:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..011 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn quota_alert_evaluator_discovers_and_delivers_after_restart_from_postgres() {
+    use arkhe_provenance_mcp::meter_worker::{
+        HttpWebhookAlertNotifier, QuotaAlertEvaluator, QuotaAlertNotification, QuotaAlertStore,
+        RetryPolicy,
+    };
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    // Local mock webhook receiver verifying real HTTP JSON delivery from HttpWebhookAlertNotifier.
+    let delivered: Arc<Mutex<Vec<QuotaAlertNotification>>> = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/quota-webhook",
+            post(
+                |State(buf): State<Arc<Mutex<Vec<QuotaAlertNotification>>>>,
+                 body: axum::body::Bytes| async move {
+                    let notif: QuotaAlertNotification =
+                        serde_json::from_slice(&body).expect("valid quota alert JSON");
+                    buf.lock().unwrap().push(notif);
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(Arc::clone(&delivered));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let webhook_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let webhook_url = format!("http://{webhook_addr}/quota-webhook");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tenant_id = format!("tenant-restart-pg-{suffix}");
+    let now = Utc::now();
+
+    // Seed billing account, enabled webhook alert rule (80%), and usage >= 80% in PostgreSQL ONLY.
+    billing_api::pg_upsert_billing_account(
+        &pool,
+        &TenantBillingAccount {
+            tenant_id: tenant_id.clone(),
+            stripe_customer_id: format!("cus_restart_{suffix}"),
+            stripe_subscription_id: Some(format!("sub_restart_{suffix}")),
+            plan_tier: "starter".into(),
+            status: "active".into(),
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("seed billing account");
+
+    seed_quota_alert_rules_rls(
+        &pool,
+        &tenant_id,
+        &[billing_api::QuotaAlertRow {
+            tenant_id: tenant_id.clone(),
+            threshold_percent: 80,
+            enabled: true,
+            channel: "webhook".into(),
+            destination: webhook_url.clone(),
+            last_triggered_cycle: None,
+            last_triggered_at: None,
+        }],
+    )
+    .await;
+
+    for i in 0..2u64 {
+        billing_api::pg_record_meter_event(
+            &pool,
+            &LedgerMeterEvent {
+                tenant_id: tenant_id.clone(),
+                seat: "seat-restart".into(),
+                idempotency_key: format!("restart-ev-{suffix}-{i}"),
+                receipt_id: format!("{:064x}", 999_001u64 + i),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: now,
+                stripe_usage_record_id: None,
+            },
+        )
+        .await
+        .expect("seed meter event");
+    }
+
+    // Simulate fresh pod restart: completely empty in-memory QuotaAlertStore and BillingLedger.
+    let empty_ledger = Arc::new(BillingLedger::new());
+    let empty_alerts = Arc::new(QuotaAlertStore::new());
+    let mut plans =
+        arkhe_platform::commercial_plans("USD", String::new(), String::new(), String::new());
+    for plan in &mut plans {
+        if plan.plan_tier == "starter" {
+            plan.included_units = 2;
+        }
+    }
+
+    let notifier = Arc::new(
+        HttpWebhookAlertNotifier::new(RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        })
+        .with_allow_private_addrs_for_testing(true),
+    );
+    let metrics = Arc::new(MetricsRegistry::default());
+    let evaluator = QuotaAlertEvaluator::new(
+        Some(pool.clone()),
+        empty_ledger,
+        plans,
+        empty_alerts,
+        notifier,
+        Arc::clone(&metrics),
+    );
+
+    let report = evaluator.evaluate_at(now).await;
+    assert!(
+        report.tenants_checked >= 1,
+        "fresh evaluator must discover persisted tenant from PostgreSQL"
+    );
+    assert!(
+        report.alerts_triggered >= 1,
+        "fresh evaluator must trigger persisted threshold alert"
+    );
+    assert_eq!(report.alerts_failed, 0);
+
+    let received = delivered.lock().unwrap().clone();
+    assert!(
+        received.iter().any(|n| {
+            n.tenant_id == tenant_id
+                && n.threshold_percent == 80
+                && n.channel == "webhook"
+                && n.destination == webhook_url
+                && n.current_units == 2
+                && n.usage_percent == 100
+        }),
+        "expected HTTP webhook delivery for {tenant_id}, got: {received:?}"
+    );
+
+    // Re-evaluating the same cycle must remain idempotent (no duplicate webhook delivery).
+    let count_before = delivered.lock().unwrap().len();
+    let second_report = evaluator.evaluate_at(now).await;
+    assert_eq!(second_report.alerts_triggered, 0);
+    assert_eq!(delivered.lock().unwrap().len(), count_before);
+}
