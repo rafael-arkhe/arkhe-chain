@@ -18,6 +18,7 @@ pub mod billing;
 pub mod broker;
 pub mod cloud_auth;
 pub mod customer_sla;
+pub mod ring6_reconciliation;
 pub mod telemetry;
 
 pub use billing::{
@@ -45,6 +46,12 @@ pub use cloud_auth::{
 };
 pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+};
+pub use ring6_reconciliation::{
+    CandidateActDecision, ChurnReason, ChurnSplitSummary, DunningState, FinalizedMultiSinkSplit,
+    GateReentryTarget, MultiSinkSplitPolicy, PixReconciliationEvent, PixReconciliationOutcome,
+    Ring6Error, Ring6Reconciler, SinkAllocation, StripeAttemptRecord, StripeRetryDecision,
+    BRT_UTC_OFFSET_SECS, PIX_AUTOMATICO_CUTOFF_HOUR_BRT, STRIPE_IDEMPOTENCY_WINDOW_SECS,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
