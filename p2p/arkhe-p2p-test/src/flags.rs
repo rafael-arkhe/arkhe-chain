@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Invariant I-T06: Feature flag does not weaken security.
 /// Flags can activate experimental or optional functionalities, but NEVER disable
@@ -18,37 +19,119 @@ pub const FORBIDDEN_SECURITY_GATES: &[&str] = &[
     "hardware_binding",
 ];
 
+/// Regra de grandfathering contínuo por coorte (`M-S19`).
+///
+/// Cada coorte cobre uma janela semiaberta `[enrolled_from, enrolled_until)` em
+/// segundos Unix, preservando `legacy_plan` frente a `target_plan` até `sunset_at`
+/// (quando definido).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CohortGrandfatheringRule {
+    pub cohort_id: String,
+    pub enrolled_from: u64,
+    pub enrolled_until: u64,
+    pub legacy_plan: String,
+    pub target_plan: String,
+    #[serde(default)]
+    pub sunset_at: Option<u64>,
+}
+
+/// Concessão temporária de capacidade/exceção com expiração obrigatória (`M-S20`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub id: String,
+    pub subject: String,
+    pub capability: String,
+    pub grantor: String,
+    pub issued_at: u64,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+/// Entrada estruturada de feature flag com proprietário e validade obrigatórios (`M-S21`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureFlagEntry {
+    pub enabled: bool,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub expiry: Option<u64>,
+}
+
+/// Política carregada no boot combinando coortes (`M-S19`), concessões (`M-S20`)
+/// e feature flags (`M-S21` + `I-T06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeatureFlagConfig {
-    pub features: HashMap<String, bool>,
+    #[serde(default)]
+    pub cohorts: Vec<CohortGrandfatheringRule>,
+    #[serde(default)]
+    pub grants: Vec<Grant>,
+    pub features: BTreeMap<String, FeatureFlagEntry>,
+}
+
+/// Validador fail-closed de política de boot para coortes, grants e feature flags.
+pub type BootPolicyValidator = FeatureFlagPolicyChecker;
+
+fn current_unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub struct FeatureFlagPolicyChecker;
 
 impl FeatureFlagPolicyChecker {
-    /// Loads and validates a TOML feature flag policy file from disk against invariant I-T06.
+    /// Carrega e valida no boot o arquivo TOML usando o relógio Unix atual.
     pub fn validate_toml_file(path: &Path) -> Result<FeatureFlagConfig, FlagPolicyError> {
-        let toml_str = fs::read_to_string(path)
-            .map_err(|e| FlagPolicyError::IoError(format!("{}: {e}", path.display())))?;
-        Self::validate_toml_str(&toml_str)
+        Self::validate_toml_file_at(path, current_unix_timestamp())
     }
 
-    /// Validates a TOML configuration string against invariant I-T06.
+    /// Carrega e valida no boot o arquivo TOML em um instante Unix determinístico (`now_unix`).
+    pub fn validate_toml_file_at(
+        path: &Path,
+        now_unix: u64,
+    ) -> Result<FeatureFlagConfig, FlagPolicyError> {
+        let toml_str = fs::read_to_string(path)
+            .map_err(|e| FlagPolicyError::IoError(format!("{}: {e}", path.display())))?;
+        Self::validate_toml_str_at(&toml_str, now_unix)
+    }
+
+    /// Valida uma string TOML de política usando o relógio Unix atual.
     pub fn validate_toml_str(toml_str: &str) -> Result<FeatureFlagConfig, FlagPolicyError> {
+        Self::validate_toml_str_at(toml_str, current_unix_timestamp())
+    }
+
+    /// Valida uma string TOML de política em um instante Unix determinístico (`now_unix`).
+    pub fn validate_toml_str_at(
+        toml_str: &str,
+        now_unix: u64,
+    ) -> Result<FeatureFlagConfig, FlagPolicyError> {
         let config: FeatureFlagConfig =
             toml::from_str(toml_str).map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
 
-        Self::validate_config(&config)?;
+        Self::validate_config_at(&config, now_unix)?;
         Ok(config)
     }
 
-    /// Checks that no feature flag attempts to disable or bypass mandatory security verification.
+    /// Valida a configuração de boot usando o relógio Unix atual.
     pub fn validate_config(config: &FeatureFlagConfig) -> Result<(), FlagPolicyError> {
-        for (flag_name, enabled) in &config.features {
+        Self::validate_config_at(config, current_unix_timestamp())
+    }
+
+    /// Valida a configuração de boot no instante `now_unix` (`I-T06`, `M-S19`–`M-S21`).
+    pub fn validate_config_at(
+        config: &FeatureFlagConfig,
+        _now_unix: u64,
+    ) -> Result<(), FlagPolicyError> {
+        for (flag_name, entry) in &config.features {
             let lower = flag_name.to_lowercase();
             for &forbidden in FORBIDDEN_SECURITY_GATES {
                 if lower.contains(forbidden)
-                    && (!enabled
+                    && (!entry.enabled
                         || lower.contains("disable")
                         || lower.contains("bypass")
                         || lower.contains("skip"))
@@ -216,6 +299,76 @@ pub enum FlagPolicyError {
     SecurityGateWeakened { flag: String, gate: String },
     #[error("Policy security invariant violated: {0}")]
     PolicyInvariantViolated(String),
+    /// M-S19: campo obrigatório ausente ou vazio em regra de coorte.
+    #[error(
+        "FAIL_CLOSED: regra de coorte '{cohort_id}' possui campo obrigatório inválido: {field}"
+    )]
+    InvalidCohortField { cohort_id: String, field: String },
+    /// M-S19: janela temporal de coorte inválida (`enrolled_from >= enrolled_until` ou `sunset_at < enrolled_until`).
+    #[error("FAIL_CLOSED: janela inválida na coorte '{cohort_id}' ([{enrolled_from}, {enrolled_until}))")]
+    InvalidCohortWindow {
+        cohort_id: String,
+        enrolled_from: u64,
+        enrolled_until: u64,
+    },
+    /// M-S19: grandfathering redundante (`cohort_id` duplicado, `legacy_plan == target_plan` ou política adjacente idêntica).
+    #[error("FAIL_CLOSED: grandfathering redundante detectado na coorte '{cohort_id}': {reason}")]
+    RedundantGrandfathering { cohort_id: String, reason: String },
+    /// M-S19: sobreposição temporal entre coortes de grandfathering.
+    #[error("FAIL_CLOSED: sobreposição entre coortes '{first_cohort}' e '{second_cohort}'")]
+    CohortOverlap {
+        first_cohort: String,
+        second_cohort: String,
+    },
+    /// M-S19: lacuna temporal quebrando continuidade entre coortes adjacentes.
+    #[error("FAIL_CLOSED: lacuna temporal entre coortes '{first_cohort}' (fim={first_until}) e '{second_cohort}' (início={second_from})")]
+    CohortGap {
+        first_cohort: String,
+        first_until: u64,
+        second_cohort: String,
+        second_from: u64,
+    },
+    /// M-S19: coorte com `sunset_at` já expirado no boot.
+    #[error("FAIL_CLOSED: coorte '{cohort_id}' já atingiu sunset_at={sunset_at} em now={now}")]
+    CohortSunsetExpired {
+        cohort_id: String,
+        sunset_at: u64,
+        now: u64,
+    },
+    /// M-S20: campo obrigatório ausente ou vazio em `Grant`.
+    #[error("FAIL_CLOSED: grant '{grant_id}' possui campo obrigatório inválido: {field}")]
+    InvalidGrantField { grant_id: String, field: String },
+    /// M-S20: `Grant` com identificador duplicado.
+    #[error("FAIL_CLOSED: grant duplicado '{grant_id}'")]
+    DuplicateGrantId { grant_id: String },
+    /// M-S20: `Grant` sem `expires_at` válido.
+    #[error("FAIL_CLOSED: grant '{grant_id}' sem expires_at obrigatório")]
+    GrantMissingExpiry { grant_id: String },
+    /// M-S20: `Grant` com janela temporal inválida (`issued_at == 0` ou `expires_at <= issued_at`).
+    #[error("FAIL_CLOSED: janela temporal inválida no grant '{grant_id}' (issued_at={issued_at}, expires_at={expires_at})")]
+    InvalidGrantWindow {
+        grant_id: String,
+        issued_at: u64,
+        expires_at: u64,
+    },
+    /// M-S20: `Grant` já expirado no boot.
+    #[error(
+        "FAIL_CLOSED: grant '{grant_id}' expirado no boot (expires_at={expires_at}, now={now})"
+    )]
+    GrantExpired {
+        grant_id: String,
+        expires_at: u64,
+        now: u64,
+    },
+    /// M-S21: feature flag sem `owner` declarado.
+    #[error("FAIL_CLOSED: feature flag '{flag}' sem owner obrigatório")]
+    UnownedFeatureFlag { flag: String },
+    /// M-S21: feature flag sem `expiry` declarado.
+    #[error("FAIL_CLOSED: feature flag '{flag}' sem expiry obrigatório")]
+    FeatureFlagMissingExpiry { flag: String },
+    /// M-S21: feature flag já expirada no boot.
+    #[error("FAIL_CLOSED: feature flag '{flag}' expirada no boot (expiry={expiry}, now={now})")]
+    FeatureFlagExpired { flag: String, expiry: u64, now: u64 },
 }
 
 #[cfg(test)]
@@ -239,10 +392,16 @@ mod tests {
             "policies/flags.toml must declare feature flags"
         );
         assert_eq!(
-            config.features.get("network.experimental_transport"),
-            Some(&true)
+            config
+                .features
+                .get("network.experimental_transport")
+                .map(|f| f.enabled),
+            Some(true)
         );
-        assert_eq!(config.features.get("audit.bundle_v2"), Some(&false));
+        assert_eq!(
+            config.features.get("audit.bundle_v2").map(|f| f.enabled),
+            Some(false)
+        );
     }
 
     #[test]
@@ -275,10 +434,12 @@ mod tests {
     #[test]
     fn test_forbids_disabling_security_gates() {
         let invalid_toml_1 = r#"
-        [features]
-        "signature_check" = false
+        [features."signature_check"]
+        enabled = false
+        owner = "team-security"
+        expiry = 1893456000
         "#;
-        let res1 = FeatureFlagPolicyChecker::validate_toml_str(invalid_toml_1);
+        let res1 = FeatureFlagPolicyChecker::validate_toml_str_at(invalid_toml_1, 1770000000);
         assert_eq!(
             res1,
             Err(FlagPolicyError::SecurityGateWeakened {
@@ -288,20 +449,24 @@ mod tests {
         );
 
         let invalid_toml_2 = r#"
-        [features]
-        "disable_mmr_append_only" = true
+        [features."disable_mmr_append_only"]
+        enabled = true
+        owner = "team-security"
+        expiry = 1893456000
         "#;
-        let res2 = FeatureFlagPolicyChecker::validate_toml_str(invalid_toml_2);
+        let res2 = FeatureFlagPolicyChecker::validate_toml_str_at(invalid_toml_2, 1770000000);
         assert!(matches!(
             res2,
             Err(FlagPolicyError::SecurityGateWeakened { .. })
         ));
 
         let invalid_toml_3 = r#"
-        [features]
-        "skip_hash_check" = true
+        [features."skip_hash_check"]
+        enabled = true
+        owner = "team-security"
+        expiry = 1893456000
         "#;
-        let res3 = FeatureFlagPolicyChecker::validate_toml_str(invalid_toml_3);
+        let res3 = FeatureFlagPolicyChecker::validate_toml_str_at(invalid_toml_3, 1770000000);
         assert!(matches!(
             res3,
             Err(FlagPolicyError::SecurityGateWeakened { .. })

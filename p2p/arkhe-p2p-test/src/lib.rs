@@ -4,7 +4,8 @@ pub mod rollback;
 
 pub use chaos::{AdversarialMutator, ChaosHarness};
 pub use flags::{
-    FeatureFlagPolicyChecker, FlagPolicyError, ReleasePolicy, ReleasePolicyChecker, RollbackPolicy,
-    RollbackPolicyChecker,
+    BootPolicyValidator, CohortGrandfatheringRule, FeatureFlagConfig, FeatureFlagEntry,
+    FeatureFlagPolicyChecker, FlagPolicyError, Grant, ReleasePolicy, ReleasePolicyChecker,
+    RollbackPolicy, RollbackPolicyChecker,
 };
 pub use rollback::{RollbackError, RollbackSimulator, RollbackState};
