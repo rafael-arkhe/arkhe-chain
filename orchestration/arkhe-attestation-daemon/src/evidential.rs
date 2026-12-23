@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 pub use arkhe_core::WorkloadIdentity;
@@ -285,19 +285,47 @@ pub trait AnchorPersistence: Send + Sync {
     }
 }
 
+/// Linha JSONL tipada persistida pelo [`FileAnchorStore`], preservando o layout
+/// exato do contrato histórico sem alocação intermediária de `serde_json::Value`.
+#[allow(dead_code)]
+#[derive(Debug, Serialize)]
+struct AnchorRecordLine<'a> {
+    record_hash: &'a str,
+    mmr_root: &'a str,
+    leaf_index: usize,
+    anchor_ref: &'a str,
+}
+
 /// Persistência de âncora em arquivo dedicado fora do banco SQLite WAL.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FileAnchorStore {
     path: PathBuf,
+    cached_file: Mutex<Option<File>>,
 }
 
 impl FileAnchorStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            cached_file: Mutex::new(None),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Invalida o descritor de arquivo em cache (por exemplo, após rotação,
+    /// reconciliação ou erro de I/O), forçando reabertura na próxima persistência.
+    pub fn invalidate_handle(&self) {
+        match self.cached_file.lock() {
+            Ok(mut guard) => {
+                *guard = None;
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = None;
+            }
+        }
     }
 }
 
