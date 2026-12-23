@@ -28,6 +28,18 @@ QUADRATIC_OOD_HARNESS_CONTRACT_CANDIDATES: tuple[str, ...] = (
 CANONICAL_OOD_HARNESS_SOURCE_RELPATH = (
     "cognition/arkhe-runtime/arkhe_runtime/cognitive_candidate_pipeline.py"
 )
+FEDERATED_VECTOR_MIRRORS: tuple[tuple[str, str, str], ...] = (
+    (
+        "acal_conformance",
+        "cognition/conformance/acal_conformance_vectors.v1.json",
+        "tests/vectors/acal_conformance_v1.json",
+    ),
+    (
+        "afir_mldsa65",
+        "tests/vectors/afir_mldsa65_v1.json",
+        "tests/vectors/afir_mldsa65_v1.json",
+    ),
+)
 HARNESS_CONTRACT_SCHEMA_VERSION = "arkhe.f3.unified-ood-harness.v1"
 HARNESS_CONTRACT_PROTOCOL_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
 HARNESS_CONTRACT_RUNNER_ID = "arkhe-unified-ood-harness-v1"
@@ -338,6 +350,70 @@ class HarnessContractParity:
                 )
         return errors
 
+    def verify_vector_mirrors(
+        self,
+        chain_dir: Path,
+        quadratic_dir: Path,
+    ) -> tuple[list[str], dict[str, dict[str, object]]]:
+        """Valida paridade SHA-256 byte a byte dos catálogos federados entre arkhe-chain e quadratic-agi."""
+        errors: list[str] = []
+        mirrors_report: dict[str, dict[str, object]] = {}
+
+        for domain, chain_rel, quad_rel in FEDERATED_VECTOR_MIRRORS:
+            chain_path = chain_dir / chain_rel
+            quad_path = quadratic_dir / quad_rel
+            chain_exists = chain_path.is_file()
+            quad_exists = quad_path.is_file()
+            if not chain_exists and not quad_exists:
+                continue
+
+            if not chain_exists:
+                errors.append(
+                    f"[{domain}] catálogo federado ausente em arkhe-chain: {chain_rel} "
+                    f"(espelho presente em quadratic-agi/{quad_rel})"
+                )
+                mirrors_report[domain] = {
+                    "match": False,
+                    "chain_path": chain_rel,
+                    "quadratic_path": quad_rel,
+                    "chain_sha256": None,
+                    "quadratic_sha256": hashlib.sha256(quad_path.read_bytes()).hexdigest(),
+                }
+                continue
+
+            if not quad_exists:
+                errors.append(
+                    f"[{domain}] catálogo federado ausente em quadratic-agi: {quad_rel} "
+                    f"(canônico presente em arkhe-chain/{chain_rel})"
+                )
+                mirrors_report[domain] = {
+                    "match": False,
+                    "chain_path": chain_rel,
+                    "quadratic_path": quad_rel,
+                    "chain_sha256": hashlib.sha256(chain_path.read_bytes()).hexdigest(),
+                    "quadratic_sha256": None,
+                }
+                continue
+
+            chain_sha = hashlib.sha256(chain_path.read_bytes()).hexdigest()
+            quad_sha = hashlib.sha256(quad_path.read_bytes()).hexdigest()
+            matched = chain_sha == quad_sha
+            mirrors_report[domain] = {
+                "match": matched,
+                "chain_path": chain_rel,
+                "quadratic_path": quad_rel,
+                "chain_sha256": chain_sha,
+                "quadratic_sha256": quad_sha,
+            }
+            if not matched:
+                errors.append(
+                    f"[{domain}] divergência SHA-256 no espelho federado: "
+                    f"arkhe-chain/{chain_rel}={chain_sha} != "
+                    f"quadratic-agi/{quad_rel}={quad_sha}"
+                )
+
+        return errors, mirrors_report
+
     def verify(
         self,
         chain_dir: Path,
@@ -376,6 +452,7 @@ class HarnessContractParity:
                 )
 
         peer_targets: list[tuple[str, Path]] = []
+        vector_mirror_report: dict[str, dict[str, object]] = {}
         if quadratic_dir is not None:
             resolved_quad = quadratic_dir.resolve()
             discovered_peer = self._discover_peer_manifest(resolved_quad)
@@ -388,6 +465,11 @@ class HarnessContractParity:
                 errors.append(
                     f"[quadratic-agi] manifesto obrigatório do contrato de harness OOD ausente: {expected_peer}"
                 )
+            mirror_errors, vector_mirror_report = self.verify_vector_mirrors(
+                resolved_chain,
+                resolved_quad,
+            )
+            errors.extend(mirror_errors)
 
         if federated_manifest_path is not None:
             resolved_fed = federated_manifest_path.resolve()
@@ -425,6 +507,8 @@ class HarnessContractParity:
             "parity_mode": parity_mode,
             "parity_targets": parity_targets,
         }
+        if vector_mirror_report:
+            report["vector_mirror_parity"] = vector_mirror_report
         return errors, report
 
 
