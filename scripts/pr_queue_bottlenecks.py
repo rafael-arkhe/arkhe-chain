@@ -6,6 +6,8 @@ Detecta e classifica gargalos operacionais de entrega:
 - STALE_GT_48H: PR sem atividade há mais de 48 horas (até 7 dias).
 - STALE_GT_7D: PR sem atividade há mais de 168 horas (7 dias) — revisão de fechamento/rebase.
 - CI_INFRA_BLOCKED: PR com job/check de CI bloqueado sem execução de etapas (`steps: []`).
+- DUPLICATE_OPEN_PR: par de PRs abertos no mesmo repositório com sobreposição de arquivos >= 60%.
+- SUPERSEDED_BY_MERGED_PR: PR aberto vazio (`changed_files == 0`) ou subsumido (>= 60%) por PR recém-mergeado.
 """
 
 from __future__ import annotations
@@ -268,12 +270,119 @@ def _is_ci_infra_blocked(pr_payload: dict[str, Any]) -> bool:
     return False
 
 
-def _recommended_action(bottlenecks: tuple[str, ...]) -> str:
+def _extract_changed_files(pr_payload: dict[str, Any]) -> tuple[tuple[str, ...], bool]:
+    """Extrai caminhos alterados e indica se o PR está explicitamente vazio (`changed_files == 0`)."""
+    raw_files = pr_payload.get("files")
+    if isinstance(raw_files, list):
+        extracted: list[str] = []
+        for item in raw_files:
+            if isinstance(item, str) and item.strip():
+                extracted.append(item.strip())
+            elif isinstance(item, dict):
+                filename = item.get("filename") or item.get("path")
+                if isinstance(filename, str) and filename.strip():
+                    extracted.append(filename.strip())
+        paths = tuple(sorted(set(extracted)))
+        return paths, len(paths) == 0
+
+    if "changed_files" in pr_payload and pr_payload["changed_files"] is not None:
+        raw_changed = pr_payload["changed_files"]
+        if isinstance(raw_changed, list):
+            extracted = []
+            for item in raw_changed:
+                if isinstance(item, str) and item.strip():
+                    extracted.append(item.strip())
+                elif isinstance(item, dict):
+                    filename = item.get("filename") or item.get("path")
+                    if isinstance(filename, str) and filename.strip():
+                        extracted.append(filename.strip())
+            paths = tuple(sorted(set(extracted)))
+            return paths, len(paths) == 0
+        if isinstance(raw_changed, int) and not isinstance(raw_changed, bool):
+            return (), raw_changed == 0
+
+    return (), False
+
+
+def _file_overlap_score(
+    paths_a: Sequence[str],
+    paths_b: Sequence[str],
+    *,
+    directional: bool = False,
+) -> float:
+    """Calcula sobreposição (Jaccard/containment) entre dois conjuntos de caminhos."""
+    set_a = set(paths_a)
+    set_b = set(paths_b)
+    if not set_a or not set_b:
+        return 0.0
+    intersection = len(set_a & set_b)
+    if intersection == 0:
+        return 0.0
+    jaccard = intersection / len(set_a | set_b)
+    if directional:
+        containment = intersection / len(set_a)
+    else:
+        containment = intersection / min(len(set_a), len(set_b))
+    return max(jaccard, containment)
+
+
+def _is_merged_pr_payload(pr_payload: dict[str, Any]) -> bool:
+    if pr_payload.get("merged") is True:
+        return True
+    merged_at = pr_payload.get("merged_at")
+    return isinstance(merged_at, str) and bool(merged_at.strip())
+
+
+def _is_closed_unmerged_pr_payload(pr_payload: dict[str, Any]) -> bool:
+    state = str(pr_payload.get("state") or "").strip().lower()
+    return state == "closed" and not _is_merged_pr_payload(pr_payload)
+
+
+def _compute_severity_score(
+    bottlenecks: tuple[str, ...],
+    sla_alerts: tuple[str, ...],
+) -> int:
+    severity = 0
+    if BOTTLENECK_CONFLICTING in bottlenecks:
+        severity += 40
+    if BOTTLENECK_STALE_GT_7D in bottlenecks:
+        severity += 35
+    if BOTTLENECK_SUPERSEDED_BY_MERGED_PR in bottlenecks:
+        severity += 30
+    if BOTTLENECK_CI_INFRA_BLOCKED in bottlenecks:
+        severity += 25
+    if BOTTLENECK_DUPLICATE_OPEN_PR in bottlenecks:
+        severity += 20
+    if BOTTLENECK_STALE_GT_48H in bottlenecks:
+        severity += 15
+    if SLA_ALERT_CONFLICT_GT_24H in sla_alerts:
+        severity += 10
+    return severity
+
+
+def _recommended_action(
+    bottlenecks: tuple[str, ...],
+    *,
+    duplicate_of: tuple[int, ...] = (),
+    superseded_by: tuple[int, ...] = (),
+) -> str:
+    has_superseded = BOTTLENECK_SUPERSEDED_BY_MERGED_PR in bottlenecks
+    has_duplicate = BOTTLENECK_DUPLICATE_OPEN_PR in bottlenecks
     has_conflict = BOTTLENECK_CONFLICTING in bottlenecks
     has_7d = BOTTLENECK_STALE_GT_7D in bottlenecks
     has_ci = BOTTLENECK_CI_INFRA_BLOCKED in bottlenecks
     has_48h = BOTTLENECK_STALE_GT_48H in bottlenecks
 
+    if has_superseded:
+        if superseded_by:
+            refs = ", ".join(f"#{num}" for num in superseded_by)
+            return f"fechar-subsumido (por {refs})"
+        return "fechar-subsumido (0 arquivos alterados)"
+    if has_duplicate:
+        if duplicate_of:
+            refs = ", ".join(f"#{num}" for num in duplicate_of)
+            return f"consolidar-duplicata (com {refs})"
+        return "consolidar-duplicata"
     if has_conflict and has_7d:
         return "revisao-fechamento-ou-rebase (aplicar needs-rebase)"
     if has_7d:
@@ -288,7 +397,7 @@ def _recommended_action(bottlenecks: tuple[str, ...]) -> str:
 
 
 def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
-    """Classifica um PR aberto quanto aos 4 estados de gargalo e alertas de SLA."""
+    """Classifica um PR aberto quanto aos estados de gargalo e alertas de SLA."""
     if not isinstance(pr_payload, dict):
         raise ValueError("Cada entrada de PR deve ser um objeto JSON (dict).")
 
@@ -319,6 +428,7 @@ def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
 
     labels = _extract_labels(pr_payload.get("labels"))
     mergeable_state = _normalize_mergeable_state(pr_payload)
+    changed_files, is_explicitly_empty = _extract_changed_files(pr_payload)
 
     bottlenecks_list: list[str] = []
     if _is_conflicting(pr_payload):
@@ -329,6 +439,8 @@ def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
         bottlenecks_list.append(BOTTLENECK_STALE_GT_48H)
     if _is_ci_infra_blocked(pr_payload):
         bottlenecks_list.append(BOTTLENECK_CI_INFRA_BLOCKED)
+    if is_explicitly_empty:
+        bottlenecks_list.append(BOTTLENECK_SUPERSEDED_BY_MERGED_PR)
 
     bottlenecks = tuple(bottlenecks_list)
 
@@ -339,18 +451,7 @@ def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
         sla_alerts_list.append(SLA_ALERT_STALE_REVIEW_REQUIRED)
     sla_alerts = tuple(sla_alerts_list)
 
-    severity = 0
-    if BOTTLENECK_CONFLICTING in bottlenecks:
-        severity += 40
-    if BOTTLENECK_STALE_GT_7D in bottlenecks:
-        severity += 35
-    if BOTTLENECK_CI_INFRA_BLOCKED in bottlenecks:
-        severity += 25
-    if BOTTLENECK_STALE_GT_48H in bottlenecks:
-        severity += 15
-    if SLA_ALERT_CONFLICT_GT_24H in sla_alerts:
-        severity += 10
-
+    severity = _compute_severity_score(bottlenecks, sla_alerts)
     needs_rebase = BOTTLENECK_CONFLICTING in bottlenecks and NEEDS_REBASE_LABEL not in labels
 
     return PrQueueEntry(
@@ -370,7 +471,40 @@ def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
         severity_score=severity,
         recommended_action=_recommended_action(bottlenecks),
         needs_rebase_label=needs_rebase,
+        changed_files=changed_files,
     )
+
+
+def _extract_recent_merged_files_by_repo(
+    merged_payloads: Sequence[dict[str, Any]],
+    *,
+    now_utc: datetime,
+    merged_window_hours: int,
+) -> dict[str, list[tuple[int, tuple[str, ...]]]]:
+    by_repo: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    for payload in merged_payloads:
+        if not isinstance(payload, dict) or _is_closed_unmerged_pr_payload(payload):
+            continue
+        repo = payload.get("repo")
+        number = payload.get("number")
+        if not isinstance(repo, str) or "/" not in repo.strip():
+            continue
+        if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+            continue
+        merged_at_raw = payload.get("merged_at")
+        if merged_at_raw is not None:
+            merged_dt = _parse_iso_utc(merged_at_raw, field_name="merged_at")
+            elapsed_hours = max(0.0, (now_utc - merged_dt).total_seconds() / 3600.0)
+            if merged_window_hours > 0 and elapsed_hours > merged_window_hours:
+                continue
+        elif payload.get("merged") is False:
+            continue
+
+        files, _ = _extract_changed_files(payload)
+        if not files:
+            continue
+        by_repo.setdefault(repo.strip(), []).append((number, files))
+    return by_repo
 
 
 def analyze_queue_snapshot(
@@ -382,21 +516,111 @@ def analyze_queue_snapshot(
     merged_window_hours: int = RECENT_MERGED_WINDOW_HOURS,
 ) -> PrQueueReport:
     """Analisa um snapshot de PRs abertos e produz um PrQueueReport consolidado."""
-    _ = (merged_prs, merged_window_hours)
     if not isinstance(prs, Sequence) or isinstance(prs, (str, bytes)):
         raise ValueError("O snapshot de PRs deve ser uma lista de objetos JSON.")
+    if not isinstance(merged_prs, Sequence) or isinstance(merged_prs, (str, bytes)):
+        raise ValueError("O campo 'merged_prs' deve ser uma lista de objetos JSON.")
 
     now_utc = (now or datetime.now(UTC)).astimezone(UTC)
-    entries = [classify_pr(pr, now=now_utc) for pr in prs]
+
+    open_payloads: list[dict[str, Any]] = []
+    combined_merged_payloads: list[dict[str, Any]] = list(merged_prs)
+    for item in prs:
+        if not isinstance(item, dict):
+            raise ValueError("Cada entrada de PR deve ser um objeto JSON (dict).")
+        if _is_merged_pr_payload(item):
+            combined_merged_payloads.append(item)
+        elif _is_closed_unmerged_pr_payload(item):
+            continue
+        else:
+            open_payloads.append(item)
+
+    raw_entries = [classify_pr(pr, now=now_utc) for pr in open_payloads]
+    merged_by_repo = _extract_recent_merged_files_by_repo(
+        combined_merged_payloads,
+        now_utc=now_utc,
+        merged_window_hours=merged_window_hours,
+    )
 
     ordered_repos: list[str] = list(dict.fromkeys(r.strip() for r in repos if r.strip()))
-    for entry in entries:
+    for entry in raw_entries:
         if entry.repo not in ordered_repos:
             ordered_repos.append(entry.repo)
 
+    raw_by_repo: dict[str, list[PrQueueEntry]] = {repo: [] for repo in ordered_repos}
+    for entry in raw_entries:
+        raw_by_repo[entry.repo].append(entry)
+
+    entries: list[PrQueueEntry] = []
     entries_by_repo: dict[str, list[PrQueueEntry]] = {repo: [] for repo in ordered_repos}
-    for entry in entries:
-        entries_by_repo[entry.repo].append(entry)
+    for repo in ordered_repos:
+        repo_entries = raw_by_repo[repo]
+        repo_merged = merged_by_repo.get(repo, [])
+
+        for entry in repo_entries:
+            superseded_matches: list[int] = []
+            duplicate_matches: list[int] = []
+
+            if entry.changed_files:
+                for merged_num, merged_files in repo_merged:
+                    if merged_num == entry.number:
+                        continue
+                    score = _file_overlap_score(
+                        entry.changed_files,
+                        merged_files,
+                        directional=True,
+                    )
+                    if score >= DUPLICATE_FILE_OVERLAP_THRESHOLD:
+                        superseded_matches.append(merged_num)
+
+                for other in repo_entries:
+                    if other.number == entry.number or not other.changed_files:
+                        continue
+                    score = _file_overlap_score(
+                        entry.changed_files,
+                        other.changed_files,
+                        directional=False,
+                    )
+                    if score >= DUPLICATE_FILE_OVERLAP_THRESHOLD:
+                        duplicate_matches.append(other.number)
+
+            superseded_by = tuple(sorted(set(superseded_matches)))
+            duplicate_of = tuple(sorted(set(duplicate_matches)))
+
+            bottlenecks_list = list(entry.bottlenecks)
+            if duplicate_of and BOTTLENECK_DUPLICATE_OPEN_PR not in bottlenecks_list:
+                bottlenecks_list.append(BOTTLENECK_DUPLICATE_OPEN_PR)
+            if superseded_by and BOTTLENECK_SUPERSEDED_BY_MERGED_PR not in bottlenecks_list:
+                bottlenecks_list.append(BOTTLENECK_SUPERSEDED_BY_MERGED_PR)
+            bottlenecks = tuple(bottlenecks_list)
+
+            updated_entry = PrQueueEntry(
+                repo=entry.repo,
+                number=entry.number,
+                title=entry.title,
+                url=entry.url,
+                author=entry.author,
+                created_at=entry.created_at,
+                updated_at=entry.updated_at,
+                age_hours=entry.age_hours,
+                inactive_hours=entry.inactive_hours,
+                mergeable_state=entry.mergeable_state,
+                labels=entry.labels,
+                bottlenecks=bottlenecks,
+                sla_alerts=entry.sla_alerts,
+                severity_score=_compute_severity_score(bottlenecks, entry.sla_alerts),
+                recommended_action=_recommended_action(
+                    bottlenecks,
+                    duplicate_of=duplicate_of,
+                    superseded_by=superseded_by,
+                ),
+                needs_rebase_label=entry.needs_rebase_label,
+                changed_files=entry.changed_files,
+                duplicate_of=duplicate_of,
+                superseded_by=superseded_by,
+            )
+            entries.append(updated_entry)
+            entries_by_repo[repo].append(updated_entry)
 
     repo_summaries: list[RepoQueueSummary] = []
     for repo in ordered_repos:
@@ -406,6 +630,12 @@ def analyze_queue_snapshot(
         stale_48h = sum(1 for e in repo_entries if BOTTLENECK_STALE_GT_48H in e.bottlenecks)
         stale_7d = sum(1 for e in repo_entries if BOTTLENECK_STALE_GT_7D in e.bottlenecks)
         ci_blocked = sum(1 for e in repo_entries if BOTTLENECK_CI_INFRA_BLOCKED in e.bottlenecks)
+        duplicate_open = sum(
+            1 for e in repo_entries if BOTTLENECK_DUPLICATE_OPEN_PR in e.bottlenecks
+        )
+        superseded = sum(
+            1 for e in repo_entries if BOTTLENECK_SUPERSEDED_BY_MERGED_PR in e.bottlenecks
+        )
         ratio = round(conflicting / open_count, 4) if open_count > 0 else 0.0
         repo_summaries.append(
             RepoQueueSummary(
@@ -417,6 +647,8 @@ def analyze_queue_snapshot(
                 ci_infra_blocked_prs=ci_blocked,
                 conflict_ratio=ratio,
                 conflict_ratio_alert=ratio > CONFLICT_RATIO_WARN,
+                duplicate_open_prs=duplicate_open,
+                superseded_prs=superseded,
             )
         )
 
@@ -425,6 +657,10 @@ def analyze_queue_snapshot(
     total_stale_48h = sum(1 for e in entries if BOTTLENECK_STALE_GT_48H in e.bottlenecks)
     total_stale_7d = sum(1 for e in entries if BOTTLENECK_STALE_GT_7D in e.bottlenecks)
     total_ci_blocked = sum(1 for e in entries if BOTTLENECK_CI_INFRA_BLOCKED in e.bottlenecks)
+    total_duplicate_open = sum(1 for e in entries if BOTTLENECK_DUPLICATE_OPEN_PR in e.bottlenecks)
+    total_superseded = sum(
+        1 for e in entries if BOTTLENECK_SUPERSEDED_BY_MERGED_PR in e.bottlenecks
+    )
     global_ratio = round(total_conflicting / total_open, 4) if total_open > 0 else 0.0
 
     blocked_entries = [e for e in entries if e.bottlenecks]
@@ -443,6 +679,8 @@ def analyze_queue_snapshot(
         conflict_ratio=global_ratio,
         conflict_ratio_alert=global_ratio > CONFLICT_RATIO_WARN,
         conflict_ratio_below_target=global_ratio < CONFLICT_RATIO_TARGET,
+        total_duplicate_open_prs=total_duplicate_open,
+        total_superseded_prs=total_superseded,
         repo_summaries=tuple(repo_summaries),
         ranked_bottlenecks=tuple(blocked_entries),
     )
@@ -480,6 +718,27 @@ def _github_request_json(
         raise RuntimeError(f"Falha de rede ao consultar {url}: {exc.reason}") from exc
 
 
+def _fetch_pr_changed_files(
+    base: str,
+    repo: str,
+    number: int,
+    *,
+    token: str | None = None,
+    timeout_seconds: int = 20,
+) -> list[str]:
+    files_url = f"{base}/repos/{repo}/pulls/{number}/files?per_page=100"
+    raw_files = _github_request_json(files_url, token=token, timeout_seconds=timeout_seconds)
+    if not isinstance(raw_files, list):
+        return []
+    filenames: list[str] = []
+    for item in raw_files:
+        if isinstance(item, dict):
+            filename = item.get("filename")
+            if isinstance(filename, str) and filename.strip():
+                filenames.append(filename.strip())
+    return sorted(set(filenames))
+
+
 def collect_github_queue(
     repos: Sequence[str] = DEFAULT_REPOS,
     *,
@@ -489,9 +748,9 @@ def collect_github_queue(
     merged_window_hours: int = RECENT_MERGED_WINDOW_HOURS,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Coleta PRs abertos e jobs de CI via GitHub REST API para os repositórios alvo."""
-    _ = (merged_window_hours, now)
+    """Coleta PRs abertos, arquivos alterados, jobs de CI e PRs recém-mergeados via GitHub REST API."""
     base = api_base.rstrip("/")
+    now_utc = (now or datetime.now(UTC)).astimezone(UTC)
     collected: list[dict[str, Any]] = []
 
     for repo in repos:
@@ -504,6 +763,17 @@ def collect_github_queue(
             number = summary_pr["number"]
             detail_url = f"{base}/repos/{repo}/pulls/{number}"
             detail = _github_request_json(detail_url, token=token, timeout_seconds=timeout_seconds)
+            changed_files_count = detail.get("changed_files")
+            if isinstance(changed_files_count, int) and changed_files_count == 0:
+                files_list: list[str] = []
+            else:
+                files_list = _fetch_pr_changed_files(
+                    base,
+                    repo,
+                    number,
+                    token=token,
+                    timeout_seconds=timeout_seconds,
+                )
 
             jobs: list[dict[str, Any]] = []
             head_sha = (detail.get("head") or {}).get("sha")
@@ -536,6 +806,7 @@ def collect_github_queue(
                 {
                     "repo": repo,
                     "number": number,
+                    "state": "open",
                     "title": detail.get("title") or summary_pr.get("title") or "",
                     "html_url": detail.get("html_url") or summary_pr.get("html_url") or "",
                     "user": detail.get("user") or summary_pr.get("user") or {},
@@ -544,9 +815,57 @@ def collect_github_queue(
                     "mergeable": detail.get("mergeable"),
                     "mergeable_state": detail.get("mergeable_state"),
                     "labels": detail.get("labels") or summary_pr.get("labels") or [],
+                    "files": files_list,
+                    "changed_files": (
+                        changed_files_count
+                        if isinstance(changed_files_count, int)
+                        and not isinstance(changed_files_count, bool)
+                        else len(files_list)
+                    ),
                     "jobs": jobs,
                 }
             )
+
+        closed_url = (
+            f"{base}/repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100"
+        )
+        closed_pulls = _github_request_json(
+            closed_url, token=token, timeout_seconds=timeout_seconds
+        )
+        if isinstance(closed_pulls, list):
+            for closed_pr in closed_pulls:
+                if not isinstance(closed_pr, dict):
+                    continue
+                merged_at_raw = closed_pr.get("merged_at")
+                if not isinstance(merged_at_raw, str) or not merged_at_raw.strip():
+                    continue
+                merged_dt = _parse_iso_utc(merged_at_raw, field_name="merged_at")
+                elapsed_hours = max(0.0, (now_utc - merged_dt).total_seconds() / 3600.0)
+                if merged_window_hours > 0 and elapsed_hours > merged_window_hours:
+                    continue
+                merged_number = closed_pr.get("number")
+                if not isinstance(merged_number, int) or isinstance(merged_number, bool):
+                    continue
+                merged_files = _fetch_pr_changed_files(
+                    base,
+                    repo,
+                    merged_number,
+                    token=token,
+                    timeout_seconds=timeout_seconds,
+                )
+                collected.append(
+                    {
+                        "repo": repo,
+                        "number": merged_number,
+                        "state": "closed",
+                        "title": closed_pr.get("title") or "",
+                        "html_url": closed_pr.get("html_url") or "",
+                        "created_at": closed_pr.get("created_at"),
+                        "updated_at": closed_pr.get("updated_at"),
+                        "merged_at": merged_at_raw,
+                        "files": merged_files,
+                    }
+                )
 
     return collected
 
@@ -617,16 +936,25 @@ def render_markdown_summary(report: PrQueueReport) -> str:
         f"- **Inativos > 48h (`STALE_GT_48H`):** `{report.total_stale_gt_48h_prs}`",
         f"- **Inativos > 7d (`STALE_GT_7D`):** `{report.total_stale_gt_7d_prs}`",
         f"- **Bloqueados por infra de CI (`CI_INFRA_BLOCKED`):** `{report.total_ci_infra_blocked_prs}`",
+        f"- **Duplicados abertos (`DUPLICATE_OPEN_PR`):** `{report.total_duplicate_open_prs}`",
+        (
+            f"- **Subsumidos por PR mergeado ou vazios (`SUPERSEDED_BY_MERGED_PR`):** "
+            f"`{report.total_superseded_prs}`"
+        ),
         (
             f"- **Limiares de SLA:** conflito > `{CONFLICT_ALERT_HOURS}h` (alerta), "
             f"inatividade > `{STALE_WARN_HOURS}h` (aviso), > `{STALE_CRIT_HOURS}h` (revisão de fechamento/rebase), "
+            f"sobreposição de arquivos >= `{DUPLICATE_FILE_OVERLAP_THRESHOLD * 100.0:.0f}%` (duplicação/subsunção), "
             f"taxa de conflito > `{warn_pct:.0f}%` (alerta) / meta `< {target_pct:.0f}%`."
         ),
         "",
         "### Resumo por Repositório",
         "",
-        "| Repositório | Abertos | Conflitantes | >48h | >7d | CI Infra (`steps: []`) | Taxa Conflito |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        (
+            "| Repositório | Abertos | Conflitantes | >48h | >7d | CI Infra (`steps: []`) | "
+            "Duplicados | Subsumidos | Taxa Conflito |"
+        ),
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for summary in report.repo_summaries:
@@ -634,7 +962,8 @@ def render_markdown_summary(report: PrQueueReport) -> str:
         lines.append(
             f"| `{summary.repo}` | {summary.open_prs} | {summary.conflicting_prs} | "
             f"{summary.stale_gt_48h_prs} | {summary.stale_gt_7d_prs} | "
-            f"{summary.ci_infra_blocked_prs} | {summary.conflict_ratio * 100.0:.1f}%{marker} |"
+            f"{summary.ci_infra_blocked_prs} | {summary.duplicate_open_prs} | "
+            f"{summary.superseded_prs} | {summary.conflict_ratio * 100.0:.1f}%{marker} |"
         )
 
     lines.extend(["", "### Ranking de PRs Bloqueados", ""])
@@ -668,18 +997,25 @@ def render_markdown_summary(report: PrQueueReport) -> str:
     return "\n".join(lines)
 
 
-def _load_snapshot_file(path: Path) -> tuple[list[dict[str, Any]], list[str] | None]:
+def _load_snapshot_file(
+    path: Path,
+) -> tuple[list[dict[str, Any]], list[str] | None, list[dict[str, Any]]]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Falha ao carregar snapshot JSON '{path}': {exc}") from exc
 
     if isinstance(raw, list):
-        return raw, None
+        return raw, None, []
     if isinstance(raw, dict) and isinstance(raw.get("prs"), list):
         repos = raw.get("repos")
         parsed_repos = [str(r) for r in repos] if isinstance(repos, list) else None
-        return raw["prs"], parsed_repos
+        raw_merged = raw.get("merged_prs")
+        if raw_merged is None:
+            raw_merged = raw.get("recent_merged_prs", [])
+        if not isinstance(raw_merged, list):
+            raise ValueError("Formato de snapshot inválido: 'merged_prs' deve ser uma lista.")
+        return raw["prs"], parsed_repos, raw_merged
     raise ValueError(
         "Formato de snapshot inválido: esperado lista de PRs ou objeto com chave 'prs'."
     )
@@ -747,15 +1083,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         now = _parse_iso_utc(args.now, field_name="--now") if args.now else datetime.now(UTC)
         repos: Sequence[str] = args.repos if args.repos else DEFAULT_REPOS
 
+        merged_prs: list[dict[str, Any]] = []
         if args.input_json is not None:
-            prs, snapshot_repos = _load_snapshot_file(args.input_json)
+            prs, snapshot_repos, merged_prs = _load_snapshot_file(args.input_json)
             if args.repos is None and snapshot_repos:
                 repos = snapshot_repos
         else:
             token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-            prs = collect_github_queue(repos=repos, token=token)
+            prs = collect_github_queue(repos=repos, token=token, now=now)
 
-        report = analyze_queue_snapshot(prs, repos=repos, now=now)
+        report = analyze_queue_snapshot(prs, repos=repos, now=now, merged_prs=merged_prs)
 
         if args.apply_label:
             token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -771,6 +1108,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 conflict_ratio=report.conflict_ratio,
                 conflict_ratio_alert=report.conflict_ratio_alert,
                 conflict_ratio_below_target=report.conflict_ratio_below_target,
+                total_duplicate_open_prs=report.total_duplicate_open_prs,
+                total_superseded_prs=report.total_superseded_prs,
                 sla_thresholds=report.sla_thresholds,
                 repo_summaries=report.repo_summaries,
                 ranked_bottlenecks=report.ranked_bottlenecks,
