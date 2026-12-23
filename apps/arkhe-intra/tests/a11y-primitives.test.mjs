@@ -494,13 +494,20 @@ test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.
   }
 });
 
-function collectFilesByExtension(dir, extensions) {
+function collectSourceFiles(dir, extensions) {
   const results = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === '.next' || entry.name === 'dist') continue;
+    if (
+      entry.name === 'node_modules' ||
+      entry.name === '.next' ||
+      entry.name === 'dist' ||
+      entry.name === 'tests'
+    ) {
+      continue;
+    }
     const fullPath = join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...collectFilesByExtension(fullPath, extensions));
+      results.push(...collectSourceFiles(fullPath, extensions));
     } else if (
       extensions.some((ext) => entry.name.endsWith(ext)) &&
       !entry.name.endsWith('.spec.ts') &&
@@ -556,29 +563,36 @@ test('PublicMain contract renders skip-link + <main id="conteudo" tabIndex={-1}>
 });
 
 test('Data table <th> headers across arkhe-intra, arkhe-govtech, preflight, and melodic-lab declare explicit scope (WCAG 2.2 SC 1.3.1)', () => {
-  const targets = [
-    ...collectFilesByExtension(root, ['.tsx']),
-    ...collectFilesByExtension(join(repoRoot, 'apps/arkhe-govtech'), ['.tsx']),
-    ...collectFilesByExtension(join(repoRoot, 'apps/preflight/src'), ['.ts']),
-    ...collectFilesByExtension(join(repoRoot, 'apps/melodic-lab/src'), ['.ts']),
+  const scanRoots = [
+    { dir: root, extensions: ['.tsx'] },
+    { dir: join(repoRoot, 'apps/arkhe-govtech'), extensions: ['.tsx'] },
+    { dir: join(repoRoot, 'apps/preflight/src'), extensions: ['.ts', '.html'] },
+    { dir: join(repoRoot, 'apps/melodic-lab/src'), extensions: ['.ts', '.html'] },
   ];
-  assert.ok(targets.length > 0, 'Expected source files across target apps');
 
   const missingScope = [];
   const missingColgroup = [];
-  for (const filePath of targets) {
-    const source = stripComments(readFileSync(filePath, 'utf8'));
-    for (const tag of extractOpeningTags(source, 'th')) {
-      const hasValidScope = /\bscope\s*=\s*["'](?:col|row|colgroup|rowgroup)["']/.test(tag);
-      if (!hasValidScope) {
-        missingScope.push(`${filePath}: ${tag.replace(/\s+/g, ' ')}`);
-      }
-      if (/\bcolSpan\s*=|\bcolspan\s*=/i.test(tag) && !/\bscope\s*=\s*["']colgroup["']/.test(tag)) {
-        missingColgroup.push(`${filePath}: ${tag.replace(/\s+/g, ' ')}`);
+  let totalThCount = 0;
+
+  for (const { dir, extensions } of scanRoots) {
+    for (const filePath of collectSourceFiles(dir, extensions)) {
+      const source = stripComments(readFileSync(filePath, 'utf8'));
+      for (const tag of extractOpeningTags(source, 'th')) {
+        totalThCount += 1;
+        const relPath = filePath.slice(repoRoot.length + 1);
+        const normalized = tag.replace(/\s+/g, ' ');
+        const hasValidScope = /\bscope\s*=\s*["'](?:col|row|colgroup|rowgroup)["']/.test(tag);
+        if (!hasValidScope) {
+          missingScope.push(`${relPath}: ${normalized}`);
+        }
+        if (/\bcolSpan\s*=|\bcolspan\s*=/i.test(tag) && !/\bscope\s*=\s*["']colgroup["']/.test(tag)) {
+          missingColgroup.push(`${relPath}: ${normalized}`);
+        }
       }
     }
   }
 
+  assert.ok(totalThCount >= 50, `Expected at least 50 <th> headers across the four apps, found ${totalThCount}`);
   assert.deepEqual(
     missingScope,
     [],
@@ -589,5 +603,85 @@ test('Data table <th> headers across arkhe-intra, arkhe-govtech, preflight, and 
     [],
     `<th colSpan=...> elements missing scope="colgroup" (SC 1.3.1):\n${missingColgroup.join('\n')}`,
   );
+
+  const comparator = stripComments(readFileSync(join(root, 'components/revision-comparator.tsx'), 'utf8'));
+  const colgroupHeaders = extractOpeningTags(comparator, 'th').filter(
+    (tag) => /\bcolSpan\s*=\s*\{\s*3\s*\}/.test(tag) && /\bscope\s*=\s*["']colgroup["']/.test(tag),
+  );
+  assert.equal(
+    colgroupHeaders.length,
+    2,
+    'revision-comparator.tsx side-by-side table must declare scope="colgroup" on both <th colSpan={3}> headers (SC 1.3.1)',
+  );
 });
 
+test('Every publicAccess route in shell.tsx provides a skip-link and focusable target via PublicMain or dedicated target (WCAG 2.2 SC 2.4.1)', () => {
+  const shell = stripComments(readFileSync(join(root, 'components/shell.tsx'), 'utf8'));
+  const publicAccessMatch = shell.match(/const\s+publicAccess\s*=([\s\S]*?);/);
+  assert.ok(publicAccessMatch, 'shell.tsx must define publicAccess routes');
+
+  const routes = [...publicAccessMatch[1].matchAll(/pathname\s*===\s*['"](\/[^'"]+)['"]/g)].map(
+    (match) => match[1],
+  );
+  assert.ok(routes.includes('/recuperar'), 'publicAccess must include /recuperar');
+  assert.ok(routes.includes('/verificar/e02'), 'publicAccess must include /verificar/e02');
+  assert.ok(routes.includes('/registro'), 'publicAccess must include /registro');
+
+  for (const route of routes) {
+    const relPath = `app${route}/page.tsx`;
+    const source = stripComments(readFileSync(join(root, relPath), 'utf8'));
+
+    if (route === '/registro') {
+      const mainTags = extractOpeningTags(source, 'main');
+      assert.equal(mainTags.length, 1, `${relPath} must render exactly one <main> landmark`);
+      assert.match(
+        source,
+        /<a\b[^>]*\bclassName\s*=\s*["']skip["'][^>]*\bhref\s*=\s*["']#registration-content["']/,
+        `${relPath} must render <a className="skip" href="#registration-content"> (SC 2.4.1)`,
+      );
+      const targets = extractOpeningTags(source, 'section').filter((tag) =>
+        /\bid\s*=\s*["']registration-content["']/.test(tag),
+      );
+      assert.equal(targets.length, 1, `${relPath} must render #registration-content target`);
+      assert.match(
+        targets[0],
+        /\btabIndex\s*=\s*\{\s*-1\s*\}/,
+        `${relPath} #registration-content target must declare tabIndex={-1} (SC 2.4.1)`,
+      );
+      continue;
+    }
+
+    if (source.includes('<PublicMain')) {
+      assert.equal(
+        extractOpeningTags(source, 'main').length,
+        0,
+        `${relPath} must not render an ad-hoc <main> alongside PublicMain`,
+      );
+      continue;
+    }
+
+    const mainTags = extractOpeningTags(source, 'main');
+    if (mainTags.length === 0) {
+      assert.notEqual(route, '/recuperar', '/recuperar/page.tsx must render PublicMain');
+      assert.notEqual(route, '/verificar/e02', '/verificar/e02/page.tsx must render PublicMain');
+      continue;
+    }
+
+    assert.equal(mainTags.length, 1, `${relPath} must render exactly one <main> landmark`);
+    assert.match(
+      source,
+      /<a\b[^>]*\bclassName\s*=\s*["']skip["'][^>]*\bhref\s*=\s*["']#conteudo["']/,
+      `${relPath} must render <a className="skip" href="#conteudo"> (SC 2.4.1)`,
+    );
+    assert.match(
+      mainTags[0],
+      /\bid\s*=\s*["']conteudo["']/,
+      `${relPath} <main> must declare id="conteudo" (SC 2.4.1)`,
+    );
+    assert.match(
+      mainTags[0],
+      /\btabIndex\s*=\s*\{\s*-1\s*\}/,
+      `${relPath} <main id="conteudo"> must declare tabIndex={-1} (SC 2.4.1)`,
+    );
+  }
+});
