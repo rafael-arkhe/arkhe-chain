@@ -307,6 +307,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b, None)
         .expect("hub-b deve inicializar em modo produção");
@@ -353,6 +354,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -540,6 +542,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coord_c = FederationCoordinator::try_new_production(cfg_c, None)
         .expect("hub-c deve inicializar para reconciliação");
@@ -729,6 +732,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b.clone(), None)
         .expect("hub-b deve inicializar em modo produção");
@@ -764,6 +768,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -1220,6 +1225,7 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
         emergent_policy_budget: EmergentPolicyBudget::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a, None)
         .expect("hub-a deve inicializar em modo produção");

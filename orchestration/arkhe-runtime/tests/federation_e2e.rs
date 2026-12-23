@@ -808,6 +808,7 @@ async fn spawn_mesh_with_options(
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1456,6 +1457,7 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1807,6 +1809,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1836,6 +1839,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2516,6 +2520,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coordinator = FederationCoordinator::try_new(cfg)
         .unwrap()
@@ -3414,6 +3419,7 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -3659,6 +3665,7 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();

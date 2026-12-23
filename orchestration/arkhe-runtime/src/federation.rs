@@ -28,8 +28,9 @@ pub use crate::federation_config::{
     EffectProfile, EvidenceAnchorEndpoint, FederatedExecutionOutcome, FederationAuditEvent,
     FederationConfig, FederationError, FleetOodReporterConfig, PrewarmReport,
     PublishedSeamS7Authority, RegionalHubEndpoint, SeamS7EnvelopeConfig, SeamS7PublisherConfig,
-    DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS, DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS,
-    DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6, DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
+    DEFAULT_CASCADE_REVOCATION_SLA_MS, DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS,
+    DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS, DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
+    DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6, PHYSICAL_CASCADE_REVOCATION_SLA_MS,
 };
 use crate::federation_pool::{
     spawn_mtls_refresher, EwmaHubHealthTracker, HubHealthConfig, HubHealthSnapshot,
@@ -445,6 +446,20 @@ impl FederationCoordinator {
     pub fn with_seam_s7_prereg_refutation_hash(mut self, prereg_refutation_hash: [u8; 32]) -> Self {
         self.seam_s7_prereg_refutation_hash = prereg_refutation_hash;
         self
+    }
+
+    /// Configura o budget global de SLA (ms) aplicado à revogação em cascata de autoridades Seam S7
+    /// (padrão `500 ms` em modo federado; configurável para `100 ms` em modo físico).
+    #[must_use]
+    pub fn with_cascade_revocation_sla_ms(mut self, sla_ms: u64) -> Self {
+        self.config.cascade_revocation_sla_ms = sla_ms;
+        self
+    }
+
+    /// Retorna o budget global de SLA (ms) configurado para revogação em cascata Seam S7.
+    #[must_use]
+    pub fn cascade_revocation_sla_ms(&self) -> u64 {
+        self.config.cascade_revocation_sla_ms
     }
 
     /// Acopla um [`FleetOodDemotionReporter`] para reportar desvios OOD/quarentena da frota L10
@@ -3802,6 +3817,7 @@ mod tests {
             emergent_policy_budget: EmergentPolicyBudget::default(),
             seam_s7: None,
             fleet_ood_reporter: None,
+            cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
         };
 
         let trusted_binding = WorkloadIdentityBinding {
