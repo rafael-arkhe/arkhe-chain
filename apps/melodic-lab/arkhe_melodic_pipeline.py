@@ -126,7 +126,11 @@ class ContentCache:
 
     def __init__(self, db_path: str, ttl_seconds: int | float | None = None):
         resolved_ttl = CONFIG["cache_ttl_seconds"] if ttl_seconds is None else ttl_seconds
-        if isinstance(resolved_ttl, bool) or not isinstance(resolved_ttl, (int, float)) or resolved_ttl < 0:
+        if (
+            isinstance(resolved_ttl, bool)
+            or not isinstance(resolved_ttl, (int, float))
+            or resolved_ttl < 0
+        ):
             raise ValueError("ttl_seconds deve ser um número não negativo")
         self.db_path = db_path
         self.ttl_seconds = float(resolved_ttl)
@@ -134,16 +138,58 @@ class ContentCache:
         self.conn.execute(self.SCHEMA)
         self.conn.commit()
 
+    @staticmethod
+    def _normalize_now(now_utc: datetime | None) -> datetime:
+        if now_utc is None:
+            return datetime.now(UTC)
+        if now_utc.tzinfo is None:
+            return now_utc.replace(tzinfo=UTC)
+        return now_utc.astimezone(UTC)
+
+    @staticmethod
+    def _parse_created_at(created_at: str) -> datetime | None:
+        if not isinstance(created_at, str) or not created_at.strip():
+            return None
+        try:
+            dt = datetime.fromisoformat(created_at)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+
+    def _is_expired(self, created_at: str, now_utc: datetime) -> bool:
+        created_dt = self._parse_created_at(created_at)
+        if created_dt is None:
+            return True
+        return (now_utc - created_dt).total_seconds() > self.ttl_seconds
+
     def get(self, key: str, now_utc: datetime | None = None) -> dict | None:
-        _ = now_utc
-        row = self.conn.execute("SELECT value FROM cache WHERE key = ?", (key,)).fetchone()
+        row = self.conn.execute(
+            "SELECT value, created_at FROM cache WHERE key = ?",
+            (key,),
+        ).fetchone()
         if row is None:
+            return None
+        now = self._normalize_now(now_utc)
+        if self._is_expired(row[1], now):
+            self.conn.execute("DELETE FROM cache WHERE key = ?", (key,))
+            self.conn.commit()
             return None
         return json.loads(row[0])
 
     def purge_expired(self, now_utc: datetime | None = None) -> int:
         """Remove entradas expiradas do cache SQLite e retorna a quantidade removida."""
-        raise NotImplementedError("purge_expired ainda não implementado")
+        now = self._normalize_now(now_utc)
+        rows = self.conn.execute("SELECT key, created_at FROM cache").fetchall()
+        expired_keys = [key for key, created_at in rows if self._is_expired(created_at, now)]
+        if expired_keys:
+            self.conn.executemany(
+                "DELETE FROM cache WHERE key = ?",
+                [(key,) for key in expired_keys],
+            )
+            self.conn.commit()
+        return len(expired_keys)
 
     def set(self, key: str, value: dict):
         self.conn.execute(
@@ -1004,7 +1050,42 @@ def melodic_similarity(
 
 def validate_calibration_pairs(raw: Any) -> list[dict]:
     """Valida o schema de calibration_pairs.json em modo fail-closed."""
-    raise NotImplementedError("validate_calibration_pairs ainda não implementado")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("calibration_pairs inválido: esperado uma lista JSON não vazia de pares")
+
+    valid_labels = {"positive", "negative"}
+    validated: list[dict] = []
+
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"calibration_pairs[{idx}] inválido: esperado objeto JSON (dict)")
+
+        label = item.get("label")
+        if not isinstance(label, str) or label not in valid_labels:
+            raise ValueError(
+                f"calibration_pairs[{idx}] inválido: 'label' deve ser 'positive' ou 'negative'"
+            )
+
+        for side_primary, side_compat in (("midi_a", "audio_a"), ("midi_b", "audio_b")):
+            if side_primary in item:
+                path_val = item[side_primary]
+                key_name = side_primary
+            elif side_compat in item:
+                path_val = item[side_compat]
+                key_name = side_compat
+            else:
+                raise ValueError(
+                    f"calibration_pairs[{idx}] inválido: chave obrigatória '{side_primary}' ausente"
+                )
+
+            if not isinstance(path_val, str) or not path_val.strip():
+                raise ValueError(
+                    f"calibration_pairs[{idx}] inválido: '{key_name}' deve ser um caminho não vazio"
+                )
+
+        validated.append(dict(item))
+
+    return validated
 
 
 def _pair_paths(pair: dict) -> tuple[Path, Path]:
@@ -1055,11 +1136,67 @@ def calibrate_threshold(
         return invalid("um único negativo: impossível separar calibração e validação")
 
     negatives = sorted(negatives, key=lambda p: (str(_pair_paths(p)[0]), str(_pair_paths(p)[1])))
-    random.Random(seed).shuffle(negatives)
+
+    # Particionamento por componentes conexos das obras (midi_a/midi_b) para evitar
+    # vazamento de grupo entre calibração e validação.
+    parent: dict[str, str] = {}
+
+    def find(work: str) -> str:
+        root = work
+        while parent[root] != root:
+            root = parent[root]
+        while parent[work] != root:
+            nxt = parent[work]
+            parent[work] = root
+            work = nxt
+        return root
+
+    def union(work_a: str, work_b: str) -> None:
+        parent.setdefault(work_a, work_a)
+        parent.setdefault(work_b, work_b)
+        root_a, root_b = find(work_a), find(work_b)
+        if root_a != root_b:
+            if root_a < root_b:
+                parent[root_b] = root_a
+            else:
+                parent[root_a] = root_b
+
+    for pair in negatives:
+        work_a, work_b = (str(p) for p in _pair_paths(pair))
+        union(work_a, work_b)
+
+    groups_by_root: dict[str, list[dict]] = {}
+    for pair in negatives:
+        root = find(str(_pair_paths(pair)[0]))
+        groups_by_root.setdefault(root, []).append(pair)
+
+    components = [groups_by_root[root] for root in sorted(groups_by_root)]
+    if len(components) < 2:
+        return invalid("REJECTED_LEAKAGE: obras compartilhadas impedem split disjunto")
+
+    random.Random(seed).shuffle(components)
 
     n = len(negatives)
-    n_cal = min(max(1, int(n * fraction)), n - 1)
-    cal_neg, val_neg = negatives[:n_cal], negatives[n_cal:]
+    target_cal = min(max(1, int(n * fraction)), n - 1)
+    cal_neg: list[dict] = []
+    val_neg: list[dict] = []
+    for idx, comp in enumerate(components):
+        remaining = len(components) - idx - 1
+        if not cal_neg:
+            cal_neg.extend(comp)
+        elif not val_neg and remaining == 0:
+            val_neg.extend(comp)
+        elif len(cal_neg) < target_cal and (len(cal_neg) + len(comp) <= n - 1):
+            cal_neg.extend(comp)
+        else:
+            val_neg.extend(comp)
+
+    cal_works = {str(w) for p in cal_neg for w in _pair_paths(p)}
+    val_works = {str(w) for p in val_neg for w in _pair_paths(p)}
+    if not cal_neg or not val_neg or (cal_works & val_works):
+        return invalid("REJECTED_LEAKAGE: obras compartilhadas impedem split disjunto")
+
+    n_cal = len(cal_neg)
 
     def score(pair: dict) -> float:
         a, b = _pair_paths(pair)
@@ -1318,7 +1455,10 @@ def main():
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
-    cache = ContentCache(CONFIG["cache_db"])
+    cache = ContentCache(CONFIG["cache_db"], ttl_seconds=CONFIG["cache_ttl_seconds"])
+    purged = cache.purge_expired()
+    if purged:
+        log.info("Cache SQLite: %d entrada(s) expirada(s) removida(s)", purged)
     tmp_ctx = None
     exit_code = 0
     progress_enabled = bool(args.progress_json)
@@ -1578,7 +1718,9 @@ def main():
 
                 calibration = None
                 if args.calibration_pairs:
-                    pairs = json.loads(args.calibration_pairs.read_text())
+                    pairs = validate_calibration_pairs(
+                        json.loads(args.calibration_pairs.read_text())
+                    )
                     calibration = calibrate_threshold(pairs, cache, alpha=args.alpha)
                 melodic["calibration"] = calibration
 
