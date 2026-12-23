@@ -22,8 +22,11 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum, IntEnum
 from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -59,16 +62,6 @@ class AacaLeanVerdictCode(IntEnum):
     ERR_AACA_RL_KERNEL = 36
     ERR_AACA_RL_SAFETY_FLOOR = 37
     ERR_AACA_VANILLA_GAP_MISSING = 38
-
-
-class AacaEpistemicState(str, Enum):
-    """Estado epistêmico derivado de artefato (AACA-I9 / Seam S4)."""
-
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-    EMPIRICALLY_MEASURED = "EMPIRICALLY_MEASURED"
-    REJECTED_MISSING_VANILLA_GAP = "REJECTED_MISSING_VANILLA_GAP"
-    REJECTED_INVALID_FORMAL_CERT = "REJECTED_INVALID_FORMAL_CERT"
-    REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
 
 
 class AacaPromotionStatus(str, Enum):
@@ -155,13 +148,23 @@ class VanillaGapReport:
     - `robust_metric`: métrica de desempenho sob perturbação/avaliação robusta;
     - `vanilla_gap`: diferença explícita `robust_metric - clean_metric`;
     - `verified_formal_cert_digest`: digest SHA-256 hexadecimal (64 chars) do
-      certificado formal Lean 4 verificado.
+      certificado formal Lean 4 verificado (obrigatório no bridge formal).
+
+    Campos opcionais para auditoria estendida de robustez no gate `A-G8` (`A20`):
+    `robust_adversarial_accuracy`, `perturbation_norm`, `perturbation_epsilon`,
+    `benchmark_name`, `evaluated_samples` e `explicitly_reported`.
     """
 
-    clean_metric: float
-    robust_metric: float
-    vanilla_gap: float | None
-    verified_formal_cert_digest: str
+    clean_metric: float | Decimal
+    robust_metric: float | Decimal
+    vanilla_gap: float | Decimal | None
+    verified_formal_cert_digest: str = ""
+    robust_adversarial_accuracy: float | Decimal | None = None
+    perturbation_norm: str | None = None
+    perturbation_epsilon: float | Decimal | None = None
+    benchmark_name: str | None = None
+    evaluated_samples: int | None = None
+    explicitly_reported: bool = True
 
 
 @dataclass(frozen=True)
@@ -217,7 +220,11 @@ class AacaFormalBridgeProtocol(Protocol):
 
 
 def _is_finite_number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float, Decimal))
+        and math.isfinite(float(value))
+    )
 
 
 def _to_fixed_u64(value: float) -> int | None:
@@ -467,7 +474,7 @@ class AacaFormalBridge:
 
         # Modelo robusto: VanillaGapReport + vanilla_gap são estritamente obrigatórios (AACA-I5).
         report = request.vanilla_gap_report
-        if report is None or report.vanilla_gap is None:
+        if report is None or report.vanilla_gap is None or not report.explicitly_reported:
             return _reject(
                 AacaPromotionStatus.REJECTED_MISSING_VANILLA_GAP,
                 AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING,
@@ -487,17 +494,15 @@ class AacaFormalBridge:
                 ("métricas clean_metric, robust_metric e vanilla_gap devem ser finitas",),
             )
 
-        expected_gap = report.robust_metric - report.clean_metric
-        if abs(report.vanilla_gap - expected_gap) > AACA_VANILLA_GAP_TOLERANCE:
+        reported_gap = float(report.vanilla_gap)
+        expected_gap = float(report.robust_metric) - float(report.clean_metric)
+        if abs(reported_gap - expected_gap) > AACA_VANILLA_GAP_TOLERANCE:
             return _reject(
                 AacaPromotionStatus.REJECTED_INVALID_VANILLA_GAP,
                 AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING,
                 AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP,
-                (
-                    f"vanilla_gap inconsistente: reportado={report.vanilla_gap}, "
-                    f"esperado={expected_gap}",
-                ),
-                gap=report.vanilla_gap,
+                (f"vanilla_gap inconsistente: reportado={reported_gap}, esperado={expected_gap}",),
+                gap=reported_gap,
             )
 
         if not _is_valid_hex64(report.verified_formal_cert_digest):
@@ -506,7 +511,7 @@ class AacaFormalBridge:
                 AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
                 AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
                 ("verified_formal_cert_digest deve ser SHA-256 hexadecimal de 64 caracteres",),
-                gap=report.vanilla_gap,
+                gap=reported_gap,
             )
 
         if request.formal_certificate is None:
@@ -515,7 +520,7 @@ class AacaFormalBridge:
                 AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
                 AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
                 ("modelo robusto exige certificado formal Lean 4 válido",),
-                gap=report.vanilla_gap,
+                gap=reported_gap,
             )
 
         lean_code = self.validate_formal_certificate(
@@ -528,7 +533,7 @@ class AacaFormalBridge:
                 lean_code,
                 AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
                 (f"certificado formal Lean falhou na validação: {lean_code.name}",),
-                gap=report.vanilla_gap,
+                gap=reported_gap,
             )
 
         computed_digest = self.compute_formal_cert_digest(request.formal_certificate)
@@ -539,7 +544,7 @@ class AacaFormalBridge:
                 AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
                 ("verified_formal_cert_digest não corresponde ao certificado formal validado",),
                 digest=computed_digest,
-                gap=report.vanilla_gap,
+                gap=reported_gap,
             )
 
         return RobustModelPromotionVerdict(
@@ -549,7 +554,7 @@ class AacaFormalBridge:
             lean_verdict_code=AacaLeanVerdictCode.OK,
             epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
             verified_formal_cert_digest=computed_digest,
-            vanilla_gap=report.vanilla_gap,
+            vanilla_gap=reported_gap,
             failure_reasons=(),
         )
 

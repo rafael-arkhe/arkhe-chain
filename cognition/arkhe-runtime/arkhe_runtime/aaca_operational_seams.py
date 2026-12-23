@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState, AlgorithmCardError
+
 AACA_OPERATIONAL_SEAMS_VERSION = "arkhe.aaca.operational-seams.v1"
 AACA_RECEIPT_REF_DOMAIN = b"ARKHE:AACA:COMPETENCE_RECEIPT_REF:v1\x00"
 
@@ -74,47 +76,17 @@ class AacaOperationalSeamError(ValueError):
         self.invariant = invariant
 
 
-class AacaEpistemicState(str, Enum):
-    """Estado epistêmico derivado de artefato na Arquitetura AACA (invariante AACA-I9)."""
-
-    UNVERIFIED = "UNVERIFIED"
-    EMPIRICALLY_TESTED = "EMPIRICALLY_TESTED"
-    EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
-    BOUNDED_VERIFIED = "BOUNDED_VERIFIED"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-
-    @property
-    def rank(self) -> int:
-        """Retorna a ordem estrita de força epistêmica (`0..4`)."""
-        return _EPISTEMIC_STATE_RANK[self]
-
-    @classmethod
-    def parse(cls, value: AacaEpistemicState | str) -> AacaEpistemicState:
-        """Normaliza `AacaEpistemicState` em modo estritamente fail-closed."""
-        if isinstance(value, cls):
-            return value
-        if isinstance(value, str):
-            normalized = value.strip().upper()
-            if normalized in _EPISTEMIC_STATE_BY_NAME:
-                return _EPISTEMIC_STATE_BY_NAME[normalized]
+def _parse_operational_epistemic_state(value: AacaEpistemicState | str) -> AacaEpistemicState:
+    """Normaliza `AacaEpistemicState` em modo fail-closed convertendo erros para Seam S5."""
+    try:
+        return AacaEpistemicState.parse(value)
+    except AlgorithmCardError as exc:
         raise AacaOperationalSeamError(
-            f"Estado epistêmico AACA inválido: {value!r}.",
+            str(exc),
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant="AACA-I9",
-        )
+        ) from exc
 
-
-_EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
-    AacaEpistemicState.UNVERIFIED: 0,
-    AacaEpistemicState.EMPIRICALLY_TESTED: 1,
-    AacaEpistemicState.EMPIRICALLY_CALIBRATED: 2,
-    AacaEpistemicState.BOUNDED_VERIFIED: 3,
-    AacaEpistemicState.FORMALLY_VERIFIED: 4,
-}
-
-_EPISTEMIC_STATE_BY_NAME: Mapping[str, AacaEpistemicState] = {
-    state.value: state for state in AacaEpistemicState
-}
 
 MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL: Mapping[ContainmentLevel, AacaEpistemicState] = {
     "L0": AacaEpistemicState.EMPIRICALLY_TESTED,
@@ -229,7 +201,7 @@ def epistemic_state_satisfies_containment(
     containment_level: ContainmentLevel,
 ) -> bool:
     """Verifica se o `epistemic_state` derivado satisfaz o piso mínimo do nível `L0–L5`."""
-    state = AacaEpistemicState.parse(derived_epistemic_state)
+    state = _parse_operational_epistemic_state(derived_epistemic_state)
     level = validate_containment_level(containment_level)
     minimum = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[level]
     return state.rank >= minimum.rank
@@ -261,7 +233,7 @@ class AacaCompetenceReceiptRef:
             self.gate_verdicts_digest,
             field_name="gate_verdicts_digest",
         )
-        parsed_state = AacaEpistemicState.parse(self.derived_epistemic_state)
+        parsed_state = _parse_operational_epistemic_state(self.derived_epistemic_state)
         parsed_level = validate_containment_level(
             self.required_containment_level,
             field_name="required_containment_level",

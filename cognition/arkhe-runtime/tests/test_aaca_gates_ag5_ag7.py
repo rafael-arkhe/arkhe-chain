@@ -16,11 +16,11 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     AacaFamilyId,
     AacaGateId,
     AacaGateStatus,
-    AdversarialTestSpec,
+    AdversarialMechanismTest,
     Ag5TreeEvidence,
     Ag6SvmEvidence,
     Ag7UnsupervisedEvidence,
-    AlgorithmCard,
+    AlgorithmCardV1,
     EpistemicState,
     GateAG5Protocol,
     GateAG5TreeEnsembles,
@@ -29,8 +29,8 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     GateAG7Protocol,
     GateAG7UnsupervisedLatent,
     IdentifiabilityTestSpec,
-    ImpossibilityBoundSpec,
-    ImpossibilityBoundType,
+    ImpossibilityBound,
+    ImpossibilityBoundKind,
     UnsupervisedPipelineDescriptor,
     compute_ece_and_conformal_shift,
     evaluate_hmm_identifiability_near_iid,
@@ -57,27 +57,30 @@ def _make_card(
     claimed_epistemic_state: EpistemicState | None = None,
     formal_proof_ref: str | None = None,
     inferred_from_gate: str | None = None,
-) -> AlgorithmCard:
-    return AlgorithmCard(
-        algorithm_id=algorithm_id,
-        family_id=family_id,
-        gate_id=gate_id,
-        invariant_statement=f"Invariante operacional verificado para {algorithm_id.value}",
-        invariant_derivation="Derivado via análise de estabilidade, margem e cobertura sob shift.",
+) -> AlgorithmCardV1:
+    return AlgorithmCardV1(
+        algorithm_id=algorithm_id.value,
+        family=family_id,
+        admission_gate=gate_id,
+        problem_class="tabular_structured_and_latent_estimation",
+        inductive_bias="regularizacao_explicita_e_fronteira_controlada",
+        invariant_derivation=(
+            f"Invariante operacional verificado para {algorithm_id.value}: "
+            "derivado via análise de estabilidade, margem e cobertura sob shift."
+        ),
         failure_modes=("shift_distribuicao", "colapso_identificabilidade"),
-        adversarial_test=AdversarialTestSpec(
-            name=f"adv_{algorithm_id.value.lower()}",
+        adversarial_test=AdversarialMechanismTest(
+            test_name=f"adv_{algorithm_id.value.lower()}",
             mechanism_removed=mechanism_removed,
             expected_failure="degradacao_detectada_fail_closed",
         ),
-        impossibility_bound=ImpossibilityBoundSpec(
-            bound_type=ImpossibilityBoundType.PAC,
+        impossibility_bound=ImpossibilityBound(
+            kind=ImpossibilityBoundKind.PAC,
             statement="n >= O((d + log(1/delta)) / eps^2)",
-            required_sample_size=required_n,
-            observed_sample_size=observed_n,
+            sample_complexity_condition="n >= min_samples_n",
+            min_samples_n=required_n,
+            observed_samples_n=observed_n,
         ),
-        problem_class="tabular_structured_and_latent_estimation",
-        inductive_bias="regularizacao_explicita_e_fronteira_controlada",
         claimed_epistemic_state=claimed_epistemic_state,
         formal_proof_ref=formal_proof_ref,
         inferred_from_gate=inferred_from_gate,

@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState, AacaGateId
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     DependencyGraph,
@@ -64,55 +65,12 @@ _ALLOWED_PROVENANCES: frozenset[str] = frozenset(
 )
 
 
-class AacaGateId(str, Enum):
-    """Identificadores canônicos dos nove gates de admissão algorítmica AACA (`A-G0..A-G8`)."""
-
-    A_G0 = "A-G0"
-    A_G1 = "A-G1"
-    A_G2 = "A-G2"
-    A_G3 = "A-G3"
-    A_G4 = "A-G4"
-    A_G5 = "A-G5"
-    A_G6 = "A-G6"
-    A_G7 = "A-G7"
-    A_G8 = "A-G8"
-
-
 class AacaGateVerdict(str, Enum):
     """Veredito discreto e fail-closed de avaliação de um único gate AACA."""
 
     PASS = "PASS"
     FAIL = "FAIL"
     NOT_EVALUATED = "NOT_EVALUATED"
-
-
-class AacaEpistemicState(str, Enum):
-    """Estado epistêmico derivado exclusivamente de artefatos verificados (Seam S4 / AACA-I9)."""
-
-    HYPOTHESIS = "HYPOTHESIS"
-    EMPIRICALLY_TESTED = "EMPIRICALLY_TESTED"
-    CALIBRATED_UNDER_SHIFT = "CALIBRATED_UNDER_SHIFT"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-    PRODUCTION_CONTAINED = "PRODUCTION_CONTAINED"
-
-
-_EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
-    AacaEpistemicState.HYPOTHESIS: 0,
-    AacaEpistemicState.EMPIRICALLY_TESTED: 1,
-    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: 2,
-    AacaEpistemicState.FORMALLY_VERIFIED: 3,
-    AacaEpistemicState.PRODUCTION_CONTAINED: 4,
-}
-
-# Mapeamento alinhado à disciplina `τ` de `AcalEpistemic.lean`:
-# `CONFIRMADO` só é emitido em `PRODUCTION_CONTAINED` com atestação de hardware.
-_TAU_LABEL_BY_STATE: Mapping[AacaEpistemicState, str] = {
-    AacaEpistemicState.HYPOTHESIS: "HIPÓTESE",
-    AacaEpistemicState.EMPIRICALLY_TESTED: "DERIVADO",
-    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: "REPORTADO",
-    AacaEpistemicState.FORMALLY_VERIFIED: "DERIVADO",
-    AacaEpistemicState.PRODUCTION_CONTAINED: "CONFIRMADO",
-}
 
 
 class AacaGateError(ValueError):
@@ -270,7 +228,7 @@ def _extract_self_declared_epistemic_state(raw_payload: Mapping[str, Any]) -> st
 
 def _parse_epistemic_state_rank(raw_state: str) -> int | None:
     try:
-        return _EPISTEMIC_STATE_RANK[AacaEpistemicState(raw_state)]
+        return AacaEpistemicState(raw_state).rank
     except ValueError:
         return None
 
@@ -1087,12 +1045,12 @@ def derive_epistemic_state(
 
     if ignored_self_declared is not None:
         declared_rank = _parse_epistemic_state_rank(ignored_self_declared)
-        derived_rank = _EPISTEMIC_STATE_RANK[derived_state]
+        derived_rank = derived_state.rank
         if declared_rank is None or declared_rank > derived_rank:
             reasons.append(REASON_REJECTED_UNLABELED_CLAIM)
 
     deduped_reasons = _dedupe_reasons(reasons)
-    tau_label = _TAU_LABEL_BY_STATE[derived_state]
+    tau_label = derived_state.tau_label
 
     digest_payload: dict[str, Any] = {
         "algorithm_id": bundle.algorithm_id.strip(),
