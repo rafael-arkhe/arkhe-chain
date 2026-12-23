@@ -30,6 +30,7 @@ import {
   type AuditOrder,
 } from '@/lib/audit-client';
 import { api, signLocally } from '@/lib/client';
+import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   canAccessRoute,
   type AuditEvent,
@@ -146,7 +147,12 @@ function AuditTrail() {
   const searchParams = useSearchParams();
   const announce = useAnnounce();
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
-  const copyLinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { status: linkCopyStatus, copy: copyQueryLink } = useClipboardCopy({
+    resetDelayMs: 2000,
+    copiedAnnouncement: 'Link da consulta copiado para a área de transferência.',
+    errorAnnouncement: 'Não foi possível copiar o link da consulta.',
+    onAnnounce: announce,
+  });
 
   const [initialQuery] = useState(() => parseAuditQueryParams(searchParams));
   const [searchInput, setSearchInput] = useState(initialQuery.q);
@@ -157,7 +163,6 @@ function AuditTrail() {
   const [toDate, setToDate] = useState(initialQuery.to);
   const [order, setOrder] = useState<AuditOrder>(initialQuery.order);
   const [page, setPage] = useState(initialQuery.page);
-  const [linkCopied, setLinkCopied] = useState(false);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [exportFormat, setExportFormat] = useState<AuditExportFormat>('bundle-json');
@@ -188,12 +193,6 @@ function AuditTrail() {
     }, 200);
     return () => clearTimeout(timer);
   }, [searchInput, debouncedSearch]);
-
-  useEffect(() => {
-    return () => {
-      if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
-    };
-  }, []);
 
   const urlQueryString = useMemo(
     () =>
@@ -344,18 +343,7 @@ function AuditTrail() {
       typeof window !== 'undefined' && window.location?.origin
         ? `${window.location.origin}${path}`
         : path;
-    try {
-      await navigator.clipboard.writeText(fullUrl);
-      setLinkCopied(true);
-      announce('Link da consulta copiado para a área de transferência.');
-      if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
-      copyLinkTimerRef.current = setTimeout(() => {
-        setLinkCopied(false);
-        copyLinkTimerRef.current = null;
-      }, 2000);
-    } catch {
-      announce('Não foi possível copiar o link da consulta.');
-    }
+    await copyQueryLink(fullUrl);
   }
 
   const filterSummaryText = useMemo(() => {
@@ -689,8 +677,16 @@ function AuditTrail() {
               className="button secondary"
               onClick={() => void handleCopyQueryLink()}
             >
-              {linkCopied ? <Check size={15} aria-hidden="true" /> : <Link2 size={15} aria-hidden="true" />}
-              {linkCopied ? 'Link copiado' : 'Copiar link da consulta'}
+              {linkCopyStatus === 'copied' ? (
+                <Check size={15} aria-hidden="true" />
+              ) : (
+                <Link2 size={15} aria-hidden="true" />
+              )}
+              {linkCopyStatus === 'copied'
+                ? 'Link copiado'
+                : linkCopyStatus === 'error'
+                  ? 'Falha ao copiar link'
+                  : 'Copiar link da consulta'}
             </button>
 
             {hasFilters ? (

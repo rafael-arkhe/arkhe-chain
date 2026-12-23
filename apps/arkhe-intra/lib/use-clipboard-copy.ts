@@ -1,6 +1,7 @@
 'use client';
 
-import type { ClipboardLike } from './client';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { copyTextToClipboard, type ClipboardLike } from './client';
 
 export type ClipboardCopyStatus = 'idle' | 'copied' | 'error';
 
@@ -62,13 +63,108 @@ export interface UseClipboardCopyResult {
 }
 
 /**
- * Contrato do controlador puro de cópia para a área de transferência.
+ * Controlador puro de cópia para a área de transferência sobre `copyTextToClipboard`.
  * Gerencia status (`idle | copied | error`), cleanup de timeout e guarda pós-desmontagem.
  */
 export function createClipboardCopyController(
-  _options: ClipboardCopyControllerOptions = {},
+  controllerOptions: ClipboardCopyControllerOptions = {},
 ): ClipboardCopyController {
-  throw new Error('createClipboardCopyController ainda não implementado.');
+  let state: ClipboardCopyState = { status: 'idle', announcement: '' };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  let activeOperationId = 0;
+
+  function clearPendingTimer() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function updateState(next: ClipboardCopyState) {
+    if (disposed) return;
+    if (state.status === next.status && state.announcement === next.announcement) {
+      return;
+    }
+    state = next;
+    controllerOptions.onStateChange?.(next);
+  }
+
+  function scheduleReset(delayMs: number, operationId: number) {
+    clearPendingTimer();
+    if (!Number.isFinite(delayMs) || delayMs <= 0) {
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      if (disposed || activeOperationId !== operationId) {
+        return;
+      }
+      updateState({ status: 'idle', announcement: state.announcement });
+    }, delayMs);
+  }
+
+  async function copy(text: string): Promise<boolean> {
+    if (disposed) {
+      return false;
+    }
+
+    const operationId = ++activeOperationId;
+    clearPendingTimer();
+
+    const opts = controllerOptions.getOptions?.() ?? {};
+    const resetDelayMs = opts.resetDelayMs ?? DEFAULT_CLIPBOARD_RESET_DELAY_MS;
+    const copiedAnnouncement = opts.copiedAnnouncement ?? DEFAULT_COPIED_ANNOUNCEMENT;
+    const errorAnnouncement = opts.errorAnnouncement ?? DEFAULT_ERROR_ANNOUNCEMENT;
+
+    try {
+      if ('clipboard' in opts) {
+        await copyTextToClipboard(text, opts.clipboard);
+      } else {
+        await copyTextToClipboard(text);
+      }
+      if (disposed || activeOperationId !== operationId) {
+        return false;
+      }
+      updateState({ status: 'copied', announcement: copiedAnnouncement });
+      opts.onAnnounce?.(copiedAnnouncement);
+      opts.onSuccess?.();
+      scheduleReset(resetDelayMs, operationId);
+      return true;
+    } catch (error) {
+      if (disposed || activeOperationId !== operationId) {
+        return false;
+      }
+      updateState({ status: 'error', announcement: errorAnnouncement });
+      opts.onAnnounce?.(errorAnnouncement);
+      opts.onError?.(error);
+      scheduleReset(resetDelayMs, operationId);
+      return false;
+    }
+  }
+
+  function reset(resetOptions?: ClipboardCopyResetOptions) {
+    if (disposed) return;
+    activeOperationId += 1;
+    clearPendingTimer();
+    const nextAnnouncement = resetOptions?.clearAnnouncement ? '' : state.announcement;
+    updateState({ status: 'idle', announcement: nextAnnouncement });
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    activeOperationId += 1;
+    clearPendingTimer();
+  }
+
+  return {
+    getState: () => state,
+    copy,
+    reset,
+    dispose,
+    liveRegionProps: CLIPBOARD_COPY_LIVE_REGION_PROPS,
+  };
 }
 
 /**
@@ -76,7 +172,45 @@ export function createClipboardCopyController(
  * cleanup automático de timeout na desmontagem e propriedades `aria-live="polite"`.
  */
 export function useClipboardCopy(
-  _options: UseClipboardCopyOptions = {},
+  options: UseClipboardCopyOptions = {},
 ): UseClipboardCopyResult {
-  throw new Error('useClipboardCopy ainda não implementado.');
+  const optionsRef = useRef<UseClipboardCopyOptions>(options);
+  optionsRef.current = options;
+
+  const [state, setState] = useState<ClipboardCopyState>({
+    status: 'idle',
+    announcement: '',
+  });
+
+  const controllerRef = useRef<ClipboardCopyController | null>(null);
+
+  useEffect(() => {
+    const controller = createClipboardCopyController({
+      getOptions: () => optionsRef.current,
+      onStateChange: setState,
+    });
+    controllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+    };
+  }, []);
+
+  const copy = useCallback((text: string) => {
+    return controllerRef.current?.copy(text) ?? Promise.resolve(false);
+  }, []);
+
+  const reset = useCallback((resetOptions?: ClipboardCopyResetOptions) => {
+    controllerRef.current?.reset(resetOptions);
+  }, []);
+
+  return {
+    status: state.status,
+    announcement: state.announcement,
+    copy,
+    reset,
+    liveRegionProps: CLIPBOARD_COPY_LIVE_REGION_PROPS,
+  };
 }
