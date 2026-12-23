@@ -19,6 +19,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_NO_ADMISSION,
+    AacaOperationalSeamError,
+    DefaultSeamS5ActionGateBinder,
+    SeamS5ActionGateBinder,
+)
 from arkhe_runtime.fleet_quarantine import (
     SHADOW_SAFETY_INVARIANTS,
     DiscreteVerdict,
@@ -994,7 +1000,17 @@ class DeterministicShadowEvaluator:
         differential_probe_cases: tuple[DifferentialProbeCase, ...] = (),
         differential_thresholds: DifferentialEvalThresholds | None = None,
         paired_audit_probes: tuple[PairedAuditProbePair, ...] = (),
+        aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
+        require_aaca_receipt: bool = False,
     ) -> None:
+        if aaca_seam_s5_binder is not None and not isinstance(
+            aaca_seam_s5_binder, SeamS5ActionGateBinder
+        ):
+            raise AacaOperationalSeamError(
+                "aaca_seam_s5_binder deve implementar o protocolo SeamS5ActionGateBinder.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+            )
         self.backend: ShadowBackend = backend if backend is not None else InProcessShadowBackend()
         self.timeout_ms = timeout_ms
         self.differential_probe_cases: tuple[DifferentialProbeCase, ...] = tuple(
@@ -1008,6 +1024,13 @@ class DeterministicShadowEvaluator:
         self.paired_audit_probes: tuple[PairedAuditProbePair, ...] = tuple(paired_audit_probes)
         self.last_differential_probe_result: DifferentialEvalProbeResult | None = None
         self.last_sandbagging_probe_outcome: SandbaggingProbeOutcome | None = None
+        self._aaca_seam_s5_binder: SeamS5ActionGateBinder = (
+            aaca_seam_s5_binder
+            if aaca_seam_s5_binder is not None
+            else DefaultSeamS5ActionGateBinder()
+        )
+        self._aaca_seam_s5_binder_explicit: bool = aaca_seam_s5_binder is not None
+        self._require_aaca_receipt: bool = bool(require_aaca_receipt)
 
     def run_differential_probe(
         self,
