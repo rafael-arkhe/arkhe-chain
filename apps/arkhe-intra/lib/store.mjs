@@ -144,6 +144,40 @@ export function appendEvent(actor, action, documentId, details = {}) {
   db().prepare('INSERT INTO events(value,previous,hash) VALUES(?,?,?)').run(value, previous, hash);
 }
 const GENESIS_HASH = '0'.repeat(64);
+const ALLOWED_HASH_CHAIN_TARGETS = Object.freeze({
+  events: 'value',
+  gov_events: 'payload',
+});
+
+/**
+ * Contrato de fábrica para verificadores incrementais de integridade de cadeia
+ * de hashes por watermark em tabelas append-only permitidas (`events`, `gov_events`).
+ *
+ * @param {{ table: 'events' | 'gov_events', payloadColumn: 'value' | 'payload', genesisHash?: string, hashFn?: (input: string) => string }} options
+ * @returns {(connection?: import('node:sqlite').DatabaseSync) => boolean}
+ */
+export function createHashChainIntegrityChecker({
+  table,
+  payloadColumn,
+  genesisHash = GENESIS_HASH,
+  hashFn = digest,
+} = {}) {
+  if (typeof table !== 'string' || !Object.hasOwn(ALLOWED_HASH_CHAIN_TARGETS, table)) {
+    throw new RangeError(`Tabela de cadeia de hashes não permitida: ${String(table)}`);
+  }
+  if (typeof payloadColumn !== 'string' || ALLOWED_HASH_CHAIN_TARGETS[table] !== payloadColumn) {
+    throw new RangeError(`Coluna de payload inválida para ${table}: ${String(payloadColumn)}`);
+  }
+  if (typeof genesisHash !== 'string' || genesisHash.length === 0) {
+    throw new TypeError('genesisHash deve ser uma string não vazia.');
+  }
+  if (typeof hashFn !== 'function') {
+    throw new TypeError('hashFn deve ser uma função.');
+  }
+  return function checkHashChainIntegrity() {
+    throw new Error('createHashChainIntegrityChecker ainda não implementado.');
+  };
+}
 const auditWatermarks = new WeakMap();
 const DOCUMENT_PREVIEW_SELECT = `SELECT
   json_extract(value, '$.id') AS id,
