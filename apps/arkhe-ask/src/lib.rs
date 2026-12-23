@@ -602,13 +602,23 @@ async fn orchestrate_outbox_and_custody(
     Ok(())
 }
 
+fn ask_problem(status: StatusCode, code: &str, detail: &str) -> Response {
+    arkhe_runtime::http_error::ProblemDetails::new(status, code, detail)
+        .with_extension("error", serde_json::Value::String(code.to_string()))
+        .into_response()
+}
+
 async fn ask(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
     Json(req): Json<AskRequest>,
 ) -> Response {
     if let Err(code) = validate_ask_query(&req.query) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": code}))).into_response();
+        return ask_problem(
+            StatusCode::BAD_REQUEST,
+            code,
+            "Consulta inválida ou fora dos limites permitidos.",
+        );
     }
     match state.pipeline.ask(&tenant, &req.query).await {
         Ok(mut response) => {
@@ -616,11 +626,18 @@ async fn ask(
             if let Err((code, detail)) =
                 orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
             {
-                let payload = match detail {
-                    Some(d) => json!({"error": code, "detail": d}),
-                    None => json!({"error": code}),
-                };
-                return (StatusCode::SERVICE_UNAVAILABLE, Json(payload)).into_response();
+                if let Some(internal_detail) = detail {
+                    tracing::error!(
+                        code = %code,
+                        internal_detail = %internal_detail,
+                        "falha interna ao orquestrar outbox ou custódia"
+                    );
+                }
+                return ask_problem(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    code,
+                    "Serviço de prova ou custódia temporariamente indisponível.",
+                );
             }
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -636,20 +653,54 @@ async fn ask(
 impl IntoResponse for AskError {
     fn into_response(self) -> Response {
         use AskError::*;
-        let (status, body) = match self {
-            EmptyQuery => (StatusCode::BAD_REQUEST, json!({"error": "empty_query"})),
-            Unauthorized => (StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})),
-            Store(detail) => (
-                StatusCode::BAD_GATEWAY,
-                json!({"error": "store", "detail": detail}),
+        match self {
+            EmptyQuery => ask_problem(
+                StatusCode::BAD_REQUEST,
+                "empty_query",
+                "A consulta não pode ser vazia.",
             ),
-            Llm(detail) => (
-                StatusCode::BAD_GATEWAY,
-                json!({"error": "llm", "detail": detail}),
+            Unauthorized => ask_problem(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Identidade de tenant ausente ou não autorizada.",
             ),
-            UnsupportedClaim(err) => (StatusCode::UNPROCESSABLE_ENTITY, citation_error_json(&err)),
-        };
-        (status, Json(body)).into_response()
+            Store(detail) => {
+                tracing::error!(error = %detail, "falha no armazenamento de evidências");
+                ask_problem(
+                    StatusCode::BAD_GATEWAY,
+                    "store",
+                    "Armazenamento de evidências temporariamente indisponível.",
+                )
+            }
+            Llm(detail) => {
+                tracing::error!(error = %detail, "falha no provedor LLM upstream");
+                ask_problem(
+                    StatusCode::BAD_GATEWAY,
+                    "llm",
+                    "Provedor de modelo temporariamente indisponível.",
+                )
+            }
+            UnsupportedClaim(err) => {
+                let citation = citation_error_json(&err);
+                let code = citation
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unsupported_claim");
+                let mut problem = arkhe_runtime::http_error::ProblemDetails::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                    "Alegação recusada em modo fail-closed por falta de suporte literal na evidência citada.",
+                );
+                if let Some(obj) = citation.as_object() {
+                    for (k, v) in obj {
+                        if !matches!(k.as_str(), "type" | "title" | "status" | "detail" | "code") {
+                            problem.extensions.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                problem.into_response()
+            }
+        }
     }
 }
 
@@ -707,11 +758,11 @@ async fn ask_stream(
         Ok(Err(_)) | Err(_) => {
             metrics::counter!("arkhe_ask_stream_rejected_total", "reason" => "queue_saturated")
                 .increment(1);
-            return (
+            return ask_problem(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "stream_queue_saturated" })),
-            )
-                .into_response();
+                "stream_queue_saturated",
+                "Fila de streaming temporariamente saturada; tente novamente em instantes.",
+            );
         }
     };
 
@@ -813,12 +864,14 @@ async fn ask_stream(
                 let _ = tx.send(Ok(sse_error_frame("unauthorized", None))).await;
             }
             Err(AskError::Store(detail)) => {
+                tracing::error!(error = %detail, "falha no armazenamento de evidências durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("store", Some(&detail)))).await;
+                let _ = tx.send(Ok(sse_error_frame("store", None))).await;
             }
             Err(AskError::Llm(detail)) => {
+                tracing::error!(error = %detail, "falha no provedor LLM upstream durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("llm", Some(&detail)))).await;
+                let _ = tx.send(Ok(sse_error_frame("llm", None))).await;
             }
         }
     });
@@ -842,14 +895,18 @@ async fn get_receipt(
     Path(receipt_id): Path<String>,
 ) -> Response {
     if let Err(code) = validate_receipt_id(&receipt_id) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": code}))).into_response();
+        return ask_problem(
+            StatusCode::BAD_REQUEST,
+            code,
+            "Identificador de recibo inválido.",
+        );
     }
     let Some(receipt_store) = &state.receipt_store else {
-        return (
+        return ask_problem(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "custody_receipts_not_configured"})),
-        )
-            .into_response();
+            "custody_receipts_not_configured",
+            "Armazenamento de recibos de custódia não configurado.",
+        );
     };
     match receipt_store
         .get_receipt(&tenant, &receipt_id)
@@ -857,18 +914,18 @@ async fn get_receipt(
         .await
     {
         Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
-        Ok(None) => (
+        Ok(None) => ask_problem(
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "receipt_not_found"})),
-        )
-            .into_response(),
+            "receipt_not_found",
+            "Recibo de custódia não encontrado para o tenant autenticado.",
+        ),
         Err(err) => {
             tracing::error!(error = %err, "custody receipt lookup failed");
-            (
+            ask_problem(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "custody_receipt_store_unavailable"})),
+                "custody_receipt_store_unavailable",
+                "Armazenamento de recibos de custódia temporariamente indisponível.",
             )
-                .into_response()
         }
     }
 }
@@ -879,38 +936,42 @@ async fn get_proof(
     Path(receipt_id): Path<String>,
 ) -> Response {
     if let Err(code) = validate_receipt_id(&receipt_id) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": code}))).into_response();
+        return ask_problem(
+            StatusCode::BAD_REQUEST,
+            code,
+            "Identificador de recibo inválido.",
+        );
     }
     let Some(custody) = &state.custody else {
-        return (
+        return ask_problem(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "custody_service_not_configured"})),
-        )
-            .into_response();
+            "custody_service_not_configured",
+            "Serviço de custódia não configurado.",
+        );
     };
     match custody.get_proof(&tenant, &receipt_id).await {
         Ok(Some(bundle)) => {
             if bundle.snapshot_checkpoint.tenant_id != tenant {
-                return (
+                return ask_problem(
                     StatusCode::NOT_FOUND,
-                    Json(json!({"error": "proof_not_found"})),
-                )
-                    .into_response();
+                    "proof_not_found",
+                    "Prova de custódia não encontrada para o tenant autenticado.",
+                );
             }
             (StatusCode::OK, Json(bundle)).into_response()
         }
-        Ok(None) => (
+        Ok(None) => ask_problem(
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "proof_not_found"})),
-        )
-            .into_response(),
+            "proof_not_found",
+            "Prova de custódia não encontrada para o tenant autenticado.",
+        ),
         Err(err) => {
             tracing::error!(error = %err, "arkhe-custody proof lookup failed");
-            (
+            ask_problem(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "custody_service_unavailable"})),
+                "custody_service_unavailable",
+                "Serviço de custódia temporariamente indisponível.",
             )
-                .into_response()
         }
     }
 }

@@ -143,13 +143,16 @@ pub async fn authenticate(
     next: Next,
 ) -> Response {
     let unauthorized = || {
-        use axum::response::IntoResponse;
-        (
+        arkhe_runtime::http_error::ProblemDetails::new(
             axum::http::StatusCode::UNAUTHORIZED,
-            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
-            axum::Json(serde_json::json!({"error": "unauthorized"})),
+            "unauthorized",
+            "Autenticação obrigatória ou token inválido.",
         )
-            .into_response()
+        .with_extension("error", serde_json::Value::String("unauthorized".into()))
+        .into_response_with_headers(&[(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer"),
+        )])
     };
     let Some(raw) = request
         .headers()
