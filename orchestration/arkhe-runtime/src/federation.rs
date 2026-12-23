@@ -37,8 +37,9 @@ use crate::federation_pool::{
 };
 use crate::federation_wal::normalize_peer_ids;
 pub use crate::federation_wal::{
-    derive_quarantine_ledger_path, quarantine_order_from_snapshot, quarantine_order_to_snapshot,
-    WalQuarantineLedgerStore,
+    derive_quarantine_ledger_path, derive_seam_s7_authority_wal_path,
+    quarantine_order_from_snapshot, quarantine_order_to_snapshot, SeamS7AuthorityStore,
+    SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord, WalQuarantineLedgerStore,
 };
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},

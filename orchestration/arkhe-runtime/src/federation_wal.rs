@@ -1,10 +1,11 @@
-//! Persistência WAL durável de quarentena L10 e helpers de snapshot (`arkhe-runtime`).
+//! Persistência WAL durável de quarentena L10, autoridades Seam S7 e helpers de snapshot (`arkhe-runtime`).
 
 use crate::effect_ledger::{
     quarantine_operation_id_hex, validate_effect_transition, EffectLedgerState,
     EffectLedgerTransitionRecord, QuarantineLedgerEntry, QuarantineLedgerError, QuarantineLedgerOp,
     QuarantineLedgerStore, QuarantineOrderSnapshot,
 };
+use crate::federation_config::PublishedSeamS7Authority;
 use arkhe_federation_proto::NetworkQuarantineOrder;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,6 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
+use thiserror::Error;
 use uuid::Uuid;
 
 /// Converte uma [`NetworkQuarantineOrder`] assinada para [`QuarantineOrderSnapshot`] serializável em WAL.
@@ -74,6 +76,66 @@ pub fn derive_quarantine_ledger_path(audit_path: &Path) -> PathBuf {
     let mut os = audit_path.as_os_str().to_os_string();
     os.push(".quarantine.wal.ndjson");
     PathBuf::from(os)
+}
+
+/// Deriva o caminho determinístico do WAL durável de autoridades Seam S7 a partir do
+/// `correlated_audit_path` configurado.
+#[must_use]
+pub fn derive_seam_s7_authority_wal_path(audit_path: &Path) -> PathBuf {
+    let mut os = audit_path.as_os_str().to_os_string();
+    os.push(".seam_s7.wal.ndjson");
+    PathBuf::from(os)
+}
+
+/// Erros fail-closed de persistência e reidratação do WAL de autoridades Seam S7.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SeamS7AuthorityStoreError {
+    #[error("FAIL_CLOSED: falha de persistência do WAL Seam S7: {0}")]
+    Persistence(String),
+    #[error("FAIL_CLOSED: WAL Seam S7 corrompido: {0}")]
+    CorruptedWal(String),
+    #[error("FAIL_CLOSED: campo inválido '{field}' no store Seam S7: {reason}")]
+    InvalidField { field: &'static str, reason: String },
+    #[error("FAIL_CLOSED: lock interno do store Seam S7 envenenado")]
+    LockPoisoned,
+}
+
+/// Registro append-only NDJSON persistido no WAL de autoridades Seam S7 (`.seam_s7.wal.ndjson`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SeamS7AuthorityWalRecord {
+    Published {
+        authority: PublishedSeamS7Authority,
+    },
+    Revoked {
+        token_id: String,
+        revoked_at_unix: i64,
+        tx_hash: String,
+    },
+}
+
+/// Contrato durável para persistência e reidratação de tokens `AuthorityToken` publicados no
+/// `SeamS7AuthorityVerifier.sol`, garantindo revogação em cascata após reinícios do `arkhe-runtime`.
+pub trait SeamS7AuthorityStore: Send + Sync {
+    /// Persiste de forma durável um `AuthorityToken` publicado on-chain no Seam S7.
+    fn record_published(
+        &self,
+        authority: PublishedSeamS7Authority,
+    ) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Persiste de forma durável a revogação bem-sucedida de um `AuthorityToken` no Seam S7.
+    fn record_revoked(
+        &self,
+        token_id: &str,
+        revoked_at_unix: i64,
+        tx_hash: &str,
+    ) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Retorna todos os tokens `AuthorityToken` ativos (publicados e ainda não revogados).
+    fn list_active(&self) -> Result<Vec<PublishedSeamS7Authority>, SeamS7AuthorityStoreError>;
+
+    /// Remove do conjunto ativo os tokens cujo `expires_at <= now_unix`, preservando os não expirados.
+    fn prune_expired(&self, now_unix: u64) -> Result<usize, SeamS7AuthorityStoreError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
