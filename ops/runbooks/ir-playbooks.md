@@ -178,13 +178,13 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 ## PB-IR-05: Quarentena L10 e Safety Sidecar
 
 - **Alertas Cobertos (`ops/prometheus/soc-security-rules.yml`, grupo `arkhe-soc-security`):**
-  - `ArkheSocL10QuarantineActive` (`arkhe_jules_daemon_l10_quarantine_active == 1`, `for: 1m`, `SEV-1` / `critical`)
+  - `ArkheSocL10QuarantineActive` (`arkhe_jules_daemon_l10_quarantine_active == 1`, `for: 1m`, `SEV-1` / `critical`, `mitre_atlas_tactic="impact"`)
   - `ArkheSocSafetySidecarUnhealthy` (`arkhe_safety_sidecar_health_ready == 0`, `for: 1m`, `SEV-1` / `critical`)
   - `ArkheSocSafetySidecarVetoSpike` (`increase(arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}[5m]) >= 5`, `for: 1m`, `SEV-2` / `warning`)
 - **Metas:**
   - `SEV-1` (`ArkheSocL10QuarantineActive`, `ArkheSocSafetySidecarUnhealthy`): `MTTD <= 5m` | `Contenção Automática <= 5m (300s)` | `MTTR Completo <= 30m`
   - `SEV-2` (`ArkheSocSafetySidecarVetoSpike`): `MTTD <= 15m` | `Contenção Automática <= 15m (900s)` | `MTTR Completo <= 2h`
-- **Categoria:** `l10-quarantine` / `safety-sidecar-availability` / `safety-sidecar-veto` (governança fail-closed `arkhe-jules-daemon` + Safety Sidecar em `quadratic-agi`)
+- **Categoria:** `l10-quarantine` (`mitre_atlas_tactic="impact"`) / `safety-sidecar-availability` / `safety-sidecar-veto` (governança fail-closed `arkhe-jules-daemon` + Safety Sidecar em `quadratic-agi`)
 - **1. Triagem:**
   1. Confirme qual métrica disparou (`arkhe_jules_daemon_l10_quarantine_active`, `arkhe_safety_sidecar_health_ready` ou `arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}`) e identifique `instance`, `k8s_ns_name`, `k8s_pod_name` e `decision`.
   2. Verifique se a quarentena L10 foi acionada por violação de política/invariante, veto consecutivo do Safety Sidecar ou degradação de prontidão do sidecar.
@@ -213,7 +213,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
 - **Metas:** `MTTD <= 15m` | `MTTR <= 2h`
 - **Regra Prometheus:** `increase(arkhe_gateway_tenant_tokens_total[5m]) >= 100000`, `for: 1m`
-- **Categoria:** `ai-cost-harvesting` (MITRE ATLAS: `AML.T0029` / Cost Harvesting)
+- **Categoria:** `ai-cost-harvesting` (MITRE ATLAS: `Impact` / `AML.T0029` / Cost Harvesting; `mitre_atlas="AML.T0029"`, `mitre_atlas_tactic="impact"`)
 - **1. Triagem:** Confirmar `tenant_id`, volume de tokens reservados vs liquidados (`H5 <-> FS` `in-flight`/`consumed`) e época dual (`policy_epoch` + `safety_plane_epoch`).
 - **2. Contenção:** Validar escalonamento `L1 -> L2` (corte de `max_tokens` e HTTP 429) e, em abuso persistente, confirmar acionamento do caminho canônico `L4 -> RING 6 (R1–R9)`.
 - **3. Coleta Forense:** Preservar trilha imutável `FS -> H5 + V1` e métricas `/metrics` do gateway.
@@ -226,7 +226,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
 - **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
 - **Regra Prometheus:** `increase(arkhe_gateway_quota_rejections_total[5m]) >= 20`, `for: 1m`
-- **Categoria:** `ai-dos-saturation` (MITRE ATLAS: `AML.T0029` / Denial of AI Service)
+- **Categoria:** `ai-dos-saturation` (MITRE ATLAS: `Impact` / `AML.T0029` / Denial of AI Service; `mitre_atlas="AML.T0029"`, `mitre_atlas_tactic="impact"`)
 - **1. Triagem:** Identificar `tenant_id`, `reason` (`tenant_concurrency_limit_exceeded`, `tenant_async_job_limit_exceeded`, `tenant_token_budget_exceeded`) e `trace_level` (`L2`/`L4`/`L5`).
 - **2. Contenção:** Confirmar semáforos por tenant ativos em SSE, WebSocket e `/v1/serving/jobs`, bloqueando abuso persistente via `L4 -> RING 6 (R1–R9)` e, sob `TW4/TW5 severe`, `FS -> R6 -> H5 + L5 + V1`.
 - **3. Coleta Forense:** Preservar recibos `V1`, eventos `GOV2 -> {TW4, TW5}` e registros de jobs interrompidos.
@@ -239,7 +239,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
 - **Metas:** `MTTD <= 15m` | `MTTR <= 2h`
 - **Regra Prometheus:** `increase(arkhe_rag_chaff_rejections_total[5m]) >= 10`, `for: 1m`
-- **Categoria:** `rag-chaff-poisoning` (MITRE ATLAS: `AML.T0043` / Spamming AI System with Chaff Data & RAG Poisoning)
+- **Categoria:** `rag-chaff-poisoning` (MITRE ATLAS: `Impact` / `AML.T0043` / Spamming AI System with Chaff Data & RAG Poisoning; `mitre_atlas="AML.T0043"`, `mitre_atlas_tactic="impact"`)
 - **1. Triagem:** Inspecionar `tenant_id`, hashes de conteúdo duplicados/quase-duplicados e métricas de entropia/densidade rejeitadas pelo `TenantChaffGuard` em `arkhe-rag`.
 - **2. Contenção:** Confirmar rejeição *fail-closed* dos lotes de spam sem mutação do índice `Bm25Index` e preservar âncora `FS -> H5 + V1`.
 - **3. Coleta Forense:** Preservar digests BLAKE3 dos lotes bloqueados e logs de ingestão do tenant.

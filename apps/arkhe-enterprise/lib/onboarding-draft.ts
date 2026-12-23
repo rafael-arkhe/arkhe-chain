@@ -360,3 +360,621 @@ export function describeEvidenceVerdict(verdict?: string | null): EvidenceVerdic
     role: 'status',
   };
 }
+
+export const MAX_ICP_PEM_BYTES = 65536;
+
+export type PemChainFileDraft = {
+  name: string;
+  sizeBytes: number;
+  pem: string;
+};
+
+export type PemChainDraft = {
+  leaf: PemChainFileDraft | null;
+  intermediates: readonly PemChainFileDraft[];
+};
+
+export type PemChainEntryRole = 'leaf' | 'intermediate';
+
+export type PemChainEntrySummary = {
+  role: PemChainEntryRole;
+  orderIndex: number;
+  name: string;
+  sizeBytes: number;
+  formattedSize: string;
+  blockCount: number;
+  valid: boolean;
+  error?: string;
+};
+
+export type PemChainReadinessStatus = 'empty' | 'invalid' | 'ready';
+
+export type PemChainValidationResult = {
+  ready: boolean;
+  status: PemChainReadinessStatus;
+  statusLabel: string;
+  blockCount: number;
+  leafBlockCount: number;
+  intermediateBlockCount: number;
+  chainOrder: PemChainEntrySummary[];
+  orderSummary: string;
+  errors: string[];
+  certificatePem: string | null;
+  intermediatePems: string[];
+};
+
+const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----/i;
+const PEM_ANY_BEGIN_PATTERN = /-----BEGIN\s+([A-Z0-9 ]+)-----/g;
+const PEM_CERT_BEGIN_PATTERN = /-----BEGIN CERTIFICATE-----/g;
+const PEM_CERT_END_PATTERN = /-----END CERTIFICATE-----/g;
+const PEM_CERT_BLOCK_PATTERN =
+  /-----BEGIN CERTIFICATE-----\r?\n?([\s\S]*?)\r?\n?-----END CERTIFICATE-----/g;
+const BASE64_BODY_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function parseCertificatePemBlocks(rawPem: string): {
+  blocks: string[];
+  error?: string;
+} {
+  const trimmed = typeof rawPem === 'string' ? rawPem.trim() : '';
+  if (!trimmed) {
+    return { blocks: [], error: 'Conteúdo PEM vazio.' };
+  }
+  if (PEM_PRIVATE_KEY_PATTERN.test(trimmed)) {
+    return {
+      blocks: [],
+      error: 'Não envie chaves privadas no campo de certificado ICP-Brasil.',
+    };
+  }
+
+  const allHeaders = Array.from(trimmed.matchAll(PEM_ANY_BEGIN_PATTERN), match =>
+    match[1].trim().toUpperCase(),
+  );
+  if (allHeaders.some(header => header !== 'CERTIFICATE')) {
+    return {
+      blocks: [],
+      error: 'O arquivo contém blocos PEM diferentes de CERTIFICATE.',
+    };
+  }
+
+  const beginCount = (trimmed.match(PEM_CERT_BEGIN_PATTERN) || []).length;
+  const endCount = (trimmed.match(PEM_CERT_END_PATTERN) || []).length;
+  if (beginCount === 0 || beginCount !== endCount) {
+    return {
+      blocks: [],
+      error: 'Blocos PEM CERTIFICATE incompletos ou malformados.',
+    };
+  }
+
+  const blocks: string[] = [];
+  for (const match of trimmed.matchAll(PEM_CERT_BLOCK_PATTERN)) {
+    const body = match[1].replace(/\s+/g, '');
+    if (body.length < 8 || !BASE64_BODY_PATTERN.test(body)) {
+      return {
+        blocks: [],
+        error: 'Bloco PEM CERTIFICATE com conteúdo base64 inválido ou vazio.',
+      };
+    }
+    blocks.push(match[0].trim());
+  }
+
+  if (blocks.length !== beginCount) {
+    return {
+      blocks: [],
+      error: 'Blocos PEM CERTIFICATE incompletos ou malformados.',
+    };
+  }
+
+  return { blocks };
+}
+
+function validatePemEntry(
+  file: PemChainFileDraft,
+  role: PemChainEntryRole,
+  orderIndex: number,
+): { entry: PemChainEntrySummary; normalizedPem: string | null; blocks: string[] } {
+  const summary = formatAttachmentSummary({ name: file.name, size: file.sizeBytes });
+  const sizeError =
+    role === 'leaf'
+      ? 'O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.'
+      : 'Cada certificado intermediário PEM deve ter entre 1 byte e 64 KiB.';
+
+  if (
+    typeof file.sizeBytes !== 'number' ||
+    !Number.isFinite(file.sizeBytes) ||
+    file.sizeBytes <= 0 ||
+    file.sizeBytes > MAX_ICP_PEM_BYTES
+  ) {
+    return {
+      entry: {
+        role,
+        orderIndex,
+        name: summary.name,
+        sizeBytes: summary.sizeBytes,
+        formattedSize: summary.formattedSize,
+        blockCount: 0,
+        valid: false,
+        error: sizeError,
+      },
+      normalizedPem: null,
+      blocks: [],
+    };
+  }
+
+  const parsed = parseCertificatePemBlocks(file.pem);
+  if (parsed.error) {
+    const fallbackError =
+      parsed.error === 'Não envie chaves privadas no campo de certificado ICP-Brasil.'
+        ? parsed.error
+        : role === 'leaf'
+          ? `Certificado ICP-Brasil inválido: ${parsed.error}`
+          : `Certificado intermediário (${summary.name}) inválido: ${parsed.error}`;
+    return {
+      entry: {
+        role,
+        orderIndex,
+        name: summary.name,
+        sizeBytes: summary.sizeBytes,
+        formattedSize: summary.formattedSize,
+        blockCount: 0,
+        valid: false,
+        error: fallbackError,
+      },
+      normalizedPem: null,
+      blocks: [],
+    };
+  }
+
+  if (role === 'leaf' && parsed.blocks.length !== 1) {
+    return {
+      entry: {
+        role,
+        orderIndex,
+        name: summary.name,
+        sizeBytes: summary.sizeBytes,
+        formattedSize: summary.formattedSize,
+        blockCount: parsed.blocks.length,
+        valid: false,
+        error:
+          'O certificado titular (leaf) deve conter exatamente 1 bloco PEM CERTIFICATE; anexe os intermediários no campo de intermediários.',
+      },
+      normalizedPem: null,
+      blocks: parsed.blocks,
+    };
+  }
+
+  return {
+    entry: {
+      role,
+      orderIndex,
+      name: summary.name,
+      sizeBytes: summary.sizeBytes,
+      formattedSize: summary.formattedSize,
+      blockCount: parsed.blocks.length,
+      valid: true,
+    },
+    normalizedPem: file.pem.trim(),
+    blocks: parsed.blocks,
+  };
+}
+
+export function validatePemChainDraft(draft: PemChainDraft): PemChainValidationResult {
+  const errors: string[] = [];
+  const chainOrder: PemChainEntrySummary[] = [];
+  const intermediatePems: string[] = [];
+  let certificatePem: string | null = null;
+  let leafBlockCount = 0;
+  let intermediateBlockCount = 0;
+  let leafCanonicalBlock: string | null = null;
+
+  const intermediates = Array.isArray(draft?.intermediates) ? draft.intermediates : [];
+  const leaf = draft?.leaf ?? null;
+
+  if (!leaf) {
+    errors.push('Selecione o certificado ICP-Brasil titular (leaf) em formato PEM (.pem).');
+  } else {
+    const leafResult = validatePemEntry(leaf, 'leaf', 0);
+    chainOrder.push(leafResult.entry);
+    leafBlockCount = leafResult.entry.blockCount;
+    if (leafResult.entry.valid && leafResult.normalizedPem) {
+      certificatePem = leafResult.normalizedPem;
+      leafCanonicalBlock = leafResult.blocks[0] ?? null;
+    } else if (leafResult.entry.error) {
+      errors.push(leafResult.entry.error);
+    }
+  }
+
+  intermediates.forEach((item, index) => {
+    const orderIndex = index + 1;
+    const result = validatePemEntry(item, 'intermediate', orderIndex);
+    intermediateBlockCount += result.entry.blockCount;
+
+    if (
+      result.entry.valid &&
+      leafCanonicalBlock &&
+      result.blocks.some(block => block === leafCanonicalBlock)
+    ) {
+      const duplicateError = `O certificado intermediário (${result.entry.name}) repete o certificado titular (leaf).`;
+      chainOrder.push({
+        ...result.entry,
+        valid: false,
+        error: duplicateError,
+      });
+      errors.push(duplicateError);
+      return;
+    }
+
+    chainOrder.push(result.entry);
+    if (result.entry.valid && result.normalizedPem) {
+      intermediatePems.push(result.normalizedPem);
+    } else if (result.entry.error) {
+      errors.push(result.entry.error);
+    }
+  });
+
+  const blockCount = leafBlockCount + intermediateBlockCount;
+  const isEmpty = !leaf && intermediates.length === 0;
+  const ready = !isEmpty && errors.length === 0 && certificatePem !== null;
+  const status: PemChainReadinessStatus = isEmpty ? 'empty' : ready ? 'ready' : 'invalid';
+  const statusLabel =
+    status === 'empty'
+      ? 'Aguardando certificado ICP-Brasil (leaf)'
+      : status === 'ready'
+        ? 'Cadeia PEM pronta para assinatura do challenge'
+        : 'Cadeia PEM inválida — corrija antes de assinar o challenge';
+
+  const orderParts: string[] = [];
+  if (leaf) {
+    orderParts.push(`Titular (leaf): ${chainOrder[0]?.name ?? leaf.name}`);
+  } else if (intermediates.length > 0) {
+    orderParts.push('Titular (leaf): ausente');
+  }
+  for (const entry of chainOrder) {
+    if (entry.role === 'intermediate') {
+      orderParts.push(`Intermediário ${entry.orderIndex}: ${entry.name}`);
+    }
+  }
+  const orderSummary =
+    orderParts.length > 0 ? orderParts.join(' → ') : 'Nenhum certificado PEM anexado.';
+
+  return {
+    ready,
+    status,
+    statusLabel,
+    blockCount,
+    leafBlockCount,
+    intermediateBlockCount,
+    chainOrder,
+    orderSummary,
+    errors,
+    certificatePem: ready ? certificatePem : null,
+    intermediatePems: ready ? intermediatePems : [],
+  };
+}
+
+export type IntermediateFileLike = {
+  name: string;
+  size: number;
+  lastModified?: number;
+};
+
+export function mergeIntermediateFiles<T extends IntermediateFileLike>(
+  existing: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  return mergeIntermediatePems(existing, incoming);
+}
+
+export const MAX_REPRESENTATION_CERT_PEM_BYTES = 65536;
+export const MAX_REPRESENTATION_KEY_PEM_BYTES = 2048;
+export const MAX_REPRESENTATION_DOCUMENT_BYTES = 20 * 1024 * 1024;
+
+export const REPRESENTATION_KEY_EMPTY_ERROR =
+  'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 2 KiB.';
+export const REPRESENTATION_KEY_MAX_BYTES_ERROR = 'Selecione uma chave PEM de até 2 KiB.';
+export const REPRESENTATION_KEY_TYPE_ERROR =
+  'A chave Ed25519 deve ser um arquivo .pem válido.';
+export const REPRESENTATION_KEY_MARKER_ERROR =
+  'A chave Ed25519 deve estar em formato PEM PKCS#8 válido (-----BEGIN PRIVATE KEY-----).';
+
+const CERT_ALLOWED_EXTENSIONS = ['.pem', '.crt', '.cer'] as const;
+const KEY_ALLOWED_EXTENSIONS = ['.pem'] as const;
+
+const CERT_ALLOWED_MIME_TYPES = new Set([
+  '',
+  'application/x-pem-file',
+  'application/x-x509-ca-cert',
+  'application/x-x509-user-cert',
+  'application/pkix-cert',
+  'text/plain',
+  'application/octet-stream',
+]);
+
+const KEY_ALLOWED_MIME_TYPES = new Set([
+  '',
+  'application/x-pem-file',
+  'application/pkcs8',
+  'text/plain',
+  'application/octet-stream',
+]);
+
+export type PemFileLike = {
+  name?: string;
+  type?: string;
+  size: number;
+  lastModified?: number;
+  text: () => Promise<string>;
+};
+
+export type IntermediatePemFileLike = Pick<PemFileLike, 'name' | 'size' | 'lastModified'>;
+
+export type ReadPemFileFn = (
+  file: PemFileLike | null | undefined,
+  maxBytes?: number,
+) => Promise<string>;
+
+export type RepresentationDocumentFileLike = {
+  size: number;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+};
+
+export type RepresentationPreFlightInput = {
+  certificateFile: PemFileLike | null | undefined;
+  intermediateFiles: readonly PemFileLike[];
+  keyFile: PemFileLike | null | undefined;
+  readPem?: ReadPemFileFn;
+};
+
+export type RepresentationPreFlightResult = {
+  certificatePem: string;
+  intermediatePems: string[];
+  keyPem: string;
+};
+
+export type RepresentationDocumentDigest = {
+  kind: string;
+  sha256: string;
+};
+
+export type RepresentationChallengePayload = {
+  previewHash: string;
+  kind: 'ECnpj' | 'PowerOfAttorney';
+  capacity: 'administrator' | 'director' | 'attorney';
+  documents: RepresentationDocumentDigest[];
+};
+
+export type RepresentationRecordPayload = {
+  challengeId: string;
+  signature: string;
+  certificatePem: string;
+  intermediatePems: string[];
+};
+
+export type RepresentationFlowInput = {
+  supported: boolean;
+  previewHash: string;
+  kind: 'ECnpj' | 'PowerOfAttorney';
+  capacity: 'administrator' | 'director' | 'attorney';
+  accepted: boolean;
+  required: readonly string[];
+  files: Readonly<Record<string, RepresentationDocumentFileLike | undefined>>;
+  certificateFile: PemFileLike | null | undefined;
+  intermediateFiles: readonly PemFileLike[];
+  keyFile: PemFileLike | null | undefined;
+  readPem?: ReadPemFileFn;
+  requestChallenge: (
+    payload: RepresentationChallengePayload,
+  ) => Promise<{ id: string; statement: string }>;
+  signStatement: (keyPem: string, statement: string) => Promise<string>;
+  recordRepresentation: (payload: RepresentationRecordPayload) => Promise<{ id: string }>;
+  digestDocument?: (file: RepresentationDocumentFileLike) => Promise<string>;
+};
+
+function normalizeMediaType(rawType?: string): string {
+  if (typeof rawType !== 'string') return '';
+  return rawType.split(';')[0].trim().toLowerCase();
+}
+
+function hasAllowedExtension(name: string | undefined, allowed: readonly string[]): boolean {
+  if (typeof name !== 'string') return true;
+  const normalized = name.trim().toLowerCase();
+  if (!normalized) return true;
+  return allowed.some(ext => normalized.endsWith(ext));
+}
+
+function hasValidPemBlock(pem: string, beginMarker: string, endMarker: string): boolean {
+  const beginIdx = pem.indexOf(beginMarker);
+  if (beginIdx === -1) return false;
+  const endIdx = pem.indexOf(endMarker, beginIdx + beginMarker.length);
+  if (endIdx === -1) return false;
+  const body = pem.slice(beginIdx + beginMarker.length, endIdx).replace(/\s+/g, '');
+  return body.length > 0;
+}
+
+async function defaultReadValidatedPemFile(
+  file: PemFileLike | null | undefined,
+  maxBytes = MAX_REPRESENTATION_KEY_PEM_BYTES,
+): Promise<string> {
+  if (!file || !Number.isFinite(file.size) || file.size < 0 || file.size > maxBytes) {
+    throw new Error(REPRESENTATION_KEY_MAX_BYTES_ERROR);
+  }
+  if (file.size === 0) {
+    throw new Error(REPRESENTATION_KEY_EMPTY_ERROR);
+  }
+  try {
+    return await file.text();
+  } catch {
+    throw new Error(REPRESENTATION_KEY_MAX_BYTES_ERROR);
+  }
+}
+
+function intermediateFileKey(file: IntermediatePemFileLike): string {
+  const name = typeof file.name === 'string' ? file.name.trim() : '';
+  const size = typeof file.size === 'number' && Number.isFinite(file.size) ? file.size : 0;
+  const modified =
+    typeof file.lastModified === 'number' && Number.isFinite(file.lastModified)
+      ? file.lastModified
+      : '';
+  return `${name}\0${size}\0${modified}`;
+}
+
+export function mergeIntermediatePems<T extends IntermediatePemFileLike>(
+  existing: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const file of existing) {
+    const key = intermediateFileKey(file);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(file);
+  }
+  for (const file of incoming) {
+    const key = intermediateFileKey(file);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(file);
+  }
+  return merged;
+}
+
+export async function validateCertificatePemFile(
+  file: PemFileLike | null | undefined,
+  options: {
+    label?: string;
+    maxBytes?: number;
+    readPem?: ReadPemFileFn;
+  } = {},
+): Promise<string> {
+  const label = options.label ?? 'O certificado ICP-Brasil';
+  const maxBytes = options.maxBytes ?? MAX_REPRESENTATION_CERT_PEM_BYTES;
+  const readPem = options.readPem ?? defaultReadValidatedPemFile;
+
+  if (!file) {
+    throw new Error(`${label} deve estar em formato PEM válido.`);
+  }
+  if (
+    !hasAllowedExtension(file.name, CERT_ALLOWED_EXTENSIONS) ||
+    !CERT_ALLOWED_MIME_TYPES.has(normalizeMediaType(file.type))
+  ) {
+    throw new Error(`${label} deve ser um arquivo PEM (.pem, .crt ou .cer) válido.`);
+  }
+  if (!Number.isFinite(file.size) || file.size <= 0 || file.size > maxBytes) {
+    throw new Error(`${label} PEM deve ter entre 1 byte e 64 KiB.`);
+  }
+  const pem = (await readPem(file, maxBytes)).trim();
+  if (!hasValidPemBlock(pem, '-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----')) {
+    throw new Error(`${label} deve estar em formato PEM válido.`);
+  }
+  return pem;
+}
+
+export async function validatePrivateKeyPemFile(
+  file: PemFileLike | null | undefined,
+  options: {
+    maxBytes?: number;
+    readPem?: ReadPemFileFn;
+  } = {},
+): Promise<string> {
+  const maxBytes = options.maxBytes ?? MAX_REPRESENTATION_KEY_PEM_BYTES;
+  const readPem = options.readPem ?? defaultReadValidatedPemFile;
+
+  if (file) {
+    if (
+      !hasAllowedExtension(file.name, KEY_ALLOWED_EXTENSIONS) ||
+      !KEY_ALLOWED_MIME_TYPES.has(normalizeMediaType(file.type))
+    ) {
+      throw new Error(REPRESENTATION_KEY_TYPE_ERROR);
+    }
+  }
+  const pem = (await readPem(file, maxBytes)).trim();
+  if (!hasValidPemBlock(pem, '-----BEGIN PRIVATE KEY-----', '-----END PRIVATE KEY-----')) {
+    throw new Error(REPRESENTATION_KEY_MARKER_ERROR);
+  }
+  return pem;
+}
+
+export async function validateRepresentationPemInputs(
+  input: RepresentationPreFlightInput,
+): Promise<RepresentationPreFlightResult> {
+  const readPem = input.readPem ?? defaultReadValidatedPemFile;
+  const certificatePem = await validateCertificatePemFile(input.certificateFile, {
+    label: 'O certificado ICP-Brasil',
+    readPem,
+  });
+  const intermediatePems = await Promise.all(
+    input.intermediateFiles.map(file =>
+      validateCertificatePemFile(file, {
+        label: 'Cada certificado intermediário',
+        readPem,
+      }),
+    ),
+  );
+  const keyPem = await validatePrivateKeyPemFile(input.keyFile, { readPem });
+  return { certificatePem, intermediatePems, keyPem };
+}
+
+async function defaultDigestDocument(file: RepresentationDocumentFileLike): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function executeRepresentationFlow(
+  input: RepresentationFlowInput,
+): Promise<{ id: string }> {
+  if (!input.supported) {
+    throw new Error(
+      'Os serviços de verificação ICP-Brasil e carimbo de tempo RFC 3161 não estão configurados no servidor.',
+    );
+  }
+  if (
+    !input.keyFile ||
+    !input.certificateFile ||
+    !input.accepted ||
+    input.required.some(docKind => !input.files[docKind])
+  ) {
+    throw new Error(
+      'Selecione todos os documentos obrigatórios, o certificado ICP-Brasil (.pem), sua chave Ed25519 e confirme a declaração.',
+    );
+  }
+
+  // Pré-validação obrigatória de certificado, intermediários e chave PEM antes de chamar /challenge.
+  const { certificatePem, intermediatePems, keyPem } = await validateRepresentationPemInputs({
+    certificateFile: input.certificateFile,
+    intermediateFiles: input.intermediateFiles,
+    keyFile: input.keyFile,
+    readPem: input.readPem,
+  });
+
+  const digestDocument = input.digestDocument ?? defaultDigestDocument;
+  const documents = await Promise.all(
+    input.required.map(async docKind => {
+      const docFile = input.files[docKind]!;
+      if (
+        !Number.isFinite(docFile.size) ||
+        docFile.size <= 0 ||
+        docFile.size > MAX_REPRESENTATION_DOCUMENT_BYTES
+      ) {
+        throw new Error('Cada documento deve ter entre 1 byte e 20 MiB.');
+      }
+      return {
+        kind: docKind,
+        sha256: await digestDocument(docFile),
+      };
+    }),
+  );
+
+  const challenge = await input.requestChallenge({
+    previewHash: input.previewHash,
+    kind: input.kind,
+    capacity: input.capacity,
+    documents,
+  });
+  const signature = await input.signStatement(keyPem, challenge.statement);
+  return input.recordRepresentation({
+    challengeId: challenge.id,
+    signature,
+    certificatePem,
+    intermediatePems,
+  });
+}

@@ -41,9 +41,11 @@ pub use broker::{
 };
 pub use charge_skeleton::{
     ChargeCandidateAct, ChargeError, ChargeReceiptV1H5, ChargeSink, DeterministicChargeEngine,
-    FinalitySinkState, G0GateDecision, Med2DisputePolicy, PspRail, PspSettlementProof,
-    Ring6Attestation, Ring6PolicyContext, Ring6Verdict, SimulatedPixAutomaticoMed2Sink,
-    SimulatedStripeSink, SingleUseChargeToken, SingleUseReplayGuard, CHARGE_CANDIDATE_ACT_SCHEMA,
+    ExternalReceiptVerificationSpec, ExternalVerificationVerdict, FinalitySinkState,
+    G0GateDecision, Med2DisputePolicy, PspRail, PspSettlementProof, Ring6Attestation,
+    Ring6PolicyContext, Ring6Verdict, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink,
+    SingleUseChargeToken, SingleUseReplayGuard, CHARGE_CANDIDATE_ACT_SCHEMA,
+    CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA, CHARGE_RECEIPT_EXTERNAL_VERIFIER_SPEC_SCHEMA,
     CHARGE_RECEIPT_V1_H5_SCHEMA, CHARGE_SINGLE_USE_SCHEMA, RING6_CANONICAL_ESCALATION_PATH,
     V1_H5_RECONCILIATION_ROUTE, WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
 };
@@ -57,11 +59,13 @@ pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
 };
 pub use saas_governance::{
-    resolve_effective_entitlements, validate_pricing_boot_config, CacPaybackInput,
-    CacPaybackReport, CohortPricingPolicy, ContributionMarginInput, EffectiveEntitlements,
-    ExpiringGrant, LtvCacInput, LtvCacReport, LtvMethod, MetricDefinitionVersion, MrrArrReport,
-    OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain, RetentionCohortInput, RetentionReport,
-    SaasGovernanceError, SaasMetricsRegistry, SAAS_GOVERNANCE_SCHEMA,
+    evaluate_pricing_gate, resolve_effective_entitlements, validate_pricing_boot_config,
+    CacPaybackInput, CacPaybackReport, CohortPricingPolicy, ContributionMarginInput,
+    EffectiveEntitlements, ExpiringGrant, LtvCacInput, LtvCacReport, LtvMethod,
+    MetricDefinitionVersion, MrrArrReport, OwnedExpiringFlag, PricingBootConfig,
+    PricingFlagDomain, PricingGateDecision, PricingGateVerdict, RetentionCohortInput,
+    RetentionReport, SaasGovernanceError, SaasMetricsRegistry, PRICING_GATE_DECISION_SCHEMA,
+    SAAS_GOVERNANCE_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";

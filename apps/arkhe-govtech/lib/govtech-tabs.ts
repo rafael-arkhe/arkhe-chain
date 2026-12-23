@@ -220,6 +220,31 @@ export const GOV_MAX_SOURCE_BYTES = 16777216;
 export const GOV_MAX_PEM_BYTES = 16384;
 export const GOV_MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 
+/**
+ * Contrato de estados, limites e acessibilidade do verificador offline
+ * (`public/govtech/offline.html`).
+ */
+export const OFFLINE_VERIFIER_STATES = [
+  'idle',
+  'verifying',
+  'verified',
+  'invalid_input',
+  'parse_error',
+] as const;
+
+export type OfflineVerifierState = (typeof OFFLINE_VERIFIER_STATES)[number];
+
+export const OFFLINE_VERIFIER_CONTRACT = {
+  states: OFFLINE_VERIFIER_STATES,
+  minFileBytes: 1,
+  maxFileBytes: GOV_MAX_BUNDLE_BYTES,
+  statusRole: 'status',
+  errorRole: 'alert',
+  statusLive: 'polite',
+  errorLive: 'assertive',
+  busyAttribute: 'aria-busy',
+} as const;
+
 export type GovSourceFileInput = {
   size: number;
   arrayBuffer: () => Promise<ArrayBuffer>;
@@ -357,4 +382,53 @@ export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): s
       .join(','),
   );
   return [header, ...rows].join('\n');
+}
+
+export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = 1000;
+
+export type GovBlobDownloadOptions = {
+  env?: typeof globalThis;
+  revokeDelayMs?: number;
+};
+
+export function triggerGovBlobDownload(
+  blob: Blob,
+  filename: string,
+  options: GovBlobDownloadOptions = {},
+): boolean {
+  const env = options.env ?? globalThis;
+  const UrlApi = env.URL;
+  const doc = env.document;
+  if (!UrlApi || !doc) return false;
+
+  const delayMs =
+    typeof options.revokeDelayMs === 'number' &&
+    Number.isFinite(options.revokeDelayMs) &&
+    options.revokeDelayMs >= 0
+      ? options.revokeDelayMs
+      : DEFAULT_GOV_BLOB_REVOKE_DELAY_MS;
+  const schedule =
+    typeof env.setTimeout === 'function'
+      ? (fn: () => void, ms: number) => env.setTimeout(fn, ms)
+      : (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms);
+
+  const objectUrl = UrlApi.createObjectURL(blob);
+  const link = doc.createElement('a');
+  try {
+    link.href = objectUrl;
+    link.download = filename;
+    link.style.display = 'none';
+    doc.body?.appendChild(link);
+    link.click();
+    return true;
+  } finally {
+    if (typeof link.remove === 'function') {
+      link.remove();
+    } else if (typeof doc.body?.removeChild === 'function') {
+      doc.body.removeChild(link);
+    }
+    schedule(() => {
+      UrlApi.revokeObjectURL(objectUrl);
+    }, delayMs);
+  }
 }
