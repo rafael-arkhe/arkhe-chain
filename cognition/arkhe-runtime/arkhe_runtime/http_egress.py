@@ -16,9 +16,11 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Protocol, runtime_checkable
 
 DEFAULT_HTTP_TIMEOUT_SECS: float = 15.0
 DEFAULT_MAX_RESPONSE_BYTES: int = 2_097_152
@@ -43,6 +45,38 @@ _BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] 
 
 class HttpEgressError(ValueError):
     """Erro fail-closed disparado quando uma requisição viola a política de egress HTTP."""
+
+
+class HttpStatusError(HttpEgressError):
+    """Erro fail-closed disparado quando o servidor retorna status HTTP fora da faixa 2xx."""
+
+    def __init__(self, status_code: int, detail: str, *, url: str) -> None:
+        self.status_code = int(status_code)
+        self.detail = detail
+        self.url = url
+        super().__init__(f"FAIL_CLOSED: resposta HTTP {self.status_code} em {url}: {detail}")
+
+
+class HttpTransportUnavailableError(HttpEgressError):
+    """Erro fail-closed disparado por falha de transporte, timeout ou indisponibilidade de rede."""
+
+
+@runtime_checkable
+class HttpJsonTransport(Protocol):
+    """Contrato fail-closed para envio de payloads JSON via POST e leitura de objeto JSON."""
+
+    def post_json_object(
+        self,
+        url: str,
+        payload: bytes | Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout_secs: float = DEFAULT_HTTP_TIMEOUT_SECS,
+        max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        allow_loopback_http: bool = True,
+    ) -> dict[str, Any]:
+        """Executa `POST` com payload JSON e retorna o objeto JSON decodificado."""
+        ...
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -201,3 +235,101 @@ def fetch_bounded_json(
         allow_loopback_http=allow_loopback_http,
     )
     return json.loads(raw.decode("utf-8"))
+
+
+def post_bounded_json_object(
+    url: str,
+    payload: bytes | Mapping[str, Any],
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout_secs: float = DEFAULT_HTTP_TIMEOUT_SECS,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    allow_loopback_http: bool = True,
+) -> dict[str, Any]:
+    """Executa `POST` JSON fail-closed e retorna um objeto JSON (`dict`) limitado em bytes."""
+    validated_url = validate_egress_url(url, allow_loopback_http=allow_loopback_http)
+    if isinstance(payload, bytes):
+        data = payload
+    elif isinstance(payload, Mapping):
+        data = json.dumps(payload, sort_keys=True).encode("utf-8")
+    else:
+        raise HttpEgressError("FAIL_CLOSED: payload JSON deve ser bytes ou Mapping")
+
+    req_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if headers is not None:
+        req_headers.update(headers)
+
+    req = urllib.request.Request(
+        validated_url,
+        data=data,
+        headers=req_headers,
+        method="POST",
+    )
+    try:
+        status, raw = fetch_bounded_bytes(
+            req,
+            timeout_secs=timeout_secs,
+            max_bytes=max_bytes,
+            allow_loopback_http=allow_loopback_http,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.fp is not None:
+            try:
+                detail = read_bounded_bytes(exc, max_bytes=max_bytes).decode(
+                    "utf-8", errors="replace"
+                )
+            except HttpEgressError as egress_exc:
+                raise HttpStatusError(
+                    exc.code,
+                    f"corpo de erro excedeu limite de leitura: {egress_exc}",
+                    url=validated_url,
+                ) from egress_exc
+        else:
+            detail = str(exc)
+        raise HttpStatusError(exc.code, detail, url=validated_url) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise HttpTransportUnavailableError(
+            f"FAIL_CLOSED: falha de transporte HTTP ao conectar em {validated_url}: {reason}"
+        ) from exc
+
+    if status < 200 or status >= 300:
+        detail = raw.decode("utf-8", errors="replace")
+        raise HttpStatusError(status, detail, url=validated_url)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HttpEgressError(
+            f"FAIL_CLOSED: resposta JSON inválida de {validated_url}: {exc}"
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise HttpEgressError(f"FAIL_CLOSED: resposta HTTP de {validated_url} não é objeto JSON.")
+    return parsed
+
+
+class FailClosedHttpJsonTransport:
+    """Implementação padrão do contrato `HttpJsonTransport` usando `post_bounded_json_object`."""
+
+    def post_json_object(
+        self,
+        url: str,
+        payload: bytes | Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout_secs: float = DEFAULT_HTTP_TIMEOUT_SECS,
+        max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        allow_loopback_http: bool = True,
+    ) -> dict[str, Any]:
+        return post_bounded_json_object(
+            url,
+            payload,
+            headers=headers,
+            timeout_secs=timeout_secs,
+            max_bytes=max_bytes,
+            allow_loopback_http=allow_loopback_http,
+        )
