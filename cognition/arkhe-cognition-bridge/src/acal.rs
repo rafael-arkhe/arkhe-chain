@@ -1788,18 +1788,25 @@ mod tests {
         assert_eq!(parsed.vector_count, parsed.vectors.len());
         assert_eq!(
             parsed.vectors.len(),
-            100,
-            "matriz canônica deve cobrir 4 casos de proveniência x 5 rótulos τ x 5 modos de lesão"
+            175,
+            "matriz canônica deve cobrir 7 casos de proveniência x 5 rótulos τ x 5 modos de lesão"
         );
 
         let mut saw_in_memory_confirmado_rejected = false;
+        let mut saw_runtime_http_confirmado_rejected = false;
+        let mut saw_runtime_http_nao_encontrado_rejected = false;
+        let mut saw_runtime_http_reportado_accepted = false;
         let mut saw_empty_digest_rejected = false;
         let mut saw_whitespace_digest_rejected = false;
+        let mut saw_truncated_digest_rejected = false;
+        let mut saw_zero_digest_rejected = false;
+        let mut saw_valid_64hex_digest_accepted = false;
         let mut saw_lesion_rejections = [false; 4];
         let (_pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
         for (idx, vec) in parsed.vectors.iter().enumerate() {
             let provenance = match vec.provenance.as_str() {
                 "in_memory_simulation" => AcalProvenance::InMemorySimulation,
+                "runtime_http_observed" => AcalProvenance::RuntimeHttpObserved,
                 "hardware_attested" => AcalProvenance::HardwareAttested {
                     attestation_digest: vec.attestation_digest.clone().unwrap_or_default(),
                 },
@@ -1851,6 +1858,28 @@ mod tests {
                 assert!(tau_res.is_err());
                 saw_in_memory_confirmado_rejected = true;
             }
+            if matches!(provenance, AcalProvenance::RuntimeHttpObserved) {
+                match vec.tau_status {
+                    AcalTauLabel::Confirmado => {
+                        assert!(!vec.expected_tau_ok);
+                        assert!(!vec.expected_coupling_ok);
+                        assert!(tau_res.is_err());
+                        saw_runtime_http_confirmado_rejected = true;
+                    }
+                    AcalTauLabel::NaoEncontrado => {
+                        assert!(!vec.expected_tau_ok);
+                        assert!(!vec.expected_coupling_ok);
+                        assert!(tau_res.is_err());
+                        saw_runtime_http_nao_encontrado_rejected = true;
+                    }
+                    AcalTauLabel::Reportado => {
+                        assert!(vec.expected_tau_ok);
+                        assert!(tau_res.is_ok());
+                        saw_runtime_http_reportado_accepted = true;
+                    }
+                    _ => {}
+                }
+            }
             if let AcalProvenance::HardwareAttested {
                 ref attestation_digest,
             } = provenance
@@ -1865,6 +1894,20 @@ mod tests {
                     assert!(!vec.expected_coupling_ok);
                     assert!(tau_res.is_err());
                     saw_whitespace_digest_rejected = true;
+                } else if vec.name.starts_with("hardware_attested_truncated_digest__") {
+                    assert!(!vec.expected_tau_ok);
+                    assert!(!vec.expected_coupling_ok);
+                    assert!(tau_res.is_err());
+                    saw_truncated_digest_rejected = true;
+                } else if vec.name.starts_with("hardware_attested_zero_digest__") {
+                    assert!(!vec.expected_tau_ok);
+                    assert!(!vec.expected_coupling_ok);
+                    assert!(tau_res.is_err());
+                    saw_zero_digest_rejected = true;
+                } else if vec.name.starts_with("hardware_attested_valid_digest__") {
+                    assert!(vec.expected_tau_ok);
+                    assert!(tau_res.is_ok());
+                    saw_valid_64hex_digest_accepted = true;
                 }
             }
             if vec.lesion_mode.is_lesioned() {
@@ -1886,8 +1929,14 @@ mod tests {
         }
 
         assert!(saw_in_memory_confirmado_rejected);
+        assert!(saw_runtime_http_confirmado_rejected);
+        assert!(saw_runtime_http_nao_encontrado_rejected);
+        assert!(saw_runtime_http_reportado_accepted);
         assert!(saw_empty_digest_rejected);
         assert!(saw_whitespace_digest_rejected);
+        assert!(saw_truncated_digest_rejected);
+        assert!(saw_zero_digest_rejected);
+        assert!(saw_valid_64hex_digest_accepted);
         assert!(
             saw_lesion_rejections.iter().all(|&seen| seen),
             "todos os 4 modos de lesão ACAL devem ser cobertos e rejeitados"
