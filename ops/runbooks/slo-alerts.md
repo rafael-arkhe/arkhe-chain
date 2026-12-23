@@ -377,6 +377,44 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   2. Em caso de falha de migração de schema, siga o procedimento *zero-downtime* de restauração/reversão do PostgreSQL antes de liberar novo tráfego.
 - **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de banco de dados/`arkhe-provenance-mcp`; abrir incidente P1 se não estabilizar em 10 minutos.
 
+---
+
+## ArkheSafetyGatewayEstopIpcErrors
+
+- **Grupo:** `arkhe_safety_gateway_reliability_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_safety_gateway_relayer_estop_ipc_errors_total[5m]) > 0` sustentado por `1m`, indicando que o relayer embutido no `arkhe-safety-gateway` falhou ao despachar `trigger_e_stop` via IPC para o `arkhe-safety-daemon` (`kind="transport_error"` ou `kind="daemon_rejected"`), degradando automaticamente a sonda de prontidão (`/readyz`) em modo *fail-closed*.
+- **Diagnóstico:**
+  1. Inspecione o rótulo `kind` em `arkhe_safety_gateway_relayer_estop_ipc_errors_total` (`transport_error` para timeout/erro de socket Unix; `daemon_rejected` para rejeição explícita do daemon) e correlacione com `arkhe_safety_gateway_relayer_ticks_total{outcome="e_stop_failed"}`.
+  2. Verifique os logs estruturados do `arkhe-safety-gateway` procurando `"FAIL_CLOSED: falha de IPC ao acionar trigger_e_stop no arkhe-safety-daemon"` para inspecionar `daemon_socket`, `reason` e `ipc_error`, além de confirmar o status do processo `arkhe-safety-daemon`, permissões do socket Unix e credenciais `SO_PEERCRED` (`allowed-admin-uid`).
+  3. Valide `/healthz` e `/readyz` em loopback (`127.0.0.1:9102` / `--admin-listen`) e confirme se o supervisor on-chain (`xclock-heartbeat-supervisor` / `SafetyPlane.sol`) emitiu expiração de TTL ou veto que disparou o E-stop.
+- **Mitigação:**
+  1. Preserve estritamente o comportamento *fail-closed* (nunca force prontidão nem contorne o E-stop). Caso o `arkhe-safety-daemon` esteja indisponível ou travado, isole imediatamente os agentes/workloads governados pelo host e restaure o daemon verificando integridade do socket Unix e permissões de UID.
+  2. Se `kind="daemon_rejected"`, verifique o código de resposta do `arkhe-safety-daemon`, corrija eventual incompatibilidade de protocolo/assinatura ou política de autorização e revalide o acionamento de E-stop.
+  3. Confirme a recuperação validando que `arkhe_safety_gateway_relayer_estop_ipc_errors_total` parou de crescer por pelo menos `5m`, que `arkhe_safety_gateway_relayer_ticks_total{outcome="synced"}` voltou a avançar (quando aplicável) e que `/readyz` retornou ao estado saudável após verificação explícita.
+- **Rollback:**
+  1. Se as falhas de IPC começaram após atualização recente do `arkhe-safety-gateway`, `arkhe-safety-daemon` ou alteração de caminho/permissões do socket Unix, execute rollback coordenado para o último par de digests validado mantendo confinamento *fail-closed* durante a troca.
+- **Escalonamento:** Equipe `oncall-sre` e segurança/contenção (`safety-engineering`) imediatamente; abrir incidente P1 no ato em qualquer falha de entrega de E-stop.
+
+---
+
+## ArkheSafetyGatewayQuarantinePropagationErrors
+
+- **Grupo:** `arkhe_safety_gateway_reliability_rules`
+- **Severidade:** `critical` (`kind="propagation_failed"`) / `warning` (`kind="partial_peer_failure"`) (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_safety_gateway_relayer_quarantine_errors_total[5m]) > 0` sustentado por `1m`, indicando falha ao propagar `NetworkQuarantineOrder` pela malha federada L10 (`kind="propagation_failed"` quando todos os hubs pares falham e a prontidão é degradada em modo *fail-closed*; `kind="partial_peer_failure"` quando parte dos hubs pares falha mas ao menos um confirma com `QuarantineAck` válido).
+- **Diagnóstico:**
+  1. Identifique o rótulo `kind` (`propagation_failed` vs. `partial_peer_failure`) em `arkhe_safety_gateway_relayer_quarantine_errors_total` e consulte os logs estruturados do `arkhe-safety-gateway` procurando `"falha ao propagar NetworkQuarantineOrder para todos os hubs pares"` ou `"propagação parcial de NetworkQuarantineOrder"` para listar `failed_peers`, `acks` e `errors`.
+  2. Verifique conectividade de rede gRPC mTLS entre hubs L10 (`ARKHE_QUARANTINE_MESH_PEERS`), validade/cadeia dos certificados mTLS (`ARKHE_QUARANTINE_MTLS_CA_CERT`, `ARKHE_QUARANTINE_MTLS_CERT`, `ARKHE_QUARANTINE_MTLS_KEY`), chaves públicas Ed25519 configuradas para validação de `QuarantineAck` e timeouts RPC (`ARKHE_QUARANTINE_RPC_TIMEOUT_MS`).
+  3. Inspecione o estado dos hubs pares afetados para distinguir indisponibilidade transitória de um peer isolado de partição de rede ou expiração global de certificados mTLS.
+- **Mitigação:**
+  1. Em severidade `critical` (`kind="propagation_failed"`), mantenha o gateway em modo *fail-closed* (`/readyz` degradado), acione contenção local/manual nos hubs pares inalcançáveis e restabeleça a conectividade mTLS ou renove certificados expirados antes de liberar operação normal.
+  2. Em severidade `warning` (`kind="partial_peer_failure"`), identifique os peers específicos em falha nos logs, valide que os hubs alcançáveis aplicaram a quarentena com `QuarantineAck` verificado e restaure os peers degradados para reestabelecer cobertura total da malha L10.
+  3. Confirme a recuperação observando ausência de novos incrementos em `arkhe_safety_gateway_relayer_quarantine_errors_total` por pelo menos `5m` e validando handshake mTLS saudável com todos os peers configurados.
+- **Rollback:**
+  1. Caso a falha de propagação tenha surgido após rotação de certificados mTLS, atualização de lista `ARKHE_QUARANTINE_MESH_PEERS`, mudança de chaves Ed25519 ou deploy do `arkhe-safety-gateway`, reverta para a configuração/digest anterior validado e confirme a verificação de assinatura de `QuarantineAck` em todos os hubs pares.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de federação/governança L10; imediato (P1) em severidade `critical` (`propagation_failed`), ou no plantão corrente em severidade `warning` (`partial_peer_failure`).
+
 
 
 
