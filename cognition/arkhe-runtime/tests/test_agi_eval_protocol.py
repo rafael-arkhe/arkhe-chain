@@ -2096,11 +2096,12 @@ def test_patchwork_v2_taxonomy_matches_canonical_spec_and_cli_gate(
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"CLI --check falhou: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert proc.returncode == 0, (
+        f"CLI --check falhou: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
     payload = json.loads(proc.stdout)
     assert payload["status"] == "ok"
     assert payload["spec_id"] == CANONICAL_PATCHWORK_V2_SPEC_ID
     assert payload["item_count"] == 36
     assert payload["c2_score"] == 0
     assert payload["global_agi_validated"] is False
-

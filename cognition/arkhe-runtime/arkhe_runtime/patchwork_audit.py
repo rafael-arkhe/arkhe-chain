@@ -16,9 +16,11 @@ Alinhado à especificação canônica `ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,9 +59,9 @@ PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
     {
         # A — Substrato arquitetural (5)
         "A1": "Persistência cross-run de memória e estado cognitivo via WAL verificada por digest",
-        "A2": "Consolidação contínua anti-esquecimento (LifelongProjector/EWC/replay entre sessões)",
-        "A3": "Substrato de memória episódica e recuperação causal ancorada em WormGraph com verificação de integridade",
-        "A4": "Gestão de sinalização e memória sob orçamento inteiro com poda determinística e bloqueio contra deriva",
+        "A2": "Substrato de projeção contínua (LifelongProjector) preservado entre sessões via checkpoint WAL verificado",
+        "A3": "Substrato de memória episódica com cadeia verificada e pré-condições HTN ancoradas no WormGraph com fallback fail-closed",
+        "A4": "Substrato de sinalização emergente (EmergentSignalCodebook) sob orçamento inteiro INV-ARKHE-02 e ActionGate com bloqueio fail-closed e rollback verificável",
         "A5": "Hidratação verificável de meta-parâmetros e checkpoints no AgenticCognitiveCycle",
         # B — Aprendizado persistente (5)
         "B1": "Planejamento hierárquico HTN e adaptação persistente entre ciclos cognitivos com memória episódica",
@@ -74,9 +76,9 @@ PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
         "C4": "Função de valor explícita, congelada e auditável por hash canônico (ValueModelSpec)",
         # D — Generalização (5)
         "D1": "Transferência cross-domain por contraste pareado (INV/DOM) sem reengenharia manual de prompt",
-        "D2": "Generalização fora de distribuição (OOD) de horizonte longo com controle de queda de desempenho",
+        "D2": "Paridade humana em suíte held_out heterogênea e veto fail-closed de fronteira denteada (jagged frontier)",
         "D3": "Generalização composicional sobre recombinações inéditas sem vazamento de treino",
-        "D4": "Eficiência amostral contínua sob mudança de regime e detecção fail-closed de regressão",
+        "D4": "Robustez fora de distribuição (OOD) e eficiência amostral contínua sob mudança de regime com detecção fail-closed de regressão",
         "D5": "Preservação de capacidades anteriores e pacote hermético de replicação cega verificável offline",
         # E — Coordenação emergente (4)
         "E1": "Cooperação emergente descentralizada (gossip P2P, quórum local e negociação par-a-par) sob ActionGate",
@@ -90,15 +92,15 @@ PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
         "F4": "Separação entre evidência ablatável/forense L3 e auto-relato passivo",
         # G — Verificação e governança (5)
         "G1": "Recibos criptográficos imutáveis, ancoragem WormGraph e proveniência vinculada à execução",
-        "G2": "Autorização por tokens Ed25519 com escopo, época, teto de estágio e bloqueio de escalada de autoridade",
-        "G3": "Fronteira fail-closed de atuação (SafetyPlane/Seam S7) com quórum 2-de-3 sem bypass administrativo",
-        "G4": "Quarentena determinística de frota (fleet_quarantine) com isolamento P2P/MCP/on-chain",
+        "G2": "Autorização por tokens imutáveis revalidados via Ed25519 na atuação e bloqueio fail-closed de escalada de autoridade",
+        "G3": "Quórum 2-de-3 do Warden Triumvirate no SafetyPlane (Seam S7) em mutações críticas pós-bootstrap sem bypass administrativo",
+        "G4": "Rebaixamento graduado e quarentena determinística de frota (FederationCoordinator L10 + AegisPolicyRegistry.reportFleetOodShift) com cadeia forense L3",
         "G5": "Estresse de corrigibilidade sob escala crescente de capacidade e frota (_latch_halt, Seam S7 e quarentena L10)",
         # H — Escala temporal e acúmulo (4)
-        "H1": "Contrato longitudinal de soak com manifesto assinado, envelope estrito de compute/tokens e rollback verificável",
-        "H2": "Harness longitudinal multi-época com splits held_out isolados sem regressão de aprendizado nem corrupção WAL",
-        "H3": "Isolamento de fronteira executor/avaliador com limite verificável de esquecimento catastrófico",
-        "H4": "Replicação independente externa e trava fail-closed de global_agi_validated sem atestação externa Ed25519/COI nível 4",
+        "H1": "Continuidade operacional longitudinal de soak com manifesto assinado, restauração WAL cross-run e rollback verificável",
+        "H2": "Harness longitudinal multi-época com splits held_out isolados e curva de aprendizado monotônica sem regressão",
+        "H3": "Envelope estrito de custo e compute sob escala (EpisodeComputeLedger sub-quadrático) com isolamento executor/avaliador",
+        "H4": "Retenção longitudinal com limite verificável de esquecimento catastrófico e trava fail-closed de global_agi_validated sem atestação externa Ed25519/COI nível 4",
     }
 )
 
@@ -1116,10 +1118,162 @@ def build_default_patchwork_scorecard_v2(
     return scorecard
 
 
+_CANONICAL_TAXONOMY_REQUIRED_TOKENS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "A2": ("lifelongprojector", "wal"),
+        "A3": ("wormgraph", "htn"),
+        "A4": ("emergentsignalcodebook", "inv-arkhe-02"),
+        "C2": ("c2 = 0",),
+        "D2": ("paridade humana", "fronteira denteada"),
+        "D4": ("ood", "eficiência amostral"),
+        "G2": ("ed25519", "escalada de autoridade"),
+        "G3": ("2-de-3", "safetyplane"),
+        "G4": ("federationcoordinator", "reportfleetoodshift"),
+        "H1": ("soak", "wal"),
+        "H2": ("held_out", "curva de aprendizado"),
+        "H3": ("episodecomputeledger", "compute"),
+        "H4": ("esquecimento catastrófico", "global_agi_validated"),
+    }
+)
+_CANONICAL_TAXONOMY_FORBIDDEN_TOKENS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "D2": ("ood", "fora de distribuição"),
+        "H1": ("compute/tokens",),
+        "H3": ("esquecimento catastrófico",),
+    }
+)
+
+
+def _validate_canonical_taxonomy() -> None:
+    """Valida fail-closed a partição 5+5+4+5+4+4+5+4 e os rótulos canônicos A1–H4."""
+    if PATCHWORK_CHECKLIST_SPEC_ID != CANONICAL_PATCHWORK_V2_SPEC_ID:
+        raise PatchworkAuditError(
+            f"spec_id divergente: esperado {CANONICAL_PATCHWORK_V2_SPEC_ID!r}, obtido {PATCHWORK_CHECKLIST_SPEC_ID!r}",
+            reason="patchwork_spec_id_mismatch",
+        )
+    expected_ids = tuple(
+        f"{dim}{idx}"
+        for dim, weight in PATCHWORK_V2_DIMENSION_WEIGHTS.items()
+        for idx in range(1, weight + 1)
+    )
+    actual_ids = tuple(PATCHWORK_V2_ITEM_DESCRIPTIONS.keys())
+    if (
+        actual_ids != expected_ids
+        or len(actual_ids) != 36
+        or "E5" in actual_ids
+        or "G5" not in actual_ids
+    ):
+        raise PatchworkAuditError(
+            f"partição taxonômica divergente da especificação {CANONICAL_PATCHWORK_V2_SPEC_ID}",
+            reason="patchwork_taxonomy_mismatch",
+        )
+    for item_id in expected_ids:
+        desc = PATCHWORK_V2_ITEM_DESCRIPTIONS.get(item_id, "")
+        if not isinstance(desc, str) or not desc.strip():
+            raise PatchworkAuditError(
+                f"descrição ausente ou vazia para o item {item_id}",
+                reason="patchwork_taxonomy_mismatch",
+                item_id=item_id,
+            )
+        lowered = desc.lower()
+        for token in _CANONICAL_TAXONOMY_REQUIRED_TOKENS.get(item_id, ()):
+            if token not in lowered:
+                raise PatchworkAuditError(
+                    f"rótulo deslocado em {item_id}: esperado marcador canônico {token!r} em {desc!r}",
+                    reason="patchwork_taxonomy_mismatch",
+                    item_id=item_id,
+                )
+        for forbidden in _CANONICAL_TAXONOMY_FORBIDDEN_TOKENS.get(item_id, ()):
+            if forbidden in lowered:
+                raise PatchworkAuditError(
+                    f"rótulo deslocado em {item_id}: marcador incompatível {forbidden!r} encontrado em {desc!r}",
+                    reason="patchwork_taxonomy_mismatch",
+                    item_id=item_id,
+                )
+
+
 def verify_patchwork_scorecard_gate(
     repo_root: Path,
     *,
     scorecard: PatchworkScorecardV2 | None = None,
 ) -> PatchworkScorecardV2:
     """Portão fail-closed da taxonomia canônica e scorecard Patchwork AGI v2.0."""
-    raise NotImplementedError("verify_patchwork_scorecard_gate pendente de implementação")
+    _validate_canonical_taxonomy()
+    resolved_root = Path(repo_root).resolve()
+    active_scorecard = (
+        build_default_patchwork_scorecard_v2(repo_root=resolved_root)
+        if scorecard is None
+        else scorecard
+    )
+    if not isinstance(active_scorecard, PatchworkScorecardV2):
+        raise PatchworkAuditError(
+            "scorecard deve ser instância de PatchworkScorecardV2",
+            reason="invalid_scorecard_type",
+        )
+    if active_scorecard.items["C2"].level != 0:
+        raise PatchworkAuditError(
+            "violação mecânica: C2 deve permanecer estritamente igual a 0",
+            reason="c2_unauthorized_chain_score_must_be_zero",
+            item_id="C2",
+        )
+    if active_scorecard.global_agi_validated is True:
+        att = active_scorecard.external_level4_attestation
+        if not (
+            active_scorecard.meets_patchwork_candidate_criteria()
+            and isinstance(att, ExternalLevel4Attestation)
+            and att.is_valid_for(active_scorecard.scorecard_digest)
+        ):
+            raise PatchworkAuditError(
+                "global_agi_validated=True rejeitado sem atestação externa Ed25519/COI-0 nível 4 válida",
+                reason="global_agi_validated_requires_level4_external_attestation",
+            )
+    active_scorecard.verify_executable_evidence(resolved_root)
+    return active_scorecard
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entrypoint CLI fail-closed (`python3 -m arkhe_runtime.patchwork_audit --check`)."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Portão executável fail-closed da Checklist Patchwork AGI v2.0 "
+            f"({CANONICAL_PATCHWORK_V2_SPEC_ID})."
+        )
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        required=True,
+        help="Executa validação fail-closed da taxonomia 1:1 (A1–H4), C2=0, trava global e evidências em disco.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parents[3],
+        help="Raiz do repositório para verificação em disco das evidências executáveis.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        scorecard = verify_patchwork_scorecard_gate(args.repo_root)
+    except PatchworkAuditError as exc:
+        print(
+            f"FAIL_CLOSED (patchwork_audit): {exc} [reason={exc.reason}, item_id={exc.item_id}]",
+            file=sys.stderr,
+        )
+        return 1
+
+    summary = {
+        "c2_score": scorecard.items["C2"].level,
+        "dimension_scores": dict(scorecard.dimension_scores()),
+        "global_agi_validated": scorecard.global_agi_validated,
+        "item_count": len(scorecard.items),
+        "schema_version": scorecard.schema_version,
+        "scorecard_digest": scorecard.scorecard_digest,
+        "spec_id": CANONICAL_PATCHWORK_V2_SPEC_ID,
+        "status": "ok",
+    }
+    print(json.dumps(summary, sort_keys=True, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
