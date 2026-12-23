@@ -17,8 +17,51 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+fn cross_encoder_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("arkhe-reranker-http")
+                .enable_all()
+                .build()
+                .map_err(|e| format!("falha ao inicializar runtime HTTP do cross-encoder: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn send_cross_encoder_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    allow_loopback: bool,
+    bearer_token: Option<&str>,
+    request: &CrossEncoderRequest,
+) -> Result<CrossEncoderResponse, String> {
+    let validated = crate::validate_outbound_url(endpoint, allow_loopback)
+        .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+    let mut req = client.post(validated).json(request);
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "cross-encoder HTTP retornou status {}",
+            resp.status()
+        ));
+    }
+    resp.json::<CrossEncoderResponse>()
+        .await
+        .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
+}
 
 /// Transporte HTTP/HTTPS com cliente `reqwest::Client` assíncrono/pooled compartilhado,
 /// endurecido contra SSRF (`SafeEgressResolver` + `Policy::none()`).
@@ -108,58 +151,39 @@ impl ReqwestCrossEncoderTransport {
         &self,
         request: &CrossEncoderRequest,
     ) -> Result<CrossEncoderResponse, String> {
-        let validated = crate::validate_outbound_url(&self.endpoint, self.allow_loopback)
-            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-        let mut req = self.client.post(validated).json(request);
-        if let Some(token) = &self.bearer_token {
-            req = req.bearer_auth(token);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "cross-encoder HTTP retornou status {}",
-                resp.status()
-            ));
-        }
-        resp.json::<CrossEncoderResponse>()
-            .await
-            .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
+        send_cross_encoder_request(
+            &self.client,
+            &self.endpoint,
+            self.allow_loopback,
+            self.bearer_token.as_deref(),
+            request,
+        )
+        .await
     }
 }
 
 impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
+        let client = self.client.clone();
+        let endpoint = self.endpoint.clone();
         let allow_loopback = self.allow_loopback;
-        let validated = crate::validate_outbound_url(&self.endpoint, allow_loopback)
-            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-        let endpoint = validated.to_string();
-        let timeout = self.timeout;
         let bearer_token = self.bearer_token.clone();
         let payload = request.clone();
-        std::thread::spawn(move || {
-            let client = crate::build_blocking_egress_client(timeout, allow_loopback, None)
-                .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
-            let mut req = client.post(&endpoint).json(&payload);
-            if let Some(token) = bearer_token {
-                req = req.bearer_auth(token);
-            }
-            let resp = req
-                .send()
-                .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "cross-encoder HTTP retornou status {}",
-                    resp.status()
-                ));
-            }
-            resp.json::<CrossEncoderResponse>()
-                .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
-        })
-        .join()
-        .map_err(|_| "thread de chamada do cross-encoder HTTP entrou em pânico".to_string())?
+        let rt = cross_encoder_runtime()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let result = send_cross_encoder_request(
+                &client,
+                &endpoint,
+                allow_loopback,
+                bearer_token.as_deref(),
+                &payload,
+            )
+            .await;
+            let _ = tx.send(result);
+        });
+        rx.recv()
+            .map_err(|_| "tarefa HTTP do cross-encoder foi cancelada".to_string())?
     }
 }
 
@@ -444,15 +468,22 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             .and_then(|s| s.checkpoint.as_ref())
     }
 
-    /// Contrato de isolamento de I/O do estágio de reranking em `InvariantRetriever::search`.
+    /// Isola o estágio de reranking via `tokio::task::spawn_blocking` para nunca
+    /// bloquear workers assíncronos do runtime Tokio durante chamadas HTTP ou CPU.
     async fn rerank_isolated(
         &self,
         snapshot: &Arc<TenantSnapshot>,
         query: &str,
         fused: Vec<Hit>,
     ) -> Result<Vec<Hit>, String> {
-        self.reranker
-            .rerank(query, fused, &snapshot.retriever.lexical)
+        let reranker = Arc::clone(&self.reranker);
+        let snapshot = Arc::clone(snapshot);
+        let query_owned = query.to_string();
+        tokio::task::spawn_blocking(move || {
+            reranker.rerank(&query_owned, fused, &snapshot.retriever.lexical)
+        })
+        .await
+        .map_err(|e| format!("tarefa de reranking falhou: {e}"))?
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {

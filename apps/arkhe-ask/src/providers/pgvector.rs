@@ -252,21 +252,16 @@ impl PgVectorStore {
             .await
     }
 
-    /// Aplica os parâmetros locais de transação HNSW (`hnsw.iterative_scan` e `hnsw.ef_search`).
+    /// Aplica os parâmetros locais de transação HNSW (`hnsw.iterative_scan` e `hnsw.ef_search`)
+    /// em uma única consulta parametrizada (`is_local = true`).
     pub async fn apply_search_settings(&self, conn: &mut sqlx::PgConnection) -> Result<(), String> {
         self.search_config.validate()?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SET LOCAL hnsw.iterative_scan = {}",
-            self.search_config.iterative_scan.as_sql_value()
-        )))
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| format!("iterative scan: {e}"))?;
-        sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
+        sqlx::query(APPLY_SEARCH_SETTINGS_SQL)
+            .bind(self.search_config.iterative_scan.as_sql_value())
             .bind(self.search_config.ef_search.to_string())
             .execute(&mut *conn)
             .await
-            .map_err(|e| format!("hnsw.ef_search: {e}"))?;
+            .map_err(|e| format!("pgvector search settings: {e}"))?;
         Ok(())
     }
 
@@ -338,8 +333,7 @@ impl ChunkStore for PgVectorStore {
         self.search_config.validate()?;
         let embedding = self.embedder.embed(query).await?;
         let vector = Vector::from(embedding);
-        let mut tx = self.pool.begin_tenant(tenant_id).await?;
-        self.apply_search_settings(tx.conn()).await?;
+        let mut tx = self.begin_tenant_search(tenant_id).await?;
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "WITH nearest AS MATERIALIZED (
                 SELECT tenant_id, id, text, embedding <=> $2 AS distance
