@@ -4,8 +4,11 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[3]
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
+DATA_PLANE_APPSET = ROOT / "ops/multicloud/gitops/applicationsets/data-plane.yaml"
 POLICY_TEMPLATE = CHART / "templates/cluster-image-policy.yaml"
 STATIC_POLICY = ROOT / "ops/verification/kubernetes/admission-policy/policy.yaml"
 ARCHITECTURE_DOC = ROOT / "ops/multicloud/docs/ARCHITECTURE.md"
@@ -150,6 +153,73 @@ class AdmissionPolicyTests(unittest.TestCase):
                 unsigned_image="",
                 unauthorized_image=img_b,
             )
+
+    def test_applicationset_layers_cloud_base_values_before_staging_overlay(self):
+        def _deep_merge(base: dict, overlay: dict) -> dict:
+            merged = dict(base)
+            for key, value in overlay.items():
+                if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                    merged[key] = _deep_merge(merged[key], value)
+                else:
+                    merged[key] = value
+            return merged
+
+        appset = yaml.safe_load(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
+        helm_cfg = appset["spec"]["template"]["spec"]["source"]["helm"]
+        self.assertIs(
+            helm_cfg.get("ignoreMissingValueFiles"),
+            False,
+            "data-plane.yaml deve definir ignoreMissingValueFiles: false (fail-closed).",
+        )
+
+        value_files = helm_cfg.get("valueFiles", [])
+        self.assertIsInstance(value_files, list)
+        self.assertGreaterEqual(
+            len(value_files),
+            3,
+            f"data-plane.yaml deve empilhar values.yaml, values-<cloud>.yaml e overlay staging; obtido: {value_files!r}",
+        )
+        self.assertEqual(value_files[0], "values.yaml")
+
+        cloud_base_entry = value_files[1]
+        self.assertEqual(
+            cloud_base_entry,
+            'values-{{ index .metadata.labels "arkhe.io/cloud" }}.yaml',
+            "values-<cloud>.yaml deve ser empilhado como base fixa antes do overlay de staging.",
+        )
+
+        staging_overlay_entry = value_files[2]
+        self.assertIn("arkhe.io/environment", staging_overlay_entry)
+        self.assertIn('"staging"', staging_overlay_entry)
+        self.assertIn("-staging.yaml", staging_overlay_entry)
+
+        base_values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+        azure_base = yaml.safe_load((CHART / "values-azure.yaml").read_text(encoding="utf-8"))
+        azure_staging = yaml.safe_load(
+            (CHART / "values-azure-staging.yaml").read_text(encoding="utf-8")
+        )
+        merged_azure = _deep_merge(_deep_merge(base_values, azure_base), azure_staging)
+
+        self.assertEqual(merged_azure["podLabels"]["azure.workload.identity/use"], "true")
+        self.assertEqual(
+            merged_azure["topologySpread"]["zone"]["whenUnsatisfiable"], "DoNotSchedule"
+        )
+        self.assertEqual(merged_azure["ingress"]["className"], "azure-application-gateway")
+        self.assertEqual(merged_azure["admissionPolicy"]["environment"], "staging-azure")
+        self.assertTrue(merged_azure["serviceMesh"]["enabled"])
+        self.assertTrue(merged_azure["ciliumL7"]["enabled"])
+
+        aws_base = yaml.safe_load((CHART / "values-aws.yaml").read_text(encoding="utf-8"))
+        aws_staging = yaml.safe_load(
+            (CHART / "values-aws-staging.yaml").read_text(encoding="utf-8")
+        )
+        merged_aws = _deep_merge(_deep_merge(base_values, aws_base), aws_staging)
+
+        self.assertEqual(merged_aws["topologySpread"]["zone"]["whenUnsatisfiable"], "DoNotSchedule")
+        self.assertEqual(merged_aws["ingress"]["className"], "alb")
+        self.assertEqual(merged_aws["admissionPolicy"]["environment"], "staging-aws")
+        self.assertTrue(merged_aws["serviceMesh"]["enabled"])
+        self.assertTrue(merged_aws["ciliumL7"]["enabled"])
 
 
 class EdgeHardeningAndScopeContractTests(unittest.TestCase):

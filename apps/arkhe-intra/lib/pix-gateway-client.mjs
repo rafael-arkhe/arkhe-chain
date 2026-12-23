@@ -168,6 +168,63 @@ export function blake3Hex(input) {
   return blake3(input).toString('hex');
 }
 
+/**
+ * Cria um hasher BLAKE3 incremental em streaming (RAM O(log N)) compatível
+ * bit-a-bit com `blake3Hex`.
+ */
+export function createBlake3Hasher() {
+  const chunkBuf = Buffer.allocUnsafe(1024);
+  let chunkLen = 0;
+  let chunkCounter = 0;
+  const cvStack = [];
+  let totalBytes = 0;
+
+  return {
+    update(input) {
+      const bytes = Buffer.isBuffer(input)
+        ? input
+        : typeof input === 'string'
+          ? Buffer.from(input, 'utf8')
+          : Buffer.from(input);
+      if (bytes.length === 0) return this;
+      totalBytes += bytes.length;
+      let offset = 0;
+      while (offset < bytes.length) {
+        if (chunkLen === 1024) {
+          let cv = outputChainingValue(chunkOutput(chunkBuf, 0, 1024, chunkCounter));
+          chunkCounter += 1;
+          let totalChunks = chunkCounter;
+          while ((totalChunks & 1) === 0) {
+            const left = cvStack.pop();
+            cv = outputChainingValue(parentOutput(left, cv));
+            totalChunks >>>= 1;
+          }
+          cvStack.push(cv);
+          chunkLen = 0;
+        }
+        const take = Math.min(1024 - chunkLen, bytes.length - offset);
+        bytes.copy(chunkBuf, chunkLen, offset, offset + take);
+        chunkLen += take;
+        offset += take;
+      }
+      return this;
+    },
+    bytesWritten() {
+      return totalBytes;
+    },
+    digest() {
+      let out = chunkOutput(chunkBuf, 0, chunkLen, chunkCounter);
+      for (let i = cvStack.length - 1; i >= 0; i -= 1) {
+        out = parentOutput(cvStack[i], outputChainingValue(out));
+      }
+      return outputRootBytes(out);
+    },
+    digestHex() {
+      return this.digest().toString('hex');
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Gateway Ed25519 Mutual Authentication Protocol Helpers
 // ---------------------------------------------------------------------------

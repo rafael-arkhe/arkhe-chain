@@ -9,16 +9,13 @@
 //! `trigger_e_stop` fail-closed em `arkhe-safety-daemon`.
 
 use crate::daemon_client::SafetyDaemonClient;
+pub use arkhe_federation_proto::MtlsServerResilienceConfig;
 use arkhe_federation_proto::{
     apply_server_resilience, connect_mtls_channel, sign_quarantine_ack, sign_quarantine_order,
     validate_request_peer_identity, verify_coherence_report, verify_quarantine_ack,
     CoherenceReport, FederationQuarantineService, FederationQuarantineServiceClient,
     FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, OodHoldState,
     QuarantineAck, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
-};
-pub use arkhe_federation_proto::{
-    MtlsServerResilienceConfig, DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION,
-    DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL, DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
 };
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
@@ -488,12 +485,12 @@ impl GatewayQuarantineRelayService {
     ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), String> {
         let tls = mtls.server_tls_config();
         let resilience = Self::server_resilience_config();
-        let builder = apply_server_resilience(
-            tonic::transport::Server::builder()
-                .tls_config(tls)
-                .map_err(|e| format!("FAIL_CLOSED: invalid gateway quarantine mTLS config: {e}"))?,
-            resilience,
-        );
+        let builder = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .map_err(|e| format!("FAIL_CLOSED: invalid gateway quarantine mTLS config: {e}"))?;
+        let builder = apply_server_resilience(builder, &resilience).map_err(|e| {
+            format!("FAIL_CLOSED: invalid gateway quarantine resilience config: {e}")
+        })?;
         let listener = tokio::net::TcpListener::bind(listen_addr)
             .await
             .map_err(|e| {
@@ -1680,19 +1677,19 @@ mod tests {
         use tokio_stream::wrappers::TcpListenerStream;
         use tonic::{transport::Server, Request, Response, Status};
 
-        // 1. Contrato de resiliência HTTP/2 do servidor gRPC mTLS do gateway.
+        // 1. Contrato canônico de resiliência HTTP/2 do servidor gRPC mTLS do gateway.
         let server_cfg = GatewayQuarantineRelayService::server_resilience_config();
         assert_eq!(
             server_cfg.concurrency_limit_per_connection,
-            DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION
+            arkhe_federation_proto::DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION
         );
         assert_eq!(
             server_cfg.http2_keepalive_interval,
-            DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL
+            arkhe_federation_proto::DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL
         );
         assert_eq!(
             server_cfg.http2_keepalive_timeout,
-            DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT
+            arkhe_federation_proto::DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT
         );
 
         // 2. Servidor peer mTLS efêmero com injeção controlada de falhas transitórias.
