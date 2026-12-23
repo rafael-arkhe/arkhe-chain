@@ -39,7 +39,10 @@ deploy: verify
 		echo "FAIL_CLOSED (fail-closed): deploy remoto bloqueado por padrão — defina DEPLOY_CONFIRM=1 após validar os portões de verify." >&2; \
 		exit 1; \
 	fi
-	python3 scripts/verify_release_evidence.py --evaluate-release-train --tier "$(RELEASE_TIER)" --tag "$${RELEASE_TAG}"
+	@if ! python3 scripts/verify_release_evidence.py --evaluate-release-train --tier "$(RELEASE_TIER)" --tag "$${RELEASE_TAG}"; then \
+		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — evidências assinadas de release-ledger não verificadas para tier $(RELEASE_TIER)." >&2; \
+		exit 1; \
+	fi
 	@if [ -z "$${RELEASE_TAG:-}" ] || ! git tag -v "$${RELEASE_TAG}" >/dev/null 2>&1; then \
 		echo "FAIL_CLOSED (fail-closed): deploy bloqueado — informe RELEASE_TAG apontando para uma tag Git assinada e verificável." >&2; \
 		exit 1; \
