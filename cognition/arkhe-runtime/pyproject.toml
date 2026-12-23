@@ -16,8 +16,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# `agi-core==0.2.0` é um pacote privado publicado em `rafael-arkhe/quadratic-agi`
+# e NÃO deve ser declarado aqui sem fonte privada (risco de dependency confusion
+# com o pacote homônimo no PyPI público). Instale-o exclusivamente via
+# `cognition/arkhe-runtime/requirements-agi-n1.lock` com `--require-hashes --no-index`.
 agi-n1 = [
-    "agi-core==0.2.0",
     "eth-account>=0.11.0",
 ]
 dev = [

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
 import tempfile
+import tomllib
 import unittest
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parents[1]
@@ -339,8 +341,85 @@ def test_rejects_empty_specs_invalid_ecosystem_and_path_traversal(tmp_path: path
     assert "lockfile ausente" in joined
 
 
+def test_uv_lock_forbids_pypi_agi_core_dependency_confusion() -> None:
+    """Proíbe dependency confusion de `agi-core` (e família `agi-*`) via PyPI público no `uv.lock`."""
+    forbidden_pypi_packages = frozenset({"agi-core", "agi-cluster", "agi-env", "agi-node"})
+
+    uv_lock_path = ctd.ROOT / "uv.lock"
+    assert uv_lock_path.is_file(), f"FAIL_CLOSED: lockfile ausente em {uv_lock_path}"
+    uv_lock = tomllib.loads(uv_lock_path.read_text(encoding="utf-8"))
+
+    pypi_violations: list[str] = []
+    for pkg in uv_lock.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        raw_name = pkg.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        normalized_name = re.sub(r"[-_.]+", "-", raw_name).lower()
+        if normalized_name not in forbidden_pypi_packages:
+            continue
+        source = pkg.get("source")
+        registry = source.get("registry") if isinstance(source, dict) else None
+        if isinstance(registry, str) and "pypi.org" in registry.lower():
+            pypi_violations.append(
+                f"{raw_name}=={pkg.get('version', '<desconhecida>')} (registry={registry})"
+            )
+
+    assert not pypi_violations, (
+        "FAIL_CLOSED: risco de dependency confusion detectado em uv.lock — "
+        f"pacotes proibidos resolvidos do PyPI público: {', '.join(pypi_violations)}"
+    )
+
+    runtime_pyproject_path = ctd.ROOT / "cognition" / "arkhe-runtime" / "pyproject.toml"
+    assert runtime_pyproject_path.is_file(), (
+        f"FAIL_CLOSED: manifesto ausente em {runtime_pyproject_path}"
+    )
+    runtime_pyproject = tomllib.loads(runtime_pyproject_path.read_text(encoding="utf-8"))
+    project_cfg = runtime_pyproject.get("project", {})
+
+    dep_groups: list[tuple[str, list[str]]] = [
+        ("project.dependencies", list(project_cfg.get("dependencies", [])))
+    ]
+    for extra_name, extra_deps in project_cfg.get("optional-dependencies", {}).items():
+        dep_groups.append((f"project.optional-dependencies.{extra_name}", list(extra_deps)))
+
+    unpinned_private_violations: list[str] = []
+    for group_label, reqs in dep_groups:
+        for req in reqs:
+            match = re.match(r"^\s*([A-Za-z0-9_.-]+)", req)
+            if not match:
+                continue
+            normalized_req = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+            if normalized_req in forbidden_pypi_packages:
+                unpinned_private_violations.append(f"{group_label}: {req!r}")
+
+    assert not unpinned_private_violations, (
+        "FAIL_CLOSED: `agi-core` (pacote privado de rafael-arkhe/quadratic-agi) não pode ser "
+        "declarado sem fonte privada em cognition/arkhe-runtime/pyproject.toml "
+        f"(use cognition/arkhe-runtime/requirements-agi-n1.lock com --require-hashes --no-index): "
+        f"{', '.join(unpinned_private_violations)}"
+    )
+
+    agi_n1_deps = project_cfg.get("optional-dependencies", {}).get("agi-n1", [])
+    assert any(dep.startswith("eth-account") for dep in agi_n1_deps), (
+        "FAIL_CLOSED: extra `agi-n1` em cognition/arkhe-runtime/pyproject.toml deve manter `eth-account`"
+    )
+
+    agi_n1_lock_path = ctd.ROOT / "cognition" / "arkhe-runtime" / "requirements-agi-n1.lock"
+    assert agi_n1_lock_path.is_file(), f"FAIL_CLOSED: lockfile ausente em {agi_n1_lock_path}"
+    agi_n1_lock_text = agi_n1_lock_path.read_text(encoding="utf-8")
+    assert "agi-core==0.2.0" in agi_n1_lock_text and "--hash=sha256:" in agi_n1_lock_text, (
+        "FAIL_CLOSED: cognition/arkhe-runtime/requirements-agi-n1.lock deve fixar "
+        "`agi-core==0.2.0` com `--hash=sha256:`"
+    )
+
+
 class CheckTelemetryDepsContractTests(unittest.TestCase):
     """Adaptador unittest para compatibilidade com `python3 -m unittest discover -s scripts/tests`."""
+
+    def test_uv_lock_forbids_pypi_agi_core_dependency_confusion(self) -> None:
+        test_uv_lock_forbids_pypi_agi_core_dependency_confusion()
 
     def test_unittest_locked_dep_spec_suite(self) -> None:
         test_passes_for_canonical_repo_locked_deps()
