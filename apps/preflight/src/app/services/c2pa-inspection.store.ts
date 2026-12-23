@@ -52,6 +52,39 @@ export function resolveProbeFailureState(
   };
 }
 
+export type JsonResponseParseResult<T> = {ok: true; data: T} | {ok: false; error: string};
+
+export async function parseJsonResponse<T>(
+  response: Response,
+  endpoint: string,
+): Promise<JsonResponseParseResult<T>> {
+  const rawContentType = response.headers?.get('content-type')?.trim() ?? '';
+  const contentType = rawContentType.toLowerCase();
+  if (!contentType.includes('application/json') && !contentType.includes('+json')) {
+    const received = rawContentType ? ` (${rawContentType})` : ' (ausente)';
+    return {
+      ok: false,
+      error: `Resposta não-JSON recebida de ${endpoint}: Content-Type inválido${received}.`,
+    };
+  }
+
+  try {
+    const data = (await response.json()) as T;
+    if (data === null || typeof data !== 'object') {
+      return {
+        ok: false,
+        error: `Resposta JSON inválida ou corrompida recebida de ${endpoint}.`,
+      };
+    }
+    return {ok: true, data};
+  } catch {
+    return {
+      ok: false,
+      error: `Resposta JSON inválida ou corrompida recebida de ${endpoint}.`,
+    };
+  }
+}
+
 interface C2paInspectSuccessResponse {
   available: true;
   verifier: string;
