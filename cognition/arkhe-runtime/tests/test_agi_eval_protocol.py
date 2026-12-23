@@ -1187,7 +1187,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         "G": 2,
         "H": 2,
     }
-    assert scorecard.items["D2"].level == 2
+    assert scorecard.items["D2"].level == 3
     scorecard.verify_executable_evidence(repo_root)
 
     # Nenhum item interno padrão pode reivindicar nível 4 (reservado à verificação externa independente).
@@ -1572,7 +1572,7 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
     assert len(PATCHWORK_V2_ITEM_DESCRIPTIONS) == 36
     assert scorecard.global_agi_validated is False
     assert scorecard.items["C2"].level == 0
-    assert scorecard.items["D2"].level == 2
+    assert scorecard.items["D2"].level == 3
 
     dim_scores = dict(scorecard.dimension_scores())
     for dim in ("A", "B", "C", "D", "E", "F", "G", "H"):

@@ -3455,3 +3455,287 @@ def test_blind_replication_cli_export_and_verify_patchwork_level4_fail_closed(tm
     assert ok_out["divergence_report"]["independent_valid"] is True
     assert ok_out["divergence_report"]["seed_divergences"] == []
     assert len(ok_out["divergence_report"]["report_digest"]) == 64
+
+
+def test_patchwork_level3_promotion_requires_verified_execution_receipt_digest(tmp_path) -> None:
+    """Promoção ao Nível >= 3 exige ExecutionEvidenceReceipt SHA-256 verificado e Level3PromotionCriteria."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        ExecutableEvidenceRef,
+        ExecutionEvidenceReceipt,
+        Level3PromotionCriteria,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        PatchworkScorecardV2,
+        build_default_execution_receipts,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    # 1. Scorecard padrão promove D2 para Nível 3 com evidence_digest SHA-256 vinculado a recibo real,
+    # mantendo C2=0 e global_agi_validated=False.
+    default_receipts = build_default_execution_receipts()
+    scorecard = verify_patchwork_scorecard_gate(repo_root, execution_receipts=default_receipts)
+    assert scorecard.items["D2"].level == 3
+    assert scorecard.items["C4"].level == 3
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.global_agi_validated is False
+    for item_id in ("C4", "D2"):
+        for ref in scorecard.items[item_id].evidence:
+            assert len(ref.evidence_digest) == 64
+
+    # 2. Remover evidence_digest ("" silencioso) em item Nível 3 falha fechado no promote_item e no gate.
+    ref_without_digest = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest="",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_promote_empty:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_without_digest,),
+            repo_root=repo_root,
+            execution_receipts=default_receipts,
+        )
+    assert exc_promote_empty.value.reason == "missing_or_unverified_execution_receipt"
+    assert exc_promote_empty.value.item_id == "D1"
+
+    items_empty_digest = dict(scorecard.items)
+    items_empty_digest["D1"] = PatchworkItemAssessment(
+        item_id="D1",
+        level=3,
+        evidence=(ref_without_digest,),
+    )
+    sc_empty_digest = PatchworkScorecardV2(items=items_empty_digest, global_agi_validated=False)
+    with pytest.raises(PatchworkAuditError) as exc_gate_empty:
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            scorecard=sc_empty_digest,
+            execution_receipts=default_receipts,
+        )
+    assert exc_gate_empty.value.reason == "missing_or_unverified_execution_receipt"
+    assert exc_gate_empty.value.item_id == "D1"
+
+    # 3. Digest SHA-256 forjado (sem recibo correspondente) falha fechado.
+    ref_forged_digest = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest="f" * 64,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_forged:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_forged_digest,),
+            repo_root=repo_root,
+            execution_receipts=default_receipts,
+        )
+    assert exc_forged.value.reason == "missing_or_unverified_execution_receipt"
+
+    # 4. Recibo com digest adulterado falha fechado.
+    d1_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_cross_domain_transfer.py::test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    tampered_receipt = replace(d1_receipt, receipt_digest="0" * 64)
+    ref_tampered = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest=tampered_receipt.receipt_digest,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_tampered:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_tampered,),
+            repo_root=repo_root,
+            execution_receipts=(tampered_receipt,),
+        )
+    assert exc_tampered.value.reason == "missing_or_unverified_execution_receipt"
+
+    # 5. Recibo sem escopo multi_seed nem cross_domain viola Level3PromotionCriteria e falha fechado.
+    narrow_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_cross_domain_transfer.py::test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        ),
+        failed_tests=(),
+        multi_seed=False,
+        cross_domain=False,
+    )
+    ref_narrow = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest=narrow_receipt.receipt_digest,
+    )
+    failed_criteria = Level3PromotionCriteria.evaluate(
+        evidence=(ref_narrow,),
+        receipts_by_digest={narrow_receipt.receipt_digest: narrow_receipt},
+        c2_level=0,
+        global_agi_validated=False,
+    )
+    assert Level3PromotionCriteria.MULTI_SEED_OR_CROSS_DOMAIN in failed_criteria
+    with pytest.raises(PatchworkAuditError) as exc_narrow:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_narrow,),
+            repo_root=repo_root,
+            execution_receipts=(narrow_receipt,),
+        )
+    assert exc_narrow.value.reason == "missing_or_unverified_execution_receipt"
+    assert exc_narrow.value.item_id == "D1"
+
+    # 6. Promoção legítima com recibo verificado (cross_domain=True) é aceita preservando C2=0 e global_agi_validated=False.
+    ref_valid = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest=d1_receipt.receipt_digest,
+    )
+    promoted = scorecard.promote_item(
+        "D1",
+        3,
+        evidence=(ref_valid,),
+        repo_root=repo_root,
+        execution_receipts=(*default_receipts, d1_receipt),
+    )
+    assert promoted.items["D1"].level == 3
+    assert promoted.items["C2"].level == 0
+    assert promoted.global_agi_validated is False
+    verify_patchwork_scorecard_gate(
+        repo_root,
+        scorecard=promoted,
+        execution_receipts=(*default_receipts, d1_receipt),
+    )
+
+    # 7. Consumidor CLI export-patchwork acopla execution_receipt_digests e falha se lista de recibos estiver vazia.
+    out_pkg = Path(tmp_path) / "pw_l3_pkg.json"
+    ok_export = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(out_pkg),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_export.returncode == 0, ok_export.stdout + ok_export.stderr
+    ok_summary = json.loads(ok_export.stdout)
+    assert ok_summary["exported"] is True
+    assert ok_summary["global_agi_validated"] is False
+    assert ok_summary["execution_receipt_digests"] == [r.receipt_digest for r in default_receipts]
+
+    empty_receipts_file = Path(tmp_path) / "empty_receipts.json"
+    empty_receipts_file.write_text("[]", encoding="utf-8")
+    fail_export = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(empty_receipts_file),
+            "--output",
+            str(Path(tmp_path) / "pw_fail.json"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert fail_export.returncode != 0
+    fail_payload = json.loads(fail_export.stdout)
+    assert fail_payload["exported"] is False
+    assert fail_payload["reason"] == "missing_or_unverified_execution_receipt"
+
+
+def test_patchwork_scorecard_gate_fails_when_receipt_reports_test_failure(tmp_path) -> None:
+    """Portão Patchwork e CLI export-patchwork falham fechado se qualquer ExecutionEvidenceReceipt reportar failed_tests."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        build_default_execution_receipts,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    failing_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_human_parity_runner.py",
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
+        ),
+        failed_tests=(
+            "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
+        ),
+        cross_domain=True,
+    )
+    assert failing_receipt.verify_digest() is True
+    assert failing_receipt.has_failures() is True
+
+    default_receipts = build_default_execution_receipts()
+    with pytest.raises(PatchworkAuditError) as exc_gate:
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            execution_receipts=(*default_receipts, failing_receipt),
+        )
+    assert exc_gate.value.reason == "execution_receipt_reported_test_failure"
+
+    receipts_file = Path(tmp_path) / "failing_receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in (*default_receipts, failing_receipt)], sort_keys=True),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--output",
+            str(Path(tmp_path) / "pw_failing_receipt.json"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    payload = json.loads(proc.stdout)
+    assert payload["exported"] is False
+    assert payload["global_agi_validated"] is False
+    assert payload["reason"] == "execution_receipt_reported_test_failure"
