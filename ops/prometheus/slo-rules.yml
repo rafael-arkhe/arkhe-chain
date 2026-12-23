@@ -434,6 +434,66 @@ groups:
           description: "O gauge arkhe_kafka_quarantine_rows superou 50 linhas por >5m, indicando acúmulo crítico de mensagens em quarentena no consumidor Kafka de arkhe-ask."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaquarantinebacklog"
 
+      # Backlog do outbox PostgreSQL no arkhe-ask (aviso: > 100 por 10m)
+      - alert: ArkheAskOutboxBacklogHigh
+        expr: max(arkhe_outbox_pending_rows) > 100
+        for: 10m
+        labels:
+          severity: warning
+          slo: outbox-backlog
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog elevado no outbox PostgreSQL do arkhe-ask (> 100 por 10m)"
+          description: "O gauge arkhe_outbox_pending_rows permaneceu acima de 100 linhas pendentes por >10m, indicando atraso no relay do outbox PostgreSQL (ask_verified_outbox) para o Kafka em arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxbackloghigh"
+
+      # Backlog do outbox PostgreSQL no arkhe-ask (crítico: > 1000 por 5m)
+      - alert: ArkheAskOutboxBacklogHigh
+        expr: max(arkhe_outbox_pending_rows) > 1000
+        for: 5m
+        labels:
+          severity: critical
+          slo: outbox-backlog
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Backlog crítico no outbox PostgreSQL do arkhe-ask (> 1000 por 5m)"
+          description: "O gauge arkhe_outbox_pending_rows superou 1000 linhas pendentes por >5m, indicando acúmulo crítico no relay do outbox PostgreSQL (ask_verified_outbox) em arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxbackloghigh"
+
+      # Lag agregado do consumidor Kafka no arkhe-ask (> 500 offsets por 10m)
+      - alert: ArkheAskKafkaConsumerLagHigh
+        expr: max(arkhe_kafka_consumer_offset_lag) > 500
+        for: 10m
+        labels:
+          severity: warning
+          slo: kafka-consumer-lag
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Lag elevado no consumidor Kafka do arkhe-ask (> 500 offsets por 10m)"
+          description: "O gauge arkhe_kafka_consumer_offset_lag permaneceu acima de 500 offsets por >10m, indicando atraso sustentado do consumidor Kafka em relação ao high watermark das partições no arkhe-ask."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaconsumerlaghigh"
+
+      # Pico de publicações na DLQ Kafka do arkhe-ask (>= 5 em 15m por 5m)
+      - alert: ArkheAskKafkaDlqSpike
+        expr: sum by (reason) (increase(arkhe_kafka_dlq_published_total[15m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+          slo: kafka-dlq
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Pico de mensagens publicadas na DLQ Kafka do arkhe-ask (reason={{ $labels.reason }})"
+          description: "O consumidor Kafka do arkhe-ask publicou >=5 mensagens em arkhe_kafka_dlq_published_total nos últimos 15m (sustentado por >5m) para reason={{ $labels.reason }}. Correlacione com arkhe_kafka_poison_pills_total e arkhe_kafka_quarantine_rows."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkadlqspike"
+
   - name: arkhe_serving_gateway_slo_rules
     interval: 30s
     rules:
@@ -569,6 +629,21 @@ groups:
           summary: "Indisponibilidade de escrita de observações no PostgreSQL pelo arkhe-provenance-mcp"
           description: "O arkhe-provenance-mcp registrou >=3 falhas em arkhe_postgres_observations_total{status=\"unavailable\"} nos últimos 5m (sustentado por >2m), comprometendo a persistência durável de observações."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancepostgresobservationsunavailable"
+
+      # Falhas recorrentes na entrega de alertas de cota de tenants
+      - alert: ArkheProvenanceQuotaAlertDeliveryFailed
+        expr: increase(arkhe_billing_quota_alerts_failed_total[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          slo: provenance-mcp-quota-alerts
+          service: arkhe-provenance-mcp
+          service_name: arkhe-provenance-mcp
+          pager: oncall-sre
+        annotations:
+          summary: "Falhas recorrentes na entrega de alertas de cota do arkhe-provenance-mcp"
+          description: "O arkhe-provenance-mcp acumulou >=3 falhas em arkhe_billing_quota_alerts_failed_total nos últimos 15m (sustentado por >5m), impedindo a notificação de tenants sobre limiares de cota de uso."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancequotaalertdeliveryfailed"
 
   - name: arkhe_safety_gateway_reliability_rules
     interval: 30s

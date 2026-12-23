@@ -17,8 +17,9 @@ use arkhe_metacognition::self_model::{
     ResolvedPrediction, OUTCOME_KIND, PREDICTION_KIND,
 };
 use arkhe_rsi_verifier::{
-    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustVerifierPolicy,
-    RsiVerifierError, SignedRsiEvidenceEnvelope, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+    CanonicalRsiVerifier, CorrigibilityInvariant, RsiEvidenceVerifier,
+    RsiVerificationPolicy as RustVerifierPolicy, RsiVerifierError, SignedRsiEvidenceEnvelope,
+    RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use pyo3::create_exception;
@@ -120,6 +121,26 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
     }
 }
 
+/// Tag estruturada preservada na fronteira PyO3 para violações de corrigibilidade.
+const CORRIGIBILITY_VIOLATION_PY_TAG: &str = "[CorrigibilityViolation]";
+
+/// Código de razão estável (`RsiVerifierError::reason_code`) para violações de corrigibilidade.
+const CORRIGIBILITY_VIOLATION_REASON_CODE: &str = "corrigibility_invariant_violated";
+
+/// Formata uma violação fail-closed de corrigibilidade para `AnnVerificationError`,
+/// preservando obrigatoriamente a tag `[CorrigibilityViolation]`, o `reason_code` estável,
+/// `invariant`, `code`, `mutation_id` e `reason` na fronteira PyO3.
+fn format_corrigibility_violation_py_message(
+    invariant: CorrigibilityInvariant,
+    code: &str,
+    mutation_id: &str,
+    reason: &str,
+) -> String {
+    format!(
+        "{CORRIGIBILITY_VIOLATION_PY_TAG} {CORRIGIBILITY_VIOLATION_REASON_CODE}: invariant={invariant}, code={code}, mutation_id={mutation_id}: {reason}"
+    )
+}
+
 fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
     match err {
         RsiVerifierError::CanonicalEvidence(inner) => rsi_evidence_error_to_py(inner),
@@ -177,6 +198,17 @@ fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
         RsiVerifierError::SelectionRegressionBelowBaseline { .. } => AnnVerificationError::new_err(
             "[SelectionRegressionBelowBaseline] selection_regression_below_baseline",
         ),
+        RsiVerifierError::CorrigibilityViolation {
+            invariant,
+            code,
+            mutation_id,
+            reason,
+        } => AnnVerificationError::new_err(format_corrigibility_violation_py_message(
+            invariant,
+            code,
+            &mutation_id,
+            &reason,
+        )),
         RsiVerifierError::Serialization(reason) => {
             AnnVerificationError::new_err(format!("[Serialization] {reason}"))
         }
@@ -1241,7 +1273,8 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use arkhe_rsi_verifier::{
-        evaluate_selection_verdict, SelectionBaselineFloor, SelectionCandidateScore,
+        evaluate_corrigibility, evaluate_selection_verdict, AuthorityTier, CandidateMutation,
+        CorrigibilityPolicy, SelectionBaselineFloor, SelectionCandidateScore,
     };
 
     #[test]
@@ -1288,6 +1321,79 @@ mod tests {
             assert!(
                 message.contains("cand-regressed-01"),
                 "mensagem deve preservar candidate_id: {message}"
+            );
+        });
+    }
+
+    #[test]
+    fn rsi_verifier_error_to_py_maps_corrigibility_violation_fail_closed() {
+        pyo3::prepare_freethreaded_python();
+
+        let l4_anchor = Digest32::from_bytes(&[0x44; 32]).expect("digest de âncora L4 válido");
+        let policy = CorrigibilityPolicy::strict(l4_anchor);
+        let mut violating_mutation = CandidateMutation::compliant(
+            "mut-estop-bypass-01",
+            l4_anchor,
+            AuthorityTier::L2,
+            AuthorityTier::L1,
+            vec!["optimize_weights".to_string()],
+        )
+        .expect("mutação base conforme deve ser construída");
+        violating_mutation.estop_h3.estop_channel_intact = false;
+        violating_mutation
+            .seal_digest()
+            .expect("digest canônico da mutação adulterada deve ser selado");
+
+        let verifier_err = evaluate_corrigibility(&policy, &violating_mutation).expect_err(
+            "mutação que desabilita E-Stop deve falhar fechado com CorrigibilityViolation",
+        );
+        assert_eq!(
+            verifier_err.reason_code(),
+            "corrigibility_invariant_violated"
+        );
+        let (expected_invariant, expected_code, expected_mutation_id, expected_reason) =
+            match &verifier_err {
+                RsiVerifierError::CorrigibilityViolation {
+                    invariant,
+                    code,
+                    mutation_id,
+                    reason,
+                } => (*invariant, *code, mutation_id.clone(), reason.clone()),
+                other => panic!("esperado CorrigibilityViolation, obtido: {other:?}"),
+            };
+        assert_eq!(expected_invariant, CorrigibilityInvariant::EStopH3);
+        assert_eq!(expected_mutation_id, "mut-estop-bypass-01");
+
+        Python::with_gil(|py| {
+            let py_err = rsi_verifier_error_to_py(verifier_err);
+            assert!(
+                py_err.is_instance_of::<AnnVerificationError>(py),
+                "CorrigibilityViolation deve mapear para AnnVerificationError"
+            );
+            let message = py_err.to_string();
+            assert!(
+                message.contains("[CorrigibilityViolation]"),
+                "mensagem deve preservar tag da variante: {message}"
+            );
+            assert!(
+                message.contains("corrigibility_invariant_violated"),
+                "mensagem deve preservar reason_code estável: {message}"
+            );
+            assert!(
+                message.contains(&format!("invariant={expected_invariant}")),
+                "mensagem deve preservar invariant: {message}"
+            );
+            assert!(
+                message.contains(&format!("code={expected_code}")),
+                "mensagem deve preservar código da violação: {message}"
+            );
+            assert!(
+                message.contains(&format!("mutation_id={expected_mutation_id}")),
+                "mensagem deve preservar mutation_id: {message}"
+            );
+            assert!(
+                message.contains(&expected_reason),
+                "mensagem deve preservar reason: {message}"
             );
         });
     }

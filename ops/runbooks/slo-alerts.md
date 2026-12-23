@@ -262,6 +262,51 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
 
 ---
 
+## ArkheAskOutboxBacklogHigh
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`> 100` por `10m`) / `critical` (`> 1000` por `5m`) (`pager: oncall-sre`)
+- **Condição:** `max(arkhe_outbox_pending_rows) > 100` sustentado por `10m` (`warning`) ou `> 1000` sustentado por `5m` (`critical`), indicando acúmulo de linhas não retransmitidas em `ask_verified_outbox` aguardando publicação no Kafka pelo relay do `arkhe-ask`.
+- **Diagnóstico:**
+  1. Compare `arkhe_outbox_pending_rows` com `arkhe_outbox_worker_retries_total` (quebrado por `stage`) e `arkhe_db_pool_connections` para diferenciar saturação do PostgreSQL de indisponibilidade/throttling do broker Kafka.
+  2. Verifique logs estruturados do worker de outbox (`events_outbox`) procurando erros de publicação Kafka, expiração de leases ou contenção de locks em `ask_verified_outbox`, além de conferir `arkhe_ask_saga_compensation_pending`.
+- **Mitigação:**
+  1. Restabeleça conectividade, autenticação ou capacidade do cluster Kafka e alivie contenção do pool PostgreSQL mantendo a semântica *fail-closed* do outbox (sem descartar linhas pendentes nem pular validação Saga).
+  2. Acompanhe a drenagem do backlog observando `arkhe_outbox_pending_rows` retornar abaixo de `100` de forma estável por pelo menos `10m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de mensageria/`arkhe-ask`; imediato em severidade `critical`.
+
+---
+
+## ArkheAskKafkaConsumerLagHigh
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `max(arkhe_kafka_consumer_offset_lag) > 500` sustentado por `10m`, indicando atraso agregado sustentado do consumidor Kafka do `arkhe-ask` entre o *high watermark* das partições e o cursor durável persistido.
+- **Diagnóstico:**
+  1. Quebre o atraso por partição em `arkhe_kafka_consumer_partition_offset_lag` e verifique `arkhe_outbox_lag_sample_retries_total` e `arkhe_kafka_consumer_halted` para identificar partições travadas ou consumidor interrompido (*halted*).
+  2. Correlacione com latência de escrita no PostgreSQL, saturação de CPU/memória do `arkhe-ask`, rebalanceamentos frequentes do grupo de consumidores e eventual aumento em `arkhe_kafka_poison_pills_total` ou `arkhe_kafka_dlq_published_total`.
+- **Mitigação:**
+  1. Caso o consumidor esteja travado por erro permanente ou gargalo de banco, trate a causa raiz (escalando réplicas compatíveis com o número de partições, ajustando limites de pool ou resolvendo contenção no PostgreSQL) preservando a integridade do cursor durável.
+  2. Confirme normalização observando `arkhe_kafka_consumer_offset_lag` cair consistentemente abaixo de `500` offsets por pelo menos `10m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de dados/`arkhe-ask`; promover para incidente prioritário se o lag continuar crescendo monotonicamente ou impactar SLA de indexação/provas.
+
+---
+
+## ArkheAskKafkaDlqSpike
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `sum by (reason) (increase(arkhe_kafka_dlq_published_total[15m])) >= 5` sustentado por `5m`, indicando pico de mensagens encaminhadas à fila de mensagens mortas (*Dead-Letter Queue* / DLQ) pelo consumidor Kafka do `arkhe-ask` para o motivo `reason`.
+- **Diagnóstico:**
+  1. Inspecione o rótulo `reason` no alerta e correlacione `arkhe_kafka_dlq_published_total` com `arkhe_kafka_poison_pills_total` (por `reason`), `arkhe_kafka_quarantine_rows` e `arkhe_kafka_consumer_halted`.
+  2. Verifique logs estruturados do consumidor Kafka e inspecione amostras recentes no tópico DLQ / tabela `ask_kafka_quarantine` para distinguir regressão de schema/contrato em um produtor de dados corrompidos isolados.
+- **Mitigação:**
+  1. Mantenha o isolamento *fail-closed* de *poison pills* (nunca desabilite validação de assinatura/schema para absorver mensagens inválidas) e corrija ou pause o produtor responsável pelos payloads rejeitados.
+  2. Após corrigir o produtor ou contrato, audite as mensagens na DLQ e reprocessar apenas registros válidos de forma idempotente, confirmando ausência de novos incrementos em `arkhe_kafka_dlq_published_total` por pelo menos `15m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de dados/`arkhe-ask`; acionar também o time proprietário do produtor de eventos se houver quebra de schema.
+
+---
+
 ## ArkheServingGatewayAvailabilityFastBurn
 
 - **Grupo:** `arkhe_serving_gateway_slo_rules`
@@ -376,6 +421,24 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   1. Se a indisponibilidade tiver sido causada por migração SQL incompatível, alteração de string de conexão/pool ou deploy recente do `arkhe-provenance-mcp`, execute rollback da aplicação para o último digest validado e reverta parâmetros de pool/configuração de banco para o baseline estável.
   2. Em caso de falha de migração de schema, siga o procedimento *zero-downtime* de restauração/reversão do PostgreSQL antes de liberar novo tráfego.
 - **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de banco de dados/`arkhe-provenance-mcp`; abrir incidente P1 se não estabilizar em 10 minutos.
+
+---
+
+## ArkheProvenanceQuotaAlertDeliveryFailed
+
+- **Grupo:** `arkhe_provenance_mcp_durability_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_billing_quota_alerts_failed_total[15m]) >= 3` sustentado por `5m`, indicando falhas recorrentes na entrega de notificações de alerta de cota de uso para tenants pelo worker de metering do `arkhe-provenance-mcp`.
+- **Diagnóstico:**
+  1. Compare `arkhe_billing_quota_alerts_failed_total` com `arkhe_billing_quota_alerts_triggered_total` e inspecione os logs estruturados do `meter_worker` procurando `"failed to deliver quota alert notification"`, correlacionando `idempotency_key`, `tenant_id`, `channel` e `error`.
+  2. Verifique disponibilidade, credenciais, limites de taxa (*rate limits*) e conectividade de saída (TLS/egress) do canal de notificação configurado (webhook/e-mail) bem como possíveis destinos malformados ou expirados nas regras de alerta do tenant.
+- **Mitigação:**
+  1. Restaure conectividade ou credenciais do provedor de notificação e corrija eventuais configurações inválidas de destino sem desabilitar a avaliação de cotas ou a chave de idempotência das notificações.
+  2. Confirme normalização observando estabilização de `arkhe_billing_quota_alerts_failed_total` sem novos incrementos por pelo menos `15m` e retomada de entregas em `arkhe_billing_quota_alerts_triggered_total`.
+- **Rollback:**
+  1. Caso as falhas tenham iniciado após deploy recente do `arkhe-provenance-mcp`, alteração no contrato do notificador ou rotação defeituosa de segredos de webhook/SMTP, execute rollback para o último digest validado e segredo anterior.
+  2. Valide nos logs do `meter_worker` que os ciclos subsequentes voltam a entregar alertas de cota sem erros de transporte ou autenticação.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de billing/plataforma; abrir incidente prioritário se clientes ficarem sem notificação de cota por mais de 1 hora.
 
 ---
 

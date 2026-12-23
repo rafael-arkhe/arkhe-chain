@@ -9,6 +9,7 @@ import {
   api,
   buildCertificateExportHref,
   buildInviteRegistrationLink,
+  buildLoginRedirectHref,
   buildRecoveryLink,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
@@ -2333,5 +2334,100 @@ test('Certificate: buildCertificateExportHref, download na .print-toolbar, CopyB
     (certSrc.match(/<th scope="col">/g) || []).length,
     2,
     'tabela de conferência deve preservar <th scope="col"> nas duas colunas',
+  );
+});
+
+test('unauthenticated Shell preserves pathname and search in /login?next= redirect', () => {
+  // 1. Contrato executável de buildLoginRedirectHref(pathname, search)
+  assert.equal(
+    buildLoginRedirectHref('/documentos/doc-42', '?tab=revisao&versao=2'),
+    '/login?next=%2Fdocumentos%2Fdoc-42%3Ftab%3Drevisao%26versao%3D2',
+    'buildLoginRedirectHref deve preservar rota interna com query string em ?next=',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/documentos/doc-42', 'tab=revisao'),
+    '/login?next=%2Fdocumentos%2Fdoc-42%3Ftab%3Drevisao',
+    'buildLoginRedirectHref deve normalizar query string sem ? inicial',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/auditoria', ''),
+    '/login?next=%2Fauditoria',
+    'buildLoginRedirectHref deve preservar rota interna sem query string',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/auditoria', '?'),
+    '/login?next=%2Fauditoria',
+    'buildLoginRedirectHref deve ignorar query string vazia (?)',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/', ''),
+    '/login',
+    'buildLoginRedirectHref deve omitir ?next= para a raiz /',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/', '?filtro=ativo'),
+    '/login',
+    'buildLoginRedirectHref deve omitir ?next= para a raiz / mesmo com query',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/login', '?next=%2Fdocumentos'),
+    '/login',
+    'buildLoginRedirectHref deve omitir ?next= para /login',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/login/callback', ''),
+    '/login',
+    'buildLoginRedirectHref deve omitir ?next= para subrotas de /login',
+  );
+  for (const unsafe of [
+    null,
+    undefined,
+    '',
+    '   ',
+    '//evil.com',
+    '//evil.com/phish',
+    '/\\evil.com',
+    'https://evil.com/documentos',
+    'http://evil.com/documentos',
+    'javascript:alert(1)',
+    'documentos/sem-barra',
+  ]) {
+    assert.equal(
+      buildLoginRedirectHref(unsafe, '?a=1'),
+      '/login',
+      `buildLoginRedirectHref deve rejeitar destino inseguro ou vazio (${String(unsafe)})`,
+    );
+  }
+
+  // Round-trip com URLSearchParams (mesmo parsing usado em app/login/login-form.tsx)
+  const deepHref = buildLoginRedirectHref('/credenciais', '?tab=tokens&env=local');
+  const parsedNext = new URLSearchParams(deepHref.split('?')[1]).get('next');
+  assert.equal(
+    parsedNext,
+    '/credenciais?tab=tokens&env=local',
+    'parâmetro ?next= deve decodificar exatamente para pathname + search originais',
+  );
+
+  // 2. Contrato no consumidor components/shell.tsx (falha se voltar a usar href="/login" fixo)
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bbuildLoginRedirectHref\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar buildLoginRedirectHref de @/lib/client',
+  );
+
+  const unauthBranchMatch = shellSrc.match(/if\s*\(!user\.data\)\s*return\s*\(([\s\S]*?)\);/);
+  assert.ok(unauthBranchMatch, 'components/shell.tsx deve conter o bloco de gate if (!user.data)');
+  const unauthBranch = unauthBranchMatch[1];
+
+  assert.equal(
+    /href=["']\/login["']/.test(unauthBranch),
+    false,
+    'gate não autenticado em components/shell.tsx não deve usar href="/login" fixo',
+  );
+  assert.match(
+    unauthBranch,
+    /<Link\b[^>]*href=\{buildLoginRedirectHref\(\s*pathname\s*,\s*typeof window !== ['"]undefined['"] \? window\.location\.search : ['"]['"]\s*,?\s*\)\}/,
+    'gate não autenticado em components/shell.tsx deve montar href via buildLoginRedirectHref(pathname, window.location.search)',
   );
 });
