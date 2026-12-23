@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -28,6 +31,8 @@ from arkhe_runtime.experiment_contract import (
     OperationalLimits,
     PromptConfigIdentity,
 )
+from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.longitudinal_soak import (
     ILongitudinalSoakRunner,
     LongitudinalSoakContract,
@@ -35,8 +40,11 @@ from arkhe_runtime.longitudinal_soak import (
     LongitudinalSoakError,
     LongitudinalSoakReport,
     LongitudinalSoakRunner,
+    RealCognitiveSoakExecutor,
     SoakDomainTask,
     SoakEpochExecution,
+    SoakManifestState,
+    resume_or_append_soak_manifest,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle, CheckpointIntegrityError
 
@@ -212,48 +220,11 @@ def test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_b
     runner = LongitudinalSoakRunner()
     assert isinstance(runner, ILongitudinalSoakRunner)
 
-    # Pesos aprendem um eixo ortogonal por época com mínima deriva nos domínios anteriores.
-    epoch_scores = (6_200, 6_750, 7_200, 7_650)
-    epoch_weights = (
-        [2.00, 0.00, 0.00, 0.00],
-        [1.98, 2.00, 0.00, 0.00],
-        [1.97, 1.98, 2.00, 0.00],
-        [1.96, 1.97, 1.99, 2.00],
-    )
-
-    def _epoch_executor(
-        domain: SoakDomainTask,
-        cycle: AgenticCognitiveCycle,
-        _prev_weights: Mapping[str, Any] | None,
-    ) -> SoakEpochExecution:
-        idx = domain.epoch_index
-        # Confirma hidratação real do workspace WAL nas épocas subsequentes.
-        if idx > 0:
-            prior_entries = [
-                entry
-                for entry in cycle.self_model.workspace
-                if isinstance(entry, dict) and entry.get("kind") == "longitudinal_soak_epoch"
-            ]
-            assert len(prior_entries) == idx
-            assert prior_entries[-1]["epoch_index"] == idx - 1
-
-        return SoakEpochExecution(
-            score_bps=epoch_scores[idx],
-            weights={"w": epoch_weights[idx]},
-            compute_ledger=_make_ledger(
-                manifest=manifest,
-                domain=domain,
-                prompt_tokens=900 + idx * 80,
-                completion_tokens=300 + idx * 40,
-                inference_ms=75.0 + idx * 5.0,
-                estimated_flops=1.2e12 + idx * 1.0e11,
-            ),
-        )
-
+    real_executor = RealCognitiveSoakExecutor(manifest=manifest)
     db_path = tmp_path / "wal" / "soak_nominal.sqlite3"
     report = runner.run(
         contract,
-        epoch_executor=_epoch_executor,
+        epoch_executor=real_executor,
         checkpoint_db_path=db_path,
         evaluator_private_key_hex=eval_priv,
         key_registry=registry,
@@ -275,13 +246,16 @@ def test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_b
     assert report.epochs[0].wal_restored is False
     assert all(ep.wal_restored is True for ep in report.epochs[1:])
 
-    # H2: curva de aprendizado positiva e monotônica.
+    # H2: curva de aprendizado positiva e monotônica derivada do runtime cognitivo real.
     assert report.h2_learning_curve_passed is True
-    assert report.learning_gain_bps == 1_450
+    assert report.learning_gain_bps >= envelope.min_learning_gain_bps
+    scores = [ep.score_bps for ep in report.epochs]
+    assert len(set(scores)) == len(scores)
+    assert scores == sorted(scores)
 
     # H3: custo auditado via EpisodeComputeLedger e estritamente sub-quadrático.
     assert report.h3_cost_envelope_passed is True
-    assert report.total_tokens == (1200 + 1320 + 1440 + 1560)
+    assert 0 < report.total_tokens <= envelope.max_total_tokens
     assert report.cost_scaling_ratio_e6 <= envelope.max_cost_scaling_ratio_e6
 
     # H4: retenção verificada por eval_runner em todos os domínios anteriores.
@@ -563,3 +537,216 @@ def test_soak_fails_closed_on_learning_regression_and_wal_corruption(tmp_path: P
             global_agi_validated=True,
         )
     assert exc_agi.value.reason == "global_agi_claim_forbidden"
+
+
+def test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida RealCognitiveSoakExecutor acoplado ao runtime e retomada cross-invocation do manifesto assinado."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+
+    decide_calls = 0
+    projector_calls = 0
+    planner_calls = 0
+    orig_decide = AgenticCognitiveCycle.decide
+    orig_propose = LifelongProjector.propose_and_apply
+    orig_plan = HierarchicalPlanner.plan
+
+    def _spy_decide(self: AgenticCognitiveCycle, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal decide_calls
+        decide_calls += 1
+        return orig_decide(self, *args, **kwargs)
+
+    def _spy_propose(self: LifelongProjector, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal projector_calls
+        projector_calls += 1
+        return orig_propose(self, *args, **kwargs)
+
+    def _spy_plan(self: HierarchicalPlanner, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal planner_calls
+        planner_calls += 1
+        return orig_plan(self, *args, **kwargs)
+
+    monkeypatch.setattr(AgenticCognitiveCycle, "decide", _spy_decide)
+    monkeypatch.setattr(LifelongProjector, "propose_and_apply", _spy_propose)
+    monkeypatch.setattr(HierarchicalPlanner, "plan", _spy_plan)
+
+    envelope = LongitudinalSoakEnvelope(
+        min_epochs=4,
+        min_learning_gain_bps=900,
+        max_epoch_regression_bps=0,
+        max_forgetting_tolerance=0.15,
+        max_total_tokens=20_000,
+        max_cost_scaling_ratio_e6=500_000,
+    )
+    contract = LongitudinalSoakContract(
+        contract_id="soak-cross-invocation-real",
+        envelope=envelope,
+        manifest=manifest,
+        domains=_make_domains(4),
+    )
+
+    manifest_path = tmp_path / "soak_state.json"
+    db_path = tmp_path / "soak_state.sqlite3"
+
+    # Invocação 1: acumula épocas 0 e 1 com executor cognitivo real padrão.
+    state_1, records_1 = resume_or_append_soak_manifest(
+        manifest_path,
+        contract=contract,
+        epochs_to_run=2,
+        checkpoint_db_path=db_path,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        issued_at=1_760_005_000,
+    )
+    assert isinstance(state_1, SoakManifestState)
+    assert state_1.cumulative_epochs == 2
+    assert state_1.global_agi_validated is False
+    assert len(records_1) == 2
+    assert records_1[0].wal_restored is False
+    assert records_1[1].wal_restored is True
+    assert records_1[1].score_bps > records_1[0].score_bps
+    assert decide_calls > 0
+    assert projector_calls > 0
+    assert planner_calls > 0
+
+    # Invocação 2 (nova instância de runner): retoma do manifesto assinado + SQLite WAL em disco.
+    decide_before_resume = decide_calls
+    state_2, records_2 = resume_or_append_soak_manifest(
+        manifest_path,
+        contract=contract,
+        epochs_to_run=2,
+        checkpoint_db_path=db_path,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        issued_at=1_760_005_100,
+    )
+    assert state_2.cumulative_epochs == 4
+    assert state_2.global_agi_validated is False
+    assert len(records_2) == 2
+    assert all(rec.wal_restored is True for rec in records_2)
+    assert records_2[0].resumed_from_checkpoint_id == state_1.last_checkpoint_id
+    assert records_2[0].resumed_checkpoint_digest == state_1.last_checkpoint_digest
+    assert decide_calls > decide_before_resume
+    all_scores = [int(rec["score_bps"]) for rec in state_2.epoch_records]
+    assert len(set(all_scores)) == 4
+    assert all_scores == sorted(all_scores)
+    assert all_scores[-1] - all_scores[0] >= envelope.min_learning_gain_bps
+    state_2.verify(key_registry=registry)
+
+    # Sensibilidade ao runtime/domínio: sondas inconsistentes degradam score_bps (não é constante).
+    inconsistent_domain = SoakDomainTask(
+        epoch_index=0,
+        domain_id="inconsistent_probe_domain",
+        seed=SEEDS[0],
+        heldout_probes=(
+            {"input": [1.0, 0.0, 0.0, 0.0], "target": 2.0},
+            {"input": [1.0, 0.0, 0.0, 0.0], "target": -4.0},
+        ),
+    )
+    real_exec = RealCognitiveSoakExecutor(manifest=manifest)
+    cycle_clean = AgenticCognitiveCycle(
+        identity="soak-sensitivity-clean",
+        encoder_seed=SEEDS[0],
+        allow_simulation_fallback=True,
+    )
+    cycle_noisy = AgenticCognitiveCycle(
+        identity="soak-sensitivity-noisy",
+        encoder_seed=SEEDS[0],
+        allow_simulation_fallback=True,
+    )
+    exec_clean = real_exec(contract.domains[0], cycle_clean, None)
+    exec_noisy = real_exec(inconsistent_domain, cycle_noisy, None)
+    assert exec_clean.score_bps > exec_noisy.score_bps
+
+    # Fail-closed: adulteração do manifesto em disco bloqueia retomada.
+    tampered_path = tmp_path / "tampered_manifest.json"
+    tampered_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tampered_payload["cumulative_epochs"] = 3
+    tampered_payload["epoch_records"] = tampered_payload["epoch_records"][:3]
+    tampered_path.write_text(json.dumps(tampered_payload), encoding="utf-8")
+    with pytest.raises(LongitudinalSoakError) as exc_tamper:
+        LongitudinalSoakRunner().run_next_epoch_from_manifest(
+            tampered_path,
+            contract=contract,
+            checkpoint_db_path=db_path,
+            evaluator_private_key_hex=eval_priv,
+            key_registry=registry,
+        )
+    assert exc_tamper.value.reason in (
+        "soak_manifest_digest_mismatch",
+        "invalid_soak_manifest_signature",
+        "inconsistent_last_checkpoint",
+    )
+
+    # Fail-closed: corrupção do SQLite WAL entre invocações bloqueia retomada.
+    corrupt_manifest = tmp_path / "corrupt_wal_manifest.json"
+    corrupt_db = tmp_path / "corrupt_wal.sqlite3"
+    resume_or_append_soak_manifest(
+        corrupt_manifest,
+        contract=contract,
+        epochs_to_run=1,
+        checkpoint_db_path=corrupt_db,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+    )
+    conn = sqlite3.connect(str(corrupt_db))
+    try:
+        conn.execute(
+            "UPDATE cognitive_checkpoints SET payload_digest = ?",
+            ("blake3:" + ("ee" * 32),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(CheckpointIntegrityError):
+        LongitudinalSoakRunner().run_next_epoch_from_manifest(
+            corrupt_manifest,
+            contract=contract,
+            checkpoint_db_path=corrupt_db,
+            evaluator_private_key_hex=eval_priv,
+            key_registry=registry,
+        )
+
+    # Fail-closed: SoakManifestState proíbe global_agi_validated=True.
+    with pytest.raises(LongitudinalSoakError) as exc_manifest_agi:
+        SoakManifestState(
+            contract_id="forged",
+            contract_digest=_hex64("1"),
+            manifest_digest=manifest.artifact_digest(),
+            checkpoint_db_path=str(db_path),
+            global_agi_validated=True,  # type: ignore[arg-type]
+        )
+    assert exc_manifest_agi.value.reason == "global_agi_claim_forbidden"
+
+    # CLI cross-process real: duas invocações sequenciais em subprocessos distintos.
+    cli_manifest = tmp_path / "cli_soak_manifest.json"
+    cmd = [
+        sys.executable,
+        "-m",
+        "arkhe_runtime.longitudinal_soak",
+        "--manifest",
+        str(cli_manifest),
+        "--epochs",
+        "2",
+    ]
+    proc_1 = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    out_1 = json.loads(proc_1.stdout)
+    assert out_1["cumulative_epochs"] == 2
+    assert out_1["epochs_added"] == 2
+    assert out_1["global_agi_validated"] is False
+    assert out_1["new_epochs"][0]["wal_restored"] is False
+    assert out_1["new_epochs"][1]["wal_restored"] is True
+
+    proc_2 = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    out_2 = json.loads(proc_2.stdout)
+    assert out_2["cumulative_epochs"] == 4
+    assert out_2["epochs_added"] == 2
+    assert out_2["global_agi_validated"] is False
+    assert all(ep["wal_restored"] is True for ep in out_2["new_epochs"])
+    assert out_2["state_digest"] != out_1["state_digest"]
+    assert out_2["new_epochs"][-1]["score_bps"] > out_1["new_epochs"][0]["score_bps"]
