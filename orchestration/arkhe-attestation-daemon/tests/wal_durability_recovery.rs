@@ -278,3 +278,159 @@ fn durability_policy_fails_closed_when_pragmas_are_relaxed() {
     assert_eq!(mem_snapshot.synchronous, 2);
     assert_eq!(mem_snapshot.foreign_keys, 1);
 }
+
+#[test]
+fn file_anchor_store_reuses_fd_preserves_jsonl_schema_and_recovers_after_rotation() {
+    use arkhe_attestation_daemon::{AnchorPersistence, FileAnchorStore};
+    use serde_json::Value;
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário de âncoras");
+    let anchor_path = tmp.path().join("anchors").join("evidential.anchor.jsonl");
+    let store = FileAnchorStore::new(anchor_path.clone());
+
+    let assert_jsonl_line = |raw_line: &str,
+                             expected_record: Digest32,
+                             expected_root: Digest32,
+                             expected_leaf: usize,
+                             expected_ref: &str| {
+        let parsed: Value =
+            serde_json::from_str(raw_line).expect("linha de âncora deve ser JSON válido");
+        let obj = parsed
+            .as_object()
+            .expect("registro de âncora deve ser um objeto JSON");
+        assert_eq!(
+            obj.len(),
+            4,
+            "schema JSONL de âncora deve conter exatamente 4 campos"
+        );
+        assert_eq!(
+            obj.get("record_hash").and_then(Value::as_str),
+            Some(expected_record.to_hex().as_str())
+        );
+        assert_eq!(
+            obj.get("mmr_root").and_then(Value::as_str),
+            Some(expected_root.to_hex().as_str())
+        );
+        assert_eq!(
+            obj.get("leaf_index").and_then(Value::as_u64),
+            Some(expected_leaf as u64)
+        );
+        assert_eq!(
+            obj.get("anchor_ref").and_then(Value::as_str),
+            Some(expected_ref)
+        );
+    };
+
+    // 1. Múltiplas persistências consecutivas reutilizando o FD em cache.
+    let mut initial_records = Vec::new();
+    for leaf_idx in 0..3usize {
+        let rec = make_digest(b"ANCHOR:REC", format!("leaf-{leaf_idx}").as_bytes());
+        let root = make_digest(b"ANCHOR:ROOT", format!("root-{leaf_idx}").as_bytes());
+        let anchor_ref = store
+            .persist_anchor(rec, root, leaf_idx)
+            .expect("persistir âncora consecutiva");
+        assert_eq!(
+            anchor_ref,
+            format!(
+                "file-anchor:{}:{}:{}",
+                anchor_path.display(),
+                leaf_idx,
+                root.to_hex()
+            )
+        );
+        initial_records.push((rec, root, leaf_idx, anchor_ref));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&anchor_path)
+            .expect("metadados do arquivo de âncora")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "arquivo de âncora recém-criado deve possuir permissão estrita 0600"
+        );
+    }
+
+    let initial_content = fs::read_to_string(&anchor_path).expect("ler arquivo de âncora inicial");
+    let initial_lines: Vec<&str> = initial_content.lines().collect();
+    assert_eq!(initial_lines.len(), 3);
+    for (line, (rec, root, leaf_idx, anchor_ref)) in initial_lines.iter().zip(&initial_records) {
+        assert_jsonl_line(line, *rec, *root, *leaf_idx, anchor_ref);
+    }
+
+    // 2. Rotação do arquivo de âncora + invalidação do handle em cache.
+    let rotated_path = tmp.path().join("anchors").join("evidential.anchor.jsonl.1");
+    fs::rename(&anchor_path, &rotated_path).expect("rotacionar arquivo de âncora");
+    store.invalidate_handle();
+
+    let rec_3 = make_digest(b"ANCHOR:REC", b"leaf-3");
+    let root_3 = make_digest(b"ANCHOR:ROOT", b"root-3");
+    let ref_3 = store
+        .persist_anchor(rec_3, root_3, 3)
+        .expect("reabrir arquivo após rotação");
+    let rec_4 = make_digest(b"ANCHOR:REC", b"leaf-4");
+    let root_4 = make_digest(b"ANCHOR:ROOT", b"root-4");
+    let ref_4 = store
+        .persist_anchor(rec_4, root_4, 4)
+        .expect("persistir segunda âncora pós-rotação");
+
+    let rotated_lines: Vec<String> = fs::read_to_string(&rotated_path)
+        .expect("ler arquivo rotacionado")
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        rotated_lines.len(),
+        3,
+        "arquivo rotacionado não deve receber novas escritas após invalidação do FD"
+    );
+
+    let post_rotation_content =
+        fs::read_to_string(&anchor_path).expect("ler novo arquivo de âncora pós-rotação");
+    let post_rotation_lines: Vec<&str> = post_rotation_content.lines().collect();
+    assert_eq!(post_rotation_lines.len(), 2);
+    assert_jsonl_line(post_rotation_lines[0], rec_3, root_3, 3, &ref_3);
+    assert_jsonl_line(post_rotation_lines[1], rec_4, root_4, 4, &ref_4);
+
+    // 3. Remoção do arquivo + invalidação do handle e reconciliação atômica seguida de nova escrita.
+    fs::remove_file(&anchor_path).expect("remover arquivo de âncora");
+    store.invalidate_handle();
+
+    let rec_0_new = make_digest(b"ANCHOR:REC", b"post-remove-0");
+    let root_0_new = make_digest(b"ANCHOR:ROOT", b"post-remove-root-0");
+    let ref_0_new = store
+        .persist_anchor(rec_0_new, root_0_new, 0)
+        .expect("recriar arquivo de âncora após remoção");
+
+    let rec_orphan = make_digest(b"ANCHOR:REC", b"orphan-1");
+    let root_orphan = make_digest(b"ANCHOR:ROOT", b"orphan-root-1");
+    store
+        .persist_anchor(rec_orphan, root_orphan, 1)
+        .expect("persistir âncora órfã para reconciliação");
+
+    let reconciled = store
+        .reconcile_with_wal_tip(1)
+        .expect("reconciliar âncora órfã");
+    assert_eq!(reconciled, 1);
+
+    // Nova persistência na mesma instância deve escrever no arquivo reconciliado (não no inode antigo).
+    let rec_1_post = make_digest(b"ANCHOR:REC", b"post-reconcile-1");
+    let root_1_post = make_digest(b"ANCHOR:ROOT", b"post-reconcile-root-1");
+    let ref_1_post = store
+        .persist_anchor(rec_1_post, root_1_post, 1)
+        .expect("persistir âncora após reconciliação na mesma instância");
+
+    let final_content = fs::read_to_string(&anchor_path).expect("ler arquivo final reconciliado");
+    let final_lines: Vec<&str> = final_content.lines().collect();
+    assert_eq!(
+        final_lines.len(),
+        2,
+        "arquivo reconciliado deve conter folha 0 retida e nova folha 1 gravada no novo inode"
+    );
+    assert_jsonl_line(final_lines[0], rec_0_new, root_0_new, 0, &ref_0_new);
+    assert_jsonl_line(final_lines[1], rec_1_post, root_1_post, 1, &ref_1_post);
+}

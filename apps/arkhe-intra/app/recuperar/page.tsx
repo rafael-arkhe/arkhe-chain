@@ -9,7 +9,7 @@ import {
   signPossession,
   type LocalSigningKey,
 } from '@/lib/credential-keys';
-import { Notice, PasswordField } from '@/components/ui';
+import { Notice, PasswordField, PublicMain } from '@/components/ui';
 
 export default function Recovery() {
   const [token, setToken] = useState('');
@@ -27,7 +27,7 @@ export default function Recovery() {
   }, []);
 
   return (
-    <main className="main-content">
+    <PublicMain className="main-content">
       <section className="panel">
         <h1>Recuperar acesso</h1>
         <p>
@@ -201,6 +201,6 @@ export default function Recovery() {
         </p>
         <Link href="/login">Voltar ao login</Link>
       </section>
-    </main>
+    </PublicMain>
   );
 }

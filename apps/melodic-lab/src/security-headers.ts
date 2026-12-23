@@ -42,5 +42,6 @@ export function securityHeadersMiddleware(_req: Request, res: Response, next: Ne
   res.setHeader('Content-Security-Policy', buildRequestCsp(nonce));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Cookie, Authorization');
   next();
 }
