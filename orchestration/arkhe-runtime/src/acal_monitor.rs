@@ -26,6 +26,7 @@ use arkhe_observability::{
     record_acal_ablation_state, record_acal_ood_distance, record_acal_ood_hold,
     record_acal_schema_rejection, record_acal_snapshot, record_acal_tau_decision,
     AcalAblationModule, AcalMetricSnapshot, AcalSchemaRejectionReason, AcalTauDecisionStatus,
+    ACAL_OOD_DISTANCE_METRIC, ACAL_OOD_HOLD_TOTAL_METRIC,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1780,7 +1781,16 @@ impl AcalMonitorService {
         telemetry
     }
 
-    /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`.
+    /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`
+    /// e pré-registra as séries OOD Prometheus (`arkhe_acal_ood_distance` e `arkhe_acal_ood_hold_total`)
+    /// para o serviço `arkhe-runtime` na inicialização do servidor.
+    ///
+    /// **Contrato epistêmico (`τ`):** enquanto nenhuma avaliação real de [`Self::evaluate_ood_regime`]
+    /// tiver ocorrido (`regime_shift.is_none()`), `arkhe_acal_ood_distance` é inicializado em estado
+    /// neutro (`f64::NAN` / não avaliado) — jamais fingindo `0.0` validado — e `arkhe_acal_ood_hold_total`
+    /// é pré-registrado sem alterar contagens existentes (`increment(0)`). Este pré-registro desbloqueia
+    /// apenas o scrape Prometheus em `GET /metrics` e não ativa a proteção fail-closed de OOD `HOLD`
+    /// em `POST /v1/work` até que `evaluate_ood_regime` seja conectado ao fluxo HTTP.
     pub fn sync_ablation_metrics(&self) {
         let snap = self.snapshot_shared();
         record_acal_ablation_state(
@@ -1803,6 +1813,19 @@ impl AcalMonitorService {
             AcalAblationModule::Metacognition,
             snap.metacognition_active,
         );
+        let _ = arkhe_observability::prometheus_handle();
+        if snap.regime_shift.is_none() {
+            metrics::gauge!(
+                ACAL_OOD_DISTANCE_METRIC,
+                LABEL_SERVICE => ACAL_SERVICE_LABEL,
+            )
+            .set(f64::NAN);
+        }
+        metrics::counter!(
+            ACAL_OOD_HOLD_TOTAL_METRIC,
+            LABEL_SERVICE => ACAL_SERVICE_LABEL,
+        )
+        .increment(0);
     }
 
     /// Registra uma rejeição fail-closed `ACAL_SCHEMA_INVALID` na métrica canônica e em log estruturado.
@@ -2637,5 +2660,61 @@ mod tests {
             .ingest_acal_telemetry(&signed_n2)
             .expect("nonce=2 legítimo deve promover para CONFIRMADO");
         assert_eq!(report_n2.tau_status, AcalTauLabel::Confirmado);
+    }
+
+    #[test]
+    fn sync_ablation_metrics_preregisters_ood_distance_as_nan_until_evaluated() {
+        let service = AcalMonitorService::new();
+        service.sync_ablation_metrics();
+
+        let rendered_before = arkhe_observability::render_metrics();
+        let distance_line = rendered_before
+            .lines()
+            .find(|line| {
+                line.starts_with(ACAL_OOD_DISTANCE_METRIC)
+                    && line.contains(&format!("{LABEL_SERVICE}=\"{ACAL_SERVICE_LABEL}\""))
+            })
+            .expect("arkhe_acal_ood_distance deve estar pré-registrado em GET /metrics");
+        let raw_value = distance_line
+            .split_whitespace()
+            .last()
+            .expect("linha Prometheus deve conter valor");
+        let parsed: f64 = raw_value
+            .parse()
+            .expect("valor de arkhe_acal_ood_distance deve ser parseável como f64");
+        assert!(
+            parsed.is_nan(),
+            "arkhe_acal_ood_distance deve iniciar em NaN (não avaliado), jamais fingindo 0.0: linha=`{distance_line}`"
+        );
+
+        assert!(
+            rendered_before.lines().any(|line| {
+                line.starts_with(ACAL_OOD_HOLD_TOTAL_METRIC)
+                    && line.contains(&format!("{LABEL_SERVICE}=\"{ACAL_SERVICE_LABEL}\""))
+            }),
+            "arkhe_acal_ood_hold_total deve estar pré-registrado em GET /metrics:\n{rendered_before}"
+        );
+
+        // Após uma avaliação real, uma nova chamada a sync_ablation_metrics não deve sobrescrever com NaN.
+        let _ = service.evaluate_ood_regime(0.25, 0.50);
+        service.sync_ablation_metrics();
+        let rendered_after = arkhe_observability::render_metrics();
+        let after_line = rendered_after
+            .lines()
+            .find(|line| {
+                line.starts_with(ACAL_OOD_DISTANCE_METRIC)
+                    && line.contains(&format!("{LABEL_SERVICE}=\"{ACAL_SERVICE_LABEL}\""))
+            })
+            .expect("arkhe_acal_ood_distance deve permanecer presente após evaluate_ood_regime");
+        let after_val: f64 = after_line
+            .split_whitespace()
+            .last()
+            .expect("linha Prometheus deve conter valor")
+            .parse()
+            .expect("valor pós-avaliação deve ser f64");
+        assert!(
+            (after_val - 0.25).abs() < 1e-9,
+            "sync_ablation_metrics não deve sobrescrever distância já avaliada com NaN: linha=`{after_line}`"
+        );
     }
 }
