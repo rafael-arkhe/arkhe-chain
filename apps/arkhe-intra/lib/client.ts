@@ -173,6 +173,42 @@ export function buildCertificateExportHref(id: string): string {
   return `/api/documents/${encodeURIComponent(normalizedId)}/export`;
 }
 
+export function buildLoginRedirectHref(
+  pathname?: string | null,
+  search?: string | null,
+): string {
+  const normalizedPath = typeof pathname === 'string' ? pathname.trim() : '';
+  if (
+    !normalizedPath ||
+    normalizedPath === '/' ||
+    normalizedPath === '/login' ||
+    normalizedPath.startsWith('/login/') ||
+    normalizedPath.startsWith('/login?') ||
+    !normalizedPath.startsWith('/') ||
+    normalizedPath.startsWith('//') ||
+    normalizedPath.startsWith('/\\') ||
+    /[\r\n]/.test(normalizedPath)
+  ) {
+    return '/login';
+  }
+
+  const rawSearch = typeof search === 'string' ? search.trim() : '';
+  const cleanSearch =
+    !rawSearch || rawSearch === '?'
+      ? ''
+      : rawSearch.startsWith('?')
+        ? rawSearch
+        : `?${rawSearch}`;
+
+  const target = cleanSearch
+    ? normalizedPath.includes('?')
+      ? `${normalizedPath}&${cleanSearch.slice(1)}`
+      : `${normalizedPath}${cleanSearch}`
+    : normalizedPath;
+
+  return `/login?next=${encodeURIComponent(target)}`;
+}
+
 export function extractInviteTokenFromHash(hash: string | null | undefined): string | null {
   if (!hash) return null;
   const trimmed = hash.startsWith('#') ? hash.slice(1) : hash;

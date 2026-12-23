@@ -9,6 +9,7 @@ import {
   api,
   buildCertificateExportHref,
   buildInviteRegistrationLink,
+  buildLoginRedirectHref,
   buildRecoveryLink,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
@@ -2333,5 +2334,87 @@ test('Certificate: buildCertificateExportHref, download na .print-toolbar, CopyB
     (certSrc.match(/<th scope="col">/g) || []).length,
     2,
     'tabela de conferência deve preservar <th scope="col"> nas duas colunas',
+  );
+});
+
+test('unauthenticated Shell preserves pathname and search in /login?next= redirect', () => {
+  // 1. Contrato puro de buildLoginRedirectHref(pathname, search)
+  assert.equal(
+    buildLoginRedirectHref('/documentos/doc-42', '?tab=revisao&filtro=pendente'),
+    '/login?next=%2Fdocumentos%2Fdoc-42%3Ftab%3Drevisao%26filtro%3Dpendente',
+    'buildLoginRedirectHref deve preservar pathname e query string codificados em ?next=',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/credenciais', 'tab=api-keys'),
+    '/login?next=%2Fcredenciais%3Ftab%3Dapi-keys',
+    'buildLoginRedirectHref deve normalizar search sem ? inicial',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/auditoria', ''),
+    '/login?next=%2Fauditoria',
+    'buildLoginRedirectHref deve gerar ?next= para rota interna sem query string',
+  );
+  assert.equal(
+    buildLoginRedirectHref('/auditoria', '?'),
+    '/login?next=%2Fauditoria',
+    'buildLoginRedirectHref deve ignorar search vazio contendo apenas ?',
+  );
+
+  // Round-trip compatível com URLSearchParams em app/login/login-form.tsx
+  const encodedHref = buildLoginRedirectHref('/juridico', '?status=aberto&q=contrato+1');
+  assert.equal(
+    new URLSearchParams(encodedHref.split('?')[1]).get('next'),
+    '/juridico?status=aberto&q=contrato+1',
+    'parâmetro next gerado deve decodificar exatamente para a rota original com query string',
+  );
+
+  // Omissão de ?next= para /, /login, vazios e caminhos externos/protocol-relative
+  for (const [label, pathArg, searchArg] of [
+    ['raiz /', '/', ''],
+    ['raiz / com query', '/', '?foo=1'],
+    ['rota /login', '/login', ''],
+    ['rota /login com query', '/login', '?next=%2Fdocumentos'],
+    ['subrota /login/callback', '/login/callback', ''],
+    ['pathname vazio', '', '?a=1'],
+    ['pathname null', null, '?a=1'],
+    ['pathname undefined', undefined, undefined],
+    ['protocol-relative //evil.com', '//evil.com', ''],
+    ['protocol-relative com path', '//evil.com/phish', '?x=1'],
+    ['backslash /\\evil.com', '/\\evil.com', ''],
+    ['esquema https externo', 'https://evil.com/documentos', ''],
+    ['esquema javascript:', 'javascript:alert(1)', ''],
+    ['caminho relativo sem barra inicial', 'documentos/doc-1', ''],
+  ]) {
+    assert.equal(
+      buildLoginRedirectHref(pathArg, searchArg),
+      '/login',
+      `buildLoginRedirectHref deve omitir ?next= para ${label}`,
+    );
+  }
+
+  // 2. Consumidor components/shell.tsx no gate não autenticado (!user.data)
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bbuildLoginRedirectHref\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar buildLoginRedirectHref de @/lib/client',
+  );
+
+  const unauthGateMatch = shellSrc.match(/if\s*\(!user\.data\)\s*return\s*\(([\s\S]*?)\n\s*\);/);
+  assert.ok(
+    unauthGateMatch,
+    'components/shell.tsx deve manter o gate não autenticado if (!user.data)',
+  );
+  const unauthGateBody = unauthGateMatch[1];
+
+  assert.equal(
+    /href=["']\/login["']/.test(unauthGateBody),
+    false,
+    'gate não autenticado em components/shell.tsx não deve usar href="/login" fixo',
+  );
+  assert.match(
+    unauthGateBody,
+    /<Link\b[^>]*href=\{buildLoginRedirectHref\(\s*pathname\s*,\s*typeof window !== ['"]undefined['"] \? window\.location\.search : ['"]['"]\s*,?\s*\)\}/,
+    'gate não autenticado em components/shell.tsx deve usar buildLoginRedirectHref(pathname, window.location.search)',
   );
 });
