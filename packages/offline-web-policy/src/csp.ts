@@ -197,6 +197,31 @@ export function buildVercelSecurityHeaders(
   };
 }
 
+export interface TrustedTypesReportOnlyOptions {
+  /** Lista explícita de nomes de políticas Trusted Types permitidas. Padrão: ["angular", "angular#bundler", "arkhe-worker"]. */
+  readonly policies?: readonly string[];
+  /** URI opcional para envio de relatórios de violação (`report-uri`). */
+  readonly reportUri?: string;
+  /** Nome opcional do grupo de relatório (`report-to`). */
+  readonly reportTo?: string;
+}
+
+export const DEFAULT_TRUSTED_TYPES_POLICIES: readonly string[] = [
+  "angular",
+  "angular#bundler",
+  "arkhe-worker",
+];
+
+/**
+ * Gera o valor de cabeçalho `Content-Security-Policy-Report-Only` para Trusted Types.
+ * Proíbe explicitamente `'allow-duplicates'`, `'trusted-types-eval'` e curingas (`*`).
+ */
+export function buildTrustedTypesReportOnlyCsp(
+  _options: TrustedTypesReportOnlyOptions = {},
+): string {
+  throw new Error("FAIL_CLOSED: buildTrustedTypesReportOnlyCsp ainda não implementado.");
+}
+
 /**
  * Faz o parse de uma string CSP em mapa normalizado de diretiva -> lista de tokens.
  */
