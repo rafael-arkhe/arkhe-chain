@@ -52,6 +52,39 @@ export function resolveProbeFailureState(
   };
 }
 
+export type JsonResponseParseResult<T> = {ok: true; data: T} | {ok: false; error: string};
+
+export async function parseJsonResponse<T>(
+  response: Response,
+  endpoint: string,
+): Promise<JsonResponseParseResult<T>> {
+  const rawContentType = response.headers?.get('content-type')?.trim() ?? '';
+  const contentType = rawContentType.toLowerCase();
+  if (!contentType.includes('application/json') && !contentType.includes('+json')) {
+    const received = rawContentType ? ` (${rawContentType})` : ' (ausente)';
+    return {
+      ok: false,
+      error: `Resposta não-JSON recebida de ${endpoint}: Content-Type inválido${received}.`,
+    };
+  }
+
+  try {
+    const data = (await response.json()) as T;
+    if (data === null || typeof data !== 'object') {
+      return {
+        ok: false,
+        error: `Resposta JSON inválida ou corrompida recebida de ${endpoint}.`,
+      };
+    }
+    return {ok: true, data};
+  } catch {
+    return {
+      ok: false,
+      error: `Resposta JSON inválida ou corrompida recebida de ${endpoint}.`,
+    };
+  }
+}
+
 interface C2paInspectSuccessResponse {
   available: true;
   verifier: string;
@@ -181,15 +214,15 @@ export class C2paInspectionStore {
         }
         return;
       }
-      const contentType = response.headers?.get('content-type')?.toLowerCase() ?? '';
-      if (!contentType.includes('application/json') && !contentType.includes('+json')) {
+      const parsed = await parseJsonResponse<Partial<C2paStatusResponse>>(response, '/api/c2pa/status');
+      if (!parsed.ok) {
         const failure = resolveProbeFailureState(null, forceRefresh);
         if (failure) {
           this.applyProbeFailureState(failure);
         }
         return;
       }
-      const data = (await response.json()) as Partial<C2paStatusResponse>;
+      const data = parsed.data;
       const available = Boolean(data.available);
       this.c2paBackendAvailable.set(available);
       this.c2paVerifierName.set(typeof data.verifier === 'string' ? data.verifier : null);
@@ -319,8 +352,16 @@ export class C2paInspectionStore {
         return;
       }
 
-      const payload = (await response.json()) as C2paInspectSuccessResponse;
+      const parsed = await parseJsonResponse<C2paInspectSuccessResponse>(response, '/api/c2pa/inspect');
       if (isStale()) return;
+      if (!parsed.ok) {
+        this.dropzoneError.set(parsed.error);
+        this.addIntakeMessage('error', `Alvo ${target}: resposta inválida na inspeção C2PA`, parsed.error);
+        this.setInspectState(target, 'failed');
+        this.notifySettled();
+        return;
+      }
+      const payload = parsed.data;
 
       this.c2paBackendAvailable.set(true);
       this.c2paBackendMessage.set(null);

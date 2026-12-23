@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,7 @@ const {
   billingAlerts,
   saveBillingAlerts,
   evaluateQuotaAlerts,
+  stripeRequest,
 } = await import('../lib/billing.mjs');
 const { db } = await import('../lib/store.mjs');
 
@@ -112,6 +114,8 @@ test('checkout and portal actions proxy arkhe-provenance-mcp without trusting br
   const originalFetch = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, options) => {
+    assert.equal(options.redirect, 'error', 'gatewayFetch deve enviar redirect: error');
+    assert.equal(options.cache, 'no-store', 'gatewayFetch deve enviar cache: no-store');
     const parsedUrl = new URL(url);
     const parsedBody = options.body ? JSON.parse(options.body) : null;
     calls.push({ method: options.method, path: parsedUrl.pathname, auth: options.headers.Authorization, body: parsedBody });
@@ -194,6 +198,150 @@ test('checkout and portal actions proxy arkhe-provenance-mcp without trusting br
     assert.equal(table, undefined, 'cloud gateway mode must not create local tenant_billing table');
   } finally {
     globalThis.fetch = originalFetch;
+  }
+
+  // Hardening de egresso HTTP: URLs SSRF/metadados/credenciais, redirecionamento 302 e corpo > 1 MiB
+  // em gatewayFetch, cloudBillingGet e stripeRequest.
+  const savedGatewayUrl = process.env.ARKHE_BILLING_GATEWAY_URL;
+  const savedApiUrl = process.env.ARKHE_BILLING_API_URL;
+  const savedApiToken = process.env.ARKHE_BILLING_API_TOKEN;
+  const savedStripeKey = process.env.STRIPE_SECRET_KEY;
+  const savedStripeMode = process.env.ARKHE_STRIPE_MODE;
+
+  const blockedUrls = [
+    'http://169.254.169.254',
+    'https://169.254.169.254',
+    'https://169.254.170.2',
+    'https://metadata.google.internal',
+    'https://user:pass@example.com',
+    'http://example.com',
+    'https://example.com?foo=bar',
+    'https://example.com#frag',
+  ];
+
+  const trapRequests = [];
+  const trapServer = http.createServer((req, res) => {
+    trapRequests.push({ url: req.url, auth: req.headers.authorization || null });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolve => trapServer.listen(0, '127.0.0.1', resolve));
+  const { port: trapPort } = trapServer.address();
+
+  const redirectServer = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${trapPort}/steal` });
+    res.end();
+  });
+  await new Promise(resolve => redirectServer.listen(0, '127.0.0.1', resolve));
+  const { port: redirectPort } = redirectServer.address();
+
+  const oversizedBody = JSON.stringify({
+    plans: [],
+    invoices: [],
+    data: [],
+    pad: 'b'.repeat(1_100_000),
+  });
+  const oversizedServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(oversizedBody);
+  });
+  await new Promise(resolve => oversizedServer.listen(0, '127.0.0.1', resolve));
+  const { port: oversizedPort } = oversizedServer.address();
+
+  try {
+    // 1. SSRF / metadata / credenciais embutidas / HTTP não-loopback rejeitados em gatewayFetch e cloudBillingGet.
+    for (const badUrl of blockedUrls) {
+      process.env.ARKHE_BILLING_GATEWAY_URL = badUrl;
+      delete process.env.ARKHE_BILLING_API_URL;
+      await assert.rejects(billingPlans(), { status: 503 });
+      await assert.rejects(billingState(), { status: 503 });
+      await assert.rejects(
+        billingAction('checkout', { plan: 'pro' }, { role: 'owner' }, 'http://127.0.0.1:3003'),
+        { status: 503 },
+      );
+
+      delete process.env.ARKHE_BILLING_GATEWAY_URL;
+      process.env.ARKHE_BILLING_API_URL = badUrl;
+      await assert.rejects(billingUsage({ granularity: 'day' }), { status: 503 });
+      await assert.rejects(billingInvoices({ limit: '5' }), { status: 503 });
+    }
+
+    // 2. Redirecionamento HTTP 302 bloqueado sem enviar Authorization ao servidor armadilha.
+    process.env.ARKHE_BILLING_GATEWAY_URL = `http://127.0.0.1:${redirectPort}`;
+    delete process.env.ARKHE_BILLING_API_URL;
+    await assert.rejects(billingPlans(), { status: 503 });
+    await assert.rejects(billingState(), { status: 503 });
+    await assert.rejects(
+      billingAction('checkout', { plan: 'pro' }, { role: 'owner' }, 'http://127.0.0.1:3003'),
+      { status: 503 },
+    );
+
+    delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    process.env.ARKHE_BILLING_API_URL = `http://127.0.0.1:${redirectPort}`;
+    process.env.ARKHE_BILLING_API_TOKEN = 'tok_redirect_secret';
+    await assert.rejects(billingUsage({ granularity: 'day' }), { status: 503 });
+    await assert.rejects(billingInvoices({ limit: '5' }), { status: 503 });
+    assert.equal(
+      trapRequests.length,
+      0,
+      'Servidor alvo de redirecionamento 302 nunca deve receber requisição nem cabeçalho Authorization',
+    );
+
+    // 3. Corpo > 1 MiB rejeitado em gatewayFetch e cloudBillingGet.
+    process.env.ARKHE_BILLING_GATEWAY_URL = `http://127.0.0.1:${oversizedPort}`;
+    delete process.env.ARKHE_BILLING_API_URL;
+    await assert.rejects(billingPlans(), { status: 502, code: 'UPSTREAM_RESPONSE_TOO_LARGE' });
+    await assert.rejects(billingState(), { status: 502, code: 'UPSTREAM_RESPONSE_TOO_LARGE' });
+
+    delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    process.env.ARKHE_BILLING_API_URL = `http://127.0.0.1:${oversizedPort}`;
+    await assert.rejects(billingUsage({ granularity: 'day' }), {
+      status: 502,
+      code: 'UPSTREAM_RESPONSE_TOO_LARGE',
+    });
+    await assert.rejects(billingInvoices({ limit: '5' }), {
+      status: 502,
+      code: 'UPSTREAM_RESPONSE_TOO_LARGE',
+    });
+
+    // 4. stripeRequest exige redirect:'error', cache:'no-store', falha fechada em 302 e rejeita corpo > 1 MiB.
+    process.env.ARKHE_STRIPE_MODE = 'test';
+    process.env.STRIPE_SECRET_KEY = 'sk_test_egress_hardening_fixture';
+    globalThis.fetch = async (url, options) => {
+      assert.equal(url, 'https://api.stripe.com/v1/customers');
+      assert.equal(options.redirect, 'error', 'stripeRequest deve enviar redirect: error');
+      assert.equal(options.cache, 'no-store', 'stripeRequest deve enviar cache: no-store');
+      throw new TypeError('unexpected redirect');
+    };
+    await assert.rejects(stripeRequest('customers'), { status: 502 });
+
+    globalThis.fetch = async (_url, options) => {
+      assert.equal(options.redirect, 'error');
+      assert.equal(options.cache, 'no-store');
+      return new Response(oversizedBody, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    await assert.rejects(stripeRequest('customers'), {
+      status: 502,
+      code: 'UPSTREAM_RESPONSE_TOO_LARGE',
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (savedGatewayUrl === undefined) delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    else process.env.ARKHE_BILLING_GATEWAY_URL = savedGatewayUrl;
+    if (savedApiUrl === undefined) delete process.env.ARKHE_BILLING_API_URL;
+    else process.env.ARKHE_BILLING_API_URL = savedApiUrl;
+    if (savedApiToken === undefined) delete process.env.ARKHE_BILLING_API_TOKEN;
+    else process.env.ARKHE_BILLING_API_TOKEN = savedApiToken;
+    if (savedStripeKey === undefined) delete process.env.STRIPE_SECRET_KEY;
+    else process.env.STRIPE_SECRET_KEY = savedStripeKey;
+    if (savedStripeMode === undefined) delete process.env.ARKHE_STRIPE_MODE;
+    else process.env.ARKHE_STRIPE_MODE = savedStripeMode;
+    await new Promise(resolve => oversizedServer.close(resolve));
+    await new Promise(resolve => redirectServer.close(resolve));
+    await new Promise(resolve => trapServer.close(resolve));
   }
 });
 

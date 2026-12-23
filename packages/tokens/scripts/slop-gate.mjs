@@ -67,10 +67,20 @@ const BANNED_TAILWIND_CLASSES = [
   'bg-purple-', 'text-purple-', 'text-zinc-500', 'opacity-40',
 ];
 
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.next',
+  'dist',
+  'e2e',
+  'tests',
+  '__tests__',
+]);
+const TEST_FILE_RE = /\.(?:spec|test)\.tsx?$/i;
+
 function walk(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === '.next' || entry.name === 'dist') continue;
+    if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(full, exts, out);
     else if (exts.includes(path.extname(entry.name))) out.push(full);
@@ -155,7 +165,9 @@ function auditTarget(targetSpec, shared) {
   }
 
   const cssFiles = walk(targetDir, ['.css']);
-  const tsxFiles = walk(targetDir, ['.tsx', '.ts']).filter(f => !f.endsWith('.d.ts'));
+  const tsxFiles = walk(targetDir, ['.tsx', '.ts']).filter(
+    f => !f.endsWith('.d.ts') && !TEST_FILE_RE.test(f),
+  );
 
   const uncontractedHex = new Set();
   let appBannedPaletteHits = 0;
