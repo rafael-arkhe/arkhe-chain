@@ -46,6 +46,8 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.ACAL_EVIDENCE_SCHEMA_REL,
         rg.ACAL_AGENT_LIB_REL,
         rg.ACAL_EVAL_WORKER_REL,
+        rg.AACA_EVIDENCE_SCHEMA_REL,
+        *rg.AACA_REQUIRED_RUNTIME_MODULES,
         rg.EVIDENCE_VERIFIER_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
@@ -132,6 +134,7 @@ class ReleaseGatesTests(unittest.TestCase):
             "windows_signed_release",
             "podman_runtime_containment",
             "acal_epistemic_qualification",
+            "aaca_algorithmic_competence",
         ):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
@@ -157,6 +160,8 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertIn("podman_runtime_containment", ga["external_evidence"]["blocking_gates"])
         self.assertIn("acal_epistemic_qualification", ga["required_gates"])
         self.assertIn("acal_epistemic_qualification", ga["external_evidence"]["blocking_gates"])
+        self.assertIn("aaca_algorithmic_competence", ga["required_gates"])
+        self.assertIn("aaca_algorithmic_competence", ga["external_evidence"]["blocking_gates"])
         self.assertNotIn("podman_runtime_qualification", ga["required_gates"])
         self.assertNotIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
         self.assertEqual(ga["onprem_signoffs"]["required_count"], 6)
@@ -176,6 +181,7 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertEqual(required_gates.count("windows_signed_release"), 1)
         self.assertEqual(required_gates.count("podman_runtime_containment"), 1)
         self.assertEqual(required_gates.count("acal_epistemic_qualification"), 1)
+        self.assertEqual(required_gates.count("aaca_algorithmic_competence"), 1)
         self.assertNotIn("podman_runtime_qualification", required_gates)
         self.assertNotIn("podman_runtime_qualification", blocking_gates)
 

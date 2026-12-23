@@ -885,6 +885,15 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
     use arkhe_runtime::governed_executor::MAX_HTTP_RESPONSE_BYTES;
     use axum::http::header;
     use axum::routing::any;
+    use std::collections::HashMap;
+    use tracing::Instrument;
+
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-governed-test", "info").await;
+        })
+        .await;
 
     // Fail-closed allowlist URL validation: reject non-loopback http://, link-local, metadata, userinfo.
     for forbidden_url in [
@@ -917,8 +926,17 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
         );
     }
 
-    let observed_headers: Arc<Mutex<Vec<(Option<String>, Option<String>, Value)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let observed_headers: Arc<
+        Mutex<
+            Vec<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Value,
+            )>,
+        >,
+    > = Arc::new(Mutex::new(Vec::new()));
     let observed_clone = Arc::clone(&observed_headers);
     let redirect_target_hits = Arc::new(AtomicUsize::new(0));
     let redirect_leaked_auth = Arc::new(AtomicBool::new(false));
@@ -939,7 +957,18 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
                         .get("x-arkhe-operation-id")
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
-                    observed.lock().unwrap().push((idem, op_hdr, body));
+                    let traceparent = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let tracestate = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push((idem, op_hdr, traceparent, tracestate, body));
                     (StatusCode::OK, "provider-accepted")
                 }
             }),
@@ -1045,16 +1074,63 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
         claimed_created_at: 1_795_270_000,
     };
     let expected_op_id = allowed_intent.operation_id().to_hex();
-    let out = executor
-        .execute_with_agi_metrics(&allowed_intent, b"hello-webhook", &verified_metrics)
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    incoming_trace.insert(
+        "tracestate".to_string(),
+        "arkhe=governed-executor".to_string(),
+    );
+
+    let sync_span = tracing::info_span!("test.governed_executor.dispatch_sync");
+    arkhe_telemetry::restore_parent(&sync_span, &incoming_trace);
+    let out = sync_span
+        .in_scope(|| {
+            executor.execute_with_agi_metrics(&allowed_intent, b"hello-webhook", &verified_metrics)
+        })
         .unwrap();
     assert_eq!(out, b"provider-accepted");
 
+    let async_span = tracing::info_span!("test.governed_executor.dispatch_async");
+    arkhe_telemetry::restore_parent(&async_span, &incoming_trace);
+    let out_async = executor
+        .execute_with_agi_metrics_async(&allowed_intent, b"hello-webhook-async", &verified_metrics)
+        .instrument(async_span)
+        .await
+        .unwrap();
+    assert_eq!(out_async, b"provider-accepted");
+
     let captured = observed_headers.lock().unwrap();
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].0.as_deref(), Some(expected_op_id.as_str()));
-    assert_eq!(captured[0].1.as_deref(), Some(expected_op_id.as_str()));
-    assert_eq!(captured[0].2["operation_id"], expected_op_id);
+    assert_eq!(captured.len(), 2);
+    for (idx, row) in captured.iter().enumerate() {
+        assert_eq!(row.0.as_deref(), Some(expected_op_id.as_str()));
+        assert_eq!(row.1.as_deref(), Some(expected_op_id.as_str()));
+        let tp = row.2.as_deref().unwrap_or_else(|| {
+            panic!("webhook dispatch #{idx} deve propagar cabeçalho W3C traceparent")
+        });
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent W3C deve ter 4 segmentos, obtido: {tp}"
+        );
+        assert_eq!(parts[0], "00");
+        assert_eq!(
+            parts[1], parent_trace_id,
+            "traceparent recebido deve preservar o trace_id pai, obtido: {tp}"
+        );
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3].len(), 2);
+        assert_eq!(
+            row.3.as_deref(),
+            Some("arkhe=governed-executor"),
+            "webhook dispatch #{idx} deve propagar cabeçalho W3C tracestate"
+        );
+        assert_eq!(row.4["operation_id"], expected_op_id);
+    }
 
     // HTTP 302 redirect must fail closed without following or leaking Authorization (sync + async).
     let redirect_executor = AllowlistedCapabilityExecutor::new(AllowlistedCapabilitiesConfig {

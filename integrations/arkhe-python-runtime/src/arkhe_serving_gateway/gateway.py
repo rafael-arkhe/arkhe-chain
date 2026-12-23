@@ -47,6 +47,7 @@ from .contracts import (
     CitationVerificationResult,
     CitationVerifierProtocol,
     ContainmentLevel,
+    DerivedEpistemicState,
     EvidenceChunk,
     ExecutionState,
     FsHandoffState,
@@ -82,6 +83,8 @@ from .contracts import (
     VoiceEventType,
     VoiceSessionConfig,
     VoiceStreamEvent,
+    _validate_sha256_hex,
+    derive_serving_epistemic_state,
     validate_upstream_url,
 )
 from .observability import (
@@ -779,11 +782,17 @@ class GatewayConfig:
     piper_base_url: str | None = None
     egress_dlp_policy: EgressDlpPolicy = field(default_factory=EgressDlpPolicy)
     tts_voice_policy: TtsVoicePolicy = field(default_factory=TtsVoicePolicy)
+    algorithm_card_digest: str | None = None
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
         validate_upstream_url(self.ollama_base_url, field_name="ollama_base_url")
         validate_upstream_url(self.arkhe_ask_url, field_name="arkhe_ask_url")
+        if self.algorithm_card_digest is not None:
+            normalized_card = _validate_sha256_hex(
+                self.algorithm_card_digest, "algorithm_card_digest"
+            )
+            object.__setattr__(self, "algorithm_card_digest", normalized_card)
         if self.whisper_base_url is not None:
             validate_upstream_url(self.whisper_base_url, field_name="whisper_base_url")
         if self.piper_base_url is not None:
@@ -1115,10 +1124,16 @@ class ArkheAskCitationVerifier:
         *,
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10.0,
+        algorithm_card_digest: str | None = None,
     ) -> None:
         self._base_url = validate_upstream_url(base_url, field_name="arkhe_ask_url")
         self._client = client
         self._timeout_seconds = timeout_seconds
+        self._algorithm_card_digest = (
+            _validate_sha256_hex(algorithm_card_digest, "algorithm_card_digest")
+            if algorithm_card_digest is not None
+            else None
+        )
 
     async def verify(
         self,
@@ -1160,12 +1175,55 @@ class ArkheAskCitationVerifier:
             try:
                 body = response.json()
                 proof_raw = body["citation_proof"]
+                if not isinstance(proof_raw, dict):
+                    raise TypeError("citation_proof deve ser objeto JSON.")
+            except (ValueError, KeyError, TypeError) as exc:
+                raise UpstreamServingError(
+                    "invalid_verifier_response",
+                    "Resposta malformada do gate arkhe-ask.",
+                ) from exc
+
+            if "derived_epistemic_state" in proof_raw or "epistemic_state" in proof_raw:
+                raise UpstreamServingError(
+                    "self_declared_epistemic_state",
+                    "Rótulo epistêmico auto-declarado pelo gate arkhe-ask rejeitado em modo fail-closed.",
+                )
+
+            try:
+                raw_card_digest = proof_raw.get("algorithm_card_digest")
+                upstream_card_digest = (
+                    _validate_sha256_hex(str(raw_card_digest), "algorithm_card_digest")
+                    if raw_card_digest is not None
+                    else None
+                )
+                if (
+                    self._algorithm_card_digest is not None
+                    and upstream_card_digest is not None
+                    and upstream_card_digest != self._algorithm_card_digest
+                ):
+                    raise UpstreamServingError(
+                        "algorithm_card_digest_mismatch",
+                        "Digest de AlgorithmCard retornado por arkhe-ask diverge do artefato configurado.",
+                    )
+                resolved_card_digest = upstream_card_digest or self._algorithm_card_digest
+                evidence_ids = [str(eid) for eid in proof_raw.get("evidence_ids", [])]
+                record_digest = str(proof_raw["record_digest"])
+                derived_state = derive_serving_epistemic_state(
+                    verified=True,
+                    record_digest=record_digest,
+                    evidence_ids=evidence_ids,
+                    algorithm_card_digest=resolved_card_digest,
+                )
                 proof = CitationProofContract(
                     tenant_id=str(proof_raw["tenant_id"]),
-                    evidence_ids=[str(eid) for eid in proof_raw.get("evidence_ids", [])],
-                    record_digest=str(proof_raw["record_digest"]),
+                    evidence_ids=evidence_ids,
+                    record_digest=record_digest,
                     verifier_backend=CitationGateMode.ARKHE_ASK,
+                    algorithm_card_digest=resolved_card_digest,
+                    derived_epistemic_state=derived_state,
                 )
+            except UpstreamServingError:
+                raise
             except (ValueError, KeyError, TypeError, ValidationError) as exc:
                 raise UpstreamServingError(
                     "invalid_verifier_response",
@@ -1210,9 +1268,15 @@ class ArkheNativeCitationVerifier:
         *,
         min_overlap: float = 0.2,
         require_native: bool = False,
+        algorithm_card_digest: str | None = None,
     ) -> None:
         self._min_overlap = min_overlap
         self._require_native = require_native
+        self._algorithm_card_digest = (
+            _validate_sha256_hex(algorithm_card_digest, "algorithm_card_digest")
+            if algorithm_card_digest is not None
+            else None
+        )
 
     @staticmethod
     def _extract_entities(text: str) -> list[str]:
@@ -1330,6 +1394,12 @@ class ArkheNativeCitationVerifier:
             effective_claims,
             require_native=self._require_native,
         )
+        derived_state = derive_serving_epistemic_state(
+            verified=True,
+            record_digest=record_digest,
+            evidence_ids=evidence_ids,
+            algorithm_card_digest=self._algorithm_card_digest,
+        )
         return CitationVerificationResult(
             verified=True,
             citation_proof=CitationProofContract(
@@ -1337,6 +1407,8 @@ class ArkheNativeCitationVerifier:
                 evidence_ids=evidence_ids,
                 record_digest=record_digest,
                 verifier_backend=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=self._algorithm_card_digest,
+                derived_epistemic_state=derived_state,
             ),
             http_status=200,
         )
@@ -3432,13 +3504,36 @@ def create_serving_gateway_app(
     if verifier is not None:
         active_verifier: CitationVerifierProtocol = verifier
     elif cfg.citation_gate_mode is CitationGateMode.ARKHE_NATIVE:
-        active_verifier = ArkheNativeCitationVerifier()
+        active_verifier = ArkheNativeCitationVerifier(
+            algorithm_card_digest=cfg.algorithm_card_digest,
+        )
     else:
         active_verifier = ArkheAskCitationVerifier(
             cfg.arkhe_ask_url,
             client=upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
+            algorithm_card_digest=cfg.algorithm_card_digest,
         )
+
+    def _derive_verified_proof(
+        verification: CitationVerificationResult,
+    ) -> tuple[CitationProofContract, str | None, DerivedEpistemicState]:
+        assert verification.citation_proof is not None
+        proof = verification.citation_proof
+        resolved_card_digest = proof.algorithm_card_digest or cfg.algorithm_card_digest
+        derived_state = derive_serving_epistemic_state(
+            verified=verification.verified,
+            record_digest=proof.record_digest,
+            evidence_ids=proof.evidence_ids,
+            algorithm_card_digest=resolved_card_digest,
+        )
+        normalized_proof = proof.model_copy(
+            update={
+                "algorithm_card_digest": resolved_card_digest,
+                "derived_epistemic_state": derived_state,
+            }
+        )
+        return normalized_proof, resolved_card_digest, derived_state
 
     if job_queue is not None:
         active_queue: AsyncJobQueueProtocol = job_queue
@@ -3928,12 +4023,17 @@ def create_serving_gateway_app(
                         )
                     )
                     seq += 1
+                verified_proof, verified_card_digest, derived_state = _derive_verified_proof(
+                    verification
+                )
                 yield _format_sse(
                     StreamEvent(
                         event=StreamEventType.CITATION_VERIFIED,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                     )
                 )
@@ -3943,7 +4043,9 @@ def create_serving_gateway_app(
                         event=StreamEventType.DONE,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                         ttft_ms=verified_ttft_ms,
                     )
@@ -4077,12 +4179,17 @@ def create_serving_gateway_app(
                     claims=effective_payload.claims,
                 )
                 if verification.verified and verification.citation_proof is not None:
+                    verified_proof, verified_card_digest, derived_state = _derive_verified_proof(
+                        verification
+                    )
                     yield _format_sse(
                         StreamEvent(
                             event=StreamEventType.CITATION_VERIFIED,
                             sequence=seq,
                             answer=answer,
-                            citation_proof=verification.citation_proof,
+                            citation_proof=verified_proof,
+                            algorithm_card_digest=verified_card_digest,
+                            derived_epistemic_state=derived_state,
                             http_status=200,
                         )
                     )
@@ -4092,7 +4199,9 @@ def create_serving_gateway_app(
                             event=StreamEventType.DONE,
                             sequence=seq,
                             answer=answer,
-                            citation_proof=verification.citation_proof,
+                            citation_proof=verified_proof,
+                            algorithm_card_digest=verified_card_digest,
+                            derived_epistemic_state=derived_state,
                             http_status=200,
                             ttft_ms=first_token_ttft_ms,
                         )
@@ -4236,11 +4345,16 @@ def create_serving_gateway_app(
                     claims=effective_payload.claims,
                 )
                 if verification.verified and verification.citation_proof is not None:
+                    verified_proof, verified_card_digest, derived_state = _derive_verified_proof(
+                        verification
+                    )
                     verified_event = StreamEvent(
                         event=StreamEventType.CITATION_VERIFIED,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                     )
                     await websocket.send_json(
@@ -4251,7 +4365,9 @@ def create_serving_gateway_app(
                         event=StreamEventType.DONE,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                     )
                     await websocket.send_json(done_event.model_dump(mode="json", exclude_none=True))
