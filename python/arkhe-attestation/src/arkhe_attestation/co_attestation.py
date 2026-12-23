@@ -1,9 +1,9 @@
 """Fachada Python fina para co-atestação TEE multi-esquema apoiada por `arkhe-native` (`arkhe-tee`).
 
-Delega a derivação determinística de `report_data` (`ARKHE-TEE-COATTEST-V1`, com
-suporte explícito a `ARKHE-TEE-COATTEST-V2`), o digest BLAKE3 de provas e a
-avaliação fail-closed de `ProofSchemePolicy` ao kernel nativo Rust em
-`arkhe_native._native`.
+Delega a derivação determinística canônica V2 de `report_data` (`ARKHE-TEE-COATTEST-V2`,
+SHA-256 com `workload_id` obrigatório, mantendo suporte explícito ao legado V1 BLAKE3),
+a validação/digest de `TrustedBaseManifest`, o digest BLAKE3 de provas e a avaliação
+fail-closed de `ProofSchemePolicy` ao kernel nativo Rust em `arkhe_native._native`.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from .contract import _require_native
 
 CO_ATTESTATION_DOMAIN_V1 = b"ARKHE-TEE-COATTEST-V1"
 CO_ATTESTATION_DOMAIN_V2 = b"ARKHE-TEE-COATTEST-V2"
-CO_ATTESTATION_DOMAIN = CO_ATTESTATION_DOMAIN_V1
+CO_ATTESTATION_DOMAIN = CO_ATTESTATION_DOMAIN_V2
 PQ_STARK_DOMAIN = b"ARKHE-PQ-STARK-HASH-V1"
 
 APPROVED = "APPROVED"
@@ -27,6 +27,7 @@ REJECTED_MISSING_TEE_ATTESTATION = "REJECTED_MISSING_TEE_ATTESTATION"
 REJECTED_INVALID_TEE_ATTESTATION = "REJECTED_INVALID_TEE_ATTESTATION"
 REJECTED_UNSUPPORTED_PROOF_SCHEME = "REJECTED_UNSUPPORTED_PROOF_SCHEME"
 REJECTED_INVALID_PROOF = "REJECTED_INVALID_PROOF"
+REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST = "REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST"
 
 
 class ProofSchemeId(str, Enum):
@@ -105,11 +106,48 @@ class WavsSgxTeeAttestation:
 
 
 @dataclass(frozen=True)
+class TrustedBaseManifest:
+    """Manifesto explícito da base confiável (Trusted Base) delegado ao kernel nativo."""
+
+    source_hash: str
+    binary_hash: str
+    compiler_version: str
+    axioms_manifest_hash: str
+    enclave_measurement_hex: str
+
+    def is_complete(self) -> bool:
+        native = _require_native()
+        return bool(
+            native.validate_trusted_base_manifest(
+                self.source_hash,
+                self.binary_hash,
+                self.compiler_version,
+                self.axioms_manifest_hash,
+                self.enclave_measurement_hex,
+            )
+        )
+
+    def digest(self) -> bytes:
+        native = _require_native()
+        return bytes(
+            native.trusted_base_manifest_digest(
+                self.source_hash,
+                self.binary_hash,
+                self.compiler_version,
+                self.axioms_manifest_hash,
+                self.enclave_measurement_hex,
+            )
+        )
+
+
+@dataclass(frozen=True)
 class CoAttestedProofBundle:
     """Pacote duplo (prova ZK/PQ + co-atestação TEE WAVS/SGX) para submissão on-chain."""
 
     model_id: str
     action_digest: bytes
+    workload_id: bytes
+    trusted_base_manifest: TrustedBaseManifest
     envelope: SchemeProofEnvelope
     tee_attestation: WavsSgxTeeAttestation | None
 
@@ -122,8 +160,35 @@ def derive_co_attestation_report_data(
     """Deriva `report_data` de 64 bytes delegando para `arkhe_tee::co_attestation` via `arkhe-native`."""
     scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
     native = _require_native()
+    return bytes(native.derive_co_attestation_report_data(scheme_str, action_digest, proof_digest))
+
+
+def derive_co_attestation_report_data_v1(
+    scheme_id: ProofSchemeId | str,
+    action_digest: bytes,
+    proof_digest: bytes,
+) -> bytes:
+    """Deriva `report_data` legado V1 (BLAKE3) de 64 bytes via `arkhe-native`."""
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
     return bytes(
-        native.derive_co_attestation_report_data(scheme_str, action_digest, proof_digest)
+        native.derive_co_attestation_report_data_v1(scheme_str, action_digest, proof_digest)
+    )
+
+
+def derive_co_attestation_report_data_with_workload(
+    scheme_id: ProofSchemeId | str,
+    action_digest: bytes,
+    proof_digest: bytes,
+    workload_id: bytes,
+) -> bytes:
+    """Deriva `report_data` canônico V2 (SHA-256) com `workload_id` de 32 bytes via `arkhe-native`."""
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
+    return bytes(
+        native.derive_co_attestation_report_data_with_workload(
+            scheme_str, action_digest, proof_digest, workload_id
+        )
     )
 
 
@@ -148,12 +213,16 @@ def _sign_tee_attestation(
     measurement_hex: str,
     report_data: bytes,
     issued_at_secs: int,
+    workload_id: bytes,
+    trusted_base_manifest_digest: bytes,
 ) -> str:
     msg = (
         CO_ATTESTATION_DOMAIN
         + measurement_hex.lower().encode("utf-8")
         + report_data
         + issued_at_secs.to_bytes(8, "big")
+        + workload_id
+        + trusted_base_manifest_digest
     )
     return hmac.new(attestor_secret, msg, hashlib.sha256).hexdigest()
 
@@ -220,19 +289,33 @@ class MultiSchemeProverRelayer:
         enclave_measurement_hex: str,
         attestor_id: str,
         issued_at_secs: int,
+        workload_id: bytes,
+        trusted_base_manifest: TrustedBaseManifest,
     ) -> CoAttestedProofBundle:
+        if len(workload_id) != 32:
+            raise ValueError("workload_id deve conter exatamente 32 bytes")
+        if not trusted_base_manifest.is_complete():
+            raise ValueError(REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST)
+        if trusted_base_manifest.enclave_measurement_hex.lower() != enclave_measurement_hex.lower():
+            raise ValueError(REJECTED_INVALID_TEE_ATTESTATION)
+
         envelope = SchemeProofEnvelope(
             proof_scheme_id=scheme_id,
             image_id_hex=image_id_hex,
             proof_bytes=proof_bytes,
             public_inputs_hex=tuple(public_inputs_hex),
         )
-        report_data = derive_co_attestation_report_data(
-            scheme_id, action_digest, envelope.proof_digest()
+        report_data = derive_co_attestation_report_data_with_workload(
+            scheme_id, action_digest, envelope.proof_digest(), workload_id
         )
         secret = self._attestor_secrets[attestor_id]
         sig = _sign_tee_attestation(
-            secret, enclave_measurement_hex, report_data, issued_at_secs
+            secret,
+            enclave_measurement_hex,
+            report_data,
+            issued_at_secs,
+            workload_id,
+            trusted_base_manifest.digest(),
         )
         tee = WavsSgxTeeAttestation(
             enclave_measurement_hex=enclave_measurement_hex.lower(),
@@ -244,13 +327,13 @@ class MultiSchemeProverRelayer:
         return CoAttestedProofBundle(
             model_id=model_id,
             action_digest=action_digest,
+            workload_id=workload_id,
+            trusted_base_manifest=trusted_base_manifest,
             envelope=envelope,
             tee_attestation=tee,
         )
 
-    def verify_bundle(
-        self, bundle: CoAttestedProofBundle, now_secs: int
-    ) -> tuple[bool, str]:
+    def verify_bundle(self, bundle: CoAttestedProofBundle, now_secs: int) -> tuple[bool, str]:
         scheme_id = bundle.envelope.proof_scheme_id
         bound = self._model_bindings.get(bundle.model_id)
         if bound is not None and bound != scheme_id:
@@ -269,19 +352,33 @@ class MultiSchemeProverRelayer:
         if all(c in "0x" for c in bundle.envelope.image_id_hex.lower()):
             return False, REJECTED_INVALID_PROOF
 
+        if len(bundle.action_digest) != 32 or len(bundle.workload_id) != 32:
+            return False, REJECTED_INVALID_TEE_ATTESTATION
+
+        if not bundle.trusted_base_manifest.is_complete():
+            return False, REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST
+
         if bundle.tee_attestation is None:
             return False, REJECTED_MISSING_TEE_ATTESTATION
 
         tee = bundle.tee_attestation
         if tee.enclave_measurement_hex.lower() not in self._pinned_measurements:
             return False, REJECTED_INVALID_TEE_ATTESTATION
+        if (
+            bundle.trusted_base_manifest.enclave_measurement_hex.lower()
+            != tee.enclave_measurement_hex.lower()
+        ):
+            return False, REJECTED_INVALID_TEE_ATTESTATION
         if tee.issued_at_secs <= 0 or tee.issued_at_secs > now_secs:
             return False, REJECTED_INVALID_TEE_ATTESTATION
         if now_secs - tee.issued_at_secs > self._max_tee_age_secs:
             return False, REJECTED_INVALID_TEE_ATTESTATION
 
-        expected_rd = derive_co_attestation_report_data(
-            scheme_id, bundle.action_digest, bundle.envelope.proof_digest()
+        expected_rd = derive_co_attestation_report_data_with_workload(
+            scheme_id,
+            bundle.action_digest,
+            bundle.envelope.proof_digest(),
+            bundle.workload_id,
         )
         if not hmac.compare_digest(tee.report_data, expected_rd):
             return False, REJECTED_INVALID_TEE_ATTESTATION
@@ -290,7 +387,12 @@ class MultiSchemeProverRelayer:
         if secret is None:
             return False, REJECTED_INVALID_TEE_ATTESTATION
         expected_sig = _sign_tee_attestation(
-            secret, tee.enclave_measurement_hex, expected_rd, tee.issued_at_secs
+            secret,
+            tee.enclave_measurement_hex,
+            expected_rd,
+            tee.issued_at_secs,
+            bundle.workload_id,
+            bundle.trusted_base_manifest.digest(),
         )
         if not hmac.compare_digest(tee.signature_hex, expected_sig):
             return False, REJECTED_INVALID_TEE_ATTESTATION
@@ -310,12 +412,16 @@ __all__ = [
     "ProofSchemePolicy",
     "ProofSchemeStatus",
     "REJECTED_DEPRECATED_PROOF_SCHEME",
+    "REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST",
     "REJECTED_INVALID_PROOF",
     "REJECTED_INVALID_TEE_ATTESTATION",
     "REJECTED_MISSING_TEE_ATTESTATION",
     "REJECTED_UNSUPPORTED_PROOF_SCHEME",
     "SchemeProofEnvelope",
+    "TrustedBaseManifest",
     "WavsSgxTeeAttestation",
     "derive_co_attestation_report_data",
+    "derive_co_attestation_report_data_v1",
     "derive_co_attestation_report_data_with_domain",
+    "derive_co_attestation_report_data_with_workload",
 ]

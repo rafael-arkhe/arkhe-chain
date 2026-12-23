@@ -1,7 +1,45 @@
 import { expect, type Page, test } from '@playwright/test';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = resolve(__dirname, '..');
+const EVIDENCE_SCHEMA = 'arkhe-enterprise/trusted-types-e2e/v1' as const;
+const EVIDENCE_PATH =
+  process.env.ARKHE_TT_EVIDENCE_PATH ||
+  resolve(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
 
 const REQUIRED_POLICIES = ['nextjs', 'nextjs#bundler'] as const;
 const ENTERPRISE_ROUTES = ['/', '/perfis', '/onboarding'] as const;
+
+/**
+ * Contrato do artefato `test-results/trusted-types-evidence.json` emitido pela
+ * suíte E2E de @arkhe/enterprise para composição da promoção em 3 fontes
+ * independentes (`static_gate`, `e2e_playwright`, `telemetry_7d`).
+ */
+type TrustedTypesEvidenceArtifact = {
+  schema: typeof EVIDENCE_SCHEMA;
+  app: 'arkhe-enterprise';
+  timestamp: string;
+  browser: string;
+  mode: 'enforce' | 'report-only';
+  routes_checked: string[];
+  hydration_violations: number;
+  isolated_worlds: {
+    iframe_about_blank_probed: boolean;
+    inner_html_blocked: boolean;
+    script_text_blocked: boolean;
+    worker_plain_string_blocked: boolean;
+    without_tt: number;
+  };
+  csp_header_enforced: boolean;
+  csp_header_report_only: boolean;
+  policies_named: string[];
+  allow_duplicates: boolean;
+  trusted_types_eval: boolean;
+  importmap_count: number;
+};
 
 type ViolationEntry = {
   source: string;
@@ -223,6 +261,19 @@ test.describe('Arkhe Enterprise - Trusted Types na hidratação, fonte única CS
       };
     });
 
+    const routeSummaries: Array<{
+      route: string;
+      status: number;
+      hydration_violations: number;
+      importmap_count: number;
+    }> = [];
+    let observedPolicies: string[] = [];
+    let observedEnforced = false;
+    let observedReportOnly = false;
+    let observedAllowDuplicates = false;
+    let observedTrustedTypesEval = false;
+    let totalImportMaps = 0;
+
     const cspConsoleErrors: string[] = [];
     let captureConsoleCspErrors = true;
     page.on('console', (msg) => {
@@ -253,6 +304,11 @@ test.describe('Arkhe Enterprise - Trusted Types na hidratação, fonte única CS
       const reportOnlyCsp = reportOnlyHeaders[0]?.value || '';
       const combinedCsp = `${enforceCsp}; ${reportOnlyCsp}`;
 
+      const hasEnforcedRequireTt = /require-trusted-types-for\s+'script'/i.test(enforceCsp);
+      const hasReportOnlyRequireTt = /require-trusted-types-for\s+'script'/i.test(reportOnlyCsp);
+      const hasAllowDuplicates = /allow-duplicates/i.test(combinedCsp);
+      const hasTrustedTypesEval = /'trusted-types-eval'/i.test(combinedCsp);
+
       expect(
         reportOnlyCsp.match(/require-trusted-types-for\s+'script'/gi)?.length ?? 0,
         `Rota ${route}: require-trusted-types-for 'script' não pode estar duplicado em CSP-Report-Only (${reportOnlyCsp})`,
@@ -262,9 +318,9 @@ test.describe('Arkhe Enterprise - Trusted Types na hidratação, fonte única CS
         `Rota ${route}: Reporting-Endpoints deve apontar para /api/csp-report`,
       ).toBe('csp-endpoint="/api/csp-report"');
 
-      const policies = parseTrustedTypesPolicies(reportOnlyCsp);
-      expect(/allow-duplicates/i.test(combinedCsp), `Rota ${route}: allow-duplicates é proibido`).toBe(false);
-      expect(/'trusted-types-eval'/i.test(combinedCsp), `Rota ${route}: 'trusted-types-eval' é proibido`).toBe(false);
+      const policies = parseTrustedTypesPolicies(hasEnforcedRequireTt ? enforceCsp : reportOnlyCsp);
+      expect(hasAllowDuplicates, `Rota ${route}: allow-duplicates é proibido`).toBe(false);
+      expect(hasTrustedTypesEval, `Rota ${route}: 'trusted-types-eval' é proibido`).toBe(false);
       expect(
         policies.includes('default'),
         `Rota ${route}: política wildcard 'default' não deve estar declarada (${policies.join(' ')})`,
@@ -276,12 +332,20 @@ test.describe('Arkhe Enterprise - Trusted Types na hidratação, fonte única CS
         ).toBe(true);
       }
 
+      observedEnforced = hasEnforcedRequireTt;
+      observedReportOnly = hasReportOnlyRequireTt;
+      observedPolicies = policies;
+      observedAllowDuplicates = observedAllowDuplicates || hasAllowDuplicates;
+      observedTrustedTypesEval = observedTrustedTypesEval || hasTrustedTypesEval;
+
       const audit = await page.evaluate(() => {
         const ttViolations = window.__ttProbe ? window.__ttProbe.getTrustedTypeViolations() : [];
         const workerCalls = window.__ttProbe ? window.__ttProbe.getWorkerCalls() : [];
         const importMaps = document.querySelectorAll('script[type="importmap"]').length;
         return { ttViolations, workerCalls, importMaps };
       });
+
+      totalImportMaps += audit.importMaps;
 
       expect(
         audit.ttViolations,
@@ -296,6 +360,13 @@ test.describe('Arkhe Enterprise - Trusted Types na hidratação, fonte única CS
         cspConsoleErrors.slice(consoleErrorsBefore),
         `Rota ${route}: erros de CSP no console durante hidratação`,
       ).toEqual([]);
+
+      routeSummaries.push({
+        route,
+        status: response!.status(),
+        hydration_violations: audit.ttViolations.length,
+        importmap_count: audit.importMaps,
+      });
     }
 
     // Sonda de isolamento cross-realm em iframe about:blank e auditoria de Worker sem TrustedScriptURL
@@ -450,6 +521,49 @@ test.describe('Arkhe Enterprise - Trusted Types na hidratação, fonte única CS
         crossRealmProbe.withoutTt,
         'Nenhum sink ou realm isolado pode escapar da política Trusted Types (withoutTt === 0)',
       ).toBe(0);
+
+      const evidence: TrustedTypesEvidenceArtifact = {
+        schema: EVIDENCE_SCHEMA,
+        app: 'arkhe-enterprise',
+        timestamp: new Date().toISOString(),
+        browser: browserName,
+        mode: observedEnforced ? 'enforce' : 'report-only',
+        routes_checked: routeSummaries.map((r) => r.route),
+        hydration_violations: routeSummaries.reduce((acc, r) => acc + r.hydration_violations, 0),
+        isolated_worlds: {
+          iframe_about_blank_probed: true,
+          inner_html_blocked: crossRealmProbe.iframeInnerHtmlDetected,
+          script_text_blocked: crossRealmProbe.iframeScriptTextDetected,
+          worker_plain_string_blocked: crossRealmProbe.workerPlainStringDetected,
+          without_tt: crossRealmProbe.withoutTt,
+        },
+        csp_header_enforced: observedEnforced,
+        csp_header_report_only: observedReportOnly,
+        policies_named: observedPolicies,
+        allow_duplicates: observedAllowDuplicates,
+        trusted_types_eval: observedTrustedTypesEval,
+        importmap_count: totalImportMaps,
+      };
+      mkdirSync(dirname(EVIDENCE_PATH), { recursive: true });
+      writeFileSync(EVIDENCE_PATH, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
+
+      expect(
+        existsSync(EVIDENCE_PATH),
+        `Artefato de evidência Trusted Types deve ser gravado em ${EVIDENCE_PATH}`,
+      ).toBe(true);
+      const persistedEvidence = JSON.parse(
+        readFileSync(EVIDENCE_PATH, 'utf8'),
+      ) as TrustedTypesEvidenceArtifact;
+      expect(persistedEvidence.schema).toBe(EVIDENCE_SCHEMA);
+      expect(persistedEvidence.app).toBe('arkhe-enterprise');
+      expect(persistedEvidence.browser).toBe('chromium');
+      expect(persistedEvidence.routes_checked).toEqual([...ENTERPRISE_ROUTES]);
+      expect(persistedEvidence.hydration_violations).toBe(0);
+      expect(persistedEvidence.isolated_worlds.iframe_about_blank_probed).toBe(true);
+      expect(persistedEvidence.isolated_worlds.inner_html_blocked).toBe(true);
+      expect(persistedEvidence.isolated_worlds.script_text_blocked).toBe(true);
+      expect(persistedEvidence.isolated_worlds.worker_plain_string_blocked).toBe(true);
+      expect(persistedEvidence.isolated_worlds.without_tt).toBe(0);
     }
   });
 });

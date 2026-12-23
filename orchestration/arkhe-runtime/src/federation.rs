@@ -50,7 +50,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_federation_proto::{
-    advance_logical_clock, canonical_commit_certificate_digest, connect_mtls_channel,
+    advance_logical_clock, apply_server_resilience, canonical_commit_certificate_digest,
     contains_phenomenal_consciousness_claim, ensure_protocol_version, logical_clock_lt,
     sign_attestation, sign_authority_token, sign_correlated_audit_record, sign_evidence,
     sign_quarantine_ack, sign_quarantine_order, sign_receipt, validate_acal_tau_discipline,
@@ -65,10 +65,10 @@ use arkhe_federation_proto::{
     EvidenceEnvelope as ProtoEvidenceEnvelope, ExecutionReceipt, FederationQuarantineService,
     FederationQuarantineServiceClient, FederationQuarantineServiceServer, FormalVerdict,
     FormalVerificationServiceClient, HubChannelConfig, HubClientRegistry, HubEndpointSpec,
-    LogicalClock, MtlsMaterials, NetworkQuarantineOrder, OodHoldState, PersistentHubClientRegistry,
-    PrepareVote, ProposeRequest, ProposeVerdictRequest, QuarantineAck,
-    WorkIntent as ProtoWorkIntent, WorkloadIdentityBinding, PROTOCOL_VERSION,
-    REQUIRED_LEAN_KERNEL_MODE,
+    LogicalClock, MtlsMaterials, MtlsServerResilienceConfig, NetworkQuarantineOrder, OodHoldState,
+    PersistentHubClientRegistry, PrepareVote, ProposeRequest, ProposeVerdictRequest, QuarantineAck,
+    QuarantineFanoutRetryPolicy, WorkIntent as ProtoWorkIntent, WorkloadIdentityBinding,
+    PROTOCOL_VERSION, REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
@@ -257,16 +257,6 @@ impl FederationCoordinator {
                         .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
                 )
             };
-        let pending_on_boot = quarantine_ledger
-            .pending_reconciliation_entries()
-            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
-        if !pending_on_boot.is_empty() {
-            tracing::warn!(
-                instance_id = %config.instance_id,
-                pending_count = pending_on_boot.len(),
-                "FAIL_CLOSED: quarentena L10 recarregada no boot com entradas em reconciliação pendente"
-            );
-        }
         let seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore> =
             if let Some(ref audit_path) = config.correlated_audit_path {
                 Arc::new(
@@ -279,6 +269,26 @@ impl FederationCoordinator {
                         .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
                 )
             };
+        let rehydrated_seam_s7 = seam_s7_authority_store
+            .list_active()
+            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        if !rehydrated_seam_s7.is_empty() {
+            tracing::info!(
+                instance_id = %config.instance_id,
+                active_seam_s7_count = rehydrated_seam_s7.len(),
+                "autoridades Seam S7 ativas reidratadas do WAL durável no boot"
+            );
+        }
+        let pending_on_boot = quarantine_ledger
+            .pending_reconciliation_entries()
+            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        if !pending_on_boot.is_empty() {
+            tracing::warn!(
+                instance_id = %config.instance_id,
+                pending_count = pending_on_boot.len(),
+                "FAIL_CLOSED: quarentena L10 recarregada no boot com entradas em reconciliação pendente"
+            );
+        }
         let channel_cfg = HubChannelConfig::with_rpc_timeout(config.rpc_timeout);
         let client_registry: Arc<dyn HubClientRegistry> = Arc::new(
             PersistentHubClientRegistry::new(config.mtls.clone(), channel_cfg),
@@ -504,8 +514,7 @@ impl FederationCoordinator {
         }
     }
 
-    /// Injeta um [`SeamS7AuthorityStore`] durável explícito para persistência e reidratação
-    /// dos tokens `AuthorityToken` publicados no Seam S7.
+    /// Injeta um [`SeamS7AuthorityStore`] durável explícito para persistência de autoridades Seam S7.
     #[must_use]
     pub fn with_seam_s7_authority_store(mut self, store: Arc<dyn SeamS7AuthorityStore>) -> Self {
         self.seam_s7_authority_store = store;
@@ -534,13 +543,7 @@ impl FederationCoordinator {
         trigger_digest: [u8; 32],
         trigger_reason: &str,
     ) -> Result<Vec<String>, FederationError> {
-        let active_tokens = self.seam_s7_authority_store.list_active().map_err(|e| {
-            FederationError::SeamS7RevocationFailed {
-                reason: format!(
-                    "falha ao ler SeamS7AuthorityStore durante revogação em cascata ({trigger_reason}): {e}"
-                ),
-            }
-        })?;
+        let active_tokens = self.active_seam_s7_authorities();
         if active_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -565,10 +568,6 @@ impl FederationCoordinator {
             return Ok(Vec::new());
         };
 
-        let revoked_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let mut revoked_txs = Vec::new();
         let mut errors = Vec::new();
 
@@ -583,13 +582,14 @@ impl FederationCoordinator {
                 .await
             {
                 Ok(tx_hash) => {
-                    if let Err(store_err) = self.seam_s7_authority_store.record_revoked(
+                    let revoked_at_unix = current_unix_secs();
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
                         &token.token_id,
                         revoked_at_unix,
                         &tx_hash,
                     ) {
                         errors.push(format!(
-                            "token={}: falha ao persistir revogação no WAL Seam S7: {store_err}",
+                            "token={} (WAL revoke persist failed): {wal_err}",
                             token.token_id
                         ));
                     } else {
@@ -654,13 +654,7 @@ impl FederationCoordinator {
                 .await;
         }
         let matching: Vec<PublishedSeamS7Authority> = self
-            .seam_s7_authority_store
-            .list_active()
-            .map_err(|e| FederationError::SeamS7RevocationFailed {
-                reason: format!(
-                    "falha ao ler SeamS7AuthorityStore durante revogação L9 ({reason}): {e}"
-                ),
-            })?
+            .active_seam_s7_authorities()
             .into_iter()
             .filter(|t| t.proposal_hash == proposal_hash)
             .collect();
@@ -688,10 +682,6 @@ impl FederationCoordinator {
             return Ok(Vec::new());
         };
 
-        let revoked_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let mut revoked_txs = Vec::new();
         let mut errors = Vec::new();
         for token in &matching {
@@ -705,13 +695,14 @@ impl FederationCoordinator {
                 .await
             {
                 Ok(tx_hash) => {
-                    if let Err(store_err) = self.seam_s7_authority_store.record_revoked(
+                    let revoked_at_unix = current_unix_secs();
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
                         &token.token_id,
                         revoked_at_unix,
                         &tx_hash,
                     ) {
                         errors.push(format!(
-                            "token={}: falha ao persistir revogação L9 no WAL Seam S7: {store_err}",
+                            "token={} (WAL revoke persist failed): {wal_err}",
                             token.token_id
                         ));
                     } else {
@@ -1018,6 +1009,90 @@ impl FederationCoordinator {
         controller.consume_seam_s7_revocation(signal, credentials, forensic_state_digest_hex)
     }
 
+    /// Propaga uma [`NetworkQuarantineOrder`] assinada para um hub par reutilizando o pool mTLS
+    /// persistente (`self.client_registry`), registrando saúde/latência EWMA (`self.health_tracker`)
+    /// e aplicando retentativa limitada (`QuarantineFanoutRetryPolicy`) apenas em falhas transitórias.
+    fn propagate_quarantine_to_peer(
+        &self,
+        peer: RegionalHubEndpoint,
+        order: NetworkQuarantineOrder,
+    ) -> impl std::future::Future<Output = Result<(String, QuarantineAck), String>> + Send + 'static
+    {
+        let registry = Arc::clone(&self.client_registry);
+        let health_tracker = Arc::clone(&self.health_tracker);
+        let rpc_timeout = self.config.rpc_timeout;
+        let retry_policy = QuarantineFanoutRetryPolicy::default();
+        async move {
+            let url = peer
+                .quarantine_url
+                .as_deref()
+                .ok_or_else(|| format!("peer {} missing quarantine_url", peer.hub_id))?;
+            let domain = peer
+                .quarantine_server_domain
+                .as_deref()
+                .ok_or_else(|| format!("peer {} missing quarantine_server_domain", peer.hub_id))?;
+            let spec = HubEndpointSpec::new(url, domain);
+            let expected_order_id = order.order_id.clone();
+
+            for attempt in 0..=retry_policy.max_retries {
+                let started = Instant::now();
+                let ch = match registry.get_channel(&spec).await {
+                    Ok(ch) => ch,
+                    Err(e) => {
+                        health_tracker.record_failure(&peer.hub_id, started.elapsed());
+                        return Err(format!("peer {} mTLS connect failed: {e}", peer.hub_id));
+                    }
+                };
+                let mut client = FederationQuarantineServiceClient::new(ch);
+                let mut req = tonic::Request::new(order.clone());
+                req.set_timeout(rpc_timeout);
+                match client.propagate_quarantine(req).await {
+                    Ok(resp) => {
+                        let ack = resp.into_inner();
+                        if let Err(e) = verify_quarantine_ack(&ack, &peer.hub_verifying_key) {
+                            health_tracker.record_failure(&peer.hub_id, started.elapsed());
+                            return Err(format!("peer {} invalid QuarantineAck: {e}", peer.hub_id));
+                        }
+                        if !ack.quarantine_active {
+                            health_tracker.record_failure(&peer.hub_id, started.elapsed());
+                            return Err(format!(
+                                "peer {} returned quarantine_active=false",
+                                peer.hub_id
+                            ));
+                        }
+                        if ack.order_id != expected_order_id {
+                            health_tracker.record_failure(&peer.hub_id, started.elapsed());
+                            return Err(format!(
+                                "peer {} returned mismatched order_id '{}' (expected '{}')",
+                                peer.hub_id, ack.order_id, expected_order_id
+                            ));
+                        }
+                        health_tracker.record_success(&peer.hub_id, started.elapsed());
+                        return Ok((peer.hub_id, ack));
+                    }
+                    Err(status) => {
+                        health_tracker.record_failure(&peer.hub_id, started.elapsed());
+                        if attempt < retry_policy.max_retries
+                            && retry_policy.is_retryable_status(&status)
+                        {
+                            tokio::time::sleep(retry_policy.backoff_for_retry(attempt)).await;
+                            continue;
+                        }
+                        return Err(format!(
+                            "peer {} propagate_quarantine failed: {status}",
+                            peer.hub_id
+                        ));
+                    }
+                }
+            }
+
+            Err(format!(
+                "peer {} propagate_quarantine exhausted retry budget",
+                peer.hub_id
+            ))
+        }
+    }
+
     /// Reconcilia uma entrada de quarentena L10 pendente (`Prepare`, `Execute` ou
     /// `ReconciliationRequired`) reenviando a ordem assinada aos `pending_peer_hub_ids`
     /// e avançando para `EffectLedgerState::Commit` somente quando todos confirmarem.
@@ -1094,56 +1169,15 @@ impl FederationCoordinator {
             }
         }
 
-        let mtls = self.config.mtls.clone();
-        let rpc_timeout = self.config.rpc_timeout;
-        let expected_order_id = order.order_id.clone();
-        let fanout_futs = target_peers.iter().map(|peer| {
-            let peer = peer.clone();
-            let order_c = order.clone();
-            let mtls_c = mtls.clone();
-            let expected_id = expected_order_id.clone();
-            async move {
-                let url = peer
-                    .quarantine_url
-                    .as_deref()
-                    .ok_or_else(|| format!("peer {} missing quarantine_url", peer.hub_id))?;
-                let domain = peer.quarantine_server_domain.as_deref().ok_or_else(|| {
-                    format!("peer {} missing quarantine_server_domain", peer.hub_id)
-                })?;
-                let ch = connect_mtls_channel(url, domain, &mtls_c, rpc_timeout)
-                    .await
-                    .map_err(|e| format!("peer {} mTLS connect failed: {e}", peer.hub_id))?;
-                let mut client = FederationQuarantineServiceClient::new(ch);
-                let mut req = tonic::Request::new(order_c);
-                req.set_timeout(rpc_timeout);
-                let ack = client
-                    .propagate_quarantine(req)
-                    .await
-                    .map_err(|s| format!("peer {} propagate_quarantine failed: {s}", peer.hub_id))?
-                    .into_inner();
-                verify_quarantine_ack(&ack, &peer.hub_verifying_key)
-                    .map_err(|e| format!("peer {} invalid QuarantineAck: {e}", peer.hub_id))?;
-                if !ack.quarantine_active {
-                    return Err(format!(
-                        "peer {} returned quarantine_active=false",
-                        peer.hub_id
-                    ));
-                }
-                if ack.order_id != expected_id {
-                    return Err(format!(
-                        "peer {} returned mismatched order_id '{}' (expected '{}')",
-                        peer.hub_id, ack.order_id, expected_id
-                    ));
-                }
-                Ok::<String, String>(peer.hub_id)
-            }
-        });
+        let fanout_futs = target_peers
+            .iter()
+            .map(|peer| self.propagate_quarantine_to_peer(peer.clone(), order.clone()));
 
         let outcome =
             collect_quorum_concurrently(fanout_futs, target_peers.len(), |_, _| false).await;
 
         let mut acked_set: BTreeSet<String> = entry.acked_peer_hub_ids.into_iter().collect();
-        for (_, hub_id) in &outcome.successes {
+        for (_, (hub_id, _)) in &outcome.successes {
             acked_set.insert(hub_id.clone());
         }
 
@@ -1441,6 +1475,12 @@ impl FederationCoordinator {
         Ok(Arc::new(coordinator))
     }
 
+    /// Retorna os parâmetros canônicos de resiliência HTTP/2 aplicados em `spawn_quarantine_grpc_server`.
+    #[must_use]
+    pub fn quarantine_server_resilience_config() -> MtlsServerResilienceConfig {
+        MtlsServerResilienceConfig::default()
+    }
+
     /// Sobe o servidor gRPC mTLS `FederationQuarantineServiceServer` caso
     /// `quarantine_listen_addr` esteja configurado no [`FederationConfig`].
     pub async fn spawn_quarantine_grpc_server(
@@ -1451,11 +1491,15 @@ impl FederationCoordinator {
             return Ok(None);
         };
         let tls = self.config.mtls.server_tls_config();
+        let resilience = Self::quarantine_server_resilience_config();
         let builder = tonic::transport::Server::builder()
             .tls_config(tls)
             .map_err(|e| {
                 FederationError::InvalidConfig(format!("invalid quarantine mTLS config: {e}"))
             })?;
+        let builder = apply_server_resilience(builder, &resilience).map_err(|e| {
+            FederationError::InvalidConfig(format!("invalid quarantine resilience config: {e}"))
+        })?;
         let listener = tokio::net::TcpListener::bind(listen_addr)
             .await
             .map_err(|e| FederationError::ServiceUnavailable {
@@ -2445,11 +2489,10 @@ impl FederationCoordinator {
                         envelope: seam_s7_envelope.clone(),
                         tx_hash: tx_hash.clone(),
                     };
-                    if let Err(store_err) = self.seam_s7_authority_store.record_published(published)
-                    {
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_published(published) {
                         let err = FederationError::SeamS7PublicationFailed {
                             reason: format!(
-                                "falha ao persistir AuthorityToken no WAL Seam S7: {store_err}"
+                                "falha ao persistir AuthorityToken no WAL Seam S7: {wal_err}"
                             ),
                         };
                         self.record_block(
@@ -3269,54 +3312,11 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?;
             } else {
-                // Fan-out paralelo da NetworkQuarantineOrder assinada para todos os peers obrigatórios.
-                let mtls = self.coordinator.config.mtls.clone();
-                let rpc_timeout = self.coordinator.config.rpc_timeout;
-                let expected_order_id = order.order_id.clone();
+                // Fan-out paralelo da NetworkQuarantineOrder assinada para todos os peers obrigatórios
+                // reutilizando o pool mTLS persistente (`client_registry`) e o rastreador EWMA (`health_tracker`).
                 let fanout_futs = quarantine_peers.iter().map(|peer| {
-                    let peer = peer.clone();
-                    let order_c = order.clone();
-                    let mtls_c = mtls.clone();
-                    let expected_id = expected_order_id.clone();
-                    async move {
-                        let url = peer.quarantine_url.as_deref().ok_or_else(|| {
-                            format!("peer {} missing quarantine_url", peer.hub_id)
-                        })?;
-                        let domain = peer.quarantine_server_domain.as_deref().ok_or_else(|| {
-                            format!("peer {} missing quarantine_server_domain", peer.hub_id)
-                        })?;
-                        let ch = connect_mtls_channel(url, domain, &mtls_c, rpc_timeout)
-                            .await
-                            .map_err(|e| {
-                                format!("peer {} mTLS connect failed: {e}", peer.hub_id)
-                            })?;
-                        let mut client = FederationQuarantineServiceClient::new(ch);
-                        let mut req = tonic::Request::new(order_c);
-                        req.set_timeout(rpc_timeout);
-                        let ack = client
-                            .propagate_quarantine(req)
-                            .await
-                            .map_err(|s| {
-                                format!("peer {} propagate_quarantine failed: {s}", peer.hub_id)
-                            })?
-                            .into_inner();
-                        verify_quarantine_ack(&ack, &peer.hub_verifying_key).map_err(|e| {
-                            format!("peer {} invalid QuarantineAck: {e}", peer.hub_id)
-                        })?;
-                        if !ack.quarantine_active {
-                            return Err(format!(
-                                "peer {} returned quarantine_active=false",
-                                peer.hub_id
-                            ));
-                        }
-                        if ack.order_id != expected_id {
-                            return Err(format!(
-                                "peer {} returned mismatched order_id '{}' (expected '{}')",
-                                peer.hub_id, ack.order_id, expected_id
-                            ));
-                        }
-                        Ok::<(String, QuarantineAck), String>((peer.hub_id, ack))
-                    }
+                    self.coordinator
+                        .propagate_quarantine_to_peer(peer.clone(), order.clone())
                 });
                 let outcome =
                     collect_quorum_concurrently(fanout_futs, quarantine_peers.len(), |_, _| false)
