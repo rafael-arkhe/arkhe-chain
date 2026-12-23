@@ -28,8 +28,6 @@ import {
   buildInviteRegistrationLink,
   formatIssuedInvitesBulkCopy,
   parseBulkInviteInput,
-  readValidatedPemFile,
-  resetFormFileInput,
   signLocally,
   type BulkInviteRow,
 } from '@/lib/client';
@@ -37,6 +35,11 @@ import { canAccessRoute, type User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
+import {
+  PemKeyFileInput,
+  withValidatedPemKey,
+  type PemKeyFileInputHandle,
+} from '@/components/pem-key-file-input';
 import { resolveDefaultAccountAction } from '@/lib/governance-action';
 import { useAnnounce } from '@/components/providers';
 import { triggerBlobDownload } from '@/lib/audit-client.mjs';
@@ -275,6 +278,9 @@ function EquipeContent() {
   const confirmFallbackRef = useRef<HTMLElement | null>(null);
   const inviteSearchRef = useRef<HTMLInputElement | null>(null);
   const activationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const roleKeyInputRef = useRef<PemKeyFileInputHandle | null>(null);
+  const accountKeyInputRef = useRef<PemKeyFileInputHandle | null>(null);
+  const activationKeyInputRef = useRef<PemKeyFileInputHandle | null>(null);
   const [copiedId, setCopiedId] = useState('');
 
   useEffect(() => {
@@ -1341,10 +1347,8 @@ function EquipeContent() {
                       onSubmit={event => {
                         event.preventDefault();
                         const form = event.currentTarget;
-                        const file = new FormData(form).get('governanceKey') as File | null;
                         void runOperation(async () => {
-                          try {
-                            const pem = await readValidatedPemFile(file);
+                          await withValidatedPemKey(roleKeyInputRef.current, async pem => {
                             const challenge = await api<{ id: string; statement: string }>(
                               `team/members/${selectedMember.id}/role-challenge`,
                               { role: targetRole },
@@ -1358,9 +1362,7 @@ function EquipeContent() {
                             setMemberDrawerSuccess(
                               `Papel de ${selectedMember.name} atualizado para ${roleLabel(targetRole)} com assinatura local. Sessões anteriores foram encerradas.`,
                             );
-                          } finally {
-                            resetFormFileInput(form, 'governanceKey');
-                          }
+                          });
                         }, 'member');
                       }}
                     >
@@ -1378,10 +1380,13 @@ function EquipeContent() {
                             <option value="reviewer">Revisão</option>
                           </select>
                         </label>
-                        <label>
-                          Chave de governança (.pem)
-                          <input type="file" accept=".pem" name="governanceKey" required />
-                        </label>
+                        <PemKeyFileInput
+                          ref={roleKeyInputRef}
+                          label="Chave de governança (.pem)"
+                          name="governanceKey"
+                          required
+                          disabled={busy}
+                        />
                         <label className="checkbox">
                           <input type="checkbox" required />
                           Registrar transição na trilha de auditoria local com assinatura
@@ -1408,10 +1413,8 @@ function EquipeContent() {
                       onSubmit={event => {
                         event.preventDefault();
                         const form = event.currentTarget;
-                        const file = new FormData(form).get('ownerKey') as File | null;
                         void runOperation(async () => {
-                          try {
-                            const pem = await readValidatedPemFile(file);
+                          await withValidatedPemKey(accountKeyInputRef.current, async pem => {
                             const challenge = await api<{ id: string; statement: string }>(
                               `accounts/${selectedMember.id}/challenge`,
                               {
@@ -1433,9 +1436,7 @@ function EquipeContent() {
                                 ? 'Código de recuperação gerado (válido por 24h). Entregue-o por canal independente.'
                                 : 'Decisão assinada registrada e sessões anteriores encerradas.',
                             );
-                          } finally {
-                            resetFormFileInput(form, 'ownerKey');
-                          }
+                          });
                         }, 'member');
                       }}
                     >
@@ -1488,10 +1489,13 @@ function EquipeContent() {
                             ) : null}
                           </>
                         ) : null}
-                        <label>
-                          Chave de governança (.pem)
-                          <input type="file" accept=".pem" name="ownerKey" required />
-                        </label>
+                        <PemKeyFileInput
+                          ref={accountKeyInputRef}
+                          label="Chave de governança (.pem)"
+                          name="ownerKey"
+                          required
+                          disabled={busy}
+                        />
                         <label className="checkbox">
                           <input type="checkbox" required />
                           Conferi a identidade e autorizo esta ação assinada.
@@ -1786,11 +1790,8 @@ function EquipeContent() {
                     className="panel credential-review"
                     onSubmit={event => {
                       event.preventDefault();
-                      const form = event.currentTarget;
-                      const file = new FormData(form).get('governanceKey') as File | null;
                       void runOperation(async () => {
-                        try {
-                          const pem = await readValidatedPemFile(file);
+                        await withValidatedPemKey(activationKeyInputRef.current, async pem => {
                           const challenge = await api<{ statement: string }>(
                             `credentials/requests/${reviewingActivation.id}/challenge`,
                           );
@@ -1802,9 +1803,7 @@ function EquipeContent() {
                           setSuccess(
                             'Credencial ativada com assinatura da governança. A identidade já pode acessar o ambiente.',
                           );
-                        } finally {
-                          resetFormFileInput(form, 'governanceKey');
-                        }
+                        });
                       });
                     }}
                   >
@@ -1834,10 +1833,13 @@ function EquipeContent() {
                       Confira a identidade e o fingerprint por um canal independente antes de
                       ativar. A assinatura vincula esta pessoa, este papel e esta chave.
                     </Notice>
-                    <label>
-                      Sua chave de governança Ed25519 (.pem)
-                      <input type="file" accept=".pem" name="governanceKey" required disabled={busy} />
-                    </label>
+                    <PemKeyFileInput
+                      ref={activationKeyInputRef}
+                      label="Sua chave de governança Ed25519 (.pem)"
+                      name="governanceKey"
+                      required
+                      disabled={busy}
+                    />
                     <label className="checkbox">
                       <input type="checkbox" required disabled={busy} />
                       Conferi a identidade, o papel e a chave pública e autorizo esta ativação.

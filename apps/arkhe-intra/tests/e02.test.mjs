@@ -7,7 +7,15 @@ import { createRequire } from 'node:module';
 import { root } from '../lib/paths.mjs';
 import { E02InputError, normalizeRequest, verifyE02 } from '../lib/e02.mjs';
 import { isCompleteE02Report } from '../lib/e02-report.mjs';
-import { verifyE02Browser, createMmr, parseArtifact, unbase58, base58 } from '../lib/e02-browser.mjs';
+import {
+  MAX_E02_UPLOAD_BYTES,
+  validateE02UploadFile,
+  verifyE02Browser,
+  createMmr,
+  parseArtifact,
+  unbase58,
+  base58,
+} from '../lib/e02-browser.mjs';
 
 const require = createRequire(import.meta.url);
 const wasm = require(resolve(root, 'verification/crates/arkhe-verify-wasm/pkg/arkhe_verify_wasm.js'));
@@ -203,4 +211,62 @@ test('externally expected leaf count rejects even an internally coherent packet'
   for (const invalid of [0, -1, 1.5, '2', 4097]) {
     assert.equal(browserVerify({ expectedLeafCount: invalid }).reason, 'INVALID_INPUT');
   }
+});
+
+test('validateE02UploadFile rejects empty and oversized files and accepts valid bounds', () => {
+  assert.equal(MAX_E02_UPLOAD_BYTES, 262144);
+  assert.deepEqual(validateE02UploadFile({ name: 'empty.json', size: 0 }), {
+    ok: false,
+    reason: 'empty',
+  });
+  assert.deepEqual(validateE02UploadFile({ name: 'neg.json', size: -1 }), {
+    ok: false,
+    reason: 'empty',
+  });
+  assert.deepEqual(validateE02UploadFile({ name: 'nan.json', size: Number.NaN }), {
+    ok: false,
+    reason: 'empty',
+  });
+  assert.deepEqual(validateE02UploadFile({ name: 'min.json', size: 1 }), { ok: true });
+  assert.deepEqual(validateE02UploadFile({ name: 'max.json', size: 262144 }), { ok: true });
+  assert.deepEqual(validateE02UploadFile({ name: 'huge.json', size: 262145 }), {
+    ok: false,
+    reason: 'tooLarge',
+  });
+});
+
+test('E02Verifier validates uploads, clears slot state on validation/read errors, and defers Blob URL revocation', () => {
+  const verifierPath = fileURLToPath(new URL('../components/e02-verifier.tsx', import.meta.url));
+  const verifierSrc = readFileSync(verifierPath, 'utf8');
+  const catalogPath = resolve(root, 'packages/i18n-pt-br/catalogs/e02.pt-br.json');
+  const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'));
+
+  assert.ok(catalog['error.fileEmpty'], 'e02.pt-br.json deve definir error.fileEmpty');
+  assert.ok(catalog['error.fileTooLarge'], 'e02.pt-br.json deve definir error.fileTooLarge');
+  assert.ok(catalog['error.fileReadFailed'], 'e02.pt-br.json deve definir error.fileReadFailed');
+
+  assert.match(verifierSrc, /validateE02UploadFile\(file\)/);
+  assert.doesNotMatch(verifierSrc, /if\s*\(\s*file\.size\s*>\s*262144\s*\)/);
+
+  const clearHelperMatch = verifierSrc.match(/  function\s+clearSlotOnError\([\s\S]*?\r?\n  \}/);
+  assert.ok(clearHelperMatch, 'E02Verifier deve definir clearSlotOnError para limpar o slot em erro');
+  const clearHelper = clearHelperMatch[0];
+  assert.match(clearHelper, /setTexts\(\(current\)\s*=>\s*\(\{\s*\.\.\.current,\s*\[key\]:\s*''\s*\}\)\)/);
+  assert.match(clearHelper, /setNames\(\(current\)\s*=>\s*\(\{\s*\.\.\.current,\s*\[key\]:\s*''\s*\}\)\)/);
+  assert.match(clearHelper, /setResult\(null\)/);
+  assert.match(clearHelper, /setDialogOpen\(false\)/);
+  assert.match(clearHelper, /setIsDemo\(/);
+  assert.match(clearHelper, /setError\(message\)/);
+
+  const loadMatch = verifierSrc.match(/  async\s+function\s+load\([\s\S]*?\r?\n  \}/);
+  assert.ok(loadMatch, 'E02Verifier deve definir load(key, file)');
+  const loadBody = loadMatch[0];
+  assert.match(loadBody, /if\s*\(!validation\.ok\)[\s\S]*clearSlotOnError\([\s\S]*t\('error\.fileEmpty'\)[\s\S]*t\('error\.fileTooLarge'\)/);
+  assert.match(loadBody, /try\s*\{[\s\S]*await\s+file\.text\(\)[\s\S]*\}\s*catch\s*\{[\s\S]*clearSlotOnError\(key,\s*t\('error\.fileReadFailed'\)\)/);
+
+  const downloadMatch = verifierSrc.match(/  function\s+download\(\)[\s\S]*?\r?\n  \}/);
+  assert.ok(downloadMatch, 'E02Verifier deve definir download()');
+  const downloadBody = downloadMatch[0];
+  assert.match(downloadBody, /setTimeout\(\(\)\s*=>\s*URL\.revokeObjectURL\(url\),\s*1000\)/);
+  assert.doesNotMatch(downloadBody, /link\.click\(\);\s*URL\.revokeObjectURL\(url\);/);
 });

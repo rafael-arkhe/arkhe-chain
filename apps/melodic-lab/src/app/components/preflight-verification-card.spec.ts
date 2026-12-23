@@ -219,4 +219,110 @@ describe('PreflightVerificationCard', () => {
     expect(copyBtn?.textContent).toContain('Erro ao copiar');
     expect(copyStatus?.textContent).toContain('Erro ao copiar');
   });
+
+  it('cancels previous timer on consecutive clicks and preserves error status when a subsequent copy fails', async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await TestBed.configureTestingModule({
+      imports: [PreflightVerificationCard],
+      providers: [provideMelodicLabIcons()],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(PreflightVerificationCard);
+    fixture.componentRef.setInput('report', makeReport());
+    fixture.detectChanges();
+
+    await fixture.componentInstance.copyCommand();
+    expect(fixture.componentInstance.copiedCommand()).toBe(true);
+
+    vi.advanceTimersByTime(1500);
+    const clearsBeforeSecondCopy = clearTimeoutSpy.mock.calls.length;
+    await fixture.componentInstance.copyCommand();
+    expect(fixture.componentInstance.copiedCommand()).toBe(true);
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeSecondCopy);
+
+    vi.advanceTimersByTime(1000);
+    expect(fixture.componentInstance.copiedCommand()).toBe(true);
+
+    const clearsBeforeError = clearTimeoutSpy.mock.calls.length;
+    await fixture.componentInstance.copyCommand();
+    expect(fixture.componentInstance.copiedCommand()).toBe(false);
+    expect(fixture.componentInstance.copyError()).toBe(true);
+    expect(fixture.componentInstance.copyStatusMessage()).toBe(
+      'Erro ao copiar o comando de auditoria.',
+    );
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeError);
+
+    vi.advanceTimersByTime(2000);
+    expect(fixture.componentInstance.copyStatusMessage()).toBe(
+      'Erro ao copiar o comando de auditoria.',
+    );
+  });
+
+  it('cancels pending copy timer on component destroy before 2000ms', async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await TestBed.configureTestingModule({
+      imports: [PreflightVerificationCard],
+      providers: [provideMelodicLabIcons()],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(PreflightVerificationCard);
+    fixture.componentRef.setInput('report', makeReport());
+    fixture.detectChanges();
+
+    await fixture.componentInstance.copyCommand();
+    expect(fixture.componentInstance.copiedCommand()).toBe(true);
+
+    vi.advanceTimersByTime(500);
+    const clearsBeforeDestroy = clearTimeoutSpy.mock.calls.length;
+    fixture.destroy();
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeDestroy);
+
+    vi.advanceTimersByTime(2000);
+    expect(fixture.componentInstance.copiedCommand()).toBe(true);
+  });
+
+  it('guards against missing navigator.clipboard.writeText and reports error honestly', async () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
+
+    await TestBed.configureTestingModule({
+      imports: [PreflightVerificationCard],
+      providers: [provideMelodicLabIcons()],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(PreflightVerificationCard);
+    fixture.componentRef.setInput('report', makeReport());
+    fixture.detectChanges();
+
+    setTimeoutSpy.mockClear();
+    await fixture.componentInstance.copyCommand();
+    expect(fixture.componentInstance.copiedCommand()).toBe(false);
+    expect(fixture.componentInstance.copyError()).toBe(true);
+    expect(fixture.componentInstance.copyStatusMessage()).toBe(
+      'Erro ao copiar o comando de auditoria.',
+    );
+    expect(setTimeoutSpy.mock.calls.some(([, delay]) => delay === 2000)).toBe(false);
+  });
 });

@@ -211,4 +211,47 @@ contract AegisReplicationQuorumTest {
         assert(status3 == AegisPolicyRegistry.VerdictStatus.ACTIVE && count3 == 3);
         registry.assertConsensusVerdictActive(VERDICT_HASH);
     }
+
+    function testPostBootstrapGovernanceControlsReplicatorAuthorizationAndQuorum() public {
+        address governance = address(0x607E);
+        address puppetReplicator = address(0xD404);
+        address governanceReplicator = address(0xE505);
+
+        registry.setGovernance(governance);
+
+        // Após bootstrap, admin não pode cadastrar replicadores fantoches nem alterar o quórum.
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.setAuthorizedIssuer(puppetReplicator, true);
+
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        registry.setMinReplicatorQuorum(3);
+
+        assert(!registry.authorizedIssuers(puppetReplicator));
+        assert(registry.minReplicatorQuorum() == 2);
+
+        // Apenas governance pode elevar o quórum e autorizar novos replicadores.
+        vm.prank(governance);
+        registry.setMinReplicatorQuorum(3);
+        assert(registry.minReplicatorQuorum() == 3);
+
+        vm.prank(governance);
+        registry.setAuthorizedIssuer(governanceReplicator, true);
+        assert(registry.authorizedIssuers(governanceReplicator));
+
+        bytes32 postBootstrapVerdict = keccak256("verdict-post-bootstrap-quorum-3");
+
+        vm.prank(REPLICATOR_A);
+        registry.submitReplicationAttestation(postBootstrapVerdict, POLICY_ID, policyVersion);
+        vm.prank(REPLICATOR_B);
+        registry.submitReplicationAttestation(postBootstrapVerdict, POLICY_ID, policyVersion);
+
+        (bool activeAtTwo, bytes32 reasonAtTwo) = registry.isConsensusVerdictActive(postBootstrapVerdict);
+        assert(!activeAtTwo && reasonAtTwo == ReasonCodes.SAFETY_HOLD);
+
+        vm.prank(governanceReplicator);
+        (AegisPolicyRegistry.VerdictStatus finalStatus, uint256 finalCount) =
+            registry.submitReplicationAttestation(postBootstrapVerdict, POLICY_ID, policyVersion);
+        assert(finalStatus == AegisPolicyRegistry.VerdictStatus.ACTIVE && finalCount == 3);
+        registry.assertConsensusVerdictActive(postBootstrapVerdict);
+    }
 }

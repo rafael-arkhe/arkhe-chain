@@ -2,15 +2,14 @@
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
-import {
-  api,
-  buildRecoveryLink,
-  readValidatedPemFile,
-  resetFormFileInput,
-  signLocally,
-} from '@/lib/client';
+import { api, buildRecoveryLink, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
+import {
+  PemKeyFileInput,
+  withValidatedPemKey,
+  type PemKeyFileInputHandle,
+} from './pem-key-file-input';
 import { resolveDefaultAccountAction } from '@/lib/governance-action';
 
 type Account = {
@@ -76,6 +75,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const ownerKeyInputRef = useRef<PemKeyFileInputHandle | null>(null);
 
   const allAccounts = overview.data?.accounts ?? [];
   const normalizedQuery = search.trim().toLocaleLowerCase('pt-BR');
@@ -347,44 +347,43 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
             onSubmit={async event => {
               event.preventDefault();
               const form = event.currentTarget;
-              const file = new FormData(form).get('ownerKey') as File | null;
               setBusy(true);
               setError('');
               setSuccess('');
               setToken('');
               try {
-                const pem = await readValidatedPemFile(file);
-                const challenge = await api<{ id: string; statement: string }>(
-                  `accounts/${selected}/challenge`,
-                  { action, ...(action === 'approve-recovery' ? { requestId } : {}) },
-                );
-                const signature = await signLocally(pem, challenge.statement);
-                const result = await api<{ token?: string }>(
-                  `accounts/${selected}/execute`,
-                  { challengeId: challenge.id, signature },
-                );
-                setToken(result.token || '');
-                setSuccess(
-                  result.token
-                    ? 'Código gerado. Entregue-o por canal independente; vale por 24 horas.'
-                    : roleGuide
-                      ? 'Conta revogada com assinatura da governança. Prossiga no formulário de convite abaixo para emitir a nova credencial.'
-                      : 'Decisão assinada registrada. Sessões anteriores foram encerradas.',
-                );
-                await Promise.all(
-                  ['accounts', 'credentials', 'audit', 'dashboard'].map(key =>
-                    client.invalidateQueries({ queryKey: [key] }),
-                  ),
-                );
-                form.reset();
-                if (!result.token) {
-                  setSelected('');
-                  setRoleGuide(null);
-                }
+                await withValidatedPemKey(ownerKeyInputRef.current, async pem => {
+                  const challenge = await api<{ id: string; statement: string }>(
+                    `accounts/${selected}/challenge`,
+                    { action, ...(action === 'approve-recovery' ? { requestId } : {}) },
+                  );
+                  const signature = await signLocally(pem, challenge.statement);
+                  const result = await api<{ token?: string }>(
+                    `accounts/${selected}/execute`,
+                    { challengeId: challenge.id, signature },
+                  );
+                  setToken(result.token || '');
+                  setSuccess(
+                    result.token
+                      ? 'Código gerado. Entregue-o por canal independente; vale por 24 horas.'
+                      : roleGuide
+                        ? 'Conta revogada com assinatura da governança. Prossiga no formulário de convite abaixo para emitir a nova credencial.'
+                        : 'Decisão assinada registrada. Sessões anteriores foram encerradas.',
+                  );
+                  await Promise.all(
+                    ['accounts', 'credentials', 'audit', 'dashboard'].map(key =>
+                      client.invalidateQueries({ queryKey: [key] }),
+                    ),
+                  );
+                  form.reset();
+                  if (!result.token) {
+                    setSelected('');
+                    setRoleGuide(null);
+                  }
+                });
               } catch (cause) {
                 setError((cause as Error).message);
               } finally {
-                resetFormFileInput(form, 'ownerKey');
                 setBusy(false);
               }
             }}
@@ -407,10 +406,13 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                     <option value="approve-recovery">Aprovar recuperação solicitada</option>
                   </select>
                 </label>
-                <label>
-                  Sua chave de governança (.pem)
-                  <input name="ownerKey" type="file" accept=".pem" required />
-                </label>
+                <PemKeyFileInput
+                  ref={ownerKeyInputRef}
+                  label="Sua chave de governança (.pem)"
+                  name="ownerKey"
+                  required
+                  disabled={busy}
+                />
               </div>
 
               {action === 'approve-recovery' ? (

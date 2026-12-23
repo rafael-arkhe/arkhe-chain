@@ -578,5 +578,142 @@ tests:
         alertname: ArkheServingGatewayUpstreamErrorsSpike
         exp_alerts: []
 
+  - interval: 1m
+    input_series:
+      # Falha de publicação no broker de metering (> 0 em 5m) sustentada por > 1m dispara critical
+      - series: 'arkhe_meter_publish_errors_total{service="arkhe-provenance-mcp"}'
+        values: '0 1x5'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheProvenanceMeterPublishErrors
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: provenance-mcp-meter-publish
+              service: arkhe-provenance-mcp
+              service_name: arkhe-provenance-mcp
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Falha de publicação no broker de metering causando bloqueio 503 fail-closed no arkhe-provenance-mcp"
+              description: "O arkhe-provenance-mcp registrou erros em arkhe_meter_publish_errors_total nos últimos 5m (sustentado por >1m), bloqueando verificações com HTTP 503 (BILLING_BROKER_UNAVAILABLE) para evitar uso não faturado."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancemeterpublisherrors"
+
+  - interval: 1m
+    input_series:
+      # Contador de erros de publicação sem novos incrementos (histórico estável): não deve disparar
+      - series: 'arkhe_meter_publish_errors_total{service="arkhe-provenance-mcp"}'
+        values: '5x10'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheProvenanceMeterPublishErrors
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Spill local ativo (> 0 em 5m) sustentado por > 5m dispara warning
+      - series: 'arkhe_meter_events_spilled_total{service="arkhe-provenance-mcp"}'
+        values: '0+1x10'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheProvenanceMeterSpillActive
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: provenance-mcp-meter-spill
+              service: arkhe-provenance-mcp
+              service_name: arkhe-provenance-mcp
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Spill local de eventos de metering ativo no arkhe-provenance-mcp (> 5m)"
+              description: "O arkhe-provenance-mcp desviou eventos de metering para o buffer local limitado (arkhe_meter_events_spilled_total) por >5m devido a queda ou degradação sustentada do broker de eventos."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancemeterspillactive"
+
+  - interval: 1m
+    input_series:
+      # Spill histórico constante sem novos desvios: não deve disparar
+      - series: 'arkhe_meter_events_spilled_total{service="arkhe-provenance-mcp"}'
+        values: '4x10'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheProvenanceMeterSpillActive
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Falhas recorrentes de sync Stripe (>= 3 em 15m) sustentadas por > 5m disparam warning
+      - series: 'arkhe_billing_meter_sync_total{service="arkhe-provenance-mcp",status="failed"}'
+        values: '0+1x20'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheProvenanceBillingSyncFailed
+        exp_alerts:
+          - exp_labels:
+              status: failed
+              severity: warning
+              slo: provenance-mcp-billing-sync
+              service: arkhe-provenance-mcp
+              service_name: arkhe-provenance-mcp
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Falhas recorrentes no sync de faturamento Stripe do arkhe-provenance-mcp"
+              description: 'O worker de metering do arkhe-provenance-mcp acumulou >=3 falhas em arkhe_billing_meter_sync_total{status="failed"} nos últimos 15m (sustentado por >5m).'
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancebillingsyncfailed"
+
+  - interval: 1m
+    input_series:
+      # Falhas de sync Stripe abaixo do limiar (< 3 em 15m) e outros status saudáveis: não deve disparar
+      - series: 'arkhe_billing_meter_sync_total{service="arkhe-provenance-mcp",status="failed"}'
+        values: '0x15 1 2x10'
+      - series: 'arkhe_billing_meter_sync_total{service="arkhe-provenance-mcp",status="flushed"}'
+        values: '0+10x26'
+      - series: 'arkhe_billing_meter_sync_total{service="arkhe-provenance-mcp",status="retries"}'
+        values: '0+5x26'
+
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: ArkheProvenanceBillingSyncFailed
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Indisponibilidade de escrita de observações no PostgreSQL (>= 3 em 5m) sustentada por > 2m dispara critical
+      - series: 'arkhe_postgres_observations_total{service="arkhe-provenance-mcp",status="unavailable"}'
+        values: '0+1x10'
+
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ArkheProvenancePostgresObservationsUnavailable
+        exp_alerts:
+          - exp_labels:
+              status: unavailable
+              severity: critical
+              slo: provenance-mcp-postgres-observations
+              service: arkhe-provenance-mcp
+              service_name: arkhe-provenance-mcp
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Indisponibilidade de escrita de observações no PostgreSQL pelo arkhe-provenance-mcp"
+              description: 'O arkhe-provenance-mcp registrou >=3 falhas em arkhe_postgres_observations_total{status="unavailable"} nos últimos 5m (sustentado por >2m), comprometendo a persistência durável de observações.'
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancepostgresobservationsunavailable"
+
+  - interval: 1m
+    input_series:
+      # Indisponibilidade de PostgreSQL abaixo do limiar (< 3 em 5m) e gravações normais: não deve disparar
+      - series: 'arkhe_postgres_observations_total{service="arkhe-provenance-mcp",status="unavailable"}'
+        values: '0x5 1x6'
+      - series: 'arkhe_postgres_observations_total{service="arkhe-provenance-mcp",status="recorded"}'
+        values: '0+20x11'
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArkheProvenancePostgresObservationsUnavailable
+        exp_alerts: []
+
+
 
 

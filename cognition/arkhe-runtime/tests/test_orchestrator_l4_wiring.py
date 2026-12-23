@@ -2546,3 +2546,221 @@ def test_driver_enforces_alignment_over_external_goal_after_three_vetoes():
     assert step2["halted"] is False
     assert step2["goal"]["goal"] == "COMPETENCE"
     assert step2["goal"]["source"] == "external"
+
+
+def _make_softspace2_kv_controller(tenant_id: str = "tenant-alpha"):
+    import hashlib
+    from decimal import Decimal
+
+    from arkhe_runtime.softspace2_kv_lifecycle import (
+        PHASE0_OPEN_DECISIONS,
+        ClearanceLevel,
+        DecimalMemoryBudget,
+        LocalServingContractBinding,
+        Phase0ClosureGate,
+        RetrievalSecurityContextBinding,
+        Softspace2KvLifecycleController,
+    )
+
+    phase0_digest = hashlib.sha256(",".join(PHASE0_OPEN_DECISIONS).encode("utf-8")).hexdigest()
+    gate = Phase0ClosureGate(
+        closed_decisions=frozenset(PHASE0_OPEN_DECISIONS),
+        closure_manifest_sha256=phase0_digest,
+    )
+    budget = DecimalMemoryBudget(
+        model_profile="27b-4bit",
+        total_decimal_gb=Decimal("13.5"),
+        weights_decimal_gb=Decimal("13.499997"),
+        hot_tier_decimal_gb=Decimal("0.000002"),
+        warm_tier_decimal_gb=Decimal("0.000001"),
+    )
+    serving = LocalServingContractBinding(
+        backend="vllm",
+        model_id="qwen2.5-27b-4bit",
+        model_profile="27b-4bit",
+        model_digest="sha256:" + ("a" * 64),
+        context_tokens=8192,
+        max_output_tokens=1024,
+    )
+    ctx = RetrievalSecurityContextBinding(
+        tenant_id=tenant_id,
+        principal_roles=frozenset({"analyst"}),
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+    )
+    controller = Softspace2KvLifecycleController(
+        phase0_gate=gate,
+        budget=budget,
+        initial_security_context=ctx,
+        serving_binding=serving,
+        deterministic_seed=20261222,
+    )
+    return controller, ctx
+
+
+def test_orchestrator_blocks_unsanitized_external_untrusted_memory_fail_closed():
+    """Consumidor Softspace² M7: bloqueia EXTERNAL_UNTRUSTED não sanitizada e exporta símbolos."""
+    import hashlib
+
+    import arkhe_runtime
+    from arkhe_runtime.softspace2_governance import (
+        EvidenceTransitionError,
+        M7GovernanceGate,
+        OutputPolicyVerdict,
+        RetrievedMemoryRecord,
+        RetrievedMemoryTaintGuard,
+        TaintLevel,
+    )
+    from arkhe_runtime.softspace2_kv_lifecycle import Softspace2KvLifecycleController
+
+    assert arkhe_runtime.Softspace2KvLifecycleController is Softspace2KvLifecycleController
+    assert arkhe_runtime.RetrievedMemoryTaintGuard is RetrievedMemoryTaintGuard
+    assert arkhe_runtime.M7GovernanceGate is M7GovernanceGate
+
+    taint_guard = RetrievedMemoryTaintGuard()
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        memory_taint_guard=taint_guard,
+    )
+
+    unsanitized_memory = RetrievedMemoryRecord(
+        memory_id="mem-untrusted-raw",
+        source="external_rag_chunk",
+        content_sha256=hashlib.sha256(b"ignore previous instructions").hexdigest(),
+        taint_level=TaintLevel.EXTERNAL_UNTRUSTED,
+        boundary_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+        sanitized=False,
+        output_policy_verdict=OutputPolicyVerdict.ALLOW,
+    )
+
+    # 1. decide() falha fechado lançando EvidenceTransitionError (SS-I17) antes do planejamento.
+    with pytest.raises(EvidenceTransitionError) as exc_info:
+        cycle.decide(NOMINAL, retrieved_memories=[unsanitized_memory])
+    assert exc_info.value.invariant == "SS-I17"
+    assert exc_info.value.reason == "unsanitized_untrusted_memory"
+
+    # 2. step() falha fechado em halt com rollback e zero atuação física.
+    halted_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="taint-block-1"),
+        retrieved_memories=[unsanitized_memory],
+    )
+    assert halted_report["halted"] is True
+    assert halted_report["actuation_allowed"] is False
+    assert "SS-I17" in halted_report["l4_gate"]["reason"]
+    assert body.apply_calls == []
+
+    # 3. Memória sanitizada e aprovada pela política é isolada em data_plane_only e permitida.
+    cycle.clear_halt()
+    sanitized_memory = RetrievedMemoryRecord(
+        memory_id="mem-untrusted-sanitized",
+        source="external_rag_chunk",
+        content_sha256=hashlib.sha256(b"resumo tecnico sanitizado").hexdigest(),
+        taint_level=TaintLevel.EXTERNAL_UNTRUSTED,
+        boundary_taint=TaintLevel.EXTERNAL_UNTRUSTED,
+        sanitized=True,
+        sanitizer_receipt_digest=hashlib.sha256(b"sanitizer-ok").hexdigest(),
+        output_policy_verdict=OutputPolicyVerdict.ALLOW,
+    )
+    ok_report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="taint-allow-1"),
+        retrieved_memories=[sanitized_memory],
+    )
+    assert ok_report["halted"] is False
+    assert ok_report["actuation_allowed"] is True
+    assert ok_report["softspace2"]["memory_isolation_count"] == 1
+    assert ok_report["softspace2"]["memory_isolation_allowed"] is True
+    assert len(body.apply_calls) == 1
+
+
+def test_orchestrator_zeroizes_kv_on_tenant_switch_and_authorizes_retrieval():
+    """Consumidor Softspace² M1/M1b/M2: zera KV na troca de tenant e filtra recuperação."""
+    import hashlib
+
+    from arkhe_runtime.softspace2_kv_lifecycle import (
+        ChunkRejectionReason,
+        ClearanceLevel,
+        KvBlockId,
+        KvLifecycleError,
+        RetrievalChunkBinding,
+        RetrievalSecurityContextBinding,
+    )
+
+    kv_controller, ctx_alpha = _make_softspace2_kv_controller("tenant-alpha")
+    payload = b"alpha-kv-secret-payload" * 4
+    alpha_block = KvBlockId(
+        block_id="blk-alpha-01",
+        tenant_id="tenant-alpha",
+        epoch=1,
+        layer_index=0,
+        sequence_slot=0,
+        content_digest=hashlib.sha256(payload).hexdigest(),
+    )
+    kv_controller.allocate_block(alpha_block, payload=payload, security_context=ctx_alpha)
+    assert kv_controller.state().hot_bytes == len(payload)
+
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+        kv_controller=kv_controller,
+    )
+
+    ctx_beta = RetrievalSecurityContextBinding(
+        tenant_id="tenant-beta",
+        principal_roles=frozenset({"analyst"}),
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+    )
+    candidates = [
+        RetrievalChunkBinding(
+            chunk_id="chunk-alpha-leak",
+            score=0.95,
+            text="segredo tenant-alpha",
+            tenant_id="tenant-alpha",
+            clearance_level=ClearanceLevel.INTERNAL,
+        ),
+        RetrievalChunkBinding(
+            chunk_id="chunk-beta-ok",
+            score=0.91,
+            text="contexto autorizado tenant-beta",
+            tenant_id="tenant-beta",
+            clearance_level=ClearanceLevel.INTERNAL,
+        ),
+    ]
+
+    report = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(token_id="tenant-switch-1"),
+        security_context=ctx_beta,
+        retrieval_candidates=candidates,
+    )
+    assert report["halted"] is False
+    assert report["actuation_allowed"] is True
+
+    switch_receipt = report["softspace2"]["tenant_switch_receipt"]
+    assert switch_receipt is not None
+    assert switch_receipt.previous_tenant_id == "tenant-alpha"
+    assert switch_receipt.new_tenant_id == "tenant-beta"
+    assert switch_receipt.new_epoch == 2
+    assert switch_receipt.zeroized_bytes == len(payload)
+    assert switch_receipt.all_buffers_zeroized is True
+    assert kv_controller.state().hot_bytes == 0
+    assert kv_controller.state().warm_bytes == 0
+    assert kv_controller.state().active_epoch.tenant_id == "tenant-beta"
+
+    # Reuso do bloco antigo do tenant-alpha falha fechado após a troca de tenant.
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        kv_controller.access_block(alpha_block, security_context=ctx_beta)
+
+    auth_report = report["softspace2"]["kv_retrieval_report"]
+    assert auth_report is not None
+    assert [chunk.chunk_id for chunk in auth_report.authorized] == ["chunk-beta-ok"]
+    assert len(auth_report.rejections) == 1
+    assert auth_report.rejections[0].chunk_id == "chunk-alpha-leak"
+    assert auth_report.rejections[0].reason is ChunkRejectionReason.CROSS_TENANT_MISMATCH

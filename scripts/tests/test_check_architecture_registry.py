@@ -1879,6 +1879,64 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             rule.allowed_paths,
         )
 
+    def test_arkhe_runtime_client_pin_below_min_rev_fails_closed(self) -> None:
+        """Garante que pino Git obsoleto de arkhe-runtime-client (7d6ab1e68) falha fechado."""
+        stale_rev = "7d6ab1e689950efc014b8dee6907ef390e391b4c"
+        canonical_rev = "0ab953ea3eb65d562481aa754d805a3b1a571de2"
+
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        self.assertIn("arkhe-runtime-client", registry["reserved_crates"])
+        spec = registry["reserved_crates"]["arkhe-runtime-client"]
+        self.assertEqual(spec["owner_repo"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(spec["canonical_path"], "orchestration/arkhe-runtime-client")
+        self.assertEqual(spec["min_rev"], canonical_rev)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sat_root = Path(tmp) / "arkhe-solana"
+            crate_dir = sat_root / "crates/arkhe-provenance-mcp"
+            crate_dir.mkdir(parents=True)
+            manifest_path = crate_dir / "Cargo.toml"
+
+            # 1. Pino abaixo de min_rev (7d6ab1e68) deve falhar fechado.
+            manifest_path.write_text(
+                '[package]\nname = "arkhe-provenance-mcp"\nversion = "0.2.1"\n\n'
+                "[dependencies]\n"
+                'arkhe-runtime-client = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                f'rev = "{stale_rev}" }}\n',
+                encoding="utf-8",
+            )
+            stale_errors = check_architecture_registry.validate_reserved_crate_min_rev_pins(
+                sat_root,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                known_repo_roots={"rafael-arkhe/arkhe-chain": ROOT},
+            )
+            self.assertTrue(
+                any(
+                    "pino Git obsoleto de crate reservado 'arkhe-runtime-client'" in err
+                    and stale_rev in err
+                    and canonical_rev in err
+                    for err in stale_errors
+                ),
+                msg=stale_errors,
+            )
+
+            # 2. Pino convergido para o SHA canônico (0ab953ea3) deve passar.
+            manifest_path.write_text(
+                '[package]\nname = "arkhe-provenance-mcp"\nversion = "0.2.1"\n\n'
+                "[dependencies]\n"
+                'arkhe-runtime-client = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                f'rev = "{canonical_rev}" }}\n',
+                encoding="utf-8",
+            )
+            ok_errors = check_architecture_registry.validate_reserved_crate_min_rev_pins(
+                sat_root,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                known_repo_roots={"rafael-arkhe/arkhe-chain": ROOT},
+            )
+            self.assertEqual(ok_errors, [], msg=ok_errors)
+
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
     """Ponto de entrada pytest para validação canônica dos módulos F1–F6."""
