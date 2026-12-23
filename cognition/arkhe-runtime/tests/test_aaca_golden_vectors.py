@@ -177,7 +177,7 @@ def test_aaca_jcs_unicode_digest_parity() -> None:
     receipt_probe = _UnicodePayloadReceiptRef(
         algorithm_card_digest=seams_payload["algorithm_card_digest"],
         gate_verdicts_digest=seams_payload["gate_verdicts_digest"],
-        derived_epistemic_state=seams_payload["derived_epistemic_state"],
+        derived_epistemic_state="FORMALLY_VERIFIED",
         required_containment_level=seams_payload["required_containment_level"],
         algorithm_id=seams_payload["algorithm_id"],
         gate_id=seams_payload["gate_id"],

@@ -18,12 +18,13 @@ Regras fail-closed inegociáveis:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -267,13 +268,7 @@ def compute_formal_cert_digest(cert: AacaFormalCertificate) -> str:
             "discounted_safety_bound": cert.rl_policy_bound.discounted_safety_bound,
         },
     }
-    canonical_bytes = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
+    canonical_bytes = jcs_canonical_bytes(payload)
     return hashlib.sha256(AACA_FORMAL_CERT_DOMAIN + canonical_bytes).hexdigest()
 
 
