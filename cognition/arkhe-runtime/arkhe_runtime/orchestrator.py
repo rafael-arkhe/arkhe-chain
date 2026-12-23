@@ -118,6 +118,19 @@ from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
 
 if TYPE_CHECKING:
     from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
+    from arkhe_runtime.softspace2_governance import (
+        MemoryIsolationDecision,
+        RetrievedMemoryRecord,
+        RetrievedMemoryTaintGuard,
+    )
+    from arkhe_runtime.softspace2_kv_lifecycle import (
+        KvLifecycleController,
+        RetrievalAuthorizationReport,
+        RetrievalChunkBinding,
+        RetrievalSecurityContextBinding,
+        Softspace2KvLifecycleController,
+        TenantSwitchReceipt,
+    )
     from arkhe_runtime.wormgraph_client import (
         ActionGateClient as WormGraphActionGateClient,
     )
@@ -455,6 +468,8 @@ class AgenticCognitiveCycle:
         forensic_store: Any | None = None,
         self_modifier: ControlledSelfModifier | None = None,
         trusted_self_mod_pubkey_hex: str | None = None,
+        kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
+        memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -507,6 +522,9 @@ class AgenticCognitiveCycle:
         self.episodic_memory = episodic_memory
         self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
+        self.kv_controller = kv_controller
+        self.memory_taint_guard = memory_taint_guard
+        self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
         )
@@ -791,6 +809,33 @@ class AgenticCognitiveCycle:
         """Explicitly clears the in-process L4 halt latch."""
         self._halted = False
         self._halt_reason = None
+
+    def switch_tenant(
+        self,
+        new_security_context: RetrievalSecurityContextBinding,
+    ) -> TenantSwitchReceipt:
+        """Alterna o tenant ativo no controlador KV Softspace² e zera blocos anteriores."""
+        raise NotImplementedError("Softspace² KV switch_tenant wiring pendente (Commit 2).")
+
+    def authorize_retrieval_for_kv(
+        self,
+        candidates: Sequence[RetrievalChunkBinding],
+        *,
+        security_context: RetrievalSecurityContextBinding,
+    ) -> RetrievalAuthorizationReport:
+        """Autoriza candidatos de recuperação row-level via Softspace2KvLifecycleController."""
+        raise NotImplementedError(
+            "Softspace² KV authorize_retrieval_for_kv wiring pendente (Commit 2)."
+        )
+
+    def enforce_retrieved_memories(
+        self,
+        records: Sequence[RetrievedMemoryRecord],
+        *,
+        allow_as_instruction: bool = False,
+    ) -> tuple[MemoryIsolationDecision, ...]:
+        """Aplica RetrievedMemoryTaintGuard.enforce() antes de injetar memória no ciclo."""
+        raise NotImplementedError("Softspace² RetrievedMemoryTaintGuard wiring pendente (Commit 2).")
 
     def _latch_halt(self, reason: str) -> None:
         self._halted = True
@@ -1400,6 +1445,9 @@ class AgenticCognitiveCycle:
         mutate: bool = False,
         task_encoder: TaskStateEncoder | None = None,
         task_embedding: CanonicalTaskEmbedding | None = None,
+        retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
+        retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
+        security_context: RetrievalSecurityContextBinding | None = None,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -1745,6 +1793,9 @@ class AgenticCognitiveCycle:
         ditl_approval_hash: Any | None = None,
         task_encoder: TaskStateEncoder | None = None,
         task_embedding: CanonicalTaskEmbedding | None = None,
+        retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
+        retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
+        security_context: RetrievalSecurityContextBinding | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:

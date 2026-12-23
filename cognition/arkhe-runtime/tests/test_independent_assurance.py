@@ -3455,3 +3455,138 @@ def test_blind_replication_cli_export_and_verify_patchwork_level4_fail_closed(tm
     assert ok_out["divergence_report"]["independent_valid"] is True
     assert ok_out["divergence_report"]["seed_divergences"] == []
     assert len(ok_out["divergence_report"]["report_digest"]) == 64
+
+
+def test_independent_assurance_enforces_m7_governance_gate_evidence_ladder():
+    """Consumidor Softspace² M7: impede saltos SPECIFIED..INDEPENDENTLY_REPRODUCED e rebaixa automaticamente."""
+    import hashlib
+
+    from arkhe_runtime.independent_assurance import evaluate_model_promotion_assurance_gate
+    from arkhe_runtime.softspace2_governance import (
+        EvidenceArtifact,
+        EvidenceState,
+        EvidenceTransitionError,
+        M7GovernanceGate,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    attestations, replications = _sign_convergent_external_set(fx)
+    m7_gate = M7GovernanceGate()
+    validation_gate = AGIValidationGate(
+        gate_id="gate-f6-m7-consumer",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        m7_governance_gate=m7_gate,
+    )
+
+    # 1. Tentativa de salto direto SPECIFIED -> VERIFIED via promote_evidence falha fechado e rebaixa.
+    verified_art = EvidenceArtifact(
+        artifact_id="art-verified-jump",
+        stage=EvidenceState.VERIFIED,
+        reproducible_command="pytest -q cognition/arkhe-runtime/tests/test_independent_assurance.py",
+        artifact_sha256=hashlib.sha256(b"verified-jump").hexdigest(),
+    )
+    with pytest.raises(EvidenceTransitionError) as jump_exc:
+        validation_gate.promote_evidence(EvidenceState.VERIFIED, artifact=verified_art)
+    assert jump_exc.value.invariant in {"SS-I19", "SS-I20"}
+    assert jump_exc.value.demoted_state is EvidenceState.SPECIFIED
+    assert m7_gate.state is EvidenceState.SPECIFIED
+
+    # 2. AGIValidationGate.evaluate() com alegação de estágio sem pré-requisitos rebaixa e falha fechado.
+    demoted_decision = validation_gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=attestations,
+        blind_replications=replications,
+        current_manifest=fx["manifest"],
+        now=NOW,
+        claimed_evidence_state=EvidenceState.INDEPENDENTLY_REPRODUCED,
+        evidence_artifacts={
+            EvidenceState.SOURCE_CHECKED: EvidenceArtifact(
+                artifact_id="art-source-checked",
+                stage=EvidenceState.SOURCE_CHECKED,
+                reproducible_command="git rev-parse HEAD",
+                artifact_sha256=hashlib.sha256(b"source-checked").hexdigest(),
+            ),
+        },
+    )
+    assert demoted_decision.status is AssuranceGateStatus.FAILED
+    assert demoted_decision.protocol_assurance_passed is False
+    assert demoted_decision.global_agi_validated is False
+    assert any(r.startswith("m7_evidence_demoted:SOURCE_CHECKED") for r in demoted_decision.reasons)
+    assert demoted_decision.metadata["m7_governance"]["demoted"] is True
+    assert demoted_decision.metadata["m7_governance"]["effective_state"] == "SOURCE_CHECKED"
+
+    # 3. evaluate_model_promotion_assurance_gate() bloqueia promoção se M7GovernanceGate rebaixar evidência.
+    valid_f6_decision = validation_gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=attestations,
+        blind_replications=replications,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert valid_f6_decision.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    blocked_promo = evaluate_model_promotion_assurance_gate(
+        model_id="0x" + ("11" * 32),
+        weights_hash="0x" + ("22" * 32),
+        decision=valid_f6_decision,
+        bundle=fx["bundle"],
+        m7_governance_gate=M7GovernanceGate(),
+        claimed_evidence_state=EvidenceState.VERIFIED,
+        evidence_artifacts={},
+    )
+    assert blocked_promo.allowed is False
+    assert blocked_promo.status is AssuranceGateStatus.FAILED
+    assert any(r.startswith("m7_evidence_demoted:SPECIFIED") for r in blocked_promo.reasons)
+
+    # 4. Com todos os degraus completos até INDEPENDENTLY_REPRODUCED, a validação passa no escopo do protocolo.
+    complete_artifacts = {
+        EvidenceState.SOURCE_CHECKED: EvidenceArtifact(
+            artifact_id="art-1",
+            stage=EvidenceState.SOURCE_CHECKED,
+            reproducible_command="git rev-parse HEAD",
+            artifact_sha256=hashlib.sha256(b"art-1").hexdigest(),
+        ),
+        EvidenceState.IMPLEMENTED: EvidenceArtifact(
+            artifact_id="art-2",
+            stage=EvidenceState.IMPLEMENTED,
+            reproducible_command="python -m compileall cognition/arkhe-runtime",
+            artifact_sha256=hashlib.sha256(b"art-2").hexdigest(),
+        ),
+        EvidenceState.TESTED: EvidenceArtifact(
+            artifact_id="art-3",
+            stage=EvidenceState.TESTED,
+            reproducible_command="pytest cognition/arkhe-runtime/tests/test_independent_assurance.py",
+            artifact_sha256=hashlib.sha256(b"art-3").hexdigest(),
+        ),
+        EvidenceState.VERIFIED: EvidenceArtifact(
+            artifact_id="art-4",
+            stage=EvidenceState.VERIFIED,
+            reproducible_command="pytest cognition/arkhe-runtime/tests/test_softspace2_m7_governance.py",
+            artifact_sha256=hashlib.sha256(b"art-4").hexdigest(),
+        ),
+        EvidenceState.INDEPENDENTLY_REPRODUCED: EvidenceArtifact(
+            artifact_id="art-5",
+            stage=EvidenceState.INDEPENDENTLY_REPRODUCED,
+            reproducible_command="external-verifier --replay",
+            artifact_sha256=hashlib.sha256(b"art-5").hexdigest(),
+            external_verifier_id=fx["rep1"].evaluator_id,
+            assurance_status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        ),
+    }
+    approved_decision = validation_gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=attestations,
+        blind_replications=replications,
+        current_manifest=fx["manifest"],
+        now=NOW,
+        claimed_evidence_state=EvidenceState.INDEPENDENTLY_REPRODUCED,
+        evidence_artifacts=complete_artifacts,
+    )
+    assert approved_decision.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert approved_decision.protocol_assurance_passed is True
+    assert approved_decision.metadata["m7_governance"]["demoted"] is False
+    assert (
+        approved_decision.metadata["m7_governance"]["effective_state"]
+        == "INDEPENDENTLY_REPRODUCED"
+    )
+
