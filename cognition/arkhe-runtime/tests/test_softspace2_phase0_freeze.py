@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import tomllib
 from dataclasses import replace
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from arkhe_runtime import (
@@ -24,10 +26,13 @@ from arkhe_runtime.softspace2_phase0 import (
     CANONICAL_MODEL_MANIFEST_REF,
     CANONICAL_MULTITENANT_REF,
     CANONICAL_PQC_CRATE_REF,
+    CANONICAL_SOFTSPACE2_CONTRACT_RELPATH,
     CANONICAL_ZERO_TRUST_MATRIX_REF,
     MIN_27B_4BIT_BYTES,
     SOFTSPACE2_CONTRACT_ID,
     SOFTSPACE2_CONTRACT_VERSION,
+    default_contract_path,
+    load_phase0_contract_decisions,
 )
 
 
@@ -351,3 +356,92 @@ def test_registry_rejects_missing_duplicate_unknown_ods_and_pt_pt_evidence() -> 
         closure_manifest_sha256=frozen_eval.freeze_manifest_sha256,
     )
     closure_gate.validate()
+
+
+def test_phase0_freeze_loads_normative_contract_and_validates_all_25_ods(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório que carrega `docs/contracts/SOFTSPACE2-CORE-CONTRACT.md`.
+
+    Falha imediatamente se o documento normativo for deletado, adulterado, perder
+    qualquer decisão `OD-01`–`OD-25`, violar o piso 13,5 GB decimais / rótulos
+    `CLASSICAL_ED25519` vs FIPS 204/205 / `OD-23` LGPD ou perder o registro em
+    `architecture-registry.toml`.
+    """
+    contract_path = default_contract_path()
+    assert contract_path.as_posix().endswith(CANONICAL_SOFTSPACE2_CONTRACT_RELPATH)
+    assert contract_path.is_file(), (
+        f"Documento normativo obrigatório ausente: {CANONICAL_SOFTSPACE2_CONTRACT_RELPATH}"
+    )
+
+    decisions = load_phase0_contract_decisions(contract_path)
+    assert len(decisions) == 25
+    assert tuple(record.decision_id for record in decisions) == PHASE0_OD_IDS
+    assert all(record.state is DecisionState.CLOSED for record in decisions)
+    assert all(record.evidence_locale == "pt-BR" for record in decisions)
+    assert all(
+        record.evidence_sha256 is not None and len(record.evidence_sha256) == 64
+        for record in decisions
+    )
+
+    by_id = {record.decision_id: record for record in decisions}
+
+    # Piso de 13,5 GB decimais (13_500_000_000 bytes) para 27B 4-bit
+    od02 = by_id["OD-02"]
+    assert od02.capacity_spec is not None
+    evaluator = Phase0FreezeEvaluator()
+    assert evaluator.validate_capacity(od02.capacity_spec) == MIN_27B_4BIT_BYTES
+
+    # Separação explícita CLASSICAL_ED25519 vs NIST FIPS 204 (ML-DSA) / FIPS 205 (SLH-DSA)
+    crypto_classes = {
+        record.crypto_binding.suite_class
+        for record in decisions
+        if record.crypto_binding is not None
+    }
+    assert CryptoSuiteClass.CLASSICAL_ED25519 in crypto_classes
+    assert CryptoSuiteClass.PQC_FIPS_204_ML_DSA in crypto_classes
+    assert CryptoSuiteClass.PQC_FIPS_205_SLH_DSA in crypto_classes
+
+    # OD-23 LGPD: PiiMaskVault, crypto-shredding + RetractionEvent append-only em arkhe-wormgraph
+    od23 = by_id["OD-23"]
+    od23_text = f"{od23.title} {od23.evidence_summary} {' '.join(od23.canonical_references)}"
+    assert CANONICAL_LGPD_REF in od23_text
+    assert "PiiMaskVault" in od23_text
+    assert "crypto-shredding" in od23_text
+    assert "RetractionEvent" in od23_text
+    assert "arkhe-wormgraph" in od23_text
+
+    # Avaliação fail-closed do contrato completo -> FROZEN com freeze_manifest_sha256
+    frozen_eval = evaluator.require_frozen_contract(contract_path)
+    assert frozen_eval.contract_status is ContractFreezeStatus.FROZEN
+    assert frozen_eval.promotion_allowed is True
+    assert frozen_eval.closed_decisions == PHASE0_OD_IDS
+    assert frozen_eval.open_decisions == ()
+    assert frozen_eval.missing_decisions == ()
+    assert frozen_eval.freeze_manifest_sha256 is not None
+    assert len(frozen_eval.freeze_manifest_sha256) == 64
+
+    # Registro obrigatório em architecture-registry.toml com SHA-256 íntegro
+    repo_root = contract_path.parents[2]
+    registry = tomllib.loads((repo_root / "architecture-registry.toml").read_text(encoding="utf-8"))
+    normative_contracts = registry.get("normative_contracts", {})
+    assert SOFTSPACE2_CONTRACT_ID in normative_contracts
+    entry = normative_contracts[SOFTSPACE2_CONTRACT_ID]
+    assert entry["canonical_path"] == CANONICAL_SOFTSPACE2_CONTRACT_RELPATH
+    assert entry["locale"] == "pt-BR"
+    expected_doc_sha = hashlib.sha256(contract_path.read_bytes()).hexdigest()
+    assert entry["sha256"] == expected_doc_sha
+
+    # Negativo 1: contrato ausente falha fechado
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*missing_contract_document"):
+        load_phase0_contract_decisions(tmp_path / "SOFTSPACE2-MISSING.md")
+
+    # Negativo 2: adulteração de texto sem atualizar Evidência SHA-256 falha fechado
+    tampered_path = tmp_path / "SOFTSPACE2-TAMPERED.md"
+    raw_contract = contract_path.read_text(encoding="utf-8")
+    tampered_path.write_text(
+        raw_contract.replace("crypto-shredding", "crypto-shredding-adulterado", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*evidence_sha256_mismatch"):
+        load_phase0_contract_decisions(tampered_path)
