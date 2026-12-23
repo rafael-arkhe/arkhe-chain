@@ -3,6 +3,17 @@
 // the inclusion-proof check run in the injected arkhe-verify-wasm instance,
 // which must be the same crate build (scripts/build_verifier.py).
 const MAX_MEMO_BYTES = 566;
+export const MAX_E02_UPLOAD_BYTES = 262144;
+
+export function validateE02UploadFile(file) {
+  if (!file || typeof file.size !== 'number' || Number.isNaN(file.size) || file.size <= 0) {
+    return { ok: false, reason: 'empty' };
+  }
+  if (file.size > MAX_E02_UPLOAD_BYTES) {
+    return { ok: false, reason: 'tooLarge' };
+  }
+  return { ok: true };
+}
 const MMR_PROFILE = Object.freeze({
   id: 'arkhe-mmr',
   version: 1,

@@ -1353,3 +1353,457 @@ async fn append_receipt_releases_lock_before_gateway_and_retries_idempotently(po
             .unwrap();
     assert_eq!(total_leaves, 2);
 }
+
+fn build_restricted_ritual_url(admin_url: &str, user: &str, pass: &str) -> String {
+    let rest = admin_url
+        .strip_prefix("postgresql://")
+        .or_else(|| admin_url.strip_prefix("postgres://"))
+        .expect("DATABASE_URL deve iniciar com postgres:// ou postgresql://");
+    let host_and_path = match rest.split_once('@') {
+        Some((_, rhs)) => rhs,
+        None => rest,
+    };
+    format!("postgresql://{user}:{pass}@{host_and_path}")
+}
+
+async fn provision_restricted_ritual_url() -> Option<String> {
+    if let Ok(url) = std::env::var("ARKHE_RITUAL_TEST_DATABASE_URL") {
+        if !url.trim().is_empty() {
+            return Some(url);
+        }
+    }
+    let admin_url = std::env::var("ARKHE_TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())?;
+
+    let admin_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&admin_url)
+        .await
+        .expect("conectar ao PostgreSQL como admin para provisionar role restrita");
+    sqlx::migrate!("./migrations")
+        .run(&admin_pool)
+        .await
+        .expect("aplicar migrações de arkhe-ritual antes do teste RLS");
+    sqlx::raw_sql(
+        r#"
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'arkhe_ritual_test_login') THEN
+            CREATE ROLE arkhe_ritual_test_login
+              LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT
+              PASSWORD 'arkhe_ritual_test_pw';
+          END IF;
+        EXCEPTION WHEN duplicate_object THEN
+          NULL;
+        END $$;
+        GRANT arkhe_ritual_app TO arkhe_ritual_test_login;
+        "#,
+    )
+    .execute(&admin_pool)
+    .await
+    .expect("provisionar role restrita herdando arkhe_ritual_app");
+
+    Some(build_restricted_ritual_url(
+        &admin_url,
+        "arkhe_ritual_test_login",
+        "arkhe_ritual_test_pw",
+    ))
+}
+
+#[tokio::test]
+async fn ritual_store_enforces_force_rls_and_tenant_isolation() {
+    use arkhe_ritual::anchor::{self, GatewayCosignOutcome, RitualAnchorGateway};
+    use arkhe_verify_core::release_keyset::message_with_domain;
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{TimestampProof, WitnessCosignature};
+    use ed25519_dalek::Signer;
+
+    struct RlsTestGateway {
+        witnesses: Vec<SigningKey>,
+        leaf_seed: [u8; 32],
+        leaf_der: Vec<u8>,
+        gen_time: u64,
+    }
+
+    #[async_trait]
+    impl RitualAnchorGateway for RlsTestGateway {
+        async fn timestamp_and_cosign(
+            &self,
+            checkpoint_digest: [u8; 32],
+            timestamp_imprint: [u8; 32],
+            witness_domain: &[u8],
+        ) -> Result<GatewayCosignOutcome> {
+            let cms_der = build_rfc3161_cms_token_from_seed(
+                &timestamp_imprint,
+                1,
+                self.gen_time,
+                &self.leaf_seed,
+                std::slice::from_ref(&self.leaf_der),
+            )
+            .map_err(|_| Error::Rejected("cms"))?;
+            let msg = message_with_domain(witness_domain, &checkpoint_digest);
+            let witness_signatures = self
+                .witnesses
+                .iter()
+                .map(|w| WitnessCosignature {
+                    public_key: w.verifying_key().to_bytes(),
+                    signature_hex: hex::encode(w.sign(&msg).to_bytes()),
+                })
+                .collect();
+            Ok(GatewayCosignOutcome {
+                timestamp_proof: TimestampProof::Rfc3161CmsToken {
+                    tsa_id: "tsa-rls-test".into(),
+                    token_der_hex: hex::encode(cms_der),
+                    gen_time: self.gen_time,
+                    message_imprint_hex: hex::encode(timestamp_imprint),
+                },
+                gen_time: self.gen_time,
+                witness_signatures,
+            })
+        }
+    }
+
+    let Some(restricted_url) = provision_restricted_ritual_url().await else {
+        eprintln!(
+            "pulando ritual_store_enforces_force_rls_and_tenant_isolation (ARKHE_RITUAL_TEST_DATABASE_URL/DATABASE_URL não definido)"
+        );
+        return;
+    };
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&restricted_url)
+        .await
+        .expect("conectar ao PostgreSQL com role restrita de arkhe-ritual");
+
+    // 1. Verificar estritamente NOSUPERUSER e NOBYPASSRLS.
+    let (rolsuper, rolbypassrls): (bool, bool) =
+        sqlx::query_as("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&pool)
+            .await
+            .expect("inspecionar flags de current_user");
+    assert!(
+        !rolsuper && !rolbypassrls,
+        "role de execução de arkhe-ritual deve ser NOSUPERUSER NOBYPASSRLS"
+    );
+
+    // 2. Consultas sem app.tenant_id devem falhar fechado com insufficient_privilege (42501).
+    for (table, query) in [
+        (
+            "ritual_fee_accounts",
+            "SELECT count(*) FROM ritual_fee_accounts",
+        ),
+        (
+            "ritual_challenges",
+            "SELECT count(*) FROM ritual_challenges",
+        ),
+        ("ritual_effects", "SELECT count(*) FROM ritual_effects"),
+        (
+            "ritual_fee_ledger",
+            "SELECT count(*) FROM ritual_fee_ledger",
+        ),
+        (
+            "ritual_log_leaves",
+            "SELECT count(*) FROM ritual_log_leaves",
+        ),
+        (
+            "ritual_tenant_mmr_state",
+            "SELECT count(*) FROM ritual_tenant_mmr_state",
+        ),
+        (
+            "ritual_log_mmr_nodes",
+            "SELECT count(*) FROM ritual_log_mmr_nodes",
+        ),
+    ] {
+        let err = sqlx::query_scalar::<_, i64>(query)
+            .fetch_one(&pool)
+            .await
+            .expect_err(&format!(
+                "consultar {table} sem app.tenant_id deve falhar fechado sob FORCE RLS"
+            ));
+        let sqlstate = err
+            .as_database_error()
+            .and_then(|db_err| db_err.code())
+            .map(|c| c.into_owned());
+        assert_eq!(
+            sqlstate.as_deref(),
+            Some("42501"),
+            "esperado SQLSTATE 42501 (insufficient_privilege) em {table}, obtido: {err:?}"
+        );
+    }
+
+    // 3. Tabelas de controle de host devem ser somente-leitura para arkhe_ritual_app e arkhe_ritual_worker.
+    let mut app_tx = begin_tenant_tx(&pool, Uuid::new_v4())
+        .await
+        .expect("abrir transação de app");
+    assert!(
+        sqlx::query("UPDATE ritual_control SET emergency_stop = true WHERE singleton")
+            .execute(&mut *app_tx)
+            .await
+            .is_err(),
+        "arkhe_ritual_app não pode mutar ritual_control"
+    );
+    app_tx.rollback().await.unwrap();
+
+    let mut worker_tx = begin_worker_tx(&pool)
+        .await
+        .expect("abrir transação de worker");
+    assert!(
+        sqlx::query("UPDATE ritual_control SET emergency_stop = true WHERE singleton")
+            .execute(&mut *worker_tx)
+            .await
+            .is_err(),
+        "arkhe_ritual_worker não pode mutar ritual_control"
+    );
+    worker_tx.rollback().await.unwrap();
+
+    // 4. Fluxo completo para tenant_a e tenant_b sob a role restrita.
+    let vendor = SigningKey::from_bytes(&[1; 32]);
+    let app = SigningKey::from_bytes(&[2; 32]);
+    let issuer = GateIssuer::new(SigningKey::from_bytes(&[3; 32]));
+    let audit = SigningKey::from_bytes(&[4; 32]);
+    let dest_key = SigningKey::from_bytes(&[11; 32]);
+    let dest_name = format!("rls-dest-{}", Uuid::new_v4());
+    let mut policy_digest = [0u8; 32];
+    policy_digest[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    policy_digest[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+
+    let store = Store::new(pool.clone(), issuer.public_key(), audit)
+        .with_simulated_fee(5)
+        .unwrap();
+    store
+        .register_destination(&dest_name, &dest_key.verifying_key())
+        .await
+        .expect("admin deve registrar destino");
+    store
+        .set_policy(policy_digest, true)
+        .await
+        .expect("admin deve ativar política");
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    store
+        .set_simulated_balance(tenant_a, 100)
+        .await
+        .expect("financiar saldo de tenant_a");
+    store
+        .set_simulated_balance(tenant_b, 200)
+        .await
+        .expect("financiar saldo de tenant_b");
+
+    let verifier = MockPlatformVerifier::new(vendor.verifying_key(), [[10; 32]], true);
+    let destination = DatabaseDestination::new(pool.clone(), dest_name.clone(), dest_key);
+
+    let cp_key = SigningKey::from_bytes(&[20; 32]);
+    let log_id = [21; 32];
+    let w1 = SigningKey::from_bytes(&[31; 32]);
+    let w2 = SigningKey::from_bytes(&[32; 32]);
+    let (_root_der, leaf_der) =
+        build_p256_tsa_chain_from_seeds(&[0x41u8; 32], &[0x42u8; 32], 1_000, 3_000).unwrap();
+    let gw = RlsTestGateway {
+        witnesses: vec![w1, w2],
+        leaf_seed: [0x42u8; 32],
+        leaf_der,
+        gen_time: 1_800,
+    };
+
+    let mut effects = Vec::new();
+    let mut challenge_ids = Vec::new();
+    for (idx, tenant) in [(0u32, tenant_a), (1u32, tenant_b)] {
+        let payload = format!("rls-payload-{tenant}").into_bytes();
+        let req = Request {
+            tenant,
+            operation: [5; 32],
+            intent: [6; 32],
+            parameters: [7; 32],
+            input: [8; 32],
+            policy: policy_digest,
+            effect_index: idx,
+            destination: dest_name.clone(),
+            payload_digest: hash(b"AKG:RITUAL:PAYLOAD:v1\0", &payload),
+        };
+        let challenge = store
+            .issue_challenge(tenant, &req, 300)
+            .await
+            .expect("emitir challenge");
+        let bundle = make_bundle(&vendor, &app, &req, &challenge);
+        let now = store.now().await.unwrap();
+        let verified = verifier
+            .verify(&bundle, &challenge, &req, &payload, now)
+            .unwrap();
+        let auth = issuer
+            .issue(&Rule(true), &verified, &challenge, now, 300)
+            .await
+            .unwrap();
+        let accepted = store
+            .accept(
+                tenant, &req, &payload, &challenge, &bundle, &verifier, &auth,
+            )
+            .await
+            .expect("aceitar efeito");
+        assert!(matches!(accepted, Accepted::New(_)));
+        let acquired = store
+            .acquire("rls-worker", 30)
+            .await
+            .expect("worker deve adquirir efeito")
+            .expect("efeito enfileirado deve existir");
+        let evidence = destination
+            .deliver(&req, &payload)
+            .await
+            .expect("entregar efeito no destino");
+        store
+            .confirm(&acquired, &evidence, &destination.public_key())
+            .await
+            .expect("confirmar efeito");
+        anchor::append_receipt(
+            &pool,
+            tenant,
+            acquired.effect,
+            log_id,
+            &cp_key,
+            &store.audit_key(),
+            &gw,
+        )
+        .await
+        .expect("ancorar recibo do tenant");
+        challenge_ids.push(challenge.id);
+        effects.push(acquired.effect);
+    }
+
+    let challenge_b = challenge_ids[1];
+    let effect_b = effects[1];
+
+    // 5. Sob app.tenant_id = tenant_a, tenant_a NÃO pode ler nem atualizar linhas de tenant_b
+    // mesmo sem cláusula WHERE tenant = ...
+    let mut tx_a = begin_tenant_tx(&pool, tenant_a)
+        .await
+        .expect("abrir transação escopada de tenant_a");
+
+    let leaked_challenges: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_challenges WHERE id = $1")
+            .bind(challenge_b)
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_challenges");
+    assert_eq!(
+        leaked_challenges, 0,
+        "FORCE RLS deve ocultar ritual_challenges de tenant_b para tenant_a"
+    );
+
+    let leaked_effects: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_effects WHERE id = $1")
+            .bind(effect_b.as_slice())
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_effects");
+    assert_eq!(
+        leaked_effects, 0,
+        "FORCE RLS deve ocultar ritual_effects de tenant_b para tenant_a"
+    );
+
+    let leaked_fees: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_fee_accounts WHERE tenant = $1")
+            .bind(tenant_b)
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_fee_accounts");
+    assert_eq!(
+        leaked_fees, 0,
+        "FORCE RLS deve ocultar ritual_fee_accounts de tenant_b para tenant_a"
+    );
+
+    let leaked_leaves: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_log_leaves WHERE effect = $1")
+            .bind(effect_b.as_slice())
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_log_leaves");
+    assert_eq!(
+        leaked_leaves, 0,
+        "FORCE RLS deve ocultar ritual_log_leaves de tenant_b para tenant_a"
+    );
+
+    let leaked_mmr_state: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_tenant_mmr_state WHERE tenant = $1")
+            .bind(tenant_b)
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_tenant_mmr_state");
+    assert_eq!(
+        leaked_mmr_state, 0,
+        "FORCE RLS deve ocultar ritual_tenant_mmr_state de tenant_b para tenant_a"
+    );
+
+    let leaked_mmr_nodes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_log_mmr_nodes WHERE tenant = $1")
+            .bind(tenant_b)
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_log_mmr_nodes");
+    assert_eq!(
+        leaked_mmr_nodes, 0,
+        "FORCE RLS deve ocultar ritual_log_mmr_nodes de tenant_b para tenant_a"
+    );
+
+    let leaked_auths: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_authorizations WHERE effect = $1")
+            .bind(effect_b.as_slice())
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_authorizations");
+    assert_eq!(
+        leaked_auths, 0,
+        "FORCE RLS deve ocultar ritual_authorizations de tenant_b para tenant_a"
+    );
+
+    let leaked_outbox: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_outbox WHERE effect = $1")
+            .bind(effect_b.as_slice())
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("consultar ritual_outbox");
+    assert_eq!(
+        leaked_outbox, 0,
+        "FORCE RLS deve ocultar ritual_outbox de tenant_b para tenant_a"
+    );
+
+    // Tentativas de UPDATE cross-tenant devem afetar 0 linhas.
+    let upd_challenge = sqlx::query("UPDATE ritual_challenges SET expires = 0 WHERE id = $1")
+        .bind(challenge_b)
+        .execute(&mut *tx_a)
+        .await
+        .expect("tentar UPDATE cross-tenant em ritual_challenges");
+    assert_eq!(
+        upd_challenge.rows_affected(),
+        0,
+        "FORCE RLS deve impedir tenant_a de atualizar ritual_challenges de tenant_b"
+    );
+
+    let upd_effect = sqlx::query("UPDATE ritual_effects SET state = 'cancelled' WHERE id = $1")
+        .bind(effect_b.as_slice())
+        .execute(&mut *tx_a)
+        .await
+        .expect("tentar UPDATE cross-tenant em ritual_effects");
+    assert_eq!(
+        upd_effect.rows_affected(),
+        0,
+        "FORCE RLS deve impedir tenant_a de atualizar ritual_effects de tenant_b"
+    );
+
+    let upd_fee = sqlx::query("UPDATE ritual_fee_accounts SET balance = 0 WHERE tenant = $1")
+        .bind(tenant_b)
+        .execute(&mut *tx_a)
+        .await
+        .expect("tentar UPDATE cross-tenant em ritual_fee_accounts");
+    assert_eq!(
+        upd_fee.rows_affected(),
+        0,
+        "FORCE RLS deve impedir tenant_a de atualizar ritual_fee_accounts de tenant_b"
+    );
+
+    tx_a.commit().await.expect("commit tx_a");
+}

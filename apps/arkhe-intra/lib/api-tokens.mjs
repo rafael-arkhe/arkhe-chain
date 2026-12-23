@@ -3,19 +3,157 @@ export const ALLOWED_SCOPES = ['verify:read', 'billing:read'];
 export const MIN_TTL_SECONDS = 900;
 export const MAX_TTL_SECONDS = 86_400;
 export const DEFAULT_TTL_SECONDS = 3_600;
+export const MAX_UPSTREAM_RESPONSE_BYTES = 1_048_576;
 
 function check(condition, status, message) {
   if (!condition) throw Object.assign(new Error(message), { status });
 }
 
-function provenanceBaseUrl() {
-  const raw = (process.env.ARKHE_PROVENANCE_API_URL || '').trim().replace(/\/+$/, '');
+function isBlockedMetadataOrLinkLocalHost(rawHost) {
+  const host = String(rawHost || '').trim().replace(/\.+$/, '').toLowerCase();
+  if (!host) return true;
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'instance-data'
+  ) {
+    return true;
+  }
+  const ip = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice('::ffff:'.length);
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(mapped)) {
+      return isBlockedMetadataOrLinkLocalHost(mapped);
+    }
+    const hexParts = mapped.split(':');
+    if (hexParts.length === 2) {
+      const hi = parseInt(hexParts[0], 16);
+      const lo = parseInt(hexParts[1], 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isBlockedMetadataOrLinkLocalHost(ipv4);
+      }
+    }
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  if (ip.includes(':')) {
+    if (ip === 'fd00:ec2::254') return true;
+    const firstHextet = parseInt(ip.split(':')[0] || '0', 16);
+    if (Number.isFinite(firstHextet) && (firstHextet & 0xffc0) === 0xfe80) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Valida uma URL base de egresso upstream com proteção anti-SSRF, bloqueando
+ * credenciais embutidas, query/fragment, metadados/link-local e HTTP fora de loopback.
+ * @param {unknown} raw
+ * @param {string} [label]
+ * @returns {string}
+ */
+export function validateUpstreamBaseUrl(raw, label = 'ARKHE_PROVENANCE_API_URL') {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
   check(
-    /^https?:\/\/[^\s/]+(?::\d+)?(?:\/[^\s]*)?$/.test(raw),
+    Boolean(trimmed) && !/[\x00-\x1f\x7f]/.test(trimmed),
     503,
-    'Configure ARKHE_PROVENANCE_API_URL no servidor para emitir ou revogar CallerTokens.',
+    `Configure ${label} com uma URL válida no servidor.`,
   );
-  return raw;
+  check(
+    !trimmed.includes('?') && !trimmed.includes('#'),
+    503,
+    `${label} não pode conter query string nem fragmento.`,
+  );
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    check(false, 503, `Configure ${label} com uma URL válida no servidor.`);
+  }
+  check(
+    !parsed.username && !parsed.password,
+    503,
+    `${label} não permite credenciais embutidas na URL.`,
+  );
+  check(
+    !parsed.search && !parsed.hash,
+    503,
+    `${label} não pode conter query string nem fragmento.`,
+  );
+  const host = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+  check(Boolean(host), 503, `Configure ${label} com um host válido no servidor.`);
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  check(
+    parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopback),
+    503,
+    `${label} deve usar HTTPS (HTTP permitido apenas para loopback local).`,
+  );
+  check(
+    !isBlockedMetadataOrLinkLocalHost(host),
+    503,
+    `${label} rejeitada por proteção SSRF (endereço de metadados ou link-local).`,
+  );
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
+
+/**
+ * Lê um corpo JSON de resposta HTTP impondo teto estrito de bytes e cancelando
+ * o stream imediatamente caso o limite seja excedido.
+ * @param {Response} response
+ * @param {number} [maxBytes]
+ * @returns {Promise<any>}
+ */
+export async function readBoundedJson(response, maxBytes = MAX_UPSTREAM_RESPONSE_BYTES) {
+  const contentLength = response?.headers?.get?.('content-length');
+  if (contentLength !== null && contentLength !== undefined) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel?.();
+      throw Object.assign(
+        new Error('Resposta do serviço upstream excedeu o limite máximo permitido.'),
+        { status: 502, code: 'UPSTREAM_RESPONSE_TOO_LARGE' },
+      );
+    }
+  }
+  const reader = response?.body?.getReader?.();
+  if (!reader) return null;
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw Object.assign(
+        new Error('Resposta do serviço upstream excedeu o limite máximo permitido.'),
+        { status: 502, code: 'UPSTREAM_RESPONSE_TOO_LARGE' },
+      );
+    }
+    chunks.push(value);
+  }
+  if (total === 0) return null;
+  const text = Buffer.concat(chunks, total).toString('utf8').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function provenanceBaseUrl() {
+  return validateUpstreamBaseUrl(
+    process.env.ARKHE_PROVENANCE_API_URL,
+    'ARKHE_PROVENANCE_API_URL',
+  );
 }
 
 function provenanceAuthHeader() {
@@ -311,7 +449,13 @@ export function buildCallerTokenCurlSnippet({
 }
 
 export function apiTokensConfig() {
-  const rawUrl = (process.env.ARKHE_PROVENANCE_API_URL || '').trim();
+  let configured = false;
+  try {
+    validateUpstreamBaseUrl(process.env.ARKHE_PROVENANCE_API_URL, 'ARKHE_PROVENANCE_API_URL');
+    configured = true;
+  } catch {
+    configured = false;
+  }
   return {
     seats: configuredSeats(),
     scopes: [...ALLOWED_SCOPES],
@@ -319,7 +463,7 @@ export function apiTokensConfig() {
     minTtlSeconds: MIN_TTL_SECONDS,
     maxTtlSeconds: MAX_TTL_SECONDS,
     verifyEndpoint: publicVerifyEndpoint(),
-    configured: /^https?:\/\//.test(rawUrl),
+    configured,
   };
 }
 
@@ -333,8 +477,13 @@ export function apiTokensConfig() {
 export async function listCallerTokens(user) {
   check(Boolean(user?.id), 401, 'Entre com sua conta para listar tokens.');
 
-  const rawBaseUrl = (process.env.ARKHE_PROVENANCE_API_URL || '').trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/[^\s/]+(?::\d+)?(?:\/[^\s]*)?$/.test(rawBaseUrl)) {
+  let baseUrl;
+  try {
+    baseUrl = validateUpstreamBaseUrl(
+      process.env.ARKHE_PROVENANCE_API_URL,
+      'ARKHE_PROVENANCE_API_URL',
+    );
+  } catch {
     return createCallerTokensFailureResult(
       'unavailable',
       CALLER_TOKEN_LIST_UNCONFIGURED_MESSAGE,
@@ -346,8 +495,10 @@ export async function listCallerTokens(user) {
   const auth = provenanceAuthHeader();
   let response;
   try {
-    response = await fetch(`${rawBaseUrl}/v1/auth/tokens`, {
+    response = await fetch(`${baseUrl}/v1/auth/tokens`, {
       method: 'GET',
+      redirect: 'error',
+      cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
       headers: {
         Accept: 'application/json',
@@ -365,9 +516,14 @@ export async function listCallerTokens(user) {
 
   let payload = null;
   try {
-    payload = await response.json();
-  } catch {
-    payload = null;
+    payload = await readBoundedJson(response);
+  } catch (err) {
+    return createCallerTokensFailureResult(
+      'error',
+      err instanceof Error && err.message ? err.message : CALLER_TOKEN_LIST_ERROR_MESSAGE,
+      typeof err?.code === 'string' ? err.code : 'TOKEN_LIST_FAILED',
+      502,
+    );
   }
 
   if (response.status === 404 || response.status === 501) {
@@ -473,6 +629,8 @@ export async function mintApiToken(user, input) {
   try {
     response = await fetch(`${baseUrl}/v1/auth/tokens`, {
       method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
       headers: {
         'Content-Type': 'application/json',
@@ -492,12 +650,7 @@ export async function mintApiToken(user, input) {
     );
   }
 
-  let payload = {};
-  try {
-    payload = await response.json();
-  } catch {
-    payload = {};
-  }
+  const payload = (await readBoundedJson(response)) || {};
   if (!response.ok) {
     const status = response.status >= 400 && response.status < 500 ? response.status : 502;
     throw Object.assign(
@@ -543,6 +696,8 @@ export async function revokeApiToken(user, input) {
   try {
     response = await fetch(`${baseUrl}/v1/auth/revoke`, {
       method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
       headers: {
         'Content-Type': 'application/json',
@@ -560,12 +715,7 @@ export async function revokeApiToken(user, input) {
     );
   }
 
-  let payload = {};
-  try {
-    payload = await response.json();
-  } catch {
-    payload = {};
-  }
+  const payload = (await readBoundedJson(response)) || {};
   if (!response.ok) {
     const status = response.status >= 400 && response.status < 500 ? response.status : 502;
     throw Object.assign(

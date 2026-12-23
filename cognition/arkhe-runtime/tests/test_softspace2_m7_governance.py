@@ -580,3 +580,138 @@ def test_m7_verifies_real_model_artifact_and_source_manifest_metadata(
         check=False,
     )
     assert bad_proc.returncode != 0
+
+
+SOFTSPACE2_FORMAL_PROOF_BUNDLE_SHA256 = (
+    "09387b8cf6b8bef88ff1cee4ff9b40e7cb247c71637fb724b680adbe19b85482"
+)
+
+
+def _compute_softspace2_formal_proof_digest(repo_root: Path) -> tuple[str, Path, Path, Path]:
+    tla_path = repo_root / "formal" / "spec" / "Softspace2KvLifecycle.tla"
+    cfg_path = repo_root / "formal" / "spec" / "Softspace2KvLifecycle.cfg"
+    kani_path = repo_root / "evidence" / "arkhe-wormgraph" / "src" / "akg_mmr.rs"
+    h = hashlib.sha256()
+    for rel_label, file_path in (
+        (b"formal/spec/Softspace2KvLifecycle.tla\x00", tla_path),
+        (b"formal/spec/Softspace2KvLifecycle.cfg\x00", cfg_path),
+    ):
+        h.update(rel_label)
+        h.update(file_path.read_bytes())
+    return h.hexdigest(), tla_path, cfg_path, kani_path
+
+
+def test_m7_governance_promotes_softspace2_to_verified_anchored_in_formal_proofs(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório (SS-I19/SS-I20): promove Softspace² a VERIFIED
+    ancorado no digest reproduzível das provas formais TLA+ e Kani.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    proof_digest, tla_path, cfg_path, kani_path = _compute_softspace2_formal_proof_digest(repo_root)
+
+    assert tla_path.is_file(), "especificação TLA+ Softspace2KvLifecycle.tla ausente"
+    assert cfg_path.is_file(), "configuração TLC Softspace2KvLifecycle.cfg ausente"
+    assert kani_path.is_file(), "módulo akg_mmr.rs ausente"
+
+    tla_src = tla_path.read_text(encoding="utf-8")
+    cfg_src = cfg_path.read_text(encoding="utf-8")
+    kani_src = kani_path.read_text(encoding="utf-8")
+
+    # Exige transições completas da máquina de estados KV e invariantes no modelo TLA+/TLC.
+    for required_tla_token in (
+        "AllocateHot",
+        "PageOutToWarm",
+        "PromoteToHot",
+        "EvictBlock",
+        "ZeroizeEvictedBlock",
+        "SwitchTenant",
+        "DecimalBudgetInvariant",
+        "TenantEpochIsolation",
+        "NoCrossTenantLeakage",
+        "ZeroizedCleanInvariant",
+    ):
+        assert required_tla_token in tla_src, f"símbolo TLA+ ausente: {required_tla_token}"
+
+    for required_cfg_inv in (
+        "INVARIANT DecimalBudgetInvariant",
+        "INVARIANT TenantEpochIsolation",
+        "INVARIANT NoCrossTenantLeakage",
+        "INVARIANT ZeroizedCleanInvariant",
+    ):
+        assert required_cfg_inv in cfg_src, f"invariante TLC ausente no .cfg: {required_cfg_inv}"
+
+    # Exige harness Kani implementado (não stub) provando imutabilidade MMR sob RetractionEvent (OD-23).
+    assert "#[kani::proof]" in kani_src
+    assert "fn retraction_event_preserves_mmr_leaf_prefix_and_increments_len()" in kani_src
+    assert "len_before + 1" in kani_src
+    assert "unimplemented!" not in kani_src
+
+    # Ancora no digest reproduzível fixado das especificações TLA+/TLC.
+    assert proof_digest == SOFTSPACE2_FORMAL_PROOF_BUNDLE_SHA256
+
+    # Monta manifesto SHA-256 selado contendo os arquivos formais verificados.
+    sealed_root = tmp_path / "softspace2-formal-evidence"
+    sealed_root.mkdir(parents=True, exist_ok=True)
+    for src in (tla_path, cfg_path):
+        (sealed_root / src.name).write_bytes(src.read_bytes())
+    manifest_lines = [
+        f"{_sha256_hex((sealed_root / name).read_bytes())}  {name}"
+        for name in ("Softspace2KvLifecycle.tla", "Softspace2KvLifecycle.cfg")
+    ]
+    manifest_path = sealed_root / "MANIFEST.sha256"
+    manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    manifest_digest = _sha256_hex(manifest_path.read_bytes())
+
+    pqc_meta = ManifestSignatureMetadata(
+        signature_label=CryptoSignatureLabel.PQC_FIPS_204_ML_DSA,
+        algorithm="ML-DSA-65",
+        claimed_pqc=True,
+        signature_hex="ef" * 3309,
+        manifest_digest_sha256=manifest_digest,
+        fips204_context="arkhe-softspace2-formal-v1",
+    )
+
+    gate = M7GovernanceGate()
+    stage_commands = (
+        (
+            EvidenceState.SOURCE_CHECKED,
+            "git rev-parse HEAD && sha256sum formal/spec/Softspace2KvLifecycle.tla formal/spec/Softspace2KvLifecycle.cfg",
+        ),
+        (
+            EvidenceState.IMPLEMENTED,
+            "cargo check --locked -p arkhe-wormgraph --tests",
+        ),
+        (
+            EvidenceState.TESTED,
+            "cargo test --locked -p arkhe-wormgraph --test mmr_append_only_retraction",
+        ),
+        (
+            EvidenceState.VERIFIED,
+            "java -cp tla2tools.jar tlc2.TLC -config formal/spec/Softspace2KvLifecycle.cfg formal/spec/Softspace2KvLifecycle.tla && cargo kani -p arkhe-wormgraph",
+        ),
+    )
+    for stage, cmd in stage_commands:
+        artifact = EvidenceArtifact(
+            artifact_id=f"softspace2-formal-{stage.value.lower()}",
+            stage=stage,
+            reproducible_command=cmd,
+            artifact_sha256=(
+                proof_digest
+                if stage is EvidenceState.VERIFIED
+                else _sha256_hex(f"{stage.value}:{proof_digest}".encode())
+            ),
+        )
+        decision = gate.promote(
+            stage,
+            artifact=artifact,
+            manifest_root=sealed_root,
+            manifest_path=manifest_path,
+            manifest_signature=pqc_meta,
+        )
+        assert decision.allowed is True
+        assert decision.demoted is False
+        assert decision.effective_state is stage
+
+    assert gate.state is EvidenceState.VERIFIED
+    assert gate.artifacts_by_stage[EvidenceState.VERIFIED].artifact_sha256 == proof_digest

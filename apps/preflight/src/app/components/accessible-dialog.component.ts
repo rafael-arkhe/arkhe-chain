@@ -34,7 +34,7 @@ let nextDialogTitleId = 0;
           type="button"
           (click)="requestClose()"
           [attr.aria-label]="closeLabel()"
-          class="absolute right-4 top-4 text-slate-400 hover:text-white cursor-pointer rounded-lg p-1">
+          class="absolute right-4 top-4 inline-flex items-center justify-center min-w-6 min-h-6 preflight-target-min text-slate-400 hover:text-white cursor-pointer rounded-lg p-1">
           <mat-icon aria-hidden="true" svgIcon="close"></mat-icon>
         </button>
         <div class="flex items-center gap-2 pr-8">
