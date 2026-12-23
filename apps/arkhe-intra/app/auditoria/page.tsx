@@ -713,12 +713,12 @@ function AuditTrail() {
                   </caption>
                   <thead>
                     <tr>
-                      <th>Evento</th>
-                      <th>Data e hora</th>
-                      <th>Responsável</th>
-                      <th>Ação</th>
-                      <th>Recurso</th>
-                      <th>Digest do evento</th>
+                      <th scope="col">Evento</th>
+                      <th scope="col">Data e hora</th>
+                      <th scope="col">Responsável</th>
+                      <th scope="col">Ação</th>
+                      <th scope="col">Recurso</th>
+                      <th scope="col">Digest do evento</th>
                     </tr>
                   </thead>
                   <tbody>
