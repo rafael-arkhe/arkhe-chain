@@ -1,4 +1,4 @@
-<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-tTrtDPK6rVkWXP4uZc0oKJf0zy6vGTP9cQWUkVEpfAc='; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'"><title>Arkhe GovTech · Verificador independente</title><style>*{box-sizing:border-box}body{font:15px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:#f4f6ef;color:#214c36;margin:0;padding:clamp(16px,5vw,48px)}main{max-width:760px;margin:auto;background:white;border:1px solid #dce4d3;border-radius:10px;padding:clamp(22px,4vw,42px);box-shadow:0 8px 28px #1025130a}small{letter-spacing:2px;color:#5c6e52;font-weight:700;font-size:11px}h1{font:clamp(28px,4vw,38px)/1.2 Georgia,serif;margin:10px 0 16px}label{display:block;font-weight:600;margin:22px 0;font-size:14px}input,button{display:block;margin-top:10px;padding:13px 14px;width:100%;border:1px solid #5c6e52;border-radius:6px;font:inherit;min-height:46px}input{background:#fcfdfb;color:#17372e}input:focus-visible,button:focus-visible{outline:3px solid #17694f;outline-offset:2px}button{background:#1a5d41;color:white;font-weight:600;cursor:pointer}button:hover{background:#134932}output{display:block;margin-top:24px;overflow-wrap:anywhere;border-radius:6px}output.good,output.bad{padding:14px 16px;border:1px solid}p{color:#526348}.bad{color:#8f291d;background:#fff1ed;border-color:#efd0c7}.good{color:#1f5834;background:#ecf6e9;border-color:#cfe3c7}</style><main><small>ARKHE GOVTECH / OFFLINE</small><h1>Verifique a evidência.<br>Retenha a confiança.</h1><p>Este arquivo funciona sem sessão e sem rede. Verifica a cadeia SHA-256 local, a proposta, os passos aritméticos e a assinatura de revisão. Não valida ICP-Brasil, poderes jurídicos ou atos públicos.</p><label>Pacote JSON<input id="file" type="file" accept=".json,application/json"></label><label>Checkpoint retido por canal independente<input id="checkpoint" maxlength="64" placeholder="64 caracteres hexadecimais"></label><button id="verify">Verificar pacote localmente</button><output id="result" role="status"></output><p>Salve esta página para usá-la offline. Não confie apenas na raiz fornecida dentro do próprio pacote. A chave do revisor está vinculada à cadeia; sua autoridade depende do checkpoint e do cadastro confiáveis.</p></main><script>// Web Crypto only: no network or application session.
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-FqqH7MRRiaT1c4Q20xaVvht/IMoWgISk1xrJqNVPD/0='; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'"><title>Arkhe GovTech · Verificador independente</title><style>*{box-sizing:border-box}body{font:15px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:#f4f6ef;color:#214c36;margin:0;padding:clamp(16px,5vw,48px)}main{max-width:760px;margin:auto;background:white;border:1px solid #dce4d3;border-radius:10px;padding:clamp(22px,4vw,42px);box-shadow:0 8px 28px #1025130a}small{letter-spacing:2px;color:#5c6e52;font-weight:700;font-size:11px}h1{font:clamp(28px,4vw,38px)/1.2 Georgia,serif;margin:10px 0 16px}label{display:block;font-weight:600;margin:22px 0;font-size:14px}input,button{display:block;margin-top:10px;padding:13px 14px;width:100%;border:1px solid #5c6e52;border-radius:6px;font:inherit;min-height:46px}input{background:#fcfdfb;color:#17372e}input:focus-visible,button:focus-visible{outline:3px solid #17694f;outline-offset:2px}button{background:#1a5d41;color:white;font-weight:600;cursor:pointer}button:hover{background:#134932}button:disabled{opacity:.65;cursor:wait}output{display:block;margin-top:24px;overflow-wrap:anywhere;border-radius:6px}output.good,output.bad{padding:14px 16px;border:1px solid}p{color:#526348}.bad{color:#8f291d;background:#fff1ed;border-color:#efd0c7}.good{color:#1f5834;background:#ecf6e9;border-color:#cfe3c7}</style><main><small>ARKHE GOVTECH / OFFLINE</small><h1>Verifique a evidência.<br>Retenha a confiança.</h1><p>Este arquivo funciona sem sessão e sem rede. Verifica a cadeia SHA-256 local, a proposta, os passos aritméticos e a assinatura de revisão. Não valida ICP-Brasil, poderes jurídicos ou atos públicos.</p><label>Pacote JSON<input id="file" type="file" accept=".json,application/json"></label><label>Checkpoint retido por canal independente<input id="checkpoint" maxlength="64" placeholder="64 caracteres hexadecimais"></label><button id="verify" type="button" aria-busy="false">Verificar pacote localmente</button><output id="result" role="status" aria-live="polite" aria-atomic="true" data-state="idle"></output><p>Salve esta página para usá-la offline. Não confie apenas na raiz fornecida dentro do próprio pacote. A chave do revisor está vinculada à cadeia; sua autoridade depende do checkpoint e do cadastro confiáveis.</p></main><script>// Web Crypto only: no network or application session.
 async function verifyGovBundle(bundle, trustedCheckpoint, cryptoApi = globalThis.crypto) {
   const assert = (ok, message) => { if (!ok) throw new Error(message); };
   const sha = async value => Array.from(new Uint8Array(await cryptoApi.subtle.digest('SHA-256',new TextEncoder().encode(value)))).map(b=>b.toString(16).padStart(2,'0')).join('');
@@ -33,5 +33,52 @@ async function verifyGovBundle(bundle, trustedCheckpoint, cryptoApi = globalThis
   return {valid:true,events:bundle.events.length,status:c.status,proposalDigest:digest,scope:'Integridade local e assinatura vinculada ao checkpoint informado. Não valida poderes jurídicos, fonte dos insumos ou ato estatal.'};
 }
 
-document.querySelector('#verify').onclick=async()=>{const result=document.querySelector('#result');try{result.className='';result.textContent='Verificando…';const file=document.querySelector('#file').files[0];if(!file||file.size>8388608)throw new Error('Selecione JSON de até 8 MiB.');const data=JSON.parse(await file.text());const checked=await verifyGovBundle(data,document.querySelector('#checkpoint').value.trim());result.className='good';result.textContent=checked.events+' eventos verificados. '+checked.scope;}catch(e){result.className='bad';result.textContent='Falha: '+e.message;}};
+const verifyBtn=document.querySelector('#verify');
+if(verifyBtn){
+  const MAX_BUNDLE_BYTES=8388608;
+  const offlineError=(code,message)=>Object.assign(new Error(message),{offlineState:code});
+  const setBusy=(btn,busy)=>{btn.disabled=busy;if(btn.setAttribute)btn.setAttribute('aria-busy',busy?'true':'false');};
+  const setStatus=(el,state,text,isError)=>{
+    el.className=isError?'bad':state==='verified'?'good':'';
+    if(el.setAttribute){
+      el.setAttribute('role',isError?'alert':'status');
+      el.setAttribute('aria-live',isError?'assertive':'polite');
+      el.setAttribute('aria-atomic','true');
+      el.setAttribute('data-state',state);
+    }
+    el.textContent=text;
+  };
+  const mapOfflineError=err=>{
+    if(err&&typeof err.offlineState==='string'&&typeof err.message==='string')return{state:err.offlineState,message:err.message};
+    const rawMsg=err&&typeof err.message==='string'?err.message:'';
+    if(err instanceof SyntaxError||/SyntaxError|Unexpected token|Unexpected end|JSON\.parse/i.test(rawMsg)){
+      return{state:'parse_error',message:'Pacote JSON inválido ou truncado. Verifique o arquivo exportado.'};
+    }
+    return{state:'invalid_input',message:rawMsg||'Não foi possível verificar o pacote localmente.'};
+  };
+  verifyBtn.onclick=async()=>{
+    if(verifyBtn.disabled)return;
+    const result=document.querySelector('#result');
+    setBusy(verifyBtn,true);
+    try{
+      setStatus(result,'verifying','Verificando…',false);
+      const file=document.querySelector('#file')?.files?.[0];
+      if(!file)throw offlineError('invalid_input','Selecione um pacote JSON para verificar.');
+      if(file.size===0)throw offlineError('invalid_input','O arquivo selecionado está vazio. Selecione um pacote JSON válido.');
+      if(file.size>MAX_BUNDLE_BYTES)throw offlineError('invalid_input','Arquivo maior que 8 MiB. Selecione um pacote JSON de até 8 MiB.');
+      const raw=await file.text();
+      if(!raw||!raw.trim())throw offlineError('invalid_input','O arquivo selecionado está vazio. Selecione um pacote JSON válido.');
+      let data;
+      try{data=JSON.parse(raw);}catch{throw offlineError('parse_error','Pacote JSON inválido ou truncado. Verifique o arquivo exportado.');}
+      if(!data||typeof data!=='object'||Array.isArray(data))throw offlineError('invalid_input','Pacote de evidências inválido: o arquivo JSON deve conter um objeto na raiz.');
+      const checked=await verifyGovBundle(data,(document.querySelector('#checkpoint')?.value||'').trim());
+      setStatus(result,'verified',checked.events+' eventos verificados. '+checked.scope,false);
+    }catch(e){
+      const mapped=mapOfflineError(e);
+      setStatus(result,mapped.state,'Falha: '+mapped.message,true);
+    }finally{
+      setBusy(verifyBtn,false);
+    }
+  };
+}
 </script></html>
