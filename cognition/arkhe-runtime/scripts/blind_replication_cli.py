@@ -34,6 +34,48 @@ from arkhe_runtime.independent_assurance import (  # noqa: E402
     serialize_blind_replication_package,
 )
 
+PATCHWORK_EXPORT_SCHEMA_VERSION = "arkhe.f6.patchwork-export.v1"
+PATCHWORK_EXPORT_REQUIRED_FIELDS: tuple[str, ...] = (
+    "bundle_digest",
+    "exported",
+    "global_agi_validated",
+    "package_digest",
+    "package_version",
+    "schema_version",
+    "scorecard_digest",
+)
+
+PATCHWORK_VERIFY_LEVEL4_SCHEMA_VERSION = "arkhe.f6.patchwork-level4-verify.v1"
+PATCHWORK_VERIFY_LEVEL4_REQUIRED_FIELDS: tuple[str, ...] = (
+    "bundle_digest",
+    "computed_package_digest",
+    "divergence_report",
+    "evaluator_id",
+    "global_agi_validated",
+    "meets_patchwork_candidate_criteria",
+    "package_digest",
+    "passed",
+    "reasons",
+    "replication_id",
+    "scorecard_digest",
+    "verified_at",
+)
+
+DIVERGENCE_REPORT_REQUIRED_FIELDS: tuple[str, ...] = (
+    "cost_divergences",
+    "field_divergences",
+    "independent_valid",
+    "reasons",
+    "reconciled",
+    "replication_id",
+    "report_digest",
+    "seed_divergences",
+    "seeds_compared",
+)
+
+DEFAULT_PATCHWORK_INTERNAL_ORGS: tuple[str, ...] = ("arkhe internal research",)
+DEFAULT_PATCHWORK_CREATED_AT = 1_760_200_000
+
 
 def _sha256_label(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
@@ -357,6 +399,134 @@ def build_parser() -> argparse.ArgumentParser:
         help="Timestamp Unix determinístico para validação da janela temporal.",
     )
 
+    export_patchwork_parser = subparsers.add_parser(
+        "export-patchwork",
+        help=(
+            "Exporta um BlindReplicationPackage determinístico ancorado no "
+            "PatchworkScorecardV2.scorecard_digest do repositório."
+        ),
+    )
+    export_patchwork_parser.add_argument(
+        "--repo-root",
+        type=str,
+        default=None,
+        help="Raiz do repositório para verificação executável das evidências do PatchworkScorecardV2.",
+    )
+    export_patchwork_parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Caminho de saída do pacote JSON (omite para imprimir o pacote em stdout).",
+    )
+    export_patchwork_parser.add_argument("--created-at", type=int, default=None)
+    export_patchwork_parser.add_argument("--internal-org", action="append", default=[])
+    export_patchwork_parser.add_argument("--internal-actor-id", action="append", default=[])
+    export_patchwork_parser.add_argument("--internal-credential-id", action="append", default=[])
+    export_patchwork_parser.add_argument("--internal-process-id", action="append", default=[])
+    export_patchwork_parser.add_argument("--internal-pubkey", action="append", default=[])
+
+    verify_patchwork_parser = subparsers.add_parser(
+        "verify-patchwork-level4",
+        help=(
+            "Verifica offline (fail-closed) um pacote Patchwork nível 4, validando "
+            "scorecard_digest, COI=0, assinatura Ed25519 externa e ReplicationDivergenceReport."
+        ),
+    )
+    verify_patchwork_parser.add_argument(
+        "--package",
+        type=str,
+        required=True,
+        help="Caminho do arquivo JSON do BlindReplicationPackage exportado via export-patchwork.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--repo-root",
+        type=str,
+        default=None,
+        help="Raiz do repositório para reconstrução e verificação do PatchworkScorecardV2.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--attestation",
+        type=str,
+        default=None,
+        help="Caminho do arquivo JSON da BlindReplicationAttestation assinada em Ed25519.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--external-registry",
+        type=str,
+        default=None,
+        help="Arquivo JSON com registro de chaves públicas externas confiáveis.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--external-pubkey",
+        action="append",
+        default=[],
+        help="Chave pública Ed25519 externa confiável (64 hex, repetível).",
+    )
+    verify_patchwork_parser.add_argument(
+        "--internal-registry",
+        type=str,
+        default=None,
+        help="Arquivo JSON com registro de chaves públicas internas (isolamento de TCB).",
+    )
+    verify_patchwork_parser.add_argument(
+        "--internal-pubkey",
+        action="append",
+        default=[],
+        help="Chave pública Ed25519 interna proibida na replicação externa (repetível).",
+    )
+    verify_patchwork_parser.add_argument(
+        "--internal-org",
+        action="append",
+        default=[],
+        help="Organização interna proibida por conflito de interesse (COI, repetível).",
+    )
+    verify_patchwork_parser.add_argument(
+        "--reference-metrics",
+        type=str,
+        default=None,
+        help="Arquivo JSON com métricas de referência por seed (ou mapa plano) para ReplicationDivergenceReport.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--replicated-metrics",
+        type=str,
+        default=None,
+        help="Arquivo JSON com métricas replicadas por seed (ou mapa plano) para ReplicationDivergenceReport.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--metric-tolerance",
+        type=float,
+        default=1e-6,
+        help="Tolerância absoluta máxima por métrica no ReplicationDivergenceReport.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--cost-tolerance",
+        type=float,
+        default=0.25,
+        help="Tolerância relativa máxima de custo computacional no ReplicationDivergenceReport.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--coi-zero-certified",
+        action="store_true",
+        help="Declara certificação formal de COI zerado do replicador externo.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--coi-disclosure",
+        action="append",
+        default=[],
+        help="Divulgação de conflito de interesse (qualquer entrada bloqueia em modo fail-closed).",
+    )
+    verify_patchwork_parser.add_argument(
+        "--isolated-environment",
+        action="store_true",
+        help="Confirma execução em ambiente isolado para a replicação cega.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--now",
+        type=int,
+        default=None,
+        help="Timestamp Unix determinístico para validação da janela temporal.",
+    )
+
     return parser
 
 
@@ -408,6 +578,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         print(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False))
         return 0 if result.passed else 1
+
+    if args.command == "export-patchwork":
+        raise NotImplementedError("export-patchwork contract stub (aguardando Commit 2)")
+
+    if args.command == "verify-patchwork-level4":
+        raise NotImplementedError("verify-patchwork-level4 contract stub (aguardando Commit 2)")
 
     return 2
 
