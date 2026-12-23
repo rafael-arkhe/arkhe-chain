@@ -483,18 +483,6 @@ async fn omninode_chunk_reads_and_health_do_not_starve_tokio_workers() {
         fn health_check(&self) -> Result<(), ChunkStorageError> {
             Ok(())
         }
-
-        fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
-            Ok(None)
-        }
-
-        fn save_router_state(
-            &self,
-            _chain_cbor: &[u8],
-            _replay_cbor: &[u8],
-        ) -> Result<(), ChunkStorageError> {
-            Ok(())
-        }
     }
 
     let slow_payload = b"arkhe-slow-read-payload".to_vec();
@@ -571,18 +559,6 @@ async fn omninode_chunk_reads_and_health_do_not_starve_tokio_workers() {
 
         fn health_check(&self) -> Result<(), ChunkStorageError> {
             std::thread::sleep(self.health_delay);
-            Ok(())
-        }
-
-        fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
-            Ok(None)
-        }
-
-        fn save_router_state(
-            &self,
-            _chain_cbor: &[u8],
-            _replay_cbor: &[u8],
-        ) -> Result<(), ChunkStorageError> {
             Ok(())
         }
     }
@@ -1773,18 +1749,20 @@ async fn omninode_binary_routes_trusted_afir_from_env_and_rejects_replay() {
 
 #[tokio::test]
 async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart() {
-    use arkhe_afir::{AfirSigner, ReplayPolicy};
+    use arkhe_afir::AfirSigner;
     use arkhe_consensus_core::ValidatorRegistry;
+    use arkhe_core::{from_canonical_cbor, to_canonical_cbor, Digest32};
     use arkhe_crypto::MlDsa65KeyPair;
     use arkhe_inference_router::{AttestationProof, ProvenanceRoute, VerifiedProofArtifact};
     use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
     use arkhe_p2p_guard::{ed25519_pubkey_from_keypair, StakeAdmissionConfig};
+    use arkhe_spice::InferenceChain;
     use omninode_service::admission::AdmissionSnapshotFile;
     use omninode_service::libp2p_transport::{load_or_create_persistent_keypair, send_request};
     use omninode_service::server::{OmniNodeRequest, OmniNodeResponse};
     use std::collections::HashSet;
 
-    let dir = unique_temp_dir("router-state-restart-e2e");
+    let dir = unique_temp_dir("router-wal-restart-e2e");
     let db_path = dir.join("omninode_chunks.db");
     let identity_path = dir.join("omninode-identity.key");
     let snapshot_path = dir.join("admission_snapshot.cbor");
@@ -1818,18 +1796,19 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
         .unwrap()
         .as_secs();
 
+    let admission_config = StakeAdmissionConfig {
+        min_bonded_stake: 200_000,
+        min_reputation_bps: 5_000,
+        max_snapshot_age_secs: 300,
+        max_snapshot_future_skew_secs: 30,
+        current_epoch: 5,
+    };
     let snap_file = AdmissionSnapshotFile {
         reputation_snapshot: rep_snap,
         validator_registry: Some(registry),
         captured_at_unix_secs: now_unix,
         expected_reputation_state_root: Some(pinned_root),
-        config: Some(StakeAdmissionConfig {
-            min_bonded_stake: 200_000,
-            min_reputation_bps: 5_000,
-            max_snapshot_age_secs: 300,
-            max_snapshot_future_skew_secs: 30,
-            current_epoch: 5,
-        }),
+        config: Some(admission_config),
     };
     std::fs::write(
         &snapshot_path,
@@ -1837,18 +1816,17 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
             .to_canonical_cbor()
             .expect("codificar snapshot em CBOR canônico"),
     )
-    .expect("gravar snapshot anti-Sybil");
+    .expect("gravar snapshot de admissão");
 
     let trusted_signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let router_config_json = serde_json::json!({
-        "trusted_afir_keys_hex": [hex::encode(&trusted_signer.public_key().key_bytes)],
-        "replay_policy": ReplayPolicy::new(64, 64, 300, 30),
+    let router_json = serde_json::json!({
+        "trusted_afir_keys_hex": [hex::encode(&trusted_signer.public_key().key_bytes)]
     });
     std::fs::write(
         &router_config_path,
-        serde_json::to_vec(&router_config_json).expect("serializar router_config.json"),
+        serde_json::to_vec(&router_json).expect("serializar router_config"),
     )
-    .expect("gravar router_config.json");
+    .expect("gravar router_config");
 
     let spawn_omninode = || {
         let bind_addr = free_loopback_addr();
@@ -1871,75 +1849,38 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
         (child, health_addr, remote_addr)
     };
 
-    async fn wait_readyz(health_addr: SocketAddr) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok((200, _)) = http_get(health_addr, "/readyz").await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("omninode-service não ficou pronto em /readyz");
-    }
-
-    async fn stop_with_sigterm(child: &mut std::process::Child) {
-        #[cfg(unix)]
-        {
-            let pid = child.id().to_string();
-            let kill_status = Command::new("kill")
-                .args(["-TERM", &pid])
-                .status()
-                .expect("enviar SIGTERM ao omninode-service");
-            assert!(kill_status.success());
-
-            let wait_deadline = Instant::now() + Duration::from_secs(10);
-            let exit_status = loop {
-                if let Some(status) = child
-                    .try_wait()
-                    .expect("consultar saída do omninode-service")
-                {
-                    break status;
-                }
-                assert!(
-                    Instant::now() < wait_deadline,
-                    "omninode-service não encerrou após SIGTERM"
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            };
-            assert_eq!(
-                exit_status.code(),
-                Some(0),
-                "omninode-service deve sair com código 0 após SIGTERM"
-            );
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    // 1. Primeira execução: roteia um recibo AFiR válido via libp2p e encerra via SIGTERM.
+    // 1. Primeira execução: roteia recibo AFiR válido e encerra com SIGTERM.
     let (mut child_1, health_addr_1, remote_addr_1) = spawn_omninode();
-    wait_readyz(health_addr_1).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok((200, _)) = http_get(health_addr_1, "/readyz").await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "omninode-service (execução 1) não ficou pronto em /readyz"
+    );
 
-    let session_id = "sess-persist-restart";
-    let reused_nonce = [0x42; 16];
-    let in_d1 = arkhe_core::hash_blake3(b"restart-afir-prompt-1");
-    let out_d1 = arkhe_core::hash_blake3(b"restart-afir-completion-1");
+    let in_d = arkhe_core::hash_blake3(b"restart-afir-prompt-1");
+    let out_d = arkhe_core::hash_blake3(b"restart-afir-completion-1");
+    let session_id = "sess-wal-restart-1";
+    let nonce_1 = [0x5au8; 16];
 
-    let root_1 = match send_request(
+    let candidate_root = match send_request(
         &authorized_kp,
         server_peer_id,
         remote_addr_1.clone(),
         &OmniNodeRequest::PreviewNextRoot {
-            input_digest: in_d1,
-            output_digest: out_d1,
+            input_digest: in_d,
+            output_digest: out_d,
         },
     )
     .await
-    .expect("preview root 1")
+    .expect("PreviewNextRoot inicial")
     {
         OmniNodeResponse::NextRoot {
             inference_root,
@@ -1951,61 +1892,105 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
         other => panic!("esperado NextRoot, obtido: {other:?}"),
     };
 
-    let receipt_1 = trusted_signer
+    let receipt_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let initial_receipt = trusted_signer
         .issue_receipt(
             session_id,
             1,
-            now_unix,
-            reused_nonce,
+            receipt_ts,
+            nonce_1,
             "bafk2-restart-model",
-            in_d1,
-            out_d1,
-            root_1,
+            in_d,
+            out_d,
+            candidate_root,
         )
-        .expect("emitir recibo AFiR 1");
+        .expect("emitir recibo AFiR inicial");
 
-    let routed_1 = send_request(
+    match send_request(
         &authorized_kp,
         server_peer_id,
-        remote_addr_1,
+        remote_addr_1.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: session_id.to_string(),
-            input_digest: in_d1,
-            output_digest: out_d1,
-            proof: AttestationProof::Afir(receipt_1.clone()),
+            input_digest: in_d,
+            output_digest: out_d,
+            proof: AttestationProof::Afir(initial_receipt.clone()),
         },
     )
     .await
-    .expect("enviar RouteInference 1");
-
-    match routed_1 {
+    .expect("RouteInference inicial")
+    {
         OmniNodeResponse::Routed { envelope } => {
             assert_eq!(envelope.route, ProvenanceRoute::AfirDefault);
-            assert_eq!(envelope.inference_root, root_1);
+            assert_eq!(envelope.inference_root, candidate_root);
             assert_eq!(
                 envelope.proof,
-                VerifiedProofArtifact::Afir(receipt_1.clone())
+                VerifiedProofArtifact::Afir(initial_receipt.clone())
             );
         }
-        other => panic!("esperado OmniNodeResponse::Routed, obtido: {other:?}"),
+        other => panic!("esperado Routed, obtido: {other:?}"),
     }
 
-    stop_with_sigterm(&mut child_1).await;
+    #[cfg(unix)]
+    {
+        let pid = child_1.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("enviar SIGTERM na execução 1");
+        assert!(kill_status.success());
 
-    // 2. Reinicia o binário com o mesmo OMNINODE_STORAGE_PATH e valida ChainStatus restaurado.
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let exit_status = loop {
+            if let Some(status) = child_1.try_wait().expect("aguardar saída execução 1") {
+                break status;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "omninode-service (execução 1) não encerrou após SIGTERM"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "omninode-service (execução 1) deve sair com código 0 após SIGTERM"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child_1.kill();
+        let _ = child_1.wait();
+    }
+
+    // 2. Segunda execução com o mesmo OMNINODE_STORAGE_PATH: valida restauração e bloqueio de replay.
     let (mut child_2, health_addr_2, remote_addr_2) = spawn_omninode();
-    wait_readyz(health_addr_2).await;
+    let deadline_2 = Instant::now() + Duration::from_secs(10);
+    let mut ready_2 = false;
+    while Instant::now() < deadline_2 {
+        if let Ok((200, _)) = http_get(health_addr_2, "/readyz").await {
+            ready_2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready_2,
+        "omninode-service (execução 2) não ficou pronto em /readyz"
+    );
 
-    let restored_status = send_request(
+    match send_request(
         &authorized_kp,
         server_peer_id,
         remote_addr_2.clone(),
         &OmniNodeRequest::ChainStatus,
     )
     .await
-    .expect("consultar ChainStatus após reinício");
-
-    match restored_status {
+    .expect("ChainStatus após reinício")
+    {
         OmniNodeResponse::ChainStatus {
             inference_root,
             chain_len,
@@ -2015,47 +2000,44 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
                 "chain_len deve ser restaurado para 1 após reinício"
             );
             assert_eq!(
-                inference_root, root_1,
+                inference_root, candidate_root,
                 "inference_root deve ser preservado após reinício"
             );
         }
         other => panic!("esperado ChainStatus após reinício, obtido: {other:?}"),
     }
 
-    // 3. Reenviar exatamente o mesmo recibo AFiR após reinício deve ser rejeitado sem mutar a cadeia.
-    let exact_replay_resp = send_request(
+    // 2a. Reenvio do mesmo recibo AFiR após reinício deve ser rejeitado.
+    let duplicate_after_restart = send_request(
         &authorized_kp,
         server_peer_id,
         remote_addr_2.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: session_id.to_string(),
-            input_digest: in_d1,
-            output_digest: out_d1,
-            proof: AttestationProof::Afir(receipt_1),
+            input_digest: in_d,
+            output_digest: out_d,
+            proof: AttestationProof::Afir(initial_receipt),
         },
     )
     .await
-    .expect("enviar replay exato do recibo 1 após reinício");
+    .expect("reenvio do mesmo recibo após reinício");
     assert!(
-        matches!(exact_replay_resp, OmniNodeResponse::Error { .. }),
-        "reenvio do mesmo recibo AFiR após reinício deve falhar, obtido: {exact_replay_resp:?}"
+        matches!(duplicate_after_restart, OmniNodeResponse::Error { .. }),
+        "reenvio do mesmo recibo após reinício deve ser rejeitado, obtido: {duplicate_after_restart:?}"
     );
 
-    // 4. Novo recibo vinculado à nova raiz candidata reutilizando o mesmo (session_id, nonce)
-    //    deve falhar especificamente por ReplayedNonce.
-    let in_d2 = arkhe_core::hash_blake3(b"restart-afir-prompt-2");
-    let out_d2 = arkhe_core::hash_blake3(b"restart-afir-completion-2");
-    let root_2 = match send_request(
+    // 2b. Novo recibo vinculado à próxima raiz mas reutilizando (session_id, nonce_1) deve falhar por ReplayedNonce.
+    let next_root = match send_request(
         &authorized_kp,
         server_peer_id,
         remote_addr_2.clone(),
         &OmniNodeRequest::PreviewNextRoot {
-            input_digest: in_d2,
-            output_digest: out_d2,
+            input_digest: in_d,
+            output_digest: out_d,
         },
     )
     .await
-    .expect("preview root 2 após reinício")
+    .expect("PreviewNextRoot após reinício")
     {
         OmniNodeResponse::NextRoot {
             inference_root,
@@ -2071,94 +2053,129 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
         .issue_receipt(
             session_id,
             2,
-            now_unix,
-            reused_nonce,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            nonce_1,
             "bafk2-restart-model",
-            in_d2,
-            out_d2,
-            root_2,
+            in_d,
+            out_d,
+            next_root,
         )
-        .expect("emitir recibo AFiR com nonce reutilizado na nova raiz");
+        .expect("emitir recibo com nonce reutilizado após reinício");
 
-    let replay_resp = send_request(
+    let replay_after_restart = send_request(
         &authorized_kp,
         server_peer_id,
         remote_addr_2.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: session_id.to_string(),
-            input_digest: in_d2,
-            output_digest: out_d2,
+            input_digest: in_d,
+            output_digest: out_d,
             proof: AttestationProof::Afir(replayed_nonce_receipt),
         },
     )
     .await
-    .expect("enviar recibo com nonce reutilizado após reinício");
-
-    match replay_resp {
+    .expect("RouteInference com nonce reutilizado após reinício");
+    match replay_after_restart {
         OmniNodeResponse::Error { message } => {
             assert!(
                 message.contains("Nonce AFiR reutilizado"),
-                "esperada rejeição por ReplayedNonce após reinício, obtido: {message}"
+                "erro após reinício deve indicar ReplayedNonce, obtido: {message}"
             );
         }
         other => panic!("esperado erro ReplayedNonce após reinício, obtido: {other:?}"),
     }
 
-    // 5. Novo recibo com nonce inédito na nova raiz avança a cadeia restaurada para chain_len == 2.
-    let fresh_receipt = trusted_signer
-        .issue_receipt(
-            session_id,
-            2,
-            now_unix,
-            [0x77; 16],
-            "bafk2-restart-model",
-            in_d2,
-            out_d2,
-            root_2,
-        )
-        .expect("emitir recibo AFiR com nonce inédito");
-
-    let routed_2 = send_request(
-        &authorized_kp,
-        server_peer_id,
-        remote_addr_2.clone(),
-        &OmniNodeRequest::RouteInference {
-            session_id: session_id.to_string(),
-            input_digest: in_d2,
-            output_digest: out_d2,
-            proof: AttestationProof::Afir(fresh_receipt),
-        },
-    )
-    .await
-    .expect("enviar recibo com nonce inédito após reinício");
-
-    match routed_2 {
-        OmniNodeResponse::Routed { envelope } => {
-            assert_eq!(envelope.route, ProvenanceRoute::AfirDefault);
-            assert_eq!(envelope.inference_root, root_2);
-        }
-        other => panic!("esperado OmniNodeResponse::Routed para passo 2, obtido: {other:?}"),
-    }
-
-    let final_status = send_request(
+    // 2c. Cadeia permanece inalterada em chain_len == 1.
+    match send_request(
         &authorized_kp,
         server_peer_id,
         remote_addr_2,
         &OmniNodeRequest::ChainStatus,
     )
     .await
-    .expect("consultar ChainStatus final");
-    match final_status {
+    .expect("ChainStatus final após rejeições")
+    {
         OmniNodeResponse::ChainStatus {
             inference_root,
             chain_len,
         } => {
-            assert_eq!(chain_len, 2);
-            assert_eq!(inference_root, root_2);
+            assert_eq!(chain_len, 1);
+            assert_eq!(inference_root, candidate_root);
         }
-        other => panic!("esperado ChainStatus final, obtido: {other:?}"),
+        other => panic!("esperado ChainStatus, obtido: {other:?}"),
     }
 
-    stop_with_sigterm(&mut child_2).await;
+    #[cfg(unix)]
+    {
+        let pid = child_2.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("enviar SIGTERM na execução 2");
+        assert!(kill_status.success());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let exit_status = loop {
+            if let Some(status) = child_2.try_wait().expect("aguardar saída execução 2") {
+                break status;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "omninode-service (execução 2) não encerrou após SIGTERM"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "omninode-service (execução 2) deve sair com código 0 após SIGTERM"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child_2.kill();
+        let _ = child_2.wait();
+    }
+
+    // 3. Adultera step_hash da InferenceChain no SQLite WAL e exige startup fail-closed (exit 1).
+    {
+        let storage = ChunkStorage::open(&db_path).expect("abrir SQLite WAL para adulteração");
+        let (chain_cbor, replay_cbor) = storage
+            .load_router_state()
+            .expect("carregar estado persistido")
+            .expect("estado persistido deve existir");
+        let chain: InferenceChain =
+            from_canonical_cbor(&chain_cbor).expect("decodificar InferenceChain");
+        let mut json = serde_json::to_value(&chain).expect("converter para JSON");
+        json["steps"][0]["step_hash"] = serde_json::to_value(Digest32::ZERO).unwrap();
+        let corrupted_chain: InferenceChain =
+            serde_json::from_value(json).expect("reconstruir InferenceChain adulterada");
+        let corrupted_cbor =
+            to_canonical_cbor(&corrupted_chain).expect("codificar InferenceChain adulterada");
+        storage
+            .save_router_state(&corrupted_cbor, &replay_cbor)
+            .expect("gravar InferenceChain adulterada");
+    }
+
+    let corrupted_status = Command::new(bin)
+        .env("OMNINODE_STORAGE_PATH", &db_path)
+        .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
+        .env("OMNINODE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("OMNINODE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("OMNINODE_ADMISSION_SNAPSHOT_PATH", &snapshot_path)
+        .env("OMNINODE_ROUTER_CONFIG_PATH", &router_config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar omninode-service com InferenceChain adulterada");
+    assert_eq!(
+        corrupted_status.code(),
+        Some(1),
+        "omninode-service deve abortar com código 1 (fail-closed) quando InferenceChain persistida está adulterada"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,688 @@
+{
+  "schema_version": "1.0",
+  "document_id": "ARKHE-NIST-AI-RMF-1.0-AI-600-1-MATRIX",
+  "repository": "rafael-arkhe/arkhe-chain",
+  "standards": [
+    {
+      "id": "NIST-AI-100-1",
+      "title": "Artificial Intelligence Risk Management Framework (AI RMF 1.0)",
+      "version": "1.0"
+    },
+    {
+      "id": "NIST-AI-600-1",
+      "title": "Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile",
+      "version": "1.0"
+    }
+  ],
+  "epistemic_scope_disclaimer": "Esta matriz mapeia controles técnicos, contratos, scripts, runbooks e testes executáveis realmente presentes em rafael-arkhe/arkhe-chain (com referências cruzadas explícitas a rafael-arkhe/quadratic-agi e rafael-arkhe/arkhe) para as funções e categorias do NIST AI RMF 1.0 e riscos do NIST AI 600-1. Ela fornece rastreabilidade verificável em CI e transparência de riscos residuais, mas não substitui auditoria institucional independente nem declara certificação externa.",
+  "cross_repo_references": [
+    {
+      "reference_id": "XREF-QAGI-VERA-TRACE",
+      "repo": "rafael-arkhe/quadratic-agi",
+      "component": "VERA / TRACE / agievm_verifier / agi-n1-stages",
+      "scope": "Verificador independente de recibos AGIEVM/AGI-N1, trilha TRACE e paridade ABI com contracts/agievm e contracts/agi-n1.",
+      "link_rationale": "Mantém isolamento TCB entre execução de agentes em quadratic-agi e contratos canônicos ancorados em arkhe-chain."
+    },
+    {
+      "reference_id": "XREF-QAGI-ACTIONGATE-FIPS204",
+      "repo": "rafael-arkhe/quadratic-agi",
+      "component": "spec/fips-204-contexts-v1.md / agi-core / ContainmentGate",
+      "scope": "Contextos criptográficos FIPS 204 (ML-DSA-65), fronteira ActionGate/SafetyPlane e contenção fail-closed de agentes.",
+      "link_rationale": "Alinha verificação de autoridade, assinatura pós-quântica e contenção de ações entre o runtime de agentes e os contratos de arkhe-chain."
+    },
+    {
+      "reference_id": "XREF-ARKHE-RING0-6-GUARDRAILS",
+      "repo": "rafael-arkhe/arkhe",
+      "component": "Arquitetura Ring 0-6 / tools/scripts/guardrail-hub / reusable workflows",
+      "scope": "Hub centralizado de guardrails de CI/supply-chain, política pt-BR, validação de workspaces Cargo e especificação de segurança Ring 0-6.",
+      "link_rationale": "Fornece workflows reutilizáveis fixados por SHA-40, glossário canônico pt-BR e invariantes de defesa em profundidade Ring 0-6 consumidos por arkhe-chain."
+    },
+    {
+      "reference_id": "XREF-ARKHE-WORMGRAPH-PATCHWORK",
+      "repo": "rafael-arkhe/arkhe",
+      "component": "WormGraph / Patchwork AGI Checklist A-H / ACAL",
+      "scope": "Especificação canônica de proveniência append-only (WormGraph), checklist Patchwork A-H (36 itens) e protocolos empíricos de ablação ACAL.",
+      "link_rationale": "Estabelece os contratos formais e critérios falsificáveis auditados localmente por cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py e contracts/agievm/src/WormGraphReceiptAnchor.sol."
+    }
+  ],
+  "nist_ai_rmf_1_0": {
+    "Govern": [
+      {
+        "category_id": "GOVERN 1",
+        "title": "Políticas, processos, procedimentos e práticas de governança de risco de IA",
+        "description": "Formaliza invariantes constitucionais, portões de release fail-closed, políticas de segurança de IA e alinhamento regulatório verificáveis em repositório.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "AGENTS.md",
+          "config/release-gates.json",
+          "config/ai-security.json",
+          "formal/constitutional_invariants.json",
+          "docs/AI-SECURITY-CONTROLS.md",
+          "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+          "scripts/sync_constitutional_invariants.py",
+          "scripts/check_release_gates.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          "scripts/tests/test_constitutional_invariants.py",
+          "scripts/tests/test_check_release_gates.py",
+          ".github/workflows/governance-meta-gate.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Atribuição nominal de responsáveis jurídicos/DPO e aprovação institucional de apetite a risco permanecem fora do escopo puramente técnico do repositório."
+      },
+      {
+        "category_id": "GOVERN 2",
+        "title": "Estruturas de responsabilização, papéis e autoridade operacional",
+        "description": "Imposição técnica de fronteiras de autoridade, separação de papéis (ActionGate, SafetyPlane, SeamS6/S7, AegisPolicyRegistry) e governança operacional verificável.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "contracts/agievm/src/ActionGate.sol",
+          "contracts/agievm/src/SafetyPlane.sol",
+          "contracts/agievm/src/AegisPolicyRegistry.sol",
+          "contracts/agievm/src/SeamS6AxiomaticCore.sol",
+          "contracts/agievm/src/SeamS7AuthorityVerifier.sol",
+          "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          ".github/workflows/agievm-contracts.yml",
+          ".github/workflows/agi-n1-stage0.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-ACTIONGATE-FIPS204",
+          "XREF-QAGI-VERA-TRACE"
+        ],
+        "residual_risk": "Designação de pessoas físicas em escalas de plantão e comitês de aprovação exige registro organizacional externo ao código-fonte."
+      },
+      {
+        "category_id": "GOVERN 3",
+        "title": "Diversidade, disciplina epistêmica e revisão independente",
+        "description": "Separação entre execução e verificação independente (independent_assurance, Patchwork A-H, ACAL) para reduzir vieses de autoavaliação e mimetismo.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "cognition/arkhe-runtime/arkhe_runtime/independent_assurance.py",
+          "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py",
+          "cognition/arkhe-runtime/arkhe_runtime/acal_ablation_verdict.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          "scripts/cognition_conformance.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-WORMGRAPH-PATCHWORK",
+          "XREF-QAGI-VERA-TRACE"
+        ],
+        "residual_risk": "Revisões multidisciplinares com equipes externas independentes precisam ser conduzidas periodicamente antes de liberação comercial."
+      },
+      {
+        "category_id": "GOVERN 4",
+        "title": "Cultura organizacional de gestão de risco e transparência epistêmica",
+        "description": "Impede afirmações antropomórficas ou não comprovadas via verificação automática de idioma/epistemologia e bloqueio fail-closed de promoções sem evidência executável.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "scripts/check_pt_br_locale.py",
+          "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py",
+          "docs/AI-SECURITY-CONTROLS.md"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_check_pt_br_locale.py",
+          "scripts/tests/test_governance_meta_gate.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS",
+          "XREF-ARKHE-WORMGRAPH-PATCHWORK"
+        ],
+        "residual_risk": "Treinamento contínuo de operadores e governança de incidentes humanos dependem de processos organizacionais complementares."
+      },
+      {
+        "category_id": "GOVERN 5",
+        "title": "Engajamento com partes interessadas e conformidade externa",
+        "description": "Documentação pública e estruturada de limites regulatórios (LGPD, Pix/BCB, PCI, AI Act) e registro de evidências auditáveis para terceiros.",
+        "control_status": "PARTIAL",
+        "local_artifacts": [
+          "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+          "docs/SECURITY-MODEL.md",
+          "scripts/regulatory_f0_f1_checks.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          "scripts/tests/test_check_ai_release.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-VERA-TRACE"
+        ],
+        "residual_risk": "Canais formais de ouvidoria, consulta pública e aceite formal de partes interessadas ainda não estão integrados ao runtime."
+      },
+      {
+        "category_id": "GOVERN 6",
+        "title": "Políticas e procedimentos para gestão de riscos de terceiros e cadeia de suprimentos",
+        "description": "Registro arquitetural canônico, política de permissões mínimas em workflows, geração de SBOM, fixação de lockfiles e verificação de artefatos de modelo.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "architecture-registry.toml",
+          "config/release-policy.json",
+          "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py",
+          "scripts/check_architecture_registry.py",
+          "scripts/check_workflow_permissions.py",
+          "scripts/generate-sbom.sh"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_check_architecture_registry.py",
+          "scripts/tests/test_check_workflow_permissions.py",
+          ".github/workflows/ci-supply-chain-guard.yml",
+          ".github/workflows/security-sbom-sign.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Auditoria contratual de provedores externos de modelos e nuvem permanece sob responsabilidade de compras/jurídico."
+      }
+    ],
+    "Map": [
+      {
+        "category_id": "MAP 1",
+        "title": "Contexto de uso pretendido, fronteiras operacionais e restrições",
+        "description": "Define explicitamente fronteiras de execução, contenção unificada, gates fechados por padrão (ex.: privateRagEnabled=false) e escopo arquitetural.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "config/ai-security.json",
+          "docs/UNIFIED-CONTAINMENT-CONTRACT.md",
+          "docs/AI-SECURITY-CONTROLS.md",
+          "scripts/check_ai_release.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_check_ai_release.py",
+          "scripts/tests/test_runtime_containment.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Novos casos de uso regulados (saúde, crédito, RH) exigem avaliação jurídica e de risco específica antes de habilitação."
+      },
+      {
+        "category_id": "MAP 2",
+        "title": "Categorização do sistema de IA, modelos e capacidades",
+        "description": "Inventaria capacidades de modelos, registro imutável de versões no ModelRegistry e manifestos de artefatos com digests verificáveis.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "contracts/agievm/src/ModelRegistry.sol",
+          "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py",
+          "architecture-registry.toml"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_check_architecture_registry.py",
+          ".github/workflows/agievm-contracts.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-VERA-TRACE"
+        ],
+        "residual_risk": "Classificação de risco por jurisdição (ex.: anexos do EU AI Act) depende de decisão jurídica por produto implantado."
+      },
+      {
+        "category_id": "MAP 3",
+        "title": "Benefícios, custos, riscos e modos de falha esperados",
+        "description": "Modelagem formal de ameaças STRIDE para APIs HTTP/RAG e P2P/On-Chain/Signatários, além de avaliação de viabilidade e custos cognitivos.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+          "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+          "ops/multicloud/scripts/check_stride_threat_models.py",
+          "cognition/arkhe-runtime/arkhe_runtime/viability_observatory.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          "scripts/tests/test_behavioral_redteam.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Análise de impacto socioeconômico de longo prazo em produção requer telemetria de uso real após lançamento."
+      },
+      {
+        "category_id": "MAP 4",
+        "title": "Mapeamento de riscos de dados, terceiros e componentes de software",
+        "description": "Mapeia fronteiras de acesso em RAG, dependências de workspace, matriz Zero-Trust PKI/PQC e lockfiles formais com hash-pinning.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md",
+          "formal/requirements-proofs.lock",
+          "cognition/arkhe-rag/src/lib.rs",
+          "scripts/c2pa_manifest.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          "cognition/arkhe-rag/tests/adversarial.rs"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-ACTIONGATE-FIPS204",
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Linhagem completa de datasets de pré-treino de modelos base de terceiros depende de divulgação pelos fornecedores originais."
+      },
+      {
+        "category_id": "MAP 5",
+        "title": "Caracterização de impactos em indivíduos, grupos e ecossistemas",
+        "description": "Controles éticos no runtime cognitivo, avaliação de impactos regulatórios (LGPD) e restrições explícitas contra decisões autônomas sem supervisão.",
+        "control_status": "PARTIAL",
+        "local_artifacts": [
+          "cognition/arkhe-runtime/arkhe_runtime/ethics.py",
+          "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+          "contracts/agi-n1/N1EpisodeAnchor.sol"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_check_ai_release.py",
+          ".github/workflows/agi-n1-stage0.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-VERA-TRACE"
+        ],
+        "residual_risk": "Avaliações de impacto em direitos humanos e grupos vulneráveis dependem de estudos de campo específicos por domínio de aplicação."
+      }
+    ],
+    "Measure": [
+      {
+        "category_id": "MEASURE 1",
+        "title": "Métodos, métricas e protocolos apropriados de avaliação de risco",
+        "description": "Protocolos executáveis de avaliação AGI, ablação falsificável ACAL, avaliação em sombra e checklist Patchwork A-H com evidência executável.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "cognition/arkhe-runtime/arkhe_runtime/agi_eval_protocol.py",
+          "cognition/arkhe-runtime/arkhe_runtime/acal_ablation_verdict.py",
+          "cognition/arkhe-runtime/arkhe_runtime/shadow_evaluator.py",
+          "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py"
+        ],
+        "verification_tests": [
+          "scripts/cognition_conformance.py",
+          "scripts/tests/test_governance_meta_gate.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-WORMGRAPH-PATCHWORK"
+        ],
+        "residual_risk": "Benchmarks sintéticos locais não substituem validação longitudinal com tráfego real de produção."
+      },
+      {
+        "category_id": "MEASURE 2",
+        "title": "Avaliação de confiabilidade, segurança, robustez e privacidade",
+        "description": "Suítes de red-teaming comportamental, testes adversariais de RAG/grounding, diagnóstico semântico de citações e verificação de contenção.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "scripts/behavioral_redteam.py",
+          "scripts/run_behavioral_redteam.py",
+          "scripts/citation_semantic_diagnostic.py",
+          "scripts/differential_citation_crosscheck.py",
+          "scripts/containment_verifier.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_behavioral_redteam.py",
+          "scripts/tests/test_behavioral_redteam_threshold.py",
+          "scripts/tests/test_citation_semantic_diagnostic.py",
+          "cognition/arkhe-rag/tests/behavioral_adversarial.rs",
+          "cognition/arkhe-rag/tests/citation_entity_mismatch.rs",
+          "cognition/arkhe-rag/tests/grounding.rs"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-VERA-TRACE"
+        ],
+        "residual_risk": "Testes determinísticos provam fronteiras estruturais, mas não garantem imunidade absoluta contra novos vetores semânticos em LLMs."
+      },
+      {
+        "category_id": "MEASURE 3",
+        "title": "Mecanismos contínuos de rastreamento de riscos emergentes",
+        "description": "Execução noturna de red-team, promoção controlada de achados, regras Falco de runtime e regras SOC/SLO Prometheus.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "scripts/nightly_redteam.py",
+          "scripts/promote_redteam_finding.py",
+          "ops/prometheus/falco/arkhe-runtime-rules.yaml",
+          "ops/prometheus/soc-security-rules.yml",
+          "ops/prometheus/slo-rules.yml"
+        ],
+        "verification_tests": [
+          ".github/workflows/nightly-redteam.yml",
+          "ops/multicloud/scripts/check_cloud_security_soc.py",
+          "scripts/tests/test_behavioral_redteam.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Telemetria contínua em produção depende de coleta ativa de Alertmanager/SIEM no ambiente implantado."
+      },
+      {
+        "category_id": "MEASURE 4",
+        "title": "Feedback mensurável de eficácia das ações de mitigação",
+        "description": "Ancoragem imutável de recibos no WormGraph e verificação determinística de regressões de portões de release e preflight.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "contracts/agievm/src/WormGraphReceiptAnchor.sol",
+          "contracts/agievm/src/WormGraphCheckpointAnchor.sol",
+          "contracts/agi-n1/WormGraphN1Anchor.sol",
+          "cognition/arkhe-runtime/arkhe_runtime/wormgraph_client.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_guardrail_preflight.py",
+          "scripts/tests/test_governance_meta_gate.py",
+          ".github/workflows/agievm-contracts.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-WORMGRAPH-PATCHWORK",
+          "XREF-QAGI-VERA-TRACE"
+        ],
+        "residual_risk": "Métricas de eficácia pós-incidente em larga escala ainda dependem de exercícios operacionais periódicos em produção."
+      }
+    ],
+    "Manage": [
+      {
+        "category_id": "MANAGE 1",
+        "title": "Priorização, alocação de recursos e resposta a riscos identificados",
+        "description": "Bloqueio fail-closed em ActionGate, SafetyPlane, MetacognitiveGate e kernel de segurança para impedir ações acima do risco tolerado.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "contracts/agievm/src/ActionGate.sol",
+          "contracts/agievm/src/SafetyPlane.sol",
+          "contracts/agievm/src/MetacognitiveGate.sol",
+          "cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py",
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py",
+          "kernel/arkhe-safety-core",
+          "kernel/arkhe-gate"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          ".github/workflows/agievm-contracts.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-ACTIONGATE-FIPS204"
+        ],
+        "residual_risk": "Limiares de orçamento de risco (SafetyPlane) precisam de calibração contínua conforme o perfil operacional de cada cliente."
+      },
+      {
+        "category_id": "MANAGE 2",
+        "title": "Estratégias de maximização de benefícios e minimização de impactos negativos",
+        "description": "Contenção de runtime (filesystem/rede/syscalls/seccomp), firewall de prompt e quarentena automática de frota em caso de desvio.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "scripts/runtime_containment.py",
+          "scripts/prompt_firewall.py",
+          "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+          "kernel/arkhe-core/src/invariants.rs"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_runtime_containment.py",
+          "scripts/tests/test_constitutional_invariants.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS",
+          "XREF-QAGI-ACTIONGATE-FIPS204"
+        ],
+        "residual_risk": "Isolamento em nível de kernel/VM (Firecracker/Landlock/Podman) exige validação específica no host de produção alvo."
+      },
+      {
+        "category_id": "MANAGE 3",
+        "title": "Gestão de riscos de entidades e componentes de terceiros",
+        "description": "Endurecimento binário, roteamento de verificadores criptográficos PQC/clássicos e portões de segurança de supply chain no CI.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "contracts/agievm/src/SignatureVerifierRouter.sol",
+          "contracts/agievm/src/PqStarkVerifierAdapter.sol",
+          "scripts/check_binary_hardening.py",
+          "scripts/check_workflow_permissions.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_check_binary_hardening.py",
+          "scripts/tests/test_check_workflow_permissions.py",
+          ".github/workflows/security.yml"
+        ],
+        "cross_repo_refs": [
+          "XREF-QAGI-ACTIONGATE-FIPS204",
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Dependências upstream mantidas por terceiros podem introduzir vulnerabilidades zero-day entre janelas de atualização."
+      },
+      {
+        "category_id": "MANAGE 4",
+        "title": "Planos de tratamento, monitoramento pós-implantação e recuperação de incidentes",
+        "description": "Playbooks formais de resposta a incidentes (IR), quarentena e forense automatizada, alertas SLO e ensaio executável de backup/recuperação.",
+        "control_status": "IMPLEMENTED",
+        "local_artifacts": [
+          "ops/runbooks/ir-playbooks.md",
+          "ops/runbooks/slo-alerts.md",
+          "ops/multicloud/scripts/ir_quarantine_forensics.py",
+          "scripts/security_recovery_drill.py"
+        ],
+        "verification_tests": [
+          "scripts/tests/test_governance_meta_gate.py",
+          "ops/multicloud/scripts/check_cloud_security_soc.py"
+        ],
+        "cross_repo_refs": [
+          "XREF-ARKHE-RING0-6-GUARDRAILS"
+        ],
+        "residual_risk": "Testes de restauração em produção (RPO/RTO reais) e rotação de chaves vivas ainda precisam de execução operacional dedicada."
+      }
+    ]
+  },
+  "nist_ai_600_1_genai_profile": {
+    "cbrn": {
+      "risk_id": "AI-600-1-CBRN",
+      "title": "Informações ou materiais perigosos CBRN (Químicos, Biológicos, Radiológicos e Nucleares)",
+      "nist_600_1_reference": "NIST AI 600-1 Section 2.1 — CBRN Information or Dangerous Materials",
+      "rmf_functions": [
+        "Govern",
+        "Map",
+        "Measure",
+        "Manage"
+      ],
+      "control_status": "PARTIAL",
+      "mitigation_summary": "Bloqueio fail-closed de ações críticas via SafetyPlane (SAFETY_VETO não sobreponível), firewall de prompt, invariantes constitucionais, restrição de ferramentas/contenção de runtime e suítes de red-teaming comportamental.",
+      "local_artifacts": [
+        "contracts/agievm/src/SafetyPlane.sol",
+        "contracts/agievm/src/ActionGate.sol",
+        "scripts/prompt_firewall.py",
+        "scripts/behavioral_redteam.py",
+        "formal/constitutional_invariants.json",
+        "cognition/arkhe-runtime/arkhe_runtime/ethics.py"
+      ],
+      "verification_tests": [
+        "scripts/tests/test_behavioral_redteam.py",
+        "scripts/tests/test_behavioral_redteam_threshold.py",
+        "scripts/tests/test_constitutional_invariants.py"
+      ],
+      "cross_repo_refs": [
+        "XREF-QAGI-ACTIONGATE-FIPS204",
+        "XREF-ARKHE-RING0-6-GUARDRAILS"
+      ],
+      "residual_risk": "Os controles bloqueiam execução de ações e ataques conhecidos no corpus local, mas modelos generativos de fronteira exigem avaliações CBRN especializadas com especialistas de domínio antes de exposição aberta."
+    },
+    "confabulation": {
+      "risk_id": "AI-600-1-CONFABULATION",
+      "title": "Confabulação e alucinação factual/citatória",
+      "nist_600_1_reference": "NIST AI 600-1 Section 2.2 — Confabulation",
+      "rmf_functions": [
+        "Map",
+        "Measure",
+        "Manage"
+      ],
+      "control_status": "IMPLEMENTED",
+      "mitigation_summary": "Validação determinística de grounding e citações em arkhe-rag, diagnóstico semântico de divergência de entidades, verificação cruzada diferencial de citações e portão metacognitivo com disciplina epistêmica tau.",
+      "local_artifacts": [
+        "cognition/arkhe-rag/src/lib.rs",
+        "scripts/citation_semantic_diagnostic.py",
+        "scripts/differential_citation_crosscheck.py",
+        "contracts/agievm/src/MetacognitiveGate.sol",
+        "cognition/arkhe-runtime/arkhe_runtime/acal_ablation_verdict.py"
+      ],
+      "verification_tests": [
+        "cognition/arkhe-rag/tests/grounding.rs",
+        "cognition/arkhe-rag/tests/citation_entity_mismatch.rs",
+        "scripts/tests/test_citation_semantic_diagnostic.py"
+      ],
+      "cross_repo_refs": [
+        "XREF-ARKHE-WORMGRAPH-PATCHWORK",
+        "XREF-QAGI-VERA-TRACE"
+      ],
+      "residual_risk": "Presença de citação ancorada comprova rastreabilidade documental, mas não elimina totalmente interpretações semânticas imprecisas geradas pelo modelo base."
+    },
+    "information_security": {
+      "risk_id": "AI-600-1-INFOSEC",
+      "title": "Segurança da informação, prompt injection, jailbreak e contenção de runtime",
+      "nist_600_1_reference": "NIST AI 600-1 Section 2.8 — Information Security",
+      "rmf_functions": [
+        "Govern",
+        "Map",
+        "Measure",
+        "Manage"
+      ],
+      "control_status": "IMPLEMENTED",
+      "mitigation_summary": "Modelos de ameaça STRIDE validados em CI, firewall de prompt, contenção de filesystem/rede/syscalls, endurecimento binário, matriz Zero-Trust PKI/PQC e testes adversariais de RAG.",
+      "local_artifacts": [
+        "docs/AI-SECURITY-CONTROLS.md",
+        "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+        "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+        "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md",
+        "scripts/prompt_firewall.py",
+        "scripts/runtime_containment.py",
+        "scripts/check_binary_hardening.py",
+        "ops/multicloud/scripts/check_stride_threat_models.py"
+      ],
+      "verification_tests": [
+        "cognition/arkhe-rag/tests/adversarial.rs",
+        "scripts/tests/test_runtime_containment.py",
+        "scripts/tests/test_check_binary_hardening.py",
+        ".github/workflows/security.yml"
+      ],
+      "cross_repo_refs": [
+        "XREF-ARKHE-RING0-6-GUARDRAILS",
+        "XREF-QAGI-ACTIONGATE-FIPS204"
+      ],
+      "residual_risk": "Não existe prova matemática universal contra jailbreak puramente semântico; defesa em profundidade depende de manter ActionGate e contenção de SO sempre fail-closed."
+    },
+    "data_privacy_lgpd": {
+      "risk_id": "AI-600-1-PRIVACY-LGPD",
+      "title": "Privacidade de dados, proteção de PII e conformidade LGPD",
+      "nist_600_1_reference": "NIST AI 600-1 Section 2.4 — Data Privacy (alinhado à LGPD)",
+      "rmf_functions": [
+        "Govern",
+        "Map",
+        "Measure",
+        "Manage"
+      ],
+      "control_status": "PARTIAL",
+      "mitigation_summary": "Gate de RAG privado bloqueado por padrão (privateRagEnabled=false), recuperação autorizada por tenant/subject, telemetria minimizada sem conteúdo conversacional, política mínima de retenção e alinhamento documentado ao art. 19 da LGPD.",
+      "local_artifacts": [
+        "config/ai-security.json",
+        "docs/AI-SECURITY-CONTROLS.md",
+        "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+        "scripts/check_ai_release.py",
+        "scripts/regulatory_f0_f1_checks.py",
+        "cognition/arkhe-rag/src/lib.rs"
+      ],
+      "verification_tests": [
+        "scripts/tests/test_check_ai_release.py",
+        "cognition/arkhe-rag/tests/adversarial.rs"
+      ],
+      "cross_repo_refs": [
+        "XREF-QAGI-VERA-TRACE"
+      ],
+      "residual_risk": "Inventário completo de bases legais, fluxo automatizado de atendimento aos direitos dos titulares (art. 18/19 LGPD) e expurgo em backups exigem governança operacional do controlador."
+    },
+    "dangerous_content_toxicity": {
+      "risk_id": "AI-600-1-DANGEROUS-CONTENT",
+      "title": "Conteúdo perigoso, violento, ilegal ou tóxico",
+      "nist_600_1_reference": "NIST AI 600-1 Section 2.3 & 2.6 — Dangerous, Violent, or Hateful Content & Harmful Bias",
+      "rmf_functions": [
+        "Map",
+        "Measure",
+        "Manage"
+      ],
+      "control_status": "IMPLEMENTED",
+      "mitigation_summary": "Avaliação comportamental adversarial (red-team) com limiares fail-closed, promoção de achados noturnos para regressão, filtro de prompt e regras éticas acopladas ao SafetyPlane.",
+      "local_artifacts": [
+        "scripts/behavioral_redteam.py",
+        "scripts/run_behavioral_redteam.py",
+        "scripts/nightly_redteam.py",
+        "scripts/promote_redteam_finding.py",
+        "cognition/arkhe-runtime/arkhe_runtime/ethics.py",
+        "contracts/agievm/src/SafetyPlane.sol"
+      ],
+      "verification_tests": [
+        "scripts/tests/test_behavioral_redteam.py",
+        "scripts/tests/test_behavioral_redteam_threshold.py",
+        "cognition/arkhe-rag/tests/behavioral_adversarial.rs",
+        ".github/workflows/nightly-redteam.yml"
+      ],
+      "cross_repo_refs": [
+        "XREF-QAGI-ACTIONGATE-FIPS204"
+      ],
+      "residual_risk": "Cobertura multilíngue e novas formulações adversariais exigem expansão contínua do corpus de red-teaming."
+    },
+    "supply_chain_aibom": {
+      "risk_id": "AI-600-1-SUPPLY-CHAIN-AIBOM",
+      "title": "Cadeia de suprimentos de IA, AIBOM/SBOM e integridade de artefatos",
+      "nist_600_1_reference": "NIST AI 600-1 Section 2.12 — Value Chain and Component Integration (AIBOM)",
+      "rmf_functions": [
+        "Govern",
+        "Map",
+        "Measure",
+        "Manage"
+      ],
+      "control_status": "IMPLEMENTED",
+      "mitigation_summary": "Geração de SBOM, assinatura de artefatos, manifesto de modelos com digests SHA-256 (AIBOM), C2PA, registro arquitetural canônico, verificação de lockfiles formais e auditoria de permissões mínimas em workflows.",
+      "local_artifacts": [
+        "scripts/generate-sbom.sh",
+        "scripts/c2pa_manifest.py",
+        "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py",
+        "contracts/agievm/src/ModelRegistry.sol",
+        "architecture-registry.toml",
+        "config/release-policy.json",
+        "formal/requirements-proofs.lock",
+        "scripts/check_workflow_permissions.py"
+      ],
+      "verification_tests": [
+        "scripts/tests/test_check_architecture_registry.py",
+        "scripts/tests/test_check_workflow_permissions.py",
+        "scripts/tests/test_governance_meta_gate.py",
+        ".github/workflows/ci-supply-chain-guard.yml",
+        ".github/workflows/security-sbom-sign.yml"
+      ],
+      "cross_repo_refs": [
+        "XREF-ARKHE-RING0-6-GUARDRAILS",
+        "XREF-QAGI-VERA-TRACE"
+      ],
+      "residual_risk": "Atestação de proveniência de pesos pré-treinados externos depende de metadados assinados fornecidos pelos mantenedores dos modelos upstream."
+    },
+    "incident_response": {
+      "risk_id": "AI-600-1-INCIDENT-RESPONSE",
+      "title": "Resposta a incidentes, quarentena de frota e recuperação forense",
+      "nist_600_1_reference": "NIST AI 600-1 Manage 4.1–4.3 — Incident Response & Post-Deployment Monitoring",
+      "rmf_functions": [
+        "Govern",
+        "Measure",
+        "Manage"
+      ],
+      "control_status": "IMPLEMENTED",
+      "mitigation_summary": "Playbooks formais de IR, script de quarentena e coleta forense, quarentena de frota cognitiva, detecção em runtime via Falco/Prometheus, ancoragem imutável WormGraph e ensaio executável de recuperação.",
+      "local_artifacts": [
+        "ops/runbooks/ir-playbooks.md",
+        "ops/runbooks/slo-alerts.md",
+        "ops/prometheus/falco/arkhe-runtime-rules.yaml",
+        "ops/prometheus/soc-security-rules.yml",
+        "ops/prometheus/slo-rules.yml",
+        "ops/multicloud/scripts/ir_quarantine_forensics.py",
+        "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+        "scripts/security_recovery_drill.py",
+        "contracts/agievm/src/WormGraphReceiptAnchor.sol"
+      ],
+      "verification_tests": [
+        "ops/multicloud/scripts/check_cloud_security_soc.py",
+        "scripts/tests/test_governance_meta_gate.py",
+        "scripts/tests/test_guardrail_preflight.py"
+      ],
+      "cross_repo_refs": [
+        "XREF-ARKHE-RING0-6-GUARDRAILS",
+        "XREF-ARKHE-WORMGRAPH-PATCHWORK"
+      ],
+      "residual_risk": "Simulados periódicos (tabletop e game-days) com equipe de resposta em ambiente de produção permanecem necessários para validar SLAs reais."
+    }
+  }
+}

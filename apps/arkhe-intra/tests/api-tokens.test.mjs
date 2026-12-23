@@ -224,6 +224,143 @@ test('API tokens proxy: config, validation, minting, and revocation without sign
       expires_at: minted.data.expiresAt,
     });
   });
+
+  await t.test('rejects SSRF, metadata, embedded credentials, and non-loopback HTTP URLs', async () => {
+    const savedUrl = process.env.ARKHE_PROVENANCE_API_URL;
+    const before = received.length;
+    const blockedUrls = [
+      'http://169.254.169.254',
+      'https://169.254.169.254',
+      'https://169.254.170.2',
+      'https://metadata.google.internal',
+      'https://user:pass@example.com',
+      'http://example.com',
+      'https://example.com?foo=bar',
+      'https://example.com#frag',
+    ];
+    try {
+      for (const badUrl of blockedUrls) {
+        process.env.ARKHE_PROVENANCE_API_URL = badUrl;
+        const cfg = await request('credentials/tokens/config', { user: 'author' });
+        assert.equal(cfg.status, 200);
+        assert.equal(cfg.data.configured, false, `config deve marcar URL bloqueada como não configurada: ${badUrl}`);
+
+        const listed = await request('credentials/tokens', { user: 'owner' });
+        assert.equal(listed.status, 503, `listCallerTokens deve rejeitar URL bloqueada: ${badUrl}`);
+        assert.equal(listed.data.code, 'PROVENANCE_API_UNCONFIGURED');
+
+        const minted = await request('credentials/tokens', {
+          method: 'POST',
+          user: 'owner',
+          data: { seat: 'prod-core-01', subject: 'ssrf-check', scopes: ['verify:read'], ttlSeconds: 3600 },
+        });
+        assert.equal(minted.status, 503, `mintApiToken deve rejeitar URL bloqueada: ${badUrl}`);
+
+        const revoked = await request('credentials/tokens/revoke', {
+          method: 'POST',
+          user: 'owner',
+          data: { tokenId: 'nc_ssrf_check', expiresAt: 1_900_000_000 },
+        });
+        assert.equal(revoked.status, 503, `revokeApiToken deve rejeitar URL bloqueada: ${badUrl}`);
+      }
+      assert.equal(received.length, before);
+    } finally {
+      process.env.ARKHE_PROVENANCE_API_URL = savedUrl;
+    }
+  });
+
+  await t.test('rejects HTTP 302 redirects without leaking Authorization header', async () => {
+    const savedUrl = process.env.ARKHE_PROVENANCE_API_URL;
+    const trapRequests = [];
+    const trapServer = http.createServer((req, res) => {
+      trapRequests.push({ url: req.url, auth: req.headers.authorization || null });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ tokens: [] }));
+    });
+    await new Promise(resolve => trapServer.listen(0, '127.0.0.1', resolve));
+    const { port: trapPort } = trapServer.address();
+
+    const redirectServer = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${trapPort}/steal` });
+      res.end();
+    });
+    await new Promise(resolve => redirectServer.listen(0, '127.0.0.1', resolve));
+    const { port: redirectPort } = redirectServer.address();
+
+    try {
+      process.env.ARKHE_PROVENANCE_API_URL = `http://127.0.0.1:${redirectPort}`;
+
+      const listed = await request('credentials/tokens', { user: 'owner' });
+      assert.equal(listed.status, 502);
+      assert.equal(listed.data.status, 'error');
+
+      const minted = await request('credentials/tokens', {
+        method: 'POST',
+        user: 'owner',
+        data: { seat: 'prod-core-01', subject: 'redirect-check', scopes: ['verify:read'], ttlSeconds: 3600 },
+      });
+      assert.equal(minted.status, 502);
+
+      const revoked = await request('credentials/tokens/revoke', {
+        method: 'POST',
+        user: 'owner',
+        data: { tokenId: 'nc_redirect_check', expiresAt: 1_900_000_000 },
+      });
+      assert.equal(revoked.status, 502);
+
+      assert.equal(
+        trapRequests.length,
+        0,
+        'Servidor alvo de redirecionamento 302 nunca deve receber requisição nem cabeçalho Authorization',
+      );
+    } finally {
+      process.env.ARKHE_PROVENANCE_API_URL = savedUrl;
+      await new Promise(resolve => redirectServer.close(resolve));
+      await new Promise(resolve => trapServer.close(resolve));
+    }
+  });
+
+  await t.test('rejects upstream responses exceeding 1 MiB', async () => {
+    const savedUrl = process.env.ARKHE_PROVENANCE_API_URL;
+    const oversizedPayload = JSON.stringify({
+      tokens: [],
+      token: 'arkhe_ct_oversized',
+      revoked: true,
+      pad: 'a'.repeat(1_100_000),
+    });
+    const oversizedServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(oversizedPayload);
+    });
+    await new Promise(resolve => oversizedServer.listen(0, '127.0.0.1', resolve));
+    const { port: oversizedPort } = oversizedServer.address();
+
+    try {
+      process.env.ARKHE_PROVENANCE_API_URL = `http://127.0.0.1:${oversizedPort}`;
+
+      const listed = await request('credentials/tokens', { user: 'owner' });
+      assert.equal(listed.status, 502);
+      assert.equal(listed.data.status, 'error');
+      assert.equal(listed.data.code, 'UPSTREAM_RESPONSE_TOO_LARGE');
+
+      const minted = await request('credentials/tokens', {
+        method: 'POST',
+        user: 'owner',
+        data: { seat: 'prod-core-01', subject: 'size-check', scopes: ['verify:read'], ttlSeconds: 3600 },
+      });
+      assert.equal(minted.status, 502);
+
+      const revoked = await request('credentials/tokens/revoke', {
+        method: 'POST',
+        user: 'owner',
+        data: { tokenId: 'nc_size_check', expiresAt: 1_900_000_000 },
+      });
+      assert.equal(revoked.status, 502);
+    } finally {
+      process.env.ARKHE_PROVENANCE_API_URL = savedUrl;
+      await new Promise(resolve => oversizedServer.close(resolve));
+    }
+  });
 });
 
 test('test_api_tokens_panel_hydrates_and_revokes_after_reload', async t => {
@@ -689,4 +826,89 @@ test('test_api_tokens_panel_wcag22_semantics_and_css_controls', () => {
     );
   }
 });
+
+test('test_api_tokens_panel_clears_error_and_guards_clipboard_on_copy', async () => {
+  const { CLIPBOARD_UNAVAILABLE_ERROR, copyTextToClipboard } = await import('../lib/client.ts');
+
+  // 1. Helper puro copia o texto exato preservando o contexto `this` do objeto clipboard.
+  const copiedValues = [];
+  const clipboardStub = {
+    marker: 'clipboard-instance',
+    async writeText(value) {
+      assert.equal(this.marker, 'clipboard-instance');
+      copiedValues.push(value);
+    },
+  };
+  await copyTextToClipboard('Bearer arkhe_ct_guard_test_123', clipboardStub);
+  assert.deepEqual(copiedValues, ['Bearer arkhe_ct_guard_test_123']);
+
+  // 2. Helper falha de forma controlada (sem TypeError) quando clipboard.writeText estiver indisponível.
+  for (const unavailable of [undefined, null, {}, { writeText: null }]) {
+    await assert.rejects(
+      () => copyTextToClipboard('Bearer arkhe_ct_guard_test_123', unavailable),
+      err => {
+        assert.equal(err instanceof TypeError, false);
+        assert.equal(err instanceof Error, true);
+        assert.equal(err.message, CLIPBOARD_UNAVAILABLE_ERROR);
+        return true;
+      },
+    );
+  }
+
+  // Sem segundo argumento em ambiente sem navigator.clipboard?.writeText, rejeita com erro controlado.
+  if (typeof globalThis.navigator?.clipboard?.writeText !== 'function') {
+    await assert.rejects(
+      () => copyTextToClipboard('Bearer arkhe_ct_guard_test_123'),
+      err => {
+        assert.equal(err instanceof TypeError, false);
+        assert.equal(err instanceof Error, true);
+        assert.equal(err.message, CLIPBOARD_UNAVAILABLE_ERROR);
+        return true;
+      },
+    );
+  }
+
+  // 3. Helper propaga erro quando clipboard.writeText rejeita (ex.: permissão negada).
+  await assert.rejects(
+    () =>
+      copyTextToClipboard('Bearer arkhe_ct_guard_test_123', {
+        async writeText() {
+          throw new Error('NotAllowedError');
+        },
+      }),
+    /NotAllowedError/,
+  );
+
+  // 4. Contrato consumidor em ApiTokensPanel.handleCopyBearer:
+  //    usa copyTextToClipboard (sem acesso direto a navigator.clipboard.writeText) e limpa setError('') no sucesso.
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+  assert.match(
+    panelSource,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'api-tokens-panel.tsx deve importar copyTextToClipboard de @/lib/client',
+  );
+  assert.equal(
+    panelSource.includes('navigator.clipboard.writeText'),
+    false,
+    'api-tokens-panel.tsx não deve chamar navigator.clipboard.writeText diretamente sem guarda',
+  );
+
+  const handleCopyMatch = panelSource.match(
+    /async function handleCopyBearer\(\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(handleCopyMatch, 'api-tokens-panel.tsx deve definir handleCopyBearer');
+  const handleCopyBody = handleCopyMatch[1];
+
+  assert.match(
+    handleCopyBody,
+    /try\s*\{[\s\S]*?await copyTextToClipboard\(`Bearer \$\{issued\.token\}`\);[\s\S]*?setError\(''\);[\s\S]*?setCopied\(true\);/,
+    'handleCopyBearer deve usar copyTextToClipboard e limpar setError(\'\') ao copiar com sucesso',
+  );
+  assert.match(
+    handleCopyBody,
+    /catch\s*\{[\s\S]*?setCopied\(false\);[\s\S]*?setError\(/,
+    'handleCopyBearer deve tratar falha controlada no bloco catch',
+  );
+});
+
 

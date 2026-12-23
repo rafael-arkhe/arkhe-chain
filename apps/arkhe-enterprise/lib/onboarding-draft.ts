@@ -320,3 +320,43 @@ export function formatProfileStatusNote(
       : 'Representação legal não verificada.';
   return `Perfil local registrado. ${representationStatus} Políticas e âncoras do preset ainda não são executadas pelo runtime.`;
 }
+
+export type EvidenceVerdictTone = 'positive' | 'error' | 'neutral';
+
+export type EvidenceVerdictPresentation = {
+  title: string;
+  description: string;
+  tone: EvidenceVerdictTone;
+  className?: 'ent-positive' | 'ent-alert';
+  role?: 'alert' | 'status';
+};
+
+export function describeEvidenceVerdict(verdict?: string | null): EvidenceVerdictPresentation {
+  const normalized = typeof verdict === 'string' ? verdict.trim().toUpperCase() : '';
+  if (normalized === 'PASS') {
+    return {
+      title: 'Verificações concluídas',
+      description:
+        'Os critérios de conteúdo, estado, assinaturas e recibo foram atendidos no escopo local.',
+      tone: 'positive',
+      className: 'ent-positive',
+    };
+  }
+  if (normalized === 'FAIL') {
+    return {
+      title: 'Falha na verificação',
+      description:
+        'Um ou mais critérios criptográficos ou estruturais falharam na conferência local. Consulte os critérios abaixo antes de confiar nesta evidência.',
+      tone: 'error',
+      className: 'ent-alert',
+      role: 'alert',
+    };
+  }
+  return {
+    title: 'Verificação inconclusiva',
+    description:
+      'Consulte os critérios abaixo. Um resultado inconclusivo não comprova a validade da evidência.',
+    tone: 'neutral',
+    role: 'status',
+  };
+}

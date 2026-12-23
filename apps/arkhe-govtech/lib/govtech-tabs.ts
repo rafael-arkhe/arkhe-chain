@@ -218,6 +218,7 @@ export function buildGovTechQueryUrl(
 
 export const GOV_MAX_SOURCE_BYTES = 16777216;
 export const GOV_MAX_PEM_BYTES = 16384;
+export const GOV_MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 
 export type GovSourceFileInput = {
   size: number;
@@ -228,6 +229,8 @@ export type GovPemFileInput = {
   size: number;
   text: () => Promise<string>;
 };
+
+export type GovVerifyBundleFileInput = Pick<File, 'size' | 'text'>;
 
 async function defaultSha256Hex(bytes: ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', bytes);
@@ -251,6 +254,25 @@ export async function readGovSigningPem(file: GovPemFileInput): Promise<string> 
     throw new Error('Arquivo de chave muito grande.');
   }
   return file.text();
+}
+
+export async function readGovVerifyBundle(
+  file: GovVerifyBundleFileInput,
+): Promise<Record<string, unknown>> {
+  if (file.size > GOV_MAX_BUNDLE_BYTES) {
+    throw new Error('Arquivo maior que 8 MiB.');
+  }
+  const raw = await file.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('Pacote JSON inválido.');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Pacote de evidências inválido: o arquivo JSON deve conter um objeto na raiz.');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export type GovEvidenceEventLike = {

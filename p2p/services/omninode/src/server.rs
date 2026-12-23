@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use arkhe_afir::AfirReplaySnapshot;
+use arkhe_afir::verifier::AfirReplaySnapshot;
 use arkhe_core::{from_canonical_cbor, to_canonical_cbor, Digest32};
 use arkhe_crypto::{MlDsa65PublicKey, MLDSA65_PUBLIC_KEY_LEN};
 use arkhe_inference_router::{
@@ -64,24 +64,26 @@ pub fn parse_trusted_afir_keys_hex(raw: &str) -> Result<Vec<MlDsa65PublicKey>, S
     Ok(keys)
 }
 
-/// Restaura atomicamente o estado persistido (`InferenceChain` e `AfirReplaySnapshot`)
-/// a partir do `ChunkStorage` em `router`, falhando de forma fechada se o registro SQLite
-/// estiver ilegível, corrompido ou com integridade de passos inválida.
+/// Restaura atomicamente `InferenceChain` e `AfirReplaySnapshot` persistidos em `storage`
+/// para dentro de `router` em modo fail-closed (`verify_steps_integrity()`).
+///
+/// Se nenhum estado tiver sido gravado ainda no banco SQLite WAL, retorna `router` intacto.
 pub fn restore_router_from_storage(
-    storage: &ChunkStorage,
     router: SemanticInferenceRouter,
+    storage: &ChunkStorage,
 ) -> Result<SemanticInferenceRouter, String> {
     let Some((chain_cbor, replay_cbor)) = storage
         .load_router_state()
-        .map_err(|err| format!("falha ao ler estado do roteador no SQLite WAL: {err}"))?
+        .map_err(|err| format!("falha ao carregar estado persistido do roteador: {err}"))?
     else {
         return Ok(router);
     };
 
-    let chain: InferenceChain = from_canonical_cbor(&chain_cbor)
-        .map_err(|err| format!("falha ao decodificar InferenceChain persistida em CBOR: {err}"))?;
+    let chain: InferenceChain = from_canonical_cbor(&chain_cbor).map_err(|err| {
+        format!("falha ao decodificar InferenceChain persistida em CBOR canônico: {err}")
+    })?;
     let replay_snapshot: AfirReplaySnapshot = from_canonical_cbor(&replay_cbor).map_err(|err| {
-        format!("falha ao decodificar AfirReplaySnapshot persistido em CBOR: {err}")
+        format!("falha ao decodificar AfirReplaySnapshot persistido em CBOR canônico: {err}")
     })?;
 
     router
@@ -89,9 +91,7 @@ pub fn restore_router_from_storage(
             chain,
             replay_snapshot,
         })
-        .map_err(|err| {
-            format!("falha ao validar integridade do estado persistido do roteador: {err}")
-        })
+        .map_err(|err| format!("falha fail-closed na integridade do estado persistido: {err}"))
 }
 
 fn default_max_concurrent_verifications() -> usize {
@@ -180,7 +180,7 @@ pub struct OmniNodeServer {
     admission_policy: Arc<dyn PeerAdmissionPolicy>,
     guard_policy: P2pGuardPolicy,
     router: Arc<RwLock<SemanticInferenceRouter>>,
-    commit_lock: Arc<AsyncMutex<()>>,
+    commit_mutex: Arc<AsyncMutex<()>>,
     config: OmniNodeConfig,
     verification_semaphore: Arc<Semaphore>,
 }
@@ -254,7 +254,7 @@ impl OmniNodeServer {
             admission_policy,
             guard_policy,
             router: Arc::new(RwLock::new(router)),
-            commit_lock: Arc::new(AsyncMutex::new(())),
+            commit_mutex: Arc::new(AsyncMutex::new(())),
             config,
             verification_semaphore,
         }
@@ -399,8 +399,8 @@ impl OmniNodeServer {
                     }
                 };
 
-                let _commit_guard = self.commit_lock.lock().await;
-                let commit_outcome = {
+                let _commit_guard = self.commit_mutex.lock().await;
+                let (envelope, previous_state, next_state) = {
                     let router = self.router.write().unwrap_or_else(|e| e.into_inner());
                     let previous_state = router.export_persisted_state();
                     match router.commit_verified(
@@ -411,53 +411,49 @@ impl OmniNodeServer {
                     ) {
                         Ok(envelope) => {
                             let next_state = router.export_persisted_state();
-                            Ok((envelope, previous_state, next_state))
+                            (envelope, previous_state, next_state)
                         }
-                        Err(err) => Err(err),
+                        Err(err) => {
+                            return OmniNodeResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
                     }
                 };
 
-                let (envelope, previous_state, next_state) = match commit_outcome {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        return OmniNodeResponse::Error {
-                            message: err.to_string(),
-                        };
-                    }
-                };
+                let encoded = to_canonical_cbor(&next_state.chain)
+                    .map_err(|err| {
+                        format!("falha ao serializar InferenceChain em CBOR canônico: {err}")
+                    })
+                    .and_then(|chain_cbor| {
+                        to_canonical_cbor(&next_state.replay_snapshot)
+                            .map(|replay_cbor| (chain_cbor, replay_cbor))
+                            .map_err(|err| {
+                                format!(
+                                    "falha ao serializar AfirReplaySnapshot em CBOR canônico: {err}"
+                                )
+                            })
+                    });
 
-                let persist_res: Result<(), String> = match (
-                    to_canonical_cbor(&next_state.chain),
-                    to_canonical_cbor(&next_state.replay_snapshot),
-                ) {
-                    (Ok(chain_cbor), Ok(replay_cbor)) => self
-                        .storage
-                        .save_router_state_async(chain_cbor, replay_cbor)
-                        .await
-                        .map_err(|err| err.to_string()),
-                    (Err(err), _) => Err(format!(
-                        "falha ao serializar InferenceChain em CBOR canônico: {err}"
-                    )),
-                    (_, Err(err)) => Err(format!(
-                        "falha ao serializar AfirReplaySnapshot em CBOR canônico: {err}"
-                    )),
-                };
-
-                if let Err(err) = persist_res {
-                    let rollback_res = {
+                let (chain_cbor, replay_cbor) = match encoded {
+                    Ok(pair) => pair,
+                    Err(err_msg) => {
                         let router = self.router.write().unwrap_or_else(|e| e.into_inner());
-                        router.restore_persisted_state_in_place(previous_state)
-                    };
-                    if let Err(rollback_err) = rollback_res {
-                        tracing::error!(
-                            service = "omninode",
-                            error = %rollback_err,
-                            "Falha crítica ao reverter estado em memória do roteador após erro de persistência"
-                        );
+                        let _ = router.replace_persisted_state(previous_state);
+                        return OmniNodeResponse::Error { message: err_msg };
                     }
+                };
+
+                if let Err(err) = self
+                    .storage
+                    .save_router_state_async(chain_cbor, replay_cbor)
+                    .await
+                {
+                    let router = self.router.write().unwrap_or_else(|e| e.into_inner());
+                    let _ = router.replace_persisted_state(previous_state);
                     return OmniNodeResponse::Error {
                         message: format!(
-                            "falha ao persistir estado do roteador no SQLite WAL: {err}"
+                            "falha fail-closed ao persistir estado do roteador no SQLite WAL: {err}"
                         ),
                     };
                 }
@@ -1355,51 +1351,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_inference_rolls_back_router_state_fail_closed_when_sqlite_write_fails() {
-        use crate::storage::{ChunkStorageError, ChunkStore, RouterStateBytes, SqliteChunkStore};
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn route_inference_rolls_back_in_memory_state_when_sqlite_persistence_fails() {
+        use crate::storage::{ChunkStorageError, ChunkStore};
 
-        struct FailOnceStore {
-            inner: SqliteChunkStore,
-            fail_save: AtomicBool,
-        }
+        struct FailingRouterStateStore;
 
-        impl ChunkStore for FailOnceStore {
-            fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError> {
-                self.inner.put_chunk(cid, data)
+        impl ChunkStore for FailingRouterStateStore {
+            fn put_chunk(&self, _cid: &str, _data: &[u8]) -> Result<(), ChunkStorageError> {
+                Ok(())
             }
 
-            fn get_chunk(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
-                self.inner.get_chunk(cid)
+            fn get_chunk(&self, _cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+                Ok(None)
             }
 
             fn health_check(&self) -> Result<(), ChunkStorageError> {
-                self.inner.health_check()
+                Ok(())
             }
 
-            fn load_router_state(&self) -> Result<Option<RouterStateBytes>, ChunkStorageError> {
-                self.inner.load_router_state()
+            fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                Ok(None)
             }
 
             fn save_router_state(
                 &self,
-                chain_cbor: &[u8],
-                replay_cbor: &[u8],
+                _chain_cbor: &[u8],
+                _replay_cbor: &[u8],
             ) -> Result<(), ChunkStorageError> {
-                if self.fail_save.load(Ordering::SeqCst) {
-                    return Err(ChunkStorageError::Persistence(
-                        "erro simulado de escrita no SQLite WAL".to_string(),
-                    ));
-                }
-                self.inner.save_router_state(chain_cbor, replay_cbor)
+                Err(ChunkStorageError::Persistence(
+                    "erro simulado de escrita WAL".to_string(),
+                ))
             }
         }
-
-        let failing_store = Arc::new(FailOnceStore {
-            inner: SqliteChunkStore::in_memory().expect("sqlite em memória"),
-            fail_save: AtomicBool::new(true),
-        });
-        let storage = ChunkStorage::with_store(failing_store.clone());
 
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
         let router = SemanticInferenceRouter::new()
@@ -1407,8 +1390,8 @@ mod tests {
             .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW);
 
         let server = OmniNodeServer::with_router(
-            storage,
-            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+            ChunkStorage::with_store(Arc::new(FailingRouterStateStore)),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
             Keypair::generate_ed25519(),
             router,
             Arc::new(PeerAllowlist::new(Vec::new())),
@@ -1438,33 +1421,15 @@ mod tests {
                 "sess-rollback",
                 1,
                 TEST_NOW,
-                [0x99; 16],
-                "bafk2-model-rollback",
+                [0xaa; 16],
+                "bafk2-rollback-model",
                 in_d,
                 out_d,
                 candidate_root,
             )
             .expect("recibo válido");
 
-        // 1. Com falha na escrita SQLite, a requisição falha fechada e reverte cadeia e replay guard.
-        let failed = server
-            .handle_request(OmniNodeRequest::RouteInference {
-                session_id: "sess-rollback".to_string(),
-                input_digest: in_d,
-                output_digest: out_d,
-                proof: AttestationProof::Afir(receipt.clone()),
-            })
-            .await;
-        assert!(
-            matches!(failed, OmniNodeResponse::Error { ref message } if message.contains("SQLite WAL")),
-            "esperado erro de persistência SQLite WAL, obtido: {failed:?}"
-        );
-        assert_eq!(server.router_snapshot().await, (Digest32::ZERO, 0));
-
-        // 2. Após recuperar o armazenamento, o mesmo recibo (mesmo nonce) deve ser aceito porque
-        //    o rollback reverteu também o AfirReplayGuard.
-        failing_store.fail_save.store(false, Ordering::SeqCst);
-        let recovered = server
+        let resp = server
             .handle_request(OmniNodeRequest::RouteInference {
                 session_id: "sess-rollback".to_string(),
                 input_digest: in_d,
@@ -1473,9 +1438,21 @@ mod tests {
             })
             .await;
         assert!(
-            matches!(recovered, OmniNodeResponse::Routed { ref envelope } if envelope.inference_root == candidate_root),
-            "esperado Routed após recuperação do armazenamento, obtido: {recovered:?}"
+            matches!(resp, OmniNodeResponse::Error { ref message } if message.contains("erro simulado de escrita WAL")),
+            "falha de escrita SQLite WAL deve retornar erro fail-closed, obtido: {resp:?}"
         );
-        assert_eq!(server.router_snapshot().await, (candidate_root, 1));
+
+        let (root_after, len_after) = server.router_snapshot().await;
+        assert_eq!(len_after, 0, "cadeia deve ser revertida após falha WAL");
+        assert_eq!(
+            root_after,
+            Digest32::ZERO,
+            "raiz deve permanecer zerada após rollback"
+        );
+        let exported = server.router.read().unwrap().export_persisted_state();
+        assert!(
+            exported.replay_snapshot.sessions.is_empty(),
+            "replay_guard deve ser revertido após falha WAL"
+        );
     }
 }

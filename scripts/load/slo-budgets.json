@@ -147,6 +147,8 @@
           "method": "POST",
           "path": "/api/assistant",
           "requires_auth": true,
+          "auth_mode": "session_cookie",
+          "origin_header": true,
           "body": {
             "prompt": "Qual é o estado atual dos portões de governança?"
           },
@@ -179,11 +181,34 @@
           "method": "POST",
           "path": "/v1/custody/commit",
           "requires_auth": true,
+          "headers": {
+            "Idempotency-Key": "slo-custody-${VU}-${ITER}"
+          },
           "body": {
-            "receipt_id": "slo-probe-receipt",
+            "query_digest_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+            "answer_digest_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+            "evidence_ids": [
+              "slo-probe-evidence-1"
+            ],
+            "mmr_root_hex": "0303030303030303030303030303030303030303030303030303030303030303",
+            "snapshot_checkpoint": {
+              "version": 1,
+              "tenant_id": "slo-probe",
+              "snapshot_id": "slo-probe-snapshot-1",
+              "mmr_root": [
+                3, 3, 3, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3
+              ],
+              "leaf_count": 1,
+              "issued_at": 1735689600,
+              "key_id": "slo-probe-key-1",
+              "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
             "tenant_id": "slo-probe"
           },
-          "expected_status": 200
+          "expected_status": 201
         }
       ]
     },
@@ -207,8 +232,9 @@
           "path": "/v1/serving/stream",
           "requires_auth": true,
           "body": {
-            "query": "Qual é o orçamento de latência p99 do ActionGate?",
             "tenant_id": "slo-probe",
+            "model": "arkhe-serving-slo-probe",
+            "prompt": "Qual é o orçamento de latência p99 do ActionGate?",
             "max_tokens": 64
           },
           "expected_status": 200

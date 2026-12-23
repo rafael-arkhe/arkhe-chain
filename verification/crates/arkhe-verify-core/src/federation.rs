@@ -60,6 +60,11 @@ pub enum FederationVerifyError {
     InvalidAuthorityToken(&'static str),
     #[error("FAIL_CLOSED: causal binding mismatch: {0}")]
     CausalBindingMismatch(&'static str),
+    #[error("FAIL_CLOSED: invalid WorkloadIdentityBinding in {layer}: {reason}")]
+    InvalidWorkloadIdentityBinding {
+        layer: &'static str,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +136,14 @@ pub struct PrepareVoteClaim {
     pub signature: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadIdentityBindingClaim {
+    pub workload_id: String,
+    pub binary_sha256: Vec<u8>,
+    pub trusted_base_manifest_digest: Vec<u8>,
+    pub compiler_version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitCertificateClaim {
     pub protocol_version: String,
@@ -143,6 +156,8 @@ pub struct CommitCertificateClaim {
     pub commit_clock: Option<LogicalClockClaim>,
     pub votes: Vec<PrepareVoteClaim>,
     pub canonical_digest: Vec<u8>,
+    #[serde(default)]
+    pub workload_identity: Option<WorkloadIdentityBindingClaim>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +544,46 @@ pub fn verify_federated_execution_receipt(
             "commit_certificate.proposal_digest != proposal_digest",
         ));
     }
+    let commit_workload_identity = bundle.commit_certificate.workload_identity.as_ref().ok_or(
+        FederationVerifyError::InvalidWorkloadIdentityBinding {
+            layer: "CommitCertificate",
+            reason: "missing required WorkloadIdentityBinding",
+        },
+    )?;
+    if commit_workload_identity.workload_id.trim().is_empty() {
+        return Err(FederationVerifyError::InvalidWorkloadIdentityBinding {
+            layer: "CommitCertificate",
+            reason: "workload_id must be non-empty",
+        });
+    }
+    if commit_workload_identity.binary_sha256.len() != 32
+        || commit_workload_identity
+            .binary_sha256
+            .iter()
+            .all(|&b| b == 0)
+    {
+        return Err(FederationVerifyError::InvalidWorkloadIdentityBinding {
+            layer: "CommitCertificate",
+            reason: "binary_sha256 must be a non-zero 32-byte digest",
+        });
+    }
+    if commit_workload_identity.trusted_base_manifest_digest.len() != 32
+        || commit_workload_identity
+            .trusted_base_manifest_digest
+            .iter()
+            .all(|&b| b == 0)
+    {
+        return Err(FederationVerifyError::InvalidWorkloadIdentityBinding {
+            layer: "CommitCertificate",
+            reason: "trusted_base_manifest_digest must be a non-zero 32-byte digest",
+        });
+    }
+    if commit_workload_identity.compiler_version.trim().is_empty() {
+        return Err(FederationVerifyError::InvalidWorkloadIdentityBinding {
+            layer: "CommitCertificate",
+            reason: "compiler_version must be non-empty",
+        });
+    }
     let mut cbuf = Vec::new();
     push_str(&mut cbuf, &bundle.commit_certificate.protocol_version);
     push_u64(&mut cbuf, bundle.commit_certificate.round);
@@ -543,6 +598,14 @@ pub fn verify_federated_execution_receipt(
         push_len_prefixed(&mut cbuf, &vote.signer_public_key);
         push_len_prefixed(&mut cbuf, &vote.signature);
     }
+    cbuf.push(1);
+    push_str(&mut cbuf, &commit_workload_identity.workload_id);
+    push_len_prefixed(&mut cbuf, &commit_workload_identity.binary_sha256);
+    push_len_prefixed(
+        &mut cbuf,
+        &commit_workload_identity.trusted_base_manifest_digest,
+    );
+    push_str(&mut cbuf, &commit_workload_identity.compiler_version);
     let commit_certificate_digest = blake3_domain(DOMAIN_COMMIT_CERTIFICATE, &cbuf);
     if bundle.commit_certificate.canonical_digest.len() != 32 {
         return Err(FederationVerifyError::InvalidLength {

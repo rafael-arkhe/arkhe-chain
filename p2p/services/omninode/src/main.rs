@@ -364,15 +364,16 @@ async fn main() {
         (router, count)
     };
 
-    let router = match restore_router_from_storage(&storage, router) {
+    let router = match restore_router_from_storage(router, &storage) {
         Ok(restored) => {
             let (restored_root, restored_len) = restored.chain_snapshot();
             if restored_len > 0 {
                 tracing::info!(
                     service = "omninode",
-                    chain_len = restored_len,
-                    inference_root = %restored_root.to_hex(),
-                    "Estado persistido do roteador (InferenceChain e AfirReplayGuard) restaurado do SQLite WAL"
+                    storage_path = ?storage_path,
+                    restored_chain_len = restored_len,
+                    restored_inference_root = %restored_root.to_hex(),
+                    "Estado persistido de InferenceChain e AfirReplayGuard restaurado do SQLite WAL"
                 );
             }
             restored
@@ -382,10 +383,10 @@ async fn main() {
                 service = "omninode",
                 storage_path = ?storage_path,
                 error = %err,
-                "Falha ao restaurar estado persistido do roteador no SQLite WAL (fail-closed)"
+                "Falha ao restaurar estado persistido do roteador no startup (fail-closed)"
             );
             eprintln!(
-                "Inicialização bloqueada (fail-closed): falha ao restaurar estado persistido do roteador: {err}"
+                "Inicialização bloqueada (fail-closed): falha ao restaurar estado do roteador do SQLite WAL: {err}"
             );
             telemetry.shutdown().await;
             std::process::exit(1);

@@ -10,9 +10,6 @@ use tokio::sync::Semaphore;
 /// Alias de compatibilidade para erros de armazenamento local de chunks do OmniNode.
 pub type StorageError = ChunkStorageError;
 
-/// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico para o estado do roteador.
-pub type RouterStateBytes = (Vec<u8>, Vec<u8>);
-
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const ROUTER_STATE_SCHEMA_VERSION: i64 = 1;
 
@@ -39,17 +36,34 @@ pub enum ChunkStorageError {
     Persistence(String),
 }
 
-/// Contrato de persistência de chunks endereçados por CIDv1 e estado do roteador de inferência.
+/// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico no SQLite WAL.
+pub type PersistedRouterStateBytes = (Vec<u8>, Vec<u8>);
+
+/// Contrato de persistência de chunks endereçados por CIDv1 e do estado durável do roteador.
 pub trait ChunkStore: Send + Sync {
     fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError>;
     fn get_chunk(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError>;
     fn health_check(&self) -> Result<(), ChunkStorageError>;
-    fn load_router_state(&self) -> Result<Option<RouterStateBytes>, ChunkStorageError>;
+
+    /// Carrega atomicamente `(chain_cbor, replay_cbor)` persistidos para o roteador.
+    /// Implementações que não suportam estado do roteador falham de forma fechada.
+    fn load_router_state(&self) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa load_router_state".to_string(),
+        ))
+    }
+
+    /// Persiste atomicamente `(chain_cbor, replay_cbor)` do roteador sob transação durável.
+    /// Implementações que não suportam estado do roteador falham de forma fechada.
     fn save_router_state(
         &self,
-        chain_cbor: &[u8],
-        replay_cbor: &[u8],
-    ) -> Result<(), ChunkStorageError>;
+        _chain_cbor: &[u8],
+        _replay_cbor: &[u8],
+    ) -> Result<(), ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa save_router_state".to_string(),
+        ))
+    }
 }
 
 /// Implementação SQLite WAL durável de [`ChunkStore`] usando `PRAGMA journal_mode = WAL`,
@@ -118,7 +132,7 @@ impl SqliteChunkStore {
             );
             CREATE TABLE IF NOT EXISTS omninode_router_state (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                schema_version INTEGER NOT NULL,
+                version INTEGER NOT NULL,
                 chain_cbor BLOB NOT NULL,
                 replay_cbor BLOB NOT NULL
             );
@@ -195,35 +209,33 @@ impl ChunkStore for SqliteChunkStore {
         Ok(())
     }
 
-    fn load_router_state(&self) -> Result<Option<RouterStateBytes>, ChunkStorageError> {
+    fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+        if self.conn.is_poisoned() {
+            return Err(ChunkStorageError::LockPoisoned);
+        }
         let conn_mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
         let conn = conn_mutex
             .lock()
             .map_err(|_| ChunkStorageError::LockPoisoned)?;
-        let row = conn
+        let row: Option<(i64, Vec<u8>, Vec<u8>)> = conn
             .query_row(
-                "SELECT schema_version, chain_cbor, replay_cbor FROM omninode_router_state WHERE id = 1",
+                "SELECT version, chain_cbor, replay_cbor FROM omninode_router_state WHERE id = 1",
                 [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+
         match row {
-            None => Ok(None),
             Some((version, chain_cbor, replay_cbor)) => {
                 if version != ROUTER_STATE_SCHEMA_VERSION {
                     return Err(ChunkStorageError::Persistence(format!(
-                        "versão de schema de omninode_router_state não suportada: {version}"
+                        "versão de esquema de omninode_router_state não suportada: esperado {ROUTER_STATE_SCHEMA_VERSION}, obtido {version}"
                     )));
                 }
                 Ok(Some((chain_cbor, replay_cbor)))
             }
+            None => Ok(None),
         }
     }
 
@@ -240,7 +252,12 @@ impl ChunkStore for SqliteChunkStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
         tx.execute(
-            "INSERT OR REPLACE INTO omninode_router_state (id, schema_version, chain_cbor, replay_cbor) VALUES (1, ?1, ?2, ?3)",
+            "INSERT INTO omninode_router_state (id, version, chain_cbor, replay_cbor)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 version = excluded.version,
+                 chain_cbor = excluded.chain_cbor,
+                 replay_cbor = excluded.replay_cbor",
             params![ROUTER_STATE_SCHEMA_VERSION, chain_cbor, replay_cbor],
         )
         .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
@@ -329,12 +346,14 @@ impl ChunkStorage {
         self.store.get_chunk(cid)
     }
 
-    /// Carrega o estado persistido do roteador (`chain_cbor`, `replay_cbor`) a partir do SQLite WAL.
-    pub fn load_router_state(&self) -> Result<Option<RouterStateBytes>, ChunkStorageError> {
+    /// Carrega atomicamente `(chain_cbor, replay_cbor)` do roteador persistidos no SQLite WAL.
+    pub fn load_router_state(
+        &self,
+    ) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
         self.store.load_router_state()
     }
 
-    /// Persiste atomicamente o estado do roteador (`chain_cbor`, `replay_cbor`) no SQLite WAL.
+    /// Persiste atomicamente `(chain_cbor, replay_cbor)` do roteador no SQLite WAL.
     pub fn save_router_state(
         &self,
         chain_cbor: &[u8],
@@ -343,7 +362,8 @@ impl ChunkStorage {
         self.store.save_router_state(chain_cbor, replay_cbor)
     }
 
-    /// Persiste atomicamente o estado do roteador via `spawn_blocking` sem bloquear o executor Tokio.
+    /// Persiste atomicamente `(chain_cbor, replay_cbor)` de forma assíncrona via `spawn_blocking`
+    /// para não bloquear workers do runtime Tokio nem reter travas do roteador durante I/O.
     pub async fn save_router_state_async(
         &self,
         chain_cbor: Vec<u8>,
@@ -354,7 +374,7 @@ impl ChunkStorage {
             .await
             .map_err(|err| {
                 ChunkStorageError::Persistence(format!(
-                    "falha na tarefa bloqueante de gravação do estado do roteador: {err}"
+                    "falha na tarefa bloqueante de persistência de estado do roteador: {err}"
                 ))
             })?
     }
@@ -464,40 +484,37 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_chunk_store_persists_router_state_across_reopen() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("relógio válido")
-            .as_nanos();
+    fn sqlite_chunk_store_persists_and_reloads_router_state_atomically() {
         let dir = std::env::temp_dir().join(format!(
-            "arkhe-omninode-router-state-unit-{}-{nanos}",
-            std::process::id()
+            "arkhe-omninode-router-state-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
-        std::fs::create_dir_all(&dir).expect("criar diretório temporário");
         let db_path = dir.join("omninode.db");
 
         {
-            let store = ChunkStorage::open(&db_path).expect("abrir SQLite WAL");
+            let storage = ChunkStorage::open(&db_path).expect("abrir SQLite WAL");
+            assert_eq!(storage.load_router_state().unwrap(), None);
+            storage
+                .save_router_state(b"chain-v1", b"replay-v1")
+                .expect("salvar estado inicial");
             assert_eq!(
-                store.load_router_state().expect("estado inicial vazio"),
-                None
+                storage.load_router_state().unwrap(),
+                Some((b"chain-v1".to_vec(), b"replay-v1".to_vec()))
             );
-            store
-                .save_router_state(b"chain-cbor-v1", b"replay-cbor-v1")
-                .expect("salvar estado do roteador");
-            assert_eq!(
-                store.load_router_state().expect("ler estado salvo"),
-                Some((b"chain-cbor-v1".to_vec(), b"replay-cbor-v1".to_vec()))
-            );
+            storage
+                .save_router_state(b"chain-v2", b"replay-v2")
+                .expect("atualizar estado atomicamente");
         }
 
         {
             let reopened = ChunkStorage::open(&db_path).expect("reabrir SQLite WAL");
             assert_eq!(
-                reopened
-                    .load_router_state()
-                    .expect("ler estado após reabertura"),
-                Some((b"chain-cbor-v1".to_vec(), b"replay-cbor-v1".to_vec()))
+                reopened.load_router_state().unwrap(),
+                Some((b"chain-v2".to_vec(), b"replay-v2".to_vec()))
             );
         }
 
