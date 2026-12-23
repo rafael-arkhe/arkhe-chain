@@ -19,27 +19,36 @@ function allowedHost(value) { return /^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]
 async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, legacyHealth, kernelOnly=false}={}) {
   const result = {version:'27.0',authority:'none',deployment:legacyHealth?'installed':'preview',verification:{status:'not_performed',mmr:'not_integrated'},legacy:{status:'unavailable',authority:'reference_telemetry'},kernel:{status:'not_configured',endpoint:'http://127.0.0.1:8788/health'}};
   if(typeof fetchImpl!=='function'){result.kernel.status='unsupported_node';return result;}
-  try {
-    if (legacyHealth) { legacyHealth(); result.legacy.status='reachable'; }
-    else {const response=await fetchImpl('http://127.0.0.1:7473/health',{signal:AbortSignal.timeout(1200)});if(response.ok) result.legacy.status='reachable';}
-  } catch {}
+  const probes=[];
+  if(!kernelOnly){
+    probes.push((async()=>{
+      try {
+        if (legacyHealth) { legacyHealth(); result.legacy.status='reachable'; }
+        else {const response=await fetchImpl('http://127.0.0.1:7473/health',{signal:AbortSignal.timeout(1200)});if(response.ok) result.legacy.status='reachable';}
+      } catch {}
+    })());
+  }
   if(!kernelConfigPath && legacyHealth){
-    try{
-      const response=await fetchImpl('http://127.0.0.1:7475/api/kernel-health',{signal:AbortSignal.timeout(2500)});
-      const proxy=await response.json();
-      if(response.ok && ['healthy','unavailable','not_configured','unsupported_node'].includes(proxy.status)){
-        result.kernel.status=proxy.status;result.kernel.source='read_only_observer';
-      }
-    }catch{result.kernel.status='observer_unavailable';}
+    probes.push((async()=>{
+      try{
+        const response=await fetchImpl('http://127.0.0.1:7475/api/kernel-health',{signal:AbortSignal.timeout(2500)});
+        const proxy=await response.json();
+        if(response.ok && ['healthy','unavailable','not_configured','unsupported_node'].includes(proxy.status)){
+          result.kernel.status=proxy.status;result.kernel.source='read_only_observer';
+        }
+      }catch{result.kernel.status='observer_unavailable';}
+    })());
+  } else if (kernelConfigPath) {
+    probes.push((async()=>{
+      try {
+        const cfg=JSON.parse(await fs.promises.readFile(kernelConfigPath,'utf8'));
+        if(typeof cfg.token!=='string'||! /^[a-f0-9]{64}$/.test(cfg.token)) throw new Error('Invalid configuration');
+        const response=await fetchImpl(result.kernel.endpoint,{headers:{Authorization:'Bearer '+cfg.token},signal:AbortSignal.timeout(1500)});
+        result.kernel.status=response.ok?'healthy':'unavailable';
+      } catch { result.kernel.status='unavailable'; }
+    })());
   }
-  if (kernelConfigPath) {
-    try {
-      const cfg=JSON.parse(fs.readFileSync(kernelConfigPath,'utf8'));
-      if(typeof cfg.token!=='string'||! /^[a-f0-9]{64}$/.test(cfg.token)) throw new Error('Invalid configuration');
-      const response=await fetchImpl(result.kernel.endpoint,{headers:{Authorization:'Bearer '+cfg.token},signal:AbortSignal.timeout(1500)});
-      result.kernel.status=response.ok?'healthy':'unavailable';
-    } catch { result.kernel.status='unavailable'; }
-  }
+  await Promise.allSettled(probes);
   return result;
 }
 function createDashboardServer(options={}) {
@@ -51,11 +60,11 @@ function createDashboardServer(options={}) {
     if(req.headers.origin){try {const origin=new URL(req.headers.origin);if(origin.host!==req.headers.host||origin.protocol!=='http:')throw new Error();}catch{return send(403,'text/plain','Origin rejected');}}
     if(!['GET','HEAD'].includes(req.method))return send(405,'text/plain','Read-only dashboard');
     let url;try{url=new URL(req.url,'http://localhost');}catch{return send(400,'text/plain','Invalid URL');}
-    if(url.pathname==='/api/kernel-health'){const health=await integrationHealth(options);return send(200,'application/json',JSON.stringify({status:health.kernel.status,authority:'none',verification:'not_performed'}));}
+    if(url.pathname==='/api/kernel-health'){const health=await integrationHealth({...options,kernelOnly:true});return send(200,'application/json',JSON.stringify({status:health.kernel.status,authority:'none',verification:'not_performed'}));}
     if(url.pathname==='/api/integration-health')return send(200,'application/json',JSON.stringify(await integrationHealth(options)));
     if(url.pathname==='/health')return send(200,'application/json',JSON.stringify({status:'ok',version:'27.0',authority:'none'}));
     const file=ASSETS[url.pathname];if(!file)return send(404,'text/plain','Not found');
-    try {send(200,TYPES[path.extname(file)]||'application/octet-stream',fs.readFileSync(path.join(publicDir,file)));}
+    try {send(200,TYPES[path.extname(file)]||'application/octet-stream',await fs.promises.readFile(path.join(publicDir,file)));}
     catch {send(503,'text/plain','Dashboard asset unavailable');}
   });
 }
