@@ -5,12 +5,12 @@ use arkhe_crypto::{
 };
 use arkhe_hyperspace_sdk::DagBlock;
 use ed25519_dalek::SigningKey;
-use hyperspace_node_service::bootstrap::BOOTSTRAP_CONFIG_PATH_ENV;
+use hyperspace_node_service::bootstrap::{BOOTSTRAP_CONFIG_PATH_ENV, COMMITTEE_PATH_ENV};
 use hyperspace_node_service::consensus::{
     MysticetiConsensusEngine, PeerEndpoint, SelfImprovementProposal,
 };
 use hyperspace_node_service::handshake::{write_handshake_v2, P2pHandshakeV2};
-use hyperspace_node_service::keystore::default_transport_key_path;
+use hyperspace_node_service::keystore::{default_transport_key_path, VALIDATOR_KEY_HEX_ENV};
 use hyperspace_node_service::p2p::{
     read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
     HyperspaceResponse, MmrAnchorCommitment, P2pError,
@@ -609,6 +609,250 @@ async fn hyperspace_binary_persists_ed25519_identity_and_accepts_bootstrapped_pe
         malformed_manifest_status.code(),
         Some(1),
         "manifesto malformado deve abortar startup com código 1"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn send_hyperspace_message(
+    bind_addr: SocketAddr,
+    sender_id: &str,
+    sender_sk: &SigningKey,
+    msg: &HyperspaceMessage,
+) -> Result<HyperspaceResponse, P2pError> {
+    let mut stream = TcpStream::connect(bind_addr).await?;
+    let _ = stream.set_nodelay(true);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let handshake = P2pHandshakeV2::new_signed_random(sender_sk, now_secs);
+    write_handshake_v2(&mut stream, &handshake).await?;
+
+    let payload = serde_json::to_vec(msg)?;
+    let frame = sign_frame(sender_id, sender_sk, payload, now_secs);
+    write_frame(&mut stream, &frame).await?;
+
+    let resp_frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .map_err(|_| P2pError::Timeout {
+            operation: "read",
+            elapsed: Duration::from_secs(5),
+        })??;
+    let resp: HyperspaceResponse = serde_json::from_slice(&resp_frame.payload)?;
+    Ok(resp)
+}
+
+#[tokio::test]
+async fn hyperspace_binary_accepts_multinode_dag_block_broadcast_from_committee_env() {
+    let dir = unique_temp_dir("committee-env-e2e");
+    let state_path = dir.join("hyperspace_state.db");
+    let bootstrap_path = dir.join("bootstrap.json");
+    let committee_path = dir.join("committee.json");
+
+    let local_val_kp = MlDsa65KeyPair::generate();
+    let remote_val_kp = MlDsa65KeyPair::generate();
+    let rogue_val_kp = MlDsa65KeyPair::generate();
+    let peer_sk = SigningKey::generate(&mut OsRng);
+    let afir_kp = MlDsa65KeyPair::generate();
+    let afir_pubkey = afir_kp.public.clone();
+    let afir_signer = AfirSigner::new(afir_kp);
+
+    let bootstrap_manifest = serde_json::json!({
+        "peers": [
+            {
+                "node_id": "node-committee-2",
+                "addr": "127.0.0.1:19998",
+                "pubkey_hex": hex::encode(peer_sk.verifying_key().to_bytes())
+            }
+        ],
+        "trusted_afir_keys": [
+            hex::encode(&afir_pubkey.key_bytes)
+        ]
+    });
+    std::fs::write(
+        &bootstrap_path,
+        serde_json::to_vec_pretty(&bootstrap_manifest).expect("serializar manifesto de bootstrap"),
+    )
+    .expect("gravar manifesto de bootstrap");
+
+    let committee_manifest = serde_json::json!({
+        "node-committee-1": hex::encode(&local_val_kp.public.key_bytes),
+        "node-committee-2": hex::encode(&remote_val_kp.public.key_bytes)
+    });
+    std::fs::write(
+        &committee_path,
+        serde_json::to_vec_pretty(&committee_manifest).expect("serializar manifesto de comitê"),
+    )
+    .expect("gravar manifesto de comitê");
+
+    let bin = env!("CARGO_BIN_EXE_hyperspace-node-service");
+    let bind_addr = free_loopback_addr();
+    let health_addr = free_loopback_addr();
+
+    let mut child = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-committee-1")
+        .env("HYPERSPACE_BIND_ADDR", bind_addr.to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", health_addr.to_string())
+        .env("HYPERSPACE_STATE_PATH", &state_path)
+        .env(
+            VALIDATOR_KEY_HEX_ENV,
+            hex::encode(local_val_kp.to_private_bytes()),
+        )
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, &bootstrap_path)
+        .env(COMMITTEE_PATH_ENV, &committee_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar hyperspace-node-service com HYPERSPACE_COMMITTEE_PATH");
+
+    wait_until_ready(health_addr).await;
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio do sistema após UNIX_EPOCH")
+        .as_secs();
+
+    // 1. Bloco DAG assinado pelo validador remoto presente em HYPERSPACE_COMMITTEE_PATH deve ser aceito (Ack).
+    let afir_receipt = afir_signer
+        .issue_receipt(
+            "session-committee-1",
+            1,
+            now_secs,
+            [9u8; 16],
+            "bafk2-blake3-model-committee",
+            arkhe_core::hash_blake3(b"input-committee"),
+            arkhe_core::hash_blake3(b"output-committee"),
+            arkhe_core::hash_blake3(b"root-committee-1"),
+        )
+        .expect("gerar recibo AFiR");
+    let anchor_payload = AnchorPayload::AfirReceipt(Box::new(afir_receipt));
+    let anchor_bytes = serde_json::to_vec(&anchor_payload).expect("serializar AnchorPayload");
+    let remote_block = DagBlock::new_signed(
+        1,
+        "node-committee-2".into(),
+        vec![],
+        &anchor_bytes,
+        &remote_val_kp,
+    );
+    let expected_block_hash = remote_block.block_hash;
+
+    let broadcast_resp = send_hyperspace_message(
+        bind_addr,
+        "node-committee-2",
+        &peer_sk,
+        &HyperspaceMessage::DagBlockBroadcast {
+            block: remote_block,
+            anchor: anchor_payload,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        },
+    )
+    .await
+    .expect("enviar DagBlockBroadcast de validador remoto do comitê");
+    assert!(
+        matches!(
+            broadcast_resp,
+            HyperspaceResponse::Ack { block_hash, round: 1 } if block_hash == expected_block_hash
+        ),
+        "bloco DAG de validador remoto presente em HYPERSPACE_COMMITTEE_PATH deve retornar Ack, obtido: {broadcast_resp:?}"
+    );
+
+    // 2. Bloco DAG assinado por validador ausente do comitê deve ser rejeitado (fail-closed).
+    let rogue_receipt = afir_signer
+        .issue_receipt(
+            "session-committee-rogue",
+            2,
+            now_secs,
+            [10u8; 16],
+            "bafk2-blake3-model-committee",
+            arkhe_core::hash_blake3(b"input-rogue"),
+            arkhe_core::hash_blake3(b"output-rogue"),
+            arkhe_core::hash_blake3(b"root-committee-rogue"),
+        )
+        .expect("gerar recibo AFiR para bloco não confiável");
+    let rogue_anchor = AnchorPayload::AfirReceipt(Box::new(rogue_receipt));
+    let rogue_anchor_bytes = serde_json::to_vec(&rogue_anchor).expect("serializar AnchorPayload");
+    let rogue_block = DagBlock::new_signed(
+        1,
+        "node-rogue-3".into(),
+        vec![],
+        &rogue_anchor_bytes,
+        &rogue_val_kp,
+    );
+    let rogue_resp = send_hyperspace_message(
+        bind_addr,
+        "node-committee-2",
+        &peer_sk,
+        &HyperspaceMessage::DagBlockBroadcast {
+            block: rogue_block,
+            anchor: rogue_anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        },
+    )
+    .await
+    .expect("enviar DagBlockBroadcast de validador fora do comitê");
+    assert!(
+        matches!(rogue_resp, HyperspaceResponse::Rejected { .. }),
+        "validador fora do comitê deve ser rejeitado, obtido: {rogue_resp:?}"
+    );
+
+    stop_child_gracefully(&mut child).await;
+
+    // 3. Fail-closed: arquivo ausente em HYPERSPACE_COMMITTEE_PATH deve abortar startup com exit code 1.
+    let missing_status = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-committee-missing")
+        .env("HYPERSPACE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_STATE_PATH", dir.join("missing_state.db"))
+        .env(COMMITTEE_PATH_ENV, dir.join("nao-existe-committee.json"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com comitê ausente");
+    assert_eq!(
+        missing_status.code(),
+        Some(1),
+        "manifesto de comitê ausente deve abortar startup com código 1"
+    );
+
+    // 4. Fail-closed: comitê vazio `{}` deve abortar startup com exit code 1.
+    let empty_committee_path = dir.join("empty_committee.json");
+    std::fs::write(&empty_committee_path, "{}").expect("gravar comitê vazio");
+    let empty_status = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-committee-empty")
+        .env("HYPERSPACE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_STATE_PATH", dir.join("empty_state.db"))
+        .env(COMMITTEE_PATH_ENV, &empty_committee_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com comitê vazio");
+    assert_eq!(
+        empty_status.code(),
+        Some(1),
+        "manifesto de comitê vazio deve abortar startup com código 1"
+    );
+
+    // 5. Fail-closed: divergência entre chave local e entrada no comitê (CommitteeMismatch) aborta com código 1.
+    let mismatch_status = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-committee-1")
+        .env("HYPERSPACE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_STATE_PATH", dir.join("mismatch_state.db"))
+        .env(
+            VALIDATOR_KEY_HEX_ENV,
+            hex::encode(rogue_val_kp.to_private_bytes()),
+        )
+        .env(COMMITTEE_PATH_ENV, &committee_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com chave divergente do comitê");
+    assert_eq!(
+        mismatch_status.code(),
+        Some(1),
+        "divergência entre chave local e HYPERSPACE_COMMITTEE_PATH deve abortar com código 1"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
