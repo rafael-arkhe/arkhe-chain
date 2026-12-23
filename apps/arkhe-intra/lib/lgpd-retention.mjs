@@ -1,0 +1,508 @@
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+
+export const DAY_MS = 24 * 60 * 60 * 1000;
+export const RETENTION_POLICY_VERSION = '1.0.0';
+export const RETENTION_RECEIPT_DOMAIN = 'arkhe-intra/lgpd-retention-purge/v1';
+export const DEFAULT_CSP_RETENTION_DAYS = 30;
+export const DEFAULT_GOVTECH_RETENTION_DAYS = 180;
+
+export const PII_TOKENS = Object.freeze({
+  cpf: '[REDACTED_CPF]',
+  cnpj: '[REDACTED_CNPJ]',
+  email: '[REDACTED_EMAIL]',
+  phone: '[REDACTED_PHONE]',
+});
+
+const VALID_POLICY_STATUSES = new Set(['enforced', 'proposed-not-enforced']);
+const VALID_STRATEGIES = new Set(['delete', 'crypto-shred-anonymize']);
+const SAFE_IDENTIFIER = /^[a-z_][a-z0-9_]*$/i;
+
+const DEFAULT_SKIP_KEYS = new Set([
+  'id',
+  'caseId',
+  'operationId',
+  'digest',
+  'hash',
+  'previous',
+  'sourceDigest',
+  'proposalDigest',
+  'policyDigest',
+  'caseDigest',
+  'signature',
+  'publicKey',
+  'statement',
+  'subjectPseudonym',
+  'keyMaterial',
+  'createdAt',
+  'updatedAt',
+  'expiresAt',
+  'anonymizedAt',
+  'at',
+]);
+
+/**
+ * @typedef {Object} RetentionPolicy
+ * @property {string} id
+ * @property {string} scope
+ * @property {string} table
+ * @property {'enforced' | 'proposed-not-enforced'} policyStatus
+ * @property {'delete' | 'crypto-shred-anonymize'} strategy
+ * @property {number} ttlMs
+ * @property {number} retentionDays
+ * @property {string} policyVersion
+ * @property {string} legalBasis
+ */
+
+/**
+ * @typedef {Object} RetentionTableResult
+ * @property {string} table
+ * @property {'delete' | 'crypto-shred-anonymize'} strategy
+ * @property {number} deleted
+ * @property {number} anonymized
+ * @property {number} shredded
+ */
+
+/**
+ * @typedef {Object} RetentionPurgeReceipt
+ * @property {string} domain
+ * @property {string} scope
+ * @property {'enforced' | 'proposed-not-enforced'} policyStatus
+ * @property {string} policyVersion
+ * @property {number} executedAtMs
+ * @property {string} executedAtIso
+ * @property {number | null} cutoffMs
+ * @property {string | null} cutoffDay
+ * @property {RetentionTableResult[]} tables
+ * @property {number} totalDeleted
+ * @property {number} totalAnonymized
+ * @property {number} totalShredded
+ * @property {string} digest
+ */
+
+/**
+ * @typedef {Object} PiiRedactionResult
+ * @property {string} text
+ * @property {boolean} redacted
+ * @property {{ cpf: number, cnpj: number, email: number, phone: number, total: number }} counts
+ */
+
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      out[key] = canonicalize(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function sha256Canonical(value) {
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalize(value)))
+    .digest('hex');
+}
+
+export function normalizeNowMs(nowInput = Date.now()) {
+  if (typeof nowInput === 'number') {
+    if (!Number.isFinite(nowInput) || nowInput < 0) {
+      throw new RangeError('Timestamp de referência inválido para retenção LGPD.');
+    }
+    return Math.trunc(nowInput);
+  }
+  if (typeof nowInput === 'string' && nowInput.trim()) {
+    const parsed = Date.parse(nowInput);
+    if (Number.isNaN(parsed)) {
+      throw new RangeError('Data ISO inválida para retenção LGPD.');
+    }
+    return parsed;
+  }
+  if (nowInput instanceof Date) {
+    const ms = nowInput.getTime();
+    if (Number.isNaN(ms)) {
+      throw new RangeError('Instância Date inválida para retenção LGPD.');
+    }
+    return ms;
+  }
+  throw new RangeError('Referência temporal inválida para retenção LGPD.');
+}
+
+/**
+ * Cria e valida de forma fail-closed um contrato de política de retenção LGPD.
+ *
+ * @param {{
+ *   id: string;
+ *   scope: string;
+ *   table: string;
+ *   policyStatus?: 'enforced' | 'proposed-not-enforced';
+ *   strategy?: 'delete' | 'crypto-shred-anonymize';
+ *   ttlMs?: number;
+ *   retentionDays?: number;
+ *   policyVersion?: string;
+ *   legalBasis?: string;
+ * }} spec
+ * @returns {Readonly<RetentionPolicy>}
+ */
+export function createRetentionPolicy(spec) {
+  if (!spec || typeof spec !== 'object') {
+    throw new TypeError('Especificação de política de retenção obrigatória.');
+  }
+  const {
+    id,
+    scope,
+    table,
+    policyStatus = 'enforced',
+    strategy = 'delete',
+    policyVersion = RETENTION_POLICY_VERSION,
+    legalBasis = 'LGPD art. 15 e art. 16 (eliminação após término do tratamento)',
+  } = spec;
+
+  if (typeof id !== 'string' || !id.trim()) {
+    throw new TypeError('Identificador da política de retenção inválido.');
+  }
+  if (typeof scope !== 'string' || !scope.trim()) {
+    throw new TypeError('Escopo da política de retenção inválido.');
+  }
+  if (typeof table !== 'string' || !SAFE_IDENTIFIER.test(table)) {
+    throw new TypeError('Nome de tabela inválido na política de retenção.');
+  }
+  if (!VALID_POLICY_STATUSES.has(policyStatus)) {
+    throw new RangeError(`policyStatus inválido: ${policyStatus}`);
+  }
+  if (!VALID_STRATEGIES.has(strategy)) {
+    throw new RangeError(`strategy inválida: ${strategy}`);
+  }
+
+  let ttlMs = spec.ttlMs;
+  let retentionDays = spec.retentionDays;
+  if (typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0) {
+    retentionDays = typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays > 0
+      ? retentionDays
+      : ttlMs / DAY_MS;
+  } else if (typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays > 0) {
+    ttlMs = Math.trunc(retentionDays * DAY_MS);
+  } else {
+    throw new RangeError('Informe ttlMs ou retentionDays positivo na política de retenção.');
+  }
+
+  return Object.freeze({
+    id: id.trim(),
+    scope: scope.trim(),
+    table,
+    policyStatus,
+    strategy,
+    ttlMs: Math.trunc(ttlMs),
+    retentionDays,
+    policyVersion,
+    legalBasis,
+  });
+}
+
+/**
+ * Constrói um recibo determinístico de descarte/anonimização LGPD com digest SHA-256.
+ *
+ * @param {{
+ *   scope: string;
+ *   policyStatus?: 'enforced' | 'proposed-not-enforced';
+ *   policyVersion?: string;
+ *   nowMs: number;
+ *   cutoffMs?: number | null;
+ *   cutoffDay?: string | null;
+ *   tables: RetentionTableResult[];
+ * }} input
+ * @returns {Readonly<RetentionPurgeReceipt>}
+ */
+export function buildPurgeReceipt(input) {
+  const executedAtMs = normalizeNowMs(input.nowMs);
+  const executedAtIso = new Date(executedAtMs).toISOString();
+  const normalizedTables = (input.tables ?? [])
+    .map((entry) => ({
+      table: String(entry.table),
+      strategy: entry.strategy ?? 'delete',
+      deleted: Number(entry.deleted ?? 0),
+      anonymized: Number(entry.anonymized ?? 0),
+      shredded: Number(entry.shredded ?? 0),
+    }))
+    .sort((a, b) => a.table.localeCompare(b.table));
+
+  const totalDeleted = normalizedTables.reduce((sum, t) => sum + t.deleted, 0);
+  const totalAnonymized = normalizedTables.reduce((sum, t) => sum + t.anonymized, 0);
+  const totalShredded = normalizedTables.reduce((sum, t) => sum + t.shredded, 0);
+
+  const payload = {
+    domain: RETENTION_RECEIPT_DOMAIN,
+    scope: String(input.scope),
+    policyStatus: input.policyStatus ?? 'enforced',
+    policyVersion: input.policyVersion ?? RETENTION_POLICY_VERSION,
+    executedAtMs,
+    executedAtIso,
+    cutoffMs: input.cutoffMs ?? null,
+    cutoffDay: input.cutoffDay ?? null,
+    tables: normalizedTables,
+    totalDeleted,
+    totalAnonymized,
+    totalShredded,
+  };
+
+  return Object.freeze({
+    ...payload,
+    digest: sha256Canonical(payload),
+  });
+}
+
+function isValidCpfDigits(digits) {
+  if (!/^\d{11}$/.test(digits) || /^(\d)\1{10}$/.test(digits)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) sum += Number(digits[i]) * (10 - i);
+  let d1 = 11 - (sum % 11);
+  if (d1 >= 10) d1 = 0;
+  if (d1 !== Number(digits[9])) return false;
+  sum = 0;
+  for (let i = 0; i < 10; i++) sum += Number(digits[i]) * (11 - i);
+  let d2 = 11 - (sum % 11);
+  if (d2 >= 10) d2 = 0;
+  return d2 === Number(digits[10]);
+}
+
+function isValidCnpjDigits(digits) {
+  if (!/^\d{14}$/.test(digits) || /^(\d)\1{13}$/.test(digits)) return false;
+  const calc = (slice, weights) => {
+    const total = slice.split('').reduce((acc, ch, i) => acc + Number(ch) * weights[i], 0);
+    const rem = total % 11;
+    return rem < 2 ? 0 : 11 - rem;
+  };
+  const w1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+  const w2 = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+  return (
+    calc(digits.slice(0, 12), w1) === Number(digits[12]) &&
+    calc(digits.slice(0, 13), w2) === Number(digits[13])
+  );
+}
+
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const FORMATTED_CNPJ_RE = /\b[A-Za-z0-9]{2}\.[A-Za-z0-9]{3}\.[A-Za-z0-9]{3}\/[A-Za-z0-9]{4}-\d{2}\b/g;
+const LABELED_RAW_CNPJ_RE = /(\bcnpj\b\s*[:#=-]?\s*)(\d{14})\b/gi;
+const RAW_CNPJ_RE = /\b\d{14}\b/g;
+const FORMATTED_CPF_RE = /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g;
+const LABELED_RAW_CPF_RE = /(\bcpf\b\s*[:#=-]?\s*)(\d{11})\b/gi;
+const RAW_CPF_RE = /\b\d{11}\b/g;
+const PHONE_RE = /(?:\+55\s?)?(?:\(\d{2}\)\s?|\b(?:[1-9][1-9])[\s.-])(?:9\d{4}|\d{4})[\s.-]?\d{4}\b|\+\d{1,3}[\s.-]?(?:\(\d{2,3}\)|\d{2,3})[\s.-]?\d{4,5}[\s.-]?\d{4}\b/g;
+
+/**
+ * Redige PII (e-mail, CNPJ, CPF e telefone) em texto livre antes da persistência.
+ *
+ * @param {string} input
+ * @returns {PiiRedactionResult}
+ */
+export function redactPiiText(input) {
+  if (typeof input !== 'string' || input.length === 0) {
+    return {
+      text: typeof input === 'string' ? input : '',
+      redacted: false,
+      counts: { cpf: 0, cnpj: 0, email: 0, phone: 0, total: 0 },
+    };
+  }
+
+  const counts = { cpf: 0, cnpj: 0, email: 0, phone: 0, total: 0 };
+  let text = input;
+
+  text = text.replace(EMAIL_RE, () => {
+    counts.email += 1;
+    return PII_TOKENS.email;
+  });
+
+  text = text.replace(FORMATTED_CNPJ_RE, () => {
+    counts.cnpj += 1;
+    return PII_TOKENS.cnpj;
+  });
+
+  text = text.replace(LABELED_RAW_CNPJ_RE, (_match, prefix) => {
+    counts.cnpj += 1;
+    return `${prefix}${PII_TOKENS.cnpj}`;
+  });
+
+  text = text.replace(RAW_CNPJ_RE, (match) => {
+    if (!isValidCnpjDigits(match)) return match;
+    counts.cnpj += 1;
+    return PII_TOKENS.cnpj;
+  });
+
+  text = text.replace(FORMATTED_CPF_RE, () => {
+    counts.cpf += 1;
+    return PII_TOKENS.cpf;
+  });
+
+  text = text.replace(LABELED_RAW_CPF_RE, (_match, prefix) => {
+    counts.cpf += 1;
+    return `${prefix}${PII_TOKENS.cpf}`;
+  });
+
+  text = text.replace(RAW_CPF_RE, (match) => {
+    if (!isValidCpfDigits(match)) return match;
+    counts.cpf += 1;
+    return PII_TOKENS.cpf;
+  });
+
+  text = text.replace(PHONE_RE, () => {
+    counts.phone += 1;
+    return PII_TOKENS.phone;
+  });
+
+  counts.total = counts.cpf + counts.cnpj + counts.email + counts.phone;
+  return {
+    text,
+    redacted: counts.total > 0,
+    counts,
+  };
+}
+
+/**
+ * Sanitiza recursivamente valores JSON-compatíveis redigindo PII em campos textuais,
+ * preservando identificadores técnicos e digests criptográficos.
+ *
+ * @template T
+ * @param {T} value
+ * @param {{ skipKeys?: Set<string> }} [options]
+ * @returns {T}
+ */
+export function redactPiiValue(value, options = {}) {
+  const skipKeys = options.skipKeys ?? DEFAULT_SKIP_KEYS;
+  if (typeof value === 'string') {
+    return /** @type {T} */ (redactPiiText(value).text);
+  }
+  if (Array.isArray(value)) {
+    return /** @type {T} */ (value.map((item) => redactPiiValue(item, { skipKeys })));
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (skipKeys.has(key)) {
+        out[key] = entry;
+      } else {
+        out[key] = redactPiiValue(entry, { skipKeys });
+      }
+    }
+    return /** @type {T} */ (out);
+  }
+  return value;
+}
+
+/**
+ * Gera material de chave aleatório (32 bytes hex) para crypto-shredding por titular/caso.
+ *
+ * @returns {string}
+ */
+export function generateSubjectKeyMaterial() {
+  return randomBytes(32).toString('hex');
+}
+
+/**
+ * Deriva pseudônimo determinístico para um titular vinculado a uma chave destrutível.
+ *
+ * @param {string} keyMaterialHex
+ * @param {string} subjectId
+ * @returns {string}
+ */
+export function deriveSubjectPseudonym(keyMaterialHex, subjectId) {
+  if (typeof keyMaterialHex !== 'string' || !keyMaterialHex) {
+    throw new TypeError('Material de chave obrigatório para pseudonimização.');
+  }
+  return `sub_${createHmac('sha256', Buffer.from(keyMaterialHex, 'hex'))
+    .update(String(subjectId ?? ''))
+    .digest('hex')
+    .slice(0, 32)}`;
+}
+
+function tableExists(connection, tableName) {
+  const row = connection
+    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?")
+    .get(tableName);
+  return Boolean(row?.ok);
+}
+
+/**
+ * Executa a purga unificada de registros expirados em tabelas SQLite segundo
+ * especificações declarativas e emite um recibo determinístico de descarte.
+ *
+ * @param {import('node:sqlite').DatabaseSync} connection
+ * @param {{
+ *   scope: string;
+ *   policyStatus?: 'enforced' | 'proposed-not-enforced';
+ *   policyVersion?: string;
+ *   nowMs?: number | string | Date;
+ *   cutoffMs?: number | null;
+ *   cutoffDay?: string | null;
+ *   targets: Array<{
+ *     table: string;
+ *     strategy?: 'delete' | 'crypto-shred-anonymize';
+ *     whereSql: string;
+ *     params: unknown[];
+ *     skipIfMissing?: boolean;
+ *   }>;
+ * }} spec
+ * @returns {Readonly<RetentionPurgeReceipt>}
+ */
+export function purgeExpiredRecords(connection, spec) {
+  if (!connection || typeof connection.prepare !== 'function') {
+    throw new TypeError('Conexão SQLite válida é obrigatória para purgeExpiredRecords.');
+  }
+  if (!spec || typeof spec !== 'object' || !Array.isArray(spec.targets)) {
+    throw new TypeError('Especificação de alvos obrigatória para purgeExpiredRecords.');
+  }
+
+  const nowMs = normalizeNowMs(spec.nowMs ?? Date.now());
+  const manageTx = !connection.isTransaction;
+
+  if (manageTx) connection.exec('BEGIN IMMEDIATE');
+  try {
+    const tableResults = [];
+    for (const target of spec.targets) {
+      if (typeof target.table !== 'string' || !SAFE_IDENTIFIER.test(target.table)) {
+        throw new TypeError(`Nome de tabela inválido para purga: ${String(target.table)}`);
+      }
+      if (target.skipIfMissing && !tableExists(connection, target.table)) {
+        tableResults.push({
+          table: target.table,
+          strategy: target.strategy ?? 'delete',
+          deleted: 0,
+          anonymized: 0,
+          shredded: 0,
+        });
+        continue;
+      }
+      const result = connection
+        .prepare(`DELETE FROM ${target.table} WHERE ${target.whereSql}`)
+        .run(...(target.params ?? []));
+      const changes = Number(result?.changes ?? 0);
+      tableResults.push({
+        table: target.table,
+        strategy: target.strategy ?? 'delete',
+        deleted: target.strategy === 'crypto-shred-anonymize' ? 0 : changes,
+        anonymized: 0,
+        shredded: target.strategy === 'crypto-shred-anonymize' ? changes : 0,
+      });
+    }
+
+    if (manageTx) connection.exec('COMMIT');
+
+    return buildPurgeReceipt({
+      scope: spec.scope,
+      policyStatus: spec.policyStatus ?? 'enforced',
+      policyVersion: spec.policyVersion ?? RETENTION_POLICY_VERSION,
+      nowMs,
+      cutoffMs: spec.cutoffMs ?? nowMs,
+      cutoffDay: spec.cutoffDay ?? null,
+      tables: tableResults,
+    });
+  } catch (error) {
+    if (manageTx && connection.isTransaction) {
+      try {
+        connection.exec('ROLLBACK');
+      } catch {
+        // ignora erro de rollback se a transação já foi encerrada
+      }
+    }
+    throw error;
+  }
+}
