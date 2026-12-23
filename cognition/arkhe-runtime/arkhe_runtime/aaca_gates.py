@@ -63,9 +63,7 @@ _TAINTED_PROOF_PATTERN: re.Pattern[str] = re.compile(r"\b(?:sorry|admit)\b", re.
 _ALLOWED_PROVENANCES: frozenset[str] = frozenset(
     {"in_memory_simulation", "verified_artifact", "hardware_attested"}
 )
-_ALLOWED_SPLIT_STRATEGIES: frozenset[str] = frozenset(
-    {"temporal", "grouped", "temporal_grouped"}
-)
+_ALLOWED_SPLIT_STRATEGIES: frozenset[str] = frozenset({"temporal", "grouped", "temporal_grouped"})
 
 
 class AacaGateId(str, Enum):
@@ -220,16 +218,21 @@ def _require_finite_float(
     return round(fval, 6)
 
 
-def _normalize_metrics(metrics: Mapping[str, float]) -> dict[str, float]:
+def _normalize_metrics(metrics: Mapping[str, float | str]) -> dict[str, float | int | str]:
     if not isinstance(metrics, Mapping):
         raise AacaGateError(
-            "metrics deve ser um mapeamento de métricas numéricas finitas.",
+            "metrics deve ser um mapeamento de métricas numéricas finitas ou metadados textuais.",
             reason="invalid_metrics",
         )
-    normalized: dict[str, float] = {}
+    normalized: dict[str, float | int | str] = {}
     for key, val in sorted(metrics.items()):
         clean_key = _require_non_empty_str(key, "metric_key")
-        normalized[clean_key] = _require_finite_float(val, f"metrics.{clean_key}")
+        if isinstance(val, str):
+            normalized[clean_key] = val.strip()
+        elif isinstance(val, int) and not isinstance(val, bool):
+            normalized[clean_key] = int(val)
+        else:
+            normalized[clean_key] = _require_finite_float(val, f"metrics.{clean_key}")
     return normalized
 
 
@@ -403,7 +406,7 @@ class SignedGateEvidence:
     outcome: AacaGateVerdict
     dependency_root_digest: str
     artifact_digest: str
-    metrics: Mapping[str, float]
+    metrics: Mapping[str, float | str]
     evaluated_at: int
     evaluator_id: str
     executor_id: str
@@ -586,7 +589,7 @@ def sign_gate_evidence(
     outcome: AacaGateVerdict,
     dependency_root_digest: str,
     artifact_digest: str,
-    metrics: Mapping[str, float],
+    metrics: Mapping[str, float | str],
     evaluated_at: int,
     evaluator_id: str,
     executor_id: str,
@@ -830,6 +833,94 @@ def _verify_containment_receipt(
     return len(deduped) == 0, deduped
 
 
+def validate_ag0_split_evidence(
+    evidence: DataSplitAuditEvidence | Mapping[str, Any] | None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Valida fail-closed o contrato de isolamento de split e escopo de ajuste do Gate A-G0.
+
+    Regras obrigatórias:
+    (a) `group_overlap_count == 0` (inteiro exato, rejeitando booleanos e frações);
+    (b) para `split_strategy` temporal (`"temporal"` ou `"temporal_grouped"`),
+        `train_max_ts <= eval_min_ts` com ambos finitos;
+    (c) `fit_scope == "train_only"`;
+    (d) `dataset_manifest_sha256` em hexadecimal minúsculo de 64 caracteres não-zero.
+    """
+    if isinstance(evidence, DataSplitAuditEvidence):
+        split_strategy: Any = evidence.split_strategy
+        train_max_ts: Any = evidence.train_max_ts
+        eval_min_ts: Any = evidence.eval_min_ts
+        group_overlap_count: Any = evidence.group_overlap_count
+        fit_scope: Any = evidence.fit_scope
+        dataset_manifest_sha256: Any = evidence.dataset_manifest_sha256
+    elif isinstance(evidence, Mapping):
+        required_keys = (
+            "split_strategy",
+            "group_overlap_count",
+            "fit_scope",
+            "dataset_manifest_sha256",
+        )
+        if any(key not in evidence for key in required_keys):
+            return False, (REASON_REJECTED_LEAKAGE,)
+        split_strategy = evidence.get("split_strategy")
+        train_max_ts = evidence.get("train_max_ts")
+        eval_min_ts = evidence.get("eval_min_ts")
+        group_overlap_count = evidence.get("group_overlap_count")
+        fit_scope = evidence.get("fit_scope")
+        dataset_manifest_sha256 = evidence.get("dataset_manifest_sha256")
+    else:
+        return False, (REASON_REJECTED_LEAKAGE,)
+
+    if not isinstance(split_strategy, str):
+        return False, (REASON_REJECTED_LEAKAGE,)
+    clean_strategy = split_strategy.strip()
+    if clean_strategy not in _ALLOWED_SPLIT_STRATEGIES:
+        return False, (REASON_REJECTED_LEAKAGE,)
+
+    # (a) Sobreposição de grupos deve ser estritamente zero.
+    if isinstance(group_overlap_count, bool) or not isinstance(group_overlap_count, (int, float)):
+        return False, (REASON_REJECTED_LEAKAGE,)
+    if isinstance(group_overlap_count, float):
+        if not math.isfinite(group_overlap_count) or not group_overlap_count.is_integer():
+            return False, (REASON_REJECTED_LEAKAGE,)
+        overlap_int = int(group_overlap_count)
+    else:
+        overlap_int = group_overlap_count
+    if overlap_int != 0:
+        return False, (REASON_REJECTED_LEAKAGE,)
+
+    # (b) Para estratégia temporal, exige `train_max_ts <= eval_min_ts` com valores finitos.
+    def _is_valid_finite_ts(val: Any) -> bool:
+        return (
+            not isinstance(val, bool)
+            and isinstance(val, (int, float))
+            and math.isfinite(float(val))
+        )
+
+    if clean_strategy in {"temporal", "temporal_grouped"}:
+        if not _is_valid_finite_ts(train_max_ts) or not _is_valid_finite_ts(eval_min_ts):
+            return False, (REASON_REJECTED_LEAKAGE,)
+        if float(train_max_ts) > float(eval_min_ts):
+            return False, (REASON_REJECTED_LEAKAGE,)
+    else:
+        if train_max_ts is not None and not _is_valid_finite_ts(train_max_ts):
+            return False, (REASON_REJECTED_LEAKAGE,)
+        if eval_min_ts is not None and not _is_valid_finite_ts(eval_min_ts):
+            return False, (REASON_REJECTED_LEAKAGE,)
+
+    # (c) Escopo de ajuste/normalização restrito exclusivamente ao conjunto de treino.
+    if not isinstance(fit_scope, str) or fit_scope.strip() != "train_only":
+        return False, (REASON_REJECTED_LEAKAGE,)
+
+    # (d) Manifesto do dataset com SHA-256 hex-64 minúsculo não-zero.
+    if not _is_valid_hex(dataset_manifest_sha256, 64, disallow_all_zero=True):
+        return False, (REASON_REJECTED_LEAKAGE,)
+
+    return True, ()
+
+
+evaluate_gate_ag0_split_contract = validate_ag0_split_evidence
+
+
 def evaluate_aaca_gate(
     gate_id: AacaGateId,
     bundle: GateEvidenceBundle,
@@ -943,6 +1034,11 @@ def evaluate_aaca_gate(
         key_registry=key_registry,
     ):
         reasons.append(REASON_REJECTED_UNVERIFIED_SIGNATURE)
+
+    if gate_id is AacaGateId.A_G0:
+        split_ok, split_reasons = validate_ag0_split_evidence(evidence.metrics)
+        if not split_ok:
+            reasons.extend(split_reasons)
 
     if reasons:
         return AacaGateEvaluation(
