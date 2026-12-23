@@ -10,7 +10,11 @@ use tokio::sync::Semaphore;
 /// Alias de compatibilidade para erros de armazenamento local de chunks do OmniNode.
 pub type StorageError = ChunkStorageError;
 
+/// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico para o estado do roteador.
+pub type RouterStateBytes = (Vec<u8>, Vec<u8>);
+
 const BUSY_TIMEOUT_MS: u64 = 5_000;
+const ROUTER_STATE_SCHEMA_VERSION: i64 = 1;
 
 /// Limite padrão de leituras assíncronas simultâneas no armazenamento de chunks.
 pub const DEFAULT_MAX_CONCURRENT_READS: usize = 32;
@@ -35,11 +39,17 @@ pub enum ChunkStorageError {
     Persistence(String),
 }
 
-/// Contrato de persistência de chunks endereçados por CIDv1.
+/// Contrato de persistência de chunks endereçados por CIDv1 e estado do roteador de inferência.
 pub trait ChunkStore: Send + Sync {
     fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError>;
     fn get_chunk(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError>;
     fn health_check(&self) -> Result<(), ChunkStorageError>;
+    fn load_router_state(&self) -> Result<Option<RouterStateBytes>, ChunkStorageError>;
+    fn save_router_state(
+        &self,
+        chain_cbor: &[u8],
+        replay_cbor: &[u8],
+    ) -> Result<(), ChunkStorageError>;
 }
 
 /// Implementação SQLite WAL durável de [`ChunkStore`] usando `PRAGMA journal_mode = WAL`,
@@ -105,6 +115,12 @@ impl SqliteChunkStore {
             CREATE TABLE IF NOT EXISTS omninode_chunks (
                 cid TEXT PRIMARY KEY,
                 data BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS omninode_router_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                schema_version INTEGER NOT NULL,
+                chain_cbor BLOB NOT NULL,
+                replay_cbor BLOB NOT NULL
             );
             ",
         )
@@ -175,6 +191,60 @@ impl ChunkStore for SqliteChunkStore {
             .map_err(|_| ChunkStorageError::LockPoisoned)?;
         let _: i64 = conn
             .query_row("SELECT 1", [], |row| row.get(0))
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn load_router_state(&self) -> Result<Option<RouterStateBytes>, ChunkStorageError> {
+        let conn_mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
+        let conn = conn_mutex
+            .lock()
+            .map_err(|_| ChunkStorageError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "SELECT schema_version, chain_cbor, replay_cbor FROM omninode_router_state WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        match row {
+            None => Ok(None),
+            Some((version, chain_cbor, replay_cbor)) => {
+                if version != ROUTER_STATE_SCHEMA_VERSION {
+                    return Err(ChunkStorageError::Persistence(format!(
+                        "versão de schema de omninode_router_state não suportada: {version}"
+                    )));
+                }
+                Ok(Some((chain_cbor, replay_cbor)))
+            }
+        }
+    }
+
+    fn save_router_state(
+        &self,
+        chain_cbor: &[u8],
+        replay_cbor: &[u8],
+    ) -> Result<(), ChunkStorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ChunkStorageError::LockPoisoned)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO omninode_router_state (id, schema_version, chain_cbor, replay_cbor) VALUES (1, ?1, ?2, ?3)",
+            params![ROUTER_STATE_SCHEMA_VERSION, chain_cbor, replay_cbor],
+        )
+        .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        tx.commit()
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
         Ok(())
     }
@@ -257,6 +327,36 @@ impl ChunkStorage {
 
     pub fn get_by_cid_str(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
         self.store.get_chunk(cid)
+    }
+
+    /// Carrega o estado persistido do roteador (`chain_cbor`, `replay_cbor`) a partir do SQLite WAL.
+    pub fn load_router_state(&self) -> Result<Option<RouterStateBytes>, ChunkStorageError> {
+        self.store.load_router_state()
+    }
+
+    /// Persiste atomicamente o estado do roteador (`chain_cbor`, `replay_cbor`) no SQLite WAL.
+    pub fn save_router_state(
+        &self,
+        chain_cbor: &[u8],
+        replay_cbor: &[u8],
+    ) -> Result<(), ChunkStorageError> {
+        self.store.save_router_state(chain_cbor, replay_cbor)
+    }
+
+    /// Persiste atomicamente o estado do roteador via `spawn_blocking` sem bloquear o executor Tokio.
+    pub async fn save_router_state_async(
+        &self,
+        chain_cbor: Vec<u8>,
+        replay_cbor: Vec<u8>,
+    ) -> Result<(), ChunkStorageError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.save_router_state(&chain_cbor, &replay_cbor))
+            .await
+            .map_err(|err| {
+                ChunkStorageError::Persistence(format!(
+                    "falha na tarefa bloqueante de gravação do estado do roteador: {err}"
+                ))
+            })?
     }
 
     /// Lê um chunk por CID de forma assíncrona via `spawn_blocking`,
@@ -353,5 +453,54 @@ mod tests {
             storage.get_by_cid_str(&cid.to_string_repr()),
             Err(ChunkStorageError::LockPoisoned)
         );
+        assert_eq!(
+            storage.load_router_state(),
+            Err(ChunkStorageError::LockPoisoned)
+        );
+        assert_eq!(
+            storage.save_router_state(b"chain", b"replay"),
+            Err(ChunkStorageError::LockPoisoned)
+        );
+    }
+
+    #[test]
+    fn sqlite_chunk_store_persists_router_state_across_reopen() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio válido")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-omninode-router-state-unit-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("criar diretório temporário");
+        let db_path = dir.join("omninode.db");
+
+        {
+            let store = ChunkStorage::open(&db_path).expect("abrir SQLite WAL");
+            assert_eq!(
+                store.load_router_state().expect("estado inicial vazio"),
+                None
+            );
+            store
+                .save_router_state(b"chain-cbor-v1", b"replay-cbor-v1")
+                .expect("salvar estado do roteador");
+            assert_eq!(
+                store.load_router_state().expect("ler estado salvo"),
+                Some((b"chain-cbor-v1".to_vec(), b"replay-cbor-v1".to_vec()))
+            );
+        }
+
+        {
+            let reopened = ChunkStorage::open(&db_path).expect("reabrir SQLite WAL");
+            assert_eq!(
+                reopened
+                    .load_router_state()
+                    .expect("ler estado após reabertura"),
+                Some((b"chain-cbor-v1".to_vec(), b"replay-cbor-v1".to_vec()))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

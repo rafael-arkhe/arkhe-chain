@@ -256,6 +256,18 @@ impl ChunkStore for GatedChunkStore {
         }
         self.inner.health_check()
     }
+
+    fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+        self.inner.load_router_state()
+    }
+
+    fn save_router_state(
+        &self,
+        chain_cbor: &[u8],
+        replay_cbor: &[u8],
+    ) -> Result<(), ChunkStorageError> {
+        self.inner.save_router_state(chain_cbor, replay_cbor)
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -471,6 +483,18 @@ async fn omninode_chunk_reads_and_health_do_not_starve_tokio_workers() {
         fn health_check(&self) -> Result<(), ChunkStorageError> {
             Ok(())
         }
+
+        fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+            Ok(None)
+        }
+
+        fn save_router_state(
+            &self,
+            _chain_cbor: &[u8],
+            _replay_cbor: &[u8],
+        ) -> Result<(), ChunkStorageError> {
+            Ok(())
+        }
     }
 
     let slow_payload = b"arkhe-slow-read-payload".to_vec();
@@ -547,6 +571,18 @@ async fn omninode_chunk_reads_and_health_do_not_starve_tokio_workers() {
 
         fn health_check(&self) -> Result<(), ChunkStorageError> {
             std::thread::sleep(self.health_delay);
+            Ok(())
+        }
+
+        fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+            Ok(None)
+        }
+
+        fn save_router_state(
+            &self,
+            _chain_cbor: &[u8],
+            _replay_cbor: &[u8],
+        ) -> Result<(), ChunkStorageError> {
             Ok(())
         }
     }
