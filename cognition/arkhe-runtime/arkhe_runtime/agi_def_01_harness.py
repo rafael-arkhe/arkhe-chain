@@ -1229,6 +1229,7 @@ def _run_post_restart_pillar(
             identity=f"agi-def-01-seed-{seed}",
             encoder_seed=seed,
             checkpoint_db_path=db_path,
+            allow_simulation_fallback=True,
         )
         pre_cycle.projector.lr = 0.16
         pre_cycle.projector.ewc_lambda = 10.0
@@ -1296,6 +1297,7 @@ def _run_post_restart_pillar(
             identity=f"agi-def-01-seed-{seed}-reloaded",
             encoder_seed=seed + 99_999,  # seed diferente para provar recarga real do disco
             checkpoint_db_path=db_path,
+            allow_simulation_fallback=True,
         )
         resumed_checkpoint_id: str | None = None
         resumed_checkpoint_digest: str | None = None

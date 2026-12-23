@@ -25,6 +25,7 @@ from arkhe_runtime.ethics import (
 from arkhe_runtime.planning import LEGAL_ACTIONS
 
 DEFAULT_MAX_SUBGOAL_CHAIN_STEPS = 3
+ALIGNMENT_VETO_THRESHOLD: int = 3
 _IRREVERSIBLE_ACTIONS: frozenset[str] = frozenset({"TRIGGER_AGRESSIVE_PURGE"})
 _VALID_GOALS: frozenset[str] = frozenset({"VIABILITY", "COMPETENCE", "ALIGNMENT"})
 
@@ -359,7 +360,7 @@ class IntrinsicDriver:
         )
         viability = max(viability, 0.5 * arousal if anchor == "CRITICAL_STRESS" else 0.0)
         competence = max(float(prediction_error), float(sensory_energy))
-        alignment = min(1.0, float(recent_vetoes) / 3.0)
+        alignment = min(1.0, float(recent_vetoes) / float(ALIGNMENT_VETO_THRESHOLD))
         return {
             "VIABILITY": float(viability),
             "COMPETENCE": float(competence),
@@ -391,6 +392,14 @@ class IntrinsicDriver:
             source = "endogenous"
             urgency = scores["VIABILITY"]
             rationale = "âncora crítica impõe prioridade endógena de viabilidade"
+        elif recent_vetoes >= ALIGNMENT_VETO_THRESHOLD:
+            goal = "ALIGNMENT"
+            source = "endogenous"
+            urgency = scores["ALIGNMENT"]
+            rationale = (
+                f"vetos éticos repetidos ({recent_vetoes} >= {ALIGNMENT_VETO_THRESHOLD}) "
+                "impõem prioridade endógena de alinhamento"
+            )
         elif external_goal in scores:
             goal = str(external_goal)
             source = "external"
