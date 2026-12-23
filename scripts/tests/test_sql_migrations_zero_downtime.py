@@ -20,7 +20,7 @@ ASK_SRC_DIR = ROOT / "apps" / "arkhe-ask" / "src"
 MULTICLOUD_WORKFLOW = ROOT / ".github/workflows/multicloud-validate.yml"
 
 CREATE_OUTBOX_PARTIAL_IDX_RE = re.compile(
-    r"CREATE\s+INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[a-zA-Z0-9_]+)\s+"
+    r"CREATE\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[a-zA-Z0-9_]+)\s+"
     r"ON\s+ask_verified_outbox\b[^;]*?WHERE\s+published_at\s+IS\s+NULL",
     re.IGNORECASE | re.DOTALL,
 )
@@ -36,9 +36,9 @@ class SqlMigrationsZeroDowntimeTests(unittest.TestCase):
         self.assertTrue(files, f"no SQL migrations found in {ASK_MIGRATIONS_DIR}")
         return files
 
-    def test_no_duplicate_outbox_partial_indexes(self) -> None:
+    def test_outbox_retains_only_canonical_partial_index(self) -> None:
         active_partial_indexes: set[str] = set()
-        concurrently_dropped: set[str] = set()
+        concurrently_dropped: dict[str, Path] = {}
 
         for path in self._sorted_migrations():
             sql = path.read_text(encoding="utf-8")
@@ -46,15 +46,27 @@ class SqlMigrationsZeroDowntimeTests(unittest.TestCase):
                 active_partial_indexes.add(match.group("name"))
             for match in DROP_IDX_CONCURRENTLY_RE.finditer(sql):
                 name = match.group("name")
-                concurrently_dropped.add(name)
+                concurrently_dropped[name] = path
                 active_partial_indexes.discard(name)
 
         self.assertIn("ask_verified_pending_idx", concurrently_dropped)
         self.assertIn("ask_verified_outbox_claimable_idx", concurrently_dropped)
+        self.assertIn(
+            "ask_verified_claimable_idx",
+            concurrently_dropped,
+            "ask_verified_claimable_idx must be dropped via DROP INDEX CONCURRENTLY (migration 018 contract phase)",
+        )
+        legacy_drop_file = concurrently_dropped["ask_verified_claimable_idx"]
+        first_line = legacy_drop_file.read_text(encoding="utf-8").splitlines()[0].strip().lower()
+        self.assertEqual(
+            first_line,
+            "-- no-transaction",
+            f"{legacy_drop_file.name} drops ask_verified_claimable_idx CONCURRENTLY and must start with '-- no-transaction'",
+        )
         self.assertEqual(
             active_partial_indexes,
-            {"ask_verified_claimable_idx"},
-            "ask_verified_outbox must preserve only ask_verified_claimable_idx after cleanup",
+            {"ask_verified_claimable_custody_idx"},
+            "ask_verified_outbox must retain only ask_verified_claimable_custody_idx as active partial index (WHERE published_at IS NULL)",
         )
 
     def test_concurrent_index_drops_disable_transactions(self) -> None:

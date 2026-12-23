@@ -362,6 +362,9 @@ def main() -> int:
     for token in [
         "instances: 3",
         "enableSuperuserAccess: false",
+        "enablePodAntiAffinity: true",
+        "topologyKey: topology.kubernetes.io/zone",
+        "podAntiAffinityType: required",
         'wal_level: "replica"',
         'archive_timeout: "60s"',
         "barmanObjectStore",
@@ -373,10 +376,48 @@ def main() -> int:
         "poolMode: transaction",
         'max_client_conn: "1000"',
         'default_pool_size: "25"',
+        'reserve_pool_size: "5"',
         'ignore_startup_parameters: "extra_float_digits,options"',
+        "topologySpreadConstraints:",
+        "whenUnsatisfiable: DoNotSchedule",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
     ]:
         if token not in pg_ha:
             errors.append(f"postgres-ha.yaml missing required setting: {token}")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        pg_docs = [doc for doc in yaml.safe_load_all(pg_ha) if isinstance(doc, dict)]
+        by_kind = {doc.get("kind"): doc for doc in pg_docs}
+        cluster_affinity = by_kind.get("Cluster", {}).get("spec", {}).get("affinity", {})
+        if cluster_affinity.get("podAntiAffinityType") != "required":
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.affinity.podAntiAffinityType must be 'required'"
+            )
+        pooler_spec = by_kind.get("Pooler", {}).get("spec", {})
+        pooler_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
+        if not str(pooler_params.get("reserve_pool_size", "")).strip():
+            errors.append(
+                "postgres-ha.yaml Pooler.spec.pgbouncer.parameters.reserve_pool_size must be set"
+            )
+        spread = pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
+        has_zone_spread = isinstance(spread, list) and any(
+            isinstance(item, dict)
+            and item.get("topologyKey") == "topology.kubernetes.io/zone"
+            and item.get("whenUnsatisfiable") == "DoNotSchedule"
+            and item.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
+            == "arkhe-postgres-pooler-rw"
+            for item in spread
+        )
+        if not has_zone_spread:
+            errors.append(
+                "postgres-ha.yaml Pooler.spec.template.spec.topologySpreadConstraints must enforce "
+                "topology.kubernetes.io/zone with whenUnsatisfiable: DoNotSchedule for arkhe-postgres-pooler-rw"
+            )
 
     mon = (CLOUD_DIR / "monitoring.yaml").read_text(encoding="utf-8")
     for token in [
