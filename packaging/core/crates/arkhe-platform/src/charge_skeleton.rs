@@ -9,7 +9,10 @@ use crate::{is_hex64, valid_id};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 /// Schema do ato candidato de cobrança.
 pub const CHARGE_CANDIDATE_ACT_SCHEMA: &str = "arkhe-charge-candidate-act/v1";
@@ -123,6 +126,7 @@ pub struct ChargeCandidateAct {
 
 impl ChargeCandidateAct {
     /// Construtor canônico do Walking Skeleton "Cobrar R$ 1,00" (`100` centavos em `BRL`).
+    #[allow(clippy::too_many_arguments)]
     pub fn cobrar_1_real(
         act_id: impl Into<String>,
         tenant_id: impl Into<String>,
@@ -710,4 +714,660 @@ pub(crate) fn is_hex32(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_pix_e2e_id(s: &str) -> bool {
+    s.len() == 32 && s.starts_with('E') && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Guarda atômica de uso único (`SINGLE_USE`) para o canal `H5 <-> FS`.
+///
+/// Garante que cada `nonce_hex` execute no máximo uma liquidação bem-sucedida:
+/// - Reserva `InFlight` antes de invocar o sink PSP (bloqueando concorrência);
+/// - Em falha do sink PSP, libera `InFlight` deixando o token não consumido;
+/// - Em sucesso, promove atomicamente para `Consumed` bloqueando qualquer replay.
+#[derive(Debug, Default)]
+pub struct SingleUseReplayGuard {
+    states: Mutex<HashMap<String, FinalitySinkState>>,
+}
+
+impl SingleUseReplayGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserva atomicamente o nonce em estado `InFlight` antes do efeito no PSP.
+    pub fn reserve_in_flight(&self, nonce_hex: &str) -> Result<(), ChargeError> {
+        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(nonce_hex) {
+            Some(FinalitySinkState::Consumed) => Err(ChargeError::SingleUseReplay {
+                nonce_hex: nonce_hex.to_string(),
+            }),
+            Some(FinalitySinkState::InFlight) => Err(ChargeError::SingleUseInFlight {
+                nonce_hex: nonce_hex.to_string(),
+            }),
+            None => {
+                guard.insert(nonce_hex.to_string(), FinalitySinkState::InFlight);
+                Ok(())
+            }
+        }
+    }
+
+    /// Libera uma reserva `InFlight` quando o sink PSP falha antes da liquidação.
+    pub fn release_in_flight(&self, nonce_hex: &str) {
+        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(guard.get(nonce_hex), Some(FinalitySinkState::InFlight)) {
+            guard.remove(nonce_hex);
+        }
+    }
+
+    /// Promove atomicamente `InFlight -> Consumed` após liquidação válida.
+    pub fn mark_consumed(&self, nonce_hex: &str) -> Result<(), ChargeError> {
+        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(nonce_hex) {
+            Some(FinalitySinkState::InFlight) => {
+                guard.insert(nonce_hex.to_string(), FinalitySinkState::Consumed);
+                Ok(())
+            }
+            Some(FinalitySinkState::Consumed) => Err(ChargeError::SingleUseReplay {
+                nonce_hex: nonce_hex.to_string(),
+            }),
+            None => Err(ChargeError::ReceiptIntegrityFailure(format!(
+                "nonce '{nonce_hex}' ausente em H5 <-> FS no fechamento"
+            ))),
+        }
+    }
+
+    /// Consulta o estado atual de um nonce no canal `H5 <-> FS`.
+    pub fn state_of(&self, nonce_hex: &str) -> Option<FinalitySinkState> {
+        let guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(nonce_hex).copied()
+    }
+}
+
+/// Contexto de política dual-epoch e limites do Ring 6 para o Walking Skeleton.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ring6PolicyContext {
+    pub expected_policy_epoch: u64,
+    pub expected_safety_plane_epoch: u64,
+    pub max_charge_minor: i64,
+    pub kill_switch_engaged: bool,
+}
+
+impl Ring6PolicyContext {
+    /// Política canônica do Walking Skeleton "Cobrar R$ 1,00" (teto exato de 100 centavos).
+    pub const fn cobrar_1_real_default(
+        expected_policy_epoch: u64,
+        expected_safety_plane_epoch: u64,
+    ) -> Self {
+        Self {
+            expected_policy_epoch,
+            expected_safety_plane_epoch,
+            max_charge_minor: WALKING_SKELETON_AMOUNT_MINOR,
+            kill_switch_engaged: false,
+        }
+    }
+}
+
+/// Núcleo determinístico da cadeia `Candidate Act -> SINGLE_USE -> V1/H5 -> Ring 6 -> G0`.
+pub struct DeterministicChargeEngine {
+    verifying_key: VerifyingKey,
+    policy: Ring6PolicyContext,
+    replay_guard: SingleUseReplayGuard,
+    v1_journal: Mutex<Vec<ChargeReceiptV1H5>>,
+}
+
+impl DeterministicChargeEngine {
+    pub fn new(verifying_key: VerifyingKey, policy: Ring6PolicyContext) -> Self {
+        Self {
+            verifying_key,
+            policy,
+            replay_guard: SingleUseReplayGuard::new(),
+            v1_journal: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Retorna uma cópia imutável do diário `V1` de recibos selados.
+    pub fn v1_journal(&self) -> Vec<ChargeReceiptV1H5> {
+        self.v1_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Consulta o estado `H5 <-> FS` de um nonce `SINGLE_USE`.
+    pub fn single_use_state(&self, nonce_hex: &str) -> Option<FinalitySinkState> {
+        self.replay_guard.state_of(nonce_hex)
+    }
+
+    /// Executa deterministicamente a cadeia completa:
+    /// `Candidate Act -> SINGLE_USE -> Ring 6 pre-flight -> ChargeSink -> V1/H5 -> G0`.
+    pub fn execute(
+        &self,
+        act: &ChargeCandidateAct,
+        token: &SingleUseChargeToken,
+        sink: &dyn ChargeSink,
+        now_unix: i64,
+    ) -> Result<ChargeReceiptV1H5, ChargeError> {
+        // 1. Candidate Act (validação estrutural fail-closed)
+        act.validate()?;
+        let candidate_act_digest = act.canonical_digest_sha256();
+
+        // 2. SINGLE_USE (autenticação Ed25519 estrita, janela temporal e vínculo com Candidate Act)
+        token.verify(act, &self.verifying_key, now_unix)?;
+
+        // 3. Ring 6 pre-flight (kill-switch, dual-epoch, teto de valor e trilho do sink)
+        if self.policy.kill_switch_engaged {
+            return Err(ChargeError::Ring6KillSwitchActive);
+        }
+        if act.policy_epoch != self.policy.expected_policy_epoch
+            || act.safety_plane_epoch != self.policy.expected_safety_plane_epoch
+        {
+            return Err(ChargeError::Ring6EpochMismatch {
+                expected_policy_epoch: self.policy.expected_policy_epoch,
+                actual_policy_epoch: act.policy_epoch,
+                expected_safety_plane_epoch: self.policy.expected_safety_plane_epoch,
+                actual_safety_plane_epoch: act.safety_plane_epoch,
+            });
+        }
+        if act.amount_minor > self.policy.max_charge_minor {
+            return Err(ChargeError::Ring6AmountCapExceeded {
+                amount_minor: act.amount_minor,
+                max_charge_minor: self.policy.max_charge_minor,
+            });
+        }
+        let sink_rail = sink.rail();
+        if sink_rail != act.psp_rail {
+            return Err(ChargeError::RailMismatch {
+                expected: act.psp_rail,
+                actual: sink_rail,
+            });
+        }
+
+        // 4. Reserva atômica SINGLE_USE em H5 <-> FS (`InFlight`) antes de acionar o sink PSP.
+        self.replay_guard.reserve_in_flight(&token.nonce_hex)?;
+
+        // 5. Invocação do sink PSP (em caso de erro, libera `InFlight` para não consumir o token).
+        let settlement = match sink.execute_charge(act, token, now_unix) {
+            Ok(proof) => proof,
+            Err(err) => {
+                self.replay_guard.release_in_flight(&token.nonce_hex);
+                return Err(err);
+            }
+        };
+
+        // 6. Validação fail-closed da prova de liquidação retornada pelo PSP.
+        if let Err(err) = validate_settlement_against_act(act, &settlement) {
+            self.replay_guard.release_in_flight(&token.nonce_hex);
+            return Err(err);
+        }
+
+        // 7. Consumo irreversível em `H5 <-> FS` (`InFlight -> Consumed`).
+        self.replay_guard.mark_consumed(&token.nonce_hex)?;
+
+        // 8. Selagem do recibo `V1/H5`, atestação `Ring 6` e decisão `G0`.
+        let v1_log_digest = ChargeReceiptV1H5::compute_v1_log_digest(
+            &candidate_act_digest,
+            &token.nonce_hex,
+            &settlement,
+            now_unix,
+        );
+        let h5_anchor_digest = ChargeReceiptV1H5::compute_h5_anchor_digest(
+            &v1_log_digest,
+            &token.nonce_hex,
+            act.policy_epoch,
+            act.safety_plane_epoch,
+        );
+        let ring6 = Ring6Attestation {
+            escalation_path: RING6_CANONICAL_ESCALATION_PATH.to_string(),
+            reconciliation_route: V1_H5_RECONCILIATION_ROUTE.to_string(),
+            verdict: Ring6Verdict::Admitted,
+            policy_epoch: act.policy_epoch,
+            safety_plane_epoch: act.safety_plane_epoch,
+        };
+        let mut receipt = ChargeReceiptV1H5 {
+            schema: CHARGE_RECEIPT_V1_H5_SCHEMA.to_string(),
+            receipt_id: String::new(),
+            candidate_act_digest,
+            single_use_nonce_hex: token.nonce_hex.clone(),
+            tenant_id: act.tenant_id.clone(),
+            psp_rail: act.psp_rail,
+            amount_minor: act.amount_minor,
+            currency: act.currency.clone(),
+            settlement,
+            fs_state: FinalitySinkState::Consumed,
+            v1_log_digest,
+            h5_anchor_digest,
+            ring6,
+            g0_decision: G0GateDecision::Deny {
+                code: "PENDING_SEAL".to_string(),
+                reason: "recibo ainda não selado".to_string(),
+            },
+            issued_at_unix: now_unix,
+            receipt_digest_sha256: String::new(),
+        };
+        let digest = receipt.compute_receipt_digest();
+        receipt.receipt_id = digest.clone();
+        receipt.receipt_digest_sha256 = digest.clone();
+        receipt.g0_decision = G0GateDecision::Allow {
+            receipt_digest_sha256: digest,
+        };
+        receipt.verify_integrity()?;
+
+        self.v1_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(receipt.clone());
+
+        Ok(receipt)
+    }
+}
+
+fn validate_settlement_against_act(
+    act: &ChargeCandidateAct,
+    settlement: &PspSettlementProof,
+) -> Result<(), ChargeError> {
+    if settlement.psp_rail != act.psp_rail {
+        return Err(ChargeError::SettlementMismatch(format!(
+            "trilho '{}' diverge de '{}'",
+            settlement.psp_rail.as_str(),
+            act.psp_rail.as_str()
+        )));
+    }
+    if settlement.amount_minor != act.amount_minor {
+        return Err(ChargeError::SettlementMismatch(format!(
+            "valor liquidado {} diverge do Candidate Act {}",
+            settlement.amount_minor, act.amount_minor
+        )));
+    }
+    if settlement.currency != act.currency {
+        return Err(ChargeError::SettlementMismatch(format!(
+            "moeda liquidada '{}' diverge do Candidate Act '{}'",
+            settlement.currency, act.currency
+        )));
+    }
+    if settlement.provider_tx_id.trim().is_empty() {
+        return Err(ChargeError::SettlementMismatch(
+            "provider_tx_id ausente na prova de liquidação".to_string(),
+        ));
+    }
+    if act.psp_rail == PspRail::PixAutomaticoMed2 {
+        let Some(e2e) = settlement.pix_end_to_end_id.as_deref() else {
+            return Err(ChargeError::SettlementMismatch(
+                "pix_end_to_end_id obrigatório para Pix Automático / MED 2.0".to_string(),
+            ));
+        };
+        if !is_valid_pix_e2e_id(e2e) {
+            return Err(ChargeError::SettlementMismatch(format!(
+                "pix_end_to_end_id '{e2e}' fora do formato BCB de 32 caracteres"
+            )));
+        }
+        if settlement
+            .med2_dispute_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(ChargeError::SettlementMismatch(
+                "med2_dispute_id obrigatório quando MED 2.0 está ativo".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Adaptador simulado determinístico do PSP **Stripe** para o Walking Skeleton "Cobrar R$ 1,00".
+#[derive(Debug, Default)]
+pub struct SimulatedStripeSink {
+    fail_next_attempts: AtomicU32,
+    executed_tx_ids: Mutex<Vec<String>>,
+}
+
+impl SimulatedStripeSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configura falhas transitórias determinísticas nas próximas `count` tentativas.
+    pub fn with_transient_failures(count: u32) -> Self {
+        Self {
+            fail_next_attempts: AtomicU32::new(count),
+            executed_tx_ids: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Lista os `provider_tx_id` efetivamente liquidados neste sink simulado.
+    pub fn executed_tx_ids(&self) -> Vec<String> {
+        self.executed_tx_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl ChargeSink for SimulatedStripeSink {
+    fn rail(&self) -> PspRail {
+        PspRail::Stripe
+    }
+
+    fn execute_charge(
+        &self,
+        act: &ChargeCandidateAct,
+        token: &SingleUseChargeToken,
+        now_unix: i64,
+    ) -> Result<PspSettlementProof, ChargeError> {
+        let decremented =
+            self.fail_next_attempts
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
+        if decremented.is_ok() {
+            return Err(ChargeError::PspSinkFailure {
+                rail: PspRail::Stripe,
+                retryable: true,
+                message: "falha transitória simulada do PSP Stripe (429/503)".to_string(),
+            });
+        }
+
+        let seed = sha256_domain_hex(
+            b"ARKHE:PSP:STRIPE:SIM:v1\0",
+            format!(
+                "{}:{}:{}:{}",
+                act.canonical_digest_sha256(),
+                token.nonce_hex,
+                act.amount_minor,
+                act.currency
+            )
+            .as_bytes(),
+        );
+        let provider_tx_id = format!("pi_sim_{}", &seed[..24]);
+        self.executed_tx_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(provider_tx_id.clone());
+
+        Ok(PspSettlementProof {
+            psp_rail: PspRail::Stripe,
+            provider_tx_id,
+            pix_end_to_end_id: None,
+            med2_dispute_id: None,
+            amount_minor: act.amount_minor,
+            currency: act.currency.clone(),
+            settled_at_unix: now_unix,
+            simulated: true,
+        })
+    }
+}
+
+/// Adaptador simulado determinístico do PSP **Pix Automático / MED 2.0** (BCB).
+#[derive(Debug, Default)]
+pub struct SimulatedPixAutomaticoMed2Sink {
+    fail_next_attempts: AtomicU32,
+    executed_e2e_ids: Mutex<Vec<String>>,
+}
+
+impl SimulatedPixAutomaticoMed2Sink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configura falhas transitórias determinísticas nas próximas `count` tentativas.
+    pub fn with_transient_failures(count: u32) -> Self {
+        Self {
+            fail_next_attempts: AtomicU32::new(count),
+            executed_e2e_ids: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Lista os `end_to_end_id` BCB efetivamente liquidados neste sink simulado.
+    pub fn executed_e2e_ids(&self) -> Vec<String> {
+        self.executed_e2e_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl ChargeSink for SimulatedPixAutomaticoMed2Sink {
+    fn rail(&self) -> PspRail {
+        PspRail::PixAutomaticoMed2
+    }
+
+    fn execute_charge(
+        &self,
+        act: &ChargeCandidateAct,
+        token: &SingleUseChargeToken,
+        now_unix: i64,
+    ) -> Result<PspSettlementProof, ChargeError> {
+        let policy = act.med2_policy.as_ref().ok_or_else(|| {
+            ChargeError::Med2PolicyViolation(
+                "mandato MED 2.0 ausente na execução do sink Pix Automático".to_string(),
+            )
+        })?;
+        policy.validate()?;
+
+        let decremented =
+            self.fail_next_attempts
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
+        if decremented.is_ok() {
+            return Err(ChargeError::PspSinkFailure {
+                rail: PspRail::PixAutomaticoMed2,
+                retryable: true,
+                message: "indisponibilidade transitória simulada do SPI/Pix Automático".to_string(),
+            });
+        }
+
+        let seed = sha256_domain_hex(
+            b"ARKHE:PSP:PIX_MED2:SIM:v1\0",
+            format!(
+                "{}:{}:{}:{}",
+                act.canonical_digest_sha256(),
+                token.nonce_hex,
+                policy.mandate_id,
+                now_unix
+            )
+            .as_bytes(),
+        );
+        // Formato BCB: 32 caracteres alfanuméricos começando com 'E' + ISPB sintético de 8 dígitos + 23 hex.
+        let e2e_id = format!("E00000000{}", seed[..23].to_ascii_uppercase());
+        let med2_dispute_id = format!("med2_sim_{}", &seed[23..39]);
+        let provider_tx_id = format!("pix_auto_sim_{}", &seed[..20]);
+
+        self.executed_e2e_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(e2e_id.clone());
+
+        Ok(PspSettlementProof {
+            psp_rail: PspRail::PixAutomaticoMed2,
+            provider_tx_id,
+            pix_end_to_end_id: Some(e2e_id),
+            med2_dispute_id: Some(med2_dispute_id),
+            amount_minor: act.amount_minor,
+            currency: act.currency.clone(),
+            settled_at_unix: now_unix,
+            simulated: true,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[42u8; 32])
+    }
+
+    fn purpose_digest() -> String {
+        "a".repeat(64)
+    }
+
+    fn pix_med2_policy() -> Med2DisputePolicy {
+        Med2DisputePolicy {
+            mandate_id: "mandato-pix-auto-001".to_string(),
+            med2_enabled: true,
+            dispute_window_hours: 1920,
+            max_auto_debit_minor: WALKING_SKELETON_AMOUNT_MINOR,
+        }
+    }
+
+    #[test]
+    fn deterministic_cobrar_1_real_produces_identical_v1_h5_receipts_for_same_inputs() {
+        let sk = test_signing_key();
+        let vk = sk.verifying_key();
+        let now = 1_766_450_000;
+
+        let act = ChargeCandidateAct::cobrar_1_real(
+            "act-cobrar-1-real-01",
+            "tenant-br-01",
+            PspRail::PixAutomaticoMed2,
+            purpose_digest(),
+            7,
+            3,
+            now - 5,
+            Some(pix_med2_policy()),
+        );
+        let token = SingleUseChargeToken::issue(
+            "0123456789abcdef0123456789abcdef",
+            &act,
+            now - 10,
+            now + 300,
+            "key-ring6-v1",
+            &sk,
+        );
+
+        let engine_a =
+            DeterministicChargeEngine::new(vk, Ring6PolicyContext::cobrar_1_real_default(7, 3));
+        let engine_b =
+            DeterministicChargeEngine::new(vk, Ring6PolicyContext::cobrar_1_real_default(7, 3));
+
+        let receipt_a = engine_a
+            .execute(&act, &token, &SimulatedPixAutomaticoMed2Sink::new(), now)
+            .expect("primeira execução determinística deve passar");
+        let receipt_b = engine_b
+            .execute(&act, &token, &SimulatedPixAutomaticoMed2Sink::new(), now)
+            .expect("segunda execução com mesmas entradas deve ser idêntica");
+
+        assert_eq!(receipt_a, receipt_b);
+        assert_eq!(receipt_a.amount_minor, 100);
+        assert_eq!(receipt_a.currency, "BRL");
+        assert_eq!(receipt_a.fs_state, FinalitySinkState::Consumed);
+        assert_eq!(receipt_a.ring6.verdict, Ring6Verdict::Admitted);
+        assert!(matches!(
+            receipt_a.g0_decision,
+            G0GateDecision::Allow { .. }
+        ));
+        receipt_a.verify_integrity().expect("integridade V1/H5");
+    }
+
+    #[test]
+    fn single_use_replay_is_rejected_and_failed_psp_leaves_token_unused() {
+        let sk = test_signing_key();
+        let vk = sk.verifying_key();
+        let now = 1_766_450_100;
+
+        let act = ChargeCandidateAct::cobrar_1_real(
+            "act-stripe-retry-01",
+            "tenant-br-02",
+            PspRail::Stripe,
+            purpose_digest(),
+            2,
+            2,
+            now - 5,
+            None,
+        );
+        let nonce = "fedcba9876543210fedcba9876543210";
+        let token =
+            SingleUseChargeToken::issue(nonce, &act, now - 10, now + 60, "key-ring6-v1", &sk);
+
+        let engine =
+            DeterministicChargeEngine::new(vk, Ring6PolicyContext::cobrar_1_real_default(2, 2));
+        let sink = SimulatedStripeSink::with_transient_failures(1);
+
+        // 1. Primeira tentativa falha no sink PSP -> token permanece não consumido.
+        let err = engine
+            .execute(&act, &token, &sink, now)
+            .expect_err("falha transitória do sink deve abortar fail-closed");
+        assert!(matches!(
+            err,
+            ChargeError::PspSinkFailure {
+                rail: PspRail::Stripe,
+                retryable: true,
+                ..
+            }
+        ));
+        assert_eq!(engine.single_use_state(nonce), None);
+        assert!(sink.executed_tx_ids().is_empty());
+
+        // 2. Retentativa com o mesmo token SINGLE_USE agora liquida exatamente uma vez.
+        let receipt = engine
+            .execute(&act, &token, &sink, now + 1)
+            .expect("retentativa após falha do sink deve liquidar uma única vez");
+        assert_eq!(
+            engine.single_use_state(nonce),
+            Some(FinalitySinkState::Consumed)
+        );
+        assert_eq!(sink.executed_tx_ids().len(), 1);
+        receipt.verify_integrity().expect("integridade do recibo");
+
+        // 3. Replay do mesmo token SINGLE_USE é bloqueado em H5 <-> FS sem acionar o sink.
+        let replay = engine
+            .execute(&act, &token, &sink, now + 2)
+            .expect_err("replay de token consumido deve falhar fechado");
+        assert_eq!(
+            replay,
+            ChargeError::SingleUseReplay {
+                nonce_hex: nonce.to_string(),
+            }
+        );
+        assert_eq!(sink.executed_tx_ids().len(), 1);
+    }
+
+    #[test]
+    fn ring6_kill_switch_and_epoch_mismatch_fail_closed_before_sink() {
+        let sk = test_signing_key();
+        let vk = sk.verifying_key();
+        let now = 1_766_450_200;
+
+        let act = ChargeCandidateAct::cobrar_1_real(
+            "act-ring6-gate-01",
+            "tenant-br-03",
+            PspRail::Stripe,
+            purpose_digest(),
+            5,
+            4,
+            now - 1,
+            None,
+        );
+        let token = SingleUseChargeToken::issue(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &act,
+            now - 5,
+            now + 60,
+            "key-ring6-v1",
+            &sk,
+        );
+        let sink = SimulatedStripeSink::new();
+
+        // Kill-switch ativo bloqueia antes de tocar no sink.
+        let mut kill_policy = Ring6PolicyContext::cobrar_1_real_default(5, 4);
+        kill_policy.kill_switch_engaged = true;
+        let kill_engine = DeterministicChargeEngine::new(vk, kill_policy);
+        assert_eq!(
+            kill_engine.execute(&act, &token, &sink, now),
+            Err(ChargeError::Ring6KillSwitchActive)
+        );
+        assert!(sink.executed_tx_ids().is_empty());
+
+        // Divergência de dual-epoch bloqueia antes de tocar no sink.
+        let epoch_engine =
+            DeterministicChargeEngine::new(vk, Ring6PolicyContext::cobrar_1_real_default(6, 4));
+        assert!(matches!(
+            epoch_engine.execute(&act, &token, &sink, now),
+            Err(ChargeError::Ring6EpochMismatch {
+                expected_policy_epoch: 6,
+                actual_policy_epoch: 5,
+                ..
+            })
+        ));
+        assert!(sink.executed_tx_ids().is_empty());
+    }
 }
