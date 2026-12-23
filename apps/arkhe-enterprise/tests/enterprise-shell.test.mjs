@@ -1026,31 +1026,44 @@ test('RepresentationDeclaration conecta validação PEM pré-challenge via readV
 });
 
 test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
-  const source = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+  const onboardingSrc = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
 
-  // Etapa 1: botão "Usar sugestão" e radios de setor devem respeitar disabled={busy}
+  const step1Start = onboardingSrc.indexOf('{step === 1 ?');
+  const step2Start = onboardingSrc.indexOf('{step === 2 || step === 5 ?');
+  const step3Start = onboardingSrc.indexOf('{step === 3 ?');
+  const step4Start = onboardingSrc.indexOf('{step === 4 ?');
+  assert.ok(
+    step1Start !== -1 && step2Start > step1Start && step3Start > step2Start && step4Start > step3Start,
+    'Etapas 1, 4 e 5 devem existir em components/enterprise-onboarding.tsx',
+  );
+
+  const step1Src = onboardingSrc.slice(step1Start, step2Start);
+  const step5Src = onboardingSrc.slice(step2Start, step3Start);
+  const step4Src = onboardingSrc.slice(step4Start);
+
+  // Etapa 1: botão de sugestão e radios de setor devem respeitar disabled={busy}
   assert.match(
-    source,
-    /<button[^<]*disabled=\{busy\}[^<]*onClick=\{\(\) => setSectorId\(suggestion\.id\)\}[^<]*>Usar sugestão:/,
-    'Etapa 1 do EnterpriseOnboarding deve aplicar disabled={busy} no botão "Usar sugestão"',
+    step1Src,
+    /<button[^<]*disabled=\{busy\}[^<]*>Usar sugestão:\s*\{suggestion\.name\}<\/button>/,
+    'Etapa 1 deve aplicar disabled={busy} no botão "Usar sugestão"',
   );
   assert.match(
-    source,
+    step1Src,
     /<input[^<]*type="radio"[^<]*name="sector"[^<]*disabled=\{busy\}[^<]*\/>/,
-    'Etapa 1 do EnterpriseOnboarding deve aplicar disabled={busy} nos inputs radio de setor',
+    'Etapa 1 deve aplicar disabled={busy} nos inputs radio de setor',
   );
 
   // Etapa 4: checkboxes de integrações devem respeitar disabled={busy}
   assert.match(
-    source,
+    step4Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{integrations\.includes\(item\.id\)\}[^<]*disabled=\{busy\}[^<]*\/>/,
-    'Etapa 4 do EnterpriseOnboarding deve aplicar disabled={busy} nos checkboxes de integrações',
+    'Etapa 4 deve aplicar disabled={busy} nos checkboxes de integrações',
   );
 
   // Etapa 5: checkbox de confirmação final deve respeitar disabled={busy}
   assert.match(
-    source,
+    step5Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
-    'Etapa 5 do EnterpriseOnboarding deve aplicar disabled={busy} no checkbox de confirmação final',
+    'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
   );
 });
