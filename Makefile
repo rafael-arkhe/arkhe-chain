@@ -79,6 +79,7 @@ verify-static:
 	python3 scripts/static_audit.py
 	python3 scripts/check_boundaries.py
 	python3 scripts/check_configs.py
+	python3 scripts/check_nist_ai_rmf_matrix.py
 
 check-contracts:
 	python3 contracts/agievm/scripts/export_abis.py --check-breaking $(BASE_REF)
