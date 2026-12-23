@@ -493,3 +493,114 @@ test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.
     );
   }
 });
+
+test('Expandable aria-expanded triggers bind aria-controls to controlled panel/dialog id (WCAG 2.2 SC 4.1.2 / 1.3.1)', () => {
+  // 1. apps/arkhe-intra/app/auditoria/page.tsx — manual Ed25519 sign box
+  const auditoriaSrc = stripComments(readFileSync(join(root, 'app/auditoria/page.tsx'), 'utf8'));
+  const auditoriaSignButtons = extractOpeningTags(auditoriaSrc, 'button').filter((tag) =>
+    tag.includes('aria-expanded={manualSignJobId === job.id}'),
+  );
+  assert.equal(
+    auditoriaSignButtons.length,
+    1,
+    'auditoria/page.tsx must render manual sign button with aria-expanded={manualSignJobId === job.id}',
+  );
+  assert.match(
+    auditoriaSignButtons[0],
+    /aria-controls=\{\s*manualSignJobId === job\.id \? `auditoria-sign-box-\$\{job\.id\}` : undefined\s*\}/,
+    'auditoria/page.tsx manual sign button must bind aria-controls to auditoria-sign-box-${job.id} when expanded',
+  );
+  const auditoriaSignBoxes = extractOpeningTags(auditoriaSrc, 'div').filter(
+    (tag) =>
+      tag.includes('className="auditoria-sign-box"') &&
+      tag.includes('id={`auditoria-sign-box-${job.id}`}'),
+  );
+  assert.equal(
+    auditoriaSignBoxes.length,
+    1,
+    'auditoria/page.tsx manual sign .auditoria-sign-box must declare id={`auditoria-sign-box-${job.id}`}',
+  );
+
+  // 2. apps/arkhe-intra/app/equipe/page.tsx — member slide-over dialog trigger
+  const equipeSrc = stripComments(readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8'));
+  const equipeTriggers = extractOpeningTags(equipeSrc, 'button').filter((tag) =>
+    tag.includes('className="equipe-member-trigger"'),
+  );
+  assert.equal(equipeTriggers.length, 1, 'equipe/page.tsx must render .equipe-member-trigger button');
+  assert.ok(
+    equipeTriggers[0].includes('aria-expanded={isSelected}'),
+    'equipe/page.tsx .equipe-member-trigger must declare aria-expanded={isSelected}',
+  );
+  assert.ok(
+    equipeTriggers[0].includes("aria-controls={isSelected ? 'equipe-member-dialog' : undefined}"),
+    'equipe/page.tsx .equipe-member-trigger must bind aria-controls to equipe-member-dialog when selected',
+  );
+  assert.match(
+    equipeSrc,
+    /<SlideOverDialog[\s\S]*?id="equipe-member-dialog"/,
+    'equipe/page.tsx must bind id="equipe-member-dialog" on SlideOverDialog',
+  );
+
+  // 3. apps/arkhe-enterprise/components/enterprise-dashboard.tsx — technical JSON toggle
+  const enterpriseSrc = stripComments(
+    readFileSync(join(repoRoot, 'apps/arkhe-enterprise/components/enterprise-dashboard.tsx'), 'utf8'),
+  );
+  const enterpriseButtons = extractOpeningTags(enterpriseSrc, 'button').filter((tag) =>
+    tag.includes('aria-expanded={technical}'),
+  );
+  assert.equal(
+    enterpriseButtons.length,
+    1,
+    'enterprise-dashboard.tsx must render technical JSON button with aria-expanded={technical}',
+  );
+  assert.ok(
+    enterpriseButtons[0].includes(
+      'aria-controls={technical ? `ent-technical-json-${document.id}` : undefined}',
+    ),
+    'enterprise-dashboard.tsx button must bind aria-controls to ent-technical-json-${document.id} when expanded',
+  );
+  const enterprisePreTags = extractOpeningTags(enterpriseSrc, 'pre').filter((tag) =>
+    tag.includes('aria-label="Resultado da verificação"'),
+  );
+  assert.equal(
+    enterprisePreTags.length,
+    1,
+    'enterprise-dashboard.tsx must render <pre aria-label="Resultado da verificação">',
+  );
+  assert.ok(
+    enterprisePreTags[0].includes('id={`ent-technical-json-${document.id}`}'),
+    'enterprise-dashboard.tsx <pre> must declare id={`ent-technical-json-${document.id}`}',
+  );
+
+  // 4. apps/preflight/src/app/components/c2pa-tab.component.ts — C2PA assertions accordion
+  const preflightSrc = readFileSync(
+    join(repoRoot, 'apps/preflight/src/app/components/c2pa-tab.component.ts'),
+    'utf8',
+  );
+  const preflightButtons = extractOpeningTags(preflightSrc, 'button').filter((tag) =>
+    tag.includes('[attr.aria-expanded]="card.assertionsExpanded"'),
+  );
+  assert.equal(
+    preflightButtons.length,
+    1,
+    'c2pa-tab.component.ts must render assertions toggle with [attr.aria-expanded]="card.assertionsExpanded"',
+  );
+  assert.ok(
+    preflightButtons[0].includes(
+      "[attr.aria-controls]=\"card.assertionsExpanded ? 'c2pa-assertions-panel-' + card.target : null\"",
+    ),
+    'c2pa-tab.component.ts assertions toggle must bind [attr.aria-controls] to c2pa-assertions-panel- + card.target when expanded',
+  );
+  const preflightPanels = extractOpeningTags(preflightSrc, 'div').filter((tag) =>
+    tag.includes("[attr.data-testid]=\"'c2pa-assertions-list-' + card.target\""),
+  );
+  assert.equal(
+    preflightPanels.length,
+    1,
+    'c2pa-tab.component.ts must render c2pa-assertions-list panel <div>',
+  );
+  assert.ok(
+    preflightPanels[0].includes("[id]=\"'c2pa-assertions-panel-' + card.target\""),
+    'c2pa-tab.component.ts assertions panel must declare [id]="\'c2pa-assertions-panel-\' + card.target"',
+  );
+});

@@ -145,12 +145,16 @@ describe('C2paTabComponent', () => {
 
     // Toggle assertions accordion closed and open
     const toggleBtn = el.querySelector('[data-testid="c2pa-assertions-toggle-A"]') as HTMLButtonElement;
+    const assertionsPanel = el.querySelector('[data-testid="c2pa-assertions-list-A"]') as HTMLElement;
     expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
-    expect(el.querySelector('[data-testid="c2pa-assertions-list-A"]')).toBeTruthy();
+    expect(toggleBtn.getAttribute('aria-controls')).toBe('c2pa-assertions-panel-A');
+    expect(assertionsPanel).toBeTruthy();
+    expect(assertionsPanel.getAttribute('id')).toBe('c2pa-assertions-panel-A');
 
     toggleBtn.click();
     fixture.detectChanges();
     expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleBtn.getAttribute('aria-controls')).toBeNull();
     expect(el.querySelector('[data-testid="c2pa-assertions-list-A"]')).toBeNull();
 
     // Target B has null manifestDetail: must render explicit missing-manifest state with ZERO hardcoded certificates
