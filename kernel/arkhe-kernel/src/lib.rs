@@ -2465,10 +2465,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if sources.next().is_some() {
             return reject("ambiguous source report");
         }
-        if worker.digest() != hash
-            || envelope.record_hash != hash
+        if envelope.record_hash != hash
             || envelope.kind != "WorkerExecutionRecord"
-            || envelope.payload_digest != hash
+            || envelope.payload_digest != worker.digest()
             || envelope.subject != source
             || worker.input_digest != source
             || worker.output_digest != intent.parameters_digest
