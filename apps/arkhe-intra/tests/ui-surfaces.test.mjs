@@ -1917,4 +1917,31 @@ test('DocumentDetail validates PEM via readValidatedPemFile before challenge and
   );
 });
 
+test('desenvolvimento and avaliacoes PEM inputs bind disabled while busy', () => {
+  const devPage = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  const avalPage = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+
+  assert.match(
+    devPage,
+    /<input\b[^>]*id="development-key"[^>]*disabled=\{busy\}[^>]*\/>/,
+    'app/desenvolvimento/page.tsx deve vincular disabled={busy} no input #development-key',
+  );
+  assert.match(
+    devPage,
+    /<input\b[^>]*id="native-preview-key"[^>]*disabled=\{busy\}[^>]*\/>/,
+    'app/desenvolvimento/page.tsx deve vincular disabled={busy} no input #native-preview-key',
+  );
+  assert.match(
+    avalPage,
+    /<input\b[^>]*id="evaluation-key"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve vincular disabled={disabled} no input #evaluation-key',
+  );
+  assert.match(
+    avalPage,
+    /<input\b[^>]*id="roleplay-n1-key"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve vincular disabled={disabled} no input #roleplay-n1-key',
+  );
+});
+
+
 

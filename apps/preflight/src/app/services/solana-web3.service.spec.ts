@@ -178,4 +178,34 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect((caught as SolanaProxyError).status).toBe(200);
     expect((caught as Error).message).toContain('resposta não-JSON');
   });
+
+  it('toggles walletState.airdropping in try/finally during requestAirdrop on success and failure', async () => {
+    sessionStorage.clear();
+    const service = new SolanaWeb3Service();
+    const pubkey = base58Encode(new Uint8Array(32).fill(7));
+    const sig = base58Encode(new Uint8Array(64).fill(9));
+    service.walletState.update(s => ({ ...s, connected: true, publicKey: pubkey }));
+
+    let resolveAirdrop!: (value: string) => void;
+    const airdropPending = new Promise<string>(resolve => { resolveAirdrop = resolve; });
+
+    vi.spyOn(service, 'callRpc').mockImplementation(async method => {
+      if (method === 'requestAirdrop') return airdropPending as never;
+      if (method === 'getSignatureStatuses') return { value: [{ err: null, confirmationStatus: 'finalized' }] } as never;
+      if (method === 'getBalance') return { value: 1_000_000_000 } as never;
+      throw new Error('Unexpected method ' + method);
+    });
+
+    const first = service.requestAirdrop();
+    expect(service.walletState().airdropping).toBe(true);
+    await expect(service.requestAirdrop()).rejects.toThrow('Airdrop já em andamento.');
+
+    resolveAirdrop(sig);
+    expect(await first).toBe(sig);
+    expect(service.walletState().airdropping).toBe(false);
+
+    vi.spyOn(service, 'callRpc').mockRejectedValueOnce(new Error('faucet offline'));
+    await expect(service.requestAirdrop()).rejects.toThrow('faucet offline');
+    expect(service.walletState().airdropping).toBe(false);
+  });
 });

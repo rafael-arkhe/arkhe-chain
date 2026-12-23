@@ -289,4 +289,106 @@ describe('SolanaTabComponent', () => {
     expect(rpcBanner?.textContent).not.toContain('<html>');
     expect(rpcBanner?.textContent).not.toContain('<h1>');
   });
+
+  it('disables airdrop and wallet connect buttons while connecting or airdropping', () => {
+    const fixture = TestBed.createComponent(SolanaTabComponent);
+    const airdropSpy = vi.fn();
+    const connectSpy = vi.fn();
+    const generateSpy = vi.fn();
+    fixture.componentInstance.requestAirdrop.subscribe(airdropSpy);
+    fixture.componentInstance.connectWallet.subscribe(connectSpy);
+    fixture.componentInstance.generateEphemeralWallet.subscribe(generateSpy);
+
+    const baseWallet = {
+      connected: true,
+      connecting: false,
+      airdropping: true,
+      publicKey: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+      balanceLamports: 0,
+      balanceSol: 0,
+      providerType: 'ephemeral' as const,
+      walletName: 'Carteira Efêmera Devnet',
+      cluster: 'devnet' as const,
+      lastUpdated: null,
+      error: null,
+    };
+    const idleAnchor = {
+      active: false,
+      step: 'idle' as const,
+      stepMessage: '',
+      txSignature: null,
+      commitmentBase58: null,
+      memoPayload: null,
+      slot: null,
+      blockTime: null,
+      error: null,
+    };
+
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+    fixture.componentRef.setInput('solanaWallet', baseWallet);
+    fixture.componentRef.setInput('anchorProgress', idleAnchor);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const findButton = (label: string) =>
+      Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(btn =>
+        btn.textContent?.includes(label),
+      );
+
+    // Connected + airdropping => +1 SOL Airdrop disabled
+    const airdropBtnWhileAirdropping = findButton('+1 SOL Airdrop');
+    expect(airdropBtnWhileAirdropping).toBeTruthy();
+    expect(airdropBtnWhileAirdropping!.disabled).toBe(true);
+    airdropBtnWhileAirdropping!.click();
+    expect(airdropSpy).not.toHaveBeenCalled();
+
+    // Connected + anchoring active => +1 SOL Airdrop disabled
+    fixture.componentRef.setInput('solanaWallet', {...baseWallet, airdropping: false});
+    fixture.componentRef.setInput('anchorProgress', {...idleAnchor, active: true, step: 'confirming'});
+    fixture.detectChanges();
+    const airdropBtnWhileAnchoring = findButton('+1 SOL Airdrop');
+    expect(airdropBtnWhileAnchoring!.disabled).toBe(true);
+    airdropBtnWhileAnchoring!.click();
+    expect(airdropSpy).not.toHaveBeenCalled();
+
+    // Connected + idle => +1 SOL Airdrop enabled
+    fixture.componentRef.setInput('anchorProgress', idleAnchor);
+    fixture.detectChanges();
+    const airdropBtnIdle = findButton('+1 SOL Airdrop');
+    expect(airdropBtnIdle!.disabled).toBe(false);
+    airdropBtnIdle!.click();
+    expect(airdropSpy).toHaveBeenCalledTimes(1);
+
+    // Disconnected + connecting => Conectar Phantom & Gerar Carteira Devnet disabled
+    fixture.componentRef.setInput('solanaWallet', {
+      ...baseWallet,
+      connected: false,
+      connecting: true,
+      airdropping: false,
+      publicKey: null,
+    });
+    fixture.detectChanges();
+    const phantomWhileConnecting = findButton('Conectar Phantom');
+    const devnetWhileConnecting = findButton('Gerar Carteira Devnet');
+    expect(phantomWhileConnecting).toBeTruthy();
+    expect(devnetWhileConnecting).toBeTruthy();
+    expect(phantomWhileConnecting!.disabled).toBe(true);
+    expect(devnetWhileConnecting!.disabled).toBe(true);
+    phantomWhileConnecting!.click();
+    devnetWhileConnecting!.click();
+    expect(connectSpy).not.toHaveBeenCalled();
+    expect(generateSpy).not.toHaveBeenCalled();
+
+    // Disconnected + idle => both enabled
+    fixture.componentRef.setInput('solanaWallet', {
+      ...baseWallet,
+      connected: false,
+      connecting: false,
+      airdropping: false,
+      publicKey: null,
+    });
+    fixture.detectChanges();
+    expect(findButton('Conectar Phantom')!.disabled).toBe(false);
+    expect(findButton('Gerar Carteira Devnet')!.disabled).toBe(false);
+  });
 });
