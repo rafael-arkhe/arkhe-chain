@@ -27,11 +27,20 @@ pub const PROTOCOL_VERSION: &str = "arkhe.federation.v1";
 /// Timeout padrão fail-closed para conexões e chamadas RPC entre camadas.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Intervalo padrão de keep-alive HTTP/2 para canais mTLS em pool.
+/// Intervalo padrão de keep-alive HTTP/2 para canais e servidores mTLS.
 pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Timeout padrão de keep-alive HTTP/2 para detecção de pares inativos.
 pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limite padrão de requisições concorrentes por conexão HTTP/2 em servidores gRPC mTLS.
+pub const DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 64;
+
+/// Número máximo padrão de retentativas em falhas transitórias no fan-out de quarentena.
+pub const DEFAULT_QUARANTINE_FANOUT_MAX_RETRIES: usize = 2;
+
+/// Backoff base padrão para retentativas exponenciais curtas no fan-out de quarentena.
+pub const DEFAULT_QUARANTINE_FANOUT_BASE_BACKOFF: Duration = Duration::from_millis(20);
 
 /// Domínio BLAKE3 canônico para `WorkIntent`.
 pub const DOMAIN_WORK_INTENT: &[u8] = b"AKG:FEDERATION:WORKINTENT:v1\0";
@@ -1475,6 +1484,107 @@ pub async fn connect_mtls_channel(
     connect_mtls_channel_with_config(endpoint_url, server_domain, materials, &config).await
 }
 
+/// Parâmetros canônicos de resiliência HTTP/2 aplicados a servidores gRPC mTLS da federação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtlsServerResilienceConfig {
+    /// Limite máximo de requisições concorrentes por conexão HTTP/2.
+    pub concurrency_limit_per_connection: usize,
+    /// Intervalo de envio de frames PING de keep-alive HTTP/2.
+    pub http2_keepalive_interval: Duration,
+    /// Timeout de espera pela resposta de keep-alive HTTP/2 antes de encerrar a conexão.
+    pub http2_keepalive_timeout: Duration,
+}
+
+impl Default for MtlsServerResilienceConfig {
+    fn default() -> Self {
+        Self {
+            concurrency_limit_per_connection: DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION,
+            http2_keepalive_interval: DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+            http2_keepalive_timeout: DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+        }
+    }
+}
+
+impl MtlsServerResilienceConfig {
+    /// Valida os parâmetros de resiliência HTTP/2 em modo fail-closed.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.concurrency_limit_per_connection == 0 {
+            return Err(ContractError::Transport(
+                "fail-closed: gRPC concurrency_limit_per_connection must be non-zero".into(),
+            ));
+        }
+        if self.http2_keepalive_interval.is_zero() || self.http2_keepalive_timeout.is_zero() {
+            return Err(ContractError::Transport(
+                "fail-closed: HTTP/2 keep-alive interval and timeout must be non-zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Aplica os parâmetros canônicos de resiliência HTTP/2 a um [`tonic::transport::Server`].
+pub fn apply_server_resilience(
+    server: tonic::transport::Server,
+    config: &MtlsServerResilienceConfig,
+) -> Result<tonic::transport::Server, ContractError> {
+    config.validate()?;
+    Ok(server
+        .concurrency_limit_per_connection(config.concurrency_limit_per_connection)
+        .http2_keepalive_interval(Some(config.http2_keepalive_interval))
+        .http2_keepalive_timeout(Some(config.http2_keepalive_timeout)))
+}
+
+/// Política canônica de retentativa limitada para o fan-out de quarentena L10.
+///
+/// Executa no máximo `max_retries` retentativas (padrão: 2) com backoff exponencial curto
+/// exclusivamente em erros transitórios `Unavailable` e `DeadlineExceeded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantineFanoutRetryPolicy {
+    /// Número máximo de retentativas após a tentativa inicial.
+    pub max_retries: usize,
+    /// Duração base para cálculo do backoff exponencial curto (`base_backoff * 2^retry_index`).
+    pub base_backoff: Duration,
+}
+
+impl Default for QuarantineFanoutRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_QUARANTINE_FANOUT_MAX_RETRIES,
+            base_backoff: DEFAULT_QUARANTINE_FANOUT_BASE_BACKOFF,
+        }
+    }
+}
+
+impl QuarantineFanoutRetryPolicy {
+    /// Valida a política de retentativa em modo fail-closed.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.max_retries > 0 && self.base_backoff.is_zero() {
+            return Err(ContractError::Transport(
+                "fail-closed: quarantine fan-out retry base_backoff must be non-zero when max_retries > 0"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Indica se o status gRPC é uma falha transitória elegível para retentativa limitada.
+    #[must_use]
+    pub fn is_retryable_status(&self, status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+        )
+    }
+
+    /// Calcula o backoff exponencial curto para a retentativa `retry_index` (0-indexado).
+    #[must_use]
+    pub fn backoff_for_retry(&self, retry_index: usize) -> Duration {
+        let shift = u32::try_from(retry_index).unwrap_or(u32::MAX).min(10);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.base_backoff.saturating_mul(factor)
+    }
+}
+
 /// Registro de clientes gRPC persistentes com pré-aquecimento mTLS e rotação atômica de certificados.
 #[tonic::async_trait]
 pub trait HubClientRegistry: Send + Sync {
@@ -2363,5 +2473,80 @@ mod tests {
         assert_eq!(ep1.uri().to_string(), "https://127.0.0.1:50051/");
         assert!(!configured_pool.evict("https://127.0.0.1:50051", "verifier-0.arkhe.local"));
         assert!(configured_pool.is_empty());
+    }
+
+    #[test]
+    fn mtls_server_resilience_config_and_apply_enforce_canonical_defaults_and_fail_closed() {
+        let cfg = MtlsServerResilienceConfig::default();
+        assert_eq!(
+            cfg.concurrency_limit_per_connection,
+            DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION
+        );
+        assert_eq!(cfg.concurrency_limit_per_connection, 64);
+        assert_eq!(
+            cfg.http2_keepalive_interval,
+            DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL
+        );
+        assert_eq!(cfg.http2_keepalive_interval, Duration::from_secs(30));
+        assert_eq!(
+            cfg.http2_keepalive_timeout,
+            DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT
+        );
+        assert_eq!(cfg.http2_keepalive_timeout, Duration::from_secs(10));
+        assert!(apply_server_resilience(tonic::transport::Server::builder(), &cfg).is_ok());
+
+        let zero_concurrency = MtlsServerResilienceConfig {
+            concurrency_limit_per_connection: 0,
+            ..cfg
+        };
+        assert!(matches!(
+            apply_server_resilience(tonic::transport::Server::builder(), &zero_concurrency),
+            Err(ContractError::Transport(_))
+        ));
+
+        let zero_interval = MtlsServerResilienceConfig {
+            http2_keepalive_interval: Duration::ZERO,
+            ..cfg
+        };
+        assert!(matches!(
+            apply_server_resilience(tonic::transport::Server::builder(), &zero_interval),
+            Err(ContractError::Transport(_))
+        ));
+
+        let zero_timeout = MtlsServerResilienceConfig {
+            http2_keepalive_timeout: Duration::ZERO,
+            ..cfg
+        };
+        assert!(matches!(
+            apply_server_resilience(tonic::transport::Server::builder(), &zero_timeout),
+            Err(ContractError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn quarantine_fanout_retry_policy_retries_only_transient_codes_with_bounded_backoff() {
+        let policy = QuarantineFanoutRetryPolicy::default();
+        assert_eq!(policy.max_retries, 2);
+        assert_eq!(policy.base_backoff, Duration::from_millis(20));
+        assert!(policy.validate().is_ok());
+
+        assert!(policy.is_retryable_status(&tonic::Status::unavailable("transient")));
+        assert!(policy.is_retryable_status(&tonic::Status::deadline_exceeded("timeout")));
+        assert!(!policy.is_retryable_status(&tonic::Status::permission_denied("bad sig")));
+        assert!(!policy.is_retryable_status(&tonic::Status::invalid_argument("malformed")));
+        assert!(!policy.is_retryable_status(&tonic::Status::unauthenticated("missing mtls")));
+        assert!(!policy.is_retryable_status(&tonic::Status::internal("internal")));
+
+        assert_eq!(policy.backoff_for_retry(0), Duration::from_millis(20));
+        assert_eq!(policy.backoff_for_retry(1), Duration::from_millis(40));
+
+        let invalid = QuarantineFanoutRetryPolicy {
+            max_retries: 2,
+            base_backoff: Duration::ZERO,
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(ContractError::Transport(_))
+        ));
     }
 }
