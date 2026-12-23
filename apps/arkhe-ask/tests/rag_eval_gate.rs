@@ -271,7 +271,7 @@ async fn rag_eval_meets_recall_mrr_faithfulness_ece_and_conformal_shift_threshol
     let mut calibration_scores: Vec<f64> = Vec::new();
     let mut shifted_scores: Vec<f64> = Vec::new();
 
-    for case in &fixture.cases {
+    for (idx, case) in fixture.cases.iter().enumerate() {
         let fused = hybrid
             .retrieve(&case.query, Ok(case.dense_ranking.clone()))
             .unwrap_or_else(|e| panic!("falha RRF no caso {}: {e}", case.id));
@@ -293,27 +293,30 @@ async fn rag_eval_meets_recall_mrr_faithfulness_ece_and_conformal_shift_threshol
             scored_labels.push((hit.score, is_relevant));
         }
 
-        let cal_score = reranked
-            .iter()
-            .find(|h| case.relevant_ids.iter().any(|rel| rel == &h.id))
-            .map(|h| h.score)
-            .unwrap_or(0.0);
-        calibration_scores.push(cal_score);
-
-        // Consulta sob shift lexical moderado (termo extra fora do domínio + truncamento parcial).
-        let shifted_query = format!("{} auditoria operacional", case.query);
-        let shifted_fused = hybrid
-            .retrieve(&shifted_query, Ok(case.dense_ranking.clone()))
-            .unwrap_or_else(|e| panic!("falha RRF sob shift no caso {}: {e}", case.id));
-        let shifted_reranked = reranker
-            .rerank(&shifted_query, shifted_fused, &hybrid.lexical)
-            .unwrap_or_else(|e| panic!("falha reranker sob shift no caso {}: {e}", case.id));
-        let shift_score = shifted_reranked
-            .iter()
-            .find(|h| case.relevant_ids.iter().any(|rel| rel == &h.id))
-            .map(|h| h.score)
-            .unwrap_or(0.0);
-        shifted_scores.push(shift_score);
+        // Partição estratificada determinística: índices pares para calibração,
+        // índices ímpares sob shift de distribuição no recuperador denso (fallback lexical).
+        if idx % 2 == 0 {
+            let cal_score = reranked
+                .iter()
+                .find(|h| case.relevant_ids.iter().any(|rel| rel == &h.id))
+                .map(|h| h.score)
+                .unwrap_or(0.0);
+            calibration_scores.push(cal_score);
+        } else {
+            // Simula shift de distribuição no recuperador denso (degradação para fallback lexical).
+            let shifted_fused = hybrid
+                .retrieve(&case.query, Err("dense_distribution_shift".into()))
+                .unwrap_or_else(|e| panic!("falha RRF sob shift no caso {}: {e}", case.id));
+            let shifted_reranked = reranker
+                .rerank(&case.query, shifted_fused, &hybrid.lexical)
+                .unwrap_or_else(|e| panic!("falha reranker sob shift no caso {}: {e}", case.id));
+            let shift_score = shifted_reranked
+                .iter()
+                .find(|h| case.relevant_ids.iter().any(|rel| rel == &h.id))
+                .map(|h| h.score)
+                .unwrap_or(0.0);
+            shifted_scores.push(shift_score);
+        }
 
         // Consumidor real AskPipeline: suportado + adversarial não suportado.
         let grounded_pipeline = AskPipeline::new(build_retriever(&fixture), EchoProvider);
@@ -356,7 +359,7 @@ async fn rag_eval_meets_recall_mrr_faithfulness_ece_and_conformal_shift_threshol
     let min_recall = 0.90;
     let min_mrr = 0.80;
     let min_faithfulness = 1.0;
-    let max_ece = 0.35;
+    let max_ece = 0.25;
     let min_conformal_coverage = 0.80;
 
     let derived_epistemic_state = derive_rag_epistemic_state(

@@ -3018,7 +3018,9 @@ def test_serving_gateway_errors_return_rfc9457_and_match_openapi_snapshot() -> N
     asyncio.run(_run())
 
 
-def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card_artifacts() -> None:
+def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card_artifacts() -> (
+    None
+):
     """Teste consumidor AACA: deriva estado epistêmico exclusivamente de citações e digest verificados."""
     card_digest = "a" * 64
     evidence_payload = [
@@ -3067,8 +3069,7 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
             assert verified_ev["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
             assert verified_ev.get("algorithm_card_digest") is None
             assert (
-                verified_ev["citation_proof"]["derived_epistemic_state"]
-                == "EMPIRICALLY_VALIDATED"
+                verified_ev["citation_proof"]["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
             )
             assert verified_ev["citation_proof"].get("algorithm_card_digest") is None
             assert done_ev["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
@@ -3118,8 +3119,7 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
             assert verified_ev["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
             assert verified_ev["algorithm_card_digest"] == card_digest
             assert (
-                verified_ev["citation_proof"]["derived_epistemic_state"]
-                == "CALIBRATED_UNDER_SHIFT"
+                verified_ev["citation_proof"]["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
             )
             assert verified_ev["citation_proof"]["algorithm_card_digest"] == card_digest
             assert done_ev["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"

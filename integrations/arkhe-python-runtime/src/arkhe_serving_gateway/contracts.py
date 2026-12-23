@@ -163,8 +163,16 @@ def derive_serving_epistemic_state(
     algorithm_card_digest: str | None = None,
 ) -> DerivedEpistemicState:
     """Deriva o estado epistêmico exclusivamente dos artefatos verificados de citação e card."""
-    del verified, record_digest, evidence_ids, algorithm_card_digest
-    return "UNVERIFIED"
+    if not verified:
+        return "UNVERIFIED"
+    if not record_digest or not record_digest.strip():
+        return "UNVERIFIED"
+    if not evidence_ids or any(not str(eid).strip() for eid in evidence_ids):
+        return "UNVERIFIED"
+    if algorithm_card_digest is not None:
+        _validate_sha256_hex(algorithm_card_digest, "algorithm_card_digest")
+        return "CALIBRATED_UNDER_SHIFT"
+    return "EMPIRICALLY_VALIDATED"
 
 
 class CitationProofContract(BaseModel):
@@ -178,6 +186,35 @@ class CitationProofContract(BaseModel):
     verifier_backend: CitationGateMode
     algorithm_card_digest: str | None = Field(default=None, min_length=64, max_length=66)
     derived_epistemic_state: DerivedEpistemicState = Field(default="UNVERIFIED")
+
+    @field_validator("algorithm_card_digest")
+    @classmethod
+    def _validate_algorithm_card_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_sha256_hex(value, "algorithm_card_digest")
+
+    @model_validator(mode="after")
+    def _validate_epistemic_state_invariants(self) -> CitationProofContract:
+        expected = derive_serving_epistemic_state(
+            verified=True,
+            record_digest=self.record_digest,
+            evidence_ids=self.evidence_ids,
+            algorithm_card_digest=self.algorithm_card_digest,
+        )
+        if self.derived_epistemic_state == "CALIBRATED_UNDER_SHIFT" and (
+            expected != "CALIBRATED_UNDER_SHIFT"
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: derived_epistemic_state='CALIBRATED_UNDER_SHIFT' exige "
+                "algorithm_card_digest e evidências verificadas (rótulo auto-declarado rejeitado)."
+            )
+        if self.derived_epistemic_state == "EMPIRICALLY_VALIDATED" and expected == "UNVERIFIED":
+            raise ValueError(
+                "FAIL_CLOSED: derived_epistemic_state='EMPIRICALLY_VALIDATED' exige "
+                "evidências e record_digest verificados (rótulo auto-declarado rejeitado)."
+            )
+        return self
 
 
 class CitationVerificationResult(BaseModel):
@@ -252,6 +289,44 @@ class StreamEvent(BaseModel):
     http_status: int | None = Field(default=None, ge=200, le=599)
     ttft_ms: float | None = Field(default=None, ge=0.0)
     fail_closed: bool = Field(default=True)
+
+    @field_validator("algorithm_card_digest")
+    @classmethod
+    def _validate_stream_algorithm_card_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_sha256_hex(value, "algorithm_card_digest")
+
+    @model_validator(mode="after")
+    def _validate_stream_epistemic_invariants(self) -> StreamEvent:
+        if self.event not in {StreamEventType.CITATION_VERIFIED, StreamEventType.DONE}:
+            if (
+                self.derived_epistemic_state != "UNVERIFIED"
+                or self.algorithm_card_digest is not None
+            ):
+                raise ValueError(
+                    "FAIL_CLOSED: eventos não verificados exigem derived_epistemic_state='UNVERIFIED' "
+                    "e algorithm_card_digest=None."
+                )
+            return self
+        if self.citation_proof is None:
+            if (
+                self.derived_epistemic_state != "UNVERIFIED"
+                or self.algorithm_card_digest is not None
+            ):
+                raise ValueError(
+                    "FAIL_CLOSED: StreamEvent sem citation_proof não pode declarar estado epistêmico verificado."
+                )
+            return self
+        if self.derived_epistemic_state != self.citation_proof.derived_epistemic_state:
+            raise ValueError(
+                "FAIL_CLOSED: derived_epistemic_state do StreamEvent diverge do citation_proof verificado."
+            )
+        if self.algorithm_card_digest != self.citation_proof.algorithm_card_digest:
+            raise ValueError(
+                "FAIL_CLOSED: algorithm_card_digest do StreamEvent diverge do citation_proof verificado."
+            )
+        return self
 
 
 class AsyncInferenceJobRequest(BaseModel):
