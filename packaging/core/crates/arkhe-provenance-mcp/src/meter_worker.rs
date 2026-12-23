@@ -960,6 +960,12 @@ impl HttpWebhookAlertNotifier {
             req = req.header("X-Arkhe-Signature", format!("t={timestamp},v1={sig}"));
         }
 
+        req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
+
         let resp = req.send().await.map_err(|err| {
             AlertDeliveryError::retryable(format!("alert HTTP request failed: {err}"))
         })?;

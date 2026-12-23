@@ -527,15 +527,20 @@ impl HttpStripeClient {
         query: &[(String, String)],
     ) -> Result<serde_json::Value, StripeApiError> {
         let url = format!("{}{}", self.api_base_url, path);
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .timeout(self.read_timeout)
             .bearer_auth(&self.secret_key)
-            .query(query)
-            .send()
-            .await
-            .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
+            .query(query);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
         let status = resp.status().as_u16();
         let text = resp
             .text()
@@ -561,14 +566,19 @@ impl StripeApiClient for HttpStripeClient {
         Box::pin(async move {
             let url = format!("{}/v1/customers", self.api_base_url);
             let form = [("metadata[tenant_id]", tenant_id)];
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| anyhow::anyhow!("stripe create_customer request failed: {err}"))?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| anyhow::anyhow!("stripe create_customer request failed: {err}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 anyhow::bail!("stripe create_customer returned HTTP {status}");
@@ -605,16 +615,21 @@ impl StripeApiClient for HttpStripeClient {
             if let Some(currency) = params.currency {
                 form.push(("currency", currency.to_ascii_lowercase()));
             }
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("stripe create_checkout_session request failed: {err}")
-                })?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("stripe create_checkout_session request failed: {err}")
+            })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 anyhow::bail!("stripe create_checkout_session returned HTTP {status}");
@@ -645,16 +660,19 @@ impl StripeApiClient for HttpStripeClient {
         Box::pin(async move {
             let url = format!("{}/v1/billing_portal/sessions", self.api_base_url);
             let form = [("customer", customer_id), ("return_url", return_url)];
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("stripe create_portal_session request failed: {err}")
-                })?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| anyhow::anyhow!("stripe create_portal_session request failed: {err}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 anyhow::bail!("stripe create_portal_session returned HTTP {status}");
@@ -693,15 +711,20 @@ impl StripeApiClient for HttpStripeClient {
                 ),
                 ("payload[value]", payload.payload.value.as_str()),
             ];
-            let resp = self
+            let req = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.secret_key)
                 .header("Idempotency-Key", &payload.identifier)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
+                .form(&form);
+            let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
+            .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
             let status = resp.status().as_u16();
             let text = resp
                 .text()
