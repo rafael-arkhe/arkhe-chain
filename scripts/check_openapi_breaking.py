@@ -24,6 +24,8 @@ BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 DEFAULT_OPENAPI_SPECS: tuple[str, ...] = (
     "apps/arkhe-ask/openapi.json",
     "apps/arkhe-custody/openapi.json",
+    "orchestration/arkhe-runtime/openapi.json",
+    "orchestration/arkhe-runtime/config/solana-swap-openapi.json",
     "integrations/arkhe-python-runtime/openapi.json",
 )
 
@@ -821,21 +823,39 @@ def check_openapi_breaking_against_ref(
             check=False,
         )
         if show_proc.returncode != 0:
-            # Novo contrato OpenAPI ainda ausente em `base_ref`: valida o JSON atual como baseline aditivo.
-            try:
-                _parse_openapi_json(head_file.read_text(encoding="utf-8"), spec_rel)
-            except (json.JSONDecodeError, ValueError) as exc:
-                hard_failure = True
-                all_diffs.append(
-                    OpenApiBreakingDiff(
-                        code=CODE_SPEC_INVALID,
-                        spec=spec_rel,
-                        symbol=spec_rel,
-                        detail=f"falha ao analisar OpenAPI JSON em `{spec_rel}`: {exc}",
+            # Se o arquivo ainda não existia na árvore de `base_ref` (spec recém-introduzido),
+            # valida o JSON OpenAPI atual e trata a adição como mudança retrocompatível.
+            exists_in_base = subprocess.run(
+                ["git", "-C", str(resolved_root), "cat-file", "-e", f"{base_ref}:{spec_rel}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if exists_in_base.returncode != 0:
+                try:
+                    _parse_openapi_json(head_file.read_text(encoding="utf-8"), spec_rel)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    hard_failure = True
+                    all_diffs.append(
+                        OpenApiBreakingDiff(
+                            code=CODE_SPEC_INVALID,
+                            spec=spec_rel,
+                            symbol=spec_rel,
+                            detail=f"falha ao analisar OpenAPI JSON em `{spec_rel}`: {exc}",
+                        )
                     )
-                )
+                    continue
+                specs_meta.append({"path": spec_rel, "sha256": _sha256_file(head_file)})
                 continue
-            specs_meta.append({"path": spec_rel, "sha256": _sha256_file(head_file)})
+            hard_failure = True
+            all_diffs.append(
+                OpenApiBreakingDiff(
+                    code=CODE_INVALID_BASE_REF,
+                    spec=spec_rel,
+                    symbol=f"{base_ref}:{spec_rel}",
+                    detail=f"falha ao ler {base_ref}:{spec_rel}: {show_proc.stderr.strip()}",
+                )
+            )
             continue
 
         try:
@@ -887,7 +907,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Verifica compatibilidade retroativa das especificações OpenAPI 3.1 "
-            "(`arkhe-ask` e `arkhe-custody`) contra uma referência Git base."
+            "(`arkhe-ask`, `arkhe-custody`, `arkhe-runtime`, `solana-swap` e `arkhe-python-runtime`) "
+            "contra uma referência Git base."
         )
     )
     parser.add_argument(
@@ -931,7 +952,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Caminho relativo de especificação OpenAPI 3.1 a verificar "
-            "(pode ser repetido; padrão: apps/arkhe-ask/openapi.json e apps/arkhe-custody/openapi.json)."
+            "(pode ser repetido; padrão: DEFAULT_OPENAPI_SPECS)."
         ),
     )
     return parser

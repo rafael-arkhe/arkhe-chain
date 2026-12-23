@@ -1257,10 +1257,24 @@ async fn signing_boundary(
 async fn get_public_keys(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<PublicKeysDocument>, HttpApiError> {
+) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    Ok(Json(state.public_keys_document()))
+    let doc = state.public_keys_document();
+    crate::http_routes::conditional_json_response(
+        &headers,
+        None,
+        crate::http_routes::CACHE_CONTROL_PUBLIC_REVALIDATE,
+        &doc,
+    )
+    .map_err(|_| {
+        swap_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "SWAP_PUBLIC_KEYS_SERIALIZE_FAILED",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })
 }
 
 async fn list_receipts(
@@ -1383,7 +1397,7 @@ async fn get_receipt_bundle(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
-) -> Result<Json<SolanaSwapOfflineBundle>, HttpApiError> {
+) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
     let Some(stored) = state.read_receipt_row(receipt_id).await.map_err(|_| {
@@ -1415,6 +1429,22 @@ async fn get_receipt_bundle(
             )
         })?;
 
+    let mut etag_input = Vec::with_capacity(stored.leaf_json.len() + mmr_root.len() + 24);
+    etag_input.extend_from_slice(b"arkhe-solana-swap-bundle:");
+    etag_input.extend_from_slice(&stored.leaf_json);
+    etag_input.extend_from_slice(&mmr_root);
+    let etag = crate::http_routes::strong_etag_from_bytes(&etag_input);
+
+    if crate::http_routes::if_none_match_matches(&headers, &etag) {
+        return Ok(crate::http_routes::conditional_response(
+            &headers,
+            &etag,
+            crate::http_routes::CACHE_CONTROL_IMMUTABLE,
+            "application/json",
+            Vec::new(),
+        ));
+    }
+
     let receipt: SolanaSwapDecisionReceipt =
         serde_json::from_slice(&stored.leaf_json).map_err(|_| {
             swap_err(
@@ -1427,7 +1457,7 @@ async fn get_receipt_bundle(
     let now = (state.clock)();
     let checkpoint = state.sign_checkpoint(leaf_count, &mmr_root, now);
 
-    Ok(Json(SolanaSwapOfflineBundle {
+    let bundle = SolanaSwapOfflineBundle {
         schema: "arkhe-solana-swap-offline-bundle/v1".to_string(),
         receipt_id: stored.receipt_id,
         leaf_index: stored.seq,
@@ -1436,20 +1466,50 @@ async fn get_receipt_bundle(
         receipt_signature_hex: stored.signature_hex,
         mmr_proof,
         checkpoint,
-    }))
+    };
+    crate::http_routes::conditional_json_response(
+        &headers,
+        Some(&etag),
+        crate::http_routes::CACHE_CONTROL_IMMUTABLE,
+        &bundle,
+    )
+    .map_err(|_| {
+        swap_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "SWAP_CORRUPTED_RECEIPT",
+            "http.error.SWAP_CORRUPTED_RECEIPT",
+        )
+    })
 }
 
 async fn get_policy(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, HttpApiError> {
+) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
-    Ok(Json(json!({
+    let policy_digest = state.policy_digest_hex();
+    let etag = crate::http_routes::strong_etag_from_digest_hex(&policy_digest);
+    let payload = json!({
         "authority": RUST_SWAP_AUTHORITY,
-        "policyDigest": state.policy_digest_hex(),
+        "policyDigest": policy_digest,
         "policy": state.policy,
-    })))
+    });
+    crate::http_routes::conditional_json_response(
+        &headers,
+        Some(&etag),
+        crate::http_routes::CACHE_CONTROL_PUBLIC_REVALIDATE,
+        &payload,
+    )
+    .map_err(|_| {
+        swap_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "SWAP_POLICY_SERIALIZE_FAILED",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })
 }
 
 async fn get_checkpoint(
@@ -2241,7 +2301,9 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     resp
 }
