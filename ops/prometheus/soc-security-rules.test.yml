@@ -4,7 +4,7 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
-  # Cenário positivo: disparo dos 6 alertas SOC Falco/SIEM com labels e annotations esperadas
+  # Cenário positivo: disparo dos 7 alertas SOC Falco/SIEM com labels e annotations esperadas
   - interval: 1m
     input_series:
       - series: 'falco_events_total{rule="Arkhe Terminal Shell in Container",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-runtime-0"}'
@@ -16,6 +16,8 @@ tests:
       - series: 'falco_events_total{rule="Arkhe Unexpected Egress Connection",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-ask-0"}'
         values: '0 1 2 3 4 4 4'
       - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
+        values: '0 1x6'
+      - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
         values: '0 1x6'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 0 0 0 0 0'
@@ -116,6 +118,27 @@ tests:
               mttd_target: "5m"
               mttr_target: "30m"
 
+      - eval_time: 2m
+        alertname: ArkheSocIndicatorRemovalDetected
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Audit Log or Evidence Tampering"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-witness-0
+              severity: critical
+              soc: "true"
+              siem: falco
+              category: defense_evasion
+              mitre_atlas_tactic: defense_evasion
+              mitre_atlas_technique: indicator_removal
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Remoção ou adulteração de logs de auditoria/evidências detectada em container Arkhe (arkhe-prod/arkhe-witness-0)"
+              description: "Falco detectou remoção, truncamento ou adulteração de logs de auditoria, arquivos WAL, bancos SQLite de testemunha ou evidências V1/H5 (Arkhe Audit Log or Evidence Tampering) nos últimos 5 minutos. Acionar contenção imediata TRACE L4 -> L5 (PB-IR-06), preservar snapshot/memória e verificar integridade V1/H5."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocIndicatorRemovalDetected"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
       - eval_time: 4m
         alertname: ArkheSocFalcoExporterDown
         exp_alerts:
@@ -147,6 +170,8 @@ tests:
         values: '0 1 2 2 2 2 2 2'
       - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
         values: '2x8'
+      - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
+        values: '0x8'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 1 1 1 1 1 1'
 
@@ -169,6 +194,10 @@ tests:
 
       - eval_time: 6m
         alertname: ArkheSocFalcoPrivilegeEscalation
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocIndicatorRemovalDetected
         exp_alerts: []
 
       - eval_time: 6m
@@ -429,4 +458,72 @@ tests:
 
       - eval_time: 6m
         alertname: ArkheSocRagChaffPoisoningSpike
+        exp_alerts: []
+
+  # Cenário positivo: alertas de ponto cego MITRE ATLAS (up == 0 por >= 2m)
+  - interval: 1m
+    input_series:
+      - series: 'up{job="arkhe-serving-gateway",instance="arkhe-serving-gateway:8000"}'
+        values: '1 0 0 0 0 0 0'
+      - series: 'up{job="arkhe-ask",instance="arkhe-ask:3000"}'
+        values: '1 0 0 0 0 0 0'
+
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArkheSocAiGatewayScrapeDown
+        exp_alerts:
+          - exp_labels:
+              job: arkhe-serving-gateway
+              instance: "arkhe-serving-gateway:8000"
+              severity: critical
+              soc: "true"
+              siem: arkhe-serving-gateway
+              category: telemetry-blindspot
+              pager: oncall-soc
+              mitre_atlas: AML.T0029
+            exp_annotations:
+              summary: "Alvo de métricas arkhe-serving-gateway indisponível (arkhe-serving-gateway:8000)"
+              description: "O alvo Prometheus arkhe-serving-gateway está fora do ar há mais de 2 minutos, criando ponto cego na detecção de Cost Harvesting e DoS de IA (MITRE ATLAS AML.T0029)."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocAiDenialOfServiceSaturation"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 4m
+        alertname: ArkheSocArkheAskScrapeDown
+        exp_alerts:
+          - exp_labels:
+              job: arkhe-ask
+              instance: "arkhe-ask:3000"
+              severity: critical
+              soc: "true"
+              siem: arkhe-rag
+              category: telemetry-blindspot
+              pager: oncall-soc
+              mitre_atlas: AML.T0043
+            exp_annotations:
+              summary: "Alvo de métricas arkhe-ask indisponível (arkhe-ask:3000)"
+              description: "O alvo Prometheus arkhe-ask está fora do ar há mais de 2 minutos, criando ponto cego na detecção de RAG Chaff Poisoning (MITRE ATLAS AML.T0043)."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocRagChaffPoisoningSpike"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+  # Cenário negativo: queda transitória < 2m nos alvos MITRE ATLAS não deve disparar
+  - interval: 1m
+    input_series:
+      - series: 'up{job="arkhe-serving-gateway",instance="arkhe-serving-gateway:8000"}'
+        values: '1 0 1 1 1 1 1 1'
+      - series: 'up{job="arkhe-ask",instance="arkhe-ask:3000"}'
+        values: '1 0 1 1 1 1 1 1'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArkheSocAiGatewayScrapeDown
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocArkheAskScrapeDown
         exp_alerts: []

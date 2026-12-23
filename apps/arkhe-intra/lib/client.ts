@@ -388,10 +388,15 @@ export function resolveRoleplayVerificationFeedback(
 
 export const MAX_GOVERNANCE_PEM_BYTES = 2048;
 export const PEM_KEY_MAX_BYTES_ERROR = 'Selecione uma chave PEM de até 2 KiB.';
+export const PEM_KEY_EMPTY_ERROR = 'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 2 KiB.';
 
 export type GovernancePemFileLike = {
   size: number;
   text: () => Promise<string>;
+};
+
+export type FormWithFileInputLike = {
+  querySelector?: (selector: string) => unknown;
 };
 
 export type GovernancePemReadResult =
@@ -405,11 +410,26 @@ export async function readValidatedPemFile(
   if (!file || !Number.isFinite(file.size) || file.size < 0 || file.size > maxBytes) {
     throw new Error(PEM_KEY_MAX_BYTES_ERROR);
   }
+  if (file.size === 0) {
+    throw new Error(PEM_KEY_EMPTY_ERROR);
+  }
   try {
     return await file.text();
   } catch {
     throw new Error(PEM_KEY_MAX_BYTES_ERROR);
   }
+}
+
+export function resetFormFileInput(
+  form: FormWithFileInputLike | null | undefined,
+  fieldName = 'privateKey',
+): boolean {
+  const input = form?.querySelector?.(`input[type="file"][name="${fieldName}"]`);
+  if (!input || typeof input !== 'object' || !('value' in input)) {
+    return false;
+  }
+  (input as { value: string }).value = '';
+  return true;
 }
 
 export async function readGovernancePemFile(

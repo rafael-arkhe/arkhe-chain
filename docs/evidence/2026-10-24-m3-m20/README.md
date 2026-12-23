@@ -16,13 +16,13 @@ O resultado efetivamente observado e os códigos de saída estão em [results.js
 
 O teste carrega o WASM publicado no browser, abre o resultado, confere os nove checks, usa Tab e Shift+Tab 24 vezes em cada direção, abre M20, exporta JSON, fecha por Escape, reabre e fecha pelo botão. Confere foco devolvido ao disparador de cada abertura. Também verifica execução offline após aquecimento, root adulterada e ausência de overflow horizontal no desktop e em 390px.
 
-A contenção permite o foco no viewport do dialog (`body`, no ponto de retorno do Chromium), mas falha se qualquer controlo de fundo receber foco. O @axe-core/playwright 4.10.2 (motor axe 4.10.3) executa regras WCAG A/AA nos quatro estados registrados no JSON. Isso não equivale a auditoria completa de acessibilidade, leitor de ecrã ou certificação de outros browsers.
+A contenção permite o foco no viewport do dialog (`body`, no ponto de retorno do Chromium), mas falha se qualquer controle de fundo receber foco. O @axe-core/playwright 4.10.2 (motor axe 4.10.3) executa regras WCAG A/AA nos quatro estados registrados no JSON. Isso não equivale a auditoria completa de acessibilidade, leitor de tela ou certificação de outros browsers.
 
 Capturas: [desktop](m20-desktop.png), [detalhes MMR](m20-desktop-details.png), [falha no celular](m20-mobile-failure.png). A revisão visual cobre os estados capturados, não todas as combinações de conteúdo.
 
 ## Resposta aos pontos da auditoria
 
-- Os logs dos testes e do TypeScript estão persistidos, com exit codes; os resultados anteriores na conversa não substituíam estes artefactos entregáveis.
+- Os logs dos testes e do TypeScript estão persistidos, com exit codes; os resultados anteriores na conversa não substituíam estes artefatos entregáveis.
 - A paridade é entre duas orquestrações JavaScript que partilham o núcleo Rust/WASM, não entre motores criptográficos independentes. Um segundo teste agora compara um processo Rust nativo com o WASM nos 165 casos, sem alegar algoritmos independentes.
 - A execução detalhada tem `complete` e `aborted`; o helper de consumo recusa envelopes incompletos. O envelope continua editável e não substitui a reexecução da prova.
 - `arkhe-mmr@1` define domínios 00, 01 e 02; a proposta de introduzir 03 não corresponde ao perfil congelado. Há teste dos cinco vetores, incluindo múltiplos picos.
@@ -34,4 +34,4 @@ Capturas: [desktop](m20-desktop.png), [detalhes MMR](m20-desktop-details.png), [
 Classificação: execução local verificada dentro destes cenários. Não é prova formal, execução em CI, auditoria de produção ou atestação de recibos on-chain.
 
 
-Execução remota posterior: [dossiê do run E02 40091638278](../remote-ci/e02-40091638278/README.md), com logs do próprio runner, digest do artefacto e escopo da projeção de fontes.
+Execução remota posterior: [dossiê do run E02 40091638278](../remote-ci/e02-40091638278/README.md), com logs do próprio runner, digest do artefato e escopo da projeção de fontes.

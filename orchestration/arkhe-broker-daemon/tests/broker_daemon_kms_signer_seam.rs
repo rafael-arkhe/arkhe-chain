@@ -109,7 +109,7 @@ async fn spawn_mock_kms_server(
                     let (k, v) = l.split_once(':')?;
                     k.trim()
                         .eq_ignore_ascii_case("traceparent")
-                        .then(|| v.trim().to_owned())
+                        .then(|| v.trim().to_string())
                 });
                 let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
                 let body: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
@@ -241,13 +241,12 @@ fn verify_receipt_strict(receipt: &SignedBrokerReceipt, expected_pk: &[u8; 32]) 
 
 #[tokio::test(flavor = "current_thread")]
 async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
-    let _ = arkhe_telemetry::init("arkhe-broker-kms-seam-test", "info").await;
-    let parent_trace_id = "9b2a1c4d5e6f708192a3b4c5d6e7f809";
-    let mut incoming_w3c = HashMap::new();
-    incoming_w3c.insert(
-        "traceparent".to_string(),
-        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
-    );
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-broker-kms-seam-test", "info").await;
+        })
+        .await;
 
     let dir = temp_dir("kms-seam");
     let uid = current_effective_uid().unwrap();
@@ -256,7 +255,7 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
     let kms_key = SigningKey::from_bytes(&[0x81u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
 
-    let (endpoint_url, sign_calls, corrupt_signature, kms_traceparents, server_task) =
+    let (endpoint_url, sign_calls, corrupt_signature, traceparents, server_task) =
         spawn_mock_kms_server(kms_key).await;
 
     let kms_cfg = KmsSignerConfig {
@@ -287,28 +286,34 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
         payload: json!({"direct": true}),
         admission_digest: Digest32([3u8; 32]),
     };
-    let sign_span = tracing::info_span!("test.kms_direct_sign");
-    arkhe_telemetry::restore_parent(&sign_span, &incoming_w3c);
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    let kms_span = tracing::info_span!("test.kms_signer.direct_receipt");
+    arkhe_telemetry::restore_parent(&kms_span, &incoming_trace);
+
     let direct_receipt = SignedBrokerReceipt::sign(
         &direct_job,
         b"direct-provider-receipt",
         now,
         kms_signer.as_ref(),
     )
-    .instrument(sign_span)
+    .instrument(kms_span)
     .await
     .expect("KMS receipt signing must succeed");
     verify_receipt_strict(&direct_receipt, &kms_pk);
     assert_eq!(sign_calls.load(Ordering::SeqCst), 1);
     {
-        let recorded = kms_traceparents.lock().unwrap();
-        let received_tp = recorded
-            .first()
-            .and_then(|tp| tp.as_deref())
-            .expect("mock HTTP do KMS deve receber cabeçalho W3C traceparent");
+        let recorded = traceparents.lock().unwrap();
+        let received_tp = recorded[0]
+            .as_deref()
+            .expect("servidor mock de KMS deve receber cabeçalho W3C traceparent");
         assert!(
             received_tp.starts_with(&format!("00-{parent_trace_id}-")),
-            "traceparent no KMS deve preservar trace_id pai, recebido: {received_tp}"
+            "traceparent no KMS deve preservar o trace_id pai, obtido: {received_tp}"
         );
     }
 
@@ -400,7 +405,7 @@ async fn ephemeral_agent_token_rejects_expired_replayed_or_out_of_scope_tool() {
     let now = 1_700_000_500i64;
     let kms_key = SigningKey::from_bytes(&[0x92u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
-    let (endpoint_url, sign_calls, corrupt_signature, _kms_traceparents, server_task) =
+    let (endpoint_url, sign_calls, corrupt_signature, _traceparents, server_task) =
         spawn_mock_kms_server(kms_key).await;
 
     let kms_cfg = KmsSignerConfig {

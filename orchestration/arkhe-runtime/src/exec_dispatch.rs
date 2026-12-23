@@ -1407,17 +1407,21 @@ impl ExternalProviderClient for HttpExternalProviderClient {
             )
         })?;
 
-        let req = arkhe_telemetry::apply_w3c_trace_headers(
-            self.client
-                .post(&endpoint.endpoint_url)
-                .timeout(Duration::from_secs(endpoint.timeout_secs))
-                .bearer_auth(endpoint.bearer_token.trim())
-                .header("Idempotency-Key", &request.idempotency_key)
-                .json(request),
+        let req = self
+            .client
+            .post(&endpoint.endpoint_url)
+            .timeout(Duration::from_secs(endpoint.timeout_secs))
+            .bearer_auth(endpoint.bearer_token.trim())
+            .header("Idempotency-Key", &request.idempotency_key)
+            .json(request);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
             |_, _| false,
             |req, name, value| req.header(name, value),
-        );
-        let resp = req.send().await.map_err(|e| {
+        )
+        .send()
+        .await
+        .map_err(|e| {
             format!(
                 "external provider '{}' transport/timeout error: {e}",
                 endpoint.provider_id

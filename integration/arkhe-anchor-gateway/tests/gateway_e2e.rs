@@ -18,25 +18,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tracing::Instrument;
 
-async fn spawn_mock_rpc_with_traceparents<F>(
-    handler: F,
-    traceparents: Arc<Mutex<Vec<Option<String>>>>,
-) -> String
+async fn spawn_mock_rpc_with_headers<F>(handler: F) -> (String, Arc<Mutex<Vec<Option<String>>>>)
 where
     F: Fn(Value) -> Value + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
+    let traceparents = Arc::new(Mutex::new(Vec::new()));
+    let tp_clone = Arc::clone(&traceparents);
     let app = Router::new().route(
         "/",
         post(move |headers: HeaderMap, Json(req): Json<Value>| {
             let h = Arc::clone(&handler);
-            let tps = Arc::clone(&traceparents);
+            let tp = Arc::clone(&tp_clone);
             async move {
-                let tp = headers
+                let header = headers
                     .get("traceparent")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                tps.lock().unwrap().push(tp);
+                tp.lock().unwrap().push(header);
                 Json(h(req))
             }
         }),
@@ -46,14 +45,14 @@ where
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), traceparents)
 }
 
 async fn spawn_mock_rpc<F>(handler: F) -> String
 where
     F: Fn(Value) -> Value + Send + Sync + 'static,
 {
-    spawn_mock_rpc_with_traceparents(handler, Arc::new(Mutex::new(Vec::new()))).await
+    spawn_mock_rpc_with_headers(handler).await.0
 }
 
 fn build_gateway(
@@ -188,58 +187,58 @@ async fn bitcoin_regtest_quorum_emits_verified_attestation_and_rejects_disagreem
 
 #[tokio::test]
 async fn ethereum_anvil_quorum_enforces_finalized_block_and_emits_attestation() {
-    let _ = arkhe_telemetry::init("arkhe-anchor-gateway-test", "info").await;
-    let parent_trace_id = "7d5a9e1f2c3b4a596877665544332211";
-    let mut incoming_w3c = HashMap::new();
-    incoming_w3c.insert(
-        "traceparent".to_string(),
-        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
-    );
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-anchor-gateway-test", "info").await;
+        })
+        .await;
 
     let tx_hash = format!("0x{}", "aa".repeat(32));
     let block_hash = format!("0x{}", "bb".repeat(32));
     let state_root = format!("0x{}", "cc".repeat(32));
-    let observed_traceparents = Arc::new(Mutex::new(Vec::new()));
 
-    let make_eth_rpc = |finalized_hex: &'static str, tps: Arc<Mutex<Vec<Option<String>>>>| {
+    let make_eth_rpc = |finalized_hex: &'static str| {
         let tx_hash = tx_hash.clone();
         let block_hash = block_hash.clone();
         let state_root = state_root.clone();
-        spawn_mock_rpc_with_traceparents(
-            move |req| {
-                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                match method {
-                    "eth_sendRawTransaction" => json!({"jsonrpc":"2.0","id":1,"result": tx_hash}),
-                    "eth_getTransactionReceipt" => json!({
-                        "jsonrpc":"2.0","id":1,
-                        "result": { "status": "0x1", "blockNumber": "0x64", "blockHash": block_hash }
-                    }),
-                    "eth_getBlockByNumber" => {
-                        let arg = req
-                            .pointer("/params/0")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if arg == "finalized" {
-                            json!({"jsonrpc":"2.0","id":1,"result": { "number": finalized_hex, "hash": block_hash }})
-                        } else {
-                            json!({"jsonrpc":"2.0","id":1,"result": { "number": "0x64", "hash": block_hash, "stateRoot": state_root }})
-                        }
-                    }
-                    _ => {
-                        json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}})
+        spawn_mock_rpc_with_headers(move |req| {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "eth_sendRawTransaction" => json!({"jsonrpc":"2.0","id":1,"result": tx_hash}),
+                "eth_getTransactionReceipt" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": { "status": "0x1", "blockNumber": "0x64", "blockHash": block_hash }
+                }),
+                "eth_getBlockByNumber" => {
+                    let arg = req
+                        .pointer("/params/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if arg == "finalized" {
+                        json!({"jsonrpc":"2.0","id":1,"result": { "number": finalized_hex, "hash": block_hash }})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":1,"result": { "number": "0x64", "hash": block_hash, "stateRoot": state_root }})
                     }
                 }
-            },
-            tps,
-        )
+                _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}),
+            }
+        })
     };
 
-    let rpc1 = make_eth_rpc("0x65", Arc::clone(&observed_traceparents)).await;
-    let rpc2 = make_eth_rpc("0x66", Arc::clone(&observed_traceparents)).await;
+    let (rpc1, rpc1_traceparents) = make_eth_rpc("0x65").await;
+    let (rpc2, rpc2_traceparents) = make_eth_rpc("0x66").await;
     let (gateway, policy) = build_gateway(vec![], vec![rpc1, rpc2], vec![]);
 
-    let anchor_span = tracing::info_span!("test.ethereum_anchor_quorum");
-    arkhe_telemetry::restore_parent(&anchor_span, &incoming_w3c);
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    let anchor_span = tracing::info_span!("test.anchor_gateway.ethereum_quorum");
+    arkhe_telemetry::restore_parent(&anchor_span, &incoming_trace);
+
     let att = gateway
         .anchor(AnchorRequest {
             chain_id: "eip155:31337".into(),
@@ -257,26 +256,27 @@ async fn ethereum_anvil_quorum_enforces_finalized_block_and_emits_attestation() 
     assert_eq!(att.chain, AnchorChain::Ethereum);
     assert_eq!(att.finalized_block_height, 0x64);
     att.verify(&policy).expect("offline verify");
-    {
-        let recorded = observed_traceparents.lock().unwrap();
+
+    for (label, observed) in [("rpc1", &rpc1_traceparents), ("rpc2", &rpc2_traceparents)] {
+        let headers = observed.lock().unwrap();
         assert!(
-            !recorded.is_empty(),
-            "mock RPC deve registrar chamadas HTTP de saída"
+            !headers.is_empty(),
+            "{label} deve ter recebido ao menos uma chamada JSON-RPC"
         );
-        for tp in recorded.iter() {
-            let received_tp = tp
-                .as_deref()
-                .expect("mock RPC Ethereum deve receber cabeçalho W3C traceparent");
+        for tp in headers.iter() {
+            let received = tp.as_deref().unwrap_or_else(|| {
+                panic!("{label} deve receber cabeçalho W3C traceparent em todas as chamadas RPC")
+            });
             assert!(
-                received_tp.starts_with(&format!("00-{parent_trace_id}-")),
-                "traceparent no mock RPC deve preservar trace_id pai, recebido: {received_tp}"
+                received.starts_with(&format!("00-{parent_trace_id}-")),
+                "traceparent em {label} deve preservar o trace_id pai, obtido: {received}"
             );
         }
     }
 
     // Non-finalized block (block 0x64 > finalized 0x60) must fail closed.
-    let unfin1 = make_eth_rpc("0x60", Arc::new(Mutex::new(Vec::new()))).await;
-    let unfin2 = make_eth_rpc("0x60", Arc::new(Mutex::new(Vec::new()))).await;
+    let (unfin1, _) = make_eth_rpc("0x60").await;
+    let (unfin2, _) = make_eth_rpc("0x60").await;
     let (unfin_gw, _) = build_gateway(vec![], vec![unfin1, unfin2], vec![]);
     let err = unfin_gw
         .anchor(AnchorRequest {

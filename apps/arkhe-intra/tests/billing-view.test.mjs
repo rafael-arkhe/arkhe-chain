@@ -6,11 +6,14 @@ import { fileURLToPath } from 'node:url';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
+  buildBillingViewQuery,
   buildStripePath,
   computeQuotaBarSegments,
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  openExternalPortalUrl,
+  parseBillingViewQuery,
   pickNextAlertThreshold,
   resolvePanelState,
   toAlertRowDrafts,
@@ -503,5 +506,249 @@ test('billing UI surface contracts: invoice status filter, ID/period search, CSV
   assert.ok(
     page.includes('Limpar filtros') && page.includes('handleClearInvoiceFilters'),
     'contextual empty state must provide Limpar filtros recovery button',
+  );
+});
+
+test('parseBillingViewQuery normalizes cycle, granularity, status, q, billing and falls back to defaults on invalid values', () => {
+  assert.deepEqual(parseBillingViewQuery(''), {
+    cycle: '',
+    granularity: 'daily',
+    status: 'all',
+    q: '',
+    billing: null,
+  });
+
+  assert.deepEqual(
+    parseBillingViewQuery(
+      new URLSearchParams('cycle=2026-03&granularity=MONTHLY&status=PAID&q=%20in_2026_03%20&billing=SUCCESS'),
+    ),
+    {
+      cycle: '2026-03',
+      granularity: 'monthly',
+      status: 'paid',
+      q: 'in_2026_03',
+      billing: 'success',
+    },
+  );
+
+  // Invalid values must fall back safely to defaults
+  assert.deepEqual(
+    parseBillingViewQuery(
+      '?cycle=2026-13&granularity=yearly&status=unknown&q=%20%20%20&billing=pending',
+      { defaultCycle: '2026-12' },
+    ),
+    {
+      cycle: '2026-12',
+      granularity: 'daily',
+      status: 'all',
+      q: '',
+      billing: null,
+    },
+  );
+
+  // Out-of-window cycle falls back to defaultCycle when allowedCycles is supplied
+  assert.deepEqual(
+    parseBillingViewQuery(new URLSearchParams('cycle=2025-01&billing=canceled'), {
+      defaultCycle: '2026-12',
+      allowedCycles: ['2026-12', '2026-11', '2026-10', '2026-09'],
+    }),
+    {
+      cycle: '2026-12',
+      granularity: 'daily',
+      status: 'all',
+      q: '',
+      billing: 'canceled',
+    },
+  );
+
+  // Allowed cycle is preserved when present in allowedCycles
+  assert.deepEqual(
+    parseBillingViewQuery(new URLSearchParams('cycle=2026-10&status=uncollectible'), {
+      defaultCycle: '2026-12',
+      allowedCycles: ['2026-12', '2026-11', '2026-10', '2026-09'],
+    }),
+    {
+      cycle: '2026-10',
+      granularity: 'daily',
+      status: 'uncollectible',
+      q: '',
+      billing: null,
+    },
+  );
+});
+
+test('buildBillingViewQuery omits defaults and preserves billing=success|canceled until explicit dismissal', () => {
+  // All defaults produce empty query string
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-12', granularity: 'daily', status: 'all', q: '   ' },
+      undefined,
+      { defaultCycle: '2026-12' },
+    ),
+    '',
+  );
+
+  // Non-default filters are serialized cleanly and trimmed
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-10', granularity: 'monthly', status: 'open', q: '  in_123  ' },
+      undefined,
+      { defaultCycle: '2026-12' },
+    ),
+    'cycle=2026-10&granularity=monthly&status=open&q=in_123',
+  );
+
+  // Preserves billing=success|canceled from existingParams while updating filters
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-11', granularity: 'daily', status: 'paid', q: '' },
+      new URLSearchParams('billing=success&status=open&q=old'),
+      { defaultCycle: '2026-12' },
+    ),
+    'billing=success&cycle=2026-11&status=paid',
+  );
+
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-12', granularity: 'daily', status: 'all', q: '' },
+      new URLSearchParams('billing=canceled&utm_source=stripe'),
+      { defaultCycle: '2026-12' },
+    ),
+    'billing=canceled&utm_source=stripe',
+  );
+
+  // Explicit billing: null clears ?billing= while preserving active filters
+  assert.equal(
+    buildBillingViewQuery(
+      { cycle: '2026-11', granularity: 'monthly', status: 'void', q: '2026', billing: null },
+      new URLSearchParams('billing=success'),
+      { defaultCycle: '2026-12' },
+    ),
+    'cycle=2026-11&granularity=monthly&status=void&q=2026',
+  );
+});
+
+test('billing UI surface contracts: URL query sync via parseBillingViewQuery, buildBillingViewQuery, useSearchParams, router.replace, and Suspense', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(
+    page.includes('parseBillingViewQuery('),
+    '/faturamento must hydrate filters and checkout return banner via parseBillingViewQuery',
+  );
+  assert.ok(
+    page.includes('buildBillingViewQuery('),
+    '/faturamento must serialize filter updates via buildBillingViewQuery',
+  );
+  assert.ok(
+    page.includes('useSearchParams'),
+    '/faturamento must read URL search params via useSearchParams',
+  );
+  assert.ok(
+    page.includes('useRouter') && page.includes('router.replace(') && page.includes('{ scroll: false }'),
+    '/faturamento must update URL via router.replace(..., { scroll: false })',
+  );
+  assert.match(
+    page,
+    /<Suspense\b[^>]*>[\s\S]*?<\/Suspense>/,
+    '/faturamento must wrap useSearchParams consumer in <Suspense>',
+  );
+  assert.equal(
+    page.includes('window.location.search'),
+    false,
+    '/faturamento must not use ad-hoc window.location.search reading',
+  );
+  assert.ok(
+    page.includes('billing: null') && page.includes('Dispensar aviso'),
+    '/faturamento must clear ?billing= only after explicit banner dismissal',
+  );
+});
+
+test('openExternalPortalUrl validates http(s) protocol and distinguishes opened vs blocked pop-ups', () => {
+  const calls = [];
+  const fakeWindow = { closed: false };
+
+  const openedHttps = openExternalPortalUrl(
+    'https://billing.stripe.com/p/session/test_123',
+    (url, target, features) => {
+      calls.push({ url, target, features });
+      return fakeWindow;
+    },
+  );
+  assert.equal(openedHttps, 'opened');
+  assert.deepEqual(calls, [
+    {
+      url: 'https://billing.stripe.com/p/session/test_123',
+      target: '_blank',
+      features: 'noopener,noreferrer',
+    },
+  ]);
+
+  const openedHttp = openExternalPortalUrl('http://127.0.0.1:4242/portal', () => fakeWindow);
+  assert.equal(openedHttp, 'opened');
+
+  // Pop-up blocked: window.open returns null or undefined or throws
+  assert.equal(
+    openExternalPortalUrl('https://billing.stripe.com/p/session/blocked', () => null),
+    'blocked',
+  );
+  assert.equal(
+    openExternalPortalUrl('https://billing.stripe.com/p/session/blocked', () => undefined),
+    'blocked',
+  );
+  assert.equal(
+    openExternalPortalUrl('https://billing.stripe.com/p/session/blocked', () => {
+      throw new Error('popup blocked');
+    }),
+    'blocked',
+  );
+
+  // Invalid or unsafe protocols must return invalid and never call openFn
+  let unsafeCalls = 0;
+  const spy = () => {
+    unsafeCalls += 1;
+    return fakeWindow;
+  };
+  for (const badUrl of [
+    '',
+    '   ',
+    'not-a-url',
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'ftp://billing.stripe.com/portal',
+  ]) {
+    assert.equal(
+      openExternalPortalUrl(badUrl, spy),
+      'invalid',
+      `expected invalid for url=${JSON.stringify(badUrl)}`,
+    );
+  }
+  assert.equal(unsafeCalls, 0, 'openFn must never be called for invalid or non-http(s) URLs');
+});
+
+test('billing UI surface contracts: portal pop-up fallback via openExternalPortalUrl without blind window.open', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(
+    page.includes('openExternalPortalUrl('),
+    'handleOpenPortal must delegate opening the portal URL to openExternalPortalUrl',
+  );
+  assert.equal(
+    page.includes('window.open('),
+    false,
+    'app/faturamento/page.tsx must not call window.open(...) directly without checking its return value',
+  );
+  assert.ok(
+    page.includes("outcome === 'blocked'") && page.includes('setPortalFallbackUrl(result.url)'),
+    'handleOpenPortal must store portalFallbackUrl when the browser blocks the pop-up',
+  );
+  assert.ok(
+    page.includes('setPortalFallbackUrl(null)'),
+    'handleOpenPortal must clear any previous portalFallbackUrl before a new attempt',
+  );
+  assert.ok(
+    page.includes('<a href={portalFallbackUrl} target="_blank" rel="noopener noreferrer">'),
+    'blocked portal pop-up notice must render a direct fallback link with noopener noreferrer',
   );
 });

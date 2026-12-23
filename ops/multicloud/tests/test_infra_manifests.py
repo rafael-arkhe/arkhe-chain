@@ -2123,6 +2123,199 @@ class InfraManifestTests(unittest.TestCase):
                             f"Recurso renderizado ({cloud}) ausente em namespaceResourceWhitelist: {pair}",
                         )
 
+    def test_cnpg_pgbouncer_pitr_and_zero_downtime_contract(self):
+        cloud_dir = ROOT / "packaging/core/deploy/cloud"
+        pg_ha_path = cloud_dir / "postgres-ha.yaml"
+        deploy_path = cloud_dir / "deployment.yaml"
+        netpol_path = cloud_dir / "networkpolicy.yaml"
+        validator_path = cloud_dir / "validate_cloud_manifests.py"
+        events_outbox_path = ROOT / "apps/arkhe-ask/src/events_outbox.rs"
+
+        for path in (pg_ha_path, deploy_path, netpol_path, validator_path, events_outbox_path):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        # 1. CNPG Cluster + ScheduledBackup + Pooler em packaging/core/deploy/cloud/postgres-ha.yaml
+        docs = [
+            doc
+            for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        by_kind = {doc.get("kind"): doc for doc in docs}
+        self.assertEqual(
+            set(by_kind.keys()),
+            {"Cluster", "ScheduledBackup", "Pooler"},
+            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar Cluster, ScheduledBackup e Pooler",
+        )
+
+        pitr_profile = yaml.safe_load(PITR_WAL_PROFILE.read_text(encoding="utf-8"))
+        expected_archive_timeout = pitr_profile["spec"]["postgresql"]["archive_timeout"]
+        self.assertEqual(expected_archive_timeout, "60s")
+
+        cluster = by_kind["Cluster"]
+        cluster_spec = cluster.get("spec", {})
+        pg_params = cluster_spec.get("postgresql", {}).get("parameters", {})
+        self.assertEqual(
+            pg_params.get("archive_timeout"),
+            expected_archive_timeout,
+            "postgres-ha.yaml deve alinhar archive_timeout=60s com pitr-wal-profile.yaml",
+        )
+        self.assertEqual(
+            pg_params.get("wal_level"),
+            "replica",
+            "postgres-ha.yaml deve declarar wal_level: replica",
+        )
+        barman = cluster_spec.get("backup", {}).get("barmanObjectStore", {})
+        self.assertTrue(
+            barman.get("s3Credentials", {}).get("inheritFromIAMRole") is True,
+            "postgres-ha.yaml deve configurar s3Credentials.inheritFromIAMRole: true",
+        )
+
+        sched = by_kind["ScheduledBackup"]
+        self.assertEqual(
+            sched.get("spec", {}).get("method"),
+            "barmanObjectStore",
+            "ScheduledBackup arkhe-postgres-daily-backup deve declarar method: barmanObjectStore",
+        )
+        self.assertEqual(
+            sched.get("spec", {}).get("cluster", {}).get("name"),
+            cluster.get("metadata", {}).get("name"),
+        )
+
+        pooler = by_kind["Pooler"]
+        self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
+        self.assertEqual(pooler.get("metadata", {}).get("name"), "arkhe-postgres-pooler-rw")
+        pooler_spec = pooler.get("spec", {})
+        self.assertEqual(pooler_spec.get("cluster", {}).get("name"), "arkhe-postgres")
+        self.assertEqual(pooler_spec.get("type"), "rw")
+        self.assertGreaterEqual(pooler_spec.get("instances", 0), 2)
+        pgbouncer = pooler_spec.get("pgbouncer", {})
+        self.assertEqual(pgbouncer.get("poolMode"), "transaction")
+        pgb_params = pgbouncer.get("parameters", {})
+        self.assertEqual(str(pgb_params.get("max_client_conn")), "1000")
+        self.assertEqual(str(pgb_params.get("default_pool_size")), "25")
+        ignore_params = {
+            item.strip()
+            for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
+            if item.strip()
+        }
+        self.assertTrue(
+            {"extra_float_digits", "options"}.issubset(ignore_params),
+            f"Pooler deve ignorar extra_float_digits e options, obtido: {ignore_params}",
+        )
+
+        # 2. deployment.yaml conecta ao Pooler na porta 6432 com ARKHE_PG_TRANSACTION_POOLING=true
+        deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+        containers = deploy["spec"]["template"]["spec"]["containers"]
+        verify_container = next(c for c in containers if c.get("name") == "verify")
+        env_by_name = {entry["name"]: entry for entry in verify_container.get("env", [])}
+        db_url = str(env_by_name.get("DATABASE_URL", {}).get("value", ""))
+        self.assertIn(
+            "arkhe-postgres-pooler-rw",
+            db_url,
+            "deployment.yaml deve conectar DATABASE_URL ao serviço arkhe-postgres-pooler-rw",
+        )
+        self.assertIn(
+            ":6432",
+            db_url,
+            "deployment.yaml deve conectar DATABASE_URL na porta 6432 do Pooler",
+        )
+        self.assertEqual(
+            str(env_by_name.get("ARKHE_PG_TRANSACTION_POOLING", {}).get("value", "")).lower(),
+            "true",
+            "deployment.yaml deve manter ARKHE_PG_TRANSACTION_POOLING='true'",
+        )
+
+        # 3. networkpolicy.yaml restringe egress ao Pooler (TCP 6432) sem acesso direto à porta 5432
+        netpol = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+        egress_rules = netpol.get("spec", {}).get("egress", [])
+        pooler_egress_ok = False
+        for rule in egress_rules:
+            ports = [p.get("port") for p in rule.get("ports", [])]
+            self.assertNotIn(
+                5432,
+                ports,
+                "networkpolicy.yaml não deve permitir egress direto na porta 5432",
+            )
+            for peer in rule.get("to", []):
+                labels = peer.get("podSelector", {}).get("matchLabels", {})
+                if labels.get("cnpg.io/poolerName") == "arkhe-postgres-pooler-rw" and 6432 in ports:
+                    pooler_egress_ok = True
+        self.assertTrue(
+            pooler_egress_ok,
+            "networkpolicy.yaml deve restringir egress de DB ao Pooler (cnpg.io/poolerName: arkhe-postgres-pooler-rw, TCP 6432)",
+        )
+
+        # 4. validate_cloud_manifests.py executa sem falhas
+        val_res = subprocess.run(
+            [sys.executable, "-B", str(validator_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            val_res.returncode,
+            0,
+            f"validate_cloud_manifests.py falhou:\nSTDOUT: {val_res.stdout}\nSTDERR: {val_res.stderr}",
+        )
+
+        # 5. Paridade entre DEFAULT_MIGRATION_DIRS e .github/workflows/multicloud-validate.yml (pull_request.paths)
+        mig_script_path = ROOT / "scripts/check_sql_migrations_zero_downtime.py"
+        spec = importlib.util.spec_from_file_location(
+            "check_sql_migrations_zero_downtime", mig_script_path
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mig_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mig_mod
+        try:
+            spec.loader.exec_module(mig_mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+        default_migration_dirs = tuple(mig_mod.DEFAULT_MIGRATION_DIRS)
+        self.assertGreaterEqual(len(default_migration_dirs), 5)
+
+        multicloud_wf = yaml.safe_load(MULTICLOUD_WORKFLOW.read_text(encoding="utf-8"))
+        on_section = multicloud_wf.get("on") or multicloud_wf.get(True) or {}
+        pr_paths = set(on_section.get("pull_request", {}).get("paths", []))
+        missing_migration_paths = [
+            f"{mig_dir}/**" for mig_dir in default_migration_dirs if f"{mig_dir}/**" not in pr_paths
+        ]
+        self.assertEqual(
+            missing_migration_paths,
+            [],
+            f"multicloud-validate.yml pull_request.paths omite diretórios de DEFAULT_MIGRATION_DIRS: {missing_migration_paths}",
+        )
+
+        # 6. SplitPgPoolsConfig em events_outbox.rs usa parse_pg_connect_options + connect_with (sem .connect direto)
+        events_outbox_src = events_outbox_path.read_text(encoding="utf-8")
+        self.assertIn(
+            "parse_pg_connect_options",
+            events_outbox_src,
+            "events_outbox.rs deve construir PgConnectOptions via parse_pg_connect_options",
+        )
+        self.assertIn(
+            "default_statement_cache_capacity",
+            events_outbox_src,
+            "events_outbox.rs deve aplicar default_statement_cache_capacity()",
+        )
+        self.assertIn(
+            ".connect_with(",
+            events_outbox_src,
+            "SplitPgPoolsConfig::connect deve usar .connect_with(...) em vez de .connect(database_url)",
+        )
+        self.assertNotIn(
+            ".connect(database_url)",
+            events_outbox_src,
+            "SplitPgPoolsConfig::connect não deve chamar .connect(database_url) direto sem statement_cache_capacity(0)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

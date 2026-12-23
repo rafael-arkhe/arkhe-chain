@@ -91,12 +91,12 @@ async fn spawn_mock_http_server(
                     let (k, v) = l.split_once(':')?;
                     k.trim()
                         .eq_ignore_ascii_case("traceparent")
-                        .then(|| v.trim().to_owned())
+                        .then(|| v.trim().to_string())
                 });
                 traceparents
                     .lock()
                     .unwrap()
-                    .push((path.to_owned(), traceparent));
+                    .push((path.to_string(), traceparent));
                 let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
                 let body: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
 
@@ -241,13 +241,12 @@ fn build_config(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_closed_on_unmapped() {
-    let _ = arkhe_telemetry::init("arkhe-broker-daemon-test", "info").await;
-    let parent_trace_id = "6e0c63257de34c92bf9efcd03927272e";
-    let mut incoming_w3c = HashMap::new();
-    incoming_w3c.insert(
-        "traceparent".to_string(),
-        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
-    );
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-broker-daemon-test", "info").await;
+        })
+        .await;
 
     let dir = temp_dir("provider-kms");
     let uid = current_effective_uid().unwrap();
@@ -337,9 +336,20 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         kms_signer.clone(),
     );
 
-    let exec_span = tracing::info_span!("test.broker_provider_and_kms");
-    arkhe_telemetry::restore_parent(&exec_span, &incoming_w3c);
-    let outcome = daemon.process_one(now).instrument(exec_span).await.unwrap();
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    let broker_span = tracing::info_span!("test.broker_daemon.provider_and_kms");
+    arkhe_telemetry::restore_parent(&broker_span, &incoming_trace);
+
+    let outcome = daemon
+        .process_one(now)
+        .instrument(broker_span.clone())
+        .await
+        .unwrap();
     let ProcessOutcome::Succeeded { receipt, .. } = outcome else {
         panic!("expected Succeeded, got {outcome:?}");
     };
@@ -350,6 +360,33 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
     let sig = Signature::from_slice(&sig_bytes).unwrap();
     vk.verify_strict(&receipt.signing_bytes(), &sig)
         .expect("KMS-signed broker receipt must verify strictly");
+
+    // Direct idempotency probe under the active span must also propagate W3C traceparent.
+    let direct_idem = registry
+        .query_idempotency("agent-prod", op_id, "publish", "prod-api")
+        .instrument(broker_span)
+        .await
+        .unwrap();
+    assert!(matches!(
+        direct_idem,
+        ProviderQueryOutcome::ConfirmedCompleted { .. }
+    ));
+    {
+        let observed = traceparents.lock().unwrap();
+        for expected_path in ["/provider/execute", "/kms/sign", "/provider/idempotency"] {
+            let received_tp = observed
+                .iter()
+                .find(|(path, _)| path == expected_path)
+                .and_then(|(_, tp)| tp.as_deref())
+                .unwrap_or_else(|| {
+                    panic!("endpoint {expected_path} deve receber cabeçalho W3C traceparent")
+                });
+            assert!(
+                received_tp.starts_with(&format!("00-{parent_trace_id}-")),
+                "traceparent em {expected_path} deve preservar o trace_id pai, obtido: {received_tp}"
+            );
+        }
+    }
 
     // 2. Unmapped action/scope fails closed on both execute and query_idempotency.
     let unmapped_job = LeasedBrokerJob {
@@ -416,7 +453,8 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         config.max_reconcile_attempts,
     );
     let reconcile_span = tracing::info_span!("test.broker_reconcile_idempotency");
-    arkhe_telemetry::restore_parent(&reconcile_span, &incoming_w3c);
+    arkhe_telemetry::restore_parent(&reconcile_span, &incoming_trace);
+    traceparents.lock().unwrap().clear();
     let report = reconciler
         .reconcile_once()
         .instrument(reconcile_span)
@@ -427,19 +465,17 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
 
     {
         let recorded = traceparents.lock().unwrap();
-        for expected_path in ["/provider/execute", "/kms/sign", "/provider/idempotency"] {
-            let received_tp = recorded
-                .iter()
-                .find(|(path, _)| path == expected_path)
-                .and_then(|(_, tp)| tp.as_deref())
-                .unwrap_or_else(|| {
-                    panic!("mock HTTP em {expected_path} deve receber cabeçalho W3C traceparent")
-                });
-            assert!(
-                received_tp.starts_with(&format!("00-{parent_trace_id}-")),
-                "traceparent em {expected_path} deve preservar trace_id pai, recebido: {received_tp}"
+        let received_tp = recorded
+            .iter()
+            .find(|(path, _)| path == "/provider/idempotency")
+            .and_then(|(_, tp)| tp.as_deref())
+            .expect(
+                "reconciler deve propagar cabeçalho W3C traceparent para /provider/idempotency",
             );
-        }
+        assert!(
+            received_tp.starts_with(&format!("00-{parent_trace_id}-")),
+            "traceparent no reconciler deve preservar trace_id pai, recebido: {received_tp}"
+        );
     }
 
     // 4. Tampered sealed qualification digest holds effect execution fail-closed.

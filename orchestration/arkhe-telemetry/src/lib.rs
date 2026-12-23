@@ -696,17 +696,17 @@ pub fn current_w3c_headers() -> Vec<(&'static str, String)> {
     headers
 }
 
-/// Aplica os cabeçalhos W3C (`traceparent` e opcionalmente `tracestate`) retornados por
-/// [`current_w3c_headers`] a um construtor ou portador de requisição HTTP, preservando
-/// cabeçalhos já definidos explicitamente quando `has_header` retornar `true`.
-pub fn apply_w3c_trace_headers<T, H, F>(mut target: T, mut has_header: H, mut set_header: F) -> T
+/// Aplica os cabeçalhos W3C (`traceparent` e opcionalmente `tracestate`) do span ativo
+/// a um construtor ou mapa de cabeçalhos de requisição HTTP sem sobrescrever cabeçalhos
+/// já definidos explicitamente pelo chamador.
+pub fn apply_w3c_trace_headers<B, H, F>(mut target: B, mut has_header: H, mut set_header: F) -> B
 where
-    H: FnMut(&T, &'static str) -> bool,
-    F: FnMut(T, &'static str, String) -> T,
+    H: FnMut(&B, &'static str) -> bool,
+    F: FnMut(B, &'static str, &str) -> B,
 {
     for (name, value) in current_w3c_headers() {
         if !has_header(&target, name) {
-            target = set_header(target, name, value);
+            target = set_header(target, name, &value);
         }
     }
     target
@@ -1428,7 +1428,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_w3c_trace_headers_injects_active_headers_without_overwriting_explicit_ones() {
+    fn apply_w3c_trace_headers_injects_active_context_without_overwriting_explicit_headers() {
         use opentelemetry::trace::TracerProvider as _;
         use opentelemetry_sdk::propagation::TraceContextPropagator;
         use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
@@ -1444,70 +1444,72 @@ mod tests {
         );
 
         tracing::subscriber::with_default(subscriber, || {
-            // Sem span ativo: no-op.
+            // Sem span ativo, não injeta nenhum cabeçalho.
             let empty = apply_w3c_trace_headers(
                 HashMap::<String, String>::new(),
-                |map, key| map.keys().any(|k| k.eq_ignore_ascii_case(key)),
-                |mut map, key, value| {
-                    map.insert(key.to_string(), value);
+                |map, name| map.keys().any(|k| k.eq_ignore_ascii_case(name)),
+                |mut map, name, value| {
+                    map.insert(name.to_string(), value.to_string());
                     map
                 },
             );
             assert!(empty.is_empty());
 
-            let parent_trace_id = "0af7651916cd43dd8448eb211c80319c";
+            let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
             let mut incoming = HashMap::new();
             incoming.insert(
                 "traceparent".to_string(),
-                format!("00-{parent_trace_id}-b7ad6b7169203331-01"),
+                format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
             );
-            incoming.insert("tracestate".to_string(), "arkhe=apply-test".to_string());
+            incoming.insert("tracestate".to_string(), "arkhe=apply-unit".to_string());
 
             let span = tracing::info_span!("outbound.http");
             restore_parent(&span, &incoming);
             let _entered = span.enter();
 
-            // Sem cabeçalhos explícitos: ambos são injetados.
+            // Injeta traceparent e tracestate quando ausentes.
             let injected = apply_w3c_trace_headers(
                 HashMap::<String, String>::new(),
-                |map, key| map.keys().any(|k| k.eq_ignore_ascii_case(key)),
-                |mut map, key, value| {
-                    map.insert(key.to_string(), value);
+                |map, name| map.keys().any(|k| k.eq_ignore_ascii_case(name)),
+                |mut map, name, value| {
+                    map.insert(name.to_string(), value.to_string());
                     map
                 },
             );
-            let traceparent = injected
-                .get("traceparent")
-                .expect("traceparent deve ser injetado");
             assert!(
-                traceparent.starts_with(&format!("00-{parent_trace_id}-")),
-                "traceparent inesperado: {traceparent}"
+                injected
+                    .get("traceparent")
+                    .is_some_and(|v| v.starts_with(&format!("00-{parent_trace_id}-"))),
+                "traceparent deve propagar o trace_id ativo: {injected:?}"
             );
             assert_eq!(
                 injected.get("tracestate").map(String::as_str),
-                Some("arkhe=apply-test")
+                Some("arkhe=apply-unit")
             );
 
-            // Com traceparent explícito: não sobrescreve traceparent, mas injeta tracestate ausente.
+            // Preserva cabeçalho explícito pré-existente sem sobrescrever.
             let explicit_tp = "00-11111111111111111111111111111111-2222222222222222-01";
-            let mut prefilled = HashMap::new();
-            prefilled.insert("Traceparent".to_string(), explicit_tp.to_string());
+            let mut preset = HashMap::new();
+            preset.insert("TraceParent".to_string(), explicit_tp.to_string());
             let preserved = apply_w3c_trace_headers(
-                prefilled,
-                |map, key| map.keys().any(|k| k.eq_ignore_ascii_case(key)),
-                |mut map, key, value| {
-                    map.insert(key.to_string(), value);
+                preset,
+                |map, name| map.keys().any(|k| k.eq_ignore_ascii_case(name)),
+                |mut map, name, value| {
+                    map.insert(name.to_string(), value.to_string());
                     map
                 },
             );
             assert_eq!(
-                preserved.get("Traceparent").map(String::as_str),
+                preserved.get("TraceParent").map(String::as_str),
                 Some(explicit_tp)
             );
-            assert!(!preserved.contains_key("traceparent"));
+            assert!(
+                !preserved.contains_key("traceparent"),
+                "não deve duplicar nem sobrescrever traceparent explícito"
+            );
             assert_eq!(
                 preserved.get("tracestate").map(String::as_str),
-                Some("arkhe=apply-test")
+                Some("arkhe=apply-unit")
             );
         });
 

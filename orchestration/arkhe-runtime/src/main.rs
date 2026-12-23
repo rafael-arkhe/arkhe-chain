@@ -440,6 +440,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "FederationQuarantineServiceServer mTLS listening"
             );
         }
+        let fleet_ood_cfg = coord.config().fleet_ood_reporter.as_ref();
+        let fleet_ood_policy_id =
+            fleet_ood_cfg.map(|cfg| format!("0x{}", hex::encode(cfg.policy_id)));
+        let fleet_ood_registry_address = fleet_ood_cfg.map(|cfg| cfg.registry_address.as_str());
         tracing::info!(
             tenant = %tenant_id,
             audit_path = ?coord.config().correlated_audit_path,
@@ -448,7 +452,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             failed_endpoints = prewarm.failed_endpoints.len(),
             seam_s7_enabled = coord.config().seam_s7.is_some(),
             seam_s7_strict = coord.config().seam_s7.as_ref().is_some_and(|s| s.strict),
-            "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON audit, Seam S7 publisher wiring, and FleetEmergentEffectAggregator"
+            fleet_ood_reporter_enabled = fleet_ood_cfg.is_some(),
+            fleet_ood_reporter_strict = fleet_ood_cfg.is_some_and(|cfg| cfg.strict),
+            fleet_ood_policy_id = ?fleet_ood_policy_id,
+            fleet_ood_registry_address = ?fleet_ood_registry_address,
+            "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON audit, Seam S7 publisher wiring, FleetOodDemotionReporter wiring, and FleetEmergentEffectAggregator"
         );
         spawned
     } else {
