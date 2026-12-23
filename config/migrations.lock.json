@@ -66,14 +66,35 @@
     },
     "arkhe-ritual": {
       "directory": "integration/arkhe-ritual/migrations",
-      "rls_roles": [],
-      "rls_tables": [],
+      "rls_roles": [
+        "arkhe_ritual_app",
+        "arkhe_ritual_worker",
+        "arkhe_ritual_admin"
+      ],
+      "rls_tables": [
+        "ritual_control",
+        "ritual_policies",
+        "ritual_destination_keys",
+        "ritual_fee_accounts",
+        "ritual_challenges",
+        "ritual_effects",
+        "ritual_authorizations",
+        "ritual_outbox",
+        "ritual_fee_ledger",
+        "ritual_attempts",
+        "ritual_destination_receipts",
+        "ritual_log_leaves",
+        "ritual_stripe_requests",
+        "ritual_tenant_mmr_state",
+        "ritual_log_mmr_nodes"
+      ],
       "rls_exempt_tables": [],
       "append_only_roles": [],
       "migrations": {
         "20261201000001_ritual.sql": "e92b5f967a184422ddb10300afdff621ec0f36254d0a36a2c9351b5dd8eafbca",
         "20261201000002_stripe_test.sql": "b8e6da3b7a9cc61ceecd207590a7217fdef7c1d821b37e57b80ab45febf3252a",
-        "20261219000003_tenant_mmr_state.sql": "09e8a8609e117fbba705b34e47ea0235406617ccd3a208ecf80c005eb37820f1"
+        "20261219000003_tenant_mmr_state.sql": "09e8a8609e117fbba705b34e47ea0235406617ccd3a208ecf80c005eb37820f1",
+        "20261220000004_ritual_rls_and_roles.sql": "17ff0b278323ca8088b04efc27d9fe4123d8e8f02ea6830d48207bff0979b45e"
       }
     },
     "cloud-billing": {
