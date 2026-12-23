@@ -944,14 +944,19 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     );
   }
 
-  const fileSelectorBtnRule = rules.get('input::file-selector-button');
+  const fileSelectorRule = rules.get('input::file-selector-button');
   const fileSelectorBorderDecl =
-    fileSelectorBtnRule?.get('border-color') ?? fileSelectorBtnRule?.get('border');
+    fileSelectorRule?.get('border-color') ?? fileSelectorRule?.get('border');
   assert.ok(
     fileSelectorBorderDecl,
     'input::file-selector-button must declare border-color or border',
   );
   const fileSelectorBorder = extractColor(fileSelectorBorderDecl);
+  assert.notEqual(
+    fileSelectorBorder,
+    '#dbe5f5',
+    'WCAG 2.2 SC 1.4.11: input::file-selector-button must not use low-contrast #dbe5f5 border',
+  );
   for (const bg of ['#fbfcff', '#edf2fc']) {
     const ratio = contrastRatio(fileSelectorBorder, bg);
     assert.ok(

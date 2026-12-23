@@ -1,7 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
-import { expectMelodicControlBorder } from '../testing/wcag-token-contract';
+import { expectAccessibleAmberControlBorder } from '../testing/wcag-token-contract';
 import { YoutubeMusicExplorer } from './youtube-music-explorer';
 
 describe('YoutubeMusicExplorer custom search action', () => {
@@ -76,9 +76,7 @@ describe('YoutubeMusicExplorer custom search action', () => {
     expect(fallbackLink).toBeTruthy();
     expect(fallbackLink?.getAttribute('href')).toBe(expectedUrl);
     expect(fallbackLink?.getAttribute('rel')).toBe('noopener noreferrer');
-    expectMelodicControlBorder(fallbackLink ?? null, 'YoutubeMusicExplorer Abrir busca no YT Music');
-    expect(fallbackLink?.classList.contains('melodic-control-border')).toBe(true);
-    expect(fallbackLink?.classList.contains('border-amber-500/30')).toBe(false);
+    expectAccessibleAmberControlBorder(fallbackLink ?? null, 'YoutubeMusicExplorer fallback link');
 
     const dismissBtn = Array.from(statusRegion?.querySelectorAll<HTMLButtonElement>('button') ?? []).find(
       (btn) => btn.textContent?.includes('Dispensar'),

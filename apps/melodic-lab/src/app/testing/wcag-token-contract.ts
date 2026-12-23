@@ -75,15 +75,16 @@ export const LEGACY_LOW_CONTRAST_CLASSES = [
 ] as const;
 
 export const MELODIC_CONTROL_BORDER_CLASS = 'melodic-control-border';
+export const ACCESSIBLE_AMBER_CONTROL_BORDER_CLASS = 'border-amber-400';
 
 export const LEGACY_LOW_CONTRAST_BORDER_CLASSES = [
   'border-slate-800',
   'border-slate-700',
   'hover:border-slate-700',
-  'border-amber-500/40',
-  'border-amber-500/30',
-  'border-amber-500/20',
   'border-amber-500/10',
+  'border-amber-500/20',
+  'border-amber-500/30',
+  'border-amber-500/40',
   'border-rose-500/40',
   'border-purple-500/40',
   'border-emerald-500/40',
@@ -103,6 +104,25 @@ export function expectMelodicControlBorder(
   expect(
     classList.contains(MELODIC_CONTROL_BORDER_CLASS),
     `Esperada classe canônica ${MELODIC_CONTROL_BORDER_CLASS} (>= 3:1 WCAG 2.2 SC 1.4.11) em ${label}`,
+  ).toBe(true);
+
+  for (const forbiddenClass of LEGACY_LOW_CONTRAST_BORDER_CLASSES) {
+    expect(
+      classList.contains(forbiddenClass),
+      `Classe de borda de baixo contraste ${forbiddenClass} não permitida em ${label}`,
+    ).toBe(false);
+  }
+}
+
+export function expectAccessibleAmberControlBorder(
+  element: Element | null,
+  label = 'controle interativo âmbar',
+): void {
+  expect(element, `Elemento esperado ausente (${label})`).toBeTruthy();
+  const classList = element!.classList;
+  expect(
+    classList.contains(ACCESSIBLE_AMBER_CONTROL_BORDER_CLASS),
+    `Esperada classe de borda âmbar acessível ${ACCESSIBLE_AMBER_CONTROL_BORDER_CLASS} (>= 3:1 WCAG 2.2 SC 1.4.11) em ${label}`,
   ).toBe(true);
 
   for (const forbiddenClass of LEGACY_LOW_CONTRAST_BORDER_CLASSES) {
