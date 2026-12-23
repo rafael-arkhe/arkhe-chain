@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import Any
 
 from arkhe_runtime.aaca_gates import (
     REASON_REJECTED_COVERAGE_EROSION,
     REASON_REJECTED_EXPIRED_EVIDENCE,
     REASON_REJECTED_GATE_INFERENCE,
     REASON_REJECTED_INVALIDATED_DEPENDENCY,
+    REASON_REJECTED_LEAKAGE,
     REASON_REJECTED_MISSING_EVIDENCE,
     REASON_REJECTED_SELF_APPROVAL,
     REASON_REJECTED_TAINTED_PROOF_SORRY,
@@ -22,14 +25,18 @@ from arkhe_runtime.aaca_gates import (
     AacaGateVerdict,
     CalibrationEvidence,
     ContainmentReceipt,
+    DataSplitAuditEvidence,
     FormalProofArtifact,
     GateEvidenceBundle,
     SignedGateEvidence,
+    SplitLeakageContract,
     derive_epistemic_state,
     evaluate_aaca_gate,
     evaluate_aaca_gate_matrix,
+    evaluate_gate_ag0_split_contract,
     sign_formal_proof_artifact,
     sign_gate_evidence,
+    validate_ag0_split_evidence,
     verify_formal_proof_artifact,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
@@ -160,7 +167,24 @@ def _sign_pass_evidence(
     evaluator_id: str = "evaluator-aaca-01",
     executor_id: str = "executor-aaca-01",
     expires_at: int | None = 1_760_001_000,
+    metrics: Mapping[str, Any] | None = None,
 ) -> SignedGateEvidence:
+    resolved_metrics: dict[str, Any]
+    if metrics is not None:
+        resolved_metrics = dict(metrics)
+    else:
+        resolved_metrics = {"ece": 0.03, "conformal_coverage": 0.94}
+        if gate_id is AacaGateId.A_G0:
+            resolved_metrics.update(
+                DataSplitAuditEvidence(
+                    split_strategy="temporal",
+                    train_max_ts=1_760_000_000,
+                    eval_min_ts=1_760_000_050,
+                    group_overlap_count=0,
+                    fit_scope="train_only",
+                    dataset_manifest_sha256=HEX_E,
+                ).to_metrics()
+            )
     return sign_gate_evidence(
         evidence_id=f"ev-{gate_id.value.lower()}",
         algorithm_id=algorithm_id,
@@ -168,7 +192,7 @@ def _sign_pass_evidence(
         outcome=AacaGateVerdict.PASS,
         dependency_root_digest=dep_root,
         artifact_digest=HEX_2,
-        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+        metrics=resolved_metrics,
         evaluated_at=1_760_000_100,
         expires_at=expires_at,
         evaluator_id=evaluator_id,
@@ -644,3 +668,194 @@ def test_negative_security_controls_signature_self_approval_expiry_calibration_a
     for other_gate in AacaGateId:
         if other_gate is not AacaGateId.A_G2:
             assert matrix[other_gate].verdict is AacaGateVerdict.NOT_EVALUATED
+
+
+def test_gate_ag0_rejects_temporal_group_or_fit_scope_leakage() -> None:
+    """Guardrail 1: A-G0 falha fechado com REJECTED_LEAKAGE sob vazamento ou metadados ausentes."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_graph = _build_dependency_graph()
+    dep_root = dep_graph.root_digest()
+
+    valid_temporal = SplitLeakageContract(
+        split_strategy="temporal",
+        train_max_ts=1_760_000_000,
+        eval_min_ts=1_760_000_050,
+        group_overlap_count=0,
+        fit_scope="train_only",
+        dataset_manifest_sha256=HEX_E,
+    )
+    assert isinstance(valid_temporal, DataSplitAuditEvidence)
+    assert validate_ag0_split_evidence(valid_temporal) == (True, ())
+    assert evaluate_gate_ag0_split_contract(valid_temporal) == (True, ())
+
+    # 1. Vetor de vazamento: sobreposição de grupos (`group_overlap_count > 0`).
+    group_overlap_ev = _sign_pass_evidence(
+        gate_id=AacaGateId.A_G0,
+        dep_root=dep_root,
+        eval_priv=eval_priv,
+        metrics=replace(valid_temporal, group_overlap_count=3).to_metrics(),
+    )
+    eval_group_overlap = evaluate_aaca_gate(
+        AacaGateId.A_G0,
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: group_overlap_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert eval_group_overlap.verdict is AacaGateVerdict.FAIL
+    assert eval_group_overlap.evidence_verified is False
+    assert REASON_REJECTED_LEAKAGE in eval_group_overlap.reasons
+
+    # 2. Vetor de vazamento: inversão temporal (`train_max_ts > eval_min_ts`).
+    temporal_inversion_ev = _sign_pass_evidence(
+        gate_id=AacaGateId.A_G0,
+        dep_root=dep_root,
+        eval_priv=eval_priv,
+        metrics=replace(
+            valid_temporal,
+            train_max_ts=1_760_000_200,
+            eval_min_ts=1_760_000_100,
+        ).to_metrics(),
+    )
+    eval_temporal_inversion = evaluate_aaca_gate(
+        AacaGateId.A_G0,
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: temporal_inversion_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert eval_temporal_inversion.verdict is AacaGateVerdict.FAIL
+    assert eval_temporal_inversion.evidence_verified is False
+    assert REASON_REJECTED_LEAKAGE in eval_temporal_inversion.reasons
+
+    # 3. Vetor de vazamento: normalização/ajuste global (`fit_scope="global"`).
+    global_fit_ev = _sign_pass_evidence(
+        gate_id=AacaGateId.A_G0,
+        dep_root=dep_root,
+        eval_priv=eval_priv,
+        metrics=replace(valid_temporal, fit_scope="global").to_metrics(),
+    )
+    eval_global_fit = evaluate_aaca_gate(
+        AacaGateId.A_G0,
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: global_fit_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert eval_global_fit.verdict is AacaGateVerdict.FAIL
+    assert eval_global_fit.evidence_verified is False
+    assert REASON_REJECTED_LEAKAGE in eval_global_fit.reasons
+
+    # 4. Ausência de metadados de split em `SignedGateEvidence.metrics` falha fechado.
+    missing_split_ev = _sign_pass_evidence(
+        gate_id=AacaGateId.A_G0,
+        dep_root=dep_root,
+        eval_priv=eval_priv,
+        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+    )
+    eval_missing_split = evaluate_aaca_gate(
+        AacaGateId.A_G0,
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: missing_split_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert eval_missing_split.verdict is AacaGateVerdict.FAIL
+    assert eval_missing_split.evidence_verified is False
+    assert REASON_REJECTED_LEAKAGE in eval_missing_split.reasons
+
+    # 5. Digest do manifesto de dataset todo-zero é rejeitado com REJECTED_LEAKAGE.
+    zero_manifest_ev = _sign_pass_evidence(
+        gate_id=AacaGateId.A_G0,
+        dep_root=dep_root,
+        eval_priv=eval_priv,
+        metrics=replace(valid_temporal, dataset_manifest_sha256="0" * 64).to_metrics(),
+    )
+    eval_zero_manifest = evaluate_aaca_gate(
+        AacaGateId.A_G0,
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: zero_manifest_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert eval_zero_manifest.verdict is AacaGateVerdict.FAIL
+    assert eval_zero_manifest.evidence_verified is False
+    assert REASON_REJECTED_LEAKAGE in eval_zero_manifest.reasons
+
+    # 6. Derivação epistêmica com A-G0 vazado permanece em HYPOTHESIS e propaga REJECTED_LEAKAGE.
+    leaked_derivation = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: global_fit_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert leaked_derivation.epistemic_state is AacaEpistemicState.HYPOTHESIS
+    assert REASON_REJECTED_LEAKAGE in leaked_derivation.reasons
+
+    # 7. Evidência temporal válida e evidência agrupada válida são aprovadas em A-G0.
+    valid_temporal_ev = _sign_pass_evidence(
+        gate_id=AacaGateId.A_G0,
+        dep_root=dep_root,
+        eval_priv=eval_priv,
+        metrics=valid_temporal.to_metrics(),
+    )
+    eval_valid_temporal = evaluate_aaca_gate(
+        AacaGateId.A_G0,
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: valid_temporal_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert eval_valid_temporal.verdict is AacaGateVerdict.PASS
+    assert eval_valid_temporal.evidence_verified is True
+    assert eval_valid_temporal.reasons == ()
+
+    valid_grouped = DataSplitAuditEvidence(
+        split_strategy="grouped",
+        train_max_ts=None,
+        eval_min_ts=None,
+        group_overlap_count=0,
+        fit_scope="train_only",
+        dataset_manifest_sha256=HEX_E,
+    )
+    valid_grouped_ev = _sign_pass_evidence(
+        gate_id=AacaGateId.A_G0,
+        dep_root=dep_root,
+        eval_priv=eval_priv,
+        metrics=valid_grouped.to_metrics(),
+    )
+    eval_valid_grouped = evaluate_aaca_gate(
+        AacaGateId.A_G0,
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G0: valid_grouped_ev},
+        ),
+        key_registry=registry,
+        now=NOW_TS,
+    )
+    assert eval_valid_grouped.verdict is AacaGateVerdict.PASS
+    assert eval_valid_grouped.evidence_verified is True
+    assert eval_valid_grouped.reasons == ()

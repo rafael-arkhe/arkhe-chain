@@ -11,6 +11,7 @@ além de testes negativos fail-closed para invariantes transversais (`AACA-I1..I
 from __future__ import annotations
 
 import unicodedata
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -49,10 +50,7 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     verify_gmm_covariance_regularization,
     verify_svm_kkt_conditions,
 )
-from arkhe_runtime.experiment_contract import (
-    ExperimentContractError,
-    sha256_jcs_canonical,
-)
+from arkhe_runtime.experiment_contract import ExperimentContractError, sha256_jcs_canonical
 
 
 def _make_card(
@@ -657,60 +655,81 @@ def test_aaca_transversal_invariants_fail_closed() -> None:
 
 
 def test_ag5_ag7_canonical_digest_rejects_untyped_objects_fail_closed() -> None:
-    """Rejeita fail-closed objetos não tipados/placeholders em `_canonical_digest` (mechanism_removed, AACA-I2).
+    """Garante que `_canonical_digest` delega para `sha256_jcs_canonical` fail-closed (sem `default=str`).
 
-    Falha imediatamente se `default=str` for reintroduzido em `_canonical_digest`, se um
-    placeholder não tipado for aceito em vez de falhar fechado com `ExperimentContractError`,
-    ou se `_canonical_digest` divergir de `sha256_jcs_canonical` sob `UTF-8 -> NFC -> JCS`.
+    Falha imediatamente se `default=str` for reintroduzido em `_canonical_digest`,
+    se um placeholder não tipado for serializado silenciosamente, se NFC != NFD
+    divergir ou se `mechanism_removed` ausente (`AACA-I2`) não falhar fechado.
     """
 
     class _UntypedPlaceholder:
         def __str__(self) -> str:
-            return "untyped_placeholder_str"
+            return "placeholder-forjado"
 
-    # 1. Objetos não tipados e placeholders devem falhar fechado (sem fallback default=str)
-    for untyped in (object(), _UntypedPlaceholder(), {"a", "b"}, b"bytes_placeholder"):
-        with pytest.raises(ExperimentContractError) as exc_untyped:
-            _canonical_digest({"metric": untyped})
-        assert exc_untyped.value.reason == "unsupported_jcs_value_type"
+    # 1. Objetos não tipados e placeholders devem falhar fechado em `_canonical_digest`
+    for invalid_value in (
+        object(),
+        _UntypedPlaceholder(),
+        Path("/tmp/untyped-artifact"),
+        {"nao_tipado"},
+        b"bytes-nao-json",
+    ):
+        with pytest.raises(ExperimentContractError) as exc_info:
+            _canonical_digest({"metrics": {"valor": invalid_value}})
+        assert exc_info.value.reason == "unsupported_jcs_value_type"
 
-    # 2. _build_verdict também falha fechado se métricas contiverem placeholder não tipado
+    # 2. `_build_verdict` também deve falhar fechado quando `metrics` contiver placeholder não tipado
     with pytest.raises(ExperimentContractError) as exc_verdict:
         _build_verdict(
             gate_id=AacaGateId.AG5,
             algorithm_id=AacaAlgorithmId.A8_DECISION_TREE,
-            approved=False,
-            status=AacaGateStatus.REJECTED_SPLIT_INSTABILITY,
-            epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+            approved=True,
+            status=AacaGateStatus.APPROVED,
+            epistemic_state=EpistemicState.EMPIRICALLY_VALIDATED,
             invariants_checked=("AACA-I2",),
             metrics={"placeholder": _UntypedPlaceholder()},
-            reasons=("placeholder_nao_tipado",),
+            reasons=(),
         )
     assert exc_verdict.value.reason == "unsupported_jcs_value_type"
 
-    # 3. Paridade UTF-8 -> NFC -> JCS com sha256_jcs_canonical (NFC == NFD)
-    payload_nfc = {
-        "métrica": unicodedata.normalize("NFC", "calibração_brier"),
-        "valor": 0.05,
+    # 3. Paridade canônica com `sha256_jcs_canonical` e equivalência NFC vs NFD (chaves e valores)
+    nfc_payload = {
+        "algoritmo": unicodedata.normalize("NFC", "calibração_árvore"),
+        unicodedata.normalize("NFC", "métrica_café"): 0.95,
     }
-    payload_nfd = {
-        unicodedata.normalize("NFD", "métrica"): unicodedata.normalize("NFD", "calibração_brier"),
-        "valor": 0.05,
+    nfd_payload = {
+        "algoritmo": unicodedata.normalize("NFD", "calibração_árvore"),
+        unicodedata.normalize("NFD", "métrica_café"): 0.95,
     }
-    expected_digest = sha256_jcs_canonical(payload_nfc)
-    assert _canonical_digest(payload_nfc) == expected_digest
-    assert _canonical_digest(payload_nfd) == expected_digest
+    assert _canonical_digest(nfc_payload) == sha256_jcs_canonical(nfc_payload)
+    assert _canonical_digest(nfd_payload) == _canonical_digest(nfc_payload)
 
-    # 4. Colisão de chaves NFC/NFD e números não finitos falham fechado
-    with pytest.raises(ExperimentContractError) as exc_dup:
+    # 4. Colisão de chaves após NFC e números não finitos devem falhar fechado
+    with pytest.raises(ExperimentContractError) as exc_collision:
         _canonical_digest(
             {
-                unicodedata.normalize("NFC", "café"): 1,
-                unicodedata.normalize("NFD", "café"): 2,
+                unicodedata.normalize("NFC", "métrica_café"): 1,
+                unicodedata.normalize("NFD", "métrica_café"): 2,
             }
         )
-    assert exc_dup.value.reason == "duplicate_jcs_nfc_object_key"
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
 
     with pytest.raises(ExperimentContractError) as exc_nf:
         _canonical_digest({"score": float("nan")})
     assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
+
+    # 5. AACA-I2: `mechanism_removed` vazio falha deterministicamente no portão A-G5
+    gate_ag5 = GateAG5TreeEnsembles()
+    card_no_mechanism = _make_card(
+        AacaAlgorithmId.A8_DECISION_TREE,
+        AacaFamilyId.F3_TREES_ENSEMBLES,
+        AacaGateId.AG5,
+        mechanism_removed="   ",
+    )
+    verdict_no_mech = gate_ag5.evaluate(
+        card_no_mechanism,
+        Ag5TreeEvidence(split_feature_agreement=0.98, split_threshold_cv=0.02),
+    )
+    assert verdict_no_mech.approved is False
+    assert verdict_no_mech.status is AacaGateStatus.REJECTED_UNTESTED_MECHANISM
+    assert verdict_no_mech.epistemic_state is EpistemicState.NOT_DEMONSTRATED

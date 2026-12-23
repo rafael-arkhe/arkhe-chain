@@ -681,27 +681,27 @@ def _jcs_encode_number(value: int | float) -> str:
     return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
 
 
-def _jcs_normalize_nfc_str(value: str) -> str:
-    """Valida UTF-8 estrito (rejeitando surrogates isolados) e normaliza string em NFC."""
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (UTF-8 -> NFC -> JCS)."""
     try:
-        value.encode("utf-8")
+        text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
         raise ExperimentContractError(
-            f"String inválida para UTF-8 em serialização JCS (RFC 8785): {value!r}",
+            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}",
             reason="invalid_jcs_utf8_string",
             invariant="F0-I03",
         ) from exc
-    return unicodedata.normalize("NFC", value)
+    return unicodedata.normalize("NFC", text)
 
 
 def _jcs_encode_value(value: Any) -> str:
-    """Serializa valor JSON sob a disciplina canônica `UTF-8 -> NFC -> JCS` (RFC 8785).
+    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) com semântica fechada.
 
-    Contrato fail-closed (semântica fechada):
-    - Strings (chaves e valores) devem ser UTF-8 válidas e são normalizadas em NFC;
-    - Colisões de chaves após normalização NFC são rejeitadas fail-closed;
-    - Chaves de objetos são ordenadas por unidades de código UTF-16 após NFC;
-    - Objetos não tipados ou fora do conjunto fechado JSON são rejeitados com `ExperimentContractError`.
+    Contrato normativo (`F0-I03`):
+    - Toda string (chave ou valor) deve ser UTF-8 válida e normalizada em Unicode NFC
+      antes da ordenação UTF-16 das chaves e emissão JSON literal;
+    - Colisões de chaves após normalização NFC falham fechado (`ExperimentContractError`);
+    - Objetos não tipados ou placeholders não JSON falham fechado (`unsupported_jcs_value_type`).
     """
     if value is None:
         return "null"
@@ -710,11 +710,11 @@ def _jcs_encode_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return _jcs_encode_number(value)
     if isinstance(value, str):
-        return json.dumps(_jcs_normalize_nfc_str(value), ensure_ascii=False)
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
     if isinstance(value, Mapping):
-        normalized_entries: dict[str, Any] = {}
+        normalized_items: dict[str, Any] = {}
         for key, item_value in value.items():
             if not isinstance(key, str):
                 raise ExperimentContractError(
@@ -722,17 +722,17 @@ def _jcs_encode_value(value: Any) -> str:
                     reason="invalid_jcs_object_key",
                     invariant="F0-I03",
                 )
-            nfc_key = _jcs_normalize_nfc_str(key)
-            if nfc_key in normalized_entries:
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
                 raise ExperimentContractError(
-                    f"Colisão de chave JCS após normalização NFC: {nfc_key!r}",
-                    reason="duplicate_jcs_nfc_object_key",
+                    f"Colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
                     invariant="F0-I03",
                 )
-            normalized_entries[nfc_key] = item_value
-        sorted_keys = sorted(normalized_entries, key=lambda k: k.encode("utf-16-be"))
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
         members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(normalized_entries[k])}"
+            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(normalized_items[k])}"
             for k in sorted_keys
         ]
         return "{" + ",".join(members) + "}"
@@ -744,7 +744,7 @@ def _jcs_encode_value(value: Any) -> str:
 
 
 def jcs_canonical_bytes(payload: Any) -> bytes:
-    """Serializa payload em bytes canônicos sob `UTF-8 -> NFC -> JCS` (RFC 8785), fail-closed."""
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
     return _jcs_encode_value(payload).encode("utf-8")
 
 
