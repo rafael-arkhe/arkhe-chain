@@ -272,7 +272,40 @@ impl AsyncReranker for OnnxCrossEncoderReranker {
         hits: Vec<Hit>,
         index: &Bm25Index,
     ) -> Result<Vec<Hit>, String> {
-        self.rerank(query, hits, index)
+        if hits.is_empty() {
+            return Ok(hits);
+        }
+        let mut docs = Vec::with_capacity(hits.len());
+        for hit in &hits {
+            let document = index
+                .document(&hit.id)
+                .ok_or_else(|| String::from(RerankerError::UnknownDocument(hit.id.clone())))?;
+            docs.push(document.text.clone());
+        }
+
+        let session = Arc::clone(&self.session);
+        let input_mode = self.input_mode.clone();
+        let max_seq_len = self.max_seq_len;
+        let query_owned = query.to_owned();
+
+        tokio::task::spawn_blocking(move || {
+            let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+            let scores = score_pairs_with_session(
+                &session,
+                &input_mode,
+                max_seq_len,
+                &query_owned,
+                &doc_refs,
+            )?;
+            rank_hits_with_scores(hits, scores)
+        })
+        .await
+        .map_err(|err| {
+            String::from(RerankerError::Inference(format!(
+                "falha na tarefa blocking de inferência ONNX: {err}"
+            )))
+        })?
+        .map_err(String::from)
     }
 }
 
