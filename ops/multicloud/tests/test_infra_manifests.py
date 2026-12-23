@@ -933,6 +933,15 @@ class InfraManifestTests(unittest.TestCase):
             "workload.yaml deve parametrizar topologySpreadConstraints via .Values.topologySpread",
         )
 
+        def _deep_merge(base: dict, override: dict) -> dict:
+            merged = dict(base)
+            for key, val in override.items():
+                if isinstance(val, dict) and isinstance(merged.get(key), dict):
+                    merged[key] = _deep_merge(merged[key], val)
+                else:
+                    merged[key] = val
+            return merged
+
         for profile_path in (ARKHE_SERVICE_VALUES_AWS, ARKHE_SERVICE_VALUES_AZURE):
             profile_name = profile_path.name
             with self.subTest(profile=profile_name):
@@ -946,20 +955,21 @@ class InfraManifestTests(unittest.TestCase):
                     "DoNotSchedule",
                     f"{profile_name} deve exigir topologySpread.zone.whenUnsatisfiable=DoNotSchedule",
                 )
-                jsonschema.validate(instance=profile_values, schema=schema)
+                merged_profile = _deep_merge(values, profile_values)
+                jsonschema.validate(instance=merged_profile, schema=schema)
 
                 # Fail-closed: enfraquecer para ScheduleAnyway ou desabilitar zona em AWS/Azure deve falhar
-                weakened_when = {
-                    **profile_values,
-                    "topologySpread": {"zone": {**zone_cfg, "whenUnsatisfiable": "ScheduleAnyway"}},
-                }
+                weakened_when = _deep_merge(
+                    merged_profile,
+                    {"topologySpread": {"zone": {"whenUnsatisfiable": "ScheduleAnyway"}}},
+                )
                 with self.assertRaises(jsonschema.ValidationError):
                     jsonschema.validate(instance=weakened_when, schema=schema)
 
-                weakened_disabled = {
-                    **profile_values,
-                    "topologySpread": {"zone": {**zone_cfg, "enabled": False}},
-                }
+                weakened_disabled = _deep_merge(
+                    merged_profile,
+                    {"topologySpread": {"zone": {"enabled": False}}},
+                )
                 with self.assertRaises(jsonschema.ValidationError):
                     jsonschema.validate(instance=weakened_disabled, schema=schema)
 

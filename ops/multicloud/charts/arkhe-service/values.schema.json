@@ -1061,7 +1061,20 @@
             "enum": ["aws", "azure"]
           }
         },
-        "required": ["cloud"]
+        "required": ["cloud"],
+        "not": {
+          "properties": {
+            "admissionPolicy": {
+              "properties": {
+                "environment": {
+                  "pattern": "^staging-"
+                }
+              },
+              "required": ["environment"]
+            }
+          },
+          "required": ["admissionPolicy"]
+        }
       },
       "then": {
         "required": ["topologySpread"],

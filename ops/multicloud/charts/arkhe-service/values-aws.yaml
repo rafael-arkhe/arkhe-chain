@@ -4,6 +4,12 @@ cloud: aws
 # Set workload-specific IRSA role using a private environment values file.
 serviceAccount:
   annotations: {}
+topologySpread:
+  zone:
+    enabled: true
+    maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
 ingress:
   className: alb
 serviceMesh:
