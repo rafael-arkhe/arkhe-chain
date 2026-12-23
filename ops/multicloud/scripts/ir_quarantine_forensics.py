@@ -41,6 +41,15 @@ QUARANTINE_LABEL_VALUE = "true"
 SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
+AUDIT_ANCHOR_FS_H5_V1 = "FS -> H5 + V1"
+INDICATOR_REMOVAL_ALERTNAME = "ArkheSocIndicatorRemovalDetected"
+INDICATOR_REMOVAL_CATEGORY = "defense_evasion"
+V1_H5_INTEGRITY_TARGETS: tuple[str, ...] = ("V1", "H5")
+V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
+    "required",
+    "targets",
+    "preserve_before_termination",
+)
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1158,6 +1167,28 @@ def _execute_kubernetes_containment(
                 f"Falha ao executar ação de contenção via kubectl ({' '.join(cmd)}): "
                 f"{res.stderr.strip()}"
             )
+
+
+def _is_indicator_removal_incident(alert: AlertContext) -> bool:
+    """Indica se o alerta corresponde ao playbook PB-IR-06 (Indicator Removal / defense_evasion)."""
+    return (
+        alert.category == INDICATOR_REMOVAL_CATEGORY
+        or alert.alertname == INDICATOR_REMOVAL_ALERTNAME
+    )
+
+
+def _runtime_trace_level(alert: AlertContext) -> str:
+    """Determina o nível TRACE (L5 para PB-IR-06 / defense_evasion; L4 nos demais halts)."""
+    return "L5" if _is_indicator_removal_incident(alert) else "L4"
+
+
+def _build_v1_h5_integrity_check(alert: AlertContext) -> dict[str, Any]:
+    """Constrói o contrato ``v1_h5_integrity_check`` para ``runtime_halt`` e ``session-revocations.json``."""
+    return {
+        "required": _is_indicator_removal_incident(alert),
+        "targets": list(V1_H5_INTEGRITY_TARGETS),
+        "preserve_before_termination": True,
+    }
 
 
 def _execute_runtime_containment(
