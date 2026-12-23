@@ -72,6 +72,15 @@ scrape_configs:
           component: pb-ir-05
           confinement: cg-7-loopback
 
+  - job_name: arkhe-safety-gateway
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["127.0.0.1:9102"]
+        labels:
+          service: arkhe-safety-gateway
+          confinement: cg-7-loopback
+
   - job_name: arkhe-serving-gateway
     metrics_path: /metrics
     honor_labels: true

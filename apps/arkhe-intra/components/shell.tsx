@@ -23,7 +23,7 @@ import {
   Users,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
-import { api } from '@/lib/client';
+import { api, buildLoginRedirectHref } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
@@ -155,7 +155,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <ShieldCheck size={40} />
         <h1>Seu ambiente verificável</h1>
         <p>Entre para acessar documentos e evidências.</p>
-        <Link className="button" href="/login">
+        <Link
+          className="button"
+          href={buildLoginRedirectHref(
+            pathname,
+            typeof window !== 'undefined' ? window.location.search : '',
+          )}
+        >
           Entrar no Arkhe-Intra
         </Link>
       </main>

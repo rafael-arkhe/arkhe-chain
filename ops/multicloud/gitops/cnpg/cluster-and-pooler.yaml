@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: arkhe-data-plane
 spec:
   instances: 3
-  imageName: ghcr.io/tensorchord/cloudnative-pgvecto.rs:16.4-v0.3.0@sha256:bd3abf7655156c2c3822f640a9c39fd2f3eaccc8e61947ef1bb1b21efb04fdb6
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.15@sha256:34cd4159d07b3410a1b29da35072e2e927a0905e717a61afa3814624a2e8859a
   primaryUpdateStrategy: unsupervised
   enableSuperuserAccess: false
   storage:
@@ -74,7 +74,7 @@ spec:
       max_client_conn: "1000"
       default_pool_size: "25"
       reserve_pool_size: "5"
-      ignore_startup_parameters: "extra_float_digits"
+      ignore_startup_parameters: "extra_float_digits,options"
   template:
     spec:
       topologySpreadConstraints:
