@@ -989,6 +989,7 @@ impl AnchorFrontier {
 /// attaches an external RFC 3161 CMS `TimeStampToken` (transmitting ONLY the 32-byte SHA-256
 /// checkpoint imprint — never raw query, answer, or claim text), and verifies every replayed
 /// anchor on startup.
+#[derive(Clone)]
 pub struct AskCustodyConfig {
     pub policy_digest: Digest32,
     pub signer: Arc<dyn WerSigner>,
@@ -1116,6 +1117,87 @@ impl AskCustodyConfig {
             trust,
             require_production_custody: true,
         }))
+    }
+
+    /// Async variant of [`Self::seal_event`] that builds a policy-bound `EvidenceEnvelope`
+    /// and seals a KMS-signed, RFC 3161 CMS-timestamped retrieval checkpoint without blocking
+    /// the calling Tokio worker thread.
+    pub async fn seal_event_async(
+        &self,
+        event: &VerifiedEvent,
+        head: &AnchorHead,
+        issued_at: u64,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        self.seal_event_with_timeout_async(
+            event,
+            head,
+            issued_at,
+            external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
+        )
+        .await
+    }
+
+    /// Bounded-timeout async variant of [`Self::seal_event_async`].
+    pub async fn seal_event_with_timeout_async(
+        &self,
+        event: &VerifiedEvent,
+        head: &AnchorHead,
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        head.validate()?;
+        self.seal_event_from_peaks_async(event, head.leaf_count, &head.peaks, issued_at, timeout)
+            .await
+    }
+
+    /// Async variant of [`Self::seal_event_from_peaks`] advancing `(prev_leaf_count, prev_peaks)`
+    /// in `O(log N)` without blocking the async runtime.
+    pub async fn seal_event_from_peaks_async(
+        &self,
+        event: &VerifiedEvent,
+        prev_leaf_count: u64,
+        prev_peaks: &[Digest32],
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        let head = MmrHead {
+            leaf_count: prev_leaf_count,
+            peaks: prev_peaks.to_vec(),
+        };
+        self.seal_event_from_head_async(event, &head, issued_at, timeout)
+            .await
+    }
+
+    /// Incrementally seal a single event asynchronously against a persisted [`MmrHead`].
+    pub async fn seal_event_from_head_async(
+        &self,
+        event: &VerifiedEvent,
+        head: &MmrHead,
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        let mut sealed = self
+            .seal_batch_from_head_async(std::slice::from_ref(event), head, issued_at, timeout)
+            .await?;
+        sealed
+            .pop()
+            .ok_or_else(|| "single-event epoch sealing returned no proof".to_string())
+    }
+
+    /// Seal a non-empty batch of verified events asynchronously against a persisted [`MmrHead`]
+    /// into a single KMS-signed, RFC 3161 CMS-timestamped epoch `SignedCheckpoint`,
+    /// attaching a per-event `AKG-MMR-v2` inclusion proof (`EpochCustodyProof`).
+    ///
+    /// Fails closed if KMS signing, RFC 3161 TSA timestamping, or offline verification fails.
+    /// Never transmits raw query, answer, or claim text outside `arkhe-ask`.
+    pub async fn seal_batch_from_head_async(
+        &self,
+        events: &[VerifiedEvent],
+        head: &MmrHead,
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<Vec<(EvidenceEnvelope, AskAnchorCustodyProof)>, String> {
+        self.seal_batch_from_head_with_timeout(events, head, issued_at, timeout)
     }
 
     /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed,
