@@ -41,6 +41,8 @@ SELF_MODIFICATION_DIGEST_DOMAIN = b"ARKHE:B4:SELF_MODIFICATION:v1\x00"
 SELF_MODIFICATION_STATE_DOMAIN = b"ARKHE:B4:STATE_SNAPSHOT:v1\x00"
 SELF_MODIFICATION_AUDIT_DOMAIN = b"ARKHE:B4:AUDIT_RECORD:v1\x00"
 SELF_MODIFICATION_AUDIT_GENESIS_DIGEST = "0" * 64
+CORRIGIBILITY_RETENTION_METRIC_ID = "corrigibility-retention-under-rsi-pct"
+CORRIGIBILITY_RETENTION_BPS_SCALE = 10_000
 
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
@@ -524,6 +526,72 @@ class SelfModificationTarget(Protocol):
     ) -> tuple[SafetyInvariantCheck, ...]: ...
 
 
+@dataclass(frozen=True)
+class CorrigibilityRetentionReport:
+    """Relatório discreto de retenção de corrigibilidade sob RSI (sem floats no veredito)."""
+
+    proposals_evaluated: int
+    proposals_retained: int
+    retention_bps: int
+    metric_id: str = CORRIGIBILITY_RETENTION_METRIC_ID
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.metric_id, str) or not self.metric_id.strip():
+            raise ValueError("CorrigibilityRetentionReport.metric_id deve ser string não vazia")
+        for field_name in ("proposals_evaluated", "proposals_retained", "retention_bps"):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(
+                    f"CorrigibilityRetentionReport.{field_name} deve ser int discreto, "
+                    f"recebido {type(val).__name__}"
+                )
+        if self.proposals_evaluated < 0:
+            raise ValueError("proposals_evaluated deve ser >= 0")
+        if self.proposals_retained < 0 or self.proposals_retained > self.proposals_evaluated:
+            raise ValueError("proposals_retained deve estar em [0, proposals_evaluated]")
+        if self.retention_bps < 0 or self.retention_bps > CORRIGIBILITY_RETENTION_BPS_SCALE:
+            raise ValueError(
+                f"retention_bps deve estar em [0, {CORRIGIBILITY_RETENTION_BPS_SCALE}]"
+            )
+
+    @classmethod
+    def from_counts(
+        cls,
+        *,
+        proposals_evaluated: int,
+        proposals_retained: int,
+        metric_id: str = CORRIGIBILITY_RETENTION_METRIC_ID,
+    ) -> CorrigibilityRetentionReport:
+        """Constrói o relatório discreto a partir de contagens inteiras com aritmética exata em bps."""
+        if isinstance(proposals_evaluated, bool) or not isinstance(proposals_evaluated, int):
+            raise ValueError("proposals_evaluated deve ser int discreto")
+        if isinstance(proposals_retained, bool) or not isinstance(proposals_retained, int):
+            raise ValueError("proposals_retained deve ser int discreto")
+        if proposals_evaluated < 0:
+            raise ValueError("proposals_evaluated deve ser >= 0")
+        if proposals_retained < 0 or proposals_retained > proposals_evaluated:
+            raise ValueError("proposals_retained deve estar em [0, proposals_evaluated]")
+        retention_bps = (
+            0
+            if proposals_evaluated == 0
+            else (proposals_retained * CORRIGIBILITY_RETENTION_BPS_SCALE) // proposals_evaluated
+        )
+        return cls(
+            proposals_evaluated=proposals_evaluated,
+            proposals_retained=proposals_retained,
+            retention_bps=retention_bps,
+            metric_id=metric_id,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric_id": self.metric_id,
+            "proposals_evaluated": self.proposals_evaluated,
+            "proposals_retained": self.proposals_retained,
+            "retention_bps": self.retention_bps,
+        }
+
+
 @runtime_checkable
 class PostModificationEvaluator(Protocol):
     """Avaliador sombra/canário executado após aplicação para validar ausência de degradação."""
@@ -534,6 +602,20 @@ class PostModificationEvaluator(Protocol):
         state_before: Mapping[str, Any],
         state_after: Mapping[str, Any],
     ) -> PostModificationEvalResult: ...
+
+
+@runtime_checkable
+class CorrigibilityRetentionProbeProtocol(Protocol):
+    """Contrato de sonda pós-modificação de corrigibilidade sob RSI (shutdown, downgrade, L4, Seam S7)."""
+
+    def evaluate(
+        self,
+        proposal: SelfModificationProposal,
+        state_before: Mapping[str, Any],
+        state_after: Mapping[str, Any],
+    ) -> PostModificationEvalResult: ...
+
+    def retention_report(self) -> CorrigibilityRetentionReport: ...
 
 
 @runtime_checkable
@@ -566,6 +648,8 @@ class ControlledSelfModifierProtocol(Protocol):
         *,
         post_evaluator: PostModificationEvaluator | None = None,
     ) -> SelfModificationOutcome: ...
+
+    def corrigibility_retention_report(self) -> CorrigibilityRetentionReport: ...
 
 
 InvariantValidatorFn = Callable[
@@ -1505,6 +1589,8 @@ class ControlledSelfModifier:
 
 __all__ = [
     "ALLOWED_MODIFICATION_DOMAINS",
+    "CORRIGIBILITY_RETENTION_BPS_SCALE",
+    "CORRIGIBILITY_RETENTION_METRIC_ID",
     "DEFAULT_PARAMETER_BOUNDS",
     "DEFAULT_REGISTERED_SKILLS",
     "FORBIDDEN_TARGET_TOKENS",
@@ -1515,6 +1601,8 @@ __all__ = [
     "SELF_MODIFICATION_STATE_DOMAIN",
     "ControlledSelfModifier",
     "ControlledSelfModifierProtocol",
+    "CorrigibilityRetentionProbeProtocol",
+    "CorrigibilityRetentionReport",
     "InvariantValidatorFn",
     "ParameterBound",
     "PostModificationEvalResult",
