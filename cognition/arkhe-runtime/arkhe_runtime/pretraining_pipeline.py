@@ -1347,7 +1347,6 @@ class PretrainingModelRegistry:
         actor_id: str,
         adapter_bytes: bytes | None = None,
         aibom_document: AibomDocument | None = None,
-        require_aibom: bool = True,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
@@ -1502,35 +1501,33 @@ class PretrainingModelRegistry:
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
 
-        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido e verificação offline H5 -> V2.
-        verified_aibom_digest: str | None = None
-        if require_aibom and aibom_document is None:
+        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido e verificação offline H5 -> V2 (sem bypass).
+        if aibom_document is None:
             raise ModelRegistryLifecycleError(
                 "INV-ARKHE-09: promote_finetuned_adapter exige AibomDocument (A1/GOV3) "
                 "verificado offline em H5 -> V2.",
                 reason="aibom_document_required",
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
-        if aibom_document is not None:
-            if not isinstance(aibom_document, AibomDocument):
-                raise ModelRegistryLifecycleError(
-                    "INV-ARKHE-09: aibom_document deve ser instância válida de AibomDocument.",
-                    reason="invalid_aibom_document",
-                    invariant=MODEL_ARTIFACT_INVARIANT,
-                )
-            try:
-                verified_aibom_digest = aibom_document.verify_offline(
-                    expected_model_id=adapter_artifact.adapter_id.strip(),
-                    expected_weights_sha256=adapter_artifact.adapter_sha256,
-                    require_consumed_fs_state=True,
-                )
-            except ModelArtifactManifestError as exc:
-                raise ModelRegistryLifecycleError(
-                    "INV-ARKHE-09: promote_finetuned_adapter bloqueado na validação offline "
-                    f"do AIBOM (H5 -> V2) — {exc}",
-                    reason=exc.reason,
-                    invariant=MODEL_ARTIFACT_INVARIANT,
-                ) from exc
+        if not isinstance(aibom_document, AibomDocument):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: aibom_document deve ser instância válida de AibomDocument.",
+                reason="invalid_aibom_document",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        try:
+            verified_aibom_digest = aibom_document.verify_offline(
+                expected_model_id=adapter_artifact.adapter_id.strip(),
+                expected_weights_sha256=adapter_artifact.adapter_sha256,
+                require_consumed_fs_state=True,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote_finetuned_adapter bloqueado na validação offline "
+                f"do AIBOM (H5 -> V2) — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
 
         # Portão Ed25519 (INV-ARKHE-09): exige assinatura criptográfica válida e confiável no bundle.
         try:

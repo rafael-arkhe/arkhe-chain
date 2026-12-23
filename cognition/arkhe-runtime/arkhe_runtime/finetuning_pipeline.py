@@ -257,6 +257,7 @@ class FineTuningJobSpec:
     dvc_manifest_sha256: str
     commit_sha: str
     experiment_name: str
+    tokenizer_digest: str
     learning_rate: float = 2e-4
     num_epochs: int = 3
     batch_size: int = 4
@@ -266,7 +267,6 @@ class FineTuningJobSpec:
     seed: int = 42
     num_shards: int = 2
     min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE
-    tokenizer_digest: str | None = None
     schema_version: str = FINETUNING_JOB_SPEC_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -349,6 +349,7 @@ class OodF6EvaluationEvidence:
     retention_score: float
     ece: float
     external_replication_count: int = 1
+    eval_contamination_rate_pct: float | None = None
     global_agi_validated: bool = False
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -648,6 +649,7 @@ class FineTuningPipelineAdapter(Protocol):
         ood_evidence: OodF6EvaluationEvidence | None,
         signing_private_key_hex: str,
         signer_id: str,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
         """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6."""
@@ -806,6 +808,7 @@ class RayFineTuningPipeline:
         ood_evidence: OodF6EvaluationEvidence | None,
         signing_private_key_hex: str,
         signer_id: str,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
         """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6."""
