@@ -142,6 +142,51 @@ class FailureModesTableParityTests(unittest.TestCase):
         self.assertEqual(missing_after_extra, set())
         self.assertEqual(extra_after_extra, {fabricated_code})
 
+    def test_failure_modes_parity_wired_in_contracts_gate(self) -> None:
+        parity_test_rel = "scripts/tests/test_failure_modes_table_parity.py"
+
+        makefile_path = REPO_ROOT / "Makefile"
+        self.assertTrue(makefile_path.is_file(), f"Makefile ausente: {makefile_path}")
+        makefile_text = makefile_path.read_text(encoding="utf-8")
+        check_contracts_match = re.search(
+            r"^check-contracts:\s*\n((?:\t.*\n?)+)",
+            makefile_text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(
+            check_contracts_match,
+            "Alvo `check-contracts:` ausente ou sem receita no Makefile",
+        )
+        assert check_contracts_match is not None
+        self.assertIn(
+            parity_test_rel,
+            check_contracts_match.group(1),
+            f"`{parity_test_rel}` deve ser executado no alvo `check-contracts` do Makefile",
+        )
+
+        precommit_path = REPO_ROOT / ".pre-commit-config.yaml"
+        self.assertTrue(precommit_path.is_file(), f"Pre-commit ausente: {precommit_path}")
+        precommit_text = precommit_path.read_text(encoding="utf-8")
+        self.assertIn(
+            parity_test_rel,
+            precommit_text,
+            f"`{parity_test_rel}` deve estar conectado em `.pre-commit-config.yaml`",
+        )
+
+        workflow_path = REPO_ROOT / ".github/workflows/agievm-contracts.yml"
+        self.assertTrue(workflow_path.is_file(), f"Workflow ausente: {workflow_path}")
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        self.assertIn(
+            parity_test_rel,
+            workflow_text,
+            f"`{parity_test_rel}` deve estar conectado em `.github/workflows/agievm-contracts.yml`",
+        )
+        self.assertIn(
+            "docs/ops/MODOS-DE-FALHA-CONTRATOS.md",
+            workflow_text,
+            "`docs/ops/MODOS-DE-FALHA-CONTRATOS.md` deve disparar `.github/workflows/agievm-contracts.yml`",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
