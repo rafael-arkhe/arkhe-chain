@@ -78,10 +78,10 @@ test('PublicMain landmark wraps /verificar/pix without nesting <main> on arkhe-e
   const publicPix = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   assert.match(
     publicPix,
-    /<main id="conteudo" tabIndex=\{-1\}[^>]*>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/main>/,
-    '/verificar/pix <main id="conteudo"> must set tabIndex={-1} for programmatic skip-link focus (WCAG 2.2 SC 2.4.1)',
+    /<PublicMain\s+className="e02-page">[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/PublicMain>/,
+    '/verificar/pix must wrap content in <PublicMain className="e02-page"> for skip-link and programmatic focus (WCAG 2.2 SC 2.4.1)',
   );
-  assert.equal((publicPix.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
+  assert.equal((publicPix.match(/<main\b/g) || []).length, 0, '/verificar/pix must not render an ad-hoc <main> alongside PublicMain');
 
   const enterpriseRecibos = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/recibos/page.tsx'), 'utf8');
   assert.equal(enterpriseRecibos.includes('<main'), false, 'enterprise /recibos must not render its own <main>');
@@ -457,10 +457,10 @@ test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.
       skipHref: '#conteudo',
     },
     {
-      relPath: 'app/verificar/pix/page.tsx',
+      relPath: 'components/ui.tsx',
       tagName: 'main',
       id: 'conteudo',
-      skipHref: null,
+      skipHref: '#conteudo',
     },
     {
       relPath: 'app/registro/page.tsx',
@@ -593,32 +593,73 @@ function collectSourceFiles(dir, extensions) {
   return results;
 }
 
-test('Every <th> across arkhe-intra, arkhe-govtech, preflight, and melodic-lab declares explicit scope (WCAG 2.2 SC 1.3.1)', () => {
+test('PublicMain contract renders skip-link + <main id="conteudo" tabIndex={-1}> and wraps publicAccess routes (WCAG 2.2 SC 2.4.1)', () => {
+  const intraUi = stripComments(readFileSync(join(root, 'components/ui.tsx'), 'utf8'));
+  assert.match(
+    intraUi,
+    /export\s+interface\s+PublicMainProps\b/,
+    'components/ui.tsx must export PublicMainProps interface',
+  );
+  assert.match(
+    intraUi,
+    /export\s+function\s+PublicMain\s*\(/,
+    'components/ui.tsx must implement and export PublicMain wrapper',
+  );
+  assert.match(
+    intraUi,
+    /<a\s+className="skip"\s+href="#conteudo">/,
+    'PublicMain must render <a className="skip" href="#conteudo"> skip-link (SC 2.4.1)',
+  );
+  assert.match(
+    intraUi,
+    /<main\s+id="conteudo"\s+tabIndex=\{-1\}[^>]*>/,
+    'PublicMain must render <main id="conteudo" tabIndex={-1}> skip-link target (SC 2.4.1)',
+  );
+
+  for (const relPath of [
+    'app/recuperar/page.tsx',
+    'app/verificar/e02/page.tsx',
+    'app/verificar/pix/page.tsx',
+    'app/login/login-form.tsx',
+  ]) {
+    const source = stripComments(readFileSync(join(root, relPath), 'utf8'));
+    assert.ok(
+      source.includes('<PublicMain'),
+      `${relPath} must use <PublicMain> for consistent skip-link and main landmark (SC 2.4.1)`,
+    );
+    assert.equal(
+      /<main\b/.test(source),
+      false,
+      `${relPath} must not render an ad-hoc <main> wrapper alongside PublicMain`,
+    );
+  }
+});
+
+test('Data table <th> headers across arkhe-intra, arkhe-govtech, preflight, and melodic-lab declare explicit scope (WCAG 2.2 SC 1.3.1)', () => {
   const scanRoots = [
-    { dir: join(repoRoot, 'apps/arkhe-intra'), extensions: ['.tsx'] },
+    { dir: root, extensions: ['.tsx'] },
     { dir: join(repoRoot, 'apps/arkhe-govtech'), extensions: ['.tsx'] },
     { dir: join(repoRoot, 'apps/preflight/src'), extensions: ['.ts', '.html'] },
     { dir: join(repoRoot, 'apps/melodic-lab/src'), extensions: ['.ts', '.html'] },
   ];
 
-  const violations = [];
+  const missingScope = [];
+  const missingColgroup = [];
   let totalThCount = 0;
 
   for (const { dir, extensions } of scanRoots) {
     for (const filePath of collectSourceFiles(dir, extensions)) {
       const source = stripComments(readFileSync(filePath, 'utf8'));
-      const thTags = extractOpeningTags(source, 'th');
-      for (const tag of thTags) {
+      for (const tag of extractOpeningTags(source, 'th')) {
         totalThCount += 1;
         const relPath = filePath.slice(repoRoot.length + 1);
         const normalized = tag.replace(/\s+/g, ' ');
-        const hasColSpan = /\bcolSpan\s*=|\bcolspan\s*=/i.test(tag);
-        if (hasColSpan) {
-          if (!/\bscope\s*=\s*["']colgroup["']/.test(tag)) {
-            violations.push(`${relPath}: missing scope="colgroup" on ${normalized}`);
-          }
-        } else if (!/\bscope\s*=\s*["'](?:col|colgroup|row)["']/.test(tag)) {
-          violations.push(`${relPath}: missing scope="col|colgroup|row" on ${normalized}`);
+        const hasValidScope = /\bscope\s*=\s*["'](?:col|row|colgroup|rowgroup)["']/.test(tag);
+        if (!hasValidScope) {
+          missingScope.push(`${relPath}: ${normalized}`);
+        }
+        if (/\bcolSpan\s*=|\bcolspan\s*=/i.test(tag) && !/\bscope\s*=\s*["']colgroup["']/.test(tag)) {
+          missingColgroup.push(`${relPath}: ${normalized}`);
         }
       }
     }
@@ -626,9 +667,14 @@ test('Every <th> across arkhe-intra, arkhe-govtech, preflight, and melodic-lab d
 
   assert.ok(totalThCount >= 50, `Expected at least 50 <th> headers across the four apps, found ${totalThCount}`);
   assert.deepEqual(
-    violations,
+    missingScope,
     [],
-    `Found <th> elements missing explicit WCAG 2.2 SC 1.3.1 scope attribute:\n${violations.join('\n')}`,
+    `<th> elements missing explicit scope ("col" | "row" | "colgroup" | "rowgroup") (SC 1.3.1):\n${missingScope.join('\n')}`,
+  );
+  assert.deepEqual(
+    missingColgroup,
+    [],
+    `<th colSpan=...> elements missing scope="colgroup" (SC 1.3.1):\n${missingColgroup.join('\n')}`,
   );
 
   const comparator = stripComments(readFileSync(join(root, 'components/revision-comparator.tsx'), 'utf8'));
@@ -642,7 +688,7 @@ test('Every <th> across arkhe-intra, arkhe-govtech, preflight, and melodic-lab d
   );
 });
 
-test('Every publicAccess route in shell.tsx that renders <main> provides a skip-link and focusable target (WCAG 2.2 SC 2.4.1)', () => {
+test('Every publicAccess route in shell.tsx provides a skip-link and focusable target via PublicMain or dedicated target (WCAG 2.2 SC 2.4.1)', () => {
   const shell = stripComments(readFileSync(join(root, 'components/shell.tsx'), 'utf8'));
   const publicAccessMatch = shell.match(/const\s+publicAccess\s*=([\s\S]*?);/);
   assert.ok(publicAccessMatch, 'shell.tsx must define publicAccess routes');
@@ -657,16 +703,10 @@ test('Every publicAccess route in shell.tsx that renders <main> provides a skip-
   for (const route of routes) {
     const relPath = `app${route}/page.tsx`;
     const source = stripComments(readFileSync(join(root, relPath), 'utf8'));
-    const mainTags = extractOpeningTags(source, 'main');
-    if (mainTags.length === 0) {
-      assert.notEqual(route, '/recuperar', '/recuperar/page.tsx must render <main>');
-      assert.notEqual(route, '/verificar/e02', '/verificar/e02/page.tsx must render <main>');
-      continue;
-    }
-
-    assert.equal(mainTags.length, 1, `${relPath} must render exactly one <main> landmark`);
 
     if (route === '/registro') {
+      const mainTags = extractOpeningTags(source, 'main');
+      assert.equal(mainTags.length, 1, `${relPath} must render exactly one <main> landmark`);
       assert.match(
         source,
         /<a\b[^>]*\bclassName\s*=\s*["']skip["'][^>]*\bhref\s*=\s*["']#registration-content["']/,
@@ -684,6 +724,23 @@ test('Every publicAccess route in shell.tsx that renders <main> provides a skip-
       continue;
     }
 
+    if (source.includes('<PublicMain')) {
+      assert.equal(
+        extractOpeningTags(source, 'main').length,
+        0,
+        `${relPath} must not render an ad-hoc <main> alongside PublicMain`,
+      );
+      continue;
+    }
+
+    const mainTags = extractOpeningTags(source, 'main');
+    if (mainTags.length === 0) {
+      assert.notEqual(route, '/recuperar', '/recuperar/page.tsx must render PublicMain');
+      assert.notEqual(route, '/verificar/e02', '/verificar/e02/page.tsx must render PublicMain');
+      continue;
+    }
+
+    assert.equal(mainTags.length, 1, `${relPath} must render exactly one <main> landmark`);
     assert.match(
       source,
       /<a\b[^>]*\bclassName\s*=\s*["']skip["'][^>]*\bhref\s*=\s*["']#conteudo["']/,

@@ -100,7 +100,7 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
-  assert.ok(pixPage.includes('<main id="conteudo"'), '/verificar/pix must wrap content in <main id="conteudo">');
+  assert.ok(pixPage.includes('<PublicMain className="e02-page">'), '/verificar/pix must wrap content in <PublicMain className="e02-page">');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
@@ -161,8 +161,8 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.match(appLauncher, /\.current\?\.focus\(\)/, 'AppLauncher must restore focus on Escape');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.ok(pixPage.includes('<main id="conteudo" tabIndex={-1} className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" tabIndex={-1} className="e02-page"> landmark');
-  assert.equal((pixPage.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
+  assert.ok(pixPage.includes('<PublicMain className="e02-page">'), '/verificar/pix must render via <PublicMain className="e02-page"> landmark wrapper');
+  assert.equal((pixPage.match(/<main\b/g) || []).length, 0, '/verificar/pix must not duplicate <main> outside PublicMain');
 
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must not render <main> to avoid nested landmarks');
