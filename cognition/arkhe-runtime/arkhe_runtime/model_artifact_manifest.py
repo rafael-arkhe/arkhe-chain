@@ -1075,6 +1075,8 @@ class ModelPromotionRecord:
     promoted_by: str
     global_agi_validated: bool = False
     aibom_digest: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1114,6 +1116,8 @@ class ModelRegistryLifecycleAdapter(Protocol):
         expected_manifest: ModelArtifactManifest | None = None,
         f1_manifest: ExperimentManifest | None = None,
         aibom_document: AibomDocument | None = None,
+        algorithm_card: Any | None = None,
+        gate_evidence_bundle: Any | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:

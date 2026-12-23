@@ -1656,6 +1656,8 @@ class FineTunedAdapterPromotionRecord:
     promoted_by: str
     global_agi_validated: bool = False
     aibom_digest: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
 
 
 __all__ = [

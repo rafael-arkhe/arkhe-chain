@@ -188,6 +188,19 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
         "bpb",
     }
 )
+ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS: frozenset[str] = frozenset({"A19", "A20", "A21", "A22"})
+ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {
+        "EMPIRICALLY_TESTED",
+        "CALIBRATED_UNDER_SHIFT",
+        "FORMALLY_VERIFIED",
+        "PRODUCTION_CONTAINED",
+    }
+)
+REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
+REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
+REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
+REASON_ALGORITHM_CARD_DIGEST_MISMATCH = "algorithm_card_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -5730,6 +5743,10 @@ class PretrainingPromotionBundle:
     shard_report_digest: str | None = None
     mup_evidence_digest: str | None = None
     tokenizer_digest: str = ""
+    algorithm_card_digest: str | None = None
+    algorithm_id: str | None = None
+    derived_epistemic_state: str | None = None
+    epistemic_derivation_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -5739,7 +5756,7 @@ class PretrainingPromotionBundle:
             if isinstance(self.f6_assurance_verdict, AssuranceGateStatus)
             else str(self.f6_assurance_verdict)
         )
-        return {
+        payload: dict[str, Any] = {
             "evidence_metrics": _normalize_metrics_map(self.evidence_metrics),
             "external_replication_count": self.external_replication_count,
             "f1_experiment_hash": str(self.f1_experiment_hash).strip().lower(),
@@ -5770,6 +5787,17 @@ class PretrainingPromotionBundle:
             ),
             "weights_sha256": str(self.weights_sha256).strip().lower(),
         }
+        if self.algorithm_card_digest is not None:
+            payload["algorithm_card_digest"] = str(self.algorithm_card_digest).strip().lower()
+        if self.algorithm_id is not None:
+            payload["algorithm_id"] = str(self.algorithm_id).strip().upper()
+        if self.derived_epistemic_state is not None:
+            payload["derived_epistemic_state"] = str(self.derived_epistemic_state).strip().upper()
+        if self.epistemic_derivation_digest is not None:
+            payload["epistemic_derivation_digest"] = (
+                str(self.epistemic_derivation_digest).strip().lower()
+            )
+        return payload
 
     def compute_digest(self) -> str:
         return _sha256_domain(PRETRAINING_PROMOTION_BUNDLE_DOMAIN, self.canonical_payload())
@@ -6516,6 +6544,10 @@ class FineTuningPromotionBundle:
     ray_backend: str | None = None
     train_loss: float | None = None
     eval_loss: float | None = None
+    algorithm_card_digest: str | None = None
+    algorithm_id: str | None = None
+    derived_epistemic_state: str | None = None
+    epistemic_derivation_digest: str | None = None
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -6560,8 +6592,18 @@ class FineTuningPromotionBundle:
             "promotion_gate_version": self.promotion_gate_version,
             "tokenizer_digest": str(self.tokenizer_digest).strip().lower(),
         }
+        if self.algorithm_card_digest is not None:
+            payload["algorithm_card_digest"] = str(self.algorithm_card_digest).strip().lower()
+        if self.algorithm_id is not None:
+            payload["algorithm_id"] = str(self.algorithm_id).strip().upper()
+        if self.derived_epistemic_state is not None:
+            payload["derived_epistemic_state"] = str(self.derived_epistemic_state).strip().upper()
         if self.dvc_manifest_sha256 is not None:
             payload["dvc_manifest_sha256"] = str(self.dvc_manifest_sha256).strip().lower()
+        if self.epistemic_derivation_digest is not None:
+            payload["epistemic_derivation_digest"] = (
+                str(self.epistemic_derivation_digest).strip().lower()
+            )
         if self.eval_loss is not None:
             payload["eval_loss"] = (
                 normalize_canonical_float(round(float(self.eval_loss), 6), field_name="eval_loss")
@@ -6632,6 +6674,10 @@ class FineTuningPromotionBundle:
             shard_report_digest=shard_report_digest,
             mup_evidence_digest=mup_evidence_digest,
             tokenizer_digest=canonical["tokenizer_digest"],
+            algorithm_card_digest=canonical.get("algorithm_card_digest"),
+            algorithm_id=canonical.get("algorithm_id"),
+            derived_epistemic_state=canonical.get("derived_epistemic_state"),
+            epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
             global_agi_validated=bool(self.global_agi_validated),
         )
 
