@@ -759,4 +759,110 @@ mod tests {
             None => std::env::remove_var(arkhe_ask::events::ENV_QUARANTINE_PURGE_INTERVAL_SECS),
         }
     }
+
+    #[test]
+    fn http_rekor_kms_signer_propagates_w3c_traceparent() {
+        use opentelemetry::{global, trace::TracerProvider as _};
+        use opentelemetry_sdk::{
+            propagation::TraceContextPropagator,
+            trace::{InMemorySpanExporter, SdkTracerProvider},
+        };
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_loopback = std::env::var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS").ok();
+        std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", "true");
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer().with_tracer(provider.tracer("arkhe-ask-kms-trace-test")),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_headers);
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            for line in req.lines().skip(1) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    captured_clone
+                        .lock()
+                        .unwrap()
+                        .push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                }
+            }
+            let body = r#"{"signature_b64":"c2ln"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let parent_trace_id = "4d5e6f708192a3b4c5d6e7f8091a2b3c";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), "arkhe=rekor-kms".to_string());
+
+        let signer = HttpRekorKmsSigner {
+            endpoint: format!("http://{addr}/kms/sign"),
+            bearer_token: "kms-tok".into(),
+            key_id: "key-1".into(),
+            public_key_pem_b64: "cHVi".into(),
+        };
+
+        let result = tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("test.rekor_kms.w3c");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+            let _entered = span.enter();
+            signer.sign_hashedrekord_digest(&[0x55u8; 32])
+        });
+        server_thread.join().unwrap();
+
+        match prev_loopback {
+            Some(v) => std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", v),
+            None => std::env::remove_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS"),
+        }
+
+        let (sig, pub_b64) = result.expect("HttpRekorKmsSigner deve retornar assinatura mock");
+        assert_eq!(sig, "c2ln");
+        assert_eq!(pub_b64, "cHVi");
+
+        let headers = captured_headers.lock().unwrap();
+        let tp = headers
+            .iter()
+            .find(|(k, _)| k == "traceparent")
+            .map(|(_, v)| v.as_str())
+            .expect("HttpRekorKmsSigner deve propagar cabeçalho W3C traceparent");
+        assert!(
+            tp.starts_with(&format!("00-{parent_trace_id}-")),
+            "traceparent inesperado no Rekor KMS: {tp}"
+        );
+        let ts = headers
+            .iter()
+            .find(|(k, _)| k == "tracestate")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(ts, Some("arkhe=rekor-kms"));
+
+        provider.shutdown().unwrap();
+    }
 }

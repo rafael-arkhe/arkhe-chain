@@ -1281,3 +1281,108 @@ impl CustodyReceiptStore for InMemoryCustodyStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_verify_core::ots::encode_pending_attestation;
+    use axum::{
+        body::Bytes,
+        extract::Path,
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+        Router,
+    };
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+    use tracing::Instrument;
+
+    #[tokio::test]
+    async fn http_ots_calendar_client_propagates_w3c_traceparent_on_submit_and_upgrade() {
+        let _ = arkhe_telemetry::init("arkhe-ask-ots-trace-test", "info").await;
+        let parent_trace_id = "2b3c4d5e6f708192a3b4c5d6e7f8091a";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), "arkhe=ots".to_string());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_post = base_url.clone();
+
+        let app = Router::new()
+            .route(
+                "/digest",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let base = base_for_post.clone();
+                    async move {
+                        assert_eq!(body.len(), 32);
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .expect("POST /digest deve receber cabeçalho W3C traceparent");
+                        assert!(
+                            tp.starts_with(&format!("00-{parent_trace_id}-")),
+                            "traceparent inesperado em POST /digest: {tp}"
+                        );
+                        assert_eq!(
+                            headers.get("tracestate").and_then(|v| v.to_str().ok()),
+                            Some("arkhe=ots")
+                        );
+                        let ops = encode_pending_attestation(&base);
+                        (StatusCode::OK, Bytes::from(ops))
+                    }
+                }),
+            )
+            .route(
+                "/timestamp/{commitment}",
+                get(
+                    move |headers: HeaderMap, Path(_commitment): Path<String>| async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .expect(
+                            "GET /timestamp/{commitment} deve receber cabeçalho W3C traceparent",
+                        );
+                        assert!(
+                            tp.starts_with(&format!("00-{parent_trace_id}-")),
+                            "traceparent inesperado em GET /timestamp: {tp}"
+                        );
+                        assert_eq!(
+                            headers.get("tracestate").and_then(|v| v.to_str().ok()),
+                            Some("arkhe=ots")
+                        );
+                        (StatusCode::OK, Bytes::from_static(b"upgrade-bytes"))
+                    },
+                ),
+            );
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpOtsCalendarClient::new_with_policy(vec![base_url.clone()], true).unwrap();
+        let digest = [0x42u8; 32];
+
+        let span = tracing::info_span!("test.ots_calendar.w3c");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+        async {
+            let submitted = client.submit_digest(&digest).await.unwrap();
+            let commitment = submitted
+                .pending_commitment
+                .expect("deve retornar pending_commitment");
+            let upgraded = client
+                .upgrade_commitment(&base_url, &commitment)
+                .await
+                .unwrap();
+            assert_eq!(upgraded.as_deref(), Some(b"upgrade-bytes".as_slice()));
+        }
+        .instrument(span)
+        .await;
+
+        server.abort();
+    }
+}

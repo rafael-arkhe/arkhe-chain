@@ -260,3 +260,92 @@ impl crate::pipeline::Embedder for AzureOpenAiProvider {
         Ok(embedding)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+    use tracing::Instrument;
+
+    #[tokio::test]
+    async fn azure_openai_provider_propagates_w3c_traceparent() {
+        let _ = arkhe_telemetry::init("arkhe-ask-azure-trace-test", "info").await;
+        let parent_trace_id = "3c4d5e6f708192a3b4c5d6e7f8091a2b";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), "arkhe=azure".to_string());
+
+        let app = Router::new().route(
+            "/openai/deployments/gpt-test/chat/completions",
+            post(move |headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("api-key").and_then(|v| v.to_str().ok()),
+                    Some("test-azure-key")
+                );
+                let tp = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .expect("POST Azure chat/completions deve receber cabeçalho W3C traceparent");
+                assert!(
+                    tp.starts_with(&format!("00-{parent_trace_id}-")),
+                    "traceparent inesperado no Azure OpenAI: {tp}"
+                );
+                assert_eq!(
+                    headers.get("tracestate").and_then(|v| v.to_str().ok()),
+                    Some("arkhe=azure")
+                );
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": r#"{"answer":"ok","claims":[{"text":"fato","evidence_id":"c1"}]}"#
+                            }
+                        }]
+                    })),
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = AzureOpenAiProvider::new(
+            &format!("http://{addr}"),
+            "gpt-test",
+            "2024-10-21",
+            "test-azure-key",
+        )
+        .unwrap();
+
+        let span = tracing::info_span!("test.azure_openai.w3c");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+        let ans = provider
+            .answer(
+                "qual o fato?",
+                &[StoredChunk {
+                    tenant_id: "t1".into(),
+                    id: "c1".into(),
+                    text: "fato".into(),
+                }],
+            )
+            .instrument(span)
+            .await
+            .unwrap();
+        assert_eq!(ans.answer, "ok");
+
+        server.abort();
+    }
+}

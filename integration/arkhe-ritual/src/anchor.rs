@@ -1278,6 +1278,94 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn http_ritual_anchor_gateway_propagates_w3c_traceparent() {
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use tracing::Instrument;
+
+        let _ = arkhe_telemetry::init("arkhe-ritual-anchor-trace-test", "info").await;
+        let parent_trace_id = "5e6f708192a3b4c5d6e7f8091a2b3c4d";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), "arkhe=ritual".to_string());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_headers);
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            for line in req.lines().skip(1) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    captured_clone
+                        .lock()
+                        .unwrap()
+                        .push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                }
+            }
+            let body = serde_json::json!({
+                "timestamp_proof": {
+                    "kind": "rfc3161_cms",
+                    "tsa_id": "tsa-mock",
+                    "token_der_hex": "3000",
+                    "gen_time": 1750,
+                    "message_imprint_hex": hex::encode([0x22u8; 32])
+                },
+                "witness_signatures": [{
+                    "public_key_hex": hex::encode([0x77u8; 32]),
+                    "signature_hex": hex::encode([0x88u8; 64])
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let gw = HttpRitualAnchorGateway::new(format!("http://{addr}"), "ritual-tok").unwrap();
+        let span = tracing::info_span!("test.ritual_anchor_gateway.w3c");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+        let outcome = gw
+            .timestamp_and_cosign([0x11u8; 32], [0x22u8; 32], WITNESS_SIG_DOMAIN)
+            .instrument(span)
+            .await
+            .expect("HttpRitualAnchorGateway deve aceitar resposta mock válida");
+        server_thread.join().unwrap();
+        assert_eq!(outcome.gen_time, 1750);
+        assert_eq!(outcome.witness_signatures.len(), 1);
+
+        let headers = captured_headers.lock().unwrap();
+        let tp = headers
+            .iter()
+            .find(|(k, _)| k == "traceparent")
+            .map(|(_, v)| v.as_str())
+            .expect("POST /v1/timestamp-and-cosign deve receber cabeçalho W3C traceparent");
+        assert!(
+            tp.starts_with(&format!("00-{parent_trace_id}-")),
+            "traceparent inesperado no anchor gateway: {tp}"
+        );
+        let ts = headers
+            .iter()
+            .find(|(k, _)| k == "tracestate")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(ts, Some("arkhe=ritual"));
+    }
+
     #[test]
     fn tenant_mmr_state_matches_full_rebuild_and_proofs_bit_for_bit() {
         let tenant = Uuid::new_v4();

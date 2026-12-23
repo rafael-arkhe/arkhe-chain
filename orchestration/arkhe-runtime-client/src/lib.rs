@@ -1527,6 +1527,31 @@ impl ArkheRuntimeClient {
     }
 }
 
+/// Aplica os cabeçalhos W3C (`traceparent` e opcionalmente `tracestate`) do span ativo
+/// a um [`reqwest::RequestBuilder`] sem sobrescrever cabeçalhos já definidos explicitamente.
+///
+/// Quando a feature `telemetry` (habilitada por padrão) está ativa, delega para
+/// `arkhe_telemetry::apply_w3c_trace_headers`; com `default-features = false`, atua como no-op.
+pub fn apply_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    #[cfg(feature = "telemetry")]
+    {
+        arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |builder, name| {
+                builder
+                    .try_clone()
+                    .and_then(|cloned| cloned.build().ok())
+                    .is_some_and(|built| built.headers().contains_key(name))
+            },
+            |builder, name, value| builder.header(name, value),
+        )
+    }
+    #[cfg(not(feature = "telemetry"))]
+    {
+        req
+    }
+}
+
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClientError> {
     reqwest::Client::builder()
         .connect_timeout(timeout.min(Duration::from_secs(5)))
@@ -1699,6 +1724,37 @@ mod tests {
 
     #[tokio::test]
     async fn client_calls_work_evidence_and_objects_endpoints() {
+        #[cfg(feature = "telemetry")]
+        let (parent_trace_id, active_span) = {
+            let _ = arkhe_telemetry::init("arkhe-runtime-client-test", "info").await;
+            let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+            let mut incoming = std::collections::HashMap::new();
+            incoming.insert(
+                "traceparent".to_string(),
+                format!("00-{trace_id}-00f067aa0ba902b7-01"),
+            );
+            incoming.insert("tracestate".to_string(), "arkhe=sdk-test".to_string());
+            let span = tracing::info_span!("test.runtime_client.endpoints");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+            (trace_id, span)
+        };
+        #[cfg(feature = "telemetry")]
+        let assert_w3c = move |headers: &HeaderMap, route: &str| {
+            let tp = headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_else(|| panic!("{route} deve receber cabeçalho W3C traceparent"));
+            assert!(
+                tp.starts_with(&format!("00-{parent_trace_id}-")),
+                "{route} recebeu traceparent inesperado: {tp}"
+            );
+            assert_eq!(
+                headers.get("tracestate").and_then(|v| v.to_str().ok()),
+                Some("arkhe=sdk-test"),
+                "{route} deve preservar tracestate W3C"
+            );
+        };
+
         let expected_digest = Digest32::blake3(b"test", b"envelope");
         let expected_hex = expected_digest.to_hex();
         let envelope = EvidenceEnvelope {
@@ -1721,6 +1777,8 @@ mod tests {
                             headers.get("authorization").and_then(|v| v.to_str().ok()),
                             Some("Bearer secret-token")
                         );
+                        #[cfg(feature = "telemetry")]
+                        assert_w3c(&headers, "POST /v1/work");
                         Json(WorkExecutionResponse {
                             record_hash: expected_hex_clone.clone(),
                             intent_digest: work.intent.digest().to_hex(),
@@ -1749,21 +1807,45 @@ mod tests {
             )
             .route(
                 "/v1/evidence/{digest}",
-                get(move |Path(_digest): Path<String>| async move { Json(env_clone.clone()) }),
+                get(move |headers: HeaderMap, Path(_digest): Path<String>| async move {
+                    #[cfg(feature = "telemetry")]
+                    assert_w3c(&headers, "GET /v1/evidence/{digest}");
+                    #[cfg(not(feature = "telemetry"))]
+                    let _ = headers;
+                    Json(env_clone.clone())
+                }),
             )
             .route(
                 "/v1/objects/{kind}/{digest}",
-                get(|Path((kind, _digest)): Path<(String, String)>| async move {
-                    format!("canonical:{kind}").into_bytes()
+                get(
+                    move |headers: HeaderMap, Path((kind, _digest)): Path<(String, String)>| async move {
+                        #[cfg(feature = "telemetry")]
+                        assert_w3c(&headers, "GET /v1/objects/{kind}/{digest}");
+                        #[cfg(not(feature = "telemetry"))]
+                        let _ = headers;
+                        format!("canonical:{kind}").into_bytes()
+                    },
+                ),
+            )
+            .route(
+                "/healthz",
+                get(move |headers: HeaderMap| async move {
+                    #[cfg(feature = "telemetry")]
+                    assert_w3c(&headers, "GET /healthz");
+                    #[cfg(not(feature = "telemetry"))]
+                    let _ = headers;
+                    Json(serde_json::json!({ "status": "ok" }))
                 }),
             )
             .route(
                 "/v1/acal/snapshot",
-                get(|headers: HeaderMap| async move {
+                get(move |headers: HeaderMap| async move {
                     assert_eq!(
                         headers.get("authorization").and_then(|v| v.to_str().ok()),
                         Some("Bearer secret-token")
                     );
+                    #[cfg(feature = "telemetry")]
+                    assert_w3c(&headers, "GET /v1/acal/snapshot");
                     Json(AcalMonitorSnapshot {
                         step_index: 3,
                         previous_focus: Some("cc".repeat(32)),
@@ -1788,32 +1870,60 @@ mod tests {
 
         let client =
             ArkheRuntimeClient::new(format!("http://{addr}"), Some("secret-token".into())).unwrap();
-        let work = ProposedWork::from_prompt("actor", "hello", "simulate", None, 100);
-        let res = client.submit_work(&work).await.unwrap();
-        assert_eq!(res.record_hash, expected_hex);
-        assert_eq!(res.formal_verdict.as_deref(), Some("OK"));
+        let run_calls = async {
+            let work = ProposedWork::from_prompt("actor", "hello", "simulate", None, 100);
+            let res = client.submit_work(&work).await.unwrap();
+            assert_eq!(res.record_hash, expected_hex);
+            assert_eq!(res.formal_verdict.as_deref(), Some("OK"));
 
-        let got_env = client.get_evidence(&expected_hex).await.unwrap();
-        assert_eq!(got_env, envelope);
+            let got_env = client.get_evidence(&expected_hex).await.unwrap();
+            assert_eq!(got_env, envelope);
 
-        let obj_bytes = client
-            .get_object("WorkIntent", &expected_hex)
-            .await
-            .unwrap();
-        assert_eq!(obj_bytes, b"canonical:WorkIntent");
+            let obj_bytes = client
+                .get_object("WorkIntent", &expected_hex)
+                .await
+                .unwrap();
+            assert_eq!(obj_bytes, b"canonical:WorkIntent");
 
-        let acal_snap = client.get_acal_snapshot().await.unwrap();
-        assert_eq!(acal_snap.step_index, 3);
-        assert_eq!(acal_snap.monitored_evaluations, 3);
-        assert_eq!(acal_snap.last_tau_label.as_deref(), Some("DERIVADO"));
-        assert!(acal_snap.schema_active);
-        assert_eq!(acal_snap.monitoring_authority, "observational_only");
+            let health = client.healthz().await.unwrap();
+            assert_eq!(health["status"], "ok");
+
+            let acal_snap = client.get_acal_snapshot().await.unwrap();
+            assert_eq!(acal_snap.step_index, 3);
+            assert_eq!(acal_snap.monitored_evaluations, 3);
+            assert_eq!(acal_snap.last_tau_label.as_deref(), Some("DERIVADO"));
+            assert!(acal_snap.schema_active);
+            assert_eq!(acal_snap.monitoring_authority, "observational_only");
+        };
+        #[cfg(feature = "telemetry")]
+        {
+            use tracing::Instrument;
+            run_calls.instrument(active_span).await;
+        }
+        #[cfg(not(feature = "telemetry"))]
+        {
+            run_calls.await;
+        }
 
         server.abort();
     }
 
     #[tokio::test]
     async fn client_calls_acal_snapshot_endpoint() {
+        #[cfg(feature = "telemetry")]
+        let (parent_trace_id, active_span) = {
+            let _ = arkhe_telemetry::init("arkhe-runtime-client-test", "info").await;
+            let trace_id = "7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d";
+            let mut incoming = std::collections::HashMap::new();
+            incoming.insert(
+                "traceparent".to_string(),
+                format!("00-{trace_id}-00f067aa0ba902b7-01"),
+            );
+            let span = tracing::info_span!("test.runtime_client.acal_snapshot");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+            (trace_id, span)
+        };
+
         let delegation_key = b"delegation-secret-key-for-acal-snapshot".to_vec();
         let key_acal = delegation_key.clone();
 
@@ -1822,6 +1932,17 @@ mod tests {
             get(move |headers: HeaderMap| {
                 let key = key_acal.clone();
                 async move {
+                    #[cfg(feature = "telemetry")]
+                    {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .expect("GET /v1/acal/snapshot deve receber cabeçalho W3C traceparent");
+                        assert!(
+                            tp.starts_with(&format!("00-{parent_trace_id}-")),
+                            "traceparent inesperado em /v1/acal/snapshot: {tp}"
+                        );
+                    }
                     let Some(tok) = headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
@@ -1889,6 +2010,16 @@ mod tests {
             ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "acal-auditor")
                 .unwrap();
 
+        #[cfg(feature = "telemetry")]
+        let snap = {
+            use tracing::Instrument;
+            client
+                .get_acal_snapshot()
+                .instrument(active_span)
+                .await
+                .unwrap()
+        };
+        #[cfg(not(feature = "telemetry"))]
         let snap = client.get_acal_snapshot().await.unwrap();
         assert_eq!(snap.step_index, 3);
         assert_eq!(snap.monitored_evaluations, 3);
@@ -1901,6 +2032,89 @@ mod tests {
         assert!(snap.schema_active);
         assert_eq!(snap.monitoring_authority, "observational_only");
         assert!(snap.last_report.is_some());
+
+        server.abort();
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn token_exchange_propagates_w3c_traceparent_and_helper_preserves_explicit_header() {
+        use tracing::Instrument;
+
+        let _ = arkhe_telemetry::init("arkhe-runtime-client-test", "info").await;
+        let parent_trace_id = "1f2e3d4c5b6a79887766554433221100";
+        let mut incoming = std::collections::HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), "arkhe=exchange".to_string());
+
+        let span = tracing::info_span!("test.runtime_client.token_exchange");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        // 1. Verifica que apply_w3c_trace_headers não sobrescreve traceparent explícito.
+        let explicit_tp = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+        let built = span.in_scope(|| {
+            let http = reqwest::Client::new();
+            let req = http
+                .get("http://127.0.0.1:9/explicit")
+                .header("traceparent", explicit_tp);
+            apply_w3c_trace_headers(req).build().unwrap()
+        });
+        assert_eq!(
+            built
+                .headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok()),
+            Some(explicit_tp),
+            "apply_w3c_trace_headers não deve sobrescrever traceparent explícito"
+        );
+        assert_eq!(
+            built
+                .headers()
+                .get("tracestate")
+                .and_then(|v| v.to_str().ok()),
+            Some("arkhe=exchange"),
+            "tracestate ausente deve ser injetado mesmo com traceparent explícito"
+        );
+
+        // 2. Verifica que RuntimeCredentialProvider::TokenExchange propaga traceparent W3C.
+        let app = Router::new().route(
+            "/oauth/token",
+            post(move |headers: HeaderMap| async move {
+                let tp = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .expect("POST /oauth/token deve receber cabeçalho W3C traceparent");
+                assert!(
+                    tp.starts_with(&format!("00-{parent_trace_id}-")),
+                    "traceparent inesperado no token exchange: {tp}"
+                );
+                assert_eq!(
+                    headers.get("tracestate").and_then(|v| v.to_str().ok()),
+                    Some("arkhe=exchange")
+                );
+                Json(serde_json::json!({
+                    "access_token": "exchanged-tok",
+                    "tenant_id": "tenant-w3c"
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let creds = RuntimeCredentialProvider::token_exchange(format!("http://{addr}/oauth/token"))
+            .unwrap();
+        let token = creds
+            .credential_for_actor("tenant-w3c")
+            .instrument(span)
+            .await
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("exchanged-tok"));
 
         server.abort();
     }
