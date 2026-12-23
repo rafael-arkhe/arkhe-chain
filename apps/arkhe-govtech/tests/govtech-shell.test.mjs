@@ -1,8 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === './client' && context.parentURL?.endsWith('/use-clipboard-copy.ts')) {
+      return nextResolve('./client.ts', context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
 import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
@@ -233,8 +243,9 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
   assert.match(appSrc, /router\.push\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
   assert.match(appSrc, /missingCaseNotice/);
   assert.match(appSrc, /Copiar link do processo/);
-  assert.match(appSrc, /navigator\.clipboard\.writeText/);
-  assert.match(appSrc, /role="status" aria-live="polite" aria-atomic="true">\{linkStatus\}/);
+  assert.match(appSrc, /useClipboardCopy/);
+  assert.doesNotMatch(appSrc, /navigator\.clipboard\.writeText/);
+  assert.match(appSrc, /\{\.\.\.linkLiveRegionProps\}>\{linkStatus\}/);
 });
 
 test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () => {
@@ -957,6 +968,118 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
     verifyTabSrc,
     /<input[^>]*value=\{checkpoint\}[^>]*disabled=\{busy\}[^>]*onChange=/,
     'Aba verify deve aplicar disabled={busy} no <input value={checkpoint}>',
+  );
+});
+
+test('govtech-app usa useClipboardCopy com transição idle -> error na falha e sem warnings pós-desmontagem', async () => {
+  const {
+    CLIPBOARD_COPY_LIVE_REGION_PROPS,
+    createClipboardCopyController,
+  } = await import('../../arkhe-intra/lib/use-clipboard-copy.ts');
+
+  assert.deepEqual(CLIPBOARD_COPY_LIVE_REGION_PROPS, {
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-atomic': 'true',
+  });
+
+  // 1. Transição idle -> error quando navigator.clipboard falha ao copiar link do processo
+  const controller = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 30,
+      copiedAnnouncement: 'Link do processo copiado.',
+      errorAnnouncement: 'Não foi possível copiar o link do processo.',
+      clipboard: {
+        writeText: async () => {
+          throw new Error('Clipboard bloqueado');
+        },
+      },
+    }),
+  });
+
+  assert.equal(controller.getState().status, 'idle');
+  assert.equal(await controller.copy('https://govtech.local/?tab=cases&case=case-1'), false);
+  assert.equal(controller.getState().status, 'error');
+  assert.equal(
+    controller.getState().announcement,
+    'Não foi possível copiar o link do processo.',
+  );
+
+  // reset({ clearAnnouncement: true }) limpa status e anúncio ao trocar de processo/aba
+  controller.reset({ clearAnnouncement: true });
+  assert.deepEqual(controller.getState(), { status: 'idle', announcement: '' });
+  controller.dispose();
+
+  // 2. Ausência de updates e warnings pós-desmontagem
+  const warnings = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  console.error = (...args) => warnings.push(args.join(' '));
+
+  try {
+    let rejectPending;
+    const pendingPromise = new Promise((_, reject) => {
+      rejectPending = reject;
+    });
+    let postUnmountUpdates = 0;
+    let disposed = false;
+
+    const unmountController = createClipboardCopyController({
+      getOptions: () => ({
+        resetDelayMs: 25,
+        copiedAnnouncement: 'Link do processo copiado.',
+        errorAnnouncement: 'Não foi possível copiar o link do processo.',
+        clipboard: {
+          writeText: () => pendingPromise,
+        },
+      }),
+      onStateChange: () => {
+        if (disposed) postUnmountUpdates += 1;
+      },
+    });
+
+    const copyTask = unmountController.copy('https://govtech.local/?tab=cases&case=case-2');
+    disposed = true;
+    unmountController.dispose();
+
+    rejectPending(new Error('Falha tardia'));
+    assert.equal(await copyTask, false);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    assert.equal(postUnmountUpdates, 0, 'govtech-app não deve atualizar estado após desmontagem');
+    assert.deepEqual(warnings, [], 'Não deve emitir warnings após desmontagem');
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+  }
+
+  // 3. Verificação no consumidor components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@intra\/lib\/use-clipboard-copy['"]/,
+    'govtech-app.tsx deve importar useClipboardCopy de @intra/lib/use-clipboard-copy',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /navigator\.clipboard/,
+    'govtech-app.tsx não deve chamar navigator.clipboard diretamente',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*linkStatus\s*,\s*setLinkStatus\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter estado manual [linkStatus, setLinkStatus]',
+  );
+  assert.match(
+    appSrc,
+    /Link do processo copiado\./,
+    'govtech-app.tsx deve configurar copiedAnnouncement para o link do processo',
+  );
+  assert.match(
+    appSrc,
+    /Não foi possível copiar o link do processo\./,
+    'govtech-app.tsx deve configurar errorAnnouncement para o link do processo',
   );
 });
 
