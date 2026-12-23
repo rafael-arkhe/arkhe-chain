@@ -130,7 +130,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                 <button
                   type="button"
                   (click)="requestAirdrop.emit()"
-                  [disabled]="resolvedWallet().airdropping"
+                  [disabled]="resolvedWallet().airdropping || resolvedAnchorProgress().active"
                   class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-600/20 hover:bg-teal-600/30 text-teal-200 border preflight-control-border text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
                   <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="resolvedWallet().airdropping ? 'hourglass_top' : 'savings'"></mat-icon>
                   <span>{{ resolvedWallet().airdropping ? 'Solicitando airdrop…' : '+1 SOL Airdrop' }}</span>
