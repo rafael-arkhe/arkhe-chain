@@ -645,6 +645,54 @@ groups:
           description: "O arkhe-provenance-mcp acumulou >=3 falhas em arkhe_billing_quota_alerts_failed_total nos últimos 15m (sustentado por >5m), impedindo a notificação de tenants sobre limiares de cota de uso."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancequotaalertdeliveryfailed"
 
+  - name: arkhe_safety_gateway_reliability_rules
+    interval: 30s
+    rules:
+      # Falha de IPC ao despachar trigger_e_stop para arkhe-safety-daemon
+      - alert: ArkheSafetyGatewayEstopIpcErrors
+        expr: increase(arkhe_safety_gateway_relayer_estop_ipc_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: safety-gateway-estop-ipc
+          service: arkhe-safety-gateway
+          service_name: arkhe-safety-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Falha de IPC ao despachar E-stop no arkhe-safety-gateway (kind={{ $labels.kind }})"
+          description: "O relayer do arkhe-safety-gateway registrou erros em arkhe_safety_gateway_relayer_estop_ipc_errors_total nos últimos 5m (kind={{ $labels.kind }}, sustentado por >1m) ao acionar trigger_e_stop no arkhe-safety-daemon, degradando readiness em modo fail-closed."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhesafetygatewayestopipcerrors"
+
+      # Falha total na propagação de quarentena federada L10 para todos os hubs pares
+      - alert: ArkheSafetyGatewayQuarantinePropagationErrors
+        expr: increase(arkhe_safety_gateway_relayer_quarantine_errors_total{kind="propagation_failed"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: safety-gateway-quarantine-propagation
+          service: arkhe-safety-gateway
+          service_name: arkhe-safety-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Falha total na propagação de quarentena L10 no arkhe-safety-gateway (kind=propagation_failed)"
+          description: "O relayer do arkhe-safety-gateway falhou ao propagar NetworkQuarantineOrder para todos os hubs pares L10 nos últimos 5m (arkhe_safety_gateway_relayer_quarantine_errors_total{kind=\"propagation_failed\"}, sustentado por >1m), degradando readiness em modo fail-closed."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhesafetygatewayquarantinepropagationerrors"
+
+      # Falha parcial de hubs pares na propagação de quarentena federada L10
+      - alert: ArkheSafetyGatewayQuarantinePropagationErrors
+        expr: increase(arkhe_safety_gateway_relayer_quarantine_errors_total{kind="partial_peer_failure"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          slo: safety-gateway-quarantine-propagation
+          service: arkhe-safety-gateway
+          service_name: arkhe-safety-gateway
+          pager: oncall-sre
+        annotations:
+          summary: "Falha parcial de peers na propagação de quarentena L10 no arkhe-safety-gateway (kind=partial_peer_failure)"
+          description: "O relayer do arkhe-safety-gateway registrou falha parcial de hubs pares ao propagar NetworkQuarantineOrder nos últimos 5m (arkhe_safety_gateway_relayer_quarantine_errors_total{kind=\"partial_peer_failure\"}, sustentado por >1m)."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhesafetygatewayquarantinepropagationerrors"
+
 
 
 
