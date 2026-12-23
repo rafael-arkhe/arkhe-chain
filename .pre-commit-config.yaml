@@ -212,6 +212,12 @@ repos:
         language: system
         files: '^site/'
         pass_filenames: false
+      - id: site-lockfile-integrity
+        name: Verificador de integridade do package-lock.json do site contra tarballs em vendor/
+        entry: python3 -m unittest scripts/tests/test_site_lockfile_integrity.py
+        language: system
+        files: '^(vendor/.*\.tgz|site/package-lock\.json)$'
+        pass_filenames: false
       - id: ng-lint-melodic-lab
         name: Angular ESLint (apps/melodic-lab)
         entry: pnpm --filter @arkhe/melodic-lab lint
