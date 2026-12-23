@@ -988,7 +988,7 @@ def build_default_patchwork_scorecard_v2(
         item_id="D3",
         level=2,
         evidence=(d3_comp_metric_ref, d3_htn_probe_ref),
-        notes="Generalização composicional HTN auditada com bloqueio fail-closed contra vazamento de treino (PR #1345).",
+        notes="Generalização composicional HTN multi-seed via HierarchicalPlanner.plan() com validação de pós-condições causais em cadeias inéditas de profundidade >= 2–3 e bloqueio fail-closed contra vazamento de treino.",
     )
     items["D4"] = PatchworkItemAssessment(
         item_id="D4",
