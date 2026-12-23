@@ -50,6 +50,35 @@ impl RlsPool {
         })
     }
 
+    /// Begin a tenant-scoped transaction and apply local HNSW search parameters
+    /// (`app.tenant_id`, `hnsw.iterative_scan`, `hnsw.ef_search`) atomically in a single round-trip.
+    pub async fn begin_tenant_with_hnsw(
+        &self,
+        tenant_id: &str,
+        iterative_scan: &str,
+        ef_search: &str,
+    ) -> Result<TenantTx<'_>, String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("tenant tx begin: {e}"))?;
+        sqlx::query(crate::providers::pgvector::APPLY_TENANT_AND_SEARCH_SETTINGS_SQL)
+            .bind(tenant_id)
+            .bind(iterative_scan)
+            .bind(ef_search)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("tenant and search context: {e}"))?;
+        Ok(TenantTx {
+            tx,
+            tenant_id: tenant_id.to_owned(),
+        })
+    }
+
     /// Begin an outbox relay transaction under `SET LOCAL ROLE arkhe_ask_relay`.
     pub async fn begin_relay(&self) -> Result<RelayTx<'_>, String> {
         let mut tx = self
