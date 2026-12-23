@@ -45,6 +45,7 @@ pub use crate::billing_stripe::{
     StripeCheckoutSession, StripeCustomer, StripeInvoiceRecord, StripePortalSession,
     StripeSummaryCache,
 };
+pub use arkhe_platform::LedgerMeterEvent;
 
 async fn load_tenant_account(
     state: &AppState,
