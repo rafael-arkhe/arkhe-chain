@@ -24,6 +24,14 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_formal_bridge import (
+    AacaFormalBridge,
+    AacaFormalCertificate,
+    AacaLeanVerdictCode,
+    RobustModelPromotionRequest,
+    RobustModelPromotionVerdict,
+)
+
 AG8_SCHEMA_VERSION = "arkhe.aaca.ag8-neural-rl-gate.v1"
 AG8_GATE_ID = "A-G8"
 AG8_DECISION_DIGEST_DOMAIN = "ARKHE:AACA:A-G8:DECISION:v1"
@@ -103,6 +111,7 @@ class Ag8GateStatus(str, Enum):
     REJECTED_RNN_MEMORY_RETENTION_FAILURE = "REJECTED_RNN_MEMORY_RETENTION_FAILURE"
     REJECTED_UNVERIFIED_POLICY = "REJECTED_UNVERIFIED_POLICY"
     REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
+    REJECTED_UNVERIFIED_FORMAL_PROOF_REF = "REJECTED_UNVERIFIED_FORMAL_PROOF_REF"
 
 
 def _coerce_decimal(value: Decimal | int | str, *, field_name: str) -> Decimal:
@@ -427,6 +436,7 @@ class Ag8ModelSubmission:
     rl_verification: RlPolicyVerification | None = None
     claimed_epistemic_state: Ag8EpistemicState | None = None
     inferred_from_gate: str | None = None
+    formal_certificate: AacaFormalCertificate | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.algorithm_id, Ag8AlgorithmId):
@@ -456,6 +466,14 @@ class Ag8ModelSubmission:
                 "claimed_epistemic_state deve ser uma instância de Ag8EpistemicState.",
                 reason="invalid_claimed_epistemic_state",
             )
+        if self.formal_certificate is not None and not isinstance(
+            self.formal_certificate,
+            AacaFormalCertificate,
+        ):
+            raise Ag8GateError(
+                "formal_certificate deve ser uma instância de AacaFormalCertificate.",
+                reason="invalid_formal_certificate",
+            )
         object.__setattr__(self, "model_id", clean_model_id)
 
     @property
@@ -482,6 +500,37 @@ class Ag8GateVerdict:
     decision_digest_sha256: str
     gate_id: str = AG8_GATE_ID
     schema_version: str = AG8_SCHEMA_VERSION
+
+
+@runtime_checkable
+class Ag8FormalProofVerifier(Protocol):
+    """Protocolo de verificação estruturada de prova formal para o gate `A-G8`.
+
+    Compatível com `AacaFormalBridge` (`compute_formal_cert_digest`,
+    `validate_formal_certificate` e `evaluate_robust_model_promotion`).
+    """
+
+    def compute_formal_cert_digest(self, cert: AacaFormalCertificate) -> str:
+        """Calcula o digest SHA-256 canônico (domínio separado) do certificado formal."""
+        ...
+
+    def validate_formal_certificate(
+        self,
+        cert: AacaFormalCertificate,
+        *,
+        has_vanilla_gap: bool = True,
+    ) -> AacaLeanVerdictCode:
+        """Valida o certificado formal contra as invariantes Lean 4."""
+        ...
+
+    def evaluate_robust_model_promotion(
+        self,
+        request: RobustModelPromotionRequest,
+        *,
+        raise_on_reject: bool = False,
+    ) -> RobustModelPromotionVerdict:
+        """Avalia a promoção do certificado formal em modo fail-closed."""
+        ...
 
 
 @runtime_checkable
@@ -567,6 +616,7 @@ class Ag8NeuralRlGate:
         min_rnn_sequence_length: int = DEFAULT_MIN_RNN_SEQUENCE_LENGTH,
         min_rnn_retention_accuracy: Decimal = DEFAULT_MIN_RNN_RETENTION_ACCURACY,
         min_rl_probabilistic_safety: Decimal = DEFAULT_MIN_RL_PROBABILISTIC_SAFETY,
+        formal_proof_verifier: Ag8FormalProofVerifier | None = None,
     ) -> None:
         tol = _coerce_decimal(vanilla_gap_tolerance, field_name="vanilla_gap_tolerance")
         if tol < Decimal("0"):
@@ -598,10 +648,20 @@ class Ag8NeuralRlGate:
                 reason="out_of_range_min_rl_probabilistic_safety",
             )
 
+        verifier: Ag8FormalProofVerifier = (
+            AacaFormalBridge() if formal_proof_verifier is None else formal_proof_verifier
+        )
+        if not isinstance(verifier, Ag8FormalProofVerifier):
+            raise Ag8GateError(
+                "formal_proof_verifier deve implementar o protocolo Ag8FormalProofVerifier.",
+                reason="invalid_formal_proof_verifier",
+            )
+
         self.vanilla_gap_tolerance = tol
         self.min_rnn_sequence_length = min_rnn_sequence_length
         self.min_rnn_retention_accuracy = rnn_acc
         self.min_rl_probabilistic_safety = rl_prob
+        self.formal_proof_verifier = verifier
 
     def _build_verdict(
         self,
@@ -1091,6 +1151,7 @@ __all__ = [
     "Ag8AlgorithmFamily",
     "Ag8AlgorithmId",
     "Ag8EpistemicState",
+    "Ag8FormalProofVerifier",
     "Ag8GateError",
     "Ag8GateStatus",
     "Ag8GateVerdict",
