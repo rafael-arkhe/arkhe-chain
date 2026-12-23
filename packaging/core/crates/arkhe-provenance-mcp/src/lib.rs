@@ -7,6 +7,8 @@
 
 pub mod api_keys;
 pub mod billing_api;
+pub mod billing_pg;
+pub mod billing_stripe;
 pub mod cloud;
 pub mod consumer;
 pub mod http_error;
