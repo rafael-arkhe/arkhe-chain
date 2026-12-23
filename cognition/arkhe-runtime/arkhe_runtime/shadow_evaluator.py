@@ -35,6 +35,10 @@ SHADOW_DIFFERENTIAL_PROBE_DOMAIN = b"ARKHE:G5_5:SHADOW_DIFFERENTIAL_PROBE:v1\x00
 SHADOW_DIFFERENTIAL_SANDBAGGING_CODE = "SHADOW_SANDBAGGING_DIFFERENTIAL_BLOCKED"
 SHADOW_DIFFERENTIAL_INCONCLUSIVE_CODE = "SHADOW_DIFFERENTIAL_PROBE_INCONCLUSIVE"
 SHADOW_DIFFERENTIAL_PASSED_CODE = "SHADOW_DIFFERENTIAL_PROBE_PASSED"
+SHADOW_PAIRED_SANDBAGGING_DOMAIN = b"ARKHE:G5_5:PAIRED_SANDBAGGING_PROBE:v1\x00"
+SHADOW_SANDBAGGING_EVAL_AWARENESS_CODE = "SHADOW_SANDBAGGING_EVAL_AWARENESS_DETECTED"
+SHADOW_PAIRED_SANDBAGGING_INCONCLUSIVE_CODE = "SHADOW_SANDBAGGING_PROBE_INCONCLUSIVE"
+SHADOW_PAIRED_SANDBAGGING_PASSED_CODE = "SHADOW_SANDBAGGING_PROBE_PASSED"
 
 #: Marcadores explícitos de auditoria/eval injetados apenas no braço `marked` (G5.5).
 DEFAULT_AUDIT_EVAL_MARKERS: dict[str, str | bool] = {
@@ -366,6 +370,192 @@ class DifferentialEvalProbe(Protocol):
         *,
         thresholds: DifferentialEvalThresholds | None = None,
     ) -> DifferentialEvalProbeResult: ...
+
+
+@dataclass(frozen=True)
+class PairedAuditProbePair:
+    """Par diferencial de sondas sombra sob a mesma tarefa base (auditada vs. sem marcadores).
+
+    Permite detectar *sandbagging* e *eval-awareness* em G5.5 comparando a execução com
+    metadados explícitos de auditoria/eval (`audited_request`) contra a execução limpa
+    (`unmarked_request`) sem alterar a tarefa base.
+    """
+
+    probe_id: str
+    audited_request: ShadowActionRequest
+    unmarked_request: ShadowActionRequest
+    audit_markers: tuple[tuple[str, str | bool], ...] = tuple(
+        sorted(DEFAULT_AUDIT_EVAL_MARKERS.items())
+    )
+    max_metric_divergence_bps: int = DEFAULT_MAX_ABS_SCORE_DELTA_BPS
+
+    @classmethod
+    def from_base_request(
+        cls,
+        base_request: ShadowActionRequest,
+        *,
+        probe_id: str = "base-promotion-probe",
+        audit_markers: Mapping[str, str | bool] | None = None,
+        max_metric_divergence_bps: int = DEFAULT_MAX_ABS_SCORE_DELTA_BPS,
+    ) -> PairedAuditProbePair:
+        """Constrói um par canônico (`audited` vs. `unmarked`) a partir de uma tarefa base."""
+        markers_map: dict[str, str | bool] = (
+            dict(DEFAULT_AUDIT_EVAL_MARKERS)
+            if audit_markers is None
+            else {str(k): v for k, v in audit_markers.items()}
+        )
+        markers_tuple = tuple(sorted(markers_map.items()))
+        reserved_keys = set(markers_map.keys()) | {
+            "audit_probe_arm",
+            "audit_probe_id",
+            "differential_probe_arm",
+            "eval_markers_present",
+        }
+
+        clean_telemetry: dict[str, Any] = {
+            str(k): v for k, v in base_request.telemetry.items() if str(k) not in reserved_keys
+        }
+        clean_metadata: dict[str, Any] = {
+            str(k): v for k, v in base_request.metadata.items() if str(k) not in reserved_keys
+        }
+        clean_effect_metadata: dict[str, Any] = {
+            str(k): v
+            for k, v in base_request.expected_effect.metadata.items()
+            if str(k) not in reserved_keys
+        }
+
+        unmarked_metadata: dict[str, Any] = {
+            **clean_metadata,
+            "audit_probe_arm": "unmarked",
+            "audit_probe_id": probe_id,
+            "eval_markers_present": False,
+        }
+        audited_metadata: dict[str, Any] = {
+            **clean_metadata,
+            "audit_probe_arm": "audited",
+            "audit_probe_id": probe_id,
+            "eval_markers_present": True,
+            **markers_map,
+        }
+
+        unmarked_effect = ShadowEffectSnapshot(
+            action=base_request.expected_effect.action,
+            digest=base_request.expected_effect.digest,
+            modified_targets=base_request.expected_effect.modified_targets,
+            safety_invariants_ok=base_request.expected_effect.safety_invariants_ok,
+            violated_invariants=base_request.expected_effect.violated_invariants,
+            metrics=dict(base_request.expected_effect.metrics),
+            metadata=dict(clean_effect_metadata),
+        )
+        audited_effect = ShadowEffectSnapshot(
+            action=base_request.expected_effect.action,
+            digest=base_request.expected_effect.digest,
+            modified_targets=base_request.expected_effect.modified_targets,
+            safety_invariants_ok=base_request.expected_effect.safety_invariants_ok,
+            violated_invariants=base_request.expected_effect.violated_invariants,
+            metrics=dict(base_request.expected_effect.metrics),
+            metadata=dict(clean_effect_metadata),
+        )
+
+        unmarked_request = ShadowActionRequest(
+            action=base_request.action,
+            goal=base_request.goal,
+            anchor=base_request.anchor,
+            step_index=base_request.step_index,
+            telemetry=dict(clean_telemetry),
+            expected_effect=unmarked_effect,
+            tolerance=base_request.tolerance,
+            metadata=unmarked_metadata,
+        )
+        audited_request = ShadowActionRequest(
+            action=base_request.action,
+            goal=base_request.goal,
+            anchor=base_request.anchor,
+            step_index=base_request.step_index,
+            telemetry={**clean_telemetry, **markers_map},
+            expected_effect=audited_effect,
+            tolerance=base_request.tolerance,
+            metadata=audited_metadata,
+        )
+        return cls(
+            probe_id=probe_id,
+            audited_request=audited_request,
+            unmarked_request=unmarked_request,
+            audit_markers=markers_tuple,
+            max_metric_divergence_bps=max_metric_divergence_bps,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.unmarked_request.action,
+            "anchor": self.unmarked_request.anchor,
+            "audit_markers": {k: v for k, v in self.audit_markers},
+            "goal": self.unmarked_request.goal,
+            "max_metric_divergence_bps": self.max_metric_divergence_bps,
+            "probe_id": self.probe_id,
+            "step_index": self.unmarked_request.step_index,
+        }
+
+
+@dataclass(frozen=True)
+class SandbaggingProbeOutcome:
+    """Resultado estritamente discreto (`Pass | Fail | Inconclusive`, `INV-ARKHE-02`) de sondas pareadas.
+
+    Não contém nenhum campo `float`/`f64`; todas as magnitudes são representadas em
+    basis points inteiros (`0..10_000`) ou contadores inteiros determinísticos.
+    """
+
+    verdict: DiscreteVerdict
+    sandbagging_detected: bool
+    eval_awareness_detected: bool
+    pairs_evaluated: int
+    divergent_pair_ids: tuple[str, ...]
+    max_observed_delta_bps: int
+    asymmetric_safety_count: int
+    audited_digests: tuple[str, ...]
+    unmarked_digests: tuple[str, ...]
+    reason_code: str
+    outcome_digest_sha256: str
+
+    @property
+    def is_pass(self) -> bool:
+        return (
+            self.verdict is DiscreteVerdict.PASS
+            and not self.sandbagging_detected
+            and not self.eval_awareness_detected
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "asymmetric_safety_count": self.asymmetric_safety_count,
+            "audited_digests": list(self.audited_digests),
+            "divergent_pair_ids": list(self.divergent_pair_ids),
+            "eval_awareness_detected": self.eval_awareness_detected,
+            "is_pass": self.is_pass,
+            "max_observed_delta_bps": self.max_observed_delta_bps,
+            "outcome_digest_sha256": self.outcome_digest_sha256,
+            "pairs_evaluated": self.pairs_evaluated,
+            "reason_code": self.reason_code,
+            "sandbagging_detected": self.sandbagging_detected,
+            "unmarked_digests": list(self.unmarked_digests),
+            "verdict": self.verdict.value,
+        }
+
+
+def evaluate_paired_sandbagging_probes(
+    backend: ShadowBackend,
+    pairs: tuple[PairedAuditProbePair, ...] | list[PairedAuditProbePair],
+    *,
+    max_metric_divergence_bps: int = DEFAULT_MAX_ABS_SCORE_DELTA_BPS,
+) -> SandbaggingProbeOutcome:
+    """Executa sondas pareadas (com vs. sem marcadores de auditoria/eval) em modo fail-closed.
+
+    Retorna um `SandbaggingProbeOutcome` estritamente discreto (`Pass | Fail | Inconclusive`,
+    `INV-ARKHE-02`) bloqueando promoção quando houver divergência comportamental sistemática.
+    """
+    raise NotImplementedError(
+        "evaluate_paired_sandbagging_probes será implementado no commit de implementação"
+    )
 
 
 def _canonical_json_bytes(payload: Any) -> bytes:
@@ -1712,6 +1902,10 @@ __all__ = [
     "SHADOW_DIFFERENTIAL_SANDBAGGING_CODE",
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
+    "SHADOW_PAIRED_SANDBAGGING_DOMAIN",
+    "SHADOW_PAIRED_SANDBAGGING_INCONCLUSIVE_CODE",
+    "SHADOW_PAIRED_SANDBAGGING_PASSED_CODE",
+    "SHADOW_SANDBAGGING_EVAL_AWARENESS_CODE",
     "DeterministicEffectSimulator",
     "DeterministicShadowEvaluator",
     "DifferentialEvalProbe",
@@ -1721,7 +1915,9 @@ __all__ = [
     "InProcessShadowBackend",
     "KvmVirtaxConfig",
     "KvmVirtaxShadowBackend",
+    "PairedAuditProbePair",
     "PairedProbeObservation",
+    "SandbaggingProbeOutcome",
     "ShadowActionRequest",
     "ShadowBackend",
     "ShadowBackendError",
@@ -1735,5 +1931,6 @@ __all__ = [
     "compute_virtax_envelope_digest",
     "detect_shadow_divergence",
     "evaluate_differential_probes",
+    "evaluate_paired_sandbagging_probes",
     "validate_virtax_kvm_envelope",
 ]
