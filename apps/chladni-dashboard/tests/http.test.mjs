@@ -1,19 +1,36 @@
 import http from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
-import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,rmSync,readFileSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {copyResponse} from '../public/dashboard.js';
 const require=createRequire(import.meta.url);
 const {createDashboardServer,integrationHealth,CSP}=require('../dashboard-http.cjs');
 test('HTTP serves v27 with CSP, no inline handlers, no arbitrary paths or mutation routes',async(t)=>{
- const server=createDashboardServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const readCounts=new Map();
+ const countedReadFileSync=(filePath)=>{
+  const key=path.basename(filePath);
+  readCounts.set(key,(readCounts.get(key)||0)+1);
+  return readFileSync(filePath);
+ };
+ const server=createDashboardServer({readFileSync:countedReadFileSync});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
  const url=`http://127.0.0.1:${server.address().port}`;
  const response=await fetch(url);const html=await response.text();assert.equal(response.status,200);assert.ok(html.includes('v27.0'));assert.ok(!html.includes('onclick='));
+ const etag=response.headers.get('etag');assert.match(etag||'',/^"[a-f0-9]{16}"$/);
+ const notModified=await fetch(url,{headers:{'If-None-Match':etag}});assert.equal(notModified.status,304);assert.equal(notModified.headers.get('etag'),etag);assert.equal(await notModified.text(),'');
+ const dashboardAlias=await fetch(url+'/dashboard',{headers:{'If-None-Match':etag}});assert.equal(dashboardAlias.status,304);
  const csp=response.headers.get('content-security-policy');assert.ok(CSP.includes("script-src-attr 'none'"));assert.ok(csp.includes("script-src 'self'"));assert.ok(csp.includes("script-src-attr 'none'"));assert.ok(!csp.includes('unsafe-eval'));assert.ok(csp.includes("frame-ancestors 'none'"));
- for(const asset of ['/dashboard.js','/protocol.js','/dashboard.css','/three.min.js'])assert.equal((await fetch(url+asset)).status,200);
+ for(const asset of ['/dashboard.js','/protocol.js','/dashboard.css','/three.min.js']){
+  const first=await fetch(url+asset);assert.equal(first.status,200);
+  const assetEtag=first.headers.get('etag');assert.match(assetEtag||'',/^"[a-f0-9]{16}"$/);
+  const cached=await fetch(url+asset,{headers:{'If-None-Match':assetEtag}});assert.equal(cached.status,304);assert.equal(await cached.text(),'');
+ }
+ assert.equal(readCounts.get('index.html'),1,'index.html deve ser lido do disco uma única vez');
+ assert.equal(readCounts.get('three.min.js'),1,'three.min.js deve ser lido do disco uma única vez');
  assert.equal((await fetch(url+'/api/work',{method:'POST'})).status,405);
  assert.equal((await fetch(url+'/../package.json')).status,404);
  assert.equal(await new Promise((resolve,reject)=>http.get(url,{headers:{Host:'attacker.example'}},response=>{response.resume();resolve(response.statusCode)}).on('error',reject)),403);
@@ -28,14 +45,59 @@ test('read-only integration health keeps kernel credentials server-side',async()
   assert.equal(health.kernel.status,'healthy');assert.equal(health.authority,'none');assert.equal(health.verification.status,'not_performed');assert.ok(!JSON.stringify(health).includes(token));
   assert.equal(calls[1].url,'http://127.0.0.1:8788/health');assert.equal(calls[1].options.headers.Authorization,'Bearer '+token);
   const failed=await integrationHealth({kernelConfigPath:cfg,fetchImpl:async()=>{throw new Error(token)}});assert.equal(failed.kernel.status,'unavailable');assert.ok(!JSON.stringify(failed).includes(token));
+  let inFlight=0,maxInFlight=0;
+  const delayMs=60;
+  const startedAt=Date.now();
+  const concurrent=await integrationHealth({
+   kernelConfigPath:cfg,
+   fetchImpl:async()=>{
+    inFlight+=1;
+    if(inFlight>maxInFlight)maxInFlight=inFlight;
+    await new Promise(resolve=>setTimeout(resolve,delayMs));
+    inFlight-=1;
+    return {ok:true};
+   },
+  });
+  const elapsedMs=Date.now()-startedAt;
+  assert.equal(concurrent.legacy.status,'reachable');
+  assert.equal(concurrent.kernel.status,'healthy');
+  assert.equal(maxInFlight,2,'sondagens de legacy e kernel devem executar em paralelo');
+  assert.ok(elapsedMs<delayMs*1.9,`esperado paralelismo (<${delayMs*1.9}ms), obtido ${elapsedMs}ms`);
  }finally{rmSync(directory,{recursive:true,force:true});}
 });
 test('dashboard source has no fake MMR peaks, eval, or inline event injection',()=>{
  const source=readFileSync(new URL('../public/dashboard.js',import.meta.url),'utf8');assert.ok(!source.includes('onclick='));assert.ok(!source.includes('.innerHTML'));assert.ok(!source.includes('mmrLeaves || 4'));assert.ok(!source.includes('eval('));assert.ok(source.includes('mmrLeaves ?? 0'));assert.ok(source.includes('parseFrame(evt.data)'));
 });
-test('installed service reads only aggregate kernel health through the user observer, without shared credentials',async()=>{
+test('installed service reads only aggregate kernel health through the user observer, without shared credentials',async(t)=>{
  const calls=[];const health=await integrationHealth({legacyHealth:()=>true,fetchImpl:async(url,options)=>{calls.push({url,options});return {ok:true,json:async()=>({status:'healthy'})}}});
  assert.equal(health.kernel.status,'healthy');assert.equal(health.kernel.source,'read_only_observer');assert.equal(calls.length,1);assert.equal(calls[0].url,'http://127.0.0.1:7475/api/kernel-health');assert.equal(calls[0].options.headers,undefined);
+ const directory=mkdtempSync(path.join(tmpdir(),'arkhe-dashboard-kernel-only-'));
+ const cfg=path.join(directory,'live.json');
+ writeFileSync(cfg,JSON.stringify({token:'b'.repeat(64)}));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const directCalls=[];
+ const directServer=createDashboardServer({kernelConfigPath:cfg,fetchImpl:async(url,options)=>{directCalls.push({url,options});return {ok:true};}});
+ await new Promise(resolve=>directServer.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>directServer.close(resolve)));
+ const directRes=await fetch(`http://127.0.0.1:${directServer.address().port}/api/kernel-health`);
+ assert.equal(directRes.status,200);
+ assert.equal((await directRes.json()).status,'healthy');
+ assert.equal(directCalls.length,1,'/api/kernel-health deve disparar apenas a sondagem de kernel');
+ assert.equal(directCalls[0].url,'http://127.0.0.1:8788/health');
+ let legacyInvocations=0;
+ const observerCalls=[];
+ const observerServer=createDashboardServer({
+  legacyHealth:()=>{legacyInvocations+=1;return true;},
+  fetchImpl:async(url,options)=>{observerCalls.push({url,options});return {ok:true,json:async()=>({status:'healthy'})};},
+ });
+ await new Promise(resolve=>observerServer.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>observerServer.close(resolve)));
+ const observerRes=await fetch(`http://127.0.0.1:${observerServer.address().port}/api/kernel-health`);
+ assert.equal(observerRes.status,200);
+ assert.equal((await observerRes.json()).status,'healthy');
+ assert.equal(legacyInvocations,0,'/api/kernel-health não deve invocar legacyHealth');
+ assert.equal(observerCalls.length,1);
+ assert.equal(observerCalls[0].url,'http://127.0.0.1:7475/api/kernel-health');
 });
 test('dashboard exposes WCAG 2.2 landmarks, live regions, chart labels, substrates disclosure, and Alt+Shift shortcuts',()=>{
  const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
@@ -249,4 +311,32 @@ test('copyResponse guards missing navigator.clipboard and emits copy_failed toas
   if (originalNav) Object.defineProperty(globalThis, 'navigator', originalNav);
   else delete globalThis.navigator;
  }
+});
+test('bundle budget gate passes for public/ and fails closed when budget is exceeded or asset is missing', (t) => {
+ const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+ const scriptPath = path.join(appRoot, 'scripts', 'check-bundle-budget.mjs');
+ const pkg = JSON.parse(readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+ assert.equal(pkg.scripts['check:budget'], 'node scripts/check-bundle-budget.mjs');
+ assert.ok(pkg.scripts.test.includes('check-bundle-budget.mjs'), 'npm test deve executar o gate de orçamento');
+
+ const passRun = spawnSync(process.execPath, [scriptPath], { cwd: appRoot, encoding: 'utf8' });
+ assert.equal(passRun.status, 0, `expected budget gate to pass, stderr=${passRun.stderr}`);
+ assert.match(passRun.stdout, /\[check:bundle-budget\] OK/);
+
+ const badDir = mkdtempSync(path.join(tmpdir(), 'arkhe-dashboard-budget-'));
+ t.after(() => rmSync(badDir, { recursive: true, force: true }));
+ mkdirSync(path.join(badDir, 'i18n'), { recursive: true });
+ writeFileSync(path.join(badDir, 'index.html'), '<!doctype html><html lang="pt-BR"></html>');
+ writeFileSync(path.join(badDir, 'dashboard.js'), 'x'.repeat(200_000));
+ writeFileSync(path.join(badDir, 'dashboard.css'), 'body{}');
+ writeFileSync(path.join(badDir, 'protocol.js'), 'export {};');
+ writeFileSync(path.join(badDir, 'a11y.js'), 'export {};');
+ writeFileSync(path.join(badDir, 'event-filter.mjs'), 'export {};');
+ writeFileSync(path.join(badDir, 'three.min.js'), '/* vendor */');
+ writeFileSync(path.join(badDir, 'i18n', 'pt-BR.json'), '{}');
+
+ const failRun = spawnSync(process.execPath, [scriptPath, badDir], { cwd: appRoot, encoding: 'utf8' });
+ assert.notEqual(failRun.status, 0, 'budget gate must fail when an asset exceeds its raw budget');
+ assert.match(failRun.stderr, /\[check:bundle-budget\] FALHA/);
+ assert.match(failRun.stderr, /dashboard\.js excede o limite bruto/);
 });

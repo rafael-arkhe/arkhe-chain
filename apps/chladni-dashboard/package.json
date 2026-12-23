@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node server.cjs",
     "check:budget": "node scripts/check-bundle-budget.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node scripts/check-bundle-budget.mjs && node --test tests/*.test.mjs"
   },
   "devDependencies": {
     "ws": "8.22.0"
