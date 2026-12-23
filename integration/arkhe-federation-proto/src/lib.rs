@@ -27,11 +27,20 @@ pub const PROTOCOL_VERSION: &str = "arkhe.federation.v1";
 /// Timeout padrão fail-closed para conexões e chamadas RPC entre camadas.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Intervalo padrão de keep-alive HTTP/2 para canais mTLS em pool.
+/// Limite padrão de requisições concorrentes por conexão HTTP/2 nos servidores gRPC mTLS.
+pub const DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 64;
+
+/// Intervalo padrão de keep-alive HTTP/2 para canais e servidores gRPC mTLS.
 pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Timeout padrão de keep-alive HTTP/2 para detecção de pares inativos.
 pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Número máximo padrão de retentativas em falhas transitórias no fan-out de quarentena.
+pub const DEFAULT_QUARANTINE_FANOUT_MAX_RETRIES: usize = 2;
+
+/// Backoff base padrão para retentativas exponenciais curtas no fan-out de quarentena.
+pub const DEFAULT_QUARANTINE_FANOUT_BASE_BACKOFF: Duration = Duration::from_millis(25);
 
 /// Domínio BLAKE3 canônico para `WorkIntent`.
 pub const DOMAIN_WORK_INTENT: &[u8] = b"AKG:FEDERATION:WORKINTENT:v1\0";
@@ -1409,12 +1418,86 @@ impl HubChannelConfig {
     }
 }
 
+/// Parâmetros canônicos de resiliência HTTP/2 aplicados aos servidores gRPC mTLS da federação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtlsServerResilienceConfig {
+    /// Limite máximo de requisições concorrentes por conexão HTTP/2.
+    pub concurrency_limit_per_connection: usize,
+    /// Intervalo de envio de pings HTTP/2 keep-alive.
+    pub http2_keepalive_interval: Duration,
+    /// Timeout máximo aguardado pela resposta de ping HTTP/2 keep-alive.
+    pub http2_keepalive_timeout: Duration,
+}
+
+impl Default for MtlsServerResilienceConfig {
+    fn default() -> Self {
+        Self {
+            concurrency_limit_per_connection: DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION,
+            http2_keepalive_interval: DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+            http2_keepalive_timeout: DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+        }
+    }
+}
+
+/// Aplica os parâmetros canônicos de resiliência HTTP/2 em um [`tonic::transport::Server`].
+#[must_use]
+pub fn apply_server_resilience<L>(
+    server: tonic::transport::Server<L>,
+    config: MtlsServerResilienceConfig,
+) -> tonic::transport::Server<L> {
+    server
+        .concurrency_limit_per_connection(config.concurrency_limit_per_connection)
+        .http2_keepalive_interval(Some(config.http2_keepalive_interval))
+        .http2_keepalive_timeout(Some(config.http2_keepalive_timeout))
+}
+
+/// Política canônica de retry limitado para fan-out de `NetworkQuarantineOrder` entre hubs.
+///
+/// Permite no máximo `max_retries` retentativas adicionais (padrão: 2) com backoff
+/// exponencial curto (`base_backoff * 2^attempt`) estritamente em falhas gRPC transitórias
+/// (`tonic::Code::Unavailable` e `tonic::Code::DeadlineExceeded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantineFanoutRetryPolicy {
+    /// Número máximo de retentativas após a tentativa inicial.
+    pub max_retries: usize,
+    /// Backoff base para retentativas exponenciais curtas.
+    pub base_backoff: Duration,
+}
+
+impl Default for QuarantineFanoutRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_QUARANTINE_FANOUT_MAX_RETRIES,
+            base_backoff: DEFAULT_QUARANTINE_FANOUT_BASE_BACKOFF,
+        }
+    }
+}
+
+impl QuarantineFanoutRetryPolicy {
+    /// Retorna `true` se o código gRPC indicar falha transitória elegível para retry limitado.
+    #[must_use]
+    pub const fn is_retryable_code(code: tonic::Code) -> bool {
+        matches!(
+            code,
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+        )
+    }
+
+    /// Calcula o atraso de backoff exponencial curto para o índice de retry (`0`-indexado).
+    #[must_use]
+    pub fn backoff_for_retry(&self, retry_index: usize) -> Duration {
+        let shift = u32::try_from(retry_index.min(10)).unwrap_or(10);
+        let factor = 1u32 << shift;
+        self.base_backoff.saturating_mul(factor)
+    }
+}
+
 impl Default for HubChannelConfig {
     fn default() -> Self {
         Self {
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
-            http2_keep_alive_interval: Duration::from_secs(30),
-            keep_alive_timeout: Duration::from_secs(10),
+            http2_keep_alive_interval: DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+            keep_alive_timeout: DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
             keep_alive_while_idle: true,
             tcp_keepalive: Some(Duration::from_secs(30)),
         }
@@ -2363,5 +2446,49 @@ mod tests {
         assert_eq!(ep1.uri().to_string(), "https://127.0.0.1:50051/");
         assert!(!configured_pool.evict("https://127.0.0.1:50051", "verifier-0.arkhe.local"));
         assert!(configured_pool.is_empty());
+    }
+
+    #[test]
+    fn mtls_server_resilience_and_quarantine_retry_policy_enforce_canonical_defaults() {
+        let resilience = MtlsServerResilienceConfig::default();
+        assert_eq!(
+            resilience.concurrency_limit_per_connection,
+            DEFAULT_GRPC_CONCURRENCY_LIMIT_PER_CONNECTION
+        );
+        assert_eq!(resilience.concurrency_limit_per_connection, 64);
+        assert_eq!(
+            resilience.http2_keepalive_interval,
+            DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL
+        );
+        assert_eq!(resilience.http2_keepalive_interval, Duration::from_secs(30));
+        assert_eq!(
+            resilience.http2_keepalive_timeout,
+            DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT
+        );
+        assert_eq!(resilience.http2_keepalive_timeout, Duration::from_secs(10));
+
+        // Verifica que apply_server_resilience compõe sobre tonic::transport::Server::builder().
+        let _server = apply_server_resilience(tonic::transport::Server::builder(), resilience);
+
+        let policy = QuarantineFanoutRetryPolicy::default();
+        assert_eq!(policy.max_retries, 2);
+        assert!(!policy.base_backoff.is_zero());
+        assert_eq!(policy.backoff_for_retry(0), policy.base_backoff);
+        assert_eq!(policy.backoff_for_retry(1), policy.base_backoff * 2);
+        assert!(QuarantineFanoutRetryPolicy::is_retryable_code(
+            tonic::Code::Unavailable
+        ));
+        assert!(QuarantineFanoutRetryPolicy::is_retryable_code(
+            tonic::Code::DeadlineExceeded
+        ));
+        assert!(!QuarantineFanoutRetryPolicy::is_retryable_code(
+            tonic::Code::PermissionDenied
+        ));
+        assert!(!QuarantineFanoutRetryPolicy::is_retryable_code(
+            tonic::Code::InvalidArgument
+        ));
+        assert!(!QuarantineFanoutRetryPolicy::is_retryable_code(
+            tonic::Code::Internal
+        ));
     }
 }
