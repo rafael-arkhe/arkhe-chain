@@ -943,6 +943,22 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     );
   }
 
+  const fileSelectorBtnRule = rules.get('input::file-selector-button');
+  const fileSelectorBorderDecl =
+    fileSelectorBtnRule?.get('border-color') ?? fileSelectorBtnRule?.get('border');
+  assert.ok(
+    fileSelectorBorderDecl,
+    'input::file-selector-button must declare border-color or border',
+  );
+  const fileSelectorBorder = extractColor(fileSelectorBorderDecl);
+  for (const bg of ['#fbfcff', '#edf2fc']) {
+    const ratio = contrastRatio(fileSelectorBorder, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `WCAG 2.2 SC 1.4.11: input::file-selector-button border (${fileSelectorBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+
   // 3. SC 2.4.7 (Focus Visible) >= 3.0:1 outline with halo
   for (const focusSelector of [
     'button:focus-visible',
