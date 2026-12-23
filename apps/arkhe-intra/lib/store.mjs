@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { local } from './paths.mjs';
 import { digest } from './crypto.mjs';
+export { INTRA_IDENTITY_RETENTION_POLICIES, purgeExpiredIntraIdentityRecords } from './lgpd-retention.mjs';
 let instance;
 export function db() {
   if (instance) return instance;
@@ -27,6 +28,7 @@ export function db() {
       created_by TEXT NOT NULL,
       format TEXT NOT NULL CHECK(format IN ('csv','jsonl','bundle-json')),
       filters_json TEXT NOT NULL,
+      redact_pii INTEGER NOT NULL DEFAULT 0,
       snapshot_seq INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL CHECK(status IN ('queued','running','ready','failed')),
       row_count INTEGER NOT NULL DEFAULT 0,
@@ -88,6 +90,12 @@ export function db() {
       status TEXT NOT NULL CHECK(status IN ('active','rotating','revoked')),
       created_at TEXT NOT NULL, expires_at TEXT, grace_expires_at TEXT, revoked_at TEXT, last_used_at TEXT, rotated_to_key_id TEXT);
     CREATE INDEX IF NOT EXISTS api_keys_tenant_created ON api_keys(tenant_id, created_at DESC);`);
+  const auditExportColumns = new Set(
+    instance.prepare('PRAGMA table_info(audit_export_jobs)').all().map(col => col.name),
+  );
+  if (!auditExportColumns.has('redact_pii')) {
+    instance.exec('ALTER TABLE audit_export_jobs ADD COLUMN redact_pii INTEGER NOT NULL DEFAULT 0');
+  }
   const invitationColumns = new Set(
     instance.prepare('PRAGMA table_info(credential_invitations)').all().map(col => col.name),
   );
