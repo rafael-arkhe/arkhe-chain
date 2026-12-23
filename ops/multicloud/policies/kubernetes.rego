@@ -17,12 +17,30 @@ workload_kinds := {
 	"RayCluster",
 }
 
+is_cnpg_cluster if {
+	input.kind == "Cluster"
+	startswith(object.get(input, "apiVersion", ""), "postgresql.cnpg.io/")
+}
+
+is_cnpg_pooler if {
+	input.kind == "Pooler"
+	startswith(object.get(input, "apiVersion", ""), "postgresql.cnpg.io/")
+}
+
 is_workload if {
 	input.kind in workload_kinds
 }
 
+is_workload if {
+	is_cnpg_pooler
+}
+
 pod_spec := input.spec.template.spec if {
 	input.kind in {"Deployment", "Rollout", "StatefulSet", "DaemonSet", "Job"}
+}
+
+pod_spec := input.spec.template.spec if {
+	is_cnpg_pooler
 }
 
 pod_spec := input.spec.jobTemplate.spec.template.spec if {
@@ -119,8 +137,34 @@ deny contains msg if {
 
 deny contains msg if {
 	is_workload
+	not is_cnpg_pooler
 	some container in all_containers
 	img := object.get(container, "image", "")
 	not regex.match("@sha256:[a-f0-9]{64}$", img)
 	msg := sprintf("%s/%s container %q deve usar imagem pinada por digest imutável @sha256:<64-hex> (obtido: %q)", [input.kind, input.metadata.name, container.name, img])
+}
+
+deny contains msg if {
+	is_cnpg_pooler
+	some container in all_containers
+	img := object.get(container, "image", "")
+	img != ""
+	not regex.match("@sha256:[a-f0-9]{64}$", img)
+	msg := sprintf("Pooler/%s container %q deve usar imagem pinada por digest imutável @sha256:<64-hex> (obtido: %q)", [input.metadata.name, container.name, img])
+}
+
+# --- 5. CRDs CloudNativePG (Cluster e Pooler) ---
+
+deny contains msg if {
+	is_cnpg_cluster
+	img := object.get(object.get(input, "spec", {}), "imageName", "")
+	not regex.match("@sha256:[a-f0-9]{64}$", img)
+	msg := sprintf("Cluster/%s spec.imageName deve usar imagem pinada por digest imutável @sha256:<64-hex> (obtido: %q)", [input.metadata.name, img])
+}
+
+deny contains msg if {
+	is_cnpg_pooler
+	containers := object.get(object.get(object.get(object.get(input, "spec", {}), "template", {}), "spec", {}), "containers", [])
+	count(containers) == 0
+	msg := sprintf("Pooler/%s deve declarar spec.template.spec.containers com securityContext endurecido", [input.metadata.name])
 }
