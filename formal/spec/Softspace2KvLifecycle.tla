@@ -4,8 +4,11 @@ EXTENDS Naturals, FiniteSets
 \* Especificação formal TLC da máquina de estados finita do ciclo de vida de
 \* blocos KV do Softspace² (M1, M1b e M2 — SS-I2, SS-I5, SS-I6, SS-I19, SS-I20, TM-02).
 \*
-\* Commit 1 (interface): declara domínios, variáveis de estado, condição inicial
-\* e invariantes de segurança antes da implementação completa das transições.
+\* Modela:
+\*   1. Máquina de estados finita de blocos KV (HOT, WARM_PAGED, EVICTED, ZEROIZED)
+\*   2. Orçamento decimal exato em décimos de GB (piso 13,5 GB para 27b-4bit — SS-I2)
+\*   3. Isolamento estrito por época e tenant (SS-I5 / SS-I6)
+\*   4. Zeragem obrigatória na troca de tenant e na liberação de blocos evictados (TM-02)
 
 CONSTANTS
     Tenants,
@@ -69,12 +72,79 @@ Init ==
     /\ block_epoch = [b \in Blocks |-> 0]
     /\ block_buffer_dirty = [b \in Blocks |-> FALSE]
 
-\* Transições serão completadas no Commit 2.
-Next == UNCHANGED vars
+\* 1. Aloca um bloco previamente ZEROIZED e limpo no tier HOT respeitando o teto decimal (SS-I2).
+AllocateHot(b) ==
+    /\ b \in Blocks
+    /\ block_tier[b] = "ZEROIZED"
+    /\ ~block_buffer_dirty[b]
+    /\ HotBytes + BlockSizeUnits <= HotCapUnits
+    /\ block_tier' = [block_tier EXCEPT ![b] = "HOT"]
+    /\ block_tenant' = [block_tenant EXCEPT ![b] = active_tenant]
+    /\ block_epoch' = [block_epoch EXCEPT ![b] = active_epoch]
+    /\ block_buffer_dirty' = [block_buffer_dirty EXCEPT ![b] = TRUE]
+    /\ UNCHANGED <<active_tenant, active_epoch>>
+
+\* 2. Move um bloco HOT para WARM_PAGED respeitando o teto decimal do tier WARM (SS-I2).
+PageOutToWarm(b) ==
+    /\ b \in Blocks
+    /\ block_tier[b] = "HOT"
+    /\ block_tenant[b] = active_tenant
+    /\ block_epoch[b] = active_epoch
+    /\ WarmBytes + BlockSizeUnits <= WarmCapUnits
+    /\ block_tier' = [block_tier EXCEPT ![b] = "WARM_PAGED"]
+    /\ UNCHANGED <<active_tenant, active_epoch, block_tenant, block_epoch, block_buffer_dirty>>
+
+\* 3. Promove um bloco WARM_PAGED da época/tenant ativos de volta para HOT respeitando o teto HOT (SS-I2, SS-I5, SS-I6).
+PromoteToHot(b) ==
+    /\ b \in Blocks
+    /\ block_tier[b] = "WARM_PAGED"
+    /\ block_tenant[b] = active_tenant
+    /\ block_epoch[b] = active_epoch
+    /\ HotBytes + BlockSizeUnits <= HotCapUnits
+    /\ block_tier' = [block_tier EXCEPT ![b] = "HOT"]
+    /\ UNCHANGED <<active_tenant, active_epoch, block_tenant, block_epoch, block_buffer_dirty>>
+
+\* 4. Evicta um bloco ativo (HOT ou WARM_PAGED) para EVICTED; o buffer permanece sujo até a zeragem explícita.
+EvictBlock(b) ==
+    /\ b \in Blocks
+    /\ block_tier[b] \in {"HOT", "WARM_PAGED"}
+    /\ block_tier' = [block_tier EXCEPT ![b] = "EVICTED"]
+    /\ UNCHANGED <<active_tenant, active_epoch, block_tenant, block_epoch, block_buffer_dirty>>
+
+\* 5. Executa zeragem explícita (0x00) de um bloco EVICTED, liberando-o para reuso futuro (TM-02).
+ZeroizeEvictedBlock(b) ==
+    /\ b \in Blocks
+    /\ block_tier[b] = "EVICTED"
+    /\ block_tier' = [block_tier EXCEPT ![b] = "ZEROIZED"]
+    /\ block_tenant' = [block_tenant EXCEPT ![b] = NullTenant]
+    /\ block_epoch' = [block_epoch EXCEPT ![b] = 0]
+    /\ block_buffer_dirty' = [block_buffer_dirty EXCEPT ![b] = FALSE]
+    /\ UNCHANGED <<active_tenant, active_epoch>>
+
+\* 6. Troca de tenant com incremento monotônico de época e zeragem obrigatória de todo o pool KV (SS-I5, SS-I6, TM-02).
+SwitchTenant(next_t) ==
+    /\ next_t \in Tenants
+    /\ next_t # active_tenant
+    /\ active_epoch < MaxEpoch
+    /\ active_tenant' = next_t
+    /\ active_epoch' = active_epoch + 1
+    /\ block_tier' = [b \in Blocks |-> "ZEROIZED"]
+    /\ block_tenant' = [b \in Blocks |-> NullTenant]
+    /\ block_epoch' = [b \in Blocks |-> 0]
+    /\ block_buffer_dirty' = [b \in Blocks |-> FALSE]
+
+Next ==
+    \/ \E b \in Blocks : AllocateHot(b)
+    \/ \E b \in Blocks : PageOutToWarm(b)
+    \/ \E b \in Blocks : PromoteToHot(b)
+    \/ \E b \in Blocks : EvictBlock(b)
+    \/ \E b \in Blocks : ZeroizeEvictedBlock(b)
+    \/ \E next_t \in Tenants : SwitchTenant(next_t)
 
 Spec ==
     /\ Init
     /\ [][Next]_vars
+    /\ \A b \in Blocks : WF_vars(ZeroizeEvictedBlock(b))
 
 \* --- Invariantes de Segurança (SS-I2, SS-I5, SS-I6, TM-02) ---
 
@@ -120,5 +190,12 @@ ZeroizedCleanInvariant ==
 NoStaleEpochActive ==
     \A b \in Blocks :
         (block_epoch[b] > 0) => (block_epoch[b] = active_epoch)
+
+\* --- Propriedade de Vivacidade (TM-02) ---
+
+\* Todo bloco evictado é eventualmente zerado (via ZeroizeEvictedBlock ou SwitchTenant).
+EvictedEventuallyZeroized ==
+    \A b \in Blocks :
+        []((block_tier[b] = "EVICTED") => <>(block_tier[b] = "ZEROIZED"))
 
 ====

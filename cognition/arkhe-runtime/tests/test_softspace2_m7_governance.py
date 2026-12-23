@@ -367,7 +367,9 @@ def test_m7_manifest_enforces_fips204_context_and_rejects_ml_dsa_eth_variants(
     assert "local_credentials_in_manifest" in res_ops.reasons
 
 
-SOFTSPACE2_FORMAL_PROOF_BUNDLE_SHA256 = "0" * 64
+SOFTSPACE2_FORMAL_PROOF_BUNDLE_SHA256 = (
+    "09387b8cf6b8bef88ff1cee4ff9b40e7cb247c71637fb724b680adbe19b85482"
+)
 
 
 def _compute_softspace2_formal_proof_digest(repo_root: Path) -> tuple[str, Path, Path, Path]:
@@ -498,4 +500,3 @@ def test_m7_governance_promotes_softspace2_to_verified_anchored_in_formal_proofs
 
     assert gate.state is EvidenceState.VERIFIED
     assert gate.artifacts_by_stage[EvidenceState.VERIFIED].artifact_sha256 == proof_digest
-
