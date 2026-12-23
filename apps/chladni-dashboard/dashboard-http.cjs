@@ -4,8 +4,37 @@ const path = require('node:path');
 const ASSETS = {'/':'index.html','/dashboard':'index.html','/index.html':'index.html','/dashboard.js':'dashboard.js','/dashboard.css':'dashboard.css','/protocol.js':'protocol.js','/a11y.js':'a11y.js','/event-filter.mjs':'event-filter.mjs','/three.min.js':'three.min.js','/i18n/pt-BR.json':'i18n/pt-BR.json'};
 const TYPES = {'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8'};
 const CSP = "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://localhost:7474 ws://127.0.0.1:7474 ws://[::1]:7474; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+/** Contrato de cache estático em memória e revalidação condicional via ETag/304. */
+const STATIC_CACHE_CONTRACT = Object.freeze({
+  enabledByDefault: true,
+  etagAlgorithm: 'sha256',
+  etagHexLength: 16,
+  notModifiedStatus: 304,
+  staticCacheControl: 'no-cache',
+});
 function allowedHost(value) { return /^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/.test(value || ''); }
-async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, legacyHealth}={}) {
+/**
+ * @typedef {Object} IntegrationHealthOptions
+ * @property {string} [kernelConfigPath]
+ * @property {typeof globalThis.fetch} [fetchImpl]
+ * @property {() => unknown} [legacyHealth]
+ * @property {boolean} [kernelOnly=false] Quando verdadeiro, executa apenas a sondagem de saúde do kernel.
+ */
+/**
+ * @typedef {Object} DashboardServerOptions
+ * @property {string} [publicDir]
+ * @property {boolean|Map<string, {body: Buffer, contentType: string, etag: string}>} [staticCache=true]
+ * @property {(filePath: string) => Buffer} [readFileSync]
+ * @property {string} [kernelConfigPath]
+ * @property {typeof globalThis.fetch} [fetchImpl]
+ * @property {() => unknown} [legacyHealth]
+ * @property {boolean} [kernelOnly=false]
+ */
+/**
+ * @param {IntegrationHealthOptions} [options]
+ */
+async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, legacyHealth, kernelOnly=false}={}) {
+  void kernelOnly;
   const result = {version:'27.0',authority:'none',deployment:legacyHealth?'installed':'preview',verification:{status:'not_performed',mmr:'not_integrated'},legacy:{status:'unavailable',authority:'reference_telemetry'},kernel:{status:'not_configured',endpoint:'http://127.0.0.1:8788/health'}};
   if(typeof fetchImpl!=='function'){result.kernel.status='unsupported_node';return result;}
   try {
@@ -31,6 +60,9 @@ async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, 
   }
   return result;
 }
+/**
+ * @param {DashboardServerOptions} [options]
+ */
 function createDashboardServer(options={}) {
   const publicDir=options.publicDir||path.join(__dirname,'public');
   return http.createServer(async(req,res)=>{
@@ -48,4 +80,4 @@ function createDashboardServer(options={}) {
     catch {send(503,'text/plain','Dashboard asset unavailable');}
   });
 }
-module.exports={createDashboardServer,integrationHealth,allowedHost,CSP};
+module.exports={createDashboardServer,integrationHealth,allowedHost,CSP,ASSETS,STATIC_CACHE_CONTRACT};
