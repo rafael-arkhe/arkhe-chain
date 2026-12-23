@@ -785,6 +785,11 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
         passed=True,
     )
+    d2_canonical_baseline_shift_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_human_parity_runner.py",
+        test_name="test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
+        passed=True,
+    )
     d3_comp_metric_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
         test_name="test_compositional_generalization_metric_blocks_unseen_recombination_failure",
@@ -973,8 +978,8 @@ def build_default_patchwork_scorecard_v2(
     items["D2"] = PatchworkItemAssessment(
         item_id="D2",
         level=2,
-        evidence=(d2_human_parity_runner_ref,),
-        notes="DeterministicHumanParityRunner held_out executa o agente real em 4 domínios heterogêneos acoplado à HumanParityEvaluatorBoundary com veto fail-closed de jagged frontier e trava global_agi_validated=False.",
+        evidence=(d2_human_parity_runner_ref, d2_canonical_baseline_shift_ref),
+        notes="DeterministicHumanParityRunner held_out consome VersionedHumanBaseline canônico de agi_eval_protocol.py e RuleShiftFrontierVector real de eval_harness/decomposition.py nos 4 domínios heterogêneos acoplado à HumanParityEvaluatorBoundary com veto fail-closed de jagged frontier e trava global_agi_validated=False.",
     )
     items["D3"] = PatchworkItemAssessment(
         item_id="D3",

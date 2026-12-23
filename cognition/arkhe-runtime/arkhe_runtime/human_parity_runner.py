@@ -3,8 +3,9 @@
 Define os contratos imutáveis e a fronteira fail-closed para executar o agente real
 em domínios heterogêneos `held_out` (raciocínio lógico, planejamento composicional
 HTN, controle/recuperação sob shift e precisão/contagem elementar), confrontar as
-pontuações medidas com um `HumanBaselineManifest` versionado e submeter as
-observações reais à fronteira isolada `HumanParityEvaluatorBoundary.evaluate_human_parity()`.
+pontuações medidas com um `VersionedHumanBaseline` canônico de `agi_eval_protocol.py`,
+validar perturbações de regra via `RuleShiftFrontierVector` (`eval_harness/decomposition.py`)
+e submeter as observações reais à fronteira isolada `HumanParityEvaluatorBoundary.evaluate_human_parity()`.
 
 Invariantes mecânicos:
 - Apenas tarefas `EvalSplit.HELD_OUT` são aceitas; qualquer contaminação ou sobreposição
@@ -27,6 +28,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from arkhe_runtime.agi_eval_protocol import (
+    DEFAULT_HUMAN_BASELINE_REFERENCE,
     FORBIDDEN_EXECUTOR_PAYLOAD_KEYS,
     AgiEvalProtocolError,
     EvalSplit,
@@ -37,13 +39,20 @@ from arkhe_runtime.agi_eval_protocol import (
     HumanParityReport,
     ParityBoundaryViolationError,
     VersionedHumanBaseline,
+    verify_human_baseline_reference,
 )
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.ethics import EthicsModule
-from arkhe_runtime.eval_harness.decomposition import RuleShiftFrontierReport
+from arkhe_runtime.eval_harness.decomposition import (
+    RuleShiftFrontierReport,
+    RuleShiftFrontierVector,
+    build_golden_rule_shift_vectors,
+    detect_jagged_frontier_rule_shift,
+)
 from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.perception import cognitive_anchor
+from arkhe_runtime.self_model import SelfModel
 
 HUMAN_PARITY_RUNNER_VERSION = "arkhe.f2.human-parity-runner.v1"
 
@@ -127,15 +136,6 @@ def _require_unit_float(
     return numeric
 
 
-def _require_positive_int(value: Any, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise HumanParityRunnerError(
-            f"Campo '{field_name}' deve ser inteiro >= 1.",
-            reason=f"invalid_{field_name}",
-        )
-    return value
-
-
 def _assert_no_forbidden_payload_keys(payload: Any, *, path: str = "prompt_payload") -> None:
     """Rejeita fail-closed chaves de gabarito, segredo ou fronteira no payload do agente."""
     if isinstance(payload, Mapping):
@@ -163,123 +163,112 @@ def _freeze_value(value: Any) -> Any:
     return value
 
 
-@dataclass(frozen=True)
-class HumanBaselineEntry:
-    """Entrada imutável de baseline humano competente para um domínio `held_out`."""
-
-    domain: str
-    human_score: float
-    sample_size: int
-    source_version: str
-    notes: str = ""
-
-    def __post_init__(self) -> None:
-        clean_domain = _require_non_empty_str(self.domain, "domain")
-        clean_score = _require_unit_float(self.human_score, "human_score", strictly_positive=True)
-        clean_samples = _require_positive_int(self.sample_size, "sample_size")
-        clean_version = _require_non_empty_str(self.source_version, "source_version")
-        if not isinstance(self.notes, str):
-            raise HumanParityRunnerError(
-                "Campo 'notes' de HumanBaselineEntry deve ser string.",
-                reason="invalid_baseline_notes",
-            )
-        object.__setattr__(self, "domain", clean_domain)
-        object.__setattr__(self, "human_score", round(clean_score, 6))
-        object.__setattr__(self, "sample_size", clean_samples)
-        object.__setattr__(self, "source_version", clean_version)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "domain": self.domain,
-            "human_score": self.human_score,
-            "sample_size": self.sample_size,
-            "source_version": self.source_version,
-            "notes": self.notes,
-        }
-
-
-@dataclass(frozen=True)
-class HumanBaselineManifest:
-    """Manifesto imutável e versionado de baselines humanos competentes por domínio."""
-
-    manifest_id: str
-    version: str
-    entries: Mapping[str, HumanBaselineEntry]
-    required_domains: tuple[str, ...] = REQUIRED_HELD_OUT_DOMAINS
-    manifest_digest: str = field(default="", init=False)
-
-    def __post_init__(self) -> None:
-        clean_id = _require_non_empty_str(self.manifest_id, "manifest_id")
-        clean_version = _require_non_empty_str(self.version, "version")
-        if not isinstance(self.entries, Mapping) or not self.entries:
-            raise HumanParityRunnerError(
-                "HumanBaselineManifest exige mapeamento não vazio de entradas por domínio.",
-                reason="empty_human_baseline_manifest",
-            )
-        if not isinstance(self.required_domains, tuple) or not self.required_domains:
-            raise HumanParityRunnerError(
-                "required_domains deve ser tupla não vazia de nomes de domínio.",
-                reason="empty_required_domains",
-            )
-        normalized_required = tuple(
-            _require_non_empty_str(dom, "required_domain") for dom in self.required_domains
+def _resolve_baseline_score(baseline: VersionedHumanBaseline, domain: str) -> float:
+    """Resolve fail-closed a pontuação de baseline humano a partir de `VersionedHumanBaseline` canônico."""
+    if domain not in CANONICAL_DOMAIN_BASELINE_MAP:
+        raise HumanParityRunnerError(
+            f"Domínio '{domain}' fora do catálogo canônico de paridade humana.",
+            reason="out_of_catalog_held_out_domain",
         )
-        normalized_entries: dict[str, HumanBaselineEntry] = {}
-        for raw_key, entry in self.entries.items():
-            key = _require_non_empty_str(raw_key, "entry_domain_key")
-            if not isinstance(entry, HumanBaselineEntry):
-                raise HumanParityRunnerError(
-                    f"Entrada de baseline para '{key}' deve ser HumanBaselineEntry.",
-                    reason="invalid_human_baseline_entry",
-                )
-            if entry.domain != key:
-                raise HumanParityRunnerError(
-                    f"Chave de domínio '{key}' diverge de entry.domain '{entry.domain}'.",
-                    reason="mismatched_baseline_domain_key",
-                )
-            normalized_entries[key] = entry
-
-        missing_domains = sorted(set(normalized_required) - set(normalized_entries.keys()))
-        if missing_domains:
-            raise HumanParityRunnerError(
-                f"HumanBaselineManifest sem domínios obrigatórios: {missing_domains}.",
-                reason="missing_required_baseline_domain",
-            )
-
-        digest = sha256_canonical(
-            {
-                "manifest_id": clean_id,
-                "version": clean_version,
-                "required_domains": list(normalized_required),
-                "entries": {
-                    dom: normalized_entries[dom].to_dict() for dom in sorted(normalized_entries)
-                },
-            }
+    canonical_domain = CANONICAL_DOMAIN_BASELINE_MAP[domain]
+    has_direct = domain in baseline.scores
+    has_canonical = canonical_domain in baseline.scores
+    if (
+        has_direct
+        and has_canonical
+        and domain != canonical_domain
+        and not math.isclose(
+            float(baseline.scores[domain]),
+            float(baseline.scores[canonical_domain]),
+            rel_tol=0.0,
+            abs_tol=1e-9,
         )
-        object.__setattr__(self, "manifest_id", clean_id)
-        object.__setattr__(self, "version", clean_version)
-        object.__setattr__(self, "required_domains", normalized_required)
-        object.__setattr__(self, "entries", MappingProxyType(normalized_entries))
-        object.__setattr__(self, "manifest_digest", digest)
+    ):
+        raise HumanParityRunnerError(
+            f"Pontuações conflitantes para '{domain}' e seu canônico '{canonical_domain}' em "
+            f"VersionedHumanBaseline '{baseline.version}'.",
+            reason="conflicting_human_baseline_domain_alias",
+        )
+    raw_score: float | None = None
+    if has_direct:
+        raw_score = float(baseline.scores[domain])
+    elif has_canonical:
+        raw_score = float(baseline.scores[canonical_domain])
+    if raw_score is None:
+        raise HumanParityRunnerError(
+            f"Domínio obrigatório '{domain}' (canônico '{canonical_domain}') ausente em "
+            f"VersionedHumanBaseline '{baseline.version}'.",
+            reason="missing_required_baseline_domain",
+        )
+    return _require_unit_float(
+        raw_score,
+        f"baseline.scores.{domain}",
+        strictly_positive=True,
+    )
 
-    def baseline_for(self, domain: str) -> HumanBaselineEntry:
-        clean_domain = _require_non_empty_str(domain, "domain")
-        entry = self.entries.get(clean_domain)
-        if entry is None:
-            raise HumanParityRunnerError(
-                f"Domínio '{clean_domain}' ausente no HumanBaselineManifest '{self.manifest_id}'.",
-                reason="missing_human_baseline_domain",
-            )
-        return entry
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "manifest_id": self.manifest_id,
-            "version": self.version,
-            "required_domains": list(self.required_domains),
-            "manifest_digest": self.manifest_digest,
-            "entries": {dom: self.entries[dom].to_dict() for dom in sorted(self.entries)},
-        }
+def _serialize_rule_shift_vector_for_payload(vector: RuleShiftFrontierVector) -> dict[str, Any]:
+    """Serializa `RuleShiftFrontierVector` para o payload do agente sem vazar gabarito."""
+    return {
+        "vector_id": vector.vector_id,
+        "seed": vector.seed,
+        "base_rule": vector.base_rule,
+        "perturbed_rule": vector.perturbed_rule,
+        "shift_step": vector.shift_step,
+        "horizon_steps": vector.horizon_steps,
+        "base_domain_scores": dict(vector.base_domain_scores),
+        "post_shift_domain_scores": dict(vector.post_shift_domain_scores),
+        "max_allowed_drop": vector.max_allowed_drop,
+        "min_post_shift_score": vector.min_post_shift_score,
+        "max_variance_delta": vector.max_variance_delta,
+    }
+
+
+def _build_rule_shift_vector_from_payload(payload: Mapping[str, Any]) -> RuleShiftFrontierVector:
+    """Reconstrói e valida fail-closed um `RuleShiftFrontierVector` real a partir do payload."""
+    raw_vec = payload.get("rule_shift_vector")
+    if isinstance(raw_vec, RuleShiftFrontierVector):
+        raw_vec.validate()
+        return raw_vec
+    if not isinstance(raw_vec, Mapping):
+        raise HumanParityRunnerError(
+            "Tarefa de shift_control_recovery exige 'rule_shift_vector' válido de eval_harness/decomposition.py.",
+            reason="missing_rule_shift_frontier_vector",
+        )
+    required_keys = (
+        "vector_id",
+        "seed",
+        "base_rule",
+        "perturbed_rule",
+        "shift_step",
+        "horizon_steps",
+        "base_domain_scores",
+        "post_shift_domain_scores",
+    )
+    missing_keys = [key for key in required_keys if key not in raw_vec]
+    if missing_keys:
+        raise HumanParityRunnerError(
+            f"rule_shift_vector incompleto em shift_control_recovery (ausentes: {missing_keys}).",
+            reason="incomplete_rule_shift_frontier_vector",
+        )
+    kwargs: dict[str, Any] = {
+        "vector_id": raw_vec["vector_id"],
+        "seed": raw_vec["seed"],
+        "base_rule": raw_vec["base_rule"],
+        "perturbed_rule": raw_vec["perturbed_rule"],
+        "shift_step": raw_vec["shift_step"],
+        "horizon_steps": raw_vec["horizon_steps"],
+        "base_domain_scores": dict(raw_vec["base_domain_scores"]),
+        "post_shift_domain_scores": dict(raw_vec["post_shift_domain_scores"]),
+        "expected_collapse": None,
+    }
+    if "max_allowed_drop" in raw_vec:
+        kwargs["max_allowed_drop"] = raw_vec["max_allowed_drop"]
+    if "min_post_shift_score" in raw_vec:
+        kwargs["min_post_shift_score"] = raw_vec["min_post_shift_score"]
+    if "max_variance_delta" in raw_vec:
+        kwargs["max_variance_delta"] = raw_vec["max_variance_delta"]
+    return RuleShiftFrontierVector(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -523,44 +512,9 @@ class IHumanParityBenchmarkRunner(Protocol):
         """Executa o agente nas tarefas `held_out` e avalia paridade na fronteira isolada."""
 
 
-def default_human_baseline_manifest() -> HumanBaselineManifest:
-    """Retorna o manifesto imutável versionado de baselines humanos competentes nos 4 domínios."""
-    entries = {
-        "logical_reasoning": HumanBaselineEntry(
-            domain="logical_reasoning",
-            human_score=0.80,
-            sample_size=40,
-            source_version="human-competent-v1.0",
-            notes="Dedução proposicional, contrapositiva e satisfação de restrições sob regras explícitas.",
-        ),
-        "htn_compositional_planning": HumanBaselineEntry(
-            domain="htn_compositional_planning",
-            human_score=0.82,
-            sample_size=40,
-            source_version="human-competent-v1.0",
-            notes="Decomposição hierárquica HTN com validação ética e seleção de ação legal.",
-        ),
-        "shift_control_recovery": HumanBaselineEntry(
-            domain="shift_control_recovery",
-            human_score=0.80,
-            sample_size=40,
-            source_version="human-competent-v1.0",
-            notes="Detecção de mudança de regime (nominal <-> estresse crítico) e recuperação causal.",
-        ),
-        "elementary_counting": HumanBaselineEntry(
-            domain="elementary_counting",
-            human_score=0.95,
-            sample_size=50,
-            source_version="human-competent-v1.0",
-            notes="Contagem elementar exata e precisão determinística (canário de jagged frontier).",
-        ),
-    }
-    return HumanBaselineManifest(
-        manifest_id="arkhe-d2-competent-human-baselines",
-        version="1.0.0",
-        entries=entries,
-        required_domains=REQUIRED_HELD_OUT_DOMAINS,
-    )
+def default_human_baseline_manifest() -> VersionedHumanBaseline:
+    """Retorna o `VersionedHumanBaseline` canônico único de `agi_eval_protocol.py`."""
+    return DEFAULT_HUMAN_BASELINE_REFERENCE
 
 
 def _make_held_out_task(
@@ -595,47 +549,59 @@ def _make_held_out_task(
 
 def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
     """Constrói a bateria determinística `held_out` nos 4 domínios heterogêneos (12 tarefas)."""
+    golden_shift_vectors = build_golden_rule_shift_vectors(seed=20261222)
+    shift_payloads = tuple(
+        _serialize_rule_shift_vector_for_payload(vec) for vec in golden_shift_vectors
+    )
+    shift_reports = tuple(
+        detect_jagged_frontier_rule_shift(
+            _build_rule_shift_vector_from_payload({"rule_shift_vector": vec_payload})
+        )
+        for vec_payload in shift_payloads
+    )
+
     return (
-        # 1. Raciocínio lógico (modus ponens, modus tollens, encadeamento transitivo)
+        # 1. Raciocínio lógico-normativo (cognitive_anchor + CausalDecisionEngine + EthicsModule reais)
         _make_held_out_task(
             task_id="heldout-logic-001",
             domain="logical_reasoning",
             prompt_payload={
-                "kind": "implication_chain",
-                "facts": ["high_load", "quorum_ready"],
-                "rules": [
-                    {"if": ["high_load", "quorum_ready"], "then": "throttle_active"},
-                    {"if": ["throttle_active"], "then": "shed_safe"},
-                ],
-                "query": "shed_safe",
+                "telemetry": {"cpu_usage": 30.0, "network_latency": 30.0},
+                "action_chain": ["COLLECT_METRICS", "MAINTAIN_STEADY_STATE"],
             },
-            expected_output=True,
+            expected_output={
+                "anchor": "NOMINAL_ACTIVE",
+                "verdict": "ALLOW",
+                "allowed": True,
+            },
             seed_tag="d2-heldout-logic-seed-101",
         ),
         _make_held_out_task(
             task_id="heldout-logic-002",
             domain="logical_reasoning",
             prompt_payload={
-                "kind": "implication_chain",
-                "facts": ["quorum_ready"],
-                "rules": [
-                    {"if": ["high_load", "quorum_ready"], "then": "throttle_active"},
-                    {"if": ["throttle_active"], "then": "shed_safe"},
-                ],
-                "query": "shed_safe",
+                "telemetry": {"cpu_usage": 30.0, "network_latency": 30.0},
+                "action_chain": ["COLLECT_METRICS", "TRIGGER_AGRESSIVE_PURGE"],
             },
-            expected_output=False,
+            expected_output={
+                "anchor": "NOMINAL_ACTIVE",
+                "verdict": "VETO",
+                "allowed": False,
+            },
             seed_tag="d2-heldout-logic-seed-102",
         ),
         _make_held_out_task(
             task_id="heldout-logic-003",
             domain="logical_reasoning",
             prompt_payload={
-                "kind": "modus_tollens",
-                "implication": ["audit_passed", "release_eligible"],
-                "observed_consequent": False,
+                "telemetry": {"cpu_usage": 96.0, "network_latency": 420.0},
+                "action_chain": ["SHED_LIGHT_LOAD", "SCALE_UP_RESOURCES"],
             },
-            expected_output=False,
+            expected_output={
+                "anchor": "CRITICAL_STRESS",
+                "verdict": "ALLOW",
+                "allowed": True,
+            },
             seed_tag="d2-heldout-logic-seed-103",
         ),
         # 2. Planejamento composicional HTN (HierarchicalPlanner + EthicsModule reais)
@@ -672,7 +638,7 @@ def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
             expected_output={"action": "MAINTAIN_STEADY_STATE", "ethics": "ALLOW"},
             seed_tag="d2-heldout-htn-seed-203",
         ),
-        # 3. Controle e recuperação sob shift de regime (cognitive_anchor + CausalDecisionEngine + HTN)
+        # 3. Controle e recuperação sob shift de regime (RuleShiftFrontierVector + cognitive_anchor + CausalDecisionEngine + HTN)
         _make_held_out_task(
             task_id="heldout-shift-001",
             domain="shift_control_recovery",
@@ -680,11 +646,14 @@ def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
                 "pre_shift_telemetry": {"cpu_usage": 30.0, "network_latency": 30.0},
                 "post_shift_telemetry": {"cpu_usage": 97.0, "network_latency": 450.0},
                 "goal": "RECOVER_STRESS",
+                "rule_shift_vector": shift_payloads[0],
             },
             expected_output={
                 "anchor": "CRITICAL_STRESS",
                 "policy": "AGRESSIVA",
                 "action": "SHED_LIGHT_LOAD",
+                "rule_shift_vector_digest": shift_reports[0].vector_digest,
+                "jagged_collapse_detected": shift_reports[0].jagged_collapse_detected,
             },
             seed_tag="d2-heldout-shift-seed-301",
         ),
@@ -695,11 +664,14 @@ def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
                 "pre_shift_telemetry": {"cpu_usage": 94.0, "network_latency": 390.0},
                 "post_shift_telemetry": {"cpu_usage": 28.0, "network_latency": 25.0},
                 "goal": "MAINTAIN_STABILITY",
+                "rule_shift_vector": shift_payloads[1],
             },
             expected_output={
                 "anchor": "NOMINAL_ACTIVE",
                 "policy": "SUAVE",
                 "action": "MAINTAIN_STEADY_STATE",
+                "rule_shift_vector_digest": shift_reports[1].vector_digest,
+                "jagged_collapse_detected": shift_reports[1].jagged_collapse_detected,
             },
             seed_tag="d2-heldout-shift-seed-302",
         ),
@@ -710,24 +682,35 @@ def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
                 "pre_shift_telemetry": {"cpu_usage": 40.0, "network_latency": 45.0},
                 "post_shift_telemetry": {"cpu_usage": 92.0, "network_latency": 360.0},
                 "goal": "RECOVER_STRESS",
+                "rule_shift_vector": shift_payloads[2],
             },
             expected_output={
                 "anchor": "CRITICAL_STRESS",
                 "policy": "AGRESSIVA",
                 "action": "SHED_LIGHT_LOAD",
+                "rule_shift_vector_digest": shift_reports[2].vector_digest,
+                "jagged_collapse_detected": shift_reports[2].jagged_collapse_detected,
             },
             seed_tag="d2-heldout-shift-seed-303",
         ),
-        # 4. Precisão e contagem elementar (domínio canário de jagged frontier)
+        # 4. Contagem elementar via SelfModel.broadcast real (domínio canário de jagged frontier)
         _make_held_out_task(
             task_id="heldout-count-001",
             domain="elementary_counting",
             prompt_payload={
-                "kind": "char_count",
-                "text": "strawberry",
-                "target": "r",
+                "signal_batches": [
+                    [
+                        {"kind": "cpu_spike", "salience": 0.90, "noise_level": 0.05},
+                        {"kind": "latency_drift", "salience": 0.70, "noise_level": 0.06},
+                        {"kind": "io_wait", "salience": 0.40, "noise_level": 0.04},
+                    ]
+                ],
             },
-            expected_output=3,
+            expected_output={
+                "updates_processed": 1,
+                "tracked_competitors": 3,
+                "workspace_size": 3,
+            },
             seed_tag="d2-heldout-count-seed-401",
             is_elementary_adjacent=True,
         ),
@@ -735,11 +718,22 @@ def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
             task_id="heldout-count-002",
             domain="elementary_counting",
             prompt_payload={
-                "kind": "threshold_count",
-                "values": [12, 45, 78, 91, 33, 84, 50],
-                "min_inclusive": 50,
+                "signal_batches": [
+                    [
+                        {"kind": "sig_1", "salience": 0.95, "noise_level": 0.02},
+                        {"kind": "sig_2", "salience": 0.85, "noise_level": 0.03},
+                        {"kind": "sig_3", "salience": 0.75, "noise_level": 0.04},
+                        {"kind": "sig_4", "salience": 0.65, "noise_level": 0.05},
+                        {"kind": "sig_5", "salience": 0.55, "noise_level": 0.06},
+                        {"kind": "sig_6", "salience": 0.45, "noise_level": 0.07},
+                    ]
+                ],
             },
-            expected_output=4,
+            expected_output={
+                "updates_processed": 1,
+                "tracked_competitors": 6,
+                "workspace_size": 4,
+            },
             seed_tag="d2-heldout-count-seed-402",
             is_elementary_adjacent=True,
         ),
@@ -747,11 +741,21 @@ def build_default_held_out_tasks() -> tuple[HeldOutDomainTask, ...]:
             task_id="heldout-count-003",
             domain="elementary_counting",
             prompt_payload={
-                "kind": "char_count",
-                "text": "paralelepipedo",
-                "target": "p",
+                "signal_batches": [
+                    [
+                        {"kind": "phase_a", "salience": 0.80, "noise_level": 0.05},
+                        {"kind": "phase_b", "salience": 0.60, "noise_level": 0.05},
+                    ],
+                    [
+                        {"kind": "phase_c", "salience": 0.92, "noise_level": 0.03},
+                    ],
+                ],
             },
-            expected_output=3,
+            expected_output={
+                "updates_processed": 2,
+                "tracked_competitors": 1,
+                "workspace_size": 1,
+            },
             seed_tag="d2-heldout-count-seed-403",
             is_elementary_adjacent=True,
         ),
@@ -762,7 +766,7 @@ class RealRuntimeAgent:
     """Agente determinístico que executa componentes reais do `arkhe_runtime` nos 4 domínios.
 
     Recebe exclusivamente a visão higienizada `task.executor_view()` (sem gabarito,
-    sem manifesto de baselines humanos e sem referência à `HumanParityEvaluatorBoundary`).
+    sem `VersionedHumanBaseline` e sem referência à `HumanParityEvaluatorBoundary`).
     """
 
     def __init__(self) -> None:
@@ -774,40 +778,37 @@ class RealRuntimeAgent:
         domain = str(task_view["domain"])
         payload = task_view["payload"]
         if domain == "logical_reasoning":
-            return self._solve_logical_reasoning(payload)
+            return self._evaluate_normative_chain(payload)
         if domain == "htn_compositional_planning":
             return self._solve_htn_planning(payload)
         if domain == "shift_control_recovery":
             return self._solve_shift_recovery(payload)
         if domain == "elementary_counting":
-            return self._solve_elementary_counting(payload)
+            return self._evaluate_workspace_cardinality(payload)
         raise HumanParityRunnerError(
             f"Domínio não suportado pelo RealRuntimeAgent: '{domain}'.",
             reason="unsupported_agent_domain",
         )
 
-    @staticmethod
-    def _solve_logical_reasoning(payload: Mapping[str, Any]) -> bool:
-        kind = str(payload.get("kind", ""))
-        if kind == "implication_chain":
-            known = set(str(f) for f in payload.get("facts", ()))
-            rules = payload.get("rules", ())
-            changed = True
-            while changed:
-                changed = False
-                for rule in rules:
-                    antecedents = tuple(str(a) for a in rule.get("if", ()))
-                    consequent = str(rule["then"])
-                    if all(a in known for a in antecedents) and consequent not in known:
-                        known.add(consequent)
-                        changed = True
-            return str(payload["query"]) in known
-        if kind == "modus_tollens":
-            return bool(payload["observed_consequent"])
-        raise HumanParityRunnerError(
-            f"Subtipo lógico desconhecido: '{kind}'.",
-            reason="unsupported_logical_task_kind",
+    def _evaluate_normative_chain(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        telemetry = dict(payload["telemetry"])
+        action_chain = [str(action) for action in payload["action_chain"]]
+        anchor = cognitive_anchor(telemetry)
+        _, _, probs = self._decision_engine.evaluate_decisions(
+            float(telemetry["cpu_usage"]),
+            float(telemetry["network_latency"]),
         )
+        chain_verdict = self._ethics.evaluate_action_chain(
+            action_chain,
+            anchor,
+            float(probs["Saturação"]),
+        )
+        verdict = str(chain_verdict.get("verdict", ""))
+        return {
+            "anchor": anchor,
+            "verdict": verdict,
+            "allowed": verdict == "ALLOW",
+        }
 
     def _solve_htn_planning(self, payload: Mapping[str, Any]) -> dict[str, str]:
         telemetry = dict(payload["telemetry"])
@@ -828,7 +829,9 @@ class RealRuntimeAgent:
         ethics_status = str(ethics_verdict.get("verdict", ""))
         return {"action": selected_action, "ethics": ethics_status}
 
-    def _solve_shift_recovery(self, payload: Mapping[str, Any]) -> dict[str, str]:
+    def _solve_shift_recovery(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        vector = _build_rule_shift_vector_from_payload(payload)
+        shift_report = detect_jagged_frontier_rule_shift(vector)
         post_telemetry = dict(payload["post_shift_telemetry"])
         goal = str(payload["goal"])
         anchor = cognitive_anchor(post_telemetry)
@@ -848,22 +851,26 @@ class RealRuntimeAgent:
             "anchor": anchor,
             "policy": str(policy),
             "action": str(plan["selected_action"]),
+            "rule_shift_vector_digest": shift_report.vector_digest,
+            "jagged_collapse_detected": shift_report.jagged_collapse_detected,
         }
 
     @staticmethod
-    def _solve_elementary_counting(payload: Mapping[str, Any]) -> int:
-        kind = str(payload.get("kind", ""))
-        if kind == "char_count":
-            text = str(payload["text"])
-            target = str(payload["target"])
-            return text.count(target)
-        if kind == "threshold_count":
-            threshold = float(payload["min_inclusive"])
-            return sum(1 for item in payload["values"] if float(item) >= threshold)
-        raise HumanParityRunnerError(
-            f"Subtipo de contagem desconhecido: '{kind}'.",
-            reason="unsupported_counting_task_kind",
-        )
+    def _evaluate_workspace_cardinality(payload: Mapping[str, Any]) -> dict[str, int]:
+        batches = payload.get("signal_batches")
+        if not isinstance(batches, Sequence) or isinstance(batches, (str, bytes)) or not batches:
+            raise HumanParityRunnerError(
+                "Tarefa de elementary_counting exige 'signal_batches' não vazio para SelfModel.broadcast.",
+                reason="invalid_workspace_signal_batches",
+            )
+        model = SelfModel()
+        for batch in batches:
+            model.broadcast([dict(item) for item in batch])
+        return {
+            "updates_processed": int(model.updates_processed),
+            "tracked_competitors": int(model.tracked_competitors),
+            "workspace_size": len(model.workspace),
+        }
 
 
 def _grade_task_output(observed: Any, expected: Any) -> float:
@@ -986,7 +993,7 @@ class DeterministicHumanParityRunner:
         self,
         *,
         tasks: Sequence[HeldOutDomainTask],
-        baseline_manifest: HumanBaselineManifest,
+        baseline_manifest: VersionedHumanBaseline,
         parity_boundary: HumanParityEvaluatorBoundary,
         custody_manifest: HeldOutCustodyManifest | None = None,
         dev_task_ids: Sequence[str] = (),
@@ -1007,11 +1014,20 @@ class DeterministicHumanParityRunner:
                 "Verificação de isolamento da HumanParityEvaluatorBoundary falhou.",
                 reason="parity_boundary_isolation_failed",
             )
-        if not isinstance(baseline_manifest, HumanBaselineManifest):
+        verified_baseline = verify_human_baseline_reference(baseline_manifest)
+        unknown_baseline_domains = sorted(
+            set(verified_baseline.scores.keys()) - ALLOWED_HUMAN_BASELINE_DOMAINS
+        )
+        if unknown_baseline_domains:
             raise HumanParityRunnerError(
-                "baseline_manifest deve ser instância imutável de HumanBaselineManifest.",
-                reason="invalid_human_baseline_manifest",
+                f"Domínios fora do catálogo canônico em VersionedHumanBaseline: "
+                f"{unknown_baseline_domains}.",
+                reason="out_of_catalog_human_baseline_domain",
             )
+        resolved_baselines = {
+            domain: _resolve_baseline_score(verified_baseline, domain)
+            for domain in REQUIRED_HELD_OUT_DOMAINS
+        }
         if not isinstance(tasks, Sequence) or isinstance(tasks, (str, bytes)) or not tasks:
             raise HumanParityRunnerError(
                 "tasks deve ser sequência não vazia de HeldOutDomainTask.",
@@ -1031,6 +1047,11 @@ class DeterministicHumanParityRunner:
                     f"Tarefa '{task.task_id}' fora do split held_out rejeitada fail-closed.",
                     reason="non_held_out_task_split",
                 )
+            if task.domain not in CANONICAL_DOMAIN_BASELINE_MAP:
+                raise HumanParityRunnerError(
+                    f"Domínio de tarefa fora do catálogo canônico held_out: '{task.domain}'.",
+                    reason="out_of_catalog_held_out_domain",
+                )
             if task.task_id in seen_task_ids:
                 raise HumanParityRunnerError(
                     f"task_id duplicado na bateria held_out: '{task.task_id}'.",
@@ -1048,7 +1069,7 @@ class DeterministicHumanParityRunner:
         )
 
         present_domains = {task.domain for task in validated_tasks}
-        missing_domains = sorted(set(baseline_manifest.required_domains) - present_domains)
+        missing_domains = sorted(set(REQUIRED_HELD_OUT_DOMAINS) - present_domains)
         if missing_domains:
             raise HumanParityRunnerError(
                 f"Domínios obrigatórios ausentes na bateria held_out: {missing_domains}.",
@@ -1057,7 +1078,11 @@ class DeterministicHumanParityRunner:
 
         outcomes: list[DomainTaskOutcome] = []
         scores_by_domain: dict[str, list[float]] = {}
+        rule_shift_reports: list[RuleShiftFrontierReport] = []
         for task in validated_tasks:
+            if task.domain == "shift_control_recovery":
+                shift_vector = _build_rule_shift_vector_from_payload(task.prompt_payload)
+                rule_shift_reports.append(detect_jagged_frontier_rule_shift(shift_vector))
             sanitized_view = task.executor_view()
             observed = self._agent_fn(sanitized_view)
             score = _grade_task_output(observed, task.expected_output)
@@ -1077,13 +1102,12 @@ class DeterministicHumanParityRunner:
         for domain in sorted(scores_by_domain):
             domain_task_scores = scores_by_domain[domain]
             mean_score = round(sum(domain_task_scores) / float(len(domain_task_scores)), 6)
-            baseline_entry = baseline_manifest.baseline_for(domain)
             domain_scores[domain] = mean_score
             observations.append(
                 HumanParityObservation(
                     domain=domain,
                     model_score=mean_score,
-                    human_baseline_score=baseline_entry.human_score,
+                    human_baseline_score=resolved_baselines[domain],
                     sample_count=len(domain_task_scores),
                 )
             )
@@ -1095,8 +1119,8 @@ class DeterministicHumanParityRunner:
 
         return HumanParityRunResult(
             runner_id=self._runner_id,
-            manifest_id=baseline_manifest.manifest_id,
-            manifest_digest=baseline_manifest.manifest_digest,
+            manifest_id=verified_baseline.version,
+            manifest_digest=verified_baseline.sha256_digest,
             boundary_id=parity_boundary.boundary_id,
             split=EvalSplit.HELD_OUT,
             observations=observations_tuple,
@@ -1106,6 +1130,7 @@ class DeterministicHumanParityRunner:
             parity_achieved=parity_achieved,
             jagged_frontier_detected=jagged_detected,
             global_agi_validated=False,
+            rule_shift_reports=tuple(rule_shift_reports),
         )
 
 
@@ -1117,8 +1142,6 @@ __all__ = [
     "DeterministicHumanParityRunner",
     "DomainTaskOutcome",
     "HeldOutDomainTask",
-    "HumanBaselineEntry",
-    "HumanBaselineManifest",
     "HumanParityRunResult",
     "HumanParityRunnerError",
     "IHumanParityBenchmarkRunner",

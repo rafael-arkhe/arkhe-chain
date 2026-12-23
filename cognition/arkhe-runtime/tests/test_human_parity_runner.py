@@ -2,7 +2,7 @@
 
 Valida a execução empírica do agente real do runtime em 4 domínios heterogêneos
 (`logical_reasoning`, `htn_compositional_planning`, `shift_control_recovery`,
-`elementary_counting`), o confronto contra o `HumanBaselineManifest` imutável,
+`elementary_counting`), o confronto contra o `VersionedHumanBaseline` canônico,
 a submissão obrigatória à fronteira isolada `HumanParityEvaluatorBoundary.evaluate_human_parity()`,
 o veto fail-closed de *jagged frontier*, a rejeição de contaminação `dev`/`held_out`
 e a trava permanente `global_agi_validated = False`.
@@ -22,13 +22,13 @@ from arkhe_runtime.agi_eval_protocol import (
     IsolatedHumanParityEvaluator,
     ParityBoundaryViolationError,
     SplitTaskDescriptor,
+    VersionedHumanBaseline,
+    compute_human_baseline_digest,
 )
 from arkhe_runtime.human_parity_runner import (
     REQUIRED_HELD_OUT_DOMAINS,
     DeterministicHumanParityRunner,
     HeldOutDomainTask,
-    HumanBaselineEntry,
-    HumanBaselineManifest,
     HumanParityRunnerError,
     HumanParityRunResult,
     IHumanParityBenchmarkRunner,
@@ -95,8 +95,8 @@ def test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier() -
     assert isinstance(result, HumanParityRunResult)
     assert result.split is EvalSplit.HELD_OUT
     assert result.boundary_id == "parity-boundary-d2-isolated"
-    assert result.manifest_id == manifest.manifest_id
-    assert result.manifest_digest == manifest.manifest_digest
+    assert result.manifest_id == manifest.version
+    assert result.manifest_digest == manifest.sha256_digest
     assert set(result.domain_scores.keys()) == set(REQUIRED_HELD_OUT_DOMAINS)
     assert len(result.observations) == 4
     assert len(result.task_outcomes) == len(tasks)
@@ -236,20 +236,26 @@ def test_human_parity_runner_enforces_boundary_isolation_and_global_agi_lock() -
     boundary = IsolatedHumanParityEvaluator(boundary_id="parity-boundary-d2-isolation")
     runner = DeterministicHumanParityRunner()
 
-    # 1. Imutabilidade de HumanBaselineManifest.entries e rejeição de manifesto incompleto.
+    # 1. Imutabilidade de VersionedHumanBaseline.scores e rejeição de baseline incompleto.
     with pytest.raises(TypeError):
-        manifest.entries["logical_reasoning"] = HumanBaselineEntry(  # type: ignore[index]
-            domain="logical_reasoning",
-            human_score=0.10,
-            sample_size=1,
-            source_version="tampered",
-        )
+        manifest.scores["reasoning"] = 0.10  # type: ignore[index]
 
+    incomplete_scores = {"reasoning": 0.80}
+    incomplete_baseline = VersionedHumanBaseline(
+        version="incomplete-baseline-v1",
+        collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+        scores=incomplete_scores,
+        sha256_digest=compute_human_baseline_digest(
+            version="incomplete-baseline-v1",
+            collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+            scores=incomplete_scores,
+        ),
+    )
     with pytest.raises(HumanParityRunnerError) as exc_incomplete_manifest:
-        HumanBaselineManifest(
-            manifest_id="incomplete-manifest",
-            version="1.0.0",
-            entries={"logical_reasoning": manifest.entries["logical_reasoning"]},
+        runner.run_held_out_benchmark(
+            tasks=tasks,
+            baseline_manifest=incomplete_baseline,
+            parity_boundary=boundary,
         )
     assert exc_incomplete_manifest.value.reason == "missing_required_baseline_domain"
 
