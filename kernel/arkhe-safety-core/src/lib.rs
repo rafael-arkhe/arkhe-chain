@@ -71,6 +71,58 @@ pub const UPPER_DOF_COUNT: usize = 18;
 /// Lower body degrees of freedom (pelvis, both legs).
 pub const LOWER_DOF_COUNT: usize = 15;
 
+/// Tabela canônica de identificadores de atuadores (`snake_case`) para os 33 graus de liberdade
+/// (18 DOF superiores `torso_yaw`..`right_wrist_pitch` + 15 DOF inferiores `pelvis_yaw`..`right_ankle_roll`).
+///
+/// Fonte única de verdade compartilhada entre `arkhe-safety-core`, `arkhe-ethercat-types`
+/// (`JointId::name`) e os consumidores de `ActionProposal` em `arkhe-kernel`.
+pub const CANONICAL_JOINT_ACTUATOR_IDS: [&str; DOF_COUNT] = [
+    "torso_yaw",
+    "torso_pitch",
+    "torso_roll",
+    "neck_yaw",
+    "neck_pitch",
+    "neck_roll",
+    "left_shoulder_pitch",
+    "left_shoulder_roll",
+    "left_shoulder_yaw",
+    "left_elbow_pitch",
+    "left_wrist_yaw",
+    "left_wrist_pitch",
+    "right_shoulder_pitch",
+    "right_shoulder_roll",
+    "right_shoulder_yaw",
+    "right_elbow_pitch",
+    "right_wrist_yaw",
+    "right_wrist_pitch",
+    "pelvis_yaw",
+    "pelvis_pitch",
+    "pelvis_roll",
+    "left_hip_yaw",
+    "left_hip_roll",
+    "left_hip_pitch",
+    "left_knee_pitch",
+    "left_ankle_pitch",
+    "left_ankle_roll",
+    "right_hip_yaw",
+    "right_hip_roll",
+    "right_hip_pitch",
+    "right_knee_pitch",
+    "right_ankle_pitch",
+    "right_ankle_roll",
+];
+
+/// Retorna o `actuator_id` canônico (`snake_case`) correspondente ao `joint_index` (`0..33`),
+/// ou `None` quando o índice estiver fora dos limites de 33 DOF (fail-closed).
+pub const fn canonical_joint_actuator_id(joint_index: u8) -> Option<&'static str> {
+    let idx = joint_index as usize;
+    if idx < DOF_COUNT {
+        Some(CANONICAL_JOINT_ACTUATOR_IDS[idx])
+    } else {
+        None
+    }
+}
+
 /// Watchdog escalation threshold for `ActiveStop` in milliseconds (`CG-4`).
 pub const WATCHDOG_ACTIVE_STOP_MS: u64 = 10;
 
@@ -2588,5 +2640,27 @@ mod tests {
             window.check_and_record(73),
             "boundary in-window nonce (200 - 127) accepted"
         );
+    }
+
+    #[test]
+    fn canonical_joint_actuator_id_covers_33_dofs_and_fails_closed_out_of_bounds() {
+        assert_eq!(CANONICAL_JOINT_ACTUATOR_IDS.len(), DOF_COUNT);
+        assert_eq!(canonical_joint_actuator_id(0), Some("torso_yaw"));
+        assert_eq!(canonical_joint_actuator_id(17), Some("right_wrist_pitch"));
+        assert_eq!(canonical_joint_actuator_id(18), Some("pelvis_yaw"));
+        assert_eq!(canonical_joint_actuator_id(32), Some("right_ankle_roll"));
+        assert_eq!(canonical_joint_actuator_id(DOF_COUNT as u8), None);
+        assert_eq!(canonical_joint_actuator_id(u8::MAX), None);
+
+        for i in 0..DOF_COUNT {
+            let name = canonical_joint_actuator_id(i as u8).expect("índice válido 0..33");
+            assert!(!name.is_empty());
+            for j in (i + 1)..DOF_COUNT {
+                assert_ne!(
+                    name, CANONICAL_JOINT_ACTUATOR_IDS[j],
+                    "identificadores canônicos de atuadores devem ser únicos"
+                );
+            }
+        }
     }
 }
