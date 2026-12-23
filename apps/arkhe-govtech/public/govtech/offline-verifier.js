@@ -4,10 +4,21 @@ export const MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 const GENERIC_ERROR_MESSAGE = 'Não foi possível verificar o pacote de evidências.';
 
 export class OfflineVerifierError extends Error {
-  constructor(message) {
+  constructor(message, offlineState = 'invalid_input') {
     super(message);
     this.name = 'OfflineVerifierError';
+    this.offlineState = offlineState;
   }
+}
+
+export function resolveVerifierErrorState(error) {
+  if (error instanceof OfflineVerifierError && typeof error.offlineState === 'string') {
+    return error.offlineState;
+  }
+  if (error instanceof SyntaxError) {
+    return 'parse_error';
+  }
+  return 'invalid_input';
 }
 
 export function sanitizeVerifierError(error) {
@@ -228,6 +239,7 @@ export async function verifyOfflineBundleText(
   } catch {
     throw new OfflineVerifierError(
       'Pacote JSON inválido. Verifique se o arquivo não está corrompido.',
+      'parse_error',
     );
   }
 
@@ -248,12 +260,15 @@ export function initOfflineVerifier(doc = typeof document !== 'undefined' ? docu
   if (!button || !fileInput || !checkpointInput || !result) return;
 
   button.addEventListener('click', async () => {
+    if (button.disabled) return;
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
     result.setAttribute('aria-busy', 'true');
     result.className = '';
     result.setAttribute('role', 'status');
     result.setAttribute('aria-live', 'polite');
+    result.setAttribute('aria-atomic', 'true');
+    result.setAttribute('data-state', 'verifying');
     result.textContent = 'Verificando…';
 
     try {
@@ -271,11 +286,13 @@ export function initOfflineVerifier(doc = typeof document !== 'undefined' ? docu
       result.className = 'good';
       result.setAttribute('role', 'status');
       result.setAttribute('aria-live', 'polite');
+      result.setAttribute('data-state', 'verified');
       result.textContent = `${checked.events} eventos verificados. ${checked.scope}`;
     } catch (error) {
       result.className = 'bad';
       result.setAttribute('role', 'alert');
       result.setAttribute('aria-live', 'assertive');
+      result.setAttribute('data-state', resolveVerifierErrorState(error));
       result.textContent = `Falha: ${sanitizeVerifierError(error)}`;
     } finally {
       button.disabled = false;
