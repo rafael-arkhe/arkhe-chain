@@ -15,6 +15,34 @@ use std::fmt;
 /// Identificador de esquema para artefatos de governança SaaS.
 pub const SAAS_GOVERNANCE_SCHEMA: &str = "arkhe-saas-governance/v1";
 
+const BPS_SCALE: i128 = 10_000;
+const MONTHS_PER_YEAR: i128 = 12;
+const HUNDREDTHS_SCALE: i128 = 100;
+
+fn is_valid_token(raw: &str, max_len: usize) -> bool {
+    !raw.is_empty() && raw.len() <= max_len && raw.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn is_valid_currency(raw: &str) -> bool {
+    raw.len() == 3 && raw.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+fn looks_like_signup_date_predicate(cohort_id: &str) -> bool {
+    let lower = cohort_id.to_ascii_lowercase();
+    lower.contains('=')
+        || lower.contains('<')
+        || lower.contains('>')
+        || lower.contains("signup_date")
+        || lower.contains("signup_at")
+        || lower.contains("created_at")
+        || lower.contains("registered_at")
+        || lower.contains("data_cadastro")
+}
+
+fn checked_i64(value: i128, op: &'static str) -> Result<i64, SaasGovernanceError> {
+    i64::try_from(value).map_err(|_| SaasGovernanceError::NumericOverflow(op))
+}
+
 /// Erros fail-closed de métricas SaaS, grandfathering, grants e validação de boot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaasGovernanceError {
@@ -174,8 +202,23 @@ pub struct MetricDefinitionVersion {
 impl MetricDefinitionVersion {
     /// Valida integridade da versão de definição de métrica (fail-closed).
     pub fn validate(&self) -> Result<(), SaasGovernanceError> {
-        let _ = self;
-        unimplemented!("implementado no Commit 2")
+        if !is_valid_token(&self.version, 64) {
+            return Err(SaasGovernanceError::InvalidMetricDefinition(
+                "version deve ser não vazia, ASCII gráfico e ter no máximo 64 caracteres".into(),
+            ));
+        }
+        if self.formula_notes.trim().is_empty() {
+            return Err(SaasGovernanceError::InvalidMetricDefinition(
+                "formula_notes é obrigatório".into(),
+            ));
+        }
+        if !self.deductions_required {
+            return Err(SaasGovernanceError::InvalidMetricDefinition(
+                "deductions_required deve ser true (PSP, impostos e inferência IA são obrigatórios)"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -197,20 +240,58 @@ pub struct ContributionMarginInput {
 impl ContributionMarginInput {
     /// Valida a entrada de margem de contribuição (moeda, valores não negativos e deduções contabilizadas).
     pub fn validate(&self) -> Result<(), SaasGovernanceError> {
-        let _ = self;
-        unimplemented!("implementado no Commit 2")
+        if !is_valid_currency(&self.currency) {
+            return Err(SaasGovernanceError::CurrencyMismatch {
+                expected: "ISO-4217 (3 letras maiúsculas)".into(),
+                found: self.currency.clone(),
+            });
+        }
+        if !self.deductions_accounted {
+            return Err(SaasGovernanceError::MissingMandatoryDeductions);
+        }
+        for (field, value) in [
+            (
+                "gross_recurring_revenue_minor",
+                self.gross_recurring_revenue_minor,
+            ),
+            ("psp_fees_minor", self.psp_fees_minor),
+            ("taxes_minor", self.taxes_minor),
+            ("ai_inference_cost_minor", self.ai_inference_cost_minor),
+        ] {
+            if value < 0 {
+                return Err(SaasGovernanceError::NegativeAmount { field, value });
+            }
+        }
+        Ok(())
     }
 
     /// Calcula a margem de contribuição líquida: `bruta - PSP - impostos - inferência IA`.
     pub fn net_contribution_margin_minor(&self) -> Result<i64, SaasGovernanceError> {
-        let _ = self;
-        unimplemented!("implementado no Commit 2")
+        self.validate()?;
+        let net = i128::from(self.gross_recurring_revenue_minor)
+            - i128::from(self.psp_fees_minor)
+            - i128::from(self.taxes_minor)
+            - i128::from(self.ai_inference_cost_minor);
+        checked_i64(net, "net_contribution_margin_minor")
     }
 
     /// Calcula a razão de margem de contribuição em pontos-base (`10_000 bps = 100%`).
     pub fn contribution_margin_bps(&self) -> Result<i64, SaasGovernanceError> {
-        let _ = self;
-        unimplemented!("implementado no Commit 2")
+        let net = self.net_contribution_margin_minor()?;
+        if self.gross_recurring_revenue_minor <= 0 {
+            return Err(SaasGovernanceError::NonPositiveDenominator {
+                field: "gross_recurring_revenue_minor",
+                value: self.gross_recurring_revenue_minor,
+            });
+        }
+        let numerator =
+            i128::from(net)
+                .checked_mul(BPS_SCALE)
+                .ok_or(SaasGovernanceError::NumericOverflow(
+                    "contribution_margin_bps",
+                ))?;
+        let bps = numerator / i128::from(self.gross_recurring_revenue_minor);
+        checked_i64(bps, "contribution_margin_bps")
     }
 }
 
@@ -327,13 +408,41 @@ impl SaasMetricsRegistry {
         &mut self,
         definition: MetricDefinitionVersion,
     ) -> Result<(), SaasGovernanceError> {
-        let _ = (self, definition);
-        unimplemented!("implementado no Commit 2")
+        definition.validate()?;
+        if let Some(existing) = self.definitions.get(&definition.version) {
+            if existing == &definition {
+                return Ok(());
+            }
+            return Err(SaasGovernanceError::InvalidMetricDefinition(format!(
+                "versão '{}' já registrada com definição divergente (imutabilidade violada)",
+                definition.version
+            )));
+        }
+        self.definitions
+            .insert(definition.version.clone(), definition);
+        Ok(())
     }
 
     /// Recupera uma definição registrada por identificador de versão.
     pub fn get(&self, version: &str) -> Option<&MetricDefinitionVersion> {
         self.definitions.get(version)
+    }
+
+    fn require_version(
+        &self,
+        definition_version: &str,
+    ) -> Result<&MetricDefinitionVersion, SaasGovernanceError> {
+        let trimmed = definition_version.trim();
+        if trimmed.is_empty() {
+            return Err(SaasGovernanceError::UnknownOrMissingDefinitionVersion(
+                definition_version.to_string(),
+            ));
+        }
+        let def = self.definitions.get(trimmed).ok_or_else(|| {
+            SaasGovernanceError::UnknownOrMissingDefinitionVersion(trimmed.to_string())
+        })?;
+        def.validate()?;
+        Ok(def)
     }
 
     /// Calcula `MRR` e `ARR` em margem de contribuição vinculados a `definition_version`.
@@ -342,8 +451,59 @@ impl SaasMetricsRegistry {
         definition_version: &str,
         subscriptions: &[ContributionMarginInput],
     ) -> Result<MrrArrReport, SaasGovernanceError> {
-        let _ = (self, definition_version, subscriptions);
-        unimplemented!("implementado no Commit 2")
+        let def = self.require_version(definition_version)?;
+        if subscriptions.is_empty() {
+            return Err(SaasGovernanceError::EmptyInput("subscriptions"));
+        }
+        let expected_currency = subscriptions[0].currency.clone();
+        let mut gross_sum: i128 = 0;
+        let mut psp_sum: i128 = 0;
+        let mut tax_sum: i128 = 0;
+        let mut ai_sum: i128 = 0;
+        let mut contribution_sum: i128 = 0;
+
+        for item in subscriptions {
+            item.validate()?;
+            if item.currency != expected_currency {
+                return Err(SaasGovernanceError::CurrencyMismatch {
+                    expected: expected_currency,
+                    found: item.currency.clone(),
+                });
+            }
+            let net = item.net_contribution_margin_minor()?;
+            gross_sum = gross_sum
+                .checked_add(i128::from(item.gross_recurring_revenue_minor))
+                .ok_or(SaasGovernanceError::NumericOverflow("gross_mrr_minor"))?;
+            psp_sum = psp_sum
+                .checked_add(i128::from(item.psp_fees_minor))
+                .ok_or(SaasGovernanceError::NumericOverflow("total_psp_fees_minor"))?;
+            tax_sum = tax_sum
+                .checked_add(i128::from(item.taxes_minor))
+                .ok_or(SaasGovernanceError::NumericOverflow("total_taxes_minor"))?;
+            ai_sum = ai_sum
+                .checked_add(i128::from(item.ai_inference_cost_minor))
+                .ok_or(SaasGovernanceError::NumericOverflow(
+                    "total_ai_inference_cost_minor",
+                ))?;
+            contribution_sum = contribution_sum.checked_add(i128::from(net)).ok_or(
+                SaasGovernanceError::NumericOverflow("contribution_mrr_minor"),
+            )?;
+        }
+
+        let contribution_arr = contribution_sum.checked_mul(MONTHS_PER_YEAR).ok_or(
+            SaasGovernanceError::NumericOverflow("contribution_arr_minor"),
+        )?;
+
+        Ok(MrrArrReport {
+            definition_version: def.version.clone(),
+            currency: expected_currency,
+            gross_mrr_minor: checked_i64(gross_sum, "gross_mrr_minor")?,
+            total_psp_fees_minor: checked_i64(psp_sum, "total_psp_fees_minor")?,
+            total_taxes_minor: checked_i64(tax_sum, "total_taxes_minor")?,
+            total_ai_inference_cost_minor: checked_i64(ai_sum, "total_ai_inference_cost_minor")?,
+            contribution_mrr_minor: checked_i64(contribution_sum, "contribution_mrr_minor")?,
+            contribution_arr_minor: checked_i64(contribution_arr, "contribution_arr_minor")?,
+        })
     }
 
     /// Calcula `GRR` e `NRR` em margem de contribuição vinculados a `definition_version`.
@@ -352,8 +512,80 @@ impl SaasMetricsRegistry {
         definition_version: &str,
         input: &RetentionCohortInput,
     ) -> Result<RetentionReport, SaasGovernanceError> {
-        let _ = (self, definition_version, input);
-        unimplemented!("implementado no Commit 2")
+        let def = self.require_version(definition_version)?;
+        if !is_valid_currency(&input.currency) {
+            return Err(SaasGovernanceError::CurrencyMismatch {
+                expected: "ISO-4217 (3 letras maiúsculas)".into(),
+                found: input.currency.clone(),
+            });
+        }
+        if input.starting_contribution_mrr_minor <= 0 {
+            return Err(SaasGovernanceError::NonPositiveDenominator {
+                field: "starting_contribution_mrr_minor",
+                value: input.starting_contribution_mrr_minor,
+            });
+        }
+        for (field, value) in [
+            (
+                "expansion_contribution_mrr_minor",
+                input.expansion_contribution_mrr_minor,
+            ),
+            (
+                "contraction_contribution_mrr_minor",
+                input.contraction_contribution_mrr_minor,
+            ),
+            (
+                "churned_contribution_mrr_minor",
+                input.churned_contribution_mrr_minor,
+            ),
+        ] {
+            if value < 0 {
+                return Err(SaasGovernanceError::NegativeAmount { field, value });
+            }
+        }
+
+        let starting = i128::from(input.starting_contribution_mrr_minor);
+        let expansion = i128::from(input.expansion_contribution_mrr_minor);
+        let contraction = i128::from(input.contraction_contribution_mrr_minor);
+        let churned = i128::from(input.churned_contribution_mrr_minor);
+
+        let losses = contraction
+            .checked_add(churned)
+            .ok_or(SaasGovernanceError::NumericOverflow("retention_losses"))?;
+        if losses > starting {
+            return Err(SaasGovernanceError::InvalidRetentionComponents(format!(
+                "contração + churn ({losses}) excede o MRR inicial em margem de contribuição ({starting})"
+            )));
+        }
+
+        let retained_gross = starting - losses;
+        let ending_net =
+            retained_gross
+                .checked_add(expansion)
+                .ok_or(SaasGovernanceError::NumericOverflow(
+                    "ending_contribution_mrr_minor",
+                ))?;
+
+        let grr_bps = retained_gross
+            .checked_mul(BPS_SCALE)
+            .ok_or(SaasGovernanceError::NumericOverflow("grr_bps"))?
+            / starting;
+        let nrr_bps = ending_net
+            .checked_mul(BPS_SCALE)
+            .ok_or(SaasGovernanceError::NumericOverflow("nrr_bps"))?
+            / starting;
+
+        Ok(RetentionReport {
+            definition_version: def.version.clone(),
+            currency: input.currency.clone(),
+            starting_contribution_mrr_minor: input.starting_contribution_mrr_minor,
+            ending_contribution_mrr_minor: checked_i64(
+                ending_net,
+                "ending_contribution_mrr_minor",
+            )?,
+            grr_bps: checked_i64(grr_bps, "grr_bps")?,
+            nrr_bps: checked_i64(nrr_bps, "nrr_bps")?,
+        })
     }
 
     /// Calcula `LTV/CAC` por coorte realizada ou mediana de sobrevivência, bloqueando `1/churn`.
@@ -362,8 +594,115 @@ impl SaasMetricsRegistry {
         definition_version: &str,
         input: &LtvCacInput,
     ) -> Result<LtvCacReport, SaasGovernanceError> {
-        let _ = (self, definition_version, input);
-        unimplemented!("implementado no Commit 2")
+        let def = self.require_version(definition_version)?;
+        if !is_valid_currency(&input.currency) {
+            return Err(SaasGovernanceError::CurrencyMismatch {
+                expected: "ISO-4217 (3 letras maiúsculas)".into(),
+                found: input.currency.clone(),
+            });
+        }
+        if input.cac_minor <= 0 {
+            return Err(SaasGovernanceError::NonPositiveDenominator {
+                field: "cac_minor",
+                value: input.cac_minor,
+            });
+        }
+
+        let (ltv_minor, methodology) = match &input.method {
+            LtvMethod::NaiveInverseChurn {
+                cohort_age_months,
+                monthly_churn_bps,
+            } => {
+                return Err(SaasGovernanceError::NaiveInverseChurnProhibited {
+                    cohort_age_months: *cohort_age_months,
+                    monthly_churn_bps: *monthly_churn_bps,
+                });
+            }
+            LtvMethod::RealizedCohort {
+                cohort_id,
+                cohort_age_months,
+                observed_cumulative_contribution_margin_minor,
+            } => {
+                if !is_valid_token(cohort_id, 64) {
+                    return Err(SaasGovernanceError::InvalidCohortPolicy(
+                        "cohort_id em RealizedCohort deve ser não vazio e ASCII gráfico".into(),
+                    ));
+                }
+                if *cohort_age_months == 0 {
+                    return Err(SaasGovernanceError::InvalidCohortPolicy(
+                        "cohort_age_months deve ser >= 1 para LTV por coorte realizada".into(),
+                    ));
+                }
+                if *observed_cumulative_contribution_margin_minor <= 0 {
+                    return Err(SaasGovernanceError::NonPositiveContributionMargin {
+                        contribution_margin_minor: *observed_cumulative_contribution_margin_minor,
+                    });
+                }
+                (
+                    *observed_cumulative_contribution_margin_minor,
+                    "realized_cohort".to_string(),
+                )
+            }
+            LtvMethod::SurvivalMedian {
+                cohort_id,
+                cohort_age_months,
+                monthly_contribution_margin,
+                median_survival_months_x100,
+            } => {
+                if !is_valid_token(cohort_id, 64) {
+                    return Err(SaasGovernanceError::InvalidCohortPolicy(
+                        "cohort_id em SurvivalMedian deve ser não vazio e ASCII gráfico".into(),
+                    ));
+                }
+                if *cohort_age_months == 0 {
+                    return Err(SaasGovernanceError::InvalidCohortPolicy(
+                        "cohort_age_months deve ser >= 1 para LTV por mediana de sobrevivência"
+                            .into(),
+                    ));
+                }
+                if *median_survival_months_x100 == 0 {
+                    return Err(SaasGovernanceError::NonPositiveDenominator {
+                        field: "median_survival_months_x100",
+                        value: 0,
+                    });
+                }
+                monthly_contribution_margin.validate()?;
+                if monthly_contribution_margin.currency != input.currency {
+                    return Err(SaasGovernanceError::CurrencyMismatch {
+                        expected: input.currency.clone(),
+                        found: monthly_contribution_margin.currency.clone(),
+                    });
+                }
+                let monthly_cm = monthly_contribution_margin.net_contribution_margin_minor()?;
+                if monthly_cm <= 0 {
+                    return Err(SaasGovernanceError::NonPositiveContributionMargin {
+                        contribution_margin_minor: monthly_cm,
+                    });
+                }
+                let ltv = i128::from(monthly_cm)
+                    .checked_mul(i128::from(*median_survival_months_x100))
+                    .ok_or(SaasGovernanceError::NumericOverflow("ltv_minor"))?
+                    / HUNDREDTHS_SCALE;
+                (
+                    checked_i64(ltv, "ltv_minor")?,
+                    "survival_median".to_string(),
+                )
+            }
+        };
+
+        let ratio_bps = i128::from(ltv_minor)
+            .checked_mul(BPS_SCALE)
+            .ok_or(SaasGovernanceError::NumericOverflow("ltv_to_cac_bps"))?
+            / i128::from(input.cac_minor);
+
+        Ok(LtvCacReport {
+            definition_version: def.version.clone(),
+            currency: input.currency.clone(),
+            methodology,
+            ltv_minor,
+            cac_minor: input.cac_minor,
+            ltv_to_cac_bps: checked_i64(ratio_bps, "ltv_to_cac_bps")?,
+        })
     }
 
     /// Calcula `CAC payback` sobre a margem de contribuição mensal líquida.
@@ -372,8 +711,38 @@ impl SaasMetricsRegistry {
         definition_version: &str,
         input: &CacPaybackInput,
     ) -> Result<CacPaybackReport, SaasGovernanceError> {
-        let _ = (self, definition_version, input);
-        unimplemented!("implementado no Commit 2")
+        let def = self.require_version(definition_version)?;
+        if input.cac_minor <= 0 {
+            return Err(SaasGovernanceError::NonPositiveDenominator {
+                field: "cac_minor",
+                value: input.cac_minor,
+            });
+        }
+        let monthly_cm = input
+            .monthly_contribution_margin
+            .net_contribution_margin_minor()?;
+        if monthly_cm <= 0 {
+            return Err(SaasGovernanceError::NonPositiveContributionMargin {
+                contribution_margin_minor: monthly_cm,
+            });
+        }
+        let scaled_cac = i128::from(input.cac_minor)
+            .checked_mul(HUNDREDTHS_SCALE)
+            .ok_or(SaasGovernanceError::NumericOverflow("payback_months_x100"))?;
+        let cm_i128 = i128::from(monthly_cm);
+        // Arredondamento para cima (fail-closed) para nunca subestimar o tempo de payback.
+        let payback_x100 = scaled_cac
+            .checked_add(cm_i128 - 1)
+            .ok_or(SaasGovernanceError::NumericOverflow("payback_months_x100"))?
+            / cm_i128;
+
+        Ok(CacPaybackReport {
+            definition_version: def.version.clone(),
+            currency: input.monthly_contribution_margin.currency.clone(),
+            cac_minor: input.cac_minor,
+            monthly_contribution_margin_minor: monthly_cm,
+            payback_months_x100: checked_i64(payback_x100, "payback_months_x100")?,
+        })
     }
 }
 
@@ -398,8 +767,54 @@ pub struct CohortPricingPolicy {
 impl CohortPricingPolicy {
     /// Valida a política contínua de coorte (rejeitando identificadores vazios ou predicados por data de cadastro).
     pub fn validate(&self) -> Result<(), SaasGovernanceError> {
-        let _ = self;
-        unimplemented!("implementado no Commit 2")
+        if !is_valid_token(&self.cohort_id, 64) {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(
+                "cohort_id deve ser não vazio, ASCII gráfico e ter no máximo 64 caracteres".into(),
+            ));
+        }
+        if looks_like_signup_date_predicate(&self.cohort_id) {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(format!(
+                "cohort_id '{}' aparenta comparação por data exata de cadastro; modele grandfathering como relação contínua de coorte",
+                self.cohort_id
+            )));
+        }
+        if !is_valid_token(&self.plan_tier, 64) {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(
+                "plan_tier deve ser não vazio e ASCII gráfico".into(),
+            ));
+        }
+        if !is_valid_token(&self.price_book_version, 64) {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(
+                "price_book_version deve ser não vazio e ASCII gráfico".into(),
+            ));
+        }
+        if !is_valid_currency(&self.currency) {
+            return Err(SaasGovernanceError::CurrencyMismatch {
+                expected: "ISO-4217 (3 letras maiúsculas)".into(),
+                found: self.currency.clone(),
+            });
+        }
+        if self.monthly_base_minor < 0 {
+            return Err(SaasGovernanceError::NegativeAmount {
+                field: "monthly_base_minor",
+                value: self.monthly_base_minor,
+            });
+        }
+        if self.unit_price_minor < 0 {
+            return Err(SaasGovernanceError::NegativeAmount {
+                field: "unit_price_minor",
+                value: self.unit_price_minor,
+            });
+        }
+        for feature in &self.grandfathered_features {
+            if !is_valid_token(feature, 128) {
+                return Err(SaasGovernanceError::InvalidCohortPolicy(format!(
+                    "funcionalidade de grandfathering inválida '{feature}' na coorte '{}'",
+                    self.cohort_id
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -419,14 +834,43 @@ pub struct ExpiringGrant {
 impl ExpiringGrant {
     /// Valida campos obrigatórios e garante janela positiva (`expires_at > granted_at`).
     pub fn validate(&self) -> Result<(), SaasGovernanceError> {
-        let _ = self;
-        unimplemented!("implementado no Commit 2")
+        if !is_valid_token(&self.grant_id, 64) {
+            return Err(SaasGovernanceError::InvalidGrant(
+                "grant_id deve ser não vazio e ASCII gráfico".into(),
+            ));
+        }
+        if !is_valid_token(&self.tenant_id, 128) {
+            return Err(SaasGovernanceError::InvalidGrant(
+                "tenant_id deve ser não vazio e ASCII gráfico".into(),
+            ));
+        }
+        if !is_valid_token(&self.feature, 128) {
+            return Err(SaasGovernanceError::InvalidGrant(
+                "feature deve ser não vazia e ASCII gráfico".into(),
+            ));
+        }
+        if self.reason.trim().is_empty() {
+            return Err(SaasGovernanceError::InvalidGrant(
+                "reason é obrigatório para auditoria do grant".into(),
+            ));
+        }
+        if self.granted_by.trim().is_empty() {
+            return Err(SaasGovernanceError::InvalidGrant(
+                "granted_by é obrigatório para auditoria do grant".into(),
+            ));
+        }
+        if self.expires_at <= self.granted_at {
+            return Err(SaasGovernanceError::InvalidGrant(format!(
+                "grant '{}' exige expires_at ({}) estritamente posterior a granted_at ({})",
+                self.grant_id, self.expires_at, self.granted_at
+            )));
+        }
+        Ok(())
     }
 
     /// Retorna `true` somente enquanto `granted_at <= now < expires_at` (fail-closed na expiração).
     pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
-        let _ = (self, now);
-        unimplemented!("implementado no Commit 2")
+        self.expires_at > self.granted_at && now >= self.granted_at && now < self.expires_at
     }
 }
 
@@ -452,8 +896,29 @@ pub struct OwnedExpiringFlag {
 impl OwnedExpiringFlag {
     /// Valida fail-closed a presença de `owner`, `expires_at` e vigência no instante `boot_at`.
     pub fn validate_at_boot(&self, boot_at: DateTime<Utc>) -> Result<(), SaasGovernanceError> {
-        let _ = (self, boot_at);
-        unimplemented!("implementado no Commit 2")
+        if !is_valid_token(&self.flag_key, 128) {
+            return Err(SaasGovernanceError::InvalidFlag(
+                "flag_key deve ser não vazia e ASCII gráfico".into(),
+            ));
+        }
+        if self.owner.trim().is_empty() {
+            return Err(SaasGovernanceError::FlagMissingOwner {
+                flag_key: self.flag_key.clone(),
+            });
+        }
+        let Some(expires_at) = self.expires_at else {
+            return Err(SaasGovernanceError::FlagMissingExpiry {
+                flag_key: self.flag_key.clone(),
+            });
+        };
+        if expires_at <= boot_at {
+            return Err(SaasGovernanceError::FlagExpiredAtBoot {
+                flag_key: self.flag_key.clone(),
+                expires_at,
+                boot_at,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -490,8 +955,49 @@ pub fn validate_pricing_boot_config(
     config: &PricingBootConfig,
     boot_at: DateTime<Utc>,
 ) -> Result<(), SaasGovernanceError> {
-    let _ = (config, boot_at);
-    unimplemented!("implementado no Commit 2")
+    if config.current_plan_entitlements.is_empty() {
+        return Err(SaasGovernanceError::EmptyInput("current_plan_entitlements"));
+    }
+
+    let mut seen_cohorts = BTreeSet::new();
+    for policy in &config.cohort_policies {
+        policy.validate()?;
+        if !seen_cohorts.insert(policy.cohort_id.as_str()) {
+            return Err(SaasGovernanceError::DuplicateCohortId(
+                policy.cohort_id.clone(),
+            ));
+        }
+        let current_features = config
+            .current_plan_entitlements
+            .get(&policy.plan_tier)
+            .ok_or_else(|| SaasGovernanceError::UnknownPlanTier(policy.plan_tier.clone()))?;
+        for feature in &policy.grandfathered_features {
+            if current_features.contains(feature) {
+                return Err(SaasGovernanceError::RedundantGrandfathering {
+                    cohort_id: policy.cohort_id.clone(),
+                    plan_tier: policy.plan_tier.clone(),
+                    feature: feature.clone(),
+                });
+            }
+        }
+    }
+
+    for grant in &config.grants {
+        grant.validate()?;
+    }
+
+    let mut seen_flags = BTreeSet::new();
+    for flag in &config.feature_flags {
+        flag.validate_at_boot(boot_at)?;
+        if !seen_flags.insert(flag.flag_key.as_str()) {
+            return Err(SaasGovernanceError::InvalidFlag(format!(
+                "flag_key duplicada no boot: '{}'",
+                flag.flag_key
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Resolve precificação contínua da coorte e entitlements efetivos (plano atual + grandfathering da coorte + grants ativos).
@@ -501,6 +1007,54 @@ pub fn resolve_effective_entitlements(
     cohort_id: &str,
     now: DateTime<Utc>,
 ) -> Result<EffectiveEntitlements, SaasGovernanceError> {
-    let _ = (config, tenant_id, cohort_id, now);
-    unimplemented!("implementado no Commit 2")
+    if !is_valid_token(tenant_id, 128) {
+        return Err(SaasGovernanceError::InvalidGrant(
+            "tenant_id deve ser não vazio e ASCII gráfico".into(),
+        ));
+    }
+    let policy = config
+        .cohort_policies
+        .iter()
+        .find(|p| p.cohort_id == cohort_id)
+        .ok_or_else(|| {
+            SaasGovernanceError::InvalidCohortPolicy(format!(
+                "coorte '{cohort_id}' não encontrada na política contínua de pricing"
+            ))
+        })?;
+    policy.validate()?;
+
+    let mut effective_features = config
+        .current_plan_entitlements
+        .get(&policy.plan_tier)
+        .ok_or_else(|| SaasGovernanceError::UnknownPlanTier(policy.plan_tier.clone()))?
+        .clone();
+
+    for feature in &policy.grandfathered_features {
+        effective_features.insert(feature.clone());
+    }
+
+    let mut active_grant_ids = BTreeSet::new();
+    let mut expired_grant_ids = BTreeSet::new();
+    for grant in config.grants.iter().filter(|g| g.tenant_id == tenant_id) {
+        grant.validate()?;
+        if grant.is_active_at(now) {
+            effective_features.insert(grant.feature.clone());
+            active_grant_ids.insert(grant.grant_id.clone());
+        } else if now >= grant.expires_at {
+            expired_grant_ids.insert(grant.grant_id.clone());
+        }
+    }
+
+    Ok(EffectiveEntitlements {
+        tenant_id: tenant_id.to_string(),
+        plan_tier: policy.plan_tier.clone(),
+        cohort_id: policy.cohort_id.clone(),
+        price_book_version: policy.price_book_version.clone(),
+        currency: policy.currency.clone(),
+        monthly_base_minor: policy.monthly_base_minor,
+        unit_price_minor: policy.unit_price_minor,
+        effective_features,
+        active_grant_ids,
+        expired_grant_ids,
+    })
 }
