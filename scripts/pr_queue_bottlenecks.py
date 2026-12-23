@@ -38,12 +38,20 @@ BOTTLENECK_CONFLICTING: str = "CONFLICTING"
 BOTTLENECK_STALE_GT_48H: str = "STALE_GT_48H"
 BOTTLENECK_STALE_GT_7D: str = "STALE_GT_7D"
 BOTTLENECK_CI_INFRA_BLOCKED: str = "CI_INFRA_BLOCKED"
+BOTTLENECK_DUPLICATE_OPEN_PR: str = "DUPLICATE_OPEN_PR"
+BOTTLENECK_SUPERSEDED_BY_MERGED_PR: str = "SUPERSEDED_BY_MERGED_PR"
+
+# Limiar de sobreposição de arquivos e janela de PRs recém-mergeados
+DUPLICATE_FILE_OVERLAP_THRESHOLD: float = 0.60
+RECENT_MERGED_WINDOW_HOURS: int = 48
 
 ALL_BOTTLENECK_STATES: tuple[str, ...] = (
     BOTTLENECK_CONFLICTING,
     BOTTLENECK_STALE_GT_48H,
     BOTTLENECK_STALE_GT_7D,
     BOTTLENECK_CI_INFRA_BLOCKED,
+    BOTTLENECK_DUPLICATE_OPEN_PR,
+    BOTTLENECK_SUPERSEDED_BY_MERGED_PR,
 )
 
 # Alertas de SLA
@@ -84,6 +92,9 @@ class PrQueueEntry:
     severity_score: int = 0
     recommended_action: str = "nenhuma"
     needs_rebase_label: bool = False
+    changed_files: tuple[str, ...] = ()
+    duplicate_of: tuple[int, ...] = ()
+    superseded_by: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa a entrada em dicionário JSON determinístico."""
@@ -91,6 +102,9 @@ class PrQueueEntry:
         data["labels"] = list(self.labels)
         data["bottlenecks"] = list(self.bottlenecks)
         data["sla_alerts"] = list(self.sla_alerts)
+        data["changed_files"] = list(self.changed_files)
+        data["duplicate_of"] = list(self.duplicate_of)
+        data["superseded_by"] = list(self.superseded_by)
         return data
 
 
@@ -106,6 +120,8 @@ class RepoQueueSummary:
     ci_infra_blocked_prs: int
     conflict_ratio: float
     conflict_ratio_alert: bool
+    duplicate_open_prs: int = 0
+    superseded_prs: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o resumo por repositório em dicionário JSON."""
@@ -126,6 +142,8 @@ class PrQueueReport:
     conflict_ratio: float
     conflict_ratio_alert: bool
     conflict_ratio_below_target: bool
+    total_duplicate_open_prs: int = 0
+    total_superseded_prs: int = 0
     sla_thresholds: dict[str, int | float] = field(
         default_factory=lambda: {
             "conflict_alert_hours": CONFLICT_ALERT_HOURS,
@@ -133,6 +151,7 @@ class PrQueueReport:
             "stale_crit_hours": STALE_CRIT_HOURS,
             "conflict_ratio_warn": CONFLICT_RATIO_WARN,
             "conflict_ratio_target": CONFLICT_RATIO_TARGET,
+            "duplicate_file_overlap_threshold": DUPLICATE_FILE_OVERLAP_THRESHOLD,
         }
     )
     repo_summaries: tuple[RepoQueueSummary, ...] = ()
@@ -149,6 +168,8 @@ class PrQueueReport:
             "total_stale_gt_48h_prs": self.total_stale_gt_48h_prs,
             "total_stale_gt_7d_prs": self.total_stale_gt_7d_prs,
             "total_ci_infra_blocked_prs": self.total_ci_infra_blocked_prs,
+            "total_duplicate_open_prs": self.total_duplicate_open_prs,
+            "total_superseded_prs": self.total_superseded_prs,
             "conflict_ratio": self.conflict_ratio,
             "conflict_ratio_alert": self.conflict_ratio_alert,
             "conflict_ratio_below_target": self.conflict_ratio_below_target,
@@ -357,8 +378,11 @@ def analyze_queue_snapshot(
     *,
     repos: Sequence[str] = DEFAULT_REPOS,
     now: datetime | None = None,
+    merged_prs: Sequence[dict[str, Any]] = (),
+    merged_window_hours: int = RECENT_MERGED_WINDOW_HOURS,
 ) -> PrQueueReport:
     """Analisa um snapshot de PRs abertos e produz um PrQueueReport consolidado."""
+    _ = (merged_prs, merged_window_hours)
     if not isinstance(prs, Sequence) or isinstance(prs, (str, bytes)):
         raise ValueError("O snapshot de PRs deve ser uma lista de objetos JSON.")
 
@@ -462,8 +486,11 @@ def collect_github_queue(
     token: str | None = None,
     api_base: str = "https://api.github.com",
     timeout_seconds: int = 20,
+    merged_window_hours: int = RECENT_MERGED_WINDOW_HOURS,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Coleta PRs abertos e jobs de CI via GitHub REST API para os repositórios alvo."""
+    _ = (merged_window_hours, now)
     base = api_base.rstrip("/")
     collected: list[dict[str, Any]] = []
 
@@ -670,6 +697,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--input-json",
+        "--snapshot-json",
+        dest="input_json",
         type=Path,
         default=None,
         help="Arquivo JSON de snapshot de fila de PRs para execução offline determinística.",
