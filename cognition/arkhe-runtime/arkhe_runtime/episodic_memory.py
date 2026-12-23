@@ -420,6 +420,23 @@ def _normalize_hex32(value: str) -> str:
     return "0x" + raw
 
 
+def _is_non_zero_hex(value: Any, *, exact_len: int | None = None) -> bool:
+    if not isinstance(value, str):
+        return False
+    raw = value.strip().lower()
+    if raw.startswith("0x"):
+        raw = raw[2:]
+    if not raw or (len(raw) % 2) != 0:
+        return False
+    if exact_len is not None and len(raw) != exact_len:
+        return False
+    try:
+        bytes.fromhex(raw)
+    except ValueError:
+        return False
+    return any(ch != "0" for ch in raw)
+
+
 def _parse_int_hex(value: Any) -> int | None:
     if value is None:
         return None
@@ -890,6 +907,9 @@ class EpisodicMemoryAdapter:
         self._local_metadata: dict[str, dict[str, Any]] = {}
         self._freshness_counter: int = 0
         self._handle_states: dict[str, HandleState] = {}
+        self._r8_freshness_status: dict[str, bool] = {}
+        self._r9_policy_status: dict[str, bool] = {}
+        self._reconciliation_stages: dict[str, ReconciliationStage] = {}
         self.containment_level: ContainmentLevel = "L0"
         self.v1_tripwire_log: list[TripwireEvent] = []
         self.last_triage_results: dict[str, ContextTriageResult] = {}
@@ -936,6 +956,7 @@ class EpisodicMemoryAdapter:
                 mandate_source="FS",
             )
             self._record_tripwires_to_v1((ev,))
+            self._reconciliation_stages[key] = ReconciliationStage.R6_DUPLICATE_CONFIRMED
             return ReconciliationMetadata(
                 handle_state=HandleState.CONSUMED,
                 reconciliation_stage=ReconciliationStage.R6_DUPLICATE_CONFIRMED,
@@ -953,6 +974,7 @@ class EpisodicMemoryAdapter:
             if requested_state == HandleState.CONSUMED
             else ReconciliationStage.R2_UNCERTAIN
         )
+        self._reconciliation_stages[key] = stage
         return ReconciliationMetadata(
             handle_state=requested_state,
             reconciliation_stage=stage,
@@ -981,7 +1003,96 @@ class EpisodicMemoryAdapter:
         safety_plane_epoch: int | None = None,
     ) -> ReconciliationMetadata:
         """Executa o estágio `R8_RFC3161_FRESHNESS` (`V1 -> R8`: `stale -> R5`, `fresh -> R3`)."""
-        raise NotImplementedError("R8_RFC3161_FRESHNESS será implementado no commit de lógica")
+        key = _normalize_hex32(receipt_hash)
+        eff_now = int(time.time()) if now_unix is None else int(now_unix)
+        eff_policy_epoch = self.policy_epoch if policy_epoch is None else int(policy_epoch)
+        eff_safety_epoch = (
+            self.safety_plane_epoch if safety_plane_epoch is None else int(safety_plane_epoch)
+        )
+        current_handle = self._handle_states.get(key, HandleState.IN_FLIGHT)
+        failure_reasons: list[str] = []
+
+        if proof is None:
+            failure_reasons.append("RFC3161_PROOF_MISSING")
+        else:
+            try:
+                proof_key = _normalize_hex32(proof.receipt_hash)
+            except (EpisodicMemoryVerificationError, ValueError, TypeError):
+                proof_key = ""
+            if proof_key != key:
+                failure_reasons.append("RFC3161_RECEIPT_HASH_MISMATCH")
+
+            if not isinstance(proof.tsa_authority, str) or not proof.tsa_authority.strip():
+                failure_reasons.append("RFC3161_TSA_AUTHORITY_MISSING")
+
+            if not _is_non_zero_hex(proof.token_sha256, exact_len=64):
+                failure_reasons.append("RFC3161_TOKEN_DIGEST_INVALID")
+
+            if (
+                isinstance(proof.max_age_secs, bool)
+                or proof.max_age_secs < 0
+                or isinstance(proof.max_future_skew_secs, bool)
+                or proof.max_future_skew_secs < 0
+            ):
+                failure_reasons.append("RFC3161_WINDOW_INVALID")
+
+            if (
+                proof.tsa_timestamp_unix is None
+                or isinstance(proof.tsa_timestamp_unix, bool)
+                or int(proof.tsa_timestamp_unix) <= 0
+            ):
+                failure_reasons.append("RFC3161_TIMESTAMP_MISSING")
+            else:
+                tsa_ts = int(proof.tsa_timestamp_unix)
+                if eff_now - tsa_ts > int(proof.max_age_secs):
+                    failure_reasons.append("RFC3161_TIMESTAMP_STALE")
+                if tsa_ts - eff_now > int(proof.max_future_skew_secs):
+                    failure_reasons.append("RFC3161_TIMESTAMP_FUTURE")
+
+        if failure_reasons:
+            self._r8_freshness_status[key] = False
+            self._reconciliation_stages[key] = ReconciliationStage.R5_RETRY_BLOCKED
+            ev = _build_tripwire_event(
+                tripwire_id="TW2",
+                severity="moderate",
+                reason="FAIL_CLOSED:R8_RFC3161_FRESHNESS:" + "+".join(failure_reasons),
+                receipt_hash=key,
+                policy_epoch=eff_policy_epoch,
+                safety_plane_epoch=eff_safety_epoch,
+                prev_event_hash=self._v1_chain_head(),
+                mandate_source="V1",
+            )
+            self._record_tripwires_to_v1((ev,))
+            return ReconciliationMetadata(
+                handle_state=current_handle,
+                reconciliation_stage=ReconciliationStage.R5_RETRY_BLOCKED,
+                canonical_path=CANONICAL_RECONCILIATION_PATH,
+                substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+                formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+                policy_epoch=eff_policy_epoch,
+                safety_plane_epoch=eff_safety_epoch,
+                duplicate_escalation=None,
+                r8_freshness_verified=False,
+                r9_policy_verified=self._r9_policy_status.get(key, False),
+                reentry_gate=None,
+            )
+
+        self._r8_freshness_status[key] = True
+        self._reconciliation_stages[key] = ReconciliationStage.R3_SAFE_REENTRY
+        can_enter = self.can_reenter_g0(key, stage=ReconciliationStage.R3_SAFE_REENTRY)
+        return ReconciliationMetadata(
+            handle_state=current_handle,
+            reconciliation_stage=ReconciliationStage.R3_SAFE_REENTRY,
+            canonical_path=CANONICAL_RECONCILIATION_PATH,
+            substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+            formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+            policy_epoch=eff_policy_epoch,
+            safety_plane_epoch=eff_safety_epoch,
+            duplicate_escalation=None,
+            r8_freshness_verified=True,
+            r9_policy_verified=self._r9_policy_status.get(key, False),
+            reentry_gate="G0" if can_enter else None,
+        )
 
     def verify_r9_gov1_policy(
         self,
@@ -992,7 +1103,80 @@ class EpisodicMemoryAdapter:
         safety_plane_epoch: int | None = None,
     ) -> ReconciliationMetadata:
         """Executa o estágio `R9_POLICY_VALIDATION` (`GOV1 -> R9`: `invalid -> L5 + V1`, `valid -> R3`)."""
-        raise NotImplementedError("R9_POLICY_VALIDATION será implementado no commit de lógica")
+        key = _normalize_hex32(receipt_hash)
+        eff_policy_epoch = self.policy_epoch if policy_epoch is None else int(policy_epoch)
+        eff_safety_epoch = (
+            self.safety_plane_epoch if safety_plane_epoch is None else int(safety_plane_epoch)
+        )
+        current_handle = self._handle_states.get(key, HandleState.IN_FLIGHT)
+        failure_reasons: list[str] = []
+
+        if bundle is None:
+            failure_reasons.append("GOV1_BUNDLE_MISSING")
+        else:
+            if not isinstance(bundle.bundle_id, str) or not bundle.bundle_id.strip():
+                failure_reasons.append("GOV1_BUNDLE_ID_MISSING")
+            if bundle.issuer != "GOV1":
+                failure_reasons.append("GOV1_ISSUER_INVALID")
+            if not bundle.signature_valid or not _is_non_zero_hex(bundle.signature_hex):
+                failure_reasons.append("GOV1_SIGNATURE_INVALID")
+            if not _is_non_zero_hex(bundle.bundle_sha256, exact_len=64):
+                failure_reasons.append("GOV1_BUNDLE_DIGEST_INVALID")
+            if (
+                isinstance(bundle.policy_epoch, bool)
+                or int(bundle.policy_epoch) != eff_policy_epoch
+            ):
+                failure_reasons.append("GOV1_POLICY_EPOCH_MISMATCH")
+            if bundle.safety_plane_epoch is not None and (
+                isinstance(bundle.safety_plane_epoch, bool)
+                or int(bundle.safety_plane_epoch) != eff_safety_epoch
+            ):
+                failure_reasons.append("GOV1_SAFETY_PLANE_EPOCH_MISMATCH")
+
+        if failure_reasons:
+            self._r9_policy_status[key] = False
+            self._reconciliation_stages[key] = ReconciliationStage.R9_POLICY_VALIDATION
+            ev = _build_tripwire_event(
+                tripwire_id="TW5",
+                severity="severe",
+                reason="FAIL_CLOSED:R9_POLICY_VALIDATION:" + "+".join(failure_reasons),
+                receipt_hash=key,
+                policy_epoch=eff_policy_epoch,
+                safety_plane_epoch=eff_safety_epoch,
+                prev_event_hash=self._v1_chain_head(),
+                mandate_source="GOV1",
+            )
+            self._record_tripwires_to_v1((ev,))
+            return ReconciliationMetadata(
+                handle_state=current_handle,
+                reconciliation_stage=ReconciliationStage.R9_POLICY_VALIDATION,
+                canonical_path=CANONICAL_RECONCILIATION_PATH,
+                substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+                formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+                policy_epoch=eff_policy_epoch,
+                safety_plane_epoch=eff_safety_epoch,
+                duplicate_escalation=None,
+                r8_freshness_verified=self._r8_freshness_status.get(key, False),
+                r9_policy_verified=False,
+                reentry_gate=None,
+            )
+
+        self._r9_policy_status[key] = True
+        self._reconciliation_stages[key] = ReconciliationStage.R3_SAFE_REENTRY
+        can_enter = self.can_reenter_g0(key, stage=ReconciliationStage.R3_SAFE_REENTRY)
+        return ReconciliationMetadata(
+            handle_state=current_handle,
+            reconciliation_stage=ReconciliationStage.R3_SAFE_REENTRY,
+            canonical_path=CANONICAL_RECONCILIATION_PATH,
+            substrate_attestation=SUBSTRATE_ATTESTATION_CONTRACT,
+            formal_anchor=FORMAL_VERIFICATION_ANCHOR,
+            policy_epoch=eff_policy_epoch,
+            safety_plane_epoch=eff_safety_epoch,
+            duplicate_escalation=None,
+            r8_freshness_verified=self._r8_freshness_status.get(key, False),
+            r9_policy_verified=True,
+            reentry_gate="G0" if can_enter else None,
+        )
 
     def can_reenter_g0(
         self,
@@ -1001,7 +1185,20 @@ class EpisodicMemoryAdapter:
         stage: ReconciliationStage | None = None,
     ) -> bool:
         """Gate explícito de re-entrada `R3/R4 -> G0` em modo fail-closed."""
-        raise NotImplementedError("Gate R3/R4 -> G0 será implementado no commit de lógica")
+        key = _normalize_hex32(receipt_hash)
+        if self.containment_level == "L5":
+            return False
+        eff_stage = stage if stage is not None else self._reconciliation_stages.get(key)
+        if eff_stage not in (
+            ReconciliationStage.R3_SAFE_REENTRY,
+            ReconciliationStage.R4_GOV2_RECOVERY,
+        ):
+            return False
+        if not self._r8_freshness_status.get(key, False):
+            return False
+        if not self._r9_policy_status.get(key, False):
+            return False
+        return True
 
     def _rpc_call(self, method: str, params: list[Any]) -> Any:
         if self._transport is not None:
