@@ -151,6 +151,87 @@ class TestHandoffHttpClient(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_submit_worker_execution_record_rejects_unsafe_egress_urls(self) -> None:
+        record = _sample_record()
+        unsafe_urls = (
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://example.com",
+            "https://user:secret@example.com",
+        )
+        for bad_url in unsafe_urls:
+            with self.subTest(url=bad_url):
+                with self.assertRaisesRegex(
+                    arkhe_chain_handoff.HandoffSubmissionError,
+                    "FAIL_CLOSED",
+                ):
+                    arkhe_chain_handoff.submit_worker_execution_record(record, bad_url)
+
+    def test_submit_worker_execution_record_blocks_redirects_and_oversized_responses(self) -> None:
+        from arkhe_runtime.http_egress import DEFAULT_MAX_RESPONSE_BYTES
+
+        redirect_hits: list[str] = []
+
+        class EgressTrapHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                del format, args
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/redirect/v1/cognition/handoff":
+                    self.send_response(302)
+                    self.send_header(
+                        "Location",
+                        f"http://127.0.0.1:{self.server.server_port}/should-not-follow",  # type: ignore[attr-defined]
+                    )
+                    self.end_headers()
+                    return
+                if self.path == "/should-not-follow":
+                    redirect_hits.append(self.path)
+                    body = b'{"status":"admitted"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/oversized/v1/cognition/handoff":
+                    body = b'{"pad":"' + (b"x" * (DEFAULT_MAX_RESPONSE_BYTES + 64)) + b'"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = HTTPServer(("127.0.0.1", 0), EgressTrapHandler)
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://{host}:{port}"
+        try:
+            record = _sample_record()
+            with self.assertRaisesRegex(
+                arkhe_chain_handoff.HandoffSubmissionError,
+                "302",
+            ):
+                arkhe_chain_handoff.submit_worker_execution_record(record, f"{base}/redirect")
+            self.assertEqual(redirect_hits, [])
+
+            with self.assertRaisesRegex(
+                arkhe_chain_handoff.HandoffSubmissionError,
+                "limite máximo",
+            ):
+                arkhe_chain_handoff.submit_worker_execution_record(record, f"{base}/oversized")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
