@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 const NEXT_APPS = [
   {
@@ -112,10 +114,29 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
     );
   }
 
+  assert.equal(
+    config?.ci?.collect?.startServerCommand,
+    undefined,
+    '.lighthouserc.json não deve depender de startServerCommand único para múltiplos alvos; a orquestração hermética deve ficar em scripts/run_lhci.mjs',
+  );
+
   const pkgPath = path.join(ROOT_DIR, 'package.json');
   assert.ok(existsSync(pkgPath), 'package.json ausente na raiz');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
   const scripts = pkg?.scripts ?? {};
+  const devDeps = pkg?.devDependencies ?? {};
+
+  const lhciVersion = devDeps['@lhci/cli'];
+  assert.equal(
+    typeof lhciVersion,
+    'string',
+    'package.json deve declarar @lhci/cli em devDependencies',
+  );
+  assert.match(
+    lhciVersion,
+    EXACT_SEMVER_RE,
+    `package.json devDependencies["@lhci/cli"] deve estar pinado em versão exata (atual: ${lhciVersion})`,
+  );
 
   assert.equal(
     scripts['test:seo'],
@@ -130,8 +151,46 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   );
   assert.match(
     scripts['check:lhci'],
+    /scripts\/run_lhci\.mjs/,
+    'package.json scripts["check:lhci"] deve invocar runner hermético scripts/run_lhci.mjs',
+  );
+  assert.match(
+    scripts['check:lhci'],
     /\.lighthouserc\.json/,
     'package.json scripts["check:lhci"] deve referenciar .lighthouserc.json',
+  );
+
+  const runnerPath = path.join(ROOT_DIR, 'scripts', 'run_lhci.mjs');
+  assert.ok(existsSync(runnerPath), 'scripts/run_lhci.mjs ausente');
+
+  const listTargets = spawnSync(process.execPath, [runnerPath, '--list-targets'], {
+    cwd: ROOT_DIR,
+    encoding: 'utf8',
+  });
+  assert.equal(
+    listTargets.status,
+    0,
+    `scripts/run_lhci.mjs --list-targets falhou: ${listTargets.stderr || listTargets.stdout}`,
+  );
+  const declaredTargets = listTargets.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const name of ['site', 'arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech', 'melodic-lab']) {
+    assert.ok(
+      declaredTargets.includes(name),
+      `scripts/run_lhci.mjs deve suportar --target=${name} (alvos retornados: ${declaredTargets.join(', ')})`,
+    );
+  }
+
+  const invalidTarget = spawnSync(process.execPath, [runnerPath, '--target=alvo-inexistente'], {
+    cwd: ROOT_DIR,
+    encoding: 'utf8',
+  });
+  assert.notEqual(
+    invalidTarget.status,
+    0,
+    'scripts/run_lhci.mjs deve falhar fechado quando --target é desconhecido',
   );
 
   const makefilePath = path.join(ROOT_DIR, 'Makefile');
@@ -171,6 +230,35 @@ test('site/ declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Card
     assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'site/dist/index.html');
     assert.ok(existsSync(path.join(siteDir, 'dist', 'robots.txt')), 'site/dist/robots.txt ausente');
     assert.ok(existsSync(path.join(siteDir, 'dist', 'sitemap.xml')), 'site/dist/sitemap.xml ausente');
+  }
+});
+
+test('apps/melodic-lab declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
+  const melodicDir = path.join(ROOT_DIR, 'apps', 'melodic-lab');
+  const robotsPath = path.join(melodicDir, 'public', 'robots.txt');
+  const sitemapPath = path.join(melodicDir, 'public', 'sitemap.xml');
+  const indexPath = path.join(melodicDir, 'src', 'index.html');
+
+  assert.ok(existsSync(robotsPath), 'apps/melodic-lab/public/robots.txt ausente');
+  assert.ok(existsSync(sitemapPath), 'apps/melodic-lab/public/sitemap.xml ausente');
+
+  const robots = readFileSync(robotsPath, 'utf8');
+  assert.match(robots, /User-agent:/i, 'apps/melodic-lab/public/robots.txt deve declarar User-agent');
+  assert.match(robots, /^\s*Sitemap:\s*https?:\/\/\S+/im, 'apps/melodic-lab/public/robots.txt deve declarar Sitemap');
+
+  const sitemap = readFileSync(sitemapPath, 'utf8');
+  assert.match(sitemap, /<urlset\b/i, 'apps/melodic-lab/public/sitemap.xml deve declarar <urlset>');
+  assert.match(sitemap, /<loc>https?:\/\/[^<]+<\/loc>/i, 'apps/melodic-lab/public/sitemap.xml deve declarar <loc>');
+
+  const indexHtml = readFileSync(indexPath, 'utf8');
+  assertHtmlSeoTags(indexHtml, 'apps/melodic-lab/src/index.html');
+
+  const distBrowserDir = path.join(melodicDir, 'dist', 'app', 'browser');
+  const distIndexPath = path.join(distBrowserDir, 'index.html');
+  if (existsSync(distIndexPath)) {
+    assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'apps/melodic-lab/dist/app/browser/index.html');
+    assert.ok(existsSync(path.join(distBrowserDir, 'robots.txt')), 'apps/melodic-lab/dist/app/browser/robots.txt ausente');
+    assert.ok(existsSync(path.join(distBrowserDir, 'sitemap.xml')), 'apps/melodic-lab/dist/app/browser/sitemap.xml ausente');
   }
 });
 
