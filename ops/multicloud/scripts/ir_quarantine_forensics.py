@@ -44,6 +44,24 @@ SHA256SUMS_FILENAME = "SHA256SUMS.json"
 AUDIT_ANCHOR_FS_H5_V1 = "FS -> H5 + V1"
 INDICATOR_REMOVAL_ALERTNAME = "ArkheSocIndicatorRemovalDetected"
 INDICATOR_REMOVAL_CATEGORY = "defense_evasion"
+MANDATORY_L5_ALERTNAMES: frozenset[str] = frozenset(
+    {
+        "ArkheSocIndicatorRemovalDetected",
+        "ArkheSocAiEgressDlpExfiltrationDetected",
+        "ArkheSocL10QuarantineActive",
+    }
+)
+MANDATORY_L5_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "defense_evasion",
+        "ai-exfiltration",
+        "l10-quarantine",
+    }
+)
+L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
+L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
+V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
+V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 V1_H5_INTEGRITY_TARGETS: tuple[str, ...] = ("V1", "H5")
 V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
     "required",
@@ -442,6 +460,16 @@ def _verify_v1_h5_integrity_check(
                 ),
             )
         )
+
+
+def _requires_l5_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
+    """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
+    if not isinstance(alert_meta, dict):
+        return False
+    return (
+        alert_meta.get("category") in MANDATORY_L5_CATEGORIES
+        or alert_meta.get("alertname") in MANDATORY_L5_ALERTNAMES
+    )
 
 
 def _is_indicator_removal_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
@@ -1300,6 +1328,14 @@ def _execute_kubernetes_containment(
                 f"Falha ao executar ação de contenção via kubectl ({' '.join(cmd)}): "
                 f"{res.stderr.strip()}"
             )
+
+
+def _requires_l5_containment(alert: AlertContext) -> bool:
+    """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
+    return (
+        alert.category in MANDATORY_L5_CATEGORIES
+        or alert.alertname in MANDATORY_L5_ALERTNAMES
+    )
 
 
 def _is_indicator_removal_incident(alert: AlertContext) -> bool:
