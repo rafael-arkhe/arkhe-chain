@@ -60,7 +60,7 @@ pub const MIN_BASELINE_SEEDS: usize = 20;
 use arkhe_metacognition::{
     AttentionProcessObservation, AttentionSchemaSelfModel, BroadcastEvent,
     BroadcastToMetacognition, CompetingSignal, ControlTransition, FalsificationCriteria,
-    MetacognitiveGate, NoiseThresholdBaselineReport,
+    MetacognitiveGate, NoiseThresholdBaselineReport, TauEpistemicStatus,
 };
 
 #[cfg(feature = "cognition-full")]
@@ -2035,7 +2035,14 @@ impl AcalMonitorService {
             acal.validate_structure()?;
         }
 
-        let (acal_report, monitoring, step_index, metric_snapshot) = {
+        let (
+            acal_report,
+            mut monitoring,
+            step_index,
+            mut metric_snapshot,
+            ood_distance,
+            ood_threshold,
+        ) = {
             let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             let acal_report = match proposal.acal_telemetry.as_ref() {
                 Some(acal) => {
@@ -2066,11 +2073,16 @@ impl AcalMonitorService {
             guard.previous_focus = Some(next_focus);
             guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
             guard.last_derived_noise_level = Some(monitoring.derived_noise_level);
-            guard.last_tau_label = Some(monitoring.tau_label.clone());
+            let already_in_hold_ood = guard
+                .regime_shift
+                .as_ref()
+                .is_some_and(|shift| shift.state == RegimeShiftState::HoldOod);
+            if !already_in_hold_ood {
+                guard.last_tau_label = Some(monitoring.tau_label.clone());
+            }
             if let Some(ref report) = acal_report {
                 guard.last_report = Some(report.clone());
             }
-            self.publish_snapshot(&guard);
 
             let ast = guard.gate.attention_schema_status();
             let gwt = guard.gate.attended_status();
@@ -2088,6 +2100,9 @@ impl AcalMonitorService {
             let metacognitive_noise = acal_report
                 .as_ref()
                 .map_or(monitoring.derived_noise_level, |r| r.effective_noise);
+            let ood_distance =
+                compute_proposal_ood_distance(proposal, calibration_error, metacognitive_noise);
+            let ood_threshold = guard.ood_threshold;
             let tau_label = acal_report
                 .as_ref()
                 .map_or(monitoring.tau_label.as_str(), |r| r.tau_status.as_str());
@@ -2100,8 +2115,22 @@ impl AcalMonitorService {
                 metacognition_active: gwt.metacognition_active,
                 tau_status: Some(AcalTauDecisionStatus::from_label(tau_label)),
             };
-            (acal_report, monitoring, next_step_index, metric_snapshot)
+            (
+                acal_report,
+                monitoring,
+                next_step_index,
+                metric_snapshot,
+                ood_distance,
+                ood_threshold,
+            )
         };
+
+        let regime_shift = self.evaluate_ood_regime(ood_distance, ood_threshold);
+        if regime_shift.state == RegimeShiftState::HoldOod {
+            monitoring.tau_status = TauEpistemicStatus::Hold;
+            monitoring.tau_label = "HOLD".to_string();
+            metric_snapshot.tau_status = Some(AcalTauDecisionStatus::Hold);
+        }
 
         self.emit_evaluation_telemetry(step_index, &metric_snapshot, acal_report.is_some());
         Ok((acal_report, monitoring))
@@ -2115,19 +2144,34 @@ impl AcalMonitorService {
         proposal: &CognitiveProposal,
     ) -> Result<Option<AcalBridgeIngestReport>, AcalSchemaError> {
         if let Some(acal) = proposal.acal_telemetry.as_ref() {
-            return self.ingest_acal_telemetry(acal).map(Some);
+            let report = self.ingest_acal_telemetry(acal)?;
+            let calibration_error = f64::from(
+                report
+                    .actual_focus_share_bps
+                    .abs_diff(report.reported_focus_share_bps),
+            ) / 10_000.0;
+            let ood_distance =
+                compute_proposal_ood_distance(proposal, calibration_error, report.effective_noise);
+            let ood_threshold = self
+                .state
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .ood_threshold;
+            let _ = self.evaluate_ood_regime(ood_distance, ood_threshold);
+            return Ok(Some(report));
         }
-        let (step_index, metric_snapshot) = {
+        let (step_index, mut metric_snapshot, ood_distance, ood_threshold) = {
             let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             guard.step_index = guard.step_index.saturating_add(1);
             guard.previous_focus = Some(Digest32(proposal.proposal_digest.0));
             guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
-            self.publish_snapshot(&guard);
             let calibration_error = if proposal.prediction_error.is_finite() {
                 proposal.prediction_error.clamp(0.0, 1.0)
             } else {
                 1.0
             };
+            let ood_distance = compute_proposal_ood_distance(proposal, calibration_error, 0.0);
+            let ood_threshold = guard.ood_threshold;
             let metric_snapshot = AcalMetricSnapshot {
                 calibration_error,
                 metacognitive_noise: 0.0,
@@ -2137,8 +2181,17 @@ impl AcalMonitorService {
                 metacognition_active: guard.metacognition_active,
                 tau_status: Some(AcalTauDecisionStatus::Hipotese),
             };
-            (guard.step_index, metric_snapshot)
+            (
+                guard.step_index,
+                metric_snapshot,
+                ood_distance,
+                ood_threshold,
+            )
         };
+        let regime_shift = self.evaluate_ood_regime(ood_distance, ood_threshold);
+        if regime_shift.state == RegimeShiftState::HoldOod {
+            metric_snapshot.tau_status = Some(AcalTauDecisionStatus::Hold);
+        }
         self.emit_evaluation_telemetry(step_index, &metric_snapshot, false);
         Ok(None)
     }
