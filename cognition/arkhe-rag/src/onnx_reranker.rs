@@ -161,7 +161,7 @@ impl OnnxCrossEncoderReranker {
 }
 
 fn score_pairs_with_session(
-    session: &Arc<Mutex<Session>>,
+    session: &Mutex<Session>,
     input_mode: &OnnxInputMode,
     max_seq_len: usize,
     query: &str,

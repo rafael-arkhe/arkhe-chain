@@ -2,11 +2,11 @@
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Comprimento padrão máximo de sequência para modelos cross-encoder.
@@ -1035,6 +1035,35 @@ pub trait CrossEncoderTransport: Send + Sync {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String>;
 }
 
+/// Pool limitado de conexões TCP HTTP/1.1 keep-alive reutilizáveis para [`CrossEncoderHttpReranker`].
+struct KeepAliveHttpPool {
+    idle: Mutex<Vec<TcpStream>>,
+    max_idle: usize,
+}
+
+impl KeepAliveHttpPool {
+    const DEFAULT_MAX_IDLE: usize = 8;
+
+    fn new(max_idle: usize) -> Self {
+        Self {
+            idle: Mutex::new(Vec::new()),
+            max_idle: max_idle.max(1),
+        }
+    }
+
+    fn take(&self) -> Option<TcpStream> {
+        self.idle.lock().ok()?.pop()
+    }
+
+    fn put(&self, stream: TcpStream) {
+        if let Ok(mut guard) = self.idle.lock() {
+            if guard.len() < self.max_idle {
+                guard.push(stream);
+            }
+        }
+    }
+}
+
 /// Reranker HTTP opcional para serviços cross-encoder.
 ///
 /// Por padrão opera em modo **fail-closed** (`fallback: None`): qualquer erro de rede,
@@ -1048,6 +1077,7 @@ pub struct CrossEncoderHttpReranker {
     bearer_token: Option<String>,
     transport: Option<Arc<dyn CrossEncoderTransport>>,
     fallback: Option<Arc<dyn Reranker>>,
+    pool: Arc<KeepAliveHttpPool>,
 }
 
 impl CrossEncoderHttpReranker {
@@ -1067,6 +1097,7 @@ impl CrossEncoderHttpReranker {
             bearer_token: None,
             transport: None,
             fallback: None,
+            pool: Arc::new(KeepAliveHttpPool::new(KeepAliveHttpPool::DEFAULT_MAX_IDLE)),
         })
     }
 
@@ -1096,82 +1127,13 @@ impl CrossEncoderHttpReranker {
         &self,
         request: &CrossEncoderRequest,
     ) -> Result<CrossEncoderResponse, String> {
-        let Some(rest) = self.endpoint.strip_prefix("http://") else {
-            return Err(
-                "endpoint https:// exige transporte TLS explícito via with_transport".into(),
-            );
-        };
-        let (host_port, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        };
-        if host_port.is_empty() {
-            return Err("host ausente no endpoint do CrossEncoderHttpReranker".into());
-        }
-        let addr_str = if host_port.contains(':') {
-            host_port.to_string()
-        } else {
-            format!("{host_port}:80")
-        };
-        let addr = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("falha ao resolver endpoint cross-encoder: {e}"))?
-            .next()
-            .ok_or_else(|| "nenhum endereço resolvido para endpoint cross-encoder".to_string())?;
-
-        let body = serde_json::to_vec(request)
-            .map_err(|e| format!("falha ao serializar requisição cross-encoder: {e}"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
-            .map_err(|e| format!("falha ao conectar ao cross-encoder: {e}"))?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|e| format!("falha ao configurar read timeout: {e}"))?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(|e| format!("falha ao configurar write timeout: {e}"))?;
-
-        let mut req_head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            body.len()
-        );
-        if let Some(token) = &self.bearer_token {
-            req_head.push_str(&format!("Authorization: Bearer {token}\r\n"));
-        }
-        req_head.push_str("\r\n");
-
-        stream
-            .write_all(req_head.as_bytes())
-            .and_then(|()| stream.write_all(&body))
-            .map_err(|e| format!("falha ao enviar requisição cross-encoder: {e}"))?;
-
-        const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-        let mut raw = Vec::new();
-        stream
-            .take((MAX_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("falha ao ler resposta cross-encoder: {e}"))?;
-        if raw.len() > MAX_RESPONSE_BYTES {
-            return Err("resposta cross-encoder excedeu limite de 2 MiB".into());
-        }
-
-        let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err("resposta HTTP inválida do cross-encoder".into());
-        };
-        let header_str = std::str::from_utf8(&raw[..sep])
-            .map_err(|_| "cabeçalho HTTP não UTF-8 do cross-encoder".to_string())?;
-        let status_code = header_str
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| "status HTTP inválido do cross-encoder".to_string())?;
-        if !(200..300).contains(&status_code) {
-            return Err(format!("cross-encoder retornou HTTP {status_code}"));
-        }
-
-        let response_body = &raw[sep + 4..];
-        serde_json::from_slice(response_body)
-            .map_err(|e| format!("JSON inválido retornado pelo cross-encoder: {e}"))
+        post_http_json_with_pool(
+            &self.endpoint,
+            self.timeout,
+            self.bearer_token.as_deref(),
+            &self.pool,
+            request,
+        )
     }
 
     fn call_and_apply(
@@ -1180,65 +1142,425 @@ impl CrossEncoderHttpReranker {
         hits: &[Hit],
         index: &Bm25Index,
     ) -> Result<Vec<Hit>, String> {
-        let mut documents = Vec::with_capacity(hits.len());
-        let mut rrf_by_id = BTreeMap::<&str, f64>::new();
-        for hit in hits {
-            let doc = index
-                .document(&hit.id)
-                .ok_or("reranker received unknown document")?;
-            documents.push(CrossEncoderDocument {
-                id: doc.id.clone(),
-                text: doc.text.clone(),
-            });
-            rrf_by_id.insert(hit.id.as_str(), hit.score);
-        }
-
-        let req = CrossEncoderRequest {
-            query: query.to_string(),
-            documents,
-        };
+        let (req, rrf_by_id) = prepare_cross_encoder_request(query, hits, index)?;
         let resp = match &self.transport {
             Some(transport) => transport.score(&req)?,
             None => self.post_http_json(&req)?,
         };
-
-        let mut scores_by_id = BTreeMap::<String, f64>::new();
-        for entry in resp.results {
-            if !entry.score.is_finite() {
-                return Err("cross-encoder retornou pontuação não finita".into());
-            }
-            if !rrf_by_id.contains_key(entry.id.as_str()) {
-                return Err("cross-encoder retornou documento fora dos candidatos".into());
-            }
-            if scores_by_id.insert(entry.id, entry.score).is_some() {
-                return Err("cross-encoder retornou ID duplicado".into());
-            }
-        }
-        if scores_by_id.len() != rrf_by_id.len() {
-            return Err("cross-encoder omitiu candidatos da resposta".into());
-        }
-
-        let mut ranked: Vec<(Hit, f64)> = hits
-            .iter()
-            .map(|hit| {
-                let score = scores_by_id[&hit.id];
-                (
-                    Hit {
-                        id: hit.id.clone(),
-                        score,
-                    },
-                    hit.score,
-                )
-            })
-            .collect();
-        ranked.sort_by(|(a, a_rrf), (b, b_rrf)| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b_rrf.total_cmp(a_rrf))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(ranked.into_iter().map(|(hit, _)| hit).collect())
+        apply_cross_encoder_response(hits, &rrf_by_id, resp)
     }
+}
+
+enum HttpExchangeError {
+    StaleConnection(String),
+    Fatal(String),
+}
+
+impl HttpExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::StaleConnection(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+fn is_stale_io_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+fn parse_http_endpoint(endpoint: &str) -> Result<(&str, &str), String> {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return Err("endpoint https:// exige transporte TLS explícito via with_transport".into());
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host_port.is_empty() {
+        return Err("host ausente no endpoint do CrossEncoderHttpReranker".into());
+    }
+    Ok((host_port, path))
+}
+
+fn open_http_stream(host_port: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let addr_str = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("falha ao resolver endpoint cross-encoder: {e}"))?
+        .next()
+        .ok_or_else(|| "nenhum endereço resolvido para endpoint cross-encoder".to_string())?;
+
+    let stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("falha ao conectar ao cross-encoder: {e}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("falha ao configurar read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("falha ao configurar write timeout: {e}"))?;
+    Ok(stream)
+}
+
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpExchangeError> {
+    let mut body = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| HttpExchangeError::Fatal(format!("falha ao ler chunk HTTP: {e}")))?;
+        if n == 0 {
+            return Err(HttpExchangeError::Fatal(
+                "resposta chunked truncada do cross-encoder".into(),
+            ));
+        }
+        let line_str = std::str::from_utf8(&line)
+            .map_err(|_| HttpExchangeError::Fatal("tamanho de chunk não UTF-8".into()))?
+            .trim();
+        let hex_len = line_str.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_len, 16)
+            .map_err(|_| HttpExchangeError::Fatal("tamanho de chunk HTTP inválido".into()))?;
+        if chunk_len == 0 {
+            // Consome eventuais trailers até a linha em branco final.
+            loop {
+                line.clear();
+                let t = reader.read_until(b'\n', &mut line).map_err(|e| {
+                    HttpExchangeError::Fatal(format!("falha ao ler trailer HTTP: {e}"))
+                })?;
+                if t == 0 || line == b"\r\n" || line == b"\n" {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+        if body.len().saturating_add(chunk_len) > max_bytes {
+            return Err(HttpExchangeError::Fatal(
+                "resposta cross-encoder excedeu limite de 2 MiB".into(),
+            ));
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        reader.read_exact(&mut body[start..]).map_err(|e| {
+            HttpExchangeError::Fatal(format!("falha ao ler corpo chunked cross-encoder: {e}"))
+        })?;
+        // Consome CRLF delimitador do chunk.
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|e| {
+            HttpExchangeError::Fatal(format!("delimitador de chunk HTTP inválido: {e}"))
+        })?;
+        if crlf != *b"\r\n" {
+            return Err(HttpExchangeError::Fatal(
+                "delimitador de chunk HTTP inválido".into(),
+            ));
+        }
+    }
+}
+
+fn exchange_http_json(
+    stream: &mut TcpStream,
+    req_head: &[u8],
+    req_body: &[u8],
+    reused: bool,
+) -> Result<(u16, Vec<u8>, bool), HttpExchangeError> {
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+    if let Err(err) = stream
+        .write_all(req_head)
+        .and_then(|()| stream.write_all(req_body))
+    {
+        let msg = format!("falha ao enviar requisição cross-encoder: {err}");
+        return Err(if reused && is_stale_io_kind(err.kind()) {
+            HttpExchangeError::StaleConnection(msg)
+        } else {
+            HttpExchangeError::Fatal(msg)
+        });
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = Vec::new();
+    match reader.read_until(b'\n', &mut status_line) {
+        Ok(0) => {
+            let msg = "resposta HTTP vazia do cross-encoder".to_string();
+            return Err(if reused {
+                HttpExchangeError::StaleConnection(msg)
+            } else {
+                HttpExchangeError::Fatal(msg)
+            });
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let msg = format!("falha ao ler status HTTP do cross-encoder: {err}");
+            return Err(if reused && is_stale_io_kind(err.kind()) {
+                HttpExchangeError::StaleConnection(msg)
+            } else {
+                HttpExchangeError::Fatal(msg)
+            });
+        }
+    }
+
+    let mut header_bytes = status_line.len();
+    let status_str = std::str::from_utf8(&status_line).map_err(|_| {
+        HttpExchangeError::Fatal("cabeçalho HTTP não UTF-8 do cross-encoder".into())
+    })?;
+    let mut status_parts = status_str.split_whitespace();
+    let http_version = status_parts
+        .next()
+        .ok_or_else(|| HttpExchangeError::Fatal("status HTTP inválido do cross-encoder".into()))?;
+    let is_http_1_0 = http_version.eq_ignore_ascii_case("HTTP/1.0");
+    let status_code = status_parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| HttpExchangeError::Fatal("status HTTP inválido do cross-encoder".into()))?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut server_close = false;
+    let mut server_keep_alive = false;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).map_err(|e| {
+            HttpExchangeError::Fatal(format!(
+                "falha ao ler cabeçalhos HTTP do cross-encoder: {e}"
+            ))
+        })?;
+        if n == 0 {
+            return Err(HttpExchangeError::Fatal(
+                "resposta HTTP inválida do cross-encoder".into(),
+            ));
+        }
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(HttpExchangeError::Fatal(
+                "cabeçalho HTTP do cross-encoder excedeu limite de 64 KiB".into(),
+            ));
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        let header_line = std::str::from_utf8(&line).map_err(|_| {
+            HttpExchangeError::Fatal("cabeçalho HTTP não UTF-8 do cross-encoder".into())
+        })?;
+        if let Some((name, value)) = header_line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    HttpExchangeError::Fatal("Content-Length inválido do cross-encoder".into())
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(HttpExchangeError::Fatal(
+                            "Content-Length conflitante do cross-encoder".into(),
+                        ));
+                    }
+                }
+                content_length = Some(parsed);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if value
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            } else if name.eq_ignore_ascii_case("connection") {
+                for tok in value.split(',') {
+                    let tok = tok.trim();
+                    if tok.eq_ignore_ascii_case("close") {
+                        server_close = true;
+                    } else if tok.eq_ignore_ascii_case("keep-alive") {
+                        server_keep_alive = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut keep_alive = if is_http_1_0 {
+        server_keep_alive && !server_close
+    } else {
+        !server_close
+    };
+
+    let body = if is_chunked {
+        read_chunked_body(&mut reader, MAX_RESPONSE_BYTES)?
+    } else if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BYTES {
+            return Err(HttpExchangeError::Fatal(
+                "resposta cross-encoder excedeu limite de 2 MiB".into(),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).map_err(|e| {
+            HttpExchangeError::Fatal(format!("falha ao ler resposta cross-encoder: {e}"))
+        })?;
+        buf
+    } else {
+        keep_alive = false;
+        let mut buf = Vec::new();
+        (&mut reader)
+            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                HttpExchangeError::Fatal(format!("falha ao ler resposta cross-encoder: {e}"))
+            })?;
+        if buf.len() > MAX_RESPONSE_BYTES {
+            return Err(HttpExchangeError::Fatal(
+                "resposta cross-encoder excedeu limite de 2 MiB".into(),
+            ));
+        }
+        buf
+    };
+
+    if !reader.buffer().is_empty() {
+        keep_alive = false;
+    }
+
+    Ok((status_code, body, keep_alive))
+}
+
+fn post_http_json_with_pool(
+    endpoint: &str,
+    timeout: Duration,
+    bearer_token: Option<&str>,
+    pool: &KeepAliveHttpPool,
+    request: &CrossEncoderRequest,
+) -> Result<CrossEncoderResponse, String> {
+    let (host_port, path) = parse_http_endpoint(endpoint)?;
+    let body = serde_json::to_vec(request)
+        .map_err(|e| format!("falha ao serializar requisição cross-encoder: {e}"))?;
+
+    let mut req_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+        body.len()
+    );
+    if let Some(token) = bearer_token {
+        req_head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    req_head.push_str("\r\n");
+
+    let (status_code, response_body) = if let Some(mut pooled_stream) = pool.take() {
+        match exchange_http_json(&mut pooled_stream, req_head.as_bytes(), &body, true) {
+            Ok((status, resp_body, keep_alive)) => {
+                if keep_alive && (200..300).contains(&status) {
+                    pool.put(pooled_stream);
+                }
+                (status, resp_body)
+            }
+            Err(HttpExchangeError::StaleConnection(_)) => {
+                drop(pooled_stream);
+                let mut fresh_stream = open_http_stream(host_port, timeout)?;
+                let (status, resp_body, keep_alive) =
+                    exchange_http_json(&mut fresh_stream, req_head.as_bytes(), &body, false)
+                        .map_err(HttpExchangeError::into_message)?;
+                if keep_alive && (200..300).contains(&status) {
+                    pool.put(fresh_stream);
+                }
+                (status, resp_body)
+            }
+            Err(HttpExchangeError::Fatal(msg)) => return Err(msg),
+        }
+    } else {
+        let mut fresh_stream = open_http_stream(host_port, timeout)?;
+        let (status, resp_body, keep_alive) =
+            exchange_http_json(&mut fresh_stream, req_head.as_bytes(), &body, false)
+                .map_err(HttpExchangeError::into_message)?;
+        if keep_alive && (200..300).contains(&status) {
+            pool.put(fresh_stream);
+        }
+        (status, resp_body)
+    };
+
+    if !(200..300).contains(&status_code) {
+        return Err(format!("cross-encoder retornou HTTP {status_code}"));
+    }
+
+    serde_json::from_slice(&response_body)
+        .map_err(|e| format!("JSON inválido retornado pelo cross-encoder: {e}"))
+}
+
+fn prepare_cross_encoder_request(
+    query: &str,
+    hits: &[Hit],
+    index: &Bm25Index,
+) -> Result<(CrossEncoderRequest, BTreeMap<String, f64>), String> {
+    let mut documents = Vec::with_capacity(hits.len());
+    let mut rrf_by_id = BTreeMap::<String, f64>::new();
+    for hit in hits {
+        let doc = index
+            .document(&hit.id)
+            .ok_or("reranker received unknown document")?;
+        documents.push(CrossEncoderDocument {
+            id: doc.id.clone(),
+            text: doc.text.clone(),
+        });
+        rrf_by_id.insert(hit.id.clone(), hit.score);
+    }
+
+    Ok((
+        CrossEncoderRequest {
+            query: query.to_string(),
+            documents,
+        },
+        rrf_by_id,
+    ))
+}
+
+fn apply_cross_encoder_response(
+    hits: &[Hit],
+    rrf_by_id: &BTreeMap<String, f64>,
+    resp: CrossEncoderResponse,
+) -> Result<Vec<Hit>, String> {
+    let mut scores_by_id = BTreeMap::<String, f64>::new();
+    for entry in resp.results {
+        if !entry.score.is_finite() {
+            return Err("cross-encoder retornou pontuação não finita".into());
+        }
+        if !rrf_by_id.contains_key(entry.id.as_str()) {
+            return Err("cross-encoder retornou documento fora dos candidatos".into());
+        }
+        if scores_by_id.insert(entry.id, entry.score).is_some() {
+            return Err("cross-encoder retornou ID duplicado".into());
+        }
+    }
+    if scores_by_id.len() != rrf_by_id.len() {
+        return Err("cross-encoder omitiu candidatos da resposta".into());
+    }
+
+    let mut ranked: Vec<(Hit, f64)> = hits
+        .iter()
+        .map(|hit| {
+            let score = scores_by_id[&hit.id];
+            (
+                Hit {
+                    id: hit.id.clone(),
+                    score,
+                },
+                hit.score,
+            )
+        })
+        .collect();
+    ranked.sort_by(|(a, a_rrf), (b, b_rrf)| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b_rrf.total_cmp(a_rrf))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(ranked.into_iter().map(|(hit, _)| hit).collect())
 }
 
 impl Reranker for CrossEncoderHttpReranker {
@@ -1255,6 +1577,54 @@ impl Reranker for CrossEncoderHttpReranker {
             return Ok(Vec::new());
         }
         match self.call_and_apply(query, &hits, index) {
+            Ok(ranked) => Ok(ranked),
+            Err(err) => match &self.fallback {
+                Some(fallback) => fallback.rerank(query, hits, index),
+                None => Err(err),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AsyncReranker for CrossEncoderHttpReranker {
+    async fn rerank_async(
+        &self,
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String> {
+        for hit in &hits {
+            if !hit.score.is_finite() {
+                return Err("reranker received non-finite score".into());
+            }
+            if index.document(&hit.id).is_none() {
+                return Err("reranker received unknown document".into());
+            }
+        }
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (req, rrf_by_id) = prepare_cross_encoder_request(query, &hits, index)?;
+        let endpoint = self.endpoint.clone();
+        let timeout = self.timeout;
+        let bearer_token = self.bearer_token.clone();
+        let transport = self.transport.clone();
+        let pool = Arc::clone(&self.pool);
+
+        let result = tokio::task::spawn_blocking(move || match transport {
+            Some(transport) => transport.score(&req),
+            None => {
+                post_http_json_with_pool(&endpoint, timeout, bearer_token.as_deref(), &pool, &req)
+            }
+        })
+        .await
+        .map_err(|err| format!("falha ao executar cross-encoder HTTP em spawn_blocking: {err}"))
+        .and_then(|resp| resp)
+        .and_then(|resp| apply_cross_encoder_response(&hits, &rrf_by_id, resp));
+
+        match result {
             Ok(ranked) => Ok(ranked),
             Err(err) => match &self.fallback {
                 Some(fallback) => fallback.rerank(query, hits, index),

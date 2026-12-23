@@ -528,6 +528,348 @@ fn onnx_reranker_scores_query_document_pairs() {
 
 #[cfg(feature = "cross-encoder-onnx")]
 #[test]
+fn onnx_reranker_async_does_not_block_single_thread_tokio_runtime() {
+    use arkhe_rag::onnx_reranker::build_canonical_cross_encoder_reranker;
+    use arkhe_rag::retrieval::AsyncReranker;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let index = Arc::new(Bm25Index::new(corpus(), 1.2, 0.75).unwrap());
+    let reranker = Arc::new(build_canonical_cross_encoder_reranker().expect("reranker ONNX"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime tokio current_thread");
+
+    rt.block_on(async move {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                ticks_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let hits = vec![
+            Hit {
+                id: "logs".into(),
+                score: 0.02,
+            },
+            Hit {
+                id: "pay".into(),
+                score: 0.01,
+            },
+        ];
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let r = Arc::clone(&reranker);
+            let idx = Arc::clone(&index);
+            let h = hits.clone();
+            handles.push(tokio::spawn(async move {
+                r.rerank_async("pagamento aprovação", h, &idx).await
+            }));
+        }
+
+        for handle in handles {
+            let ranked = handle
+                .await
+                .expect("task rerank_async não deve entrar em pânico")
+                .expect("rerank_async ONNX deve suceder");
+            assert_eq!(ranked[0].id, "pay");
+            assert!(ranked[0].score > ranked[1].score);
+        }
+
+        ticker.await.expect("task de timer irmã deve concluir");
+        assert_eq!(ticks.load(Ordering::SeqCst), 5);
+    });
+}
+
+#[test]
+fn cross_encoder_http_reranker_reuses_keep_alive_connection_and_nonblocking_async() {
+    use arkhe_rag::retrieval::{
+        AsyncReranker, CrossEncoderHttpReranker, CrossEncoderResponse, CrossEncoderScoredDoc,
+    };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    let index = Bm25Index::new(corpus(), 1.2, 0.75).unwrap();
+    let hits = vec![
+        Hit {
+            id: "logs".into(),
+            score: 0.02,
+        },
+        Hit {
+            id: "pay".into(),
+            score: 0.01,
+        },
+    ];
+
+    // 1. Reutilização de conexão HTTP/1.1 keep-alive (accept() == 1 para 4 consultas sync + async).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        accept_count_srv.fetch_add(1, Ordering::SeqCst);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        let payload = serde_json::to_string(&CrossEncoderResponse {
+            results: vec![
+                CrossEncoderScoredDoc {
+                    id: "pay".into(),
+                    score: 0.91,
+                },
+                CrossEncoderScoredDoc {
+                    id: "logs".into(),
+                    score: 0.14,
+                },
+            ],
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            payload.len()
+        );
+
+        for _ in 0..4 {
+            let mut content_len = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "cliente fechou conexão keep-alive antes do esperado");
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            writer.write_all(resp.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let reranker =
+        CrossEncoderHttpReranker::new(format!("http://{addr}/rerank"), Duration::from_secs(2))
+            .unwrap();
+
+    // 2 consultas síncronas
+    for _ in 0..2 {
+        let ranked = reranker
+            .rerank("pagamento aprovação", hits.clone(), &index)
+            .unwrap();
+        assert_eq!(ranked[0].id, "pay");
+    }
+
+    // 2 consultas assíncronas reutilizando a mesma conexão do pool
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for _ in 0..2 {
+            let ranked = reranker
+                .rerank_async("pagamento aprovação", hits.clone(), &index)
+                .await
+                .unwrap();
+            assert_eq!(ranked[0].id, "pay");
+        }
+    });
+
+    server.join().unwrap();
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "CrossEncoderHttpReranker deve reutilizar uma única conexão TCP via keep-alive"
+    );
+
+    // 2. Runtime Tokio single-thread (`current_thread`): timer irmão dispara antes de rerank_async
+    //    lento terminar, comprovando execução fora da thread worker via spawn_blocking.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_server = thread::spawn(move || {
+        let (mut stream, _) = slow_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        thread::sleep(Duration::from_millis(80));
+        let payload = serde_json::to_string(&CrossEncoderResponse {
+            results: vec![
+                CrossEncoderScoredDoc {
+                    id: "pay".into(),
+                    score: 0.95,
+                },
+                CrossEncoderScoredDoc {
+                    id: "logs".into(),
+                    score: 0.10,
+                },
+            ],
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let slow_reranker =
+        CrossEncoderHttpReranker::new(format!("http://{slow_addr}/rerank"), Duration::from_secs(2))
+            .unwrap();
+    let timer_fired_before_rerank = Arc::new(AtomicBool::new(false));
+    let timer_flag = Arc::clone(&timer_fired_before_rerank);
+
+    rt.block_on(async {
+        let rerank_done = Arc::new(AtomicBool::new(false));
+        let rerank_done_timer = Arc::clone(&rerank_done);
+        let timer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if !rerank_done_timer.load(Ordering::SeqCst) {
+                timer_flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let ranked = slow_reranker
+            .rerank_async("pagamento aprovação", hits.clone(), &index)
+            .await
+            .unwrap();
+        rerank_done.store(true, Ordering::SeqCst);
+        timer_task.await.unwrap();
+        assert_eq!(ranked[0].id, "pay");
+    });
+    slow_server.join().unwrap();
+    assert!(
+        timer_fired_before_rerank.load(Ordering::SeqCst),
+        "rerank_async não pode bloquear timers/tasks irmãs em runtime Tokio current_thread"
+    );
+
+    // 3. Recuperação transparente quando o servidor fecha uma conexão idle do pool.
+    let stale_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale_addr = stale_listener.local_addr().unwrap();
+    let stale_accepts = Arc::new(AtomicUsize::new(0));
+    let stale_accepts_srv = Arc::clone(&stale_accepts);
+    let stale_server = thread::spawn(move || {
+        let payload = serde_json::to_string(&CrossEncoderResponse {
+            results: vec![
+                CrossEncoderScoredDoc {
+                    id: "pay".into(),
+                    score: 0.88,
+                },
+                CrossEncoderScoredDoc {
+                    id: "logs".into(),
+                    score: 0.22,
+                },
+            ],
+        })
+        .unwrap();
+        // Responde anunciando keep-alive, mas fecha o socket logo depois; na segunda chamada o
+        // cliente deve detectar EOF/reset na conexão idle e reconectar automaticamente.
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            payload.len()
+        );
+        for _ in 0..2 {
+            let (mut stream, _) = stale_listener.accept().unwrap();
+            stale_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(resp.as_bytes()).unwrap();
+            drop(stream);
+        }
+    });
+
+    let stale_reranker = CrossEncoderHttpReranker::new(
+        format!("http://{stale_addr}/rerank"),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let r1 = stale_reranker
+        .rerank("pagamento aprovação", hits.clone(), &index)
+        .unwrap();
+    let r2 = stale_reranker
+        .rerank("pagamento aprovação", hits, &index)
+        .unwrap();
+    stale_server.join().unwrap();
+    assert_eq!(r1[0].id, "pay");
+    assert_eq!(r2[0].id, "pay");
+    assert_eq!(stale_accepts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn tenant_chaff_guard_admit_texts_atomic_rollback_with_large_history() {
+    use arkhe_rag::{ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy};
+
+    let policy = TenantIngestionPolicy {
+        max_chunks_per_window: 2_000,
+        max_duplicate_chunks: 1,
+        min_shannon_entropy_bits: 2.5,
+        min_chars_for_entropy: 24,
+        min_lexical_density: 0.35,
+        min_tokens_for_density: 8,
+    };
+    let mut guard = TenantChaffGuard::new(policy).unwrap();
+
+    // Popula histórico grande (1.000 chunks únicos) no tenant.
+    let history: Vec<String> = (0..1_000)
+        .map(|i| {
+            format!(
+                "Registro auditável #{i:04} de liquidação Pix com recibo AFiR e prova MMR verificável no bloco {i}."
+            )
+        })
+        .collect();
+    let history_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+    let initial = guard
+        .admit_texts("tenant-delta", history_refs)
+        .expect("histórico inicial legítimo deve ser admitido");
+    assert_eq!(initial.admitted_chunks, 1_000);
+    assert_eq!(initial.unique_content_hashes, 1_000);
+
+    // Lote misto: 3 chunks válidos novos + 1 chunk duplicado do histórico no final.
+    let valid_new = [
+        "Auditoria complementar alfa-901 confirma integridade de checkpoint assinado Ed25519.",
+        "Auditoria complementar beta-902 valida política fail-closed de retenção LGPD.",
+        "Auditoria complementar gama-903 verifica âncora criptográfica de recibo pós-quântico.",
+    ];
+    let mixed_batch = [
+        valid_new[0],
+        valid_new[1],
+        valid_new[2],
+        history[500].as_str(), // duplicata exata do histórico -> deve rejeitar o lote inteiro
+    ];
+    let err = guard
+        .admit_texts("tenant-delta", mixed_batch)
+        .expect_err("lote com duplicata no final deve falhar atomicamente");
+    assert_eq!(err.reason, ChaffRejectionReason::DuplicateFlood);
+
+    // Rollback atômico: nenhum dos 3 chunks válidos do lote rejeitado pode ter sido commitado.
+    // Reenviá-los agora (com max_duplicate_chunks == 1) deve suceder sem colisão!
+    let retry_report = guard
+        .admit_texts("tenant-delta", valid_new)
+        .expect("rollback atômico deve preservar estado intacto para reenvio legítimo");
+    assert_eq!(retry_report.admitted_chunks, 3);
+    assert_eq!(retry_report.unique_content_hashes, 1_003);
+}
+
+#[cfg(feature = "cross-encoder-onnx")]
+#[test]
 fn onnx_reranker_async_offloads_inference_without_blocking_tokio_executor() {
     use arkhe_rag::onnx_reranker::build_canonical_cross_encoder_reranker;
     use arkhe_rag::retrieval::AsyncReranker;
