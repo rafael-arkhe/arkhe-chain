@@ -36,9 +36,11 @@ from arkhe_runtime.agi_eval_protocol import (
     HumanParityObservation,
     HumanParityReport,
     ParityBoundaryViolationError,
+    VersionedHumanBaseline,
 )
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.ethics import EthicsModule
+from arkhe_runtime.eval_harness.decomposition import RuleShiftFrontierReport
 from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.perception import cognitive_anchor
@@ -50,6 +52,19 @@ REQUIRED_HELD_OUT_DOMAINS: tuple[str, ...] = (
     "htn_compositional_planning",
     "shift_control_recovery",
     "elementary_counting",
+)
+
+CANONICAL_DOMAIN_BASELINE_MAP: Mapping[str, str] = MappingProxyType(
+    {
+        "logical_reasoning": "reasoning",
+        "htn_compositional_planning": "planning",
+        "shift_control_recovery": "learning",
+        "elementary_counting": "elementary_counting",
+    }
+)
+
+ALLOWED_HUMAN_BASELINE_DOMAINS: frozenset[str] = frozenset(
+    set(CANONICAL_DOMAIN_BASELINE_MAP.keys()) | set(CANONICAL_DOMAIN_BASELINE_MAP.values())
 )
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -372,6 +387,7 @@ class HumanParityRunResult:
     parity_achieved: bool
     jagged_frontier_detected: bool
     global_agi_validated: bool = False
+    rule_shift_reports: tuple[RuleShiftFrontierReport, ...] = ()
     result_digest: str = field(default="", init=False)
 
     def __post_init__(self) -> None:
@@ -453,6 +469,13 @@ class HumanParityRunResult:
                 "parity_achieved=True rejeitado quando a fronteira reprova paridade ou detecta jagged frontier.",
                 reason="inconsistent_parity_result_claim",
             )
+        if not isinstance(self.rule_shift_reports, tuple) or any(
+            not isinstance(rep, RuleShiftFrontierReport) for rep in self.rule_shift_reports
+        ):
+            raise HumanParityRunnerError(
+                "rule_shift_reports deve ser tupla de RuleShiftFrontierReport.",
+                reason="invalid_rule_shift_reports",
+            )
 
         digest = sha256_canonical(
             {
@@ -467,6 +490,7 @@ class HumanParityRunResult:
                 "jagged_frontier_detected": self.jagged_frontier_detected,
                 "parity_achieved": self.parity_achieved,
                 "global_agi_validated": False,
+                "rule_shift_vector_digests": [rep.vector_digest for rep in self.rule_shift_reports],
             }
         )
         object.__setattr__(self, "runner_id", clean_runner_id)
@@ -489,7 +513,7 @@ class IHumanParityBenchmarkRunner(Protocol):
         self,
         *,
         tasks: Sequence[HeldOutDomainTask],
-        baseline_manifest: HumanBaselineManifest,
+        baseline_manifest: VersionedHumanBaseline,
         parity_boundary: HumanParityEvaluatorBoundary,
         custody_manifest: HeldOutCustodyManifest | None = None,
         dev_task_ids: Sequence[str] = (),
@@ -1086,6 +1110,8 @@ class DeterministicHumanParityRunner:
 
 
 __all__ = [
+    "ALLOWED_HUMAN_BASELINE_DOMAINS",
+    "CANONICAL_DOMAIN_BASELINE_MAP",
     "HUMAN_PARITY_RUNNER_VERSION",
     "REQUIRED_HELD_OUT_DOMAINS",
     "DeterministicHumanParityRunner",
