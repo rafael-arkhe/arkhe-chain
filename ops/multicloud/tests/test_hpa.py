@@ -10,8 +10,10 @@ CHART = ROOT / "ops/multicloud/charts/arkhe-service"
 VALUES_FILE = CHART / "values.yaml"
 SCHEMA_FILE = CHART / "values.schema.json"
 WORKLOAD_TEMPLATE = CHART / "templates/workload.yaml"
+ROLLOUT_TEMPLATE = CHART / "templates/rollout.yaml"
 HPA_TEMPLATE = CHART / "templates/hpa.yaml"
 DUMMY_DIGEST = "sha256:" + "a" * 64
+PROMETHEUS_ADDR = "http://prometheus-operated.monitoring.svc.cluster.local:9090"
 
 
 def _split_yaml_docs(rendered: str) -> list[str]:
@@ -114,6 +116,120 @@ class HpaManifestTests(unittest.TestCase):
                 f"Deployment for {cloud} must omit spec.replicas when autoscaling.enabled=true",
             )
 
+    def test_hpa_targets_rollout_and_omits_static_replicas_for_progressive_strategies(self):
+        self.assertTrue(HPA_TEMPLATE.is_file(), "templates/hpa.yaml must exist")
+        self.assertTrue(ROLLOUT_TEMPLATE.is_file(), "templates/rollout.yaml must exist")
+
+        hpa_tpl = HPA_TEMPLATE.read_text(encoding="utf-8")
+        self.assertRegex(
+            hpa_tpl,
+            r"\$strategy\s*:=\s*default\s+\"deployment\"",
+            "templates/hpa.yaml must derive $strategy with default 'deployment'",
+        )
+        self.assertIn("canary", hpa_tpl)
+        self.assertIn("blueGreen", hpa_tpl)
+
+        scale_target_match = re.search(
+            r"(?ms)^  scaleTargetRef:\n(.*?)(?=^  \S|\Z)",
+            hpa_tpl,
+        )
+        self.assertIsNotNone(scale_target_match, "templates/hpa.yaml must define scaleTargetRef")
+        scale_target_block = scale_target_match.group(1)
+        self.assertIn("apiVersion: argoproj.io/v1alpha1", scale_target_block)
+        self.assertIn("kind: Rollout", scale_target_block)
+        self.assertIn("apiVersion: apps/v1", scale_target_block)
+        self.assertIn("kind: Deployment", scale_target_block)
+
+        rollout_tpl = ROLLOUT_TEMPLATE.read_text(encoding="utf-8")
+        self.assertRegex(
+            rollout_tpl,
+            r"(?m)^\s*\{\{-\s*if not \.Values\.autoscaling\.enabled\s*\}\}\n"
+            r"\s*replicas:\s*\{\{\s*\.Values\.replicaCount\s*\}\}\n"
+            r"\s*\{\{-\s*end\s*\}\}",
+            "templates/rollout.yaml must guard spec.replicas with 'if not .Values.autoscaling.enabled'",
+        )
+
+        helm = shutil.which("helm")
+        if not helm:
+            return
+
+        strategy_cases = (
+            (
+                "canary",
+                [
+                    "--set",
+                    "rollout.strategy=canary",
+                    "--set",
+                    f"rollout.analysis.prometheusAddress={PROMETHEUS_ADDR}",
+                ],
+            ),
+            ("blueGreen", ["--set", "rollout.strategy=blueGreen"]),
+        )
+
+        for cloud in ("aws", "azure"):
+            for strategy, strategy_args in strategy_cases:
+                with self.subTest(cloud=cloud, strategy=strategy):
+                    lint_res = subprocess.run(
+                        [
+                            *_helm_base_args(helm, "lint", cloud),
+                            "--set",
+                            "autoscaling.enabled=true",
+                            *strategy_args,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(lint_res.returncode, 0, lint_res.stderr or lint_res.stdout)
+
+                    tpl_res = subprocess.run(
+                        [
+                            *_helm_base_args(helm, "template", cloud),
+                            "--set",
+                            "autoscaling.enabled=true",
+                            *strategy_args,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(tpl_res.returncode, 0, tpl_res.stderr)
+
+                    docs = _split_yaml_docs(tpl_res.stdout)
+                    hpas = _find_doc_by_kind(docs, "HorizontalPodAutoscaler")
+                    self.assertEqual(len(hpas), 1, f"expected 1 HPA for {cloud}/{strategy}")
+                    hpa_doc = hpas[0]
+                    self.assertIn("apiVersion: argoproj.io/v1alpha1", hpa_doc)
+                    self.assertIn("kind: Rollout", hpa_doc)
+                    self.assertNotIn("kind: Deployment", hpa_doc)
+                    self.assertIn("name: arkhe-ask", hpa_doc)
+
+                    rollouts = _find_doc_by_kind(docs, "Rollout")
+                    self.assertEqual(len(rollouts), 1, f"expected 1 Rollout for {cloud}/{strategy}")
+                    self.assertIsNone(
+                        re.search(r"(?m)^  replicas:", rollouts[0]),
+                        f"Rollout for {cloud}/{strategy} must omit spec.replicas when autoscaling.enabled=true",
+                    )
+                    self.assertEqual(
+                        len(_find_doc_by_kind(docs, "Deployment")),
+                        0,
+                        f"Deployment must not render for {cloud}/{strategy}",
+                    )
+
+        # When autoscaling.enabled=false (default), progressive Rollout keeps static replicas.
+        disabled_res = subprocess.run(
+            [*_helm_base_args(helm, "template", "aws"), "--set", "rollout.strategy=blueGreen"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(disabled_res.returncode, 0, disabled_res.stderr)
+        disabled_docs = _split_yaml_docs(disabled_res.stdout)
+        self.assertEqual(len(_find_doc_by_kind(disabled_docs, "HorizontalPodAutoscaler")), 0)
+        disabled_rollouts = _find_doc_by_kind(disabled_docs, "Rollout")
+        self.assertEqual(len(disabled_rollouts), 1)
+        self.assertRegex(disabled_rollouts[0], r"(?m)^  replicas:\s*3\s*$")
+
     def test_hpa_disabled_by_default_keeps_static_replicas(self):
         helm = shutil.which("helm")
         if not helm:
@@ -184,6 +300,119 @@ class HpaManifestTests(unittest.TestCase):
                 0,
                 f"helm {subcmd} must fail closed for minReplicas < 1",
             )
+
+    def test_hpa_targets_rollout_and_omits_static_replicas_for_progressive_strategies(self):
+        self.assertTrue(HPA_TEMPLATE.is_file(), "templates/hpa.yaml must exist")
+        self.assertTrue(ROLLOUT_TEMPLATE.is_file(), "templates/rollout.yaml must exist")
+
+        hpa_tpl = HPA_TEMPLATE.read_text(encoding="utf-8")
+        self.assertRegex(
+            hpa_tpl,
+            r'\$strategy\s*:=\s*default\s+"deployment"\s+.*rollout.*strategy',
+            "templates/hpa.yaml must resolve rollout.strategy with default 'deployment'",
+        )
+        self.assertIn('"canary"', hpa_tpl)
+        self.assertIn('"blueGreen"', hpa_tpl)
+        self.assertIn("apiVersion: argoproj.io/v1alpha1", hpa_tpl)
+        self.assertIn("kind: Rollout", hpa_tpl)
+        self.assertIn("apiVersion: apps/v1", hpa_tpl)
+        self.assertIn("kind: Deployment", hpa_tpl)
+
+        rollout_tpl = ROLLOUT_TEMPLATE.read_text(encoding="utf-8")
+        self.assertRegex(
+            rollout_tpl,
+            r"\{\{-?\s*if\s+not\s+\.Values\.autoscaling\.enabled\s*-?\}\}\s*"
+            r"replicas:\s*\{\{\s*\.Values\.replicaCount\s*\}\}\s*"
+            r"\{\{-?\s*end\s*-?\}\}",
+            "templates/rollout.yaml must omit spec.replicas when autoscaling.enabled=true",
+        )
+
+        helm = shutil.which("helm")
+        if not helm:
+            return
+
+        strategy_cases = (
+            (
+                "canary",
+                [
+                    "--set",
+                    "rollout.strategy=canary",
+                    "--set",
+                    f"rollout.analysis.prometheusAddress={PROMETHEUS_ADDR}",
+                ],
+            ),
+            (
+                "blueGreen",
+                [
+                    "--set",
+                    "rollout.strategy=blueGreen",
+                ],
+            ),
+        )
+
+        for cloud in ("aws", "azure"):
+            for strategy, strategy_args in strategy_cases:
+                extra_args = ["--set", "autoscaling.enabled=true", *strategy_args]
+
+                lint_res = subprocess.run(
+                    [*_helm_base_args(helm, "lint", cloud), *extra_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(lint_res.returncode, 0, lint_res.stderr or lint_res.stdout)
+
+                tpl_res = subprocess.run(
+                    [*_helm_base_args(helm, "template", cloud), *extra_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(tpl_res.returncode, 0, tpl_res.stderr)
+
+                docs = _split_yaml_docs(tpl_res.stdout)
+                hpas = _find_doc_by_kind(docs, "HorizontalPodAutoscaler")
+                self.assertEqual(len(hpas), 1, f"expected 1 HPA for {cloud}/{strategy}")
+                hpa_doc = hpas[0]
+                self.assertRegex(
+                    hpa_doc,
+                    r"(?ms)^  scaleTargetRef:\n"
+                    r"    apiVersion:\s*argoproj\.io/v1alpha1\n"
+                    r"    kind:\s*Rollout\n"
+                    r"    name:\s*arkhe-ask$",
+                    f"HPA for {cloud}/{strategy} must target argoproj.io/v1alpha1 Rollout",
+                )
+                self.assertNotIn(
+                    "kind: Deployment",
+                    hpa_doc,
+                    f"HPA for {cloud}/{strategy} must not target Deployment",
+                )
+
+                self.assertEqual(
+                    len(_find_doc_by_kind(docs, "Deployment")),
+                    0,
+                    f"Deployment must be suppressed for {cloud}/{strategy}",
+                )
+                rollouts = _find_doc_by_kind(docs, "Rollout")
+                self.assertEqual(len(rollouts), 1, f"expected 1 Rollout for {cloud}/{strategy}")
+                self.assertIsNone(
+                    re.search(r"(?m)^  replicas:", rollouts[0]),
+                    f"Rollout for {cloud}/{strategy} must omit spec.replicas when autoscaling.enabled=true",
+                )
+
+        # When autoscaling is disabled, progressive Rollout keeps static replicas.
+        static_res = subprocess.run(
+            [*_helm_base_args(helm, "template", "aws"), "--set", "rollout.strategy=blueGreen"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(static_res.returncode, 0, static_res.stderr)
+        static_docs = _split_yaml_docs(static_res.stdout)
+        self.assertEqual(len(_find_doc_by_kind(static_docs, "HorizontalPodAutoscaler")), 0)
+        static_rollouts = _find_doc_by_kind(static_docs, "Rollout")
+        self.assertEqual(len(static_rollouts), 1)
+        self.assertRegex(static_rollouts[0], r"(?m)^  replicas:\s*3\s*$")
 
 
 if __name__ == "__main__":

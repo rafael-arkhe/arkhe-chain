@@ -435,7 +435,9 @@ jobs:
             /tmp/arkhe-ray-cpu.yaml \
             /tmp/arkhe-ray-gpu.yaml \
             packaging/core/deploy/cloud/deployment.yaml \
-            packaging/core/deploy/cloud/nats-jetstream.yaml
+            packaging/core/deploy/cloud/nats-jetstream.yaml \
+            packaging/core/deploy/cloud/postgres-ha.yaml \
+            ops/multicloud/gitops/cnpg/cluster-and-pooler.yaml
 
   kind-admission:
     name: kind-sigstore-admission

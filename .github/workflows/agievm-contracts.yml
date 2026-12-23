@@ -119,8 +119,10 @@ jobs:
           fi
           python3 contracts/agievm/scripts/export_abis.py "${args[@]}"
 
-      - name: Verify contract failure modes table parity
-        run: python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
+      - name: Run contract failure-modes table parity gate
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
 
   agievm-downstream-quadratic-agi:
     name: Downstream Cross-Repo Simulation (quadratic-agi ABI Drift & Python Suites)

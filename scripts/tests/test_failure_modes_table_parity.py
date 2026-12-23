@@ -17,6 +17,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOC_PATH = REPO_ROOT / "docs/ops/MODOS-DE-FALHA-CONTRATOS.md"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
+PRECOMMIT_PATH = REPO_ROOT / ".pre-commit-config.yaml"
+AGIEVM_WORKFLOW_PATH = REPO_ROOT / ".github/workflows/agievm-contracts.yml"
+PARITY_TEST_REL = "scripts/tests/test_failure_modes_table_parity.py"
 
 REJECTION_CODE_RE = re.compile(r"\b(?:REJECTED_[A-Z0-9_]+|SAFETY_VETO)\b")
 SOL_ERROR_RE = re.compile(r"^\s*error\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*;", re.MULTILINE)
@@ -143,48 +147,49 @@ class FailureModesTableParityTests(unittest.TestCase):
         self.assertEqual(extra_after_extra, {fabricated_code})
 
     def test_failure_modes_parity_wired_in_contracts_gate(self) -> None:
-        parity_test_rel = "scripts/tests/test_failure_modes_table_parity.py"
-
-        makefile_path = REPO_ROOT / "Makefile"
-        self.assertTrue(makefile_path.is_file(), f"Makefile ausente: {makefile_path}")
-        makefile_text = makefile_path.read_text(encoding="utf-8")
-        check_contracts_match = re.search(
-            r"^check-contracts:\s*\n((?:\t.*\n?)+)",
-            makefile_text,
-            re.MULTILINE,
-        )
-        self.assertIsNotNone(
-            check_contracts_match,
-            "Alvo `check-contracts:` ausente ou sem receita no Makefile",
-        )
-        assert check_contracts_match is not None
-        self.assertIn(
-            parity_test_rel,
-            check_contracts_match.group(1),
-            f"`{parity_test_rel}` deve ser executado no alvo `check-contracts` do Makefile",
+        # 1. Makefile: alvo `check-contracts:` deve executar o teste de paridade.
+        self.assertTrue(MAKEFILE_PATH.is_file(), f"Makefile ausente: {MAKEFILE_PATH}")
+        makefile_lines = MAKEFILE_PATH.read_text(encoding="utf-8").splitlines()
+        check_contracts_recipe: list[str] = []
+        in_target = False
+        for line in makefile_lines:
+            if line.startswith("check-contracts:"):
+                in_target = True
+                continue
+            if in_target:
+                if line.startswith("\t"):
+                    check_contracts_recipe.append(line.strip())
+                else:
+                    break
+        self.assertTrue(
+            any(PARITY_TEST_REL in cmd for cmd in check_contracts_recipe),
+            f"Alvo `check-contracts` em Makefile deve executar `{PARITY_TEST_REL}`.",
         )
 
-        precommit_path = REPO_ROOT / ".pre-commit-config.yaml"
-        self.assertTrue(precommit_path.is_file(), f"Pre-commit ausente: {precommit_path}")
-        precommit_text = precommit_path.read_text(encoding="utf-8")
-        self.assertIn(
-            parity_test_rel,
+        # 2. .pre-commit-config.yaml: deve declarar hook executando o teste de paridade.
+        self.assertTrue(PRECOMMIT_PATH.is_file(), f"Pre-commit config ausente: {PRECOMMIT_PATH}")
+        precommit_text = PRECOMMIT_PATH.read_text(encoding="utf-8")
+        self.assertRegex(
             precommit_text,
-            f"`{parity_test_rel}` deve estar conectado em `.pre-commit-config.yaml`",
+            rf"entry:\s*[^\n]*{re.escape(PARITY_TEST_REL)}",
+            f"Hook local executando `{PARITY_TEST_REL}` ausente em `.pre-commit-config.yaml`.",
         )
 
-        workflow_path = REPO_ROOT / ".github/workflows/agievm-contracts.yml"
-        self.assertTrue(workflow_path.is_file(), f"Workflow ausente: {workflow_path}")
-        workflow_text = workflow_path.read_text(encoding="utf-8")
-        self.assertIn(
-            parity_test_rel,
-            workflow_text,
-            f"`{parity_test_rel}` deve estar conectado em `.github/workflows/agievm-contracts.yml`",
+        # 3. .github/workflows/agievm-contracts.yml: deve executar o teste e monitorar doc + teste em extra-paths.
+        self.assertTrue(
+            AGIEVM_WORKFLOW_PATH.is_file(),
+            f"Workflow ausente: {AGIEVM_WORKFLOW_PATH}",
         )
+        workflow_text = AGIEVM_WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn(
             "docs/ops/MODOS-DE-FALHA-CONTRATOS.md",
             workflow_text,
-            "`docs/ops/MODOS-DE-FALHA-CONTRATOS.md` deve disparar `.github/workflows/agievm-contracts.yml`",
+            "Workflow `agievm-contracts.yml` deve monitorar `docs/ops/MODOS-DE-FALHA-CONTRATOS.md` em `extra-paths`.",
+        )
+        self.assertRegex(
+            workflow_text,
+            rf"unittest\s+{re.escape(PARITY_TEST_REL)}",
+            f"Workflow `agievm-contracts.yml` deve executar `unittest {PARITY_TEST_REL}`.",
         )
 
 
