@@ -10,7 +10,10 @@ além de testes negativos fail-closed para invariantes transversais (`AACA-I1..I
 
 from __future__ import annotations
 
+import unicodedata
+
 import numpy as np
+import pytest
 from arkhe_runtime.aaca_gates_ag5_ag7 import (
     AacaAlgorithmId,
     AacaFamilyId,
@@ -32,6 +35,8 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     ImpossibilityBoundSpec,
     ImpossibilityBoundType,
     UnsupervisedPipelineDescriptor,
+    _build_verdict,
+    _canonical_digest,
     compute_ece_and_conformal_shift,
     evaluate_hmm_identifiability_near_iid,
     evaluate_nystrom_decision_preservation,
@@ -43,6 +48,10 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     run_kmeans_high_dim_restarts_hartigan,
     verify_gmm_covariance_regularization,
     verify_svm_kkt_conditions,
+)
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    sha256_jcs_canonical,
 )
 
 
@@ -645,3 +654,63 @@ def test_aaca_transversal_invariants_fail_closed() -> None:
     )
     assert v_small.approved is False
     assert v_small.status is AacaGateStatus.REJECTED_INSUFFICIENT_SAMPLES
+
+
+def test_ag5_ag7_canonical_digest_rejects_untyped_objects_fail_closed() -> None:
+    """Rejeita fail-closed objetos não tipados/placeholders em `_canonical_digest` (mechanism_removed, AACA-I2).
+
+    Falha imediatamente se `default=str` for reintroduzido em `_canonical_digest`, se um
+    placeholder não tipado for aceito em vez de falhar fechado com `ExperimentContractError`,
+    ou se `_canonical_digest` divergir de `sha256_jcs_canonical` sob `UTF-8 -> NFC -> JCS`.
+    """
+
+    class _UntypedPlaceholder:
+        def __str__(self) -> str:
+            return "untyped_placeholder_str"
+
+    # 1. Objetos não tipados e placeholders devem falhar fechado (sem fallback default=str)
+    for untyped in (object(), _UntypedPlaceholder(), {"a", "b"}, b"bytes_placeholder"):
+        with pytest.raises(ExperimentContractError) as exc_untyped:
+            _canonical_digest({"metric": untyped})
+        assert exc_untyped.value.reason == "unsupported_jcs_value_type"
+
+    # 2. _build_verdict também falha fechado se métricas contiverem placeholder não tipado
+    with pytest.raises(ExperimentContractError) as exc_verdict:
+        _build_verdict(
+            gate_id=AacaGateId.AG5,
+            algorithm_id=AacaAlgorithmId.A8_DECISION_TREE,
+            approved=False,
+            status=AacaGateStatus.REJECTED_SPLIT_INSTABILITY,
+            epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+            invariants_checked=("AACA-I2",),
+            metrics={"placeholder": _UntypedPlaceholder()},
+            reasons=("placeholder_nao_tipado",),
+        )
+    assert exc_verdict.value.reason == "unsupported_jcs_value_type"
+
+    # 3. Paridade UTF-8 -> NFC -> JCS com sha256_jcs_canonical (NFC == NFD)
+    payload_nfc = {
+        "métrica": unicodedata.normalize("NFC", "calibração_brier"),
+        "valor": 0.05,
+    }
+    payload_nfd = {
+        unicodedata.normalize("NFD", "métrica"): unicodedata.normalize("NFD", "calibração_brier"),
+        "valor": 0.05,
+    }
+    expected_digest = sha256_jcs_canonical(payload_nfc)
+    assert _canonical_digest(payload_nfc) == expected_digest
+    assert _canonical_digest(payload_nfd) == expected_digest
+
+    # 4. Colisão de chaves NFC/NFD e números não finitos falham fechado
+    with pytest.raises(ExperimentContractError) as exc_dup:
+        _canonical_digest(
+            {
+                unicodedata.normalize("NFC", "café"): 1,
+                unicodedata.normalize("NFD", "café"): 2,
+            }
+        )
+    assert exc_dup.value.reason == "duplicate_jcs_nfc_object_key"
+
+    with pytest.raises(ExperimentContractError) as exc_nf:
+        _canonical_digest({"score": float("nan")})
+    assert exc_nf.value.reason == "invalid_jcs_non_finite_number"

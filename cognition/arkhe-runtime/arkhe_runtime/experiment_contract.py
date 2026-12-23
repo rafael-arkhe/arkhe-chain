@@ -682,7 +682,14 @@ def _jcs_encode_number(value: int | float) -> str:
 
 
 def _jcs_encode_value(value: Any) -> str:
-    """Serializa valor JSON em forma canônica RFC 8785 (JCS): UTF-8 literal e chaves em ordem UTF-16."""
+    """Serializa valor JSON sob a disciplina canônica `UTF-8 -> NFC -> JCS` (RFC 8785).
+
+    Contrato fail-closed (semântica fechada):
+    - Strings (chaves e valores) devem ser UTF-8 válidas e são normalizadas em NFC;
+    - Colisões de chaves após normalização NFC são rejeitadas fail-closed;
+    - Chaves de objetos são ordenadas por unidades de código UTF-16 após NFC;
+    - Objetos não tipados ou fora do conjunto fechado JSON são rejeitados com `ExperimentContractError`.
+    """
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -717,12 +724,12 @@ def _jcs_encode_value(value: Any) -> str:
 
 
 def jcs_canonical_bytes(payload: Any) -> bytes:
-    """Serializa payload em bytes UTF-8 canônicos conforme RFC 8785 (JCS)."""
+    """Serializa payload em bytes canônicos sob `UTF-8 -> NFC -> JCS` (RFC 8785), fail-closed."""
     return _jcs_encode_value(payload).encode("utf-8")
 
 
 def sha256_jcs_canonical(payload: Any) -> str:
-    """Calcula digest SHA-256 (64 hex minúsculos) sobre a serialização canônica RFC 8785 (JCS)."""
+    """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
 
 
