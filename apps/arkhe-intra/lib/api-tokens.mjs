@@ -150,13 +150,10 @@ export async function readBoundedJson(response, maxBytes = MAX_UPSTREAM_RESPONSE
 }
 
 function provenanceBaseUrl() {
-  const raw = (process.env.ARKHE_PROVENANCE_API_URL || '').trim().replace(/\/+$/, '');
-  check(
-    /^https?:\/\/[^\s/]+(?::\d+)?(?:\/[^\s]*)?$/.test(raw),
-    503,
-    'Configure ARKHE_PROVENANCE_API_URL no servidor para emitir ou revogar CallerTokens.',
+  return validateUpstreamBaseUrl(
+    process.env.ARKHE_PROVENANCE_API_URL,
+    'ARKHE_PROVENANCE_API_URL',
   );
-  return raw;
 }
 
 function provenanceAuthHeader() {
@@ -452,7 +449,13 @@ export function buildCallerTokenCurlSnippet({
 }
 
 export function apiTokensConfig() {
-  const rawUrl = (process.env.ARKHE_PROVENANCE_API_URL || '').trim();
+  let configured = false;
+  try {
+    validateUpstreamBaseUrl(process.env.ARKHE_PROVENANCE_API_URL, 'ARKHE_PROVENANCE_API_URL');
+    configured = true;
+  } catch {
+    configured = false;
+  }
   return {
     seats: configuredSeats(),
     scopes: [...ALLOWED_SCOPES],
@@ -460,7 +463,7 @@ export function apiTokensConfig() {
     minTtlSeconds: MIN_TTL_SECONDS,
     maxTtlSeconds: MAX_TTL_SECONDS,
     verifyEndpoint: publicVerifyEndpoint(),
-    configured: /^https?:\/\//.test(rawUrl),
+    configured,
   };
 }
 
@@ -474,8 +477,13 @@ export function apiTokensConfig() {
 export async function listCallerTokens(user) {
   check(Boolean(user?.id), 401, 'Entre com sua conta para listar tokens.');
 
-  const rawBaseUrl = (process.env.ARKHE_PROVENANCE_API_URL || '').trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/[^\s/]+(?::\d+)?(?:\/[^\s]*)?$/.test(rawBaseUrl)) {
+  let baseUrl;
+  try {
+    baseUrl = validateUpstreamBaseUrl(
+      process.env.ARKHE_PROVENANCE_API_URL,
+      'ARKHE_PROVENANCE_API_URL',
+    );
+  } catch {
     return createCallerTokensFailureResult(
       'unavailable',
       CALLER_TOKEN_LIST_UNCONFIGURED_MESSAGE,
@@ -487,8 +495,10 @@ export async function listCallerTokens(user) {
   const auth = provenanceAuthHeader();
   let response;
   try {
-    response = await fetch(`${rawBaseUrl}/v1/auth/tokens`, {
+    response = await fetch(`${baseUrl}/v1/auth/tokens`, {
       method: 'GET',
+      redirect: 'error',
+      cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
       headers: {
         Accept: 'application/json',
@@ -506,9 +516,14 @@ export async function listCallerTokens(user) {
 
   let payload = null;
   try {
-    payload = await response.json();
-  } catch {
-    payload = null;
+    payload = await readBoundedJson(response);
+  } catch (err) {
+    return createCallerTokensFailureResult(
+      'error',
+      err instanceof Error && err.message ? err.message : CALLER_TOKEN_LIST_ERROR_MESSAGE,
+      typeof err?.code === 'string' ? err.code : 'TOKEN_LIST_FAILED',
+      502,
+    );
   }
 
   if (response.status === 404 || response.status === 501) {
@@ -614,6 +629,8 @@ export async function mintApiToken(user, input) {
   try {
     response = await fetch(`${baseUrl}/v1/auth/tokens`, {
       method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
       headers: {
         'Content-Type': 'application/json',
@@ -633,12 +650,7 @@ export async function mintApiToken(user, input) {
     );
   }
 
-  let payload = {};
-  try {
-    payload = await response.json();
-  } catch {
-    payload = {};
-  }
+  const payload = (await readBoundedJson(response)) || {};
   if (!response.ok) {
     const status = response.status >= 400 && response.status < 500 ? response.status : 502;
     throw Object.assign(
@@ -684,6 +696,8 @@ export async function revokeApiToken(user, input) {
   try {
     response = await fetch(`${baseUrl}/v1/auth/revoke`, {
       method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
       headers: {
         'Content-Type': 'application/json',
@@ -701,12 +715,7 @@ export async function revokeApiToken(user, input) {
     );
   }
 
-  let payload = {};
-  try {
-    payload = await response.json();
-  } catch {
-    payload = {};
-  }
+  const payload = (await readBoundedJson(response)) || {};
   if (!response.ok) {
     const status = response.status >= 400 && response.status < 500 ? response.status : 502;
     throw Object.assign(

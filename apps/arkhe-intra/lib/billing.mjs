@@ -315,12 +315,7 @@ function rawBearerToken() {
 }
 
 function gatewayConfig({ requireAuth = true } = {}) {
-  const baseUrl = rawGatewayUrl().replace(/\/+$/, '');
-  check(
-    /^https?:\/\/[^\s/]+(?:\/.*)?$/.test(baseUrl),
-    503,
-    'Gateway cloud de faturamento não configurado. Defina ARKHE_BILLING_GATEWAY_URL no servidor.',
-  );
+  const baseUrl = validateUpstreamBaseUrl(rawGatewayUrl(), 'ARKHE_BILLING_GATEWAY_URL');
   const token = rawBearerToken();
   if (requireAuth) {
     check(
@@ -330,16 +325,6 @@ function gatewayConfig({ requireAuth = true } = {}) {
     );
   }
   return { baseUrl, token };
-}
-
-async function parseJsonSafe(response) {
-  const text = await response.text();
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
 }
 
 async function gatewayFetch(path, { method = 'GET', body, requireAuth = true } = {}) {
@@ -352,6 +337,8 @@ async function gatewayFetch(path, { method = 'GET', body, requireAuth = true } =
   try {
     response = await fetch(`${baseUrl}${path}`, {
       method,
+      redirect: 'error',
+      cache: 'no-store',
       headers,
       signal: AbortSignal.timeout(15000),
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -364,7 +351,7 @@ async function gatewayFetch(path, { method = 'GET', body, requireAuth = true } =
     );
   }
 
-  const data = await parseJsonSafe(response);
+  const data = await readBoundedJson(response);
   return { status: response.status, ok: response.ok, data };
 }
 
@@ -534,20 +521,32 @@ export async function stripeRequest(path, params, key) {
       ? 'Configure STRIPE_SECRET_KEY de produção (sk_live_) na memória do processo.'
       : 'Configure STRIPE_SECRET_KEY de teste (sk_test_) na memória do processo.',
   );
-  const response = await fetch(`https://api.stripe.com/v1/${path}`, {
-    method: params ? 'POST' : 'GET',
-    signal: AbortSignal.timeout(20000),
-    headers: {
-      Authorization: `Bearer ${secret}`,
-      'Stripe-Version': '2025-06-30.basil',
-      ...(key ? { 'Idempotency-Key': key } : {}),
-    },
-    ...(params
-      ? { body: new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])) }
-      : {}),
-  });
-  check(response.ok, 502, 'Stripe recusou a operação. Verifique a configuração no Dashboard.');
-  return response.json();
+  let response;
+  try {
+    response = await fetch(`https://api.stripe.com/v1/${path}`, {
+      method: params ? 'POST' : 'GET',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Stripe-Version': '2025-06-30.basil',
+        ...(key ? { 'Idempotency-Key': key } : {}),
+      },
+      ...(params
+        ? { body: new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])) }
+        : {}),
+    });
+  } catch {
+    check(false, 502, 'Stripe indisponível ou redirecionamento rejeitado.');
+  }
+  if (!response.ok) {
+    await response.body?.cancel?.();
+    check(false, 502, 'Stripe recusou a operação. Verifique a configuração no Dashboard.');
+  }
+  const data = await readBoundedJson(response);
+  check(data !== null, 502, 'Resposta JSON inválida do Stripe.');
+  return data;
 }
 
 export async function billingAction(action, input = {}, user, baseUrl) {
@@ -791,20 +790,13 @@ function resolvePlan(planTier) {
 }
 
 function cloudBillingBaseUrl() {
-  const raw = (rawGatewayUrl() || process.env.ARKHE_BILLING_API_URL || '').trim();
+  const gatewayUrl = rawGatewayUrl();
+  const raw = (gatewayUrl || process.env.ARKHE_BILLING_API_URL || '').trim();
   if (!raw) return null;
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    check(false, 503, 'URL do gateway cloud de faturamento inválida.');
-  }
-  check(
-    parsed.protocol === 'https:' || parsed.protocol === 'http:',
-    503,
-    'URL do gateway cloud de faturamento deve usar HTTP ou HTTPS.',
+  return validateUpstreamBaseUrl(
+    raw,
+    gatewayUrl ? 'ARKHE_BILLING_GATEWAY_URL' : 'ARKHE_BILLING_API_URL',
   );
-  return raw.replace(/\/+$/, '');
 }
 
 function cloudBillingBearerToken() {
@@ -827,6 +819,8 @@ async function cloudBillingGet(path, searchParams, tenantId = null) {
   try {
     response = await fetch(url, {
       method: 'GET',
+      redirect: 'error',
+      cache: 'no-store',
       headers,
       signal: AbortSignal.timeout(15000),
     });
@@ -837,12 +831,7 @@ async function cloudBillingGet(path, searchParams, tenantId = null) {
       'Gateway cloud de faturamento indisponível. Verifique a conectividade com arkhe-provenance-mcp.',
     );
   }
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
-  }
+  const payload = await readBoundedJson(response);
   check(
     response.ok && payload,
     response.status >= 400 && response.status < 500 ? response.status : 502,

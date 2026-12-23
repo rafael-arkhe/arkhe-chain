@@ -224,6 +224,143 @@ test('API tokens proxy: config, validation, minting, and revocation without sign
       expires_at: minted.data.expiresAt,
     });
   });
+
+  await t.test('rejects SSRF, metadata, embedded credentials, and non-loopback HTTP URLs', async () => {
+    const savedUrl = process.env.ARKHE_PROVENANCE_API_URL;
+    const before = received.length;
+    const blockedUrls = [
+      'http://169.254.169.254',
+      'https://169.254.169.254',
+      'https://169.254.170.2',
+      'https://metadata.google.internal',
+      'https://user:pass@example.com',
+      'http://example.com',
+      'https://example.com?foo=bar',
+      'https://example.com#frag',
+    ];
+    try {
+      for (const badUrl of blockedUrls) {
+        process.env.ARKHE_PROVENANCE_API_URL = badUrl;
+        const cfg = await request('credentials/tokens/config', { user: 'author' });
+        assert.equal(cfg.status, 200);
+        assert.equal(cfg.data.configured, false, `config deve marcar URL bloqueada como não configurada: ${badUrl}`);
+
+        const listed = await request('credentials/tokens', { user: 'owner' });
+        assert.equal(listed.status, 503, `listCallerTokens deve rejeitar URL bloqueada: ${badUrl}`);
+        assert.equal(listed.data.code, 'PROVENANCE_API_UNCONFIGURED');
+
+        const minted = await request('credentials/tokens', {
+          method: 'POST',
+          user: 'owner',
+          data: { seat: 'prod-core-01', subject: 'ssrf-check', scopes: ['verify:read'], ttlSeconds: 3600 },
+        });
+        assert.equal(minted.status, 503, `mintApiToken deve rejeitar URL bloqueada: ${badUrl}`);
+
+        const revoked = await request('credentials/tokens/revoke', {
+          method: 'POST',
+          user: 'owner',
+          data: { tokenId: 'nc_ssrf_check', expiresAt: 1_900_000_000 },
+        });
+        assert.equal(revoked.status, 503, `revokeApiToken deve rejeitar URL bloqueada: ${badUrl}`);
+      }
+      assert.equal(received.length, before);
+    } finally {
+      process.env.ARKHE_PROVENANCE_API_URL = savedUrl;
+    }
+  });
+
+  await t.test('rejects HTTP 302 redirects without leaking Authorization header', async () => {
+    const savedUrl = process.env.ARKHE_PROVENANCE_API_URL;
+    const trapRequests = [];
+    const trapServer = http.createServer((req, res) => {
+      trapRequests.push({ url: req.url, auth: req.headers.authorization || null });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ tokens: [] }));
+    });
+    await new Promise(resolve => trapServer.listen(0, '127.0.0.1', resolve));
+    const { port: trapPort } = trapServer.address();
+
+    const redirectServer = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${trapPort}/steal` });
+      res.end();
+    });
+    await new Promise(resolve => redirectServer.listen(0, '127.0.0.1', resolve));
+    const { port: redirectPort } = redirectServer.address();
+
+    try {
+      process.env.ARKHE_PROVENANCE_API_URL = `http://127.0.0.1:${redirectPort}`;
+
+      const listed = await request('credentials/tokens', { user: 'owner' });
+      assert.equal(listed.status, 502);
+      assert.equal(listed.data.status, 'error');
+
+      const minted = await request('credentials/tokens', {
+        method: 'POST',
+        user: 'owner',
+        data: { seat: 'prod-core-01', subject: 'redirect-check', scopes: ['verify:read'], ttlSeconds: 3600 },
+      });
+      assert.equal(minted.status, 502);
+
+      const revoked = await request('credentials/tokens/revoke', {
+        method: 'POST',
+        user: 'owner',
+        data: { tokenId: 'nc_redirect_check', expiresAt: 1_900_000_000 },
+      });
+      assert.equal(revoked.status, 502);
+
+      assert.equal(
+        trapRequests.length,
+        0,
+        'Servidor alvo de redirecionamento 302 nunca deve receber requisição nem cabeçalho Authorization',
+      );
+    } finally {
+      process.env.ARKHE_PROVENANCE_API_URL = savedUrl;
+      await new Promise(resolve => redirectServer.close(resolve));
+      await new Promise(resolve => trapServer.close(resolve));
+    }
+  });
+
+  await t.test('rejects upstream responses exceeding 1 MiB', async () => {
+    const savedUrl = process.env.ARKHE_PROVENANCE_API_URL;
+    const oversizedPayload = JSON.stringify({
+      tokens: [],
+      token: 'arkhe_ct_oversized',
+      revoked: true,
+      pad: 'a'.repeat(1_100_000),
+    });
+    const oversizedServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(oversizedPayload);
+    });
+    await new Promise(resolve => oversizedServer.listen(0, '127.0.0.1', resolve));
+    const { port: oversizedPort } = oversizedServer.address();
+
+    try {
+      process.env.ARKHE_PROVENANCE_API_URL = `http://127.0.0.1:${oversizedPort}`;
+
+      const listed = await request('credentials/tokens', { user: 'owner' });
+      assert.equal(listed.status, 502);
+      assert.equal(listed.data.status, 'error');
+      assert.equal(listed.data.code, 'UPSTREAM_RESPONSE_TOO_LARGE');
+
+      const minted = await request('credentials/tokens', {
+        method: 'POST',
+        user: 'owner',
+        data: { seat: 'prod-core-01', subject: 'size-check', scopes: ['verify:read'], ttlSeconds: 3600 },
+      });
+      assert.equal(minted.status, 502);
+
+      const revoked = await request('credentials/tokens/revoke', {
+        method: 'POST',
+        user: 'owner',
+        data: { tokenId: 'nc_size_check', expiresAt: 1_900_000_000 },
+      });
+      assert.equal(revoked.status, 502);
+    } finally {
+      process.env.ARKHE_PROVENANCE_API_URL = savedUrl;
+      await new Promise(resolve => oversizedServer.close(resolve));
+    }
+  });
 });
 
 test('test_api_tokens_panel_hydrates_and_revokes_after_reload', async t => {
