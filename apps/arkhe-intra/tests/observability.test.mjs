@@ -263,3 +263,244 @@ test('Makefile acopla observability.test.mjs no alvo check-contracts', () => {
   );
 });
 
+function resolveOpenApiRef(spec, schemaOrRef) {
+  if (!schemaOrRef || typeof schemaOrRef !== 'object') {
+    return schemaOrRef;
+  }
+  if (typeof schemaOrRef.$ref !== 'string') {
+    return schemaOrRef;
+  }
+  if (!schemaOrRef.$ref.startsWith('#/')) {
+    throw new Error(`Referência OpenAPI externa não suportada: ${schemaOrRef.$ref}`);
+  }
+  const segments = schemaOrRef.$ref
+    .slice(2)
+    .split('/')
+    .map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let target = spec;
+  for (const segment of segments) {
+    target = target?.[segment];
+    if (target === undefined) {
+      throw new Error(`Referência OpenAPI não encontrada: ${schemaOrRef.$ref}`);
+    }
+  }
+  return resolveOpenApiRef(spec, target);
+}
+
+function matchesOpenApiType(value, expectedType) {
+  if (expectedType === 'null') return value === null;
+  if (expectedType === 'array') return Array.isArray(value);
+  if (expectedType === 'object') return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (expectedType === 'integer') return typeof value === 'number' && Number.isInteger(value);
+  if (expectedType === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (expectedType === 'string') return typeof value === 'string';
+  if (expectedType === 'boolean') return typeof value === 'boolean';
+  return false;
+}
+
+function validateValueAgainstOpenApiSchema(spec, rawSchema, value, pathLabel = '$') {
+  const schema = resolveOpenApiRef(spec, rawSchema);
+  if (!schema || typeof schema !== 'object') {
+    return [];
+  }
+  const errors = [];
+
+  if (Array.isArray(schema.anyOf)) {
+    const branchErrors = schema.anyOf.map((branch) =>
+      validateValueAgainstOpenApiSchema(spec, branch, value, pathLabel),
+    );
+    if (!branchErrors.some((errs) => errs.length === 0)) {
+      errors.push(`${pathLabel} não satisfaz nenhuma alternativa de anyOf`);
+    }
+    return errors;
+  }
+
+  if (schema.type !== undefined) {
+    const allowedTypes = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!allowedTypes.some((t) => matchesOpenApiType(value, t))) {
+      errors.push(`${pathLabel} deve ser do tipo ${allowedTypes.join('|')}`);
+      return errors;
+    }
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    errors.push(`${pathLabel} fora do enum permitido (${schema.enum.join(', ')})`);
+  }
+
+  if (typeof value === 'string') {
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
+      errors.push(`${pathLabel} tem comprimento ${value.length} < minLength ${schema.minLength}`);
+    }
+    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
+      errors.push(`${pathLabel} tem comprimento ${value.length} > maxLength ${schema.maxLength}`);
+    }
+  }
+
+  if (typeof value === 'number') {
+    if (typeof schema.minimum === 'number' && value < schema.minimum) {
+      errors.push(`${pathLabel}=${value} < minimum ${schema.minimum}`);
+    }
+    if (typeof schema.exclusiveMinimum === 'number' && value <= schema.exclusiveMinimum) {
+      errors.push(`${pathLabel}=${value} <= exclusiveMinimum ${schema.exclusiveMinimum}`);
+    }
+    if (typeof schema.maximum === 'number' && value > schema.maximum) {
+      errors.push(`${pathLabel}=${value} > maximum ${schema.maximum}`);
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
+      errors.push(`${pathLabel} tem ${value.length} itens < minItems ${schema.minItems}`);
+    }
+    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
+      errors.push(`${pathLabel} tem ${value.length} itens > maxItems ${schema.maxItems}`);
+    }
+    if (schema.items) {
+      for (let idx = 0; idx < value.length; idx += 1) {
+        errors.push(...validateValueAgainstOpenApiSchema(spec, schema.items, value[idx], `${pathLabel}[${idx}]`));
+      }
+    }
+  }
+
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const props = schema.properties ?? {};
+    const requiredFields = Array.isArray(schema.required) ? schema.required : [];
+    for (const reqKey of requiredFields) {
+      if (!Object.prototype.hasOwnProperty.call(value, reqKey) || value[reqKey] === undefined) {
+        errors.push(`${pathLabel}.${reqKey} é obrigatório pelo schema OpenAPI`);
+      }
+    }
+    for (const [key, fieldValue] of Object.entries(value)) {
+      if (Object.prototype.hasOwnProperty.call(props, key)) {
+        errors.push(...validateValueAgainstOpenApiSchema(spec, props[key], fieldValue, `${pathLabel}.${key}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${pathLabel}.${key} não é permitido (additionalProperties: false)`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+function validateSloBudgetsAgainstOpenApi(budgets, specsByService) {
+  const errors = [];
+  for (const [serviceName, spec] of Object.entries(specsByService)) {
+    const svc = budgets.services?.[serviceName];
+    if (!svc || !Array.isArray(svc.routes)) {
+      errors.push(`serviço '${serviceName}' ausente em slo-budgets.json`);
+      continue;
+    }
+    for (const route of svc.routes) {
+      const method = String(route.method || '').toLowerCase();
+      const pathItem = spec.paths?.[route.path];
+      const operation = pathItem?.[method];
+      if (!operation) {
+        if (!isHealthProbeRoute(route)) {
+          errors.push(`${serviceName}:${route.name} (${route.method} ${route.path}) ausente no spec OpenAPI`);
+        }
+        continue;
+      }
+
+      const expectedStatus = String(route.expected_status ?? 200);
+      if (!operation.responses || !Object.prototype.hasOwnProperty.call(operation.responses, expectedStatus)) {
+        const declared = Object.keys(operation.responses ?? {}).join(', ');
+        errors.push(
+          `${serviceName}:${route.name} declara expected_status=${expectedStatus}, mas OpenAPI declara apenas [${declared}]`,
+        );
+      }
+
+      const requestBody = operation.requestBody;
+      const jsonSchema = requestBody?.content?.['application/json']?.schema;
+      if (requestBody?.required && route.body === undefined) {
+        errors.push(`${serviceName}:${route.name} exige requestBody pelo OpenAPI, mas route.body está ausente`);
+      } else if (jsonSchema && route.body !== undefined) {
+        errors.push(
+          ...validateValueAgainstOpenApiSchema(
+            spec,
+            jsonSchema,
+            route.body,
+            `${serviceName}:${route.name}.body`,
+          ),
+        );
+      }
+
+      if (route.headers && typeof route.headers === 'object' && Array.isArray(operation.parameters)) {
+        for (const [headerName, headerVal] of Object.entries(route.headers)) {
+          const param = operation.parameters.find(
+            (p) => p.in === 'header' && String(p.name).toLowerCase() === headerName.toLowerCase(),
+          );
+          if (param?.schema) {
+            const sampleHeader = String(headerVal).replace(/\$\{VU\}/g, '1').replace(/\$\{ITER\}/g, '0');
+            errors.push(
+              ...validateValueAgainstOpenApiSchema(
+                spec,
+                param.schema,
+                sampleHeader,
+                `${serviceName}:${route.name}.headers.${headerName}`,
+              ),
+            );
+          }
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected_status contra os specs OpenAPI 3.1', () => {
+  const budgets = JSON.parse(readFileSync(new URL('../../../scripts/load/slo-budgets.json', import.meta.url), 'utf8'));
+  const specsByService = {
+    'arkhe-ask': JSON.parse(readFileSync(new URL('../../../apps/arkhe-ask/openapi.json', import.meta.url), 'utf8')),
+    'arkhe-custody': JSON.parse(readFileSync(new URL('../../../apps/arkhe-custody/openapi.json', import.meta.url), 'utf8')),
+    arkhe_serving_gateway: JSON.parse(
+      readFileSync(new URL('../../../integrations/arkhe-python-runtime/openapi.json', import.meta.url), 'utf8'),
+    ),
+  };
+
+  assert.deepEqual(validateSloBudgetsAgainstOpenApi(budgets, specsByService), []);
+
+  // Contrato explícito de status 201 e Idempotency-Key em arkhe-custody (/v1/custody/commit).
+  const custodyCommitRoute = budgets.services['arkhe-custody'].routes.find((r) => r.path === '/v1/custody/commit');
+  assert.ok(custodyCommitRoute, 'rota /v1/custody/commit deve existir em arkhe-custody');
+  assert.equal(custodyCommitRoute.expected_status, 201);
+  assert.match(String(custodyCommitRoute.headers?.['Idempotency-Key'] ?? ''), /\$\{VU\}.*\$\{ITER\}/);
+
+  // Contrato explícito de sessão por cookie e cabeçalho Origin em arkhe-intra (POST /api/assistant).
+  const intraAssistantRoute = budgets.services['arkhe-intra'].routes.find((r) => r.path === '/api/assistant');
+  assert.ok(intraAssistantRoute, 'rota /api/assistant deve existir em arkhe-intra');
+  assert.equal(intraAssistantRoute.auth_mode, 'session_cookie');
+  assert.equal(intraAssistantRoute.origin_header, true);
+
+  // Teste negativo: regredir expected_status de /v1/custody/commit para 200 deve falhar.
+  const wrongCustodyStatus = structuredClone(budgets);
+  wrongCustodyStatus.services['arkhe-custody'].routes.find((r) => r.path === '/v1/custody/commit').expected_status = 200;
+  assert.ok(
+    validateSloBudgetsAgainstOpenApi(wrongCustodyStatus, specsByService).some(
+      (e) => e.includes('arkhe-custody:commit') && e.includes('expected_status=200'),
+    ),
+  );
+
+  // Teste negativo: regredir payload de /v1/custody/commit para o formato inválido anterior deve falhar.
+  const legacyCustodyBody = structuredClone(budgets);
+  legacyCustodyBody.services['arkhe-custody'].routes.find((r) => r.path === '/v1/custody/commit').body = {
+    receipt_id: 'slo-probe-receipt',
+    tenant_id: 'slo-probe',
+  };
+  assert.ok(
+    validateSloBudgetsAgainstOpenApi(legacyCustodyBody, specsByService).some(
+      (e) => e.includes('query_digest_hex') && e.includes('obrigatório'),
+    ),
+  );
+
+  // Teste negativo: enviar campo extra (additionalProperties: false) ou omitir model em /v1/serving/stream deve falhar.
+  const invalidServingBody = structuredClone(budgets);
+  invalidServingBody.services.arkhe_serving_gateway.routes.find((r) => r.path === '/v1/serving/stream').body = {
+    query: 'Qual é o orçamento de latência p99 do ActionGate?',
+    tenant_id: 'slo-probe',
+    max_tokens: 64,
+  };
+  const servingErrors = validateSloBudgetsAgainstOpenApi(invalidServingBody, specsByService);
+  assert.ok(servingErrors.some((e) => e.includes('.model') && e.includes('obrigatório')));
+  assert.ok(servingErrors.some((e) => e.includes('.query') && e.includes('additionalProperties: false')));
+});
+
