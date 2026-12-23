@@ -2,7 +2,7 @@
 //! with PostgreSQL `FORCE ROW LEVEL SECURITY` (`SET LOCAL app.tenant_id`) persistence.
 
 use arkhe_platform::{
-    commercial_plans, default_plan_catalog, is_valid_plan_tier, CommercialPlan,
+    commercial_plans, default_plan_catalog, is_valid_plan_tier, CommercialPlan, LedgerMeterEvent,
     TenantBillingAccount, BILLING_ACCOUNT_SCHEMA,
 };
 use axum::extract::{Query, State};
