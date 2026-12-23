@@ -2,7 +2,7 @@ import { govState, govCreate, govSettings, govChallenge, govAction, govExport, g
 import { pixPolicy, evaluatePixReceipt } from './pix.mjs';
 import { metricsAuthorized, metricsResponse, observeRequest, operationRoute } from './observability.mjs';
 import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery} from './account-management.mjs';
-import { login, session, logout } from './auth.mjs';
+import { loginAsync, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
@@ -208,7 +208,7 @@ async function dispatch(request, segments = []) {
     if (path === 'login' && method === 'POST') {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');
-      const result = login(data.email, data.password);
+      const result = await loginAsync(data.email, data.password);
       return json(result.user, 200, { 'Set-Cookie': `arkhe_session=${result.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${cookieDomainAttr()}${origin().startsWith('https:') ? '; Secure' : ''}` });
     }
     const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
