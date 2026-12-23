@@ -973,6 +973,188 @@ tests:
         alertname: ArkheSafetyGatewayQuarantinePropagationErrors
         exp_alerts: []
 
+  - interval: 1m
+    input_series:
+      # Saturação da fila de streaming SSE (> 0 em 5m) sustentada por > 2m dispara warning
+      - series: 'arkhe_ask_stream_rejected_total{reason="queue_saturated"}'
+        values: '0+1x10'
+
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArkheAskStreamQueueSaturated
+        exp_alerts:
+          - exp_labels:
+              reason: queue_saturated
+              severity: warning
+              slo: stream-queue-saturation
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Fila de streaming SSE saturada no arkhe-ask (reason=queue_saturated)"
+              description: 'O arkhe-ask rejeitou requisições em POST /v1/ask/stream por saturação da fila de concorrência (arkhe_ask_stream_rejected_total{reason="queue_saturated"} > 0 em 5m, sustentado por >2m), retornando HTTP 503.'
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskstreamqueuesaturated"
+
+  - interval: 1m
+    input_series:
+      # Saturação da fila de streaming SSE sem novos incrementos ou outro motivo: não deve disparar
+      - series: 'arkhe_ask_stream_rejected_total{reason="queue_saturated"}'
+        values: '4x10'
+      - series: 'arkhe_ask_stream_rejected_total{reason="other"}'
+        values: '0+5x10'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheAskStreamQueueSaturated
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Retentativas do worker de outbox (>= 10 em 5m) sustentadas por > 5m disparam warning
+      - series: 'arkhe_outbox_worker_retries_total{stage="publish"}'
+        values: '0+3x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskOutboxWorkerRetriesHigh
+        exp_alerts:
+          - exp_labels:
+              stage: publish
+              severity: warning
+              slo: outbox-worker-retries
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Retentativas elevadas no worker de outbox do arkhe-ask (stage=publish)"
+              description: "O worker de outbox do arkhe-ask acumulou >=10 retentativas em arkhe_outbox_worker_retries_total nos últimos 5m (stage=publish, sustentado por >5m). Inspecione saúde do PostgreSQL e do broker Kafka."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxworkerretrieshigh"
+
+  - interval: 1m
+    input_series:
+      # Retentativas do worker de outbox abaixo do limiar (< 10 em 5m) ou contador histórico constante: não deve disparar
+      - series: 'arkhe_outbox_worker_retries_total{stage="publish"}'
+        values: '0+1x15'
+      - series: 'arkhe_outbox_worker_retries_total{stage="claim"}'
+        values: '20x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskOutboxWorkerRetriesHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Drenagem não limpa (clean="false") nos últimos 15m dispara warning
+      - series: 'arkhe_supervisor_drains_total{clean="false"}'
+        values: '0 1x5'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheSupervisorUncleanDrain
+        exp_alerts:
+          - exp_labels:
+              clean: "false"
+              severity: warning
+              slo: supervisor-graceful-drain
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Drenagem não limpa (unclean drain) detectada pelo arkhe-supervisor"
+              description: 'Um ou mais workers excederam o timeout de drenagem no encerramento gracioso (arkhe_supervisor_drains_total{clean="false"} > 0 em 15m) e precisaram ser abortados.'
+              runbook_url: "ops/runbooks/slo-alerts.md#arkhesupervisoruncleandrain"
+
+  - interval: 1m
+    input_series:
+      # Drenagens limpas (clean="true") e contador histórico constante de clean="false": não deve disparar
+      - series: 'arkhe_supervisor_drains_total{clean="false"}'
+        values: '3x20'
+      - series: 'arkhe_supervisor_drains_total{clean="true"}'
+        values: '0+1x20'
+
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: ArkheSupervisorUncleanDrain
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Pico de hedging cognitivo somado por primary_hub (>= 5 em 10m) sustentado por > 5m dispara warning
+      - series: 'arkhe_federation_cognition_hedges_total{primary_hub="hub-sa-east-1",hedge_hub="hub-us-east-1"}'
+        values: '0+1x20'
+      - series: 'arkhe_federation_cognition_hedges_total{primary_hub="hub-sa-east-1",hedge_hub="hub-eu-west-1"}'
+        values: '0+1x20'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheFederationCognitionHedgeSpike
+        exp_alerts:
+          - exp_labels:
+              primary_hub: hub-sa-east-1
+              severity: warning
+              slo: federation-cognition-hedging
+              service: arkhe-runtime
+              service_name: arkhe-runtime
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Pico de hedging cognitivo na federação do arkhe-runtime (primary_hub=hub-sa-east-1)"
+              description: "O arkhe-runtime disparou >=5 requisições de hedge cognitivo nos últimos 10m (sustentado por >5m) devido a lentidão no hub primário primary_hub=hub-sa-east-1 (arkhe_federation_cognition_hedges_total)."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkhefederationcognitionhedgespike"
+
+  - interval: 1m
+    input_series:
+      # Hedging cognitivo abaixo do limiar (< 5 em 10m) ou contador histórico constante: não deve disparar
+      - series: 'arkhe_federation_cognition_hedges_total{primary_hub="hub-sa-east-1",hedge_hub="hub-us-east-1"}'
+        values: '0x10 1 2 3x10'
+      - series: 'arkhe_federation_cognition_hedges_total{primary_hub="hub-us-east-1",hedge_hub="hub-eu-west-1"}'
+        values: '10x22'
+
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArkheFederationCognitionHedgeSpike
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Latência p95 da federação > 2000ms sustentada por > 5m dispara warning
+      - series: 'arkhe_federation_work_latency_ms_bucket{le="1000"}'
+        values: '0+50x15'
+      - series: 'arkhe_federation_work_latency_ms_bucket{le="2000"}'
+        values: '0+80x15'
+      - series: 'arkhe_federation_work_latency_ms_bucket{le="5000"}'
+        values: '0+100x15'
+      - series: 'arkhe_federation_work_latency_ms_bucket{le="+Inf"}'
+        values: '0+100x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheFederationLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: federation-work-latency
+              service: arkhe-runtime
+              service_name: arkhe-runtime
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Latência p95 elevada no trabalho federado do arkhe-runtime (> 2000ms por 5m)"
+              description: "A latência p95 da execução federada (arkhe_federation_work_latency_ms_bucket) excedeu 2000ms por >5m no arkhe-runtime. Correlacione com arkhe_federation_cognition_hedges_total e saúde dos hubs regionais."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkhefederationlatencyhigh"
+
+  - interval: 1m
+    input_series:
+      # Latência p95 da federação <= 2000ms (todas as amostras <= 1000ms): não deve disparar
+      - series: 'arkhe_federation_work_latency_ms_bucket{le="1000"}'
+        values: '0+100x15'
+      - series: 'arkhe_federation_work_latency_ms_bucket{le="2000"}'
+        values: '0+100x15'
+      - series: 'arkhe_federation_work_latency_ms_bucket{le="+Inf"}'
+        values: '0+100x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheFederationLatencyHigh
+        exp_alerts: []
+
 
 
 

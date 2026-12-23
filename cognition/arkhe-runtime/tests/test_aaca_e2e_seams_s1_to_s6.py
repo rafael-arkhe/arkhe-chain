@@ -59,6 +59,7 @@ from arkhe_runtime.aaca_gates import (
     REASON_REJECTED_UNLABELED_CLAIM,
     AacaGateVerdict,
     CalibrationEvidence,
+    DataSplitAuditEvidence,
     GateEvidenceBundle,
     derive_epistemic_state,
     sign_formal_proof_artifact,
@@ -380,6 +381,14 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
     # ------------------------------------------------------------------
     # 4. Seam S4: derivação de estado epistêmico na máquina de gates
     # ------------------------------------------------------------------
+    split_audit = DataSplitAuditEvidence(
+        split_strategy="temporal_grouped",
+        train_max_ts=NOW_TS - 1_000,
+        eval_min_ts=NOW_TS - 500,
+        group_overlap_count=0,
+        fit_scope="train_only",
+        dataset_manifest_sha256=manifest.dataset.dataset_digest,
+    )
     ev_g0 = sign_gate_evidence(
         evidence_id="ev-a20-ag0",
         algorithm_id="A20",
@@ -387,7 +396,7 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
         outcome=AacaGateVerdict.PASS,
         dependency_root_digest=dep_root,
         artifact_digest=card_a20_digest,
-        metrics={"card_verified": 1.0},
+        metrics={"card_verified": 1.0, **split_audit.to_metrics()},
         evaluated_at=NOW_TS - 60,
         expires_at=NOW_TS + 600,
         evaluator_id="independent-aaca-evaluator",
@@ -567,6 +576,7 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
         required_containment_level="L4",
         algorithm_id="A20",
         gate_id="A-G8",
+        signed_finality_receipt_digest=_sha256_text("signed-finality-receipt-a20-e2e-v1"),
     )
     req_formal = OperationalActionRequest(
         operation_id=_hex64("9"),
@@ -618,6 +628,7 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
             ext_receipt,
             now=NOW_TS + 3,
             observed_algorithm_card_digest=_hex64("4"),
+            observed_gate_verdicts_digest=derivation_formal.derivation_digest,
         )
     assert REASON_REJECTED_UNRECONCILED_FAILURE in exc_reconcile.value.reason
     assert controller.operation_state(req_formal.operation_id) == (

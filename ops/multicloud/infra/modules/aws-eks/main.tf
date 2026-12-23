@@ -249,6 +249,8 @@ resource "aws_security_group" "workload_plane" {
     protocol    = "tcp"
     cidr_blocks = var.private_subnet_cidrs
   }
+
+  tags = local.finops_tags
 }
 
 resource "aws_security_group" "data_plane" {
@@ -279,12 +281,15 @@ resource "aws_security_group" "data_plane" {
     protocol    = "tcp"
     cidr_blocks = var.data_subnet_cidrs
   }
+
+  tags = local.finops_tags
 }
 
 resource "aws_cloudwatch_log_group" "vpc_flow_logs" {
   count             = var.enable_flow_logs ? 1 : 0
   name              = "/aws/vpc/flow-logs/${var.name}"
   retention_in_days = 90
+  tags              = local.finops_tags
 }
 
 resource "aws_iam_role" "vpc_flow_logs" {
@@ -303,6 +308,8 @@ resource "aws_iam_role" "vpc_flow_logs" {
       }
     ]
   })
+
+  tags = local.finops_tags
 }
 
 resource "aws_iam_role_policy" "vpc_flow_logs" {
@@ -352,6 +359,7 @@ resource "aws_budgets_budget" "monthly" {
     values = [
       format("user:cost_center$%s", var.cost_center),
       format("user:environment$%s", var.environment),
+      format("user:module$%s", "aws-eks"),
     ]
   }
 

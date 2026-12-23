@@ -598,18 +598,30 @@ export type ClipboardLike = {
   writeText?: (text: string) => Promise<void>;
 };
 
+export type ClipboardCopyResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
 export const CLIPBOARD_UNAVAILABLE_ERROR =
   'A área de transferência não está disponível neste navegador.';
+
+export const CLIPBOARD_WRITE_ERROR =
+  'Não foi possível copiar para a área de transferência.';
 
 export async function copyTextToClipboard(
   text: string,
   clipboard: ClipboardLike | null | undefined = typeof navigator !== 'undefined'
     ? navigator.clipboard
     : undefined,
-): Promise<void> {
+): Promise<ClipboardCopyResult> {
   if (typeof clipboard?.writeText !== 'function') {
-    throw new Error(CLIPBOARD_UNAVAILABLE_ERROR);
+    return { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR };
   }
-  await clipboard.writeText(text);
+  try {
+    await clipboard.writeText(text);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: CLIPBOARD_WRITE_ERROR };
+  }
 }
 

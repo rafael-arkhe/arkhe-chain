@@ -5,6 +5,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import * as Tabs from '@radix-ui/react-tabs';
 import { CopyButton } from './copy-button';
 import { Notice } from './ui';
+import { triggerBlobDownload } from '@/lib/audit-client';
 
 type WasmModule = {
   default: () => Promise<unknown>;
@@ -244,15 +245,7 @@ export function SolanaSwapVerifier() {
   function downloadResultJson() {
     if (!formattedResult) return;
     const blob = new Blob([`${formattedResult}\n`], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    try {
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = buildSolanaSwapExportFilename(receiptId);
-      link.click();
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    triggerBlobDownload(blob, buildSolanaSwapExportFilename(receiptId));
   }
 
   async function runWasmCompile() {

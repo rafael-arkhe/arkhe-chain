@@ -32,6 +32,7 @@ from arkhe_runtime.aaca_gates import (
 )
 from arkhe_runtime.aaca_operational_seams import (
     GATE_TO_OPERATIONAL_EPISTEMIC_STATE,
+    REASON_REJECTED_ALGORITHM_MISMATCH,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
     REASON_REJECTED_NO_ADMISSION,
     REASON_REJECTED_UNRECONCILED_FAILURE,
@@ -399,6 +400,7 @@ def test_seam_s6_card_invalidation_triggers_compensate_and_hold() -> None:
         required_containment_level="L4",
         algorithm_id="A19",
         gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("c"),
     )
     req = _make_request(
         fixture,
@@ -443,6 +445,7 @@ def test_seam_s6_happy_path_commit_propagates_aaca_digests_and_keeps_rust_wire_p
         required_containment_level="L3",
         algorithm_id="A10",
         gate_id="A-G6",
+        signed_finality_receipt_digest=_hex64("4"),
     )
     req = _make_request(
         fixture,
@@ -537,7 +540,7 @@ def test_action_gate_client_enforces_seam_s5_fail_closed_before_executor() -> No
     assert rejected_weak.metadata["terminal_state"] == TERMINAL_STATE_G_FAIL
     assert calls == []
 
-    # Com FORMALLY_VERIFIED -> aprovado e digests propagados no ActionGateReceipt.
+    # Com FORMALLY_VERIFIED + signed_finality_receipt_digest -> aprovado e digests propagados no ActionGateReceipt.
     formal_receipt = AacaCompetenceReceiptRef(
         algorithm_card_digest=_hex64("7"),
         gate_verdicts_digest=_hex64("8"),
@@ -545,6 +548,7 @@ def test_action_gate_client_enforces_seam_s5_fail_closed_before_executor() -> No
         required_containment_level="L4",
         algorithm_id="A23",
         gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("9"),
     )
     approved = adapter.execute_action(
         goal="stabilize_cluster",
@@ -938,3 +942,237 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         fixture_l0["controller"].prepare_action(req_l0_rejected, now=NOW)
     assert exc_l0.value.reason == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
     assert exc_l0.value.invariant == "AACA-S5"
+
+
+def test_seam_s5_rejects_missing_algorithm_or_finality_and_s6_rejects_none_observed_digests() -> (
+    None
+):
+    """Guardrail 1: falha se qualquer guarda fail-closed de S5 (algorithm_id/finality) ou S6 (observed=None) for removida."""
+    # 1. Seam S5 via OperationalGovernanceController: algorithm_id ausente no recibo quando solicitado -> REJECTED_ALGORITHM_MISMATCH.
+    fixture_algo = _make_governance_fixture(containment_level="L2", aaca_algorithm_id="A3")
+    controller_algo: OperationalGovernanceController = fixture_algo["controller"]
+    receipt_without_algo = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("1"),
+        gate_verdicts_digest=_hex64("2"),
+        derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+        required_containment_level="L2",
+        algorithm_id=None,
+        gate_id="A-G2",
+    )
+    req_missing_algo = _make_request(
+        fixture_algo,
+        op_char="a",
+        prepare_id="prep-missing-algo",
+        idempotency_key="idem-missing-algo",
+        aaca_receipt=receipt_without_algo,
+        containment_level="L2",
+        aaca_algorithm_id="A3",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_missing_algo:
+        controller_algo.prepare_action(req_missing_algo, now=NOW)
+    assert exc_missing_algo.value.reason == REASON_REJECTED_ALGORITHM_MISMATCH
+    assert exc_missing_algo.value.invariant == "AACA-S5"
+
+    # 2. Seam S5 via OperationalGovernanceController e ActionGateClient:
+    #    L3/L4/L5 ou BOUNDED_VERIFIED/FORMALLY_VERIFIED sem signed_finality_receipt_digest -> REJECTED_NO_ADMISSION.
+    fixture_l3 = _make_governance_fixture(containment_level="L3", aaca_algorithm_id="A10")
+    controller_l3: OperationalGovernanceController = fixture_l3["controller"]
+    receipt_l3_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("3"),
+        gate_verdicts_digest=_hex64("4"),
+        derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
+        required_containment_level="L3",
+        algorithm_id="A10",
+        gate_id="A-G6",
+        signed_finality_receipt_digest=None,
+    )
+    req_l3_no_finality = _make_request(
+        fixture_l3,
+        op_char="b",
+        prepare_id="prep-l3-no-finality",
+        idempotency_key="idem-l3-no-finality",
+        aaca_receipt=receipt_l3_no_finality,
+        containment_level="L3",
+        aaca_algorithm_id="A10",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_l3_no_finality:
+        controller_l3.prepare_action(req_l3_no_finality, now=NOW)
+    assert exc_l3_no_finality.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_l3_no_finality.value.invariant == "AACA-S5"
+
+    # Mesmo em contenção L1, estado BOUNDED_VERIFIED/FORMALLY_VERIFIED exige signed_finality_receipt_digest.
+    fixture_l1 = _make_governance_fixture(containment_level="L1", aaca_algorithm_id="A10")
+    receipt_bounded_l1_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("3"),
+        gate_verdicts_digest=_hex64("4"),
+        derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
+        required_containment_level="L1",
+        algorithm_id="A10",
+        gate_id="A-G6",
+        signed_finality_receipt_digest=None,
+    )
+    req_bounded_l1 = _make_request(
+        fixture_l1,
+        op_char="c",
+        prepare_id="prep-bounded-l1-no-finality",
+        idempotency_key="idem-bounded-l1-no-finality",
+        aaca_receipt=receipt_bounded_l1_no_finality,
+        containment_level="L1",
+        aaca_algorithm_id="A10",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_bounded_l1:
+        fixture_l1["controller"].prepare_action(req_bounded_l1, now=NOW)
+    assert exc_bounded_l1.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_bounded_l1.value.invariant == "AACA-S5"
+
+    # ActionGateClient + EvmActionGateAdapter bloqueia L4 sem finality antes do executor.
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        require_aaca_receipt=True,
+        default_containment_level="L4",
+    )
+    adapter = EvmActionGateAdapter(client)
+    receipt_l4_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("5"),
+        gate_verdicts_digest=_hex64("6"),
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=None,
+    )
+    rejected_no_finality = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:ready",
+        action="apply_aaca_a23_policy",
+        telemetry={"cpu_usage": 0.25, "network_latency": 8.0},
+        step_index=0,
+        aaca_competence_receipt=receipt_l4_no_finality,
+        containment_level="L4",
+    )
+    assert rejected_no_finality.approved is False
+    assert rejected_no_finality.reason_code == REASON_REJECTED_NO_ADMISSION_HEX
+    assert rejected_no_finality.metadata["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert executor_calls == []
+
+    # Digest de finality adulterado para "0" * 64 também é rejeitado fail-closed em bind_action_gate.
+    binder = DefaultSeamS5ActionGateBinder()
+    tampered_zero_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("5"),
+        gate_verdicts_digest=_hex64("6"),
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("7"),
+    )
+    object.__setattr__(tampered_zero_finality, "signed_finality_receipt_digest", "0" * 64)
+    verdict_zero_finality = binder.bind_action_gate(
+        tampered_zero_finality,
+        requested_containment_level="L4",
+        algorithm_id="A23",
+    )
+    assert verdict_zero_finality.admitted is False
+    assert verdict_zero_finality.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    # 3. Seam S6 via DefaultSeamS6EffectLedgerReconciler: digests observados None nunca emitem RECONCILED/Commit.
+    reconciler = DefaultSeamS6EffectLedgerReconciler()
+    valid_l3_receipt = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("7"),
+        gate_verdicts_digest=_hex64("8"),
+        derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
+        required_containment_level="L3",
+        algorithm_id="A10",
+        gate_id="A-G6",
+        signed_finality_receipt_digest=_hex64("9"),
+    )
+
+    rec_both_none = reconciler.reconcile_effect(
+        operation_id=_hex64("1"),
+        expected_receipt_ref=valid_l3_receipt,
+        observed_algorithm_card_digest=None,
+        observed_gate_verdicts_digest=None,
+    )
+    assert rec_both_none.status == SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    assert rec_both_none.reconciled is False
+    assert rec_both_none.requires_hold is True
+    assert rec_both_none.recommended_ledger_state == "RECONCILIATION_REQUIRED"
+    assert REASON_REJECTED_UNRECONCILED_FAILURE in rec_both_none.reason
+    assert rec_both_none.observed_algorithm_card_digest is None
+    assert rec_both_none.observed_gate_verdicts_digest is None
+
+    rec_verdicts_none = reconciler.reconcile_effect(
+        operation_id=_hex64("2"),
+        expected_receipt_ref=valid_l3_receipt,
+        observed_algorithm_card_digest=valid_l3_receipt.algorithm_card_digest,
+        observed_gate_verdicts_digest=None,
+        compensate_on_divergence=True,
+    )
+    assert rec_verdicts_none.status == SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    assert rec_verdicts_none.reconciled is False
+    assert rec_verdicts_none.requires_hold is True
+    assert rec_verdicts_none.recommended_ledger_state == "Compensate"
+    assert rec_verdicts_none.observed_gate_verdicts_digest is None
+
+    rec_card_none = reconciler.reconcile_effect(
+        operation_id=_hex64("3"),
+        expected_receipt_ref=valid_l3_receipt,
+        observed_algorithm_card_digest=None,
+        observed_gate_verdicts_digest=valid_l3_receipt.gate_verdicts_digest,
+    )
+    assert rec_card_none.status == SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    assert rec_card_none.reconciled is False
+    assert rec_card_none.requires_hold is True
+    assert rec_card_none.recommended_ledger_state == "RECONCILIATION_REQUIRED"
+    assert rec_card_none.observed_algorithm_card_digest is None
+
+    # 4. Seam S6 via OperationalGovernanceController.confirm_external_effect:
+    #    omitir digests observados bloqueia Commit, move para RECONCILIATION_REQUIRED e aciona HOLD.
+    req_s6 = _make_request(
+        fixture_l3,
+        op_char="d",
+        prepare_id="prep-s6-missing-observed",
+        idempotency_key="idem-s6-missing-observed",
+        aaca_receipt=valid_l3_receipt,
+        containment_level="L3",
+        aaca_algorithm_id="A10",
+    )
+    decision_s6 = controller_l3.prepare_action(req_s6, now=NOW)
+    controller_l3.begin_execute(req_s6.operation_id, now=NOW + 1)
+    ext_receipt = sign_external_effect_receipt(
+        receipt_id="ext-rcpt-missing-observed",
+        operation_id=req_s6.operation_id,
+        prepare_id=req_s6.prepare_id,
+        idempotency_key=req_s6.idempotency_key,
+        envelope_digest=decision_s6.envelope_digest,
+        result_digest=_hex64("e"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 2,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fixture_l3["verifier_priv"],
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError) as exc_s6_missing:
+        controller_l3.confirm_external_effect(
+            req_s6.operation_id,
+            ext_receipt,
+            now=NOW + 3,
+            observed_algorithm_card_digest=None,
+            observed_gate_verdicts_digest=None,
+        )
+    assert REASON_REJECTED_UNRECONCILED_FAILURE in exc_s6_missing.value.reason
+    assert controller_l3.operation_state(req_s6.operation_id) == (
+        EffectLedgerState.RECONCILIATION_REQUIRED
+    )
+    assert controller_l3.authority_status == AuthorityStatus.HOLD
+    assert controller_l3.aaca_reconciliation_records[-1].status == (
+        SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    )

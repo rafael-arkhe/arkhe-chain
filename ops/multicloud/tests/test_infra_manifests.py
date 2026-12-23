@@ -548,8 +548,48 @@ class InfraManifestTests(unittest.TestCase):
         pgb = services["pgbouncer"]
         image = str(pgb.get("image", ""))
         self.assertIn("edoburu/pgbouncer", image)
+        digest_match = re.search(r"@sha256:([a-f0-9]{64})$", image)
+        self.assertIsNotNone(
+            digest_match,
+            f"Imagem edoburu/pgbouncer deve ser pinada por digest @sha256:<64-hex> válido (obtido: {image!r})",
+        )
+        assert digest_match is not None
+        digest_hex = digest_match.group(1)
+        synthetic_markers = (
+            "a0b1c2d3",
+            "12345678",
+            "01234567",
+            "deadbeef",
+            "cafebabe",
+            "feedface",
+            "baadf00d",
+            "abcdef01",
+            "f2a1c3d5",
+            "00000000",
+            "ffffffff",
+            "aaaaaaaa",
+        )
+        for marker in synthetic_markers:
+            self.assertNotIn(
+                marker,
+                digest_hex,
+                f"Digest SHA-256 de edoburu/pgbouncer não pode conter sequência sintética/placeholder ({marker!r}): {image!r}",
+            )
+        self.assertGreaterEqual(
+            len(set(digest_hex)),
+            8,
+            f"Digest SHA-256 de edoburu/pgbouncer possui diversidade hexadecimal insuficiente: {image!r}",
+        )
+        security_opt = pgb.get("security_opt")
+        self.assertIsInstance(
+            security_opt,
+            list,
+            'Serviço pgbouncer deve declarar `security_opt: ["no-new-privileges:true"]`.',
+        )
         self.assertIn(
-            "@sha256:", image, "Imagem edoburu/pgbouncer deve ser pinada por digest sha256"
+            "no-new-privileges:true",
+            security_opt,
+            'Serviço pgbouncer deve declarar `security_opt: ["no-new-privileges:true"]`.',
         )
         pgb_env = pgb.get("environment", {})
         self.assertEqual(pgb_env.get("POOL_MODE"), "transaction")
@@ -1930,6 +1970,33 @@ class InfraManifestTests(unittest.TestCase):
             self.assertIn("var.budget_alert_thresholds_pct", aws_budget_body)
             self.assertIn("aws_budgets_budget.monthly.id", module_texts[aws_mod])
 
+            cost_filter = re.search(
+                r"cost_filter\s*\{(?P<body>.*?)\n\s*\}",
+                aws_budget_body,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                cost_filter,
+                f"aws_budgets_budget.monthly em {aws_mod} deve declarar bloco cost_filter",
+            )
+            cost_filter_body = cost_filter.group("body")
+            self.assertRegex(cost_filter_body, r'name\s*=\s*"TagKeyValue"')
+            self.assertRegex(
+                cost_filter_body,
+                r'format\(\s*"user:cost_center\$%s"\s*,\s*var\.cost_center\s*\)',
+                f"cost_filter em {aws_mod} deve filtrar por user:cost_center",
+            )
+            self.assertRegex(
+                cost_filter_body,
+                r'format\(\s*"user:environment\$%s"\s*,\s*var\.environment\s*\)',
+                f"cost_filter em {aws_mod} deve filtrar por user:environment",
+            )
+            self.assertRegex(
+                cost_filter_body,
+                rf'(?:format\(\s*"user:module\$%s"\s*,\s*"{re.escape(aws_mod)}"\s*\)|"user:module\${re.escape(aws_mod)}")',
+                f"cost_filter em {aws_mod} deve isolar o orçamento por user:module${aws_mod}",
+            )
+
         azure_budget = re.search(
             r'resource\s+"azurerm_consumption_budget_resource_group"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
             module_texts["azure-aks"],
@@ -1947,6 +2014,113 @@ class InfraManifestTests(unittest.TestCase):
             "azurerm_consumption_budget_resource_group.monthly.id",
             module_texts["azure-aks"],
         )
+        azure_filter = re.search(
+            r"filter\s*\{(?P<body>.*?)\n\s{2}\}",
+            azure_budget_body,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            azure_filter,
+            "azurerm_consumption_budget_resource_group.monthly em azure-aks deve declarar bloco filter",
+        )
+        azure_filter_body = azure_filter.group("body")
+        self.assertRegex(
+            azure_filter_body,
+            r'tag\s*\{\s*name\s*=\s*"cost_center"\s*values\s*=\s*\[var\.cost_center\]\s*\}',
+            "filter em azure-aks deve filtrar por tag cost_center",
+        )
+        self.assertRegex(
+            azure_filter_body,
+            r'tag\s*\{\s*name\s*=\s*"environment"\s*values\s*=\s*\[var\.environment\]\s*\}',
+            "filter em azure-aks deve filtrar por tag environment",
+        )
+        self.assertRegex(
+            azure_filter_body,
+            r'tag\s*\{\s*name\s*=\s*"module"\s*values\s*=\s*\["azure-aks"\]\s*\}',
+            'filter em azure-aks deve isolar o orçamento com tag { name = "module" values = ["azure-aks"] }',
+        )
+
+        # 3b. Propagação de tags = local.finops_tags em recursos de rede/auditoria e política OPA
+        expected_tagged_resources = {
+            "aws-eks": (
+                ("aws_security_group", "workload_plane"),
+                ("aws_security_group", "data_plane"),
+                ("aws_cloudwatch_log_group", "vpc_flow_logs"),
+                ("aws_iam_role", "vpc_flow_logs"),
+                ("aws_flow_log", "this"),
+                ("aws_budgets_budget", "monthly"),
+            ),
+            "azure-aks": (
+                ("azurerm_kubernetes_cluster", "this"),
+                ("azurerm_network_security_group", "workload_plane"),
+                ("azurerm_network_security_group", "data_plane"),
+                ("azurerm_network_watcher_flow_log", "workload_plane"),
+                ("azurerm_network_watcher_flow_log", "data_plane"),
+            ),
+        }
+        for mod_name, resources in expected_tagged_resources.items():
+            tf_text = module_texts[mod_name]
+            for rtype, rname in resources:
+                res_match = re.search(
+                    rf'resource\s+"{re.escape(rtype)}"\s+"{re.escape(rname)}"\s*\{{(?P<body>.*?)\n\}}',
+                    tf_text,
+                    flags=re.DOTALL,
+                )
+                self.assertIsNotNone(
+                    res_match,
+                    f"Recurso {rtype}.{rname} ausente em {mod_name}/main.tf",
+                )
+                self.assertRegex(
+                    res_match.group("body"),
+                    r"\btags\s*=\s*local\.finops_tags\b",
+                    f"{rtype}.{rname} em {mod_name}/main.tf deve propagar tags = local.finops_tags",
+                )
+
+        tf_rego = TERRAFORM_REGO.read_text(encoding="utf-8")
+        tagged_types_match = re.search(
+            r"finops_tagged_resource_types\s*:=\s*\{(?P<body>.*?)\}",
+            tf_rego,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            tagged_types_match,
+            "terraform.rego deve declarar conjunto finops_tagged_resource_types",
+        )
+        tagged_types_body = tagged_types_match.group("body")
+        for required_rtype in (
+            "aws_s3_bucket",
+            "azurerm_storage_account",
+            "azurerm_kubernetes_cluster",
+            "aws_budgets_budget",
+            "aws_flow_log",
+            "aws_security_group",
+            "aws_cloudwatch_log_group",
+            "aws_iam_role",
+            "azurerm_network_security_group",
+            "azurerm_network_watcher_flow_log",
+        ):
+            self.assertIn(
+                f'"{required_rtype}"',
+                tagged_types_body,
+                f"terraform.rego finops_tagged_resource_types deve auditar {required_rtype}",
+            )
+
+        locals_finops_match = re.search(
+            r"locals_has_finops_tags\s+if\s*\{(?P<body>.*?)\}",
+            tf_rego,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            locals_finops_match,
+            "terraform.rego deve declarar regra locals_has_finops_tags",
+        )
+        locals_finops_body = locals_finops_match.group("body")
+        for required_key in ("cost_center", "environment", "module"):
+            self.assertIn(
+                f'"{required_key}"',
+                locals_finops_body,
+                f"terraform.rego locals_has_finops_tags deve exigir chave {required_key}",
+            )
 
         # 4. Propagação nos ambientes dev e routing
         dev_env = DEV_ENV_TF.read_text(encoding="utf-8")
@@ -3064,7 +3238,144 @@ class InfraManifestTests(unittest.TestCase):
             "networkpolicy.yaml deve restringir egress de DB ao Pooler (cnpg.io/poolerName: arkhe-postgres-pooler-rw, TCP 6432)",
         )
 
-        # 4. validate_cloud_manifests.py executa sem falhas
+        # 4. NATS JetStream HA (3 réplicas, headless DNS, porta 6222, PDB minAvailable: 2,
+        # spread zonal, sem arkhe-billing-api) e ausência de conflito spec.replicas vs HPA
+        nats_path = cloud_dir / "nats-jetstream.yaml"
+        hpa_pdb_path = cloud_dir / "hpa-pdb.yaml"
+        for path in (nats_path, hpa_pdb_path):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        self.assertNotIn(
+            "replicas",
+            deploy.get("spec", {}),
+            "deployment.yaml não deve fixar spec.replicas quando hpa-pdb.yaml define HPA para arkhe-verify-api",
+        )
+        hpa_docs = [
+            doc
+            for doc in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        hpa = next((d for d in hpa_docs if d.get("kind") == "HorizontalPodAutoscaler"), None)
+        self.assertIsNotNone(hpa, "hpa-pdb.yaml deve declarar HorizontalPodAutoscaler")
+        self.assertEqual(
+            hpa.get("spec", {}).get("scaleTargetRef", {}).get("name"),
+            "arkhe-verify-api",
+        )
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_contract", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        self.assertEqual(
+            val_mod.check_nats_jetstream_ha(nats_path),
+            [],
+            "nats-jetstream.yaml deve atender ao contrato HA de 3 nós",
+        )
+        self.assertEqual(
+            val_mod.check_deployment_hpa_replicas_conflict(deploy_path, hpa_pdb_path),
+            [],
+            "deployment.yaml não deve conflitar com HorizontalPodAutoscaler em hpa-pdb.yaml",
+        )
+
+        # Testes negativos/consumidor (fail-closed) para regressões de HA e HPA
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            base_nats_docs = [
+                doc
+                for doc in yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+                if isinstance(doc, dict)
+            ]
+
+            def _write_yaml_docs(target: Path, docs_list: list[dict]) -> Path:
+                target.write_text(
+                    yaml.safe_dump_all(docs_list, sort_keys=False),
+                    encoding="utf-8",
+                )
+                return target
+
+            with self.subTest("nats_replicas_lt_3_fails"):
+                mutated = yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+                mutated_docs = [d for d in mutated if isinstance(d, dict)]
+                for d in mutated_docs:
+                    if d.get("kind") == "StatefulSet":
+                        d["spec"]["replicas"] = 1
+                errs = val_mod.check_nats_jetstream_ha(
+                    _write_yaml_docs(tmp / "nats-low-replicas.yaml", mutated_docs)
+                )
+                self.assertTrue(
+                    any("replicas" in e for e in errs),
+                    f"Esperado erro para replicas < 3, obtido: {errs}",
+                )
+
+            with self.subTest("nats_missing_pdb_fails"):
+                no_pdb = [d for d in base_nats_docs if d.get("kind") != "PodDisruptionBudget"]
+                errs = val_mod.check_nats_jetstream_ha(
+                    _write_yaml_docs(tmp / "nats-no-pdb.yaml", no_pdb)
+                )
+                self.assertTrue(
+                    any("PodDisruptionBudget" in e for e in errs),
+                    f"Esperado erro sem PodDisruptionBudget, obtido: {errs}",
+                )
+
+            with self.subTest("nats_missing_zone_spread_fails"):
+                mutated_docs = [
+                    d
+                    for d in yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_docs:
+                    if d.get("kind") == "StatefulSet":
+                        d["spec"]["template"]["spec"].pop("topologySpreadConstraints", None)
+                errs = val_mod.check_nats_jetstream_ha(
+                    _write_yaml_docs(tmp / "nats-no-spread.yaml", mutated_docs)
+                )
+                self.assertTrue(
+                    any("topologySpreadConstraints" in e for e in errs),
+                    f"Esperado erro sem topologySpreadConstraints zonal, obtido: {errs}",
+                )
+
+            with self.subTest("nats_retired_billing_api_fails"):
+                mutated_text = nats_path.read_text(encoding="utf-8") + "\n# arkhe-billing-api\n"
+                retired_path = tmp / "nats-billing.yaml"
+                retired_path.write_text(mutated_text, encoding="utf-8")
+                errs = val_mod.check_nats_jetstream_ha(retired_path)
+                self.assertTrue(
+                    any("arkhe-billing-api" in e for e in errs),
+                    f"Esperado erro ao referenciar arkhe-billing-api, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_reintroducing_replicas_with_hpa_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["replicas"] = 3
+                conflict_deploy_path = tmp / "deployment-conflict.yaml"
+                conflict_deploy_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_hpa_replicas_conflict(
+                    conflict_deploy_path, hpa_pdb_path
+                )
+                self.assertTrue(
+                    any("spec.replicas" in e for e in errs),
+                    f"Esperado erro ao reintroduzir spec.replicas com HPA ativo, obtido: {errs}",
+                )
+
+        # 5. validate_cloud_manifests.py executa sem falhas
         val_res = subprocess.run(
             [sys.executable, "-B", str(validator_path)],
             capture_output=True,

@@ -92,4 +92,21 @@ export function paginateRows<T>(rows?: T[], requestedPage?: number, pageSize?: n
 export function escapeCsvCell(value: unknown): string;
 export function buildAuditCsv(rows?: AuditEvent[]): string;
 export function buildAuditJson(rows?: AuditEvent[], exportedAt?: string): string;
-export function triggerBlobDownload(content: string, mimeType: string, filename: string, env?: typeof globalThis): boolean;
+export const DEFAULT_BLOB_REVOKE_DELAY_MS: number;
+
+export type TriggerBlobDownloadOptions = {
+  env?: typeof globalThis;
+  revokeDelayMs?: number;
+};
+
+export function triggerBlobDownload(
+  blob: Blob,
+  filename: string,
+  options?: TriggerBlobDownloadOptions,
+): boolean;
+export function triggerBlobDownload(
+  content: string,
+  mimeType: string,
+  filename: string,
+  envOrOptions?: typeof globalThis | TriggerBlobDownloadOptions,
+): boolean;
