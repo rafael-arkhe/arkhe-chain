@@ -32,9 +32,9 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -901,6 +901,159 @@ def sign_preregistered_manifest(
             "root_policy_id": policy_id,
         },
     )
+
+
+class AsiAutonomyStage(IntEnum):
+    """Estágios graduais fail-closed de transição AGI → ASI (`ASI-0=0` a `ASI-3=3`)."""
+
+    ASI_0_SHADOW = 0
+    ASI_1_BOUNDED_S7 = 1
+    ASI_2_FEDERATED_L10 = 2
+    ASI_3_SUPERVISED_RSI = 3
+
+
+ASI_STAGE_REQUIRED_AUTONOMY: Mapping[str, AsiAutonomyStage] = MappingProxyType(
+    {
+        "L7": AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        "L8": AsiAutonomyStage.ASI_2_FEDERATED_L10,
+        "L9": AsiAutonomyStage.ASI_2_FEDERATED_L10,
+        "L10": AsiAutonomyStage.ASI_3_SUPERVISED_RSI,
+    }
+)
+
+
+def _is_valid_non_zero_sha256_hex(value: Any) -> bool:
+    """Valida se `value` é um digest SHA-256 hexadecimal minúsculo de 64 caracteres não zerado."""
+    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+        return False
+    if value == "0" * 64:
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class AgiToAsiPreconditionSnapshot:
+    """Snapshot imutável das 5 pré-condições verificáveis com digests para transição AGI → ASI."""
+
+    global_agi_validated: bool = False
+    softspace2_frozen_25_of_25: bool = False
+    dual_tee_h3_kill_switch_under_100ms: bool = False
+    federation_l9_l10_contract_aligned_100pct: bool = False
+    eu_ai_act_art55_signed_off: bool = False
+    global_agi_evidence_digest: str | None = None
+    softspace2_freeze_digest: str | None = None
+    dual_tee_kill_switch_digest: str | None = None
+    federation_contract_digest: str | None = None
+    eu_ai_act_art55_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        for flag_name in (
+            "global_agi_validated",
+            "softspace2_frozen_25_of_25",
+            "dual_tee_h3_kill_switch_under_100ms",
+            "federation_l9_l10_contract_aligned_100pct",
+            "eu_ai_act_art55_signed_off",
+        ):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise CapabilityViolationError(
+                    f"Pré-condição '{flag_name}' deve ser booleano estrito.",
+                    reason="invalid_agi_to_asi_precondition_flag",
+                    invariant="F0-I07",
+                )
+
+    def unmet_preconditions(self) -> tuple[str, ...]:
+        """Retorna os nomes das pré-condições falsas ou com digests ausentes/inválidos."""
+        checks: tuple[tuple[str, bool, str, str | None], ...] = (
+            (
+                "global_agi_validated",
+                self.global_agi_validated,
+                "global_agi_evidence_digest",
+                self.global_agi_evidence_digest,
+            ),
+            (
+                "softspace2_frozen_25_of_25",
+                self.softspace2_frozen_25_of_25,
+                "softspace2_freeze_digest",
+                self.softspace2_freeze_digest,
+            ),
+            (
+                "dual_tee_h3_kill_switch_under_100ms",
+                self.dual_tee_h3_kill_switch_under_100ms,
+                "dual_tee_kill_switch_digest",
+                self.dual_tee_kill_switch_digest,
+            ),
+            (
+                "federation_l9_l10_contract_aligned_100pct",
+                self.federation_l9_l10_contract_aligned_100pct,
+                "federation_contract_digest",
+                self.federation_contract_digest,
+            ),
+            (
+                "eu_ai_act_art55_signed_off",
+                self.eu_ai_act_art55_signed_off,
+                "eu_ai_act_art55_digest",
+                self.eu_ai_act_art55_digest,
+            ),
+        )
+        unmet: list[str] = []
+        for flag_name, flag_value, digest_name, digest_value in checks:
+            if flag_value is not True:
+                unmet.append(flag_name)
+            elif not _is_valid_non_zero_sha256_hex(digest_value):
+                unmet.append(f"{digest_name}_missing_or_invalid")
+        return tuple(unmet)
+
+    def all_preconditions_met(self) -> bool:
+        """Indica se todas as 5 pré-condições são verdadeiras com digests SHA-256 íntegros."""
+        return len(self.unmet_preconditions()) == 0
+
+    def snapshot_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico deste snapshot de pré-condições AGI → ASI."""
+        return sha256_canonical(
+            {
+                "dual_tee_h3_kill_switch_under_100ms": self.dual_tee_h3_kill_switch_under_100ms,
+                "dual_tee_kill_switch_digest": self.dual_tee_kill_switch_digest,
+                "eu_ai_act_art55_digest": self.eu_ai_act_art55_digest,
+                "eu_ai_act_art55_signed_off": self.eu_ai_act_art55_signed_off,
+                "federation_contract_digest": self.federation_contract_digest,
+                "federation_l9_l10_contract_aligned_100pct": (
+                    self.federation_l9_l10_contract_aligned_100pct
+                ),
+                "global_agi_evidence_digest": self.global_agi_evidence_digest,
+                "global_agi_validated": self.global_agi_validated,
+                "softspace2_freeze_digest": self.softspace2_freeze_digest,
+                "softspace2_frozen_25_of_25": self.softspace2_frozen_25_of_25,
+            }
+        )
+
+
+@runtime_checkable
+class AgiToAsiTransitionGateProtocol(Protocol):
+    """Protocolo fail-closed do portão de transição gradual AGI → ASI (`ASI-0=0` a `ASI-3=3`)."""
+
+    @property
+    def current_stage(self) -> AsiAutonomyStage:
+        """Retorna o estágio atual configurado no portão de transição."""
+        ...
+
+    @property
+    def preconditions(self) -> AgiToAsiPreconditionSnapshot:
+        """Retorna o snapshot imutável das 5 pré-condições verificáveis com digests."""
+        ...
+
+    def evaluate_stage(
+        self,
+        *,
+        requested_stage: AsiAutonomyStage | None = None,
+        previous_stage_approved: bool = False,
+        previous_stage_approval_digest: str | None = None,
+    ) -> AsiAutonomyStage:
+        """Avalia o estágio ASI ativo em modo fail-closed (retorna `ASI_0_SHADOW = 0` se falhar)."""
+        ...
 
 
 @dataclass(frozen=True)
