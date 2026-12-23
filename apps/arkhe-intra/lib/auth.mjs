@@ -96,6 +96,8 @@ function loadAccountSnapshot() {
   }
 }
 
+export const AUTH_SWEEP_INTERVAL_MS = 60_000;
+
 export function accounts() {
   return [...loadAccountSnapshot().byId.values()].map(cloneAccount);
 }
@@ -118,6 +120,18 @@ export function login(email, password) {
   const token = randomBytes(32).toString('hex');
   db().prepare('INSERT INTO sessions VALUES(?,?,?)').run(hash(token), user.id, Date.now() + 28800000);
   return { token, user: publicUser(user) };
+}
+/**
+ * Autentica credenciais de forma assíncrona fora do event loop (libuv threadpool).
+ * Mantém o mesmo contrato de retorno `{ token, user }` e erros `{ status: 401 | 429 }` de `login()`.
+ * @param {string} email
+ * @param {string} password
+ * @returns {Promise<{ token: string, user: ReturnType<typeof publicUser> }>}
+ */
+export async function loginAsync(email, password) {
+  void email;
+  void password;
+  throw Object.assign(new Error('loginAsync ainda não implementado.'), { status: 501 });
 }
 export function publicUser(user) { return { id: user.id, name: user.name, email: user.email, role: user.role, publicKey: user.publicKey }; }
 export function session(token) {
