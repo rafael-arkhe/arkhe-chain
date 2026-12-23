@@ -36,6 +36,9 @@ pub enum ChunkStorageError {
     Persistence(String),
 }
 
+/// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico no SQLite WAL.
+pub type PersistedRouterStateBytes = (Vec<u8>, Vec<u8>);
+
 /// Contrato de persistência de chunks endereçados por CIDv1 e do estado durável do roteador.
 pub trait ChunkStore: Send + Sync {
     fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError>;
@@ -44,7 +47,7 @@ pub trait ChunkStore: Send + Sync {
 
     /// Carrega atomicamente `(chain_cbor, replay_cbor)` persistidos para o roteador.
     /// Implementações que não suportam estado do roteador falham de forma fechada.
-    fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+    fn load_router_state(&self) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
         Err(ChunkStorageError::Persistence(
             "backend ChunkStore não implementa load_router_state".to_string(),
         ))
@@ -344,7 +347,9 @@ impl ChunkStorage {
     }
 
     /// Carrega atomicamente `(chain_cbor, replay_cbor)` do roteador persistidos no SQLite WAL.
-    pub fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+    pub fn load_router_state(
+        &self,
+    ) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
         self.store.load_router_state()
     }
 
