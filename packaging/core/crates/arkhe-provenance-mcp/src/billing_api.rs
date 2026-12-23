@@ -45,6 +45,7 @@ pub use crate::billing_stripe::{
     StripeCheckoutSession, StripeCustomer, StripeInvoiceRecord, StripePortalSession,
     StripeSummaryCache,
 };
+pub use arkhe_platform::LedgerMeterEvent;
 
 async fn load_tenant_account(
     state: &AppState,
@@ -1297,7 +1298,7 @@ pub fn execute_cobrar_1_real_skeleton(
         arkhe_platform::PspRail::Stripe => "walking-skeleton-stripe",
         arkhe_platform::PspRail::PixAutomaticoMed2 => "walking-skeleton-pix-med2",
     };
-    let meter_event = LedgerMeterEvent {
+    let meter_event = arkhe_platform::LedgerMeterEvent {
         tenant_id: receipt.tenant_id.clone(),
         seat: rail_seat.to_string(),
         idempotency_key: format!("single_use:{}", receipt.single_use_nonce_hex),
