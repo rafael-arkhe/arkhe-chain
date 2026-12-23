@@ -353,7 +353,7 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def _canonical_digest(payload: Mapping[str, Any]) -> str:
-    """Calcula SHA-256 canônico determinístico em RFC 8785 (JCS) do veredito e das evidências."""
+    """Calcula SHA-256 canônico fail-closed (`UTF-8 -> NFC -> JCS`) do veredito e das evidências."""
     return sha256_jcs_canonical(payload)
 
 

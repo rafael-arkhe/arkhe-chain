@@ -111,6 +111,14 @@
       "A-G3",
       "A-G4"
     ],
+    "ag0_split_audit": {
+      "split_strategy": "temporal",
+      "train_max_ts": 1760000000,
+      "eval_min_ts": 1760000050,
+      "group_overlap_count": 0,
+      "fit_scope": "train_only",
+      "dataset_manifest_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
     "ag5_a8_decision_tree": {
       "seed": 20261223,
       "n_bootstraps": 12,
@@ -191,13 +199,13 @@
   "epistemic_state_derivation_aaca_i9": {
     "without_formal_proof": {
       "expected_epistemic_state": "CALIBRATED_UNDER_SHIFT",
-      "expected_derivation_digest": "24d0f9a1d8994279df39f3461973a71c9d352ef4530d9b864e1be31b759344ea"
+      "expected_derivation_digest": "0da4c555da29a60d8418251ef91b002d9a05e00dcb7be0e1200073d57e9a6a43"
     },
     "with_formal_proof": {
       "expected_epistemic_state": "FORMALLY_VERIFIED",
-      "expected_derivation_digest": "3809a009fea0b4add66418ffed275c0817aab85de6d22f251a492f6425a57c18",
+      "expected_derivation_digest": "be81565158a681240daf80f35577799b9579fa64f3973012fa679452684a45d5",
       "required_containment_level": "L3",
-      "expected_receipt_ref_digest": "0d3a7e187566a012275f411e8343720ec97f276f9c9e983886b3007151e13694"
+      "expected_receipt_ref_digest": "af12614a15a0380c50b97723b17b7e5523084dd574db7820944c9ddaee10858f"
     }
   }
 }

@@ -38,6 +38,7 @@ from arkhe_runtime.aaca_gates import (
     AacaGateId,
     AacaGateVerdict,
     CalibrationEvidence,
+    DataSplitAuditEvidence,
     GateEvidenceBundle,
     derive_epistemic_state,
     evaluate_aaca_gate_matrix,
@@ -253,6 +254,7 @@ def test_aaca_conformance_v1_golden_vectors() -> None:
         ]
     )
     required_gates = tuple(AacaGateId(g) for g in gates_vec["ag0_to_ag4_required_gates"])
+    ag0_split_metrics = DataSplitAuditEvidence(**gates_vec["ag0_split_audit"]).to_metrics()
     evidences = {
         gate: sign_gate_evidence(
             evidence_id=f"ev-golden-{gate.value.lower()}",
@@ -261,7 +263,11 @@ def test_aaca_conformance_v1_golden_vectors() -> None:
             outcome=AacaGateVerdict.PASS,
             dependency_root_digest=dep_root,
             artifact_digest="2" * 64,
-            metrics={"ece": 0.03, "conformal_coverage": 0.94},
+            metrics=(
+                {"ece": 0.03, "conformal_coverage": 0.94, **ag0_split_metrics}
+                if gate is AacaGateId.A_G0
+                else {"ece": 0.03, "conformal_coverage": 0.94}
+            ),
             evaluated_at=gates_vec["evaluated_at"],
             expires_at=gates_vec["expires_at"],
             evaluator_id="evaluator-aaca-golden",
