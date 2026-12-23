@@ -1229,6 +1229,21 @@ fn parse_model_proto(buf: &[u8]) -> Result<OnnxGraph, NliModelError> {
 }
 
 impl OnnxGraph {
+    #[allow(dead_code)]
+    fn resolve_tensor<'a>(
+        &'a self,
+        activations: &'a HashMap<&'a str, Vec<f32>>,
+        name: &str,
+    ) -> Result<&'a [f32], NliModelError> {
+        if let Some(tensor) = activations.get(name) {
+            return Ok(tensor.as_slice());
+        }
+        self.initializers
+            .get(name)
+            .map(|tensor| tensor.data.as_slice())
+            .ok_or_else(|| NliModelError::InvalidOnnxFormat(format!("missing tensor: {name}")))
+    }
+
     fn run_cross_encoder(&self, features: &[f32; 8]) -> Result<[f64; 3], NliModelError> {
         let mut env: HashMap<String, Vec<f32>> = self
             .initializers
