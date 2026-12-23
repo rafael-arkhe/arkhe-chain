@@ -13,6 +13,7 @@ from provenance_extraction_harness import (  # noqa: E402
     extraction_stage,
     integration_stage,
     support_stage,
+    validate_model_revision,
 )
 
 
@@ -116,6 +117,33 @@ class StageBoundaries(unittest.TestCase):
         self.assertEqual(result["simulation"]["applied_rule"], "ASSERTION_UNSUPPORTED")
         self.assertEqual(result["simulation"]["released_payload"]["chunks"], [])
         self.assertEqual(before, f)
+
+    def test_validate_model_revision_accepts_40_hex_sha(self):
+        config = json.loads(
+            (ROOT / "tests/provenance-broker/extraction-harness/config.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pinned = config["model_revision"]
+        self.assertEqual(validate_model_revision(pinned), pinned)
+
+    def test_validate_model_revision_rejects_mutable_or_invalid_refs(self):
+        invalid_refs = [
+            "main",
+            "v1.0.0",
+            "",
+            "a" * 39,
+            "a" * 41,
+            "A" * 40,
+            "g" * 40,
+            "a" * 40 + "\n",
+            None,
+            123,
+        ]
+        for ref in invalid_refs:
+            with self.subTest(ref=ref):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    validate_model_revision(ref)
 
 
 if __name__ == "__main__":
