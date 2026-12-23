@@ -633,11 +633,7 @@ class DefaultSeamS5ActionGateBinder:
         min_required = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[effective_level]
         ref_digest = receipt_ref.receipt_ref_digest()
 
-        if (
-            req_algo is not None
-            and receipt_ref.algorithm_id is not None
-            and receipt_ref.algorithm_id != req_algo
-        ):
+        if req_algo is not None and receipt_ref.algorithm_id != req_algo:
             return SeamS5BindingVerdict(
                 admitted=False,
                 reason_code=REASON_REJECTED_ALGORITHM_MISMATCH,
@@ -660,6 +656,43 @@ class DefaultSeamS5ActionGateBinder:
                 gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
                 receipt_ref_digest=ref_digest,
             )
+
+        requires_finality_receipt = effective_level in ("L3", "L4", "L5") or (
+            receipt_ref.derived_epistemic_state
+            in (
+                AacaEpistemicState.BOUNDED_VERIFIED,
+                AacaEpistemicState.FORMALLY_VERIFIED,
+            )
+        )
+        if requires_finality_receipt:
+            if receipt_ref.signed_finality_receipt_digest is None:
+                return SeamS5BindingVerdict(
+                    admitted=False,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                    effective_containment_level=effective_level,
+                    minimum_required_epistemic_state=min_required,
+                    derived_epistemic_state=receipt_ref.derived_epistemic_state,
+                    algorithm_card_digest=receipt_ref.algorithm_card_digest,
+                    gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+                    receipt_ref_digest=ref_digest,
+                )
+            try:
+                validate_aaca_digest_hex(
+                    receipt_ref.signed_finality_receipt_digest,
+                    field_name="signed_finality_receipt_digest",
+                    invariant="AACA-S5",
+                )
+            except AacaOperationalSeamError:
+                return SeamS5BindingVerdict(
+                    admitted=False,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                    effective_containment_level=effective_level,
+                    minimum_required_epistemic_state=min_required,
+                    derived_epistemic_state=receipt_ref.derived_epistemic_state,
+                    algorithm_card_digest=receipt_ref.algorithm_card_digest,
+                    gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+                    receipt_ref_digest=ref_digest,
+                )
 
         return SeamS5BindingVerdict(
             admitted=True,
@@ -724,13 +757,13 @@ class DefaultSeamS6EffectLedgerReconciler:
                 observed_gate_verdicts_digest=observed_gate_verdicts_digest,
             )
 
-        card_diverged = (
-            observed_algorithm_card_digest is not None
-            and observed_algorithm_card_digest.strip().lower() != expected_card
+        card_diverged = observed_algorithm_card_digest is not None and (
+            not isinstance(observed_algorithm_card_digest, str)
+            or observed_algorithm_card_digest.strip().lower() != expected_card
         )
-        verdicts_diverged = (
-            observed_gate_verdicts_digest is not None
-            and observed_gate_verdicts_digest.strip().lower() != expected_verdicts
+        verdicts_diverged = observed_gate_verdicts_digest is not None and (
+            not isinstance(observed_gate_verdicts_digest, str)
+            or observed_gate_verdicts_digest.strip().lower() != expected_verdicts
         )
         if card_diverged or verdicts_diverged:
             parts: list[str] = []
@@ -751,6 +784,25 @@ class DefaultSeamS6EffectLedgerReconciler:
                 observed_gate_verdicts_digest=observed_gate_verdicts_digest,
             )
 
+        if observed_algorithm_card_digest is None or observed_gate_verdicts_digest is None:
+            missing_parts: list[str] = []
+            if observed_algorithm_card_digest is None:
+                missing_parts.append("missing_observed_algorithm_card_digest")
+            if observed_gate_verdicts_digest is None:
+                missing_parts.append("missing_observed_gate_verdicts_digest")
+            return SeamS6ReconciliationRecord(
+                operation_id=operation_id,
+                status=SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS,
+                reconciled=False,
+                requires_hold=True,
+                recommended_ledger_state=fallback_state,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{','.join(missing_parts)}",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=observed_algorithm_card_digest,
+                observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+            )
+
         return SeamS6ReconciliationRecord(
             operation_id=operation_id,
             status=SeamS6ReconciliationStatus.RECONCILED,
@@ -760,6 +812,6 @@ class DefaultSeamS6EffectLedgerReconciler:
             reason="aaca_seam_s6_reconciled",
             algorithm_card_digest=expected_card,
             gate_verdicts_digest=expected_verdicts,
-            observed_algorithm_card_digest=observed_algorithm_card_digest or expected_card,
-            observed_gate_verdicts_digest=observed_gate_verdicts_digest or expected_verdicts,
+            observed_algorithm_card_digest=observed_algorithm_card_digest.strip().lower(),
+            observed_gate_verdicts_digest=observed_gate_verdicts_digest.strip().lower(),
         )
