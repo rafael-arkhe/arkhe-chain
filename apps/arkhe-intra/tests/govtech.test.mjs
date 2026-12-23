@@ -164,6 +164,41 @@ test('GovTech: authenticated, signed, durable local workflow',async t=>{
   assert.deepEqual(cols,['seq','case_id','payload','previous','hash']);
   assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
  });
+ await t.test('incremental gov_events integrity, PK lookup 404, descending event slice and journal Set filter',async()=>{
+  const ownerState=await request('govtech','owner');
+  assert.equal(ownerState.status,200);
+  assert.equal(ownerState.value.integrity,true);
+  assert.equal(ownerState.value.eventCount,db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n);
+  assert.ok(ownerState.value.events.length>1&&ownerState.value.events.length<=100);
+  assert.ok(ownerState.value.events[0].seq>ownerState.value.events[1].seq);
+  assert.ok(ownerState.value.journal.length>=1);
+
+  const authorState=await request('govtech','author');
+  assert.equal(authorState.status,200);
+  assert.equal(authorState.value.integrity,true);
+  assert.deepEqual(authorState.value.events,[]);
+  const authorCaseIds=new Set(authorState.value.cases.map(item=>item.id));
+  assert.ok(authorState.value.journal.every(entry=>authorCaseIds.has(entry.caseId)));
+
+  // PK lookup returns 404 for unknown case id
+  assert.equal((await request('govtech/cases/00000000-0000-0000-0000-000000000000/challenge','reviewer')).status,404);
+
+  // Tampered newly appended gov_events row invalidates integrity immediately, then removing it resets watermark
+  const seqBefore=db().prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM gov_events').get().seq;
+  db().prepare("INSERT INTO gov_events(case_id, payload, previous, hash) VALUES(?, ?, ?, ?)").run(
+   c.id,
+   JSON.stringify({ domain:'arkhe-govtech/event/v1', at:new Date().toISOString(), actor:'mallory', action:'forged' }),
+   'f'.repeat(64),
+   'e'.repeat(64),
+  );
+  assert.equal((await request('govtech','owner')).value.integrity,false);
+  db().exec('DROP TRIGGER gov_event_no_delete');
+  const maxGovSeq=db().prepare('SELECT MAX(seq) AS seq FROM gov_events').get().seq;
+  db().prepare('DELETE FROM gov_events WHERE seq = ?').run(maxGovSeq);
+  db().prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'gov_events'").run(seqBefore);
+  db().exec("CREATE TRIGGER IF NOT EXISTS gov_event_no_delete BEFORE DELETE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;");
+  assert.equal((await request('govtech','owner')).value.integrity,true);
+ });
 });
 
 test('GovTech: blocks explicit CPF/email fail-closed, redacts residual PII and enforces retention boundary',async()=>{

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { db, transaction } from './store.mjs';
+import { createHashChainIntegrityChecker, db, transaction } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
 import { externalRelease, qualifications } from './govtech-gates.mjs';
 import {
@@ -33,7 +33,15 @@ const zero = '0'.repeat(64);
 export const agencies = [{ id:'administracao', name:'Secretaria de Administração', short:'SEAD' }, { id:'fazenda', name:'Secretaria da Fazenda', short:'SEFAZ' }, { id:'inovacao', name:'Secretaria de Ciência e Tecnologia', short:'SECTI' }];
 export const kinds = [{ id:'despesa', name:'Liquidação de despesa', target:'SIAFE · simulador' }, { id:'licitacao', name:'Triagem de licitação', target:'e-GP · simulador' }, { id:'atendimento', name:'Atendimento ao cidadão', target:'gov.br · simulador' }];
 const elevated = user => ['owner','reviewer'].includes(user.role);
+const initializedConnections = new WeakSet();
+const checkGovEventsIntegrity = createHashChainIntegrityChecker({
+  table: 'gov_events',
+  payloadColumn: 'payload',
+  genesisHash: zero,
+  hashFn: hash,
+});
 function init(connection = db()) {
+  if (initializedConnections.has(connection)) return;
   connection.exec(`CREATE TABLE IF NOT EXISTS gov_config(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gov_pilot(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gov_cases(id TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER);
@@ -51,13 +59,19 @@ function init(connection = db()) {
   const value = { revision:1, stopped:false, policies:agencies.map(a => ({ agency:a.id, limit:10000000, humanAbove:500000, maxItems:256 })) };
   connection.prepare('INSERT OR IGNORE INTO gov_config VALUES(1,?)').run(JSON.stringify(value));
   connection.prepare('INSERT OR IGNORE INTO gov_pilot VALUES(1,?)').run(JSON.stringify({revision:1,owner:'',targetDate:'',notes:'',controls:['problem','identity','connector','data','recovery'].map(id=>({id,state:'pending',evidence:''}))}));
+  initializedConnections.add(connection);
 }
 const config = () => JSON.parse(db().prepare('SELECT value FROM gov_config WHERE id=1').get().value);
 const save = (c, expiresAtMs = c.expiresAt ? Date.parse(c.expiresAt) : null, connection = db()) =>
   connection.prepare('INSERT INTO gov_cases(id,value,expires_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, expires_at=COALESCE(excluded.expires_at, gov_cases.expires_at)')
     .run(c.id, JSON.stringify(c), Number.isFinite(expiresAtMs) ? expiresAtMs : null);
 const all = () => db().prepare('SELECT value FROM gov_cases ORDER BY rowid DESC').all().map(r=>JSON.parse(r.value));
-function read(user,id) { const c=all().find(c=>c.id===id); fail(c && (elevated(user)||c.authorId===user.id),404,'Processo não encontrado.'); return c; }
+function read(user, id) {
+  const row = db().prepare('SELECT value FROM gov_cases WHERE id=?').get(id);
+  const c = row ? JSON.parse(row.value) : null;
+  fail(c && (elevated(user) || c.authorId === user.id), 404, 'Processo não encontrado.');
+  return c;
+}
 function append(user,action,c,payload={},connection=db()) {
   const previous=connection.prepare('SELECT hash FROM gov_events ORDER BY seq DESC LIMIT 1').get()?.hash||zero;
   const sanitizedPayload=redactPiiValue(payload);
@@ -105,10 +119,42 @@ function rejectExplicitPii(value, name) {
 }
 function text(value,min,max,name,{allowPii=false}={}) { fail(typeof value==='string'&&value.trim().length>=min&&value.length<=max,400,`Campo ${name} inválido.`);const trimmed=value.trim();if(!allowPii)rejectExplicitPii(trimmed,name);return trimmed; }
 export function govState(user) {
-  init(); const cfg=config(), cases=all().filter(c=>elevated(user)||c.authorId===user.id);
-  const logs=db().prepare('SELECT * FROM gov_events ORDER BY seq').all(); let previous=zero;
-  const integrity=logs.every(e=>{const valid=e.previous===previous&&hash(e.previous+'\n'+e.payload)===e.hash;previous=e.hash;return valid;});
-  return {user,agencies,kinds,config:cfg,cases,pilot:elevated(user)?JSON.parse(db().prepare('SELECT value FROM gov_pilot WHERE id=1').get().value):null,integrity,eventCount:logs.length,events:elevated(user)?logs.slice(-100).reverse().map(e=>({...e,event:JSON.parse(e.payload)})):[],journal:db().prepare('SELECT value FROM gov_journal ORDER BY rowid DESC').all().map(r=>JSON.parse(r.value)).filter(j=>cases.some(c=>c.id===j.caseId)),mode:'synthetic',organizationMode:'single-org',qualifications,connectors:[{name:'SIAFE / e-GP / SEI',state:'Simulado',detail:'Execução local persistente; nenhum ato enviado ao Estado.'},{name:'gov.br / ICP-Brasil',state:'Pendente',detail:'Sessão local e assinatura Ed25519; sem identidade jurídica validada.'},{name:'TEE / HSM nacional',state:'Pendente',detail:'Infraestrutura protegida não provisionada.'},{name:'SCITT / WIMSE / pós-quântica',state:'Planejado',detail:'Sem declaração de conformidade ou envelope híbrido.'}]};
+  const connection = db();
+  init(connection);
+  const cfg = config();
+  const cases = all().filter(c => elevated(user) || c.authorId === user.id);
+  const caseIds = new Set(cases.map(c => c.id));
+  const integrity = checkGovEventsIntegrity(connection);
+  const eventCount = connection.prepare('SELECT COUNT(*) AS count FROM gov_events').get().count;
+  const events = elevated(user)
+    ? connection.prepare('SELECT * FROM gov_events ORDER BY seq DESC LIMIT 100').all().map(e => ({ ...e, event: JSON.parse(e.payload) }))
+    : [];
+  const journal = connection
+    .prepare('SELECT value FROM gov_journal ORDER BY rowid DESC')
+    .all()
+    .map(r => JSON.parse(r.value))
+    .filter(j => caseIds.has(j.caseId));
+  return {
+    user,
+    agencies,
+    kinds,
+    config: cfg,
+    cases,
+    pilot: elevated(user) ? JSON.parse(connection.prepare('SELECT value FROM gov_pilot WHERE id=1').get().value) : null,
+    integrity,
+    eventCount,
+    events,
+    journal,
+    mode: 'synthetic',
+    organizationMode: 'single-org',
+    qualifications,
+    connectors: [
+      { name: 'SIAFE / e-GP / SEI', state: 'Simulado', detail: 'Execução local persistente; nenhum ato enviado ao Estado.' },
+      { name: 'gov.br / ICP-Brasil', state: 'Pendente', detail: 'Sessão local e assinatura Ed25519; sem identidade jurídica validada.' },
+      { name: 'TEE / HSM nacional', state: 'Pendente', detail: 'Infraestrutura protegida não provisionada.' },
+      { name: 'SCITT / WIMSE / pós-quântica', state: 'Planejado', detail: 'Sem declaração de conformidade ou envelope híbrido.' },
+    ],
+  };
 }
 export function govPilot(user,input) {
   init();fail(user.role==='owner',403,'Plano de piloto exige governança.');

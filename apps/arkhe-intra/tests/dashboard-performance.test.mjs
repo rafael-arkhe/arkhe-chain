@@ -17,6 +17,7 @@ const {
   events,
   eventCount,
   auditIntegrity,
+  createHashChainIntegrityChecker,
   documentCounts,
   documentSummaries,
   pendingTaskSummaries,
@@ -169,6 +170,15 @@ test('incremental auditIntegrity() handles rolled-back transactions, appended ta
   db().prepare('DELETE FROM events WHERE seq = ?').run(maxSeq);
   db().exec("CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;");
   assert.equal(auditIntegrity(), true);
+
+  // Strict identifier validation rejects disallowed tables, SQL injection payloads, and mismatched payload columns
+  assert.throws(() => createHashChainIntegrityChecker({ table: 'documents', payloadColumn: 'value' }), RangeError);
+  assert.throws(() => createHashChainIntegrityChecker({ table: 'events; DROP TABLE events', payloadColumn: 'value' }), RangeError);
+  assert.throws(() => createHashChainIntegrityChecker({ table: 'toString', payloadColumn: 'value' }), RangeError);
+  assert.throws(() => createHashChainIntegrityChecker({ table: 'events', payloadColumn: 'payload' }), RangeError);
+  assert.throws(() => createHashChainIntegrityChecker({ table: 'gov_events', payloadColumn: 'value' }), RangeError);
+  assert.throws(() => createHashChainIntegrityChecker({ table: 'events', payloadColumn: 'value', genesisHash: '' }), TypeError);
+  assert.throws(() => createHashChainIntegrityChecker({ table: 'events', payloadColumn: 'value', hashFn: null }), TypeError);
 });
 
 test('GET /api/dashboard supports mode=status, bounded limit, and rejects invalid query params with 400', async () => {

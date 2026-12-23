@@ -174,11 +174,53 @@ export function createHashChainIntegrityChecker({
   if (typeof hashFn !== 'function') {
     throw new TypeError('hashFn deve ser uma função.');
   }
-  return function checkHashChainIntegrity() {
-    throw new Error('createHashChainIntegrityChecker ainda não implementado.');
+  const watermarks = new WeakMap();
+  const statsSql = `SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM ${table}`;
+  const rowsSql = `SELECT seq, previous, ${payloadColumn} AS payload, hash FROM ${table} WHERE seq > ? ORDER BY seq`;
+
+  return function checkHashChainIntegrity(connection = db()) {
+    const stats = connection.prepare(statsSql).get();
+    const cached = watermarks.get(connection);
+    let startSeq = 0;
+    let checkedCount = 0;
+    let previous = genesisHash;
+    const canResume = Boolean(cached && cached.valid && stats.count >= cached.count && stats.maxSeq >= cached.seq);
+    if (canResume) {
+      if (stats.count === cached.count && stats.maxSeq === cached.seq) return true;
+      startSeq = cached.seq;
+      checkedCount = cached.count;
+      previous = cached.hash;
+    } else if (cached && !connection.isTransaction) {
+      watermarks.delete(connection);
+    }
+    let rows = connection.prepare(rowsSql).all(startSeq);
+    if (canResume && rows.length !== stats.count - checkedCount) {
+      startSeq = 0;
+      checkedCount = 0;
+      previous = genesisHash;
+      if (!connection.isTransaction) watermarks.delete(connection);
+      rows = connection.prepare(rowsSql).all(0);
+    }
+    let lastSeq = startSeq;
+    for (const row of rows) {
+      if (row.previous !== previous || hashFn(previous + '\n' + row.payload) !== row.hash) {
+        if (!connection.isTransaction) watermarks.delete(connection);
+        return false;
+      }
+      previous = row.hash;
+      lastSeq = row.seq;
+    }
+    if (!connection.isTransaction) {
+      watermarks.set(connection, { seq: lastSeq, count: stats.count, hash: previous, valid: true });
+    }
+    return true;
   };
 }
-const auditWatermarks = new WeakMap();
+const checkEventsIntegrity = createHashChainIntegrityChecker({
+  table: 'events',
+  payloadColumn: 'value',
+  genesisHash: GENESIS_HASH,
+});
 const DOCUMENT_PREVIEW_SELECT = `SELECT
   json_extract(value, '$.id') AS id,
   json_extract(value, '$.revision') AS revision,
@@ -475,40 +517,5 @@ export function* iterateEvents(filters = {}, chunkSize = 500) {
   }
 }
 export function auditIntegrity() {
-  const connection = db();
-  const stats = connection.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM events').get();
-  const cached = auditWatermarks.get(connection);
-  let startSeq = 0;
-  let checkedCount = 0;
-  let previous = GENESIS_HASH;
-  const canResume = Boolean(cached && cached.valid && stats.count >= cached.count && stats.maxSeq >= cached.seq);
-  if (canResume) {
-    if (stats.count === cached.count && stats.maxSeq === cached.seq) return true;
-    startSeq = cached.seq;
-    checkedCount = cached.count;
-    previous = cached.hash;
-  } else if (cached && !connection.isTransaction) {
-    auditWatermarks.delete(connection);
-  }
-  let rows = connection.prepare('SELECT seq, previous, value, hash FROM events WHERE seq > ? ORDER BY seq').all(startSeq);
-  if (canResume && rows.length !== stats.count - checkedCount) {
-    startSeq = 0;
-    checkedCount = 0;
-    previous = GENESIS_HASH;
-    if (!connection.isTransaction) auditWatermarks.delete(connection);
-    rows = connection.prepare('SELECT seq, previous, value, hash FROM events WHERE seq > ? ORDER BY seq').all(0);
-  }
-  let lastSeq = startSeq;
-  for (const row of rows) {
-    if (row.previous !== previous || digest(previous + '\n' + row.value) !== row.hash) {
-      if (!connection.isTransaction) auditWatermarks.delete(connection);
-      return false;
-    }
-    previous = row.hash;
-    lastSeq = row.seq;
-  }
-  if (!connection.isTransaction) {
-    auditWatermarks.set(connection, { seq: lastSeq, count: stats.count, hash: previous, valid: true });
-  }
-  return true;
+  return checkEventsIntegrity();
 }
