@@ -584,9 +584,25 @@ test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e
   );
 });
 
-test('Makefile acopla observability.test.mjs no alvo check-contracts', () => {
+function extractActiveYamlJobBlock(workflowYaml, jobName) {
+  const escaped = jobName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const startMatch = workflowYaml.match(new RegExp(`^  ${escaped}:\\s*$`, 'm'));
+  if (!startMatch || startMatch.index === undefined) return null;
+  const afterStart = workflowYaml.slice(startMatch.index + startMatch[0].length);
+  const nextJobMatch = afterStart.match(/\r?\n  [A-Za-z0-9_-]+:\s*(?:\r?\n|$)/);
+  const rawBlock = nextJobMatch && nextJobMatch.index !== undefined
+    ? afterStart.slice(0, nextJobMatch.index)
+    : afterStart;
+  return rawBlock
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+test('Makefile e ci.yml acoplam observability.test.mjs', () => {
   const makefileText = readFileSync(new URL('../../../Makefile', import.meta.url), 'utf8');
   const packageJson = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
+  const ciWorkflowText = readFileSync(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const match = makefileText.match(/^check-contracts:\s*\n((?:\t[^\n]*\n?)+)/m);
   assert.ok(match, 'Alvo `check-contracts:` não encontrado no Makefile.');
   assert.match(
@@ -598,6 +614,21 @@ test('Makefile acopla observability.test.mjs no alvo check-contracts', () => {
     String(packageJson.scripts?.['test:load:budgets'] ?? ''),
     /node --test apps\/arkhe-intra\/tests\/observability\.test\.mjs/,
     'Script `test:load:budgets` no package.json deve invocar `node --test apps/arkhe-intra/tests/observability.test.mjs`.',
+  );
+
+  const surfacesJob = extractActiveYamlJobBlock(ciWorkflowText, 'surfaces-and-wasm');
+  assert.ok(surfacesJob, 'Job `surfaces-and-wasm` não encontrado em `.github/workflows/ci.yml`.');
+  assert.match(
+    surfacesJob,
+    /\bpnpm\s+test:load:budgets\b/,
+    'Job `surfaces-and-wasm` em `.github/workflows/ci.yml` deve invocar `pnpm test:load:budgets`.',
+  );
+  const aggregatorJob = extractActiveYamlJobBlock(ciWorkflowText, 'ci-evidence-gate');
+  assert.ok(aggregatorJob, 'Job agregador `ci-evidence-gate` não encontrado em `.github/workflows/ci.yml`.');
+  assert.match(
+    aggregatorJob,
+    /^\s*-\s*surfaces-and-wasm\s*$/m,
+    'Job `ci-evidence-gate` em `.github/workflows/ci.yml` deve incluir `surfaces-and-wasm` em `needs`.',
   );
 });
 

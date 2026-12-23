@@ -91,7 +91,22 @@ test('contrato .lighthouserc.json declara budgets estritos de CWV e SEO', () => 
   assert.ok(seoOpts?.minScore >= 0.9, 'categories:seo deve ser >= 0.9');
 });
 
-test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao package.json/Makefile', () => {
+function extractActiveYamlJobBlock(workflowYaml, jobName) {
+  const escaped = jobName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const startMatch = workflowYaml.match(new RegExp(`^  ${escaped}:\\s*$`, 'm'));
+  if (!startMatch || startMatch.index === undefined) return null;
+  const afterStart = workflowYaml.slice(startMatch.index + startMatch[0].length);
+  const nextJobMatch = afterStart.match(/\r?\n  [A-Za-z0-9_-]+:\s*(?:\r?\n|$)/);
+  const rawBlock = nextJobMatch && nextJobMatch.index !== undefined
+    ? afterStart.slice(0, nextJobMatch.index)
+    : afterStart;
+  return rawBlock
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao package.json/Makefile/ci.yml', () => {
   const lhciPath = path.join(ROOT_DIR, '.lighthouserc.json');
   assert.ok(existsSync(lhciPath), '.lighthouserc.json ausente na raiz');
 
@@ -200,6 +215,29 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
     validateBlockMatch[1],
     /\btest:seo\b/,
     'Makefile alvo validate deve acoplar test:seo',
+  );
+
+  const ciWorkflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml');
+  assert.ok(existsSync(ciWorkflowPath), '.github/workflows/ci.yml ausente');
+  const ciWorkflow = readFileSync(ciWorkflowPath, 'utf8');
+  const surfacesJob = extractActiveYamlJobBlock(ciWorkflow, 'surfaces-and-wasm');
+  assert.ok(surfacesJob, '.github/workflows/ci.yml deve declarar job surfaces-and-wasm');
+  assert.match(
+    surfacesJob,
+    /\bpnpm\s+test:seo\b/,
+    '.github/workflows/ci.yml (job surfaces-and-wasm) deve invocar pnpm test:seo',
+  );
+  assert.match(
+    surfacesJob,
+    /\bpnpm\s+check:lhci\b/,
+    '.github/workflows/ci.yml (job surfaces-and-wasm) deve invocar pnpm check:lhci',
+  );
+  const aggregatorJob = extractActiveYamlJobBlock(ciWorkflow, 'ci-evidence-gate');
+  assert.ok(aggregatorJob, '.github/workflows/ci.yml deve declarar job agregador ci-evidence-gate');
+  assert.match(
+    aggregatorJob,
+    /^\s*-\s*surfaces-and-wasm\s*$/m,
+    '.github/workflows/ci.yml (ci-evidence-gate) deve exigir o job surfaces-and-wasm em needs',
   );
 });
 
