@@ -16,8 +16,6 @@ import json
 import math
 import os
 import sys
-import urllib.error
-import urllib.request
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
@@ -316,6 +314,16 @@ class HandoffSubmissionError(RuntimeError):
     """Erro disparado ao submeter ``WorkerExecutionRecord`` via HTTP ao ``arkhe-runtime``."""
 
 
+def _load_http_egress() -> Any:
+    try:
+        from arkhe_runtime import http_egress
+    except ImportError as exc:
+        raise HandoffSubmissionError(
+            "FAIL_CLOSED: helper HTTP compartilhado arkhe_runtime.http_egress indisponível."
+        ) from exc
+    return http_egress
+
+
 def submit_worker_execution_record(
     record: Mapping[str, Any],
     runtime_url: str,
@@ -326,50 +334,42 @@ def submit_worker_execution_record(
     """Valida e envia um ``WorkerExecutionRecord`` para ``POST /v1/cognition/handoff``.
 
     Opera em modo fail-closed: o registro é validado por
-    ``validate_worker_execution_record`` antes de qualquer chamada de rede.
+    ``validate_worker_execution_record`` antes de qualquer chamada de rede, e o
+    transporte HTTP delega exclusivamente ao helper compartilhado
+    ``arkhe_runtime.http_egress.post_bounded_json_object``.
     """
     validate_worker_execution_record(record)
     base = runtime_url.strip().rstrip("/")
     if not base:
         raise HandoffSubmissionError("runtime_url deve ser uma URL HTTP(S) não vazia.")
 
+    http_egress = _load_http_egress()
     endpoint = f"{base}/v1/cognition/handoff"
     payload = rsi_evidence.canonical_json_bytes(record)
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
+    headers: dict[str, str] | None = None
     if token and token.strip():
-        headers["Authorization"] = f"Bearer {token.strip()}"
+        headers = {"Authorization": f"Bearer {token.strip()}"}
 
-    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-            status = getattr(resp, "status", 200)
-            body = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise HandoffSubmissionError(
-            f"arkhe-runtime rejeitou POST /v1/cognition/handoff (HTTP {exc.code}): {detail}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise HandoffSubmissionError(
-            f"falha de transporte ao conectar em {endpoint}: {exc.reason}"
-        ) from exc
-
-    if not (200 <= status < 300):
-        raise HandoffSubmissionError(
-            f"arkhe-runtime retornou status inesperado HTTP {status}: {body}"
+        return http_egress.post_bounded_json_object(
+            endpoint,
+            payload,
+            headers=headers,
+            timeout_secs=timeout_secs,
+            allow_loopback_http=True,
         )
-
-    try:
-        parsed = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise HandoffSubmissionError(f"resposta JSON inválida de {endpoint}: {exc}") from exc
-
-    if not isinstance(parsed, dict):
-        raise HandoffSubmissionError("resposta do arkhe-runtime deve ser um objeto JSON.")
-    return parsed
+    except http_egress.HttpStatusError as exc:
+        raise HandoffSubmissionError(
+            f"arkhe-runtime rejeitou POST /v1/cognition/handoff (HTTP {exc.status_code}): {exc.detail}"
+        ) from exc
+    except http_egress.HttpTransportUnavailableError as exc:
+        raise HandoffSubmissionError(
+            f"falha de transporte ao conectar em {endpoint}: {exc}"
+        ) from exc
+    except http_egress.HttpEgressError as exc:
+        raise HandoffSubmissionError(
+            f"FAIL_CLOSED: violação de egress HTTP em {endpoint}: {exc}"
+        ) from exc
 
 
 def submit_worker_execution_record_file(
