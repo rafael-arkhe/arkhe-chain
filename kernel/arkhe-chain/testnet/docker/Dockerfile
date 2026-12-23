@@ -1,11 +1,11 @@
 # Align with the monorepo rust-toolchain (File::try_lock needs 1.89+).
-FROM rust:1.96.0-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 WORKDIR /usr/src/arkhe
 RUN apt-get update \
   && apt-get install -y --no-install-recommends pkg-config libssl-dev build-essential \
   && rm -rf /var/lib/apt/lists/*
 COPY . .
-RUN cargo build --release --bin arkhe-chain
+RUN cargo build --locked --release --bin arkhe-chain
 
 FROM debian:bookworm-slim
 RUN apt-get update \
