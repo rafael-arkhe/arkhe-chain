@@ -16,6 +16,8 @@ use std::fmt;
 
 /// Identificador de esquema para artefatos de governança SaaS.
 pub const SAAS_GOVERNANCE_SCHEMA: &str = "arkhe-saas-governance/v1";
+/// Identificador de esquema para decisão pré-condicional de pricing/coorte/grandfathering.
+pub const PRICING_GATE_DECISION_SCHEMA: &str = "arkhe-pricing-gate-decision/v1";
 
 const BPS_SCALE: i128 = 10_000;
 const MONTHS_PER_YEAR: i128 = 12;
@@ -1646,4 +1648,233 @@ pub fn validate_instrumentation_evolution(
         ));
     }
     Ok(())
+}
+
+/// Veredito do portão de pricing, plano, coorte e grandfathering (`saas_governance`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PricingGateVerdict {
+    /// Cobrança autorizada segundo política contínua de plano, coorte e grandfathering.
+    Allowed,
+    /// Cobrança negada em modo *fail-closed* por divergência de plano, coorte, moeda ou valor.
+    Denied,
+}
+
+/// Decisão pré-condicional obrigatória de pricing/coorte/grandfathering emitida por `saas_governance`.
+///
+/// Vincula o [`crate::charge_skeleton::ChargeCandidateAct`] (Passo 2) à política contínua de
+/// plano, coorte e grandfathering antes de qualquer execução no PSP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PricingGateDecision {
+    pub schema: String,
+    pub verdict: PricingGateVerdict,
+    pub tenant_id: String,
+    pub plan_tier: String,
+    pub cohort_id: String,
+    pub price_book_version: String,
+    pub currency: String,
+    pub authorized_amount_minor: i64,
+    pub grandfathered: bool,
+    pub evaluated_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_reason: Option<String>,
+}
+
+impl PricingGateDecision {
+    /// Construtor de contrato para uma decisão autorizada a partir de parâmetros canônicos.
+    #[allow(clippy::too_many_arguments)]
+    pub fn allowed(
+        tenant_id: impl Into<String>,
+        plan_tier: impl Into<String>,
+        cohort_id: impl Into<String>,
+        price_book_version: impl Into<String>,
+        currency: impl Into<String>,
+        authorized_amount_minor: i64,
+        grandfathered: bool,
+        evaluated_at_unix: i64,
+    ) -> Self {
+        Self {
+            schema: PRICING_GATE_DECISION_SCHEMA.to_string(),
+            verdict: PricingGateVerdict::Allowed,
+            tenant_id: tenant_id.into(),
+            plan_tier: plan_tier.into(),
+            cohort_id: cohort_id.into(),
+            price_book_version: price_book_version.into(),
+            currency: currency.into(),
+            authorized_amount_minor,
+            grandfathered,
+            evaluated_at_unix,
+            denial_reason: None,
+        }
+    }
+
+    /// Valida invariantes estruturais *fail-closed* da decisão de pricing/coorte/grandfathering.
+    pub fn validate(&self) -> Result<(), SaasGovernanceError> {
+        if self.schema != PRICING_GATE_DECISION_SCHEMA {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(format!(
+                "schema de PricingGateDecision desconhecido: '{}'",
+                self.schema
+            )));
+        }
+        if !is_valid_token(&self.tenant_id, 128) {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(
+                "tenant_id em PricingGateDecision deve ser não vazio e ASCII gráfico".into(),
+            ));
+        }
+        if !is_valid_token(&self.plan_tier, 64) {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(
+                "plan_tier em PricingGateDecision deve ser não vazio e ASCII gráfico".into(),
+            ));
+        }
+        if !is_valid_token(&self.cohort_id, 64) || looks_like_signup_date_predicate(&self.cohort_id)
+        {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(format!(
+                "cohort_id '{}' inválido em PricingGateDecision",
+                self.cohort_id
+            )));
+        }
+        if !is_valid_token(&self.price_book_version, 64) {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(
+                "price_book_version em PricingGateDecision deve ser não vazio e ASCII gráfico"
+                    .into(),
+            ));
+        }
+        if !is_valid_currency(&self.currency) {
+            return Err(SaasGovernanceError::CurrencyMismatch {
+                expected: "ISO-4217 (3 letras maiúsculas)".into(),
+                found: self.currency.clone(),
+            });
+        }
+        if self.evaluated_at_unix < 0 {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(
+                "evaluated_at_unix em PricingGateDecision não pode ser negativo".into(),
+            ));
+        }
+        match self.verdict {
+            PricingGateVerdict::Allowed => {
+                if self.authorized_amount_minor <= 0 {
+                    return Err(SaasGovernanceError::NonPositiveDenominator {
+                        field: "authorized_amount_minor",
+                        value: self.authorized_amount_minor,
+                    });
+                }
+                if self.denial_reason.is_some() {
+                    return Err(SaasGovernanceError::InvalidCohortPolicy(
+                        "PricingGateDecision autorizada não pode conter denial_reason".into(),
+                    ));
+                }
+            }
+            PricingGateVerdict::Denied => {
+                if self.authorized_amount_minor < 0 {
+                    return Err(SaasGovernanceError::NegativeAmount {
+                        field: "authorized_amount_minor",
+                        value: self.authorized_amount_minor,
+                    });
+                }
+                if self
+                    .denial_reason
+                    .as_deref()
+                    .is_none_or(|reason| reason.trim().is_empty())
+                {
+                    return Err(SaasGovernanceError::InvalidCohortPolicy(
+                        "PricingGateDecision negada exige denial_reason não vazio".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Avalia fail-closed o portão de pricing/plano/coorte/grandfathering antes do `Candidate Act`.
+///
+/// Valida a configuração de boot (`validate_pricing_boot_config`), resolve a política contínua
+/// da coorte e entitlements efetivos (`resolve_effective_entitlements`), e verifica se o plano,
+/// a moeda e o valor solicitados são compatíveis com a coorte (incluindo grandfathering).
+pub fn evaluate_pricing_gate(
+    config: &PricingBootConfig,
+    tenant_id: &str,
+    cohort_id: &str,
+    requested_plan_tier: &str,
+    requested_amount_minor: i64,
+    requested_currency: &str,
+    now: DateTime<Utc>,
+) -> Result<PricingGateDecision, SaasGovernanceError> {
+    validate_pricing_boot_config(config, now)?;
+    let effective = resolve_effective_entitlements(config, tenant_id, cohort_id, now)?;
+    let cohort_policy = config
+        .cohort_policies
+        .iter()
+        .find(|p| p.cohort_id == cohort_id)
+        .ok_or_else(|| {
+            SaasGovernanceError::InvalidCohortPolicy(format!(
+                "coorte '{cohort_id}' não encontrada na política contínua de pricing"
+            ))
+        })?;
+    let grandfathered = !cohort_policy.grandfathered_features.is_empty();
+    let evaluated_at_unix = now.timestamp();
+
+    let deny = |reason: String| -> Result<PricingGateDecision, SaasGovernanceError> {
+        let decision = PricingGateDecision {
+            schema: PRICING_GATE_DECISION_SCHEMA.to_string(),
+            verdict: PricingGateVerdict::Denied,
+            tenant_id: effective.tenant_id.clone(),
+            plan_tier: effective.plan_tier.clone(),
+            cohort_id: effective.cohort_id.clone(),
+            price_book_version: effective.price_book_version.clone(),
+            currency: effective.currency.clone(),
+            authorized_amount_minor: 0,
+            grandfathered,
+            evaluated_at_unix,
+            denial_reason: Some(reason),
+        };
+        decision.validate()?;
+        Ok(decision)
+    };
+
+    if requested_plan_tier != effective.plan_tier {
+        return deny(format!(
+            "plano solicitado '{}' diverge do plano da coorte '{}' ('{}')",
+            requested_plan_tier, effective.cohort_id, effective.plan_tier
+        ));
+    }
+    if requested_currency != effective.currency {
+        return deny(format!(
+            "moeda solicitada '{}' diverge da moeda da coorte '{}' ('{}')",
+            requested_currency, effective.cohort_id, effective.currency
+        ));
+    }
+    if requested_amount_minor <= 0 {
+        return deny(format!(
+            "valor solicitado {} deve ser estritamente positivo",
+            requested_amount_minor
+        ));
+    }
+    let matches_base =
+        effective.monthly_base_minor > 0 && requested_amount_minor == effective.monthly_base_minor;
+    let matches_unit =
+        effective.unit_price_minor > 0 && requested_amount_minor == effective.unit_price_minor;
+    if !matches_base && !matches_unit {
+        return deny(format!(
+            "valor solicitado {} não corresponde ao preço autorizado da coorte '{}' (base={}, unit={})",
+            requested_amount_minor,
+            effective.cohort_id,
+            effective.monthly_base_minor,
+            effective.unit_price_minor
+        ));
+    }
+
+    let decision = PricingGateDecision::allowed(
+        effective.tenant_id,
+        effective.plan_tier,
+        effective.cohort_id,
+        effective.price_book_version,
+        effective.currency,
+        requested_amount_minor,
+        grandfathered,
+        evaluated_at_unix,
+    );
+    decision.validate()?;
+    Ok(decision)
 }

@@ -41,9 +41,11 @@ pub use broker::{
 };
 pub use charge_skeleton::{
     ChargeCandidateAct, ChargeError, ChargeReceiptV1H5, ChargeSink, DeterministicChargeEngine,
-    FinalitySinkState, G0GateDecision, Med2DisputePolicy, PspRail, PspSettlementProof,
-    Ring6Attestation, Ring6PolicyContext, Ring6Verdict, SimulatedPixAutomaticoMed2Sink,
-    SimulatedStripeSink, SingleUseChargeToken, SingleUseReplayGuard, CHARGE_CANDIDATE_ACT_SCHEMA,
+    ExternalReceiptVerificationSpec, ExternalVerificationVerdict, FinalitySinkState,
+    G0GateDecision, Med2DisputePolicy, PspRail, PspSettlementProof, Ring6Attestation,
+    Ring6PolicyContext, Ring6Verdict, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink,
+    SingleUseChargeToken, SingleUseReplayGuard, CHARGE_CANDIDATE_ACT_SCHEMA,
+    CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA, CHARGE_RECEIPT_EXTERNAL_VERIFIER_SPEC_SCHEMA,
     CHARGE_RECEIPT_V1_H5_SCHEMA, CHARGE_SINGLE_USE_SCHEMA, RING6_CANONICAL_ESCALATION_PATH,
     V1_H5_RECONCILIATION_ROUTE, WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
 };
@@ -57,15 +59,16 @@ pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
 };
 pub use saas_governance::{
-    resolve_effective_entitlements, revenue_gate_descriptor, validate_discovery_icp,
-    validate_gtm_motion, validate_instrumentation_evolution, validate_mvp_kill_criteria,
-    validate_pricing_boot_config, validate_versioned_instrumentation, CacPaybackInput,
-    CacPaybackReport, CohortPricingPolicy, ContributionMarginInput, DiscoveryIcpSpec,
-    EffectiveEntitlements, ExpiringGrant, GtmMotionKind, GtmMotionSpec,
+    evaluate_pricing_gate, resolve_effective_entitlements, revenue_gate_descriptor,
+    validate_discovery_icp, validate_gtm_motion, validate_instrumentation_evolution,
+    validate_mvp_kill_criteria, validate_pricing_boot_config, validate_versioned_instrumentation,
+    CacPaybackInput, CacPaybackReport, CohortPricingPolicy, ContributionMarginInput,
+    DiscoveryIcpSpec, EffectiveEntitlements, ExpiringGrant, GtmMotionKind, GtmMotionSpec,
     InstrumentationEvolutionSpec, LtvCacInput, LtvCacReport, LtvMethod, MetricDefinitionVersion,
     MrrArrReport, MvpKillCriteriaSpec, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
-    RetentionCohortInput, RetentionReport, RevenueGateDescriptor, RevenueGateId,
-    SaasGovernanceError, SaasMetricsRegistry, VersionedInstrumentationSpec, REVENUE_GATE_CATALOG,
+    PricingGateDecision, PricingGateVerdict, RetentionCohortInput, RetentionReport,
+    RevenueGateDescriptor, RevenueGateId, SaasGovernanceError, SaasMetricsRegistry,
+    VersionedInstrumentationSpec, PRICING_GATE_DECISION_SCHEMA, REVENUE_GATE_CATALOG,
     SAAS_GOVERNANCE_SCHEMA,
 };
 
