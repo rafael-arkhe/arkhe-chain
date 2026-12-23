@@ -1127,10 +1127,10 @@ function EquipeContent() {
                   <table className="equipe-table">
                     <thead>
                       <tr>
-                        <th>Nome</th>
-                        <th>Papel</th>
-                        <th>Status</th>
-                        <th>Fingerprint BLAKE3</th>
+                        <th scope="col">Nome</th>
+                        <th scope="col">Papel</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Fingerprint BLAKE3</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1604,12 +1604,12 @@ function EquipeContent() {
                   <table className="equipe-table">
                     <thead>
                       <tr>
-                        <th>E-mail</th>
-                        <th>Papel</th>
-                        <th>Status</th>
-                        <th>Emitido em</th>
-                        <th>Detalhes</th>
-                        <th>Ações</th>
+                        <th scope="col">E-mail</th>
+                        <th scope="col">Papel</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Emitido em</th>
+                        <th scope="col">Detalhes</th>
+                        <th scope="col">Ações</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1891,10 +1891,10 @@ function EquipeContent() {
                   <table>
                     <thead>
                       <tr>
-                        <th>Identidade</th>
-                        <th>Papel</th>
-                        <th>Decisão</th>
-                        <th>Data</th>
+                        <th scope="col">Identidade</th>
+                        <th scope="col">Papel</th>
+                        <th scope="col">Decisão</th>
+                        <th scope="col">Data</th>
                       </tr>
                     </thead>
                     <tbody>

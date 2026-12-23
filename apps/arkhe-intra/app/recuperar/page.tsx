@@ -27,7 +27,11 @@ export default function Recovery() {
   }, []);
 
   return (
-    <main className="main-content">
+    <>
+      <a className="skip" href="#conteudo">
+        Pular para o conteúdo
+      </a>
+      <main id="conteudo" tabIndex={-1} className="main-content">
       <section className="panel">
         <h1>Recuperar acesso</h1>
         <p>
@@ -201,6 +205,7 @@ export default function Recovery() {
         </p>
         <Link href="/login">Voltar ao login</Link>
       </section>
-    </main>
+      </main>
+    </>
   );
 }

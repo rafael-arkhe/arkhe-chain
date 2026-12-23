@@ -5,7 +5,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends pkg-config libssl-dev build-essential \
   && rm -rf /var/lib/apt/lists/*
 COPY . .
-RUN cargo build --locked --release --bin arkhe-chain
+RUN cargo build --release --locked --bin arkhe-chain
 
 FROM debian:bookworm-slim
 RUN apt-get update \
