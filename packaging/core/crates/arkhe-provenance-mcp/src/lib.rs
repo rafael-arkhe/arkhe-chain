@@ -519,12 +519,10 @@ pub struct AppState {
 impl AppState {
     /// Valida a configuração de boot de pricing, coortes, grants e feature flags (`M-S19`–`M-S21`).
     pub fn validate_pricing_boot_config_at(
-        _config: &arkhe_platform::PricingBootConfig,
-        _boot_at: chrono::DateTime<chrono::Utc>,
+        config: &arkhe_platform::PricingBootConfig,
+        boot_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), arkhe_platform::SaasGovernanceError> {
-        // Contrato de boot exposto antes da conexão (wiring) com
-        // `arkhe_platform::validate_pricing_boot_config`.
-        Ok(())
+        arkhe_platform::validate_pricing_boot_config(config, boot_at)
     }
 
     /// Construtor de [`AppState`] que exige validação de boot de pricing/flags
