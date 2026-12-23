@@ -51,22 +51,20 @@ class SqlMigrationsZeroDowntimeTests(unittest.TestCase):
 
         self.assertIn("ask_verified_pending_idx", concurrently_dropped)
         self.assertIn("ask_verified_outbox_claimable_idx", concurrently_dropped)
-        self.assertIn(
-            "ask_verified_claimable_idx",
-            concurrently_dropped,
-            "ask_verified_claimable_idx must be dropped via DROP INDEX CONCURRENTLY (migration 018 contract phase)",
+        self.assertIn("ask_verified_claimable_idx", concurrently_dropped)
+        legacy_drop_path = concurrently_dropped["ask_verified_claimable_idx"]
+        legacy_drop_first_line = (
+            legacy_drop_path.read_text(encoding="utf-8").splitlines()[0].strip().lower()
         )
-        legacy_drop_file = concurrently_dropped["ask_verified_claimable_idx"]
-        first_line = legacy_drop_file.read_text(encoding="utf-8").splitlines()[0].strip().lower()
         self.assertEqual(
-            first_line,
+            legacy_drop_first_line,
             "-- no-transaction",
-            f"{legacy_drop_file.name} drops ask_verified_claimable_idx CONCURRENTLY and must start with '-- no-transaction'",
+            f"{legacy_drop_path.name} drops ask_verified_claimable_idx CONCURRENTLY and must begin with '-- no-transaction'",
         )
         self.assertEqual(
             active_partial_indexes,
             {"ask_verified_claimable_custody_idx"},
-            "ask_verified_outbox must retain only ask_verified_claimable_custody_idx as active partial index (WHERE published_at IS NULL)",
+            "ask_verified_outbox must retain only ask_verified_claimable_custody_idx as active published_at IS NULL partial index",
         )
 
     def test_concurrent_index_drops_disable_transactions(self) -> None:
@@ -83,8 +81,8 @@ class SqlMigrationsZeroDowntimeTests(unittest.TestCase):
                 )
         self.assertGreaterEqual(
             len(concurrent_files),
-            2,
-            "expected at least 2 zero-downtime DROP INDEX CONCURRENTLY migrations",
+            3,
+            "expected at least 3 zero-downtime CONCURRENTLY migrations",
         )
 
     def test_dead_outbox_lease_columns_dropped_and_unreferenced_in_src(self) -> None:

@@ -440,8 +440,8 @@ async fn pgvector_hnsw_ef_search_and_outbox_schema_cleanup_live() {
 
     let (journal, admin, schema) = support::fixture().await;
 
-    // 1. Verifica no catálogo real do PostgreSQL que os 3 índices parciais legados foram removidos
-    //    e apenas ask_verified_claimable_custody_idx permanece ativo para published_at IS NULL em ask_verified_outbox.
+    // 1. Verifica no catálogo real do PostgreSQL que os índices redundantes/legados foram removidos
+    //    e apenas o índice canônico ask_verified_claimable_custody_idx permanece ativo em ask_verified_outbox.
     let indexes: Vec<(String,)> = sqlx::query_as(
         "SELECT indexname FROM pg_indexes \
          WHERE schemaname = $1 AND tablename = 'ask_verified_outbox' \
@@ -462,7 +462,7 @@ async fn pgvector_hnsw_ef_search_and_outbox_schema_cleanup_live() {
     );
     assert!(
         !index_names.contains(&"ask_verified_claimable_idx"),
-        "índice legado ask_verified_claimable_idx ainda presente após fase contract da migração 018: {index_names:?}"
+        "índice legado sobreposto ask_verified_claimable_idx ainda presente: {index_names:?}"
     );
     assert!(
         index_names.contains(&"ask_verified_claimable_custody_idx"),

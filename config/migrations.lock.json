@@ -46,7 +46,7 @@
         "20261222000001_kafka_quarantine_retention.sql": "69e207752a609a5140283d031c67a78fcc2d27e238b8a95cfddcd413b2fa49db",
         "20261222000002_kafka_quarantine_expires_at_idx.sql": "06c0a0baeaa78f6a68f10e28086b9dc47feedb7fb8f44bc1af160370904fa317",
         "20261222000003_kafka_quarantine_purge_batched.sql": "48a173690eeec02204f8c6ac323c6e746f6e0e797dfe3eac4930bab437921cac",
-        "20261222000004_outbox_drop_legacy_claimable_idx_concurrently.sql": "87f9846779e10cd7df0360e81d068c6187aca18f8e51cab8c3f4dcf363018dc5"
+        "20261222000004_outbox_drop_legacy_claimable_idx_concurrently.sql": "d983fe97b943dbe51bda439545b6ec7930b1bb52cb990d98f6447017ef1c12fc"
       }
     },
     "arkhe-custody": {

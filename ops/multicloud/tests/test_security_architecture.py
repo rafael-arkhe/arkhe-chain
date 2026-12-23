@@ -329,10 +329,18 @@ def test_stride_auditor_enforces_ring0_6_and_agentic_surfaces() -> None:
         "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::EgressDlpScanner",
         "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::_TenantQuotaGuard",
         "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
+        "cognition/arkhe-rag/src/retrieval.rs::RetrievalSecurityContext",
+        "cognition/arkhe-rag/src/lgpd_retention.rs::LgpdTombstoneStore",
+        "cognition/arkhe-rag/src/lgpd_retention.rs::ChunkRetentionMetadata",
         "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
         "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
         "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
+        "p2p/services/hyperspace-node/src/bootstrap.rs::CommitteeManifest",
+        "p2p/services/hyperspace-node/src/consensus.rs::open_with_key_providers_and_validators",
         "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
+        "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
+        "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex",
+        "p2p/services/omninode/src/router_config.rs::OmniNodeRouterConfig",
         "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
         "ops/multicloud/policies/terraform.rego::has_forbidden_cidr",
     }
@@ -351,6 +359,10 @@ def test_stride_auditor_enforces_ring0_6_and_agentic_surfaces() -> None:
         "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop_mcp.rs::DesktopSandboxPolicy",
         "quadratic-agi/packages/agi-core/src/agi_core/runtime_client.py::VisionGatewayClient",
         "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::GovernanceMandate",
+        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::AibomDocument",
+        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::verify_aibom_document",
+        "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::WorkloadAttestedReceipt",
+        "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::verify_workload_receipt",
     }
     registered_external = {
         anchor

@@ -793,7 +793,8 @@ async fn test_partitioned_chunks_preserves_force_rls_and_tenant_pruning() {
         );
     }
 
-    // 2. Verify outbox cleanup removed redundant partial indexes (including legacy ask_verified_claimable_idx) and dead lease columns.
+    // 2. Verify outbox cleanup removed redundant partial indexes (including legacy
+    //    ask_verified_claimable_idx) and dead lease columns.
     let outbox_partial_indexes: Vec<(String,)> = sqlx::query_as(
         "SELECT indexname FROM pg_indexes \
          WHERE schemaname = $1 \
@@ -808,7 +809,7 @@ async fn test_partitioned_chunks_preserves_force_rls_and_tenant_pruning() {
     assert_eq!(
         outbox_partial_indexes,
         vec![("ask_verified_claimable_custody_idx".to_string(),)],
-        "only ask_verified_claimable_custody_idx must remain as partial index (published_at IS NULL) on ask_verified_outbox"
+        "only ask_verified_claimable_custody_idx must remain as published_at IS NULL partial index on ask_verified_outbox"
     );
 
     let dead_columns: Vec<(String,)> = sqlx::query_as(
