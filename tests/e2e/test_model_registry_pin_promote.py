@@ -1636,6 +1636,23 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
         )
     assert exc_no_aibom.value.reason == "aibom_document_required"
 
+    # 1b. Tentativa de bypass com require_aibom=False -> bloqueado fail-closed com aibom_bypass_forbidden
+    for candidate_aibom in (None, valid_aibom):
+        with pytest.raises(ModelRegistryLifecycleError) as exc_bypass:
+            registry.promote_finetuned_adapter(
+                base_model_id,
+                adapter_artifact=run_result.artifact,
+                f1_finetune_dataset_manifest=f1_ft_manifest,
+                promotion_bundle=signed_bundle,
+                actor_id="governance-promoter-aibom",
+                adapter_bytes=run_result.adapter_bytes,
+                aibom_document=candidate_aibom,
+                require_aibom=False,
+                now=FIXED_NOW + 10,
+            )
+        assert exc_bypass.value.reason == "aibom_bypass_forbidden"
+        assert exc_bypass.value.invariant == MODEL_ARTIFACT_INVARIANT
+
     # 2. AibomDocument sem estado FS consumed (GOV4) -> bloqueado fail-closed
     unconsumed_aibom = _make_valid_aibom_document(
         run_result.artifact.adapter_id,
@@ -1824,7 +1841,20 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             lora_alpha=16,
             num_shards=2,
             min_ood_f6_score=0.75,
+            tokenizer_digest=TOKENIZER_DIGEST,
         )
+
+        # 1a. tokenizer_digest ausente no FineTuningJobSpec -> bloqueado fail-closed
+        with pytest.raises(FineTuningPipelineError) as exc_missing_tok:
+            pipeline.run(
+                replace(qlora_spec, tokenizer_digest=None),
+                base_manifest=base_1b.manifest,
+                ood_evidence=None,
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                recorded_at=FIXED_NOW + 9,
+            )
+        assert exc_missing_tok.value.reason == "missing_tokenizer_digest"
 
         with pytest.raises(FineTuningPipelineError) as exc_missing_ood:
             pipeline.run(
@@ -1845,6 +1875,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             retention_score=0.96,
             ece=0.04,
             external_replication_count=1,
+            eval_contamination_rate_pct=0.0,
             global_agi_validated=False,
         )
         with pytest.raises(FineTuningPipelineError) as exc_unapproved_ood:
@@ -1858,6 +1889,53 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             )
         assert exc_unapproved_ood.value.reason == "ood_f6_evaluation_not_approved"
 
+        # 1b. Evidência OOD F6 sem eval_contamination_rate_pct explícito -> bloqueado fail-closed
+        with pytest.raises(FineTuningPipelineError) as exc_missing_contam:
+            pipeline.run(
+                qlora_spec,
+                base_manifest=base_1b.manifest,
+                ood_evidence=OodF6EvaluationEvidence(
+                    f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+                    f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+                    f6_decision_digest="f" * 64,
+                    ood_score=0.86,
+                    retention_score=0.97,
+                    ece=0.03,
+                    external_replication_count=1,
+                    eval_contamination_rate_pct=None,
+                    global_agi_validated=False,
+                ),
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                recorded_at=FIXED_NOW + 12,
+            )
+        assert exc_missing_contam.value.reason == "missing_eval_contamination_rate_pct"
+
+        # 1c. Contaminação F2/F6 > 0.0 -> bloqueado fail-closed sem emitir bundle
+        contaminated_ood = OodF6EvaluationEvidence(
+            f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+            f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            f6_decision_digest="f" * 64,
+            ood_score=0.89,
+            retention_score=0.97,
+            ece=0.03,
+            external_replication_count=1,
+            eval_contamination_rate_pct=0.25,
+            global_agi_validated=False,
+        )
+        with pytest.raises(FineTuningPipelineError) as exc_contam:
+            pipeline.run(
+                qlora_spec,
+                base_manifest=base_1b.manifest,
+                ood_evidence=contaminated_ood,
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                recorded_at=FIXED_NOW + 13,
+            )
+        assert exc_contam.value.reason == "finetuning_eval_contamination_detected"
+        assert tracker.read_records()[-1].tags["arkhe.eval_gate_status"] == "independent_fail"
+        assert tracker.read_records()[-1].metrics["eval_contamination_rate_pct"] == 0.25
+
         # 2. Com avaliação OOD F6 aprovada -> emite FineTuningPromotionBundle assinado para SFT, QLoRA e DPO
         approved_ood = OodF6EvaluationEvidence(
             f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
@@ -1867,6 +1945,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             retention_score=0.97,
             ece=0.03,
             external_replication_count=1,
+            eval_contamination_rate_pct=0.0,
             global_agi_validated=False,
         )
 
@@ -2001,7 +2080,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             assert resolved.manifest.dataset_manifest_blake3 == f1_corpus_sha256
 
     persisted_runs = tracker.read_records()
-    assert len(persisted_runs) == 5
+    assert len(persisted_runs) == 6
     assert persisted_runs[-1].artifact_digests["dvc_manifest_sha256"] == dvc_manifest_sha256
     assert persisted_runs[-1].tags["arkhe.eval_gate_status"] == "independent_pass"
 

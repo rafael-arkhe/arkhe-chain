@@ -126,13 +126,6 @@
     "p2p/services/l4-governance-gateway",
     "p2p/arkhe-p2p-test",
     "p2p/tests",
-    "contracts/cosmwasm/arkhe-cw-secp256k1",
-    "contracts/cosmwasm/arkhe-gate-fp-core",
-    "contracts/cosmwasm/bn254-groth16-verifier",
-    "contracts/cosmwasm/metacognitive-gate",
-    "contracts/cosmwasm/proof-scheme-router",
-    "contracts/cosmwasm/receipt-anchor",
-    "contracts/cosmwasm/xclock-heartbeat-supervisor",
     "fuzz"
   ],
   "skeleton_members": [],
@@ -966,6 +959,10 @@
     {
       "path": "work/arkhe-chain-devnet",
       "reason": "Pacote isolado de devnet com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
+    },
+    {
+      "path": "contracts/cosmwasm",
+      "reason": "Workspace Cargo dedicado para os 7 contratos CosmWasm (Juno) isolado do workspace raiz devido à dependência transitiva crypto-bigint 0.5.5 (RUSTSEC-2026-0387)."
     }
   ],
   "boundary_waivers": []

@@ -23,7 +23,9 @@ const {
 } = await import('../lib/pix-gateway-client.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
-const { suggestSector, resolveSector, CNAE_PRIORITY } = await import('../lib/enterprise-catalog.mjs');
+const { suggestSector, resolveSector, CNAE_PRIORITY, enterpriseOperationalPolicies } = await import('../lib/enterprise-catalog.mjs');
+const { purgeExpiredEnterpriseRecords } = await import('../lib/enterprise.mjs');
+const { buildPurgeReceipt } = await import('../lib/lgpd-retention.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const bootstrapPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json');
 const bootstrap = JSON.parse(readFileSync(bootstrapPath));
@@ -370,7 +372,7 @@ test('Enterprise: authenticated onboarding, verified ICP-Brasil + RFC 3161 repre
     assert.equal((await request('enterprise/commit', 'owner', { previewHash: 'fake', confirm: true })).status, 409);
     const first = await request('enterprise/preview', 'owner', configuration);
     assert.equal(first.status, 200);
-    assert.equal(first.value.configuration.policyStatus, 'proposed-not-enforced');
+    assert.equal(first.value.configuration.policyStatus, 'enforced');
     assert.equal((await request('enterprise/commit', 'owner', { previewHash: first.value.previewHash })).status, 400);
     const second = await request('enterprise/preview', 'owner', { ...configuration, integrations: [] });
     assert.notEqual(first.value.previewHash, second.value.previewHash);
@@ -531,4 +533,80 @@ test('CNAE: ordered prefixes, overlapping rules, financial edge and explicit gen
   const overlapping = [{ prefix: '6', sectorId: 'first' }, { prefix: '64', sectorId: 'second' }, { prefix: '649', sectorId: 'third' }];
   assert.equal(resolveSector('6499-9/99', overlapping), 'first');
   assert.equal(resolveSector('6499-9/99', overlapping.toReversed()), 'third');
+});
+
+test('Enterprise: purgeExpiredEnterpriseRecords removes expired previews and challenges with deterministic receipt', () => {
+  assert.deepEqual(
+    enterpriseOperationalPolicies.map((p) => [p.table, p.policyStatus]),
+    [
+      ['enterprise_previews', 'enforced'],
+      ['enterprise_preview_requests', 'enforced'],
+      ['enterprise_representation_challenges', 'enforced'],
+    ],
+  );
+
+  const conn = db();
+  const nowMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+  const expiredMs = nowMs - 60_000;
+  const activeMs = nowMs + 60_000;
+
+  conn.prepare('DELETE FROM enterprise_previews').run();
+  conn.prepare('DELETE FROM enterprise_preview_requests').run();
+  conn.prepare('DELETE FROM enterprise_representation_challenges').run();
+
+  conn
+    .prepare('INSERT INTO enterprise_previews(user_id, hash, value, expires) VALUES(?,?,?,?)')
+    .run('expired-owner', 'h-exp', JSON.stringify({ company: 'Exp', policyStatus: 'enforced' }), expiredMs);
+  conn
+    .prepare('INSERT INTO enterprise_previews(user_id, hash, value, expires) VALUES(?,?,?,?)')
+    .run('active-owner', 'h-act', JSON.stringify({ company: 'Act', policyStatus: 'enforced' }), activeMs);
+
+  conn
+    .prepare('INSERT INTO enterprise_preview_requests(user_id, request_key, input_hash, response, expires) VALUES(?,?,?,?,?)')
+    .run('expired-owner', 'req-expired-00000001', 'ih-exp', '{}', expiredMs);
+  conn
+    .prepare('INSERT INTO enterprise_preview_requests(user_id, request_key, input_hash, response, expires) VALUES(?,?,?,?,?)')
+    .run('active-owner', 'req-active-00000001', 'ih-act', '{}', activeMs);
+
+  conn
+    .prepare('INSERT INTO enterprise_representation_challenges(user_id, id, statement, expires) VALUES(?,?,?,?)')
+    .run('expired-owner', 'ch-exp', '{}', expiredMs);
+  conn
+    .prepare('INSERT INTO enterprise_representation_challenges(user_id, id, statement, expires) VALUES(?,?,?,?)')
+    .run('active-owner', 'ch-act', '{}', activeMs);
+
+  const receipt = purgeExpiredEnterpriseRecords(conn, nowMs);
+  assert.equal(receipt.scope, 'enterprise-operational');
+  assert.equal(receipt.policyStatus, 'enforced');
+  assert.equal(receipt.executedAtMs, nowMs);
+  assert.equal(receipt.totalDeleted, 3);
+  assert.deepEqual(
+    receipt.tables.map((t) => [t.table, t.deleted]),
+    [
+      ['enterprise_preview_requests', 1],
+      ['enterprise_previews', 1],
+      ['enterprise_representation_challenges', 1],
+    ],
+  );
+
+  const expectedReceipt = buildPurgeReceipt({
+    scope: 'enterprise-operational',
+    policyStatus: 'enforced',
+    nowMs,
+    cutoffMs: nowMs,
+    tables: receipt.tables,
+  });
+  assert.equal(receipt.digest, expectedReceipt.digest);
+  assert.match(receipt.digest, /^[a-f0-9]{64}$/);
+
+  assert.equal(conn.prepare('SELECT COUNT(*) AS n FROM enterprise_previews').get().n, 1);
+  assert.equal(conn.prepare('SELECT user_id FROM enterprise_previews').get().user_id, 'active-owner');
+  assert.equal(conn.prepare('SELECT COUNT(*) AS n FROM enterprise_preview_requests').get().n, 1);
+  assert.equal(conn.prepare('SELECT user_id FROM enterprise_preview_requests').get().user_id, 'active-owner');
+  assert.equal(conn.prepare('SELECT COUNT(*) AS n FROM enterprise_representation_challenges').get().n, 1);
+  assert.equal(conn.prepare('SELECT user_id FROM enterprise_representation_challenges').get().user_id, 'active-owner');
+
+  const secondReceipt = purgeExpiredEnterpriseRecords(conn, nowMs);
+  assert.equal(secondReceipt.totalDeleted, 0);
+  assert.notEqual(secondReceipt.digest, receipt.digest);
 });

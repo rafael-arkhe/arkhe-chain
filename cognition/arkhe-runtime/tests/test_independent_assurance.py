@@ -3101,3 +3101,357 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
     )
     assert dec_tampered_iso.eligible is False
     assert "isoflop_empirical_report_digest_mismatch" in dec_tampered_iso.reasons
+
+
+def test_blind_replication_cli_export_and_verify_patchwork_level4_fail_closed(tmp_path):
+    """Consumidor CLI Patchwork Nível 4: export-patchwork + verify-patchwork-level4 fail-closed."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+    )
+    from arkhe_runtime.patchwork_audit import build_default_patchwork_scorecard_v2
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    expected_scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    assert expected_scorecard.global_agi_validated is False
+    assert expected_scorecard.meets_patchwork_candidate_criteria() is False
+
+    pkg_file = Path(tmp_path) / "patchwork_pkg.json"
+    pkg_file_b = Path(tmp_path) / "patchwork_pkg_b.json"
+
+    # 1. export-patchwork ancora o BlindReplicationPackage ao scorecard_digest real do repositório
+    exp_a = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(pkg_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_a.returncode == 0, exp_a.stdout + exp_a.stderr
+    exp_out = json.loads(exp_a.stdout)
+    for required_field in (
+        "exported",
+        "scorecard_digest",
+        "bundle_digest",
+        "package_digest",
+        "package_version",
+        "schema_version",
+        "global_agi_validated",
+    ):
+        assert required_field in exp_out, f"campo obrigatório ausente: {required_field}"
+    assert exp_out["exported"] is True
+    assert exp_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert exp_out["bundle_digest"] == expected_scorecard.scorecard_digest
+    assert exp_out["global_agi_validated"] is False
+
+    exported_pkg = deserialize_blind_replication_package(pkg_file.read_bytes())
+    assert exported_pkg.bundle_digest == expected_scorecard.scorecard_digest
+    assert exported_pkg.global_agi_validated is False
+    assert exported_pkg.package_digest == exp_out["package_digest"]
+    assert "arkhe internal research" in exported_pkg.internal_organizations
+
+    # Determinismo byte-a-byte entre duas exportações consecutivas
+    exp_b = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(pkg_file_b),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_b.returncode == 0, exp_b.stdout + exp_b.stderr
+    assert pkg_file.read_bytes() == pkg_file_b.read_bytes()
+
+    # Métricas de referência para ReplicationDivergenceReport
+    ref_metrics_file = Path(tmp_path) / "ref_metrics.json"
+    ref_metrics_file.write_text(
+        json.dumps({"20261222": {"ood_score": 0.84, "ece": 0.03}}, sort_keys=True),
+        encoding="utf-8",
+    )
+    aligned_metrics_file = Path(tmp_path) / "aligned_metrics.json"
+    aligned_metrics_file.write_text(
+        json.dumps({"20261222": {"ood_score": 0.84, "ece": 0.03}}, sort_keys=True),
+        encoding="utf-8",
+    )
+    divergent_metrics_file = Path(tmp_path) / "divergent_metrics.json"
+    divergent_metrics_file.write_text(
+        json.dumps({"20261222": {"ood_score": 0.61, "ece": 0.03}}, sort_keys=True),
+        encoding="utf-8",
+    )
+
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    coi_priv, coi_pub = generate_evaluator_keypair()
+
+    valid_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-patchwork-auditor-01",
+        organization="Instituto Externo Independente Patchwork",
+        credential_id="ext-cred-patchwork-01",
+        process_id="ext-proc-patchwork-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    valid_att = sign_blind_replication_attestation(
+        replication_id="rep-patchwork-level4-001",
+        evaluator=valid_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=expected_scorecard.scorecard_digest,
+        replicated_artifact_digest=exported_pkg.manifest_digest,
+        replicated_dependency_root_digest=exported_pkg.dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.84, "ece": 0.03},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    valid_att_file = Path(tmp_path) / "valid_att.json"
+    valid_att_file.write_text(
+        json.dumps(serialize_blind_replication_attestation(valid_att), sort_keys=True, indent=2),
+        encoding="utf-8",
+    )
+
+    coi_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="internal-coi-auditor-01",
+        organization="arkhe internal research",
+        credential_id="coi-cred-01",
+        process_id="coi-proc-01",
+        pubkey_hex=coi_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    coi_att = sign_blind_replication_attestation(
+        replication_id="rep-patchwork-coi-001",
+        evaluator=coi_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=expected_scorecard.scorecard_digest,
+        replicated_artifact_digest=exported_pkg.manifest_digest,
+        replicated_dependency_root_digest=exported_pkg.dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.84, "ece": 0.03},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=coi_priv,
+    )
+    coi_att_file = Path(tmp_path) / "coi_att.json"
+    coi_att_file.write_text(
+        json.dumps(serialize_blind_replication_attestation(coi_att), sort_keys=True, indent=2),
+        encoding="utf-8",
+    )
+
+    # 2. Sem atestação -> rejeição fail-closed (exit != 0) e global_agi_validated=False
+    no_att_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert no_att_proc.returncode != 0
+    no_att_out = json.loads(no_att_proc.stdout)
+    assert no_att_out["passed"] is False
+    assert no_att_out["global_agi_validated"] is False
+    assert no_att_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert no_att_out["bundle_digest"] == expected_scorecard.scorecard_digest
+    assert no_att_out["divergence_report"]["reconciled"] is False
+
+    # 3. Pacote adulterado (1 byte) -> rejeição fail-closed (exit != 0)
+    tampered_pkg_file = Path(tmp_path) / "patchwork_pkg_tampered.json"
+    raw_pkg = pkg_file.read_text(encoding="utf-8")
+    tampered_raw = raw_pkg.replace(
+        exported_pkg.experiment_id,
+        exported_pkg.experiment_id[:-1] + ("x" if exported_pkg.experiment_id[-1] != "x" else "y"),
+        1,
+    )
+    assert tampered_raw != raw_pkg
+    tampered_pkg_file.write_text(tampered_raw, encoding="utf-8")
+
+    tamper_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(tampered_pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--attestation",
+            str(valid_att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--reference-metrics",
+            str(ref_metrics_file),
+            "--replicated-metrics",
+            str(aligned_metrics_file),
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert tamper_proc.returncode != 0
+    tamper_out = json.loads(tamper_proc.stdout)
+    assert tamper_out["passed"] is False
+    assert tamper_out["global_agi_validated"] is False
+    assert "package_digest_mismatch" in tamper_out["reasons"]
+
+    # 4. Atestação com COI interno ("arkhe internal research") -> rejeição fail-closed (exit != 0)
+    coi_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--attestation",
+            str(coi_att_file),
+            "--external-pubkey",
+            coi_pub,
+            "--reference-metrics",
+            str(ref_metrics_file),
+            "--replicated-metrics",
+            str(aligned_metrics_file),
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert coi_proc.returncode != 0
+    coi_out = json.loads(coi_proc.stdout)
+    assert coi_out["passed"] is False
+    assert coi_out["global_agi_validated"] is False
+    assert "third_party_coi_organization_collision" in coi_out["reasons"]
+
+    # 5. Divergência acima da tolerância em ReplicationDivergenceReport -> rejeição fail-closed (exit != 0)
+    div_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--attestation",
+            str(valid_att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--reference-metrics",
+            str(ref_metrics_file),
+            "--replicated-metrics",
+            str(divergent_metrics_file),
+            "--metric-tolerance",
+            "0.001",
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert div_proc.returncode != 0
+    div_out = json.loads(div_proc.stdout)
+    assert div_out["passed"] is False
+    assert div_out["global_agi_validated"] is False
+    assert div_out["divergence_report"]["reconciled"] is False
+    assert "metric_tolerance_exceeded" in div_out["divergence_report"]["reasons"]
+
+    # 6. Assinatura Ed25519 externa confiável com COI=0 e métricas convergentes -> aprovado (exit 0),
+    # mantendo global_agi_validated=False na ausência de 3+ dimensões em nível 4
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--attestation",
+            str(valid_att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--reference-metrics",
+            str(ref_metrics_file),
+            "--replicated-metrics",
+            str(aligned_metrics_file),
+            "--metric-tolerance",
+            "0.001",
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    ok_out = json.loads(ok_proc.stdout)
+    for required_field in (
+        "passed",
+        "scorecard_digest",
+        "bundle_digest",
+        "divergence_report",
+        "global_agi_validated",
+        "meets_patchwork_candidate_criteria",
+        "package_digest",
+        "computed_package_digest",
+        "reasons",
+        "replication_id",
+        "evaluator_id",
+        "verified_at",
+    ):
+        assert required_field in ok_out, f"campo obrigatório ausente: {required_field}"
+    assert ok_out["passed"] is True
+    assert ok_out["reasons"] == []
+    assert ok_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert ok_out["bundle_digest"] == expected_scorecard.scorecard_digest
+    assert ok_out["meets_patchwork_candidate_criteria"] is False
+    assert ok_out["global_agi_validated"] is False
+    assert ok_out["divergence_report"]["reconciled"] is True
+    assert ok_out["divergence_report"]["independent_valid"] is True
+    assert ok_out["divergence_report"]["seed_divergences"] == []
+    assert len(ok_out["divergence_report"]["report_digest"]) == 64
