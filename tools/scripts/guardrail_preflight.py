@@ -285,6 +285,7 @@ PREFLIGHT_STEPS: list[tuple[str, list[str]]] = [
         ],
     ),
     ("release-gates", [sys.executable, "scripts/check_release_gates.py", "--check"]),
+    ("eu-ai-act-gpai", [sys.executable, "scripts/check_eu_ai_act_gpai.py", "--check"]),
     ("telemetry-deps", [sys.executable, "scripts/check_telemetry_deps.py"]),
     ("ci-ignored-tests", [sys.executable, "scripts/check_ci_ignored_tests.py"]),
     ("repo-hygiene", [sys.executable, "tools/scripts/check_repo_hygiene.py"]),

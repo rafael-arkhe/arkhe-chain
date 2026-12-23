@@ -13,6 +13,7 @@ validate: verify-static check-contracts fmt
 	python3 tools/scripts/check_repo_hygiene.py
 	python3 scripts/check_pt_br_locale.py
 	python3 scripts/verify_spec_lock.py
+	python3 scripts/check_eu_ai_act_gpai.py --check
 	pnpm test:seo
 
 compile: validate
