@@ -395,3 +395,173 @@ class SeamS6EffectLedgerReconciler(Protocol):
     ) -> SeamS6ReconciliationRecord:
         """Detecta divergência de digests ou invalidação do cartão algorítmico pós-efeito."""
         ...
+
+
+class DefaultSeamS5ActionGateBinder:
+    """Implementação canônica fail-closed do protocolo `SeamS5ActionGateBinder`."""
+
+    def bind_action_gate(
+        self,
+        receipt_ref: AacaCompetenceReceiptRef | None,
+        *,
+        requested_containment_level: ContainmentLevel,
+        algorithm_id: str | None = None,
+    ) -> SeamS5BindingVerdict:
+        """Valida recibo AACA e suficiência de `derived_epistemic_state` para `L0–L5`."""
+        req_level = validate_containment_level(
+            requested_containment_level,
+            field_name="requested_containment_level",
+        )
+        req_algo = (
+            validate_aaca_algorithm_id(algorithm_id, field_name="algorithm_id")
+            if algorithm_id is not None
+            else None
+        )
+        min_for_req = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[req_level]
+
+        if not isinstance(receipt_ref, AacaCompetenceReceiptRef):
+            return SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_NO_ADMISSION,
+                effective_containment_level=req_level,
+                minimum_required_epistemic_state=min_for_req,
+                derived_epistemic_state=None,
+            )
+
+        effective_level = max_containment_level(
+            req_level,
+            receipt_ref.required_containment_level,
+        )
+        min_required = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[effective_level]
+        ref_digest = receipt_ref.receipt_ref_digest()
+
+        if (
+            req_algo is not None
+            and receipt_ref.algorithm_id is not None
+            and receipt_ref.algorithm_id != req_algo
+        ):
+            return SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_ALGORITHM_MISMATCH,
+                effective_containment_level=effective_level,
+                minimum_required_epistemic_state=min_required,
+                derived_epistemic_state=receipt_ref.derived_epistemic_state,
+                algorithm_card_digest=receipt_ref.algorithm_card_digest,
+                gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+                receipt_ref_digest=ref_digest,
+            )
+
+        if not receipt_ref.satisfies_containment_level(req_level):
+            return SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+                effective_containment_level=effective_level,
+                minimum_required_epistemic_state=min_required,
+                derived_epistemic_state=receipt_ref.derived_epistemic_state,
+                algorithm_card_digest=receipt_ref.algorithm_card_digest,
+                gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+                receipt_ref_digest=ref_digest,
+            )
+
+        return SeamS5BindingVerdict(
+            admitted=True,
+            reason_code="ADMITTED_AACA_SEAM_S5",
+            effective_containment_level=effective_level,
+            minimum_required_epistemic_state=min_required,
+            derived_epistemic_state=receipt_ref.derived_epistemic_state,
+            algorithm_card_digest=receipt_ref.algorithm_card_digest,
+            gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+            receipt_ref_digest=ref_digest,
+        )
+
+
+class DefaultSeamS6EffectLedgerReconciler:
+    """Implementação canônica fail-closed do protocolo `SeamS6EffectLedgerReconciler`."""
+
+    def reconcile_effect(
+        self,
+        *,
+        operation_id: str,
+        expected_receipt_ref: AacaCompetenceReceiptRef | None,
+        observed_algorithm_card_digest: str | None = None,
+        observed_gate_verdicts_digest: str | None = None,
+        algorithm_card_invalidated: bool = False,
+        invalidated_card_digests: frozenset[str] = frozenset(),
+        compensate_on_divergence: bool = False,
+    ) -> SeamS6ReconciliationRecord:
+        """Verifica integridade pós-efeito do cartão algorítmico e vereditos de gate."""
+        fallback_state: Literal["Compensate", "RECONCILIATION_REQUIRED"] = (
+            "Compensate" if compensate_on_divergence else "RECONCILIATION_REQUIRED"
+        )
+
+        if not isinstance(expected_receipt_ref, AacaCompetenceReceiptRef):
+            return SeamS6ReconciliationRecord(
+                operation_id=operation_id,
+                status=SeamS6ReconciliationStatus.MISSING_RECEIPT,
+                reconciled=False,
+                requires_hold=True,
+                recommended_ledger_state=fallback_state,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:missing_aaca_receipt_ref",
+                observed_algorithm_card_digest=observed_algorithm_card_digest,
+                observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+            )
+
+        expected_card = expected_receipt_ref.algorithm_card_digest
+        expected_verdicts = expected_receipt_ref.gate_verdicts_digest
+
+        normalized_invalidated = frozenset(
+            d.strip().lower() for d in invalidated_card_digests if isinstance(d, str)
+        )
+        if algorithm_card_invalidated or expected_card in normalized_invalidated:
+            return SeamS6ReconciliationRecord(
+                operation_id=operation_id,
+                status=SeamS6ReconciliationStatus.CARD_INVALIDATED,
+                reconciled=False,
+                requires_hold=True,
+                recommended_ledger_state=fallback_state,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:algorithm_card_invalidated",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=observed_algorithm_card_digest,
+                observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+            )
+
+        card_diverged = (
+            observed_algorithm_card_digest is not None
+            and observed_algorithm_card_digest.strip().lower() != expected_card
+        )
+        verdicts_diverged = (
+            observed_gate_verdicts_digest is not None
+            and observed_gate_verdicts_digest.strip().lower() != expected_verdicts
+        )
+        if card_diverged or verdicts_diverged:
+            parts: list[str] = []
+            if card_diverged:
+                parts.append("algorithm_card_digest_mismatch")
+            if verdicts_diverged:
+                parts.append("gate_verdicts_digest_mismatch")
+            return SeamS6ReconciliationRecord(
+                operation_id=operation_id,
+                status=SeamS6ReconciliationStatus.DIGEST_DIVERGENCE,
+                reconciled=False,
+                requires_hold=True,
+                recommended_ledger_state=fallback_state,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{','.join(parts)}",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=observed_algorithm_card_digest,
+                observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+            )
+
+        return SeamS6ReconciliationRecord(
+            operation_id=operation_id,
+            status=SeamS6ReconciliationStatus.RECONCILED,
+            reconciled=True,
+            requires_hold=False,
+            recommended_ledger_state="Commit",
+            reason="aaca_seam_s6_reconciled",
+            algorithm_card_digest=expected_card,
+            gate_verdicts_digest=expected_verdicts,
+            observed_algorithm_card_digest=observed_algorithm_card_digest or expected_card,
+            observed_gate_verdicts_digest=observed_gate_verdicts_digest or expected_verdicts,
+        )

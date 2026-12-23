@@ -16,6 +16,16 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+    AacaCompetenceReceiptRef,
+    AacaOperationalSeamError,
+    ContainmentLevel,
+    DefaultSeamS5ActionGateBinder,
+    SeamS5ActionGateBinder,
+    max_containment_level,
+    validate_containment_level,
+)
 from arkhe_runtime.episodic_memory import (
     RECEIPT_ANCHORED_TOPIC0,
     ZERO_BYTES32_HEX,
@@ -63,6 +73,10 @@ REASON_TX_REVERTED_HEX = keccak256_hex(b"TX_REVERTED")
 REASON_ANCHOR_LOG_MISSING_HEX = keccak256_hex(b"ANCHOR_LOG_MISSING")
 REASON_RECEIPT_BINDING_MISMATCH_HEX = keccak256_hex(b"RECEIPT_BINDING_MISMATCH")
 REASON_ANCHOR_ADDRESS_UNBOUND_HEX = keccak256_hex(b"ANCHOR_ADDRESS_UNBOUND")
+REASON_REJECTED_NO_ADMISSION_HEX = keccak256_hex(b"REJECTED_NO_ADMISSION")
+REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
+    b"REJECTED_INSUFFICIENT_EPISTEMIC_STATE"
+)
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
@@ -171,6 +185,10 @@ class ActionGateReceipt:
     seam_s7_digest: str = ZERO_BYTES32_HEX
     terminal_state: str = ""
     inference_envelope: InferenceEnvelope | None = None
+    aaca_algorithm_card_digest: str | None = None
+    aaca_gate_verdicts_digest: str | None = None
+    aaca_epistemic_state: str | None = None
+    aaca_containment_level: str | None = None
 
     def resolved_terminal_state(self) -> str:
         if self.terminal_state:
@@ -180,7 +198,7 @@ class ActionGateReceipt:
         return TERMINAL_STATE_G_FAIL
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "approved": self.approved,
             "reason_code": self.reason_code,
             "terminal_state": self.resolved_terminal_state(),
@@ -208,6 +226,15 @@ class ActionGateReceipt:
                 self.inference_envelope.to_dict() if self.inference_envelope is not None else None
             ),
         }
+        if self.aaca_algorithm_card_digest is not None:
+            data["aaca_algorithm_card_digest"] = self.aaca_algorithm_card_digest
+        if self.aaca_gate_verdicts_digest is not None:
+            data["aaca_gate_verdicts_digest"] = self.aaca_gate_verdicts_digest
+        if self.aaca_epistemic_state is not None:
+            data["aaca_epistemic_state"] = self.aaca_epistemic_state
+        if self.aaca_containment_level is not None:
+            data["aaca_containment_level"] = self.aaca_containment_level
+        return data
 
 
 def build_g_fail_payload(
@@ -1114,6 +1141,9 @@ class ActionGateClient:
         require_tee_attestation: bool = False,
         bitllm_executor: Callable[[str, str, int, bytes, InferenceEnvelope], ActionGateReceipt]
         | None = None,
+        require_aaca_receipt: bool = False,
+        aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
+        default_containment_level: ContainmentLevel | None = None,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address
@@ -1134,6 +1164,20 @@ class ActionGateClient:
         self.bitllm_gateway = bitllm_gateway
         self.model_registry = model_registry
         self.require_tee_attestation = bool(require_tee_attestation)
+        self.require_aaca_receipt = bool(require_aaca_receipt)
+        self._aaca_seam_s5_binder: SeamS5ActionGateBinder = (
+            aaca_seam_s5_binder
+            if aaca_seam_s5_binder is not None
+            else DefaultSeamS5ActionGateBinder()
+        )
+        self._aaca_seam_s5_binder_explicit = aaca_seam_s5_binder is not None
+        self.default_containment_level: ContainmentLevel | None = (
+            validate_containment_level(
+                default_containment_level, field_name="default_containment_level"
+            )
+            if default_containment_level is not None
+            else None
+        )
         self._nonce = int(starting_nonce)
         self.timeout_secs = float(timeout_secs)
         self.last_request_v2: dict[str, Any] | None = None
@@ -1343,6 +1387,8 @@ class ActionGateClient:
         plan_id: str | None = None,
         parent_receipt_hash: str | None = None,
         enable_htn_step: bool | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
         self._nonce += 1
@@ -1374,6 +1420,100 @@ class ActionGateClient:
             f"{goal}:{anchor}:{action}:{resolved_step_index}:{nonce}".encode()
         )
 
+        requires_aaca = (
+            self.require_aaca_receipt
+            or self._aaca_seam_s5_binder_explicit
+            or self.default_containment_level is not None
+            or aaca_competence_receipt is not None
+            or containment_level is not None
+        )
+        aaca_card_digest: str | None = None
+        aaca_verdicts_digest: str | None = None
+        aaca_epistemic_state: str | None = None
+        aaca_containment_level: str | None = None
+        if requires_aaca:
+            try:
+                effective_requested_level = max_containment_level(
+                    containment_level,
+                    self.default_containment_level,
+                    aaca_competence_receipt.required_containment_level
+                    if isinstance(aaca_competence_receipt, AacaCompetenceReceiptRef)
+                    else "L0",
+                )
+            except AacaOperationalSeamError:
+                return ActionGateReceipt(
+                    approved=False,
+                    reason_code=REASON_REJECTED_NO_ADMISSION_HEX,
+                    receipt_hash=ZERO_BYTES32_HEX,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    model_id=self.model_id,
+                    chat_seed=ZERO_BYTES32_HEX,
+                    reply_hash=ZERO_BYTES32_HEX,
+                    reply=b"",
+                    sequence=0,
+                    mmr_root=ZERO_BYTES32_HEX,
+                    proposal_hash=proposal_hash,
+                    nonce=nonce,
+                    prompt=prompt,
+                    action=action,
+                    tx_hash=None,
+                    action_scope=resolved_scope,
+                    plan_id=resolved_plan_id,
+                    step_index=resolved_step_index,
+                    parent_receipt_hash=resolved_parent_receipt,
+                    causal_parents=resolved_parents,
+                    terminal_state=TERMINAL_STATE_G_FAIL,
+                )
+            verdict = self._aaca_seam_s5_binder.bind_action_gate(
+                aaca_competence_receipt,
+                requested_containment_level=effective_requested_level,
+            )
+            if not verdict.admitted:
+                reject_code = (
+                    REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX
+                    if verdict.reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
+                    else REASON_REJECTED_NO_ADMISSION_HEX
+                )
+                return ActionGateReceipt(
+                    approved=False,
+                    reason_code=reject_code,
+                    receipt_hash=ZERO_BYTES32_HEX,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    model_id=self.model_id,
+                    chat_seed=ZERO_BYTES32_HEX,
+                    reply_hash=ZERO_BYTES32_HEX,
+                    reply=b"",
+                    sequence=0,
+                    mmr_root=ZERO_BYTES32_HEX,
+                    proposal_hash=proposal_hash,
+                    nonce=nonce,
+                    prompt=prompt,
+                    action=action,
+                    tx_hash=None,
+                    action_scope=resolved_scope,
+                    plan_id=resolved_plan_id,
+                    step_index=resolved_step_index,
+                    parent_receipt_hash=resolved_parent_receipt,
+                    causal_parents=resolved_parents,
+                    terminal_state=TERMINAL_STATE_G_FAIL,
+                    aaca_algorithm_card_digest=verdict.algorithm_card_digest,
+                    aaca_gate_verdicts_digest=verdict.gate_verdicts_digest,
+                    aaca_epistemic_state=(
+                        verdict.derived_epistemic_state.value
+                        if verdict.derived_epistemic_state is not None
+                        else None
+                    ),
+                    aaca_containment_level=verdict.effective_containment_level,
+                )
+            aaca_card_digest = verdict.algorithm_card_digest
+            aaca_verdicts_digest = verdict.gate_verdicts_digest
+            aaca_epistemic_state = (
+                verdict.derived_epistemic_state.value
+                if verdict.derived_epistemic_state is not None
+                else None
+            )
+            aaca_containment_level = verdict.effective_containment_level
+
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
             "model_id": self.model_id,
@@ -1385,6 +1525,11 @@ class ActionGateClient:
             "parent_receipt_hash": resolved_parent_receipt,
             "causal_parents": resolved_parents,
         }
+        if aaca_card_digest is not None:
+            self.last_request_v2["aaca_algorithm_card_digest"] = aaca_card_digest
+            self.last_request_v2["aaca_gate_verdicts_digest"] = aaca_verdicts_digest
+            self.last_request_v2["aaca_epistemic_state"] = aaca_epistemic_state
+            self.last_request_v2["aaca_containment_level"] = aaca_containment_level
 
         if self._executor is not None:
             receipt = self._executor(proposal_hash, action, nonce, prompt)
@@ -1395,6 +1540,10 @@ class ActionGateClient:
                 step_index=resolved_step_index,
                 parent_receipt_hash=resolved_parent_receipt,
                 causal_parents=resolved_parents,
+                aaca_algorithm_card_digest=aaca_card_digest,
+                aaca_gate_verdicts_digest=aaca_verdicts_digest,
+                aaca_epistemic_state=aaca_epistemic_state,
+                aaca_containment_level=aaca_containment_level,
             )
 
         if not self.rpc_url or not self.gate_address or not self.private_key:
@@ -1597,6 +1746,10 @@ class ActionGateClient:
                 + _encode_bytes32(self.model_id)
             ),
             terminal_state=TERMINAL_STATE_E_EXEC,
+            aaca_algorithm_card_digest=aaca_card_digest,
+            aaca_gate_verdicts_digest=aaca_verdicts_digest,
+            aaca_epistemic_state=aaca_epistemic_state,
+            aaca_containment_level=aaca_containment_level,
         )
 
     def _rejected_bitllm_receipt(
@@ -2365,6 +2518,8 @@ class EvmActionGateAdapter:
         action_scope: str | None = None,
         plan_id: str | None = None,
         parent_receipt_hash: str | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
     ) -> ActionGateExecutionResult:
         receipt = self.client.execute_action(
             action=action,
@@ -2376,6 +2531,8 @@ class EvmActionGateAdapter:
             action_scope=action_scope,
             plan_id=plan_id,
             parent_receipt_hash=parent_receipt_hash,
+            aaca_competence_receipt=aaca_competence_receipt,
+            containment_level=containment_level,
         )
         self.history.append(receipt)
         if receipt.approved and self.episodic_memory is not None:
