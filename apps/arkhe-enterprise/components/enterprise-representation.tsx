@@ -1,9 +1,16 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { api, signLocally } from '@intra/lib/client';
+import { api, readValidatedPemFile, signLocally } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
-import { formatAttachmentSummary } from '@/lib/onboarding-draft';
+import {
+  executeRepresentationFlow,
+  formatAttachmentSummary,
+  mergeIntermediatePems,
+  validateRepresentationPemInputs,
+} from '@/lib/onboarding-draft';
 import { useEnterprise } from './enterprise-context';
+
+export { executeRepresentationFlow, mergeIntermediatePems, validateRepresentationPemInputs };
 
 type AttachmentFieldProps = {
   id: string;
@@ -132,60 +139,28 @@ export function RepresentationDeclaration({
     setBusy(true);
     setError('');
     try {
-      if (!supported) {
-        throw new Error(
-          'Os serviços de verificação ICP-Brasil e carimbo de tempo RFC 3161 não estão configurados no servidor.',
-        );
-      }
-      if (!key || !certificateFile || !accepted || required.some(docKind => !files[docKind])) {
-        throw new Error(
-          'Selecione todos os documentos obrigatórios, o certificado ICP-Brasil (.pem), sua chave Ed25519 e confirme a declaração.',
-        );
-      }
-      if (certificateFile.size === 0 || certificateFile.size > 65536) {
-        throw new Error('O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.');
-      }
-      const certificatePem = (await certificateFile.text()).trim();
-      if (!certificatePem.includes('-----BEGIN CERTIFICATE-----')) {
-        throw new Error('Certificado ICP-Brasil deve estar em formato PEM válido.');
-      }
-      const intermediatePems = await Promise.all(
-        intermediateFiles.map(async file => {
-          if (file.size === 0 || file.size > 65536) {
-            throw new Error('Cada certificado intermediário PEM deve ter entre 1 byte e 64 KiB.');
-          }
-          const pem = (await file.text()).trim();
-          if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
-            throw new Error('Cada certificado intermediário deve estar em formato PEM válido.');
-          }
-          return pem;
-        }),
-      );
-      const documents = await Promise.all(
-        required.map(async docKind => {
-          if (files[docKind].size === 0 || files[docKind].size > 20 * 1024 * 1024) {
-            throw new Error('Cada documento deve ter entre 1 byte e 20 MiB.');
-          }
-          const digest = await crypto.subtle.digest('SHA-256', await files[docKind].arrayBuffer());
-          return {
-            kind: docKind,
-            sha256: [...new Uint8Array(digest)]
-              .map(byte => byte.toString(16).padStart(2, '0'))
-              .join(''),
-          };
-        }),
-      );
-      const challenge = await api<{ id: string; statement: string }>(
-        'enterprise/representation/challenge',
-        { previewHash: preview.previewHash, kind, capacity, documents },
-      );
-      if (key.size > 16384) throw new Error('Chave inválida.');
-      const signature = await signLocally(await key.text(), challenge.statement);
-      const result = await api<{ id: string }>('enterprise/representation/record', {
-        challengeId: challenge.id,
-        signature,
-        certificatePem,
-        ...(intermediatePems.length ? { intermediatePems } : {}),
+      const result = await executeRepresentationFlow({
+        supported,
+        previewHash: preview.previewHash,
+        kind,
+        capacity,
+        accepted,
+        required,
+        files,
+        certificateFile,
+        intermediateFiles,
+        keyFile: key,
+        readPem: readValidatedPemFile,
+        requestChallenge: payload =>
+          api<{ id: string; statement: string }>('enterprise/representation/challenge', payload),
+        signStatement: signLocally,
+        recordRepresentation: ({ challengeId, signature, certificatePem, intermediatePems }) =>
+          api<{ id: string }>('enterprise/representation/record', {
+            challengeId,
+            signature,
+            certificatePem,
+            ...(intermediatePems.length ? { intermediatePems } : {}),
+          }),
       });
       onRecorded(result.id);
       setRecorded(true);
@@ -306,7 +281,9 @@ export function RepresentationDeclaration({
             inputRef={node => {
               fileInputRefs.current.intermediates = node;
             }}
-            onSelect={selected => setIntermediateFiles(selected)}
+            onSelect={selected =>
+              setIntermediateFiles(current => mergeIntermediatePems(current, selected))
+            }
             onRemove={index => {
               setIntermediateFiles(values => values.filter((_, itemIndex) => itemIndex !== index));
               resetFileInputs('intermediates');
