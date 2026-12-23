@@ -696,3 +696,170 @@ async fn multi_hit_retrieval_produces_distinct_verified_mmr_proofs_against_singl
     assert!(empty.chunks.is_empty());
     assert!(empty.evidence.is_empty());
 }
+
+#[tokio::test]
+async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
+    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_rag::retrieval::{
+        CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let accepted_connections = Arc::new(AtomicUsize::new(0));
+    let requests_served = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_accepted = Arc::clone(&accepted_connections);
+    let server_requests = Arc::clone(&requests_served);
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            server_accepted.fetch_add(1, Ordering::SeqCst);
+            let req_counter = Arc::clone(&server_requests);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let Some(header_end) = header_end else {
+                        break;
+                    };
+                    let header_str = std::str::from_utf8(&buf[..header_end]).unwrap();
+                    assert!(
+                        header_str
+                            .lines()
+                            .any(|l| l.eq_ignore_ascii_case("authorization: bearer test-ce-token")),
+                        "cabeçalho Bearer esperado na requisição do cross-encoder: {header_str}"
+                    );
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| val.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body = &buf[header_end..header_end + content_len];
+                    let ce_req: CrossEncoderRequest = serde_json::from_slice(body).unwrap();
+                    buf.drain(..header_end + content_len);
+
+                    // Atraso assíncrono curto para comprovar que o runtime current_thread
+                    // continua progredindo outras tarefas enquanto o reranker aguarda HTTP.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    req_counter.fetch_add(1, Ordering::SeqCst);
+
+                    let results = ce_req
+                        .documents
+                        .into_iter()
+                        .map(|doc| {
+                            let score = if doc.id == "pay" { 0.95 } else { 0.05 };
+                            CrossEncoderScoredDoc { id: doc.id, score }
+                        })
+                        .collect();
+                    let resp_body = serde_json::to_vec(&CrossEncoderResponse { results }).unwrap();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        resp_body.len()
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_err()
+                        || stream.write_all(&resp_body).await.is_err()
+                        || stream.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let endpoint = format!("http://{addr}/score");
+    let transport = Arc::new(
+        ReqwestCrossEncoderTransport::new_with_policy(
+            endpoint.clone(),
+            Duration::from_secs(2),
+            Some("test-ce-token".into()),
+            true,
+        )
+        .unwrap(),
+    );
+    let reranker = Arc::new(
+        CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(2))
+            .unwrap()
+            .with_transport(transport),
+    );
+
+    let snapshot = corpus();
+    // Dense coloca "logs" antes de "pay"; o cross-encoder HTTP deve reordenar "pay" primeiro.
+    let retriever =
+        store(Ok(vec![snapshot[1].clone(), snapshot[0].clone()])).with_reranker(reranker);
+    let root = retriever.snapshot_root("a").unwrap();
+
+    // Verifica que tarefas assíncronas no runtime current_thread continuam executando
+    // durante a chamada HTTP do reranker (sem bloquear a thread de worker do Tokio).
+    let stop_ticker = Arc::new(AtomicBool::new(false));
+    let async_ticks = Arc::new(AtomicUsize::new(0));
+    let ticker_stop = Arc::clone(&stop_ticker);
+    let ticker_count = Arc::clone(&async_ticks);
+    let ticker = tokio::spawn(async move {
+        while !ticker_stop.load(Ordering::SeqCst) {
+            ticker_count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    for _ in 0..3 {
+        let batch = tokio::time::timeout(
+            Duration::from_secs(2),
+            retriever.retrieve_evidenced("a", "Pagamentos exigem aprovação humana?", 1),
+        )
+        .await
+        .expect("reranking HTTP não deve bloquear o runtime Tokio current_thread")
+        .unwrap();
+        assert_eq!(batch.chunks.len(), 1);
+        assert_eq!(batch.chunks[0].id, "pay");
+        assert_eq!(batch.evidence.len(), 1);
+        assert!(batch.evidence[0].verify("a", &root));
+    }
+
+    stop_ticker.store(true, Ordering::SeqCst);
+    ticker.await.unwrap();
+    server_handle.abort();
+
+    assert!(
+        async_ticks.load(Ordering::SeqCst) >= 2,
+        "runtime Tokio current_thread ficou bloqueado durante o reranking HTTP"
+    );
+    assert_eq!(
+        requests_served.load(Ordering::SeqCst),
+        3,
+        "esperadas exatamente 3 chamadas ao cross-encoder HTTP"
+    );
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        1,
+        "transporte HTTP pooled deve reutilizar a mesma conexão TCP keep-alive entre chamadas"
+    );
+}

@@ -17,8 +17,23 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+fn cross_encoder_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("arkhe-cross-encoder-http")
+                .enable_all()
+                .build()
+                .map_err(|e| format!("falha ao inicializar runtime HTTP do cross-encoder: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 /// Transporte HTTP/HTTPS baseado em `reqwest::Client` com pool de conexões
 /// inicializado na construção e política fail-closed de egress (`SafeEgressResolver` +
@@ -27,8 +42,6 @@ pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
     bearer_token: Option<String>,
-    allow_loopback: bool,
-    #[allow(dead_code)]
     client: reqwest::Client,
 }
 
@@ -60,13 +73,13 @@ impl ReqwestCrossEncoderTransport {
         let endpoint = endpoint.into().trim().to_string();
         let validated = crate::validate_outbound_url(&endpoint, allow_loopback)
             .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        let _ = cross_encoder_runtime()?;
         let client = crate::build_egress_client(timeout, allow_loopback, None)
             .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
         Ok(Self {
             endpoint: validated.to_string(),
             timeout,
             bearer_token,
-            allow_loopback,
             client,
         })
     }
@@ -85,34 +98,38 @@ impl ReqwestCrossEncoderTransport {
 
 impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
-        let allow_loopback = self.allow_loopback;
-        let validated = crate::validate_outbound_url(&self.endpoint, allow_loopback)
-            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-        let endpoint = validated.to_string();
-        let timeout = self.timeout;
+        let rt = cross_encoder_runtime()?;
+        let client = self.client.clone();
+        let endpoint = self.endpoint.clone();
         let bearer_token = self.bearer_token.clone();
         let payload = request.clone();
-        std::thread::spawn(move || {
-            let client = crate::build_blocking_egress_client(timeout, allow_loopback, None)
-                .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
-            let mut req = client.post(&endpoint).json(&payload);
-            if let Some(token) = bearer_token {
-                req = req.bearer_auth(token);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let result = async {
+                let mut req = client.post(&endpoint).json(&payload);
+                if let Some(token) = bearer_token {
+                    req = req.bearer_auth(token);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!(
+                        "cross-encoder HTTP retornou status {}",
+                        resp.status()
+                    ));
+                }
+                resp.json::<CrossEncoderResponse>()
+                    .await
+                    .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
             }
-            let resp = req
-                .send()
-                .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "cross-encoder HTTP retornou status {}",
-                    resp.status()
-                ));
-            }
-            resp.json::<CrossEncoderResponse>()
-                .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
-        })
-        .join()
-        .map_err(|_| "thread de chamada do cross-encoder HTTP entrou em pânico".to_string())?
+            .await;
+            let _ = tx.send(result);
+        });
+        rx.recv().map_err(|_| {
+            "tarefa de chamada do cross-encoder HTTP foi encerrada inesperadamente".to_string()
+        })?
     }
 }
 
@@ -439,9 +456,14 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         }
         let dense_ids = dense.map(|chunks| chunks.into_iter().map(|c| c.id).collect());
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
-        let mut ranked = self
-            .reranker
-            .rerank(query, fused, &snapshot.retriever.lexical)?;
+        let reranker = Arc::clone(&self.reranker);
+        let retriever = Arc::clone(&snapshot.retriever);
+        let query_owned = query.to_string();
+        let mut ranked = tokio::task::spawn_blocking(move || {
+            reranker.rerank(&query_owned, fused, &retriever.lexical)
+        })
+        .await
+        .map_err(|e| format!("falha na tarefa de reranking: {e}"))??;
         ranked.truncate(k);
         if ranked.is_empty() {
             return Ok(batch);
