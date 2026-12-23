@@ -223,6 +223,11 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
 export class YoutubeMusicExplorer {
   readonly pipeline = inject(PipelineService);
   readonly searchQuery = signal<string>('');
+  readonly blockedSearchUrl = signal<string | null>(null);
+
+  dismissBlockedSearchNotice(): void {
+    this.blockedSearchUrl.set(null);
+  }
 
   targetA() {
     return this.pipeline.activeSession().targetA;
