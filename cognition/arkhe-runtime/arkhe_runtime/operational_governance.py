@@ -1463,6 +1463,11 @@ class AgiToAsiTransitionGate:
                 reason="previous_autonomy_stage_not_approved",
                 invariant="F0-I07",
             )
+        self._resolve_and_verify_aaca_evidence(
+            aaca_evidence,
+            snapshot.aaca_evidence,
+            context=f"promoção de estágio {curr.name} -> {target.name}",
+        )
         return target
 
     def evaluate_stage_transition(
@@ -1512,9 +1517,15 @@ class AgiToAsiTransitionGate:
                 ),
                 reason="approved_shadow_asi_0",
             )
+        transition_context = f"transição {curr.value} -> {target.value} (C2={c2_level})"
         verified_preconditions = self._require_all_preconditions(
             preconditions,
-            context=f"transição {curr.value} -> {target.value} (C2={c2_level})",
+            context=transition_context,
+        )
+        verified_aaca = self._resolve_and_verify_aaca_evidence(
+            aaca_evidence,
+            verified_preconditions.aaca_evidence,
+            context=transition_context,
         )
         return AgiToAsiTransitionDecision(
             approved=True,
@@ -1524,6 +1535,9 @@ class AgiToAsiTransitionGate:
             non_shadow_authority_allowed=True,
             preconditions_digest=verified_preconditions.preconditions_digest(),
             reason="approved_agi_to_asi_transition",
+            aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
+            aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
+            aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
         )
 
     def evaluate_authority_token_emission(
@@ -1572,12 +1586,18 @@ class AgiToAsiTransitionGate:
                 invariant="F0-I07",
                 missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
             )
+        emission_context = (
+            f"emissão de AuthorityToken não-shadow (shadow_only={shadow_only}, "
+            f"stage={stage.value}, C2={c2_level})"
+        )
         verified_preconditions = self._require_all_preconditions(
             preconditions,
-            context=(
-                f"emissão de AuthorityToken não-shadow (shadow_only={shadow_only}, "
-                f"stage={stage.value}, C2={c2_level})"
-            ),
+            context=emission_context,
+        )
+        verified_aaca = self._resolve_and_verify_aaca_evidence(
+            aaca_evidence,
+            verified_preconditions.aaca_evidence,
+            context=emission_context,
         )
         effective_target = stage if stage.level >= 1 else AutonomyStage.ASI_1
         return AgiToAsiTransitionDecision(
@@ -1588,7 +1608,75 @@ class AgiToAsiTransitionGate:
             non_shadow_authority_allowed=not shadow_only,
             preconditions_digest=verified_preconditions.preconditions_digest(),
             reason="approved_non_shadow_authority_token",
+            aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
+            aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
+            aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
         )
+
+    @staticmethod
+    def _resolve_and_verify_aaca_evidence(
+        explicit_evidence: AacaTransitionEvidence | None,
+        embedded_evidence: AacaTransitionEvidence | None,
+        *,
+        context: str,
+    ) -> AacaTransitionEvidence:
+        if (
+            explicit_evidence is not None
+            and embedded_evidence is not None
+            and explicit_evidence != embedded_evidence
+        ):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: aaca_evidence explícito diverge "
+                "do aaca_evidence anexado às pré-condições.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+            )
+        evidence = explicit_evidence if explicit_evidence is not None else embedded_evidence
+        if not isinstance(evidence, AacaTransitionEvidence):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: AacaTransitionEvidence com "
+                "AacaCompetenceReceiptRef, gates A-G0..A-G8 e epistemic_state >= FORMALLY_VERIFIED é obrigatório.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+                missing_preconditions=AACA_REQUIRED_TRANSITION_GATES,
+            )
+        if evidence.inferred_gates:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: aprovação por inferência entre gates "
+                f"AACA é proibida (AACA-I12; gates inferidos: {', '.join(evidence.inferred_gates)}).",
+                reason=REASON_REJECTED_GATE_INFERENCE,
+                invariant="AACA-I12",
+                missing_preconditions=evidence.inferred_gates,
+            )
+        missing_gates = evidence.missing_gates()
+        if missing_gates:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: gates AACA explícitos ausentes "
+                f"(AACA-I12 sem inferência): {', '.join(missing_gates)}.",
+                reason=REASON_REJECTED_GATE_INFERENCE,
+                invariant="AACA-I12",
+                missing_preconditions=missing_gates,
+            )
+        if evidence.derived_epistemic_state is not evidence.receipt_ref.derived_epistemic_state:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
+                f"({evidence.derived_epistemic_state.value}) diverge do estado derivado no "
+                f"recibo AACA ({evidence.receipt_ref.derived_epistemic_state.value}).",
+                reason=REASON_REJECTED_UNLABELED_CLAIM,
+                invariant="AACA-I9",
+            )
+        if (
+            evidence.derived_epistemic_state.rank < AACA_MIN_ASI_EPISTEMIC_STATE.rank
+            or not evidence.receipt_ref.satisfies_containment_level("L5")
+        ):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
+                f"'{evidence.derived_epistemic_state.value}' abaixo do piso exigido "
+                f"'{AACA_MIN_ASI_EPISTEMIC_STATE.value}' para promoção ASI-1..3 (Seam S4 / AACA-I9).",
+                reason=REASON_REJECTED_UNLABELED_CLAIM,
+                invariant="AACA-I9",
+            )
+        return evidence
 
     @staticmethod
     def _require_all_preconditions(
