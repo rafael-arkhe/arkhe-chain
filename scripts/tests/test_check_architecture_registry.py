@@ -1852,6 +1852,33 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("SINGLE_HARNESS_PERMISSIVE_RULE_FORBIDDEN", str(ctx.exception))
 
+    def test_single_harness_canonical_paths_match_registry(self) -> None:
+        """Garante paridade exata entre CANONICAL_SINGLE_HARNESS_PATHS e [single_harness].allowed_paths."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        raw_allowed = registry["single_harness"]["allowed_paths"]
+        rule = check_architecture_registry.SingleHarnessRule.from_registry(registry)
+
+        self.assertEqual(
+            check_architecture_registry.CANONICAL_SINGLE_HARNESS_PATHS,
+            rule.allowed_paths,
+            msg=(
+                "Deriva detectada entre CANONICAL_SINGLE_HARNESS_PATHS e "
+                "[single_harness].allowed_paths em architecture-registry.toml"
+            ),
+        )
+        self.assertEqual(
+            check_architecture_registry.CANONICAL_SINGLE_HARNESS_PATHS,
+            frozenset(raw_allowed),
+            msg=(
+                "Deriva detectada entre CANONICAL_SINGLE_HARNESS_PATHS e "
+                "a lista bruta [single_harness].allowed_paths em architecture-registry.toml"
+            ),
+        )
+        self.assertIn(
+            "cognition/arkhe-runtime/arkhe_runtime/eval_harness/agent_suite_50.py",
+            rule.allowed_paths,
+        )
+
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
     """Ponto de entrada pytest para validação canônica dos módulos F1–F6."""
@@ -1877,6 +1904,13 @@ def test_rejects_bespoke_benchmark_scaffolding_outside_harness() -> None:
     CheckArchitectureRegistryTests(
         "test_rejects_bespoke_benchmark_scaffolding_outside_harness"
     ).test_rejects_bespoke_benchmark_scaffolding_outside_harness()
+
+
+def test_single_harness_canonical_paths_match_registry() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_single_harness_canonical_paths_match_registry"
+    ).test_single_harness_canonical_paths_match_registry()
 
 
 if __name__ == "__main__":

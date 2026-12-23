@@ -1,5 +1,7 @@
+use arkhe_p2p_guard::AfirReplayPolicy;
+use ed25519_dalek::SigningKey;
 use hyperspace_node_service::bootstrap::{HyperspaceBootstrapConfig, BOOTSTRAP_CONFIG_PATH_ENV};
-use hyperspace_node_service::consensus::MysticetiConsensusEngine;
+use hyperspace_node_service::consensus::{MysticetiConsensusEngine, SqliteConsensusStateStore};
 use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthMonitor};
 use hyperspace_node_service::keystore::{
     default_transport_key_path, default_validator_key_path, EnvTransportKeyProvider,
@@ -7,6 +9,7 @@ use hyperspace_node_service::keystore::{
     TransportKeyProvider, ValidatorKeyProvider, TRANSPORT_KEY_HEX_ENV, TRANSPORT_KEY_PATH_ENV,
     VALIDATOR_KEY_HEX_ENV, VALIDATOR_KEY_PATH_ENV,
 };
+use rand::rngs::OsRng;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +62,33 @@ async fn main() {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
+    let bootstrap_config: Option<(PathBuf, HyperspaceBootstrapConfig)> =
+        if let Some(config_path) = bootstrap_config_path {
+            match HyperspaceBootstrapConfig::from_file(&config_path) {
+                Ok(cfg) => Some((config_path, cfg)),
+                Err(err) => {
+                    tracing::error!(
+                        service = "hyperspace-node",
+                        bootstrap_config_path = %config_path.display(),
+                        error = %err,
+                        "Falha fail-closed ao carregar manifesto de bootstrap P2P"
+                    );
+                    eprintln!(
+                        "Falha ao carregar manifesto de bootstrap P2P '{}': {err}",
+                        config_path.display()
+                    );
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+    let bootstrap_validators = bootstrap_config
+        .as_ref()
+        .filter(|(_, cfg)| !cfg.validators.is_empty())
+        .map(|(_, cfg)| cfg.validators.clone());
+
     let mut engine = if let Some(ref path) = state_path {
         let key_provider: Arc<dyn ValidatorKeyProvider> = if std::env::var(VALIDATOR_KEY_HEX_ENV)
             .ok()
@@ -93,11 +123,12 @@ async fn main() {
                     path,
                 )))
             };
-        match MysticetiConsensusEngine::open_with_key_providers(
+        match MysticetiConsensusEngine::open_with_key_providers_and_validators(
             node_id.clone(),
             path,
             key_provider,
             transport_key_provider,
+            bootstrap_validators,
         ) {
             Ok(engine) => engine,
             Err(err) => {
@@ -120,7 +151,44 @@ async fn main() {
             service = "hyperspace-node",
             "Iniciando serviço Arkhe Hyperspace Node em modo volátil explícito (--allow-volatile-state); defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL"
         );
-        MysticetiConsensusEngine::new(node_id.clone())
+        if let Some(validators) = bootstrap_validators {
+            let store = match SqliteConsensusStateStore::in_memory() {
+                Ok(store) => Arc::new(store),
+                Err(err) => {
+                    tracing::error!(
+                        service = "hyperspace-node",
+                        error = %err,
+                        "Falha ao inicializar SQLite em memória do motor de consenso"
+                    );
+                    eprintln!("Falha ao inicializar SQLite em memória do Hyperspace Node: {err}");
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            };
+            match MysticetiConsensusEngine::with_state_store(
+                node_id.clone(),
+                SigningKey::generate(&mut OsRng),
+                AfirReplayPolicy::default(),
+                Some(validators),
+                store,
+            ) {
+                Ok(engine) => engine,
+                Err(err) => {
+                    tracing::error!(
+                        service = "hyperspace-node",
+                        error = %err,
+                        "Falha fail-closed ao inicializar motor de consenso volátil com validadores de bootstrap"
+                    );
+                    eprintln!(
+                        "Falha ao inicializar Hyperspace Node volátil com validadores de bootstrap: {err}"
+                    );
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            MysticetiConsensusEngine::new(node_id.clone())
+        }
     } else {
         let msg = "Inicialização bloqueada (fail-closed): defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil.";
         tracing::error!(service = "hyperspace-node", "{msg}");
@@ -129,25 +197,8 @@ async fn main() {
         std::process::exit(1);
     };
 
-    if let Some(ref config_path) = bootstrap_config_path {
-        let cfg = match HyperspaceBootstrapConfig::from_file(config_path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                tracing::error!(
-                    service = "hyperspace-node",
-                    bootstrap_config_path = %config_path.display(),
-                    error = %err,
-                    "Falha fail-closed ao carregar manifesto de bootstrap P2P"
-                );
-                eprintln!(
-                    "Falha ao carregar manifesto de bootstrap P2P '{}': {err}",
-                    config_path.display()
-                );
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        if let Err(err) = engine.apply_bootstrap_config(&cfg) {
+    if let Some((ref config_path, ref cfg)) = bootstrap_config {
+        if let Err(err) = engine.apply_bootstrap_config(cfg) {
             tracing::error!(
                 service = "hyperspace-node",
                 bootstrap_config_path = %config_path.display(),
@@ -170,6 +221,7 @@ async fn main() {
             trusted_mmr_pqc_keys = cfg.trusted_mmr_pqc_keys.len(),
             trusted_mmr_ed25519_keys = cfg.trusted_mmr_ed25519_keys.len(),
             gateway_policy_configured = cfg.gateway_policy.is_some(),
+            validators = cfg.validators.len(),
             "Manifesto de bootstrap P2P aplicado com sucesso"
         );
     } else {

@@ -14,6 +14,7 @@ workload_kinds := {
 	"Job",
 	"CronJob",
 	"Pod",
+	"RayCluster",
 }
 
 is_workload if {
@@ -32,20 +33,45 @@ pod_spec := input.spec if {
 	input.kind == "Pod"
 }
 
-all_containers contains container if {
-	some container in object.get(pod_spec, "containers", [])
+pod_specs contains pod_spec
+
+pod_specs contains input.spec.headGroupSpec.template.spec if {
+	input.kind == "RayCluster"
+	input.spec.headGroupSpec.template.spec
+}
+
+pod_specs contains group.template.spec if {
+	input.kind == "RayCluster"
+	some group in object.get(input.spec, "workerGroupSpecs", [])
+	group.template.spec
 }
 
 all_containers contains container if {
-	some container in object.get(pod_spec, "initContainers", [])
+	some spec in pod_specs
+	some container in object.get(spec, "containers", [])
 }
 
-container_runs_as_non_root(container) if {
+all_containers contains container if {
+	some spec in pod_specs
+	some container in object.get(spec, "initContainers", [])
+}
+
+container_with_pod_spec contains {"container": container, "pod_spec": spec} if {
+	some spec in pod_specs
+	some container in object.get(spec, "containers", [])
+}
+
+container_with_pod_spec contains {"container": container, "pod_spec": spec} if {
+	some spec in pod_specs
+	some container in object.get(spec, "initContainers", [])
+}
+
+container_runs_as_non_root(container, spec) if {
 	object.get(object.get(container, "securityContext", {}), "runAsNonRoot", false) == true
 }
 
-container_runs_as_non_root(container) if {
-	object.get(object.get(pod_spec, "securityContext", {}), "runAsNonRoot", false) == true
+container_runs_as_non_root(container, spec) if {
+	object.get(object.get(spec, "securityContext", {}), "runAsNonRoot", false) == true
 	object.get(object.get(container, "securityContext", {}), "runAsNonRoot", true) != false
 }
 
@@ -53,9 +79,9 @@ container_runs_as_non_root(container) if {
 
 deny contains msg if {
 	is_workload
-	some container in all_containers
-	not container_runs_as_non_root(container)
-	msg := sprintf("%s/%s container %q deve exigir securityContext.runAsNonRoot = true", [input.kind, input.metadata.name, container.name])
+	some entry in container_with_pod_spec
+	not container_runs_as_non_root(entry.container, entry.pod_spec)
+	msg := sprintf("%s/%s container %q deve exigir securityContext.runAsNonRoot = true", [input.kind, input.metadata.name, entry.container.name])
 }
 
 # --- 2. Sistema de arquivos raiz somente leitura (readOnlyRootFilesystem) ---

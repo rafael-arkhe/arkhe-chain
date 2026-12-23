@@ -6,7 +6,8 @@ Detecta e classifica gargalos operacionais de entrega:
 - STALE_GT_48H: PR sem atividade há mais de 48 horas (até 7 dias).
 - STALE_GT_7D: PR sem atividade há mais de 168 horas (7 dias) — revisão de fechamento/rebase.
 - CI_INFRA_BLOCKED: PR com job/check de CI bloqueado sem execução de etapas (`steps: []`).
-- DUPLICATE_OPEN_PR: par de PRs abertos no mesmo repositório com sobreposição de arquivos >= 60%.
+- EMPTY_PR: PR aberto sem arquivos alterados (`changed_files == 0`).
+- DUPLICATE_OPEN_PR: PR aberto duplicado de outro PR aberto no mesmo repositório (sobreposição de arquivos >= 60% ou prefixo normalizado de branch/título).
 - SUPERSEDED_BY_MERGED_PR: PR aberto vazio (`changed_files == 0`) ou subsumido (>= 60%) por PR recém-mergeado.
 """
 
@@ -15,12 +16,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,8 @@ STALE_WARN_HOURS: int = 48
 STALE_CRIT_HOURS: int = 168
 CONFLICT_RATIO_WARN: float = 0.25
 CONFLICT_RATIO_TARGET: float = 0.15
+DUPLICATE_FILE_OVERLAP_THRESHOLD: float = 0.60
+RECENT_MERGED_WINDOW_HOURS: int = 48
 
 # Rótulo não destrutivo aplicado em PRs conflitantes (opt-in)
 NEEDS_REBASE_LABEL: str = "needs-rebase"
@@ -40,18 +44,16 @@ BOTTLENECK_CONFLICTING: str = "CONFLICTING"
 BOTTLENECK_STALE_GT_48H: str = "STALE_GT_48H"
 BOTTLENECK_STALE_GT_7D: str = "STALE_GT_7D"
 BOTTLENECK_CI_INFRA_BLOCKED: str = "CI_INFRA_BLOCKED"
+BOTTLENECK_EMPTY_PR: str = "EMPTY_PR"
 BOTTLENECK_DUPLICATE_OPEN_PR: str = "DUPLICATE_OPEN_PR"
 BOTTLENECK_SUPERSEDED_BY_MERGED_PR: str = "SUPERSEDED_BY_MERGED_PR"
-
-# Limiar de sobreposição de arquivos e janela de PRs recém-mergeados
-DUPLICATE_FILE_OVERLAP_THRESHOLD: float = 0.60
-RECENT_MERGED_WINDOW_HOURS: int = 48
 
 ALL_BOTTLENECK_STATES: tuple[str, ...] = (
     BOTTLENECK_CONFLICTING,
     BOTTLENECK_STALE_GT_48H,
     BOTTLENECK_STALE_GT_7D,
     BOTTLENECK_CI_INFRA_BLOCKED,
+    BOTTLENECK_EMPTY_PR,
     BOTTLENECK_DUPLICATE_OPEN_PR,
     BOTTLENECK_SUPERSEDED_BY_MERGED_PR,
 )
@@ -72,6 +74,19 @@ DEFAULT_REPOS: tuple[str, ...] = (
 
 _NON_BLOCKING_CI_CONCLUSIONS: frozenset[str] = frozenset({"success", "skipped", "neutral"})
 _CONFLICTING_MERGE_STATES: frozenset[str] = frozenset({"dirty", "conflicting"})
+_MIN_BRANCH_PREFIX_LEN: int = 10
+_MIN_TITLE_PREFIX_LEN: int = 16
+_MIN_TITLE_PREFIX_TOKENS: int = 3
+_BRANCH_UUID_RE = re.compile(r"-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_BRANCH_TRAILING_TOKEN_RE = re.compile(
+    r"-(?:[a-z]{1,3}\d+[a-z0-9]*|[0-9a-f]{6,}|(?:v|retry|attempt|run)-?\d+|\d+)$"
+)
+_TITLE_LEADING_TAG_RE = re.compile(r"^(?:\[(?:wip|draft|retry|auto|bot)\]\s*)+")
+_TITLE_TRAILING_ATTEMPT_RE = re.compile(
+    r"(?:\s*[\(\[]\s*(?:retry|attempt|tentativa|v\d+)\s*\d*\s*[\)\]]"
+    r"|\s*[-–—]\s*(?:retry|attempt|tentativa|v\d+)\s*\d*)+$"
+)
+_TITLE_NON_ALNUM_RE = re.compile(r"[^\w#]+")
 
 
 @dataclass(frozen=True)
@@ -94,8 +109,8 @@ class PrQueueEntry:
     severity_score: int = 0
     recommended_action: str = "nenhuma"
     needs_rebase_label: bool = False
-    changed_files: tuple[str, ...] = ()
-    duplicate_of: tuple[int, ...] = ()
+    changed_files: int | None = None
+    duplicate_of: int | None = None
     superseded_by: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -104,8 +119,6 @@ class PrQueueEntry:
         data["labels"] = list(self.labels)
         data["bottlenecks"] = list(self.bottlenecks)
         data["sla_alerts"] = list(self.sla_alerts)
-        data["changed_files"] = list(self.changed_files)
-        data["duplicate_of"] = list(self.duplicate_of)
         data["superseded_by"] = list(self.superseded_by)
         return data
 
@@ -122,6 +135,7 @@ class RepoQueueSummary:
     ci_infra_blocked_prs: int
     conflict_ratio: float
     conflict_ratio_alert: bool
+    empty_prs: int = 0
     duplicate_open_prs: int = 0
     superseded_prs: int = 0
 
@@ -144,6 +158,7 @@ class PrQueueReport:
     conflict_ratio: float
     conflict_ratio_alert: bool
     conflict_ratio_below_target: bool
+    total_empty_prs: int = 0
     total_duplicate_open_prs: int = 0
     total_superseded_prs: int = 0
     sla_thresholds: dict[str, int | float] = field(
@@ -170,6 +185,7 @@ class PrQueueReport:
             "total_stale_gt_48h_prs": self.total_stale_gt_48h_prs,
             "total_stale_gt_7d_prs": self.total_stale_gt_7d_prs,
             "total_ci_infra_blocked_prs": self.total_ci_infra_blocked_prs,
+            "total_empty_prs": self.total_empty_prs,
             "total_duplicate_open_prs": self.total_duplicate_open_prs,
             "total_superseded_prs": self.total_superseded_prs,
             "conflict_ratio": self.conflict_ratio,
@@ -270,43 +286,82 @@ def _is_ci_infra_blocked(pr_payload: dict[str, Any]) -> bool:
     return False
 
 
-def _extract_changed_files(pr_payload: dict[str, Any]) -> tuple[tuple[str, ...], bool]:
-    """Extrai caminhos alterados e indica se o PR está explicitamente vazio (`changed_files == 0`)."""
-    raw_files = pr_payload.get("files")
-    if isinstance(raw_files, list):
-        extracted: list[str] = []
+def _extract_changed_file_paths(pr_payload: dict[str, Any]) -> frozenset[str]:
+    paths: list[str] = []
+    for key in ("files", "changed_file_paths", "changed_files"):
+        raw_files = pr_payload.get(key)
+        if not isinstance(raw_files, list):
+            continue
         for item in raw_files:
             if isinstance(item, str) and item.strip():
-                extracted.append(item.strip())
+                paths.append(item.strip())
             elif isinstance(item, dict):
                 filename = item.get("filename") or item.get("path")
                 if isinstance(filename, str) and filename.strip():
-                    extracted.append(filename.strip())
-        paths = tuple(sorted(set(extracted)))
-        return paths, len(paths) == 0
+                    paths.append(filename.strip())
+    return frozenset(paths)
 
-    if "changed_files" in pr_payload and pr_payload["changed_files"] is not None:
-        raw_changed = pr_payload["changed_files"]
-        if isinstance(raw_changed, list):
-            extracted = []
-            for item in raw_changed:
-                if isinstance(item, str) and item.strip():
-                    extracted.append(item.strip())
-                elif isinstance(item, dict):
-                    filename = item.get("filename") or item.get("path")
-                    if isinstance(filename, str) and filename.strip():
-                        extracted.append(filename.strip())
-            paths = tuple(sorted(set(extracted)))
-            return paths, len(paths) == 0
-        if isinstance(raw_changed, int) and not isinstance(raw_changed, bool):
-            return (), raw_changed == 0
 
-    return (), False
+def _extract_changed_files(pr_payload: dict[str, Any]) -> int | None:
+    raw = pr_payload.get("changed_files")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    if isinstance(raw, list):
+        return len(_extract_changed_file_paths(pr_payload))
+    for key in ("files", "changed_file_paths"):
+        raw_files = pr_payload.get(key)
+        if isinstance(raw_files, list):
+            return len(_extract_changed_file_paths(pr_payload))
+    return None
+
+
+def _extract_head_ref(pr_payload: dict[str, Any]) -> str:
+    for key in ("head_ref", "branch"):
+        raw = pr_payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    head = pr_payload.get("head")
+    if isinstance(head, dict):
+        ref = head.get("ref")
+        if isinstance(ref, str) and ref.strip():
+            return ref.strip()
+    return ""
+
+
+def _normalize_branch_prefix(branch: str) -> str:
+    normalized = branch.strip().lower()
+    if not normalized:
+        return ""
+    normalized = _BRANCH_UUID_RE.sub("", normalized)
+    while True:
+        updated = _BRANCH_TRAILING_TOKEN_RE.sub("", normalized)
+        if updated == normalized:
+            break
+        normalized = updated
+    normalized = normalized.strip("-/_ ")
+    if len(normalized) < _MIN_BRANCH_PREFIX_LEN:
+        return ""
+    return normalized
+
+
+def _normalize_title_prefix(title: str) -> str:
+    normalized = title.strip().lower()
+    if not normalized:
+        return ""
+    normalized = _TITLE_LEADING_TAG_RE.sub("", normalized)
+    normalized = _TITLE_TRAILING_ATTEMPT_RE.sub("", normalized)
+    normalized = _TITLE_NON_ALNUM_RE.sub(" ", normalized).strip()
+    if (
+        len(normalized) < _MIN_TITLE_PREFIX_LEN
+        or len(normalized.split()) < _MIN_TITLE_PREFIX_TOKENS
+    ):
+        return ""
+    return normalized
 
 
 def _file_overlap_score(
-    paths_a: Sequence[str],
-    paths_b: Sequence[str],
+    paths_a: Sequence[str] | frozenset[str],
+    paths_b: Sequence[str] | frozenset[str],
     *,
     directional: bool = False,
 ) -> float:
@@ -324,6 +379,24 @@ def _file_overlap_score(
     else:
         containment = intersection / min(len(set_a), len(set_b))
     return max(jaccard, containment)
+
+
+def _is_duplicate_pair(
+    *,
+    files_a: frozenset[str],
+    branch_a: str,
+    title_a: str,
+    files_b: frozenset[str],
+    branch_b: str,
+    title_b: str,
+) -> bool:
+    if _file_overlap_score(files_a, files_b, directional=False) >= DUPLICATE_FILE_OVERLAP_THRESHOLD:
+        return True
+    if branch_a and branch_b and branch_a == branch_b:
+        return True
+    if title_a and title_b and title_a == title_b:
+        return True
+    return False
 
 
 def _is_merged_pr_payload(pr_payload: dict[str, Any]) -> bool:
@@ -351,6 +424,8 @@ def _compute_severity_score(
         severity += 30
     if BOTTLENECK_CI_INFRA_BLOCKED in bottlenecks:
         severity += 25
+    if BOTTLENECK_EMPTY_PR in bottlenecks:
+        severity += 20
     if BOTTLENECK_DUPLICATE_OPEN_PR in bottlenecks:
         severity += 20
     if BOTTLENECK_STALE_GT_48H in bottlenecks:
@@ -363,36 +438,38 @@ def _compute_severity_score(
 def _recommended_action(
     bottlenecks: tuple[str, ...],
     *,
-    duplicate_of: tuple[int, ...] = (),
+    duplicate_of: int | None = None,
     superseded_by: tuple[int, ...] = (),
 ) -> str:
     has_superseded = BOTTLENECK_SUPERSEDED_BY_MERGED_PR in bottlenecks
-    has_duplicate = BOTTLENECK_DUPLICATE_OPEN_PR in bottlenecks
     has_conflict = BOTTLENECK_CONFLICTING in bottlenecks
     has_7d = BOTTLENECK_STALE_GT_7D in bottlenecks
     has_ci = BOTTLENECK_CI_INFRA_BLOCKED in bottlenecks
     has_48h = BOTTLENECK_STALE_GT_48H in bottlenecks
+    has_empty = BOTTLENECK_EMPTY_PR in bottlenecks
+    has_duplicate = BOTTLENECK_DUPLICATE_OPEN_PR in bottlenecks
+
+    dup_suffix = f" (duplicata de #{duplicate_of})" if duplicate_of is not None else ""
 
     if has_superseded:
         if superseded_by:
             refs = ", ".join(f"#{num}" for num in superseded_by)
-            return f"fechar-subsumido (por {refs})"
-        return "fechar-subsumido (0 arquivos alterados)"
-    if has_duplicate:
-        if duplicate_of:
-            refs = ", ".join(f"#{num}" for num in duplicate_of)
-            return f"consolidar-duplicata (com {refs})"
-        return "consolidar-duplicata"
+            return f"fechar-subsumido (por {refs}){dup_suffix}"
+        return f"fechar-subsumido (0 arquivos alterados){dup_suffix}"
     if has_conflict and has_7d:
-        return "revisao-fechamento-ou-rebase (aplicar needs-rebase)"
+        return f"revisao-fechamento-ou-rebase (aplicar needs-rebase){dup_suffix}"
     if has_7d:
-        return "revisao-fechamento-ou-rebase"
+        return f"revisao-fechamento-ou-rebase{dup_suffix}"
     if has_conflict:
-        return "rebase-necessario (aplicar needs-rebase)"
+        return f"rebase-necessario (aplicar needs-rebase){dup_suffix}"
+    if has_empty:
+        return f"fechar-pr-vazio (0 arquivos alterados){dup_suffix}"
+    if has_duplicate:
+        return f"fechar-ou-consolidar-duplicata{dup_suffix}"
     if has_ci:
-        return "verificar-infra-ci (steps vazio)"
+        return f"verificar-infra-ci (steps vazio){dup_suffix}"
     if has_48h:
-        return "destravar-revisao (>48h sem atividade)"
+        return f"destravar-revisao (>48h sem atividade){dup_suffix}"
     return "nenhuma"
 
 
@@ -428,7 +505,7 @@ def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
 
     labels = _extract_labels(pr_payload.get("labels"))
     mergeable_state = _normalize_mergeable_state(pr_payload)
-    changed_files, is_explicitly_empty = _extract_changed_files(pr_payload)
+    changed_files = _extract_changed_files(pr_payload)
 
     bottlenecks_list: list[str] = []
     if _is_conflicting(pr_payload):
@@ -439,7 +516,8 @@ def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
         bottlenecks_list.append(BOTTLENECK_STALE_GT_48H)
     if _is_ci_infra_blocked(pr_payload):
         bottlenecks_list.append(BOTTLENECK_CI_INFRA_BLOCKED)
-    if is_explicitly_empty:
+    if changed_files == 0:
+        bottlenecks_list.append(BOTTLENECK_EMPTY_PR)
         bottlenecks_list.append(BOTTLENECK_SUPERSEDED_BY_MERGED_PR)
 
     bottlenecks = tuple(bottlenecks_list)
@@ -500,7 +578,7 @@ def _extract_recent_merged_files_by_repo(
         elif payload.get("merged") is False:
             continue
 
-        files, _ = _extract_changed_files(payload)
+        files = tuple(sorted(_extract_changed_file_paths(payload)))
         if not files:
             continue
         by_repo.setdefault(repo.strip(), []).append((number, files))
@@ -535,7 +613,15 @@ def analyze_queue_snapshot(
         else:
             open_payloads.append(item)
 
-    raw_entries = [classify_pr(pr, now=now_utc) for pr in open_payloads]
+    entries = [classify_pr(pr, now=now_utc) for pr in open_payloads]
+    pr_fingerprints: list[tuple[frozenset[str], str, str]] = [
+        (
+            _extract_changed_file_paths(pr),
+            _normalize_branch_prefix(_extract_head_ref(pr)),
+            _normalize_title_prefix(entry.title),
+        )
+        for pr, entry in zip(open_payloads, entries, strict=True)
+    ]
     merged_by_repo = _extract_recent_merged_files_by_repo(
         combined_merged_payloads,
         now_utc=now_utc,
@@ -543,84 +629,98 @@ def analyze_queue_snapshot(
     )
 
     ordered_repos: list[str] = list(dict.fromkeys(r.strip() for r in repos if r.strip()))
-    for entry in raw_entries:
+    for entry in entries:
         if entry.repo not in ordered_repos:
             ordered_repos.append(entry.repo)
 
-    raw_by_repo: dict[str, list[PrQueueEntry]] = {repo: [] for repo in ordered_repos}
-    for entry in raw_entries:
-        raw_by_repo[entry.repo].append(entry)
+    indices_by_repo: dict[str, list[int]] = {repo: [] for repo in ordered_repos}
+    for idx, entry in enumerate(entries):
+        indices_by_repo[entry.repo].append(idx)
 
-    entries: list[PrQueueEntry] = []
-    entries_by_repo: dict[str, list[PrQueueEntry]] = {repo: [] for repo in ordered_repos}
-    for repo in ordered_repos:
-        repo_entries = raw_by_repo[repo]
+    for repo, repo_indices in indices_by_repo.items():
         repo_merged = merged_by_repo.get(repo, [])
 
-        for entry in repo_entries:
+        # 1) Detectar PRs abertos subsumidos por PRs recém-mergeados
+        for idx in repo_indices:
+            cand_files = pr_fingerprints[idx][0]
+            if not cand_files or not repo_merged:
+                continue
+            current = entries[idx]
             superseded_matches: list[int] = []
-            duplicate_matches: list[int] = []
-
-            if entry.changed_files:
-                for merged_num, merged_files in repo_merged:
-                    if merged_num == entry.number:
-                        continue
-                    score = _file_overlap_score(
-                        entry.changed_files,
-                        merged_files,
-                        directional=True,
-                    )
-                    if score >= DUPLICATE_FILE_OVERLAP_THRESHOLD:
-                        superseded_matches.append(merged_num)
-
-                for other in repo_entries:
-                    if other.number == entry.number or not other.changed_files:
-                        continue
-                    score = _file_overlap_score(
-                        entry.changed_files,
-                        other.changed_files,
-                        directional=False,
-                    )
-                    if score >= DUPLICATE_FILE_OVERLAP_THRESHOLD:
-                        duplicate_matches.append(other.number)
-
-            superseded_by = tuple(sorted(set(superseded_matches)))
-            duplicate_of = tuple(sorted(set(duplicate_matches)))
-
-            bottlenecks_list = list(entry.bottlenecks)
-            if duplicate_of and BOTTLENECK_DUPLICATE_OPEN_PR not in bottlenecks_list:
-                bottlenecks_list.append(BOTTLENECK_DUPLICATE_OPEN_PR)
-            if superseded_by and BOTTLENECK_SUPERSEDED_BY_MERGED_PR not in bottlenecks_list:
-                bottlenecks_list.append(BOTTLENECK_SUPERSEDED_BY_MERGED_PR)
-            bottlenecks = tuple(bottlenecks_list)
-
-            updated_entry = PrQueueEntry(
-                repo=entry.repo,
-                number=entry.number,
-                title=entry.title,
-                url=entry.url,
-                author=entry.author,
-                created_at=entry.created_at,
-                updated_at=entry.updated_at,
-                age_hours=entry.age_hours,
-                inactive_hours=entry.inactive_hours,
-                mergeable_state=entry.mergeable_state,
-                labels=entry.labels,
-                bottlenecks=bottlenecks,
-                sla_alerts=entry.sla_alerts,
-                severity_score=_compute_severity_score(bottlenecks, entry.sla_alerts),
-                recommended_action=_recommended_action(
-                    bottlenecks,
-                    duplicate_of=duplicate_of,
+            for merged_num, merged_files in repo_merged:
+                if merged_num == current.number:
+                    continue
+                score = _file_overlap_score(
+                    cand_files,
+                    merged_files,
+                    directional=True,
+                )
+                if score >= DUPLICATE_FILE_OVERLAP_THRESHOLD:
+                    superseded_matches.append(merged_num)
+            if superseded_matches:
+                superseded_by = tuple(sorted(set(superseded_matches)))
+                updated_bottlenecks = (
+                    current.bottlenecks
+                    if BOTTLENECK_SUPERSEDED_BY_MERGED_PR in current.bottlenecks
+                    else (*current.bottlenecks, BOTTLENECK_SUPERSEDED_BY_MERGED_PR)
+                )
+                entries[idx] = replace(
+                    current,
+                    bottlenecks=updated_bottlenecks,
+                    severity_score=_compute_severity_score(updated_bottlenecks, current.sla_alerts),
                     superseded_by=superseded_by,
-                ),
-                needs_rebase_label=entry.needs_rebase_label,
-                changed_files=entry.changed_files,
-                duplicate_of=duplicate_of,
-                superseded_by=superseded_by,
-            )
-            entries.append(updated_entry)
-            entries_by_repo[repo].append(updated_entry)
+                    recommended_action=_recommended_action(
+                        updated_bottlenecks,
+                        duplicate_of=current.duplicate_of,
+                        superseded_by=superseded_by,
+                    ),
+                )
+
+        # 2) Detectar PRs duplicados abertos preservando PR canônico (menor número não vazio)
+        sorted_indices = sorted(
+            repo_indices,
+            key=lambda i: (entries[i].changed_files == 0, entries[i].number),
+        )
+        canonicals: list[int] = []
+        for idx in sorted_indices:
+            cand_files, cand_branch, cand_title = pr_fingerprints[idx]
+            matched_canonical: int | None = None
+            for canon_idx in canonicals:
+                canon_files, canon_branch, canon_title = pr_fingerprints[canon_idx]
+                if _is_duplicate_pair(
+                    files_a=cand_files,
+                    branch_a=cand_branch,
+                    title_a=cand_title,
+                    files_b=canon_files,
+                    branch_b=canon_branch,
+                    title_b=canon_title,
+                ):
+                    matched_canonical = entries[canon_idx].number
+                    break
+            if matched_canonical is not None:
+                current = entries[idx]
+                updated_bottlenecks = (
+                    current.bottlenecks
+                    if BOTTLENECK_DUPLICATE_OPEN_PR in current.bottlenecks
+                    else (*current.bottlenecks, BOTTLENECK_DUPLICATE_OPEN_PR)
+                )
+                entries[idx] = replace(
+                    current,
+                    bottlenecks=updated_bottlenecks,
+                    severity_score=_compute_severity_score(updated_bottlenecks, current.sla_alerts),
+                    duplicate_of=matched_canonical,
+                    recommended_action=_recommended_action(
+                        updated_bottlenecks,
+                        duplicate_of=matched_canonical,
+                        superseded_by=current.superseded_by,
+                    ),
+                )
+            else:
+                canonicals.append(idx)
+
+    entries_by_repo: dict[str, list[PrQueueEntry]] = {repo: [] for repo in ordered_repos}
+    for entry in entries:
+        entries_by_repo[entry.repo].append(entry)
 
     repo_summaries: list[RepoQueueSummary] = []
     for repo in ordered_repos:
@@ -630,7 +730,8 @@ def analyze_queue_snapshot(
         stale_48h = sum(1 for e in repo_entries if BOTTLENECK_STALE_GT_48H in e.bottlenecks)
         stale_7d = sum(1 for e in repo_entries if BOTTLENECK_STALE_GT_7D in e.bottlenecks)
         ci_blocked = sum(1 for e in repo_entries if BOTTLENECK_CI_INFRA_BLOCKED in e.bottlenecks)
-        duplicate_open = sum(
+        empty_count = sum(1 for e in repo_entries if BOTTLENECK_EMPTY_PR in e.bottlenecks)
+        duplicate_count = sum(
             1 for e in repo_entries if BOTTLENECK_DUPLICATE_OPEN_PR in e.bottlenecks
         )
         superseded = sum(
@@ -647,7 +748,8 @@ def analyze_queue_snapshot(
                 ci_infra_blocked_prs=ci_blocked,
                 conflict_ratio=ratio,
                 conflict_ratio_alert=ratio > CONFLICT_RATIO_WARN,
-                duplicate_open_prs=duplicate_open,
+                empty_prs=empty_count,
+                duplicate_open_prs=duplicate_count,
                 superseded_prs=superseded,
             )
         )
@@ -657,7 +759,8 @@ def analyze_queue_snapshot(
     total_stale_48h = sum(1 for e in entries if BOTTLENECK_STALE_GT_48H in e.bottlenecks)
     total_stale_7d = sum(1 for e in entries if BOTTLENECK_STALE_GT_7D in e.bottlenecks)
     total_ci_blocked = sum(1 for e in entries if BOTTLENECK_CI_INFRA_BLOCKED in e.bottlenecks)
-    total_duplicate_open = sum(1 for e in entries if BOTTLENECK_DUPLICATE_OPEN_PR in e.bottlenecks)
+    total_empty = sum(1 for e in entries if BOTTLENECK_EMPTY_PR in e.bottlenecks)
+    total_duplicate = sum(1 for e in entries if BOTTLENECK_DUPLICATE_OPEN_PR in e.bottlenecks)
     total_superseded = sum(
         1 for e in entries if BOTTLENECK_SUPERSEDED_BY_MERGED_PR in e.bottlenecks
     )
@@ -679,7 +782,8 @@ def analyze_queue_snapshot(
         conflict_ratio=global_ratio,
         conflict_ratio_alert=global_ratio > CONFLICT_RATIO_WARN,
         conflict_ratio_below_target=global_ratio < CONFLICT_RATIO_TARGET,
-        total_duplicate_open_prs=total_duplicate_open,
+        total_empty_prs=total_empty,
+        total_duplicate_open_prs=total_duplicate,
         total_superseded_prs=total_superseded,
         repo_summaries=tuple(repo_summaries),
         ranked_bottlenecks=tuple(blocked_entries),
@@ -802,6 +906,9 @@ def collect_github_queue(
                                 }
                             )
 
+            head_info = detail.get("head") or summary_pr.get("head") or {}
+            head_ref = head_info.get("ref") if isinstance(head_info, dict) else None
+
             collected.append(
                 {
                     "repo": repo,
@@ -815,13 +922,14 @@ def collect_github_queue(
                     "mergeable": detail.get("mergeable"),
                     "mergeable_state": detail.get("mergeable_state"),
                     "labels": detail.get("labels") or summary_pr.get("labels") or [],
-                    "files": files_list,
+                    "head_ref": head_ref or "",
                     "changed_files": (
                         changed_files_count
                         if isinstance(changed_files_count, int)
                         and not isinstance(changed_files_count, bool)
                         else len(files_list)
                     ),
+                    "files": files_list,
                     "jobs": jobs,
                 }
             )
@@ -936,7 +1044,8 @@ def render_markdown_summary(report: PrQueueReport) -> str:
         f"- **Inativos > 48h (`STALE_GT_48H`):** `{report.total_stale_gt_48h_prs}`",
         f"- **Inativos > 7d (`STALE_GT_7D`):** `{report.total_stale_gt_7d_prs}`",
         f"- **Bloqueados por infra de CI (`CI_INFRA_BLOCKED`):** `{report.total_ci_infra_blocked_prs}`",
-        f"- **Duplicados abertos (`DUPLICATE_OPEN_PR`):** `{report.total_duplicate_open_prs}`",
+        f"- **PRs vazios (`EMPTY_PR`, `changed_files == 0`):** `{report.total_empty_prs}`",
+        f"- **PRs duplicados abertos (`DUPLICATE_OPEN_PR`):** `{report.total_duplicate_open_prs}`",
         (
             f"- **Subsumidos por PR mergeado ou vazios (`SUPERSEDED_BY_MERGED_PR`):** "
             f"`{report.total_superseded_prs}`"
@@ -952,9 +1061,9 @@ def render_markdown_summary(report: PrQueueReport) -> str:
         "",
         (
             "| Repositório | Abertos | Conflitantes | >48h | >7d | CI Infra (`steps: []`) | "
-            "Duplicados | Subsumidos | Taxa Conflito |"
+            "Vazios | Duplicados | Subsumidos | Taxa Conflito |"
         ),
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for summary in report.repo_summaries:
@@ -962,8 +1071,9 @@ def render_markdown_summary(report: PrQueueReport) -> str:
         lines.append(
             f"| `{summary.repo}` | {summary.open_prs} | {summary.conflicting_prs} | "
             f"{summary.stale_gt_48h_prs} | {summary.stale_gt_7d_prs} | "
-            f"{summary.ci_infra_blocked_prs} | {summary.duplicate_open_prs} | "
-            f"{summary.superseded_prs} | {summary.conflict_ratio * 100.0:.1f}%{marker} |"
+            f"{summary.ci_infra_blocked_prs} | {summary.empty_prs} | "
+            f"{summary.duplicate_open_prs} | {summary.superseded_prs} | "
+            f"{summary.conflict_ratio * 100.0:.1f}%{marker} |"
         )
 
     lines.extend(["", "### Ranking de PRs Bloqueados", ""])
@@ -1097,24 +1207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.apply_label:
             token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
             labeled = apply_needs_rebase_labels(report, token=token, dry_run=args.dry_run)
-            report = PrQueueReport(
-                generated_at=report.generated_at,
-                repos=report.repos,
-                total_open_prs=report.total_open_prs,
-                total_conflicting_prs=report.total_conflicting_prs,
-                total_stale_gt_48h_prs=report.total_stale_gt_48h_prs,
-                total_stale_gt_7d_prs=report.total_stale_gt_7d_prs,
-                total_ci_infra_blocked_prs=report.total_ci_infra_blocked_prs,
-                conflict_ratio=report.conflict_ratio,
-                conflict_ratio_alert=report.conflict_ratio_alert,
-                conflict_ratio_below_target=report.conflict_ratio_below_target,
-                total_duplicate_open_prs=report.total_duplicate_open_prs,
-                total_superseded_prs=report.total_superseded_prs,
-                sla_thresholds=report.sla_thresholds,
-                repo_summaries=report.repo_summaries,
-                ranked_bottlenecks=report.ranked_bottlenecks,
-                labeled_prs=tuple(labeled),
-            )
+            report = replace(report, labeled_prs=tuple(labeled))
 
         report_json = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
         if args.output_json is not None:
