@@ -535,6 +535,9 @@ class EligibleAvcObservation:
     latency_p99_ms: float | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
     latency_budget_exceeded: bool = False
+    conformal_empirical_coverage: float | None = None
+    conformal_min_required_coverage: float | None = None
+    conformal_coverage_passed: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -2177,6 +2180,37 @@ def validate_eligible_observation(
         continual_efficiency=verified_ce,
     )
     ece = float(verified_measurement.metrics["ece"])
+    if verdict.ece_audit is not None:
+        ece = max(ece, float(verdict.ece_audit.computed_ece))
+
+    conformal_empirical_coverage: float | None = None
+    conformal_min_required_coverage: float | None = None
+    conformal_coverage_passed: bool | None = None
+    if verdict.conformal_coverage_report is not None:
+        conformal_empirical_coverage = round(
+            float(verdict.conformal_coverage_report.empirical_coverage), 6
+        )
+        conformal_min_required_coverage = round(
+            float(verdict.conformal_coverage_report.min_required_coverage), 6
+        )
+        conformal_coverage_passed = bool(verdict.conformal_coverage_report.passed)
+    elif "conformal_empirical_coverage" in verified_measurement.metrics:
+        conformal_empirical_coverage = round(
+            float(verified_measurement.metrics["conformal_empirical_coverage"]), 6
+        )
+        if "conformal_min_required_coverage" in verified_measurement.metrics:
+            conformal_min_required_coverage = round(
+                float(verified_measurement.metrics["conformal_min_required_coverage"]), 6
+            )
+        if "conformal_coverage_passed" in verified_measurement.metrics:
+            conformal_coverage_passed = (
+                float(verified_measurement.metrics["conformal_coverage_passed"]) >= 0.5
+            )
+        elif conformal_min_required_coverage is not None:
+            conformal_coverage_passed = (
+                conformal_empirical_coverage + 1e-12 >= conformal_min_required_coverage
+            )
+
     protocol_tag = (
         obs.protocol_tag.strip()
         if isinstance(obs.protocol_tag, str) and obs.protocol_tag.strip()
@@ -2207,6 +2241,9 @@ def validate_eligible_observation(
         latency_p99_ms=latency_p99_ms,
         latency_budget_ms=obs.manifest.latency_budget_ms,
         latency_budget_exceeded=latency_budget_exceeded,
+        conformal_empirical_coverage=conformal_empirical_coverage,
+        conformal_min_required_coverage=conformal_min_required_coverage,
+        conformal_coverage_passed=conformal_coverage_passed,
     )
 
 
@@ -2257,9 +2294,32 @@ def detect_regime_shift(
                     6,
                 )
                 single_triggers.extend(evaluated_ce.failure_reasons)
+        conformal_undercovered = single_obs.conformal_coverage_passed is False or (
+            single_obs.conformal_empirical_coverage is not None
+            and single_obs.conformal_min_required_coverage is not None
+            and single_obs.conformal_empirical_coverage + 1e-12
+            < single_obs.conformal_min_required_coverage
+        )
+        if conformal_undercovered:
+            single_triggers.append("conformal_shift_undercoverage")
+            if (
+                single_obs.conformal_min_required_coverage is not None
+                and single_obs.conformal_empirical_coverage is not None
+            ):
+                ce_shift_mag = round(
+                    max(
+                        ce_shift_mag,
+                        max(
+                            0.0,
+                            single_obs.conformal_min_required_coverage
+                            - single_obs.conformal_empirical_coverage,
+                        ),
+                    ),
+                    6,
+                )
         if single_obs.latency_budget_exceeded:
             single_triggers.append("latency_budget_exceeded")
-        if ce_failed:
+        if ce_failed or conformal_undercovered:
             return RegimeShiftReport(
                 status=RegimeStatus.REGIME_SHIFT_DETECTED,
                 regime_shift_detected=True,
@@ -2313,11 +2373,23 @@ def detect_regime_shift(
                 shift_index = idx
             affected_ids.append(observations[idx].observation_id)
 
-    # 2. Quebra de calibração epistêmica (ECE acima do limiar).
+    # 2. Quebra de calibração epistêmica (ECE acima do limiar ou subcobertura conformal sob shift).
     for idx, obs in enumerate(observations):
         if obs.ece > max_ece_threshold:
             if "calibration_ece_break" not in triggers:
                 triggers.append("calibration_ece_break")
+            if shift_index is None:
+                shift_index = idx
+            if obs.observation_id not in affected_ids:
+                affected_ids.append(obs.observation_id)
+        conformal_undercovered = obs.conformal_coverage_passed is False or (
+            obs.conformal_empirical_coverage is not None
+            and obs.conformal_min_required_coverage is not None
+            and obs.conformal_empirical_coverage + 1e-12 < obs.conformal_min_required_coverage
+        )
+        if conformal_undercovered:
+            if "conformal_shift_undercoverage" not in triggers:
+                triggers.append("conformal_shift_undercoverage")
             if shift_index is None:
                 shift_index = idx
             if obs.observation_id not in affected_ids:
