@@ -23,6 +23,7 @@ const {
 } = await import('../lib/pix-gateway-client.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
+const { ENTERPRISE_TTL_MS, purgeExpiredEnterpriseRecords } = await import('../lib/enterprise.mjs');
 const { suggestSector, resolveSector, CNAE_PRIORITY } = await import('../lib/enterprise-catalog.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const bootstrapPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json');
@@ -519,6 +520,72 @@ test('Enterprise: authenticated onboarding, verified ICP-Brasil + RFC 3161 repre
     assert.throws(() => db().prepare('UPDATE enterprise_profile SET value=?').run('{}'), /immutable/);
     assert.throws(() => db().prepare('DELETE FROM enterprise_profile').run(), /immutable/);
   });
+});
+
+test('purgeExpiredEnterpriseRecords: purga determinística por TTL apenas nas tabelas mutáveis sem afetar registros ativos ou perfil imutável', () => {
+  assert.equal(ENTERPRISE_TTL_MS, 15 * 60 * 1000);
+  const cutoff = 1_800_000_000_000;
+  const expiredAt = cutoff - 1;
+  const exactBoundary = cutoff;
+  const activeAt = cutoff + ENTERPRISE_TTL_MS;
+
+  // Inicializa tabelas mutáveis e garante ambiente limpo para a asserção determinística
+  purgeExpiredEnterpriseRecords(cutoff + ENTERPRISE_TTL_MS * 10);
+
+  db()
+    .prepare('INSERT INTO enterprise_previews(user_id, hash, value, expires) VALUES(?,?,?,?)')
+    .run('ttl-expired-user', 'h-exp', '{}', expiredAt);
+  db()
+    .prepare('INSERT INTO enterprise_previews(user_id, hash, value, expires) VALUES(?,?,?,?)')
+    .run('ttl-active-user', 'h-act', '{}', activeAt);
+
+  db()
+    .prepare('INSERT INTO enterprise_preview_requests(user_id, request_key, input_hash, response, expires) VALUES(?,?,?,?,?)')
+    .run('ttl-expired-user', 'req-expired-key-0001', 'ih-exp', '{}', exactBoundary);
+  db()
+    .prepare('INSERT INTO enterprise_preview_requests(user_id, request_key, input_hash, response, expires) VALUES(?,?,?,?,?)')
+    .run('ttl-active-user', 'req-active-key-00001', 'ih-act', '{}', activeAt);
+
+  db()
+    .prepare('INSERT INTO enterprise_representation_challenges(user_id, id, statement, expires) VALUES(?,?,?,?)')
+    .run('ttl-expired-user', 'ch-exp', '{}', expiredAt);
+  db()
+    .prepare('INSERT INTO enterprise_representation_challenges(user_id, id, statement, expires) VALUES(?,?,?,?)')
+    .run('ttl-active-user', 'ch-act', '{}', activeAt);
+
+  const profileBefore = db().prepare('SELECT COUNT(*) AS n FROM enterprise_profile').get().n;
+  const result = purgeExpiredEnterpriseRecords(cutoff);
+  assert.deepEqual(result, {
+    purgedAt: cutoff,
+    previewRequests: 1,
+    previews: 1,
+    representationChallenges: 1,
+    totalDeleted: 3,
+  });
+
+  // Apenas registros ativos permanecem nas tabelas mutáveis
+  assert.deepEqual(
+    db().prepare('SELECT user_id FROM enterprise_previews ORDER BY user_id').all().map((r) => r.user_id),
+    ['ttl-active-user'],
+  );
+  assert.deepEqual(
+    db().prepare('SELECT user_id FROM enterprise_preview_requests ORDER BY user_id').all().map((r) => r.user_id),
+    ['ttl-active-user'],
+  );
+  assert.deepEqual(
+    db().prepare('SELECT user_id FROM enterprise_representation_challenges ORDER BY user_id').all().map((r) => r.user_id),
+    ['ttl-active-user'],
+  );
+  // Tabela imutável enterprise_profile permanece intacta
+  assert.equal(db().prepare('SELECT COUNT(*) AS n FROM enterprise_profile').get().n, profileBefore);
+
+  // Segunda execução no mesmo instante é idempotente (0 linhas removidas)
+  const second = purgeExpiredEnterpriseRecords(cutoff);
+  assert.equal(second.totalDeleted, 0);
+
+  // Limpeza determinística dos registros ativos do teste
+  const cleanup = purgeExpiredEnterpriseRecords(activeAt);
+  assert.equal(cleanup.totalDeleted, 3);
 });
 
 test('CNAE: ordered prefixes, overlapping rules, financial edge and explicit generic fallback', () => {

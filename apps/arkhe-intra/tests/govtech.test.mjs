@@ -135,4 +135,32 @@ test('GovTech: authenticated, signed, durable local workflow',async t=>{
   const execOther=await action(other,'owner','execute');assert.equal(execOther.status,200,execOther.value.error);
   assert.equal(execOther.value.status,'executed');
  });
+ await t.test('rejects raw CPF/email in gov_cases payload',async()=>{
+  const casesBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n;
+  const eventsBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n;
+  const piiPayloads=[
+   {title:'Solicitação do cidadão 123.456.789-01'},
+   {reference:'CPF-123.456.789-01'},
+   {body:'Atendimento referente ao CPF 123.456.789-01 no protocolo local.'},
+   {body:'Atendimento referente ao titular 52998224725 no protocolo local.'},
+   {body:'Atendimento com CPF 12345678901 no protocolo local.'},
+   {items:[{label:'Reembolso titular 123.456.789-01',amount:1000}]},
+   {title:'Contato cidadao.teste@exemplo.gov.br para triagem'},
+   {body:'Enviar comprovante para cidadao.teste@exemplo.gov.br após conferência.'},
+   {items:[{label:'Notificação cidadao@exemplo.gov.br',amount:1000}]},
+  ];
+  for(const override of piiPayloads){
+   const res=await request('govtech/cases','author',{...proposal,...override});
+   assert.equal(res.status,400,`esperado HTTP 400 para payload com PII: ${JSON.stringify(override)}`);
+  }
+  assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n,casesBefore);
+  assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n,eventsBefore);
+  // Também bloqueia CPF/e-mail em plano de piloto sem alterar schema append-only de gov_events
+  const currentPlan=(await request('govtech','owner')).value.pilot;
+  assert.equal((await request('govtech/pilot','owner',{...currentPlan,owner:'titular@exemplo.gov.br'})).status,400);
+  assert.equal((await request('govtech/pilot','owner',{...currentPlan,notes:'Contato CPF 123.456.789-01'})).status,400);
+  const cols=db().prepare('PRAGMA table_info(gov_events)').all().map(col=>col.name);
+  assert.deepEqual(cols,['seq','case_id','payload','previous','hash']);
+  assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
+ });
 });

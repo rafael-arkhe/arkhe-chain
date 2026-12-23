@@ -435,6 +435,65 @@ export function closeCspReportStore(dataDir) {
   }
 }
 
+function resolveRetentionDays(retentionDays) {
+  return typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays > 0
+    ? Math.trunc(retentionDays)
+    : CSP_RETENTION_DAYS;
+}
+
+function pruneCspTables(db, now, retentionDays) {
+  const daysWindow = resolveRetentionDays(retentionDays);
+  const cutoffMs = now - daysWindow * DAY_MS;
+  const cutoffDay = utcDayOf(cutoffMs);
+  const summaries = Number(
+    db
+      .prepare('DELETE FROM csp_report_summaries WHERE last_seen <= ? OR day < ?')
+      .run(cutoffMs, cutoffDay).changes,
+  );
+  const days = Number(
+    db
+      .prepare('DELETE FROM csp_report_days WHERE last_observed_at <= ? OR day < ?')
+      .run(cutoffMs, cutoffDay).changes,
+  );
+  return {
+    purgedAt: now,
+    retentionDays: daysWindow,
+    cutoffMs,
+    cutoffDay,
+    summaries,
+    days,
+    totalDeleted: summaries + days,
+  };
+}
+
+/**
+ * Expurga deterministicamente registros vencidos em `csp_report_summaries` e `csp_report_days`
+ * segundo a janela de retenção (`CSP_RETENTION_DAYS` por padrão).
+ *
+ * @param {{ dataDir?: string, now?: number, retentionDays?: number }} [options]
+ * @returns {CspPurgeResult}
+ */
+export function pruneExpiredCspReports(options = {}) {
+  const now =
+    typeof options.now === 'number' && Number.isFinite(options.now)
+      ? Math.trunc(options.now)
+      : Date.now();
+  const db = openCspDb(options.dataDir);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = pruneCspTables(db, now, options.retentionDays);
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignora erro de rollback se a transação já foi encerrada
+    }
+    throw error;
+  }
+}
+
 export function persistSummaryRecord(report, selfOrigin, options = {}) {
   const now = typeof options.now === 'number' ? options.now : Date.now();
   const maxPatternsPerDay =
@@ -453,6 +512,8 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    pruneCspTables(db, now, options.retentionDays);
+
     db.prepare(
       `INSERT INTO csp_report_meta(key, value) VALUES ('collection_started_at', ?)
        ON CONFLICT(key) DO NOTHING`,

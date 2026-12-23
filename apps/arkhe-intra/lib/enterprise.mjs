@@ -29,7 +29,34 @@ function tables() {
     CREATE TABLE IF NOT EXISTS enterprise_preview_requests(user_id TEXT NOT NULL, request_key TEXT NOT NULL, input_hash TEXT NOT NULL, response TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(user_id,request_key));
     CREATE INDEX IF NOT EXISTS enterprise_preview_requests_expiry ON enterprise_preview_requests(expires);
     CREATE TABLE IF NOT EXISTS enterprise_personas(user_id TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS enterprise_previews(user_id TEXT PRIMARY KEY, hash TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS enterprise_previews(user_id TEXT PRIMARY KEY, hash TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS enterprise_previews_expiry ON enterprise_previews(expires);
+    CREATE TABLE IF NOT EXISTS enterprise_representation_challenges(user_id TEXT PRIMARY KEY, id TEXT NOT NULL, statement TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS enterprise_representation_challenges_expiry ON enterprise_representation_challenges(expires);`);
+}
+function runEnterprisePurge(cutoff) {
+  const previewRequests = Number(db().prepare('DELETE FROM enterprise_preview_requests WHERE expires<=?').run(cutoff).changes);
+  const previews = Number(db().prepare('DELETE FROM enterprise_previews WHERE expires<=?').run(cutoff).changes);
+  const representationChallenges = Number(db().prepare('DELETE FROM enterprise_representation_challenges WHERE expires<=?').run(cutoff).changes);
+  return {
+    purgedAt: cutoff,
+    previewRequests,
+    previews,
+    representationChallenges,
+    totalDeleted: previewRequests + previews + representationChallenges,
+  };
+}
+/**
+ * Expurga deterministicamente registros vencidos nas tabelas mutáveis do fluxo Enterprise
+ * (`enterprise_preview_requests`, `enterprise_previews` e `enterprise_representation_challenges`).
+ *
+ * @param {number} [now]
+ * @returns {EnterprisePurgeResult}
+ */
+export function purgeExpiredEnterpriseRecords(now = Date.now()) {
+  tables();
+  const cutoff = typeof now === 'number' && Number.isFinite(now) ? Math.trunc(now) : Date.now();
+  return db().isTransaction ? runEnterprisePurge(cutoff) : transaction(() => runEnterprisePurge(cutoff));
 }
 function authenticated(user) { demand(user?.id, 401, 'Entre com sua conta para continuar.'); }
 function owner(user) { authenticated(user); demand(user.role === 'owner', 403, 'A configuração da organização exige governança.'); }
@@ -69,7 +96,7 @@ function buildOnboardingReadiness(registryConfigured, policy) {
   };
 }
 export function enterpriseState(user) {
-  authenticated(user); tables();
+  authenticated(user); purgeExpiredEnterpriseRecords();
   const row = db().prepare('SELECT value FROM enterprise_personas WHERE user_id=?').get(user.id);
   const currentProfile = profile();
   let pendingPreview = null;
@@ -106,7 +133,7 @@ export function previewEnterprise(user, input, requestKey) {
   return transaction(() => {
   demand(!profile(), 409, 'A organização já possui um perfil imutável.');
   const now = Date.now();
-  db().prepare('DELETE FROM enterprise_preview_requests WHERE expires<=?').run(now);
+  purgeExpiredEnterpriseRecords(now);
   const prior = requestKey && db().prepare('SELECT * FROM enterprise_preview_requests WHERE user_id=? AND request_key=?').get(user.id, requestKey);
   if (prior) {
     demand(prior.input_hash === hash(configuration), 409, 'Idempotency-Key já utilizada com outros dados.');
@@ -115,7 +142,7 @@ export function previewEnterprise(user, input, requestKey) {
     demand(current?.hash === response.previewHash && current?.expires === response.expiresAt, 409, 'Preview substituído. Gere uma nova chave.');
     return response;
   }
-  const previewHash = hash(configuration), expiresAt = Date.now() + 15 * 60 * 1000;
+  const previewHash = hash(configuration), expiresAt = now + ENTERPRISE_TTL_MS;
   db().prepare('INSERT INTO enterprise_previews VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET hash=excluded.hash,value=excluded.value,expires=excluded.expires').run(user.id, previewHash, JSON.stringify(configuration), expiresAt);
   const response = { configuration, previewHash, expiresAt, suggestedSector: suggestSector(input.cnae) };
   if (requestKey) db().prepare('INSERT INTO enterprise_preview_requests VALUES(?,?,?,?,?)').run(user.id,requestKey,hash(configuration),JSON.stringify(response),expiresAt);

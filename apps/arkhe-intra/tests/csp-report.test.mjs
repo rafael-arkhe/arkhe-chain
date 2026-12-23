@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  CSP_RETENTION_DAYS,
   DAY_MS,
   DEDUP_WINDOW_MS,
   LOW_VOLUME_THRESHOLD,
@@ -21,6 +22,7 @@ import {
   flushPendingReports,
   normalizeCspReportPayload,
   persistSummaryRecord,
+  pruneExpiredCspReports,
   readPersistedSummaries,
   recordSummaryInMemory,
 } from '../lib/csp-report.mjs';
@@ -643,5 +645,81 @@ test('xss-gate --export-telemetry exporta determinísticamente trusted-types-tel
     closeCspReportStore(dataDir);
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('pruneExpiredCspReports: expurga deterministicamente csp_report_summaries e csp_report_days por CSP_RETENTION_DAYS preservando registros ativos', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dataDir = makeTempDataDir('arkhe-csp-ttl-');
+  const t0 = Date.UTC(2026, 10, 1, 12, 0, 0);
+  const tRecent = t0 + (CSP_RETENTION_DAYS - 2) * DAY_MS;
+  const tPurge = t0 + CSP_RETENTION_DAYS * DAY_MS;
+
+  try {
+    assert.equal(CSP_RETENTION_DAYS, 30);
+
+    // Registro antigo (exatamente no limite de CSP_RETENTION_DAYS em tPurge)
+    persistSummaryRecord(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'https://old-tracker.example/old.js',
+        'document-uri': `${SELF_ORIGIN}/antigo`,
+      },
+      SELF_ORIGIN,
+      { dataDir, now: t0 },
+    );
+
+    // Registro recente (dentro da janela de retenção em tPurge)
+    persistSummaryRecord(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'https://recent-tracker.example/new.js',
+        'document-uri': `${SELF_ORIGIN}/recente`,
+      },
+      SELF_ORIGIN,
+      { dataDir, now: tRecent },
+    );
+
+    assert.equal(readPersistedSummaries({ dataDir }).length, 2);
+
+    const purged = pruneExpiredCspReports({ dataDir, now: tPurge });
+    assert.equal(purged.purgedAt, tPurge);
+    assert.equal(purged.retentionDays, CSP_RETENTION_DAYS);
+    assert.equal(purged.cutoffMs, t0);
+    assert.equal(purged.summaries, 1);
+    assert.equal(purged.days, 1);
+    assert.equal(purged.totalDeleted, 2);
+
+    const remaining = readPersistedSummaries({ dataDir });
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].blockedTarget, 'https://recent-tracker.example');
+
+    // Confirma expurgo na tabela csp_report_days diretamente no SQLite
+    closeCspReportStore(dataDir);
+    const db = new DatabaseSync(join(dataDir, 'csp-reports.sqlite'));
+    try {
+      const days = db.prepare('SELECT day FROM csp_report_days ORDER BY day').all().map((r) => r.day);
+      assert.deepEqual(days, [new Date(tRecent).toISOString().slice(0, 10)]);
+    } finally {
+      db.close();
+    }
+
+    // Ingestão posterior além da retenção do registro recente também dispara poda determinística
+    const tFuture = tRecent + (CSP_RETENTION_DAYS + 1) * DAY_MS;
+    persistSummaryRecord(
+      {
+        'effective-directive': 'img-src',
+        'blocked-uri': 'https://future-tracker.example/pixel.png',
+        'document-uri': `${SELF_ORIGIN}/futuro`,
+      },
+      SELF_ORIGIN,
+      { dataDir, now: tFuture },
+    );
+    const afterFutureIngest = readPersistedSummaries({ dataDir });
+    assert.equal(afterFutureIngest.length, 1);
+    assert.equal(afterFutureIngest[0].blockedTarget, 'https://future-tracker.example');
+  } finally {
+    closeCspReportStore(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });
