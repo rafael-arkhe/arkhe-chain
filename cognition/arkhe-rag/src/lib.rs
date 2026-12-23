@@ -176,6 +176,16 @@ impl CanaryRegistry {
 }
 
 /// Política fail-closed de DLP, canários, anti-exfiltração Markdown (`GOV1`) e dual-epoch (`R0`).
+///
+/// # Invariante de Normalização Unicode Canônica (Anti-Evasão)
+/// Toda varredura (`scan_bytes`) e redação (`redact_pii`) nesta fronteira de egresso deve aplicar
+/// normalização Unicode canônica antes do casamento de padrões:
+/// 1. NFKC (colapsando dígitos, letras e pontuação fullwidth/compatíveis para ASCII);
+/// 2. Remoção de caracteres invisíveis, fillers e controles bidirecionais (`U+200B`, `U+2800`,
+///    `U+3164`, `U+2060`, `U+00AD`, controles bidi e formato `Cf`);
+/// 3. Folding determinístico UTS #39 de homóglifos cirílicos e gregos para equivalentes latinos;
+/// 4. Para URLs Markdown (`GOV1`), a validação de allowlist deve permanecer fail-closed contra
+///    spoofing homóglifo de hostnames permitidos.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressDlpPolicy {
     pub policy_epoch: u64,
@@ -204,7 +214,9 @@ impl Default for EgressDlpPolicy {
 }
 
 impl EgressDlpPolicy {
-    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo.
+    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo,
+    /// aplicando normalização Unicode canônica (NFKC + remoção de invisíveis/fillers + folding UTS #39)
+    /// com mapeamento para os offsets originais de bytes.
     pub fn redact_pii(&self, text: &str) -> String {
         if !self.block_pii {
             return text.to_string();
@@ -224,7 +236,9 @@ impl EgressDlpPolicy {
         out
     }
 
-    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário e URLs Markdown exfiltrantes.
+    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário
+    /// e URLs Markdown exfiltrantes após normalização Unicode canônica (NFKC + remoção de invisíveis/fillers
+    /// `U+200B`/`U+2800`/`U+3164`/`U+2060`/`U+00AD` + folding UTS #39 de homóglifos cirílicos/gregos).
     pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
         let text = String::from_utf8_lossy(payload);
 
