@@ -456,7 +456,10 @@ impl<R: PolicyResolver> Runtime<R> {
                 return Err(WorkCommitError::Rejected(reason));
             }
         };
-        let mut causal_parents = vec![intent.analysis_record().unwrap_or_else(|_| record.digest())];
+        let analysis_parent = intent
+            .analysis_record()
+            .unwrap_or_else(|_| record.digest());
+        let mut causal_parents = vec![analysis_parent];
         if let Some(human) = human_review {
             let h = human.attestation.digest();
             if !causal_parents.contains(&h) {
@@ -581,17 +584,16 @@ impl<R: PolicyResolver> Runtime<R> {
             state,
             verdict,
         };
-        let formal_payload_hash = formal_record.digest();
+        let formal_payload_digest = formal_record.digest();
         let formal_parents: Vec<Digest32> = cognitive_proposal_hash.into_iter().collect();
         let formal_envelope = WormGraph::build_canonical_envelope(
             KIND_FORMAL_VERDICT,
             intent.digest(),
-            formal_payload_hash,
+            formal_payload_digest,
             Some(policy.policy_digest),
             formal_parents,
         );
-        let formal_hash = formal_envelope.record_hash;
-        store
+        let formal_hash = store
             .append_verified(formal_envelope.clone())
             .await
             .map_err(GovernedPipelineError::Storage)?;
@@ -619,7 +621,7 @@ impl<R: PolicyResolver> Runtime<R> {
         {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             AuthorizationDecision::Reject { reason } => {
-                let denial_payload_hash = Digest32::blake3(
+                let denial_payload = Digest32::blake3(
                     b"AKG:RUNTIME:CONTAINMENT_DENIAL:v1\0",
                     format!(
                         "{}:{}:{}",
@@ -632,7 +634,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 let denial_envelope = WormGraph::build_canonical_envelope(
                     "containment-denial",
                     intent.digest(),
-                    denial_payload_hash,
+                    denial_payload,
                     Some(policy.policy_digest),
                     vec![formal_hash],
                 );
@@ -713,17 +715,16 @@ impl<R: PolicyResolver> Runtime<R> {
                     }
                 };
 
-                let exec_payload_hash =
+                let exec_payload_digest =
                     Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt_bytes);
                 let exec_envelope = WormGraph::build_canonical_envelope(
                     KIND_EXECUTION_RECEIPT,
                     intent.digest(),
-                    exec_payload_hash,
+                    exec_payload_digest,
                     Some(policy.policy_digest),
                     vec![work_authorization_hash],
                 );
-                let exec_receipt_hash = exec_envelope.record_hash;
-                store
+                let exec_receipt_hash = store
                     .append_verified(exec_envelope.clone())
                     .await
                     .map_err(GovernedPipelineError::Storage)?;

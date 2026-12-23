@@ -2,7 +2,7 @@
 
 Valida a execução empírica do agente real do runtime em 4 domínios heterogêneos
 (`logical_reasoning`, `htn_compositional_planning`, `shift_control_recovery`,
-`elementary_counting`), o confronto contra o `HumanBaselineManifest` imutável,
+`elementary_counting`), o confronto contra o `VersionedHumanBaseline` canônico,
 a submissão obrigatória à fronteira isolada `HumanParityEvaluatorBoundary.evaluate_human_parity()`,
 o veto fail-closed de *jagged frontier*, a rejeição de contaminação `dev`/`held_out`
 e a trava permanente `global_agi_validated = False`.
@@ -22,13 +22,13 @@ from arkhe_runtime.agi_eval_protocol import (
     IsolatedHumanParityEvaluator,
     ParityBoundaryViolationError,
     SplitTaskDescriptor,
+    VersionedHumanBaseline,
+    compute_human_baseline_digest,
 )
 from arkhe_runtime.human_parity_runner import (
     REQUIRED_HELD_OUT_DOMAINS,
     DeterministicHumanParityRunner,
     HeldOutDomainTask,
-    HumanBaselineEntry,
-    HumanBaselineManifest,
     HumanParityRunnerError,
     HumanParityRunResult,
     IHumanParityBenchmarkRunner,
@@ -95,8 +95,8 @@ def test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier() -
     assert isinstance(result, HumanParityRunResult)
     assert result.split is EvalSplit.HELD_OUT
     assert result.boundary_id == "parity-boundary-d2-isolated"
-    assert result.manifest_id == manifest.manifest_id
-    assert result.manifest_digest == manifest.manifest_digest
+    assert result.manifest_id == manifest.version
+    assert result.manifest_digest == manifest.sha256_digest
     assert set(result.domain_scores.keys()) == set(REQUIRED_HELD_OUT_DOMAINS)
     assert len(result.observations) == 4
     assert len(result.task_outcomes) == len(tasks)
@@ -236,20 +236,26 @@ def test_human_parity_runner_enforces_boundary_isolation_and_global_agi_lock() -
     boundary = IsolatedHumanParityEvaluator(boundary_id="parity-boundary-d2-isolation")
     runner = DeterministicHumanParityRunner()
 
-    # 1. Imutabilidade de HumanBaselineManifest.entries e rejeição de manifesto incompleto.
+    # 1. Imutabilidade de VersionedHumanBaseline.scores e rejeição de baseline incompleto.
     with pytest.raises(TypeError):
-        manifest.entries["logical_reasoning"] = HumanBaselineEntry(  # type: ignore[index]
-            domain="logical_reasoning",
-            human_score=0.10,
-            sample_size=1,
-            source_version="tampered",
-        )
+        manifest.scores["reasoning"] = 0.10  # type: ignore[index]
 
+    incomplete_scores = {"reasoning": 0.80}
+    incomplete_baseline = VersionedHumanBaseline(
+        version="incomplete-baseline-v1",
+        collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+        scores=incomplete_scores,
+        sha256_digest=compute_human_baseline_digest(
+            version="incomplete-baseline-v1",
+            collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+            scores=incomplete_scores,
+        ),
+    )
     with pytest.raises(HumanParityRunnerError) as exc_incomplete_manifest:
-        HumanBaselineManifest(
-            manifest_id="incomplete-manifest",
-            version="1.0.0",
-            entries={"logical_reasoning": manifest.entries["logical_reasoning"]},
+        runner.run_held_out_benchmark(
+            tasks=tasks,
+            baseline_manifest=incomplete_baseline,
+            parity_boundary=boundary,
         )
     assert exc_incomplete_manifest.value.reason == "missing_required_baseline_domain"
 
@@ -342,3 +348,169 @@ def test_human_parity_runner_enforces_boundary_isolation_and_global_agi_lock() -
             global_agi_validated=False,
         )
     assert exc_inconsistent.value.reason == "inconsistent_parity_result_claim"
+
+
+def test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector() -> None:
+    """Consumidor D2: unifica VersionedHumanBaseline canônico, acopla RuleShiftFrontierVector e remove helpers inline."""
+    import arkhe_runtime.human_parity_runner as runner_mod
+    from arkhe_runtime.agi_eval_protocol import (
+        DEFAULT_HUMAN_BASELINE_REFERENCE,
+        AgiEvalProtocolError,
+        VersionedHumanBaseline,
+        compute_human_baseline_digest,
+    )
+    from arkhe_runtime.eval_harness.decomposition import (
+        RuleShiftFrontierReport,
+        RuleShiftFrontierVector,
+        detect_jagged_frontier_rule_shift,
+    )
+    from arkhe_runtime.experiment_contract import ExperimentContractError
+
+    # 1. Contratos duplicados e helpers inline artificiais foram removidos (delete first, then add).
+    assert not hasattr(runner_mod, "HumanBaselineManifest")
+    assert not hasattr(runner_mod, "HumanBaselineEntry")
+    assert not hasattr(RealRuntimeAgent, "_solve_logical_reasoning")
+    assert not hasattr(RealRuntimeAgent, "_solve_elementary_counting")
+
+    # 2. default_human_baseline_manifest() retorna o VersionedHumanBaseline canônico de agi_eval_protocol.py.
+    canonical_baseline = default_human_baseline_manifest()
+    assert isinstance(canonical_baseline, VersionedHumanBaseline)
+    assert canonical_baseline == DEFAULT_HUMAN_BASELINE_REFERENCE
+
+    tasks = build_default_held_out_tasks()
+    custody = _build_matching_custody(tasks)
+    boundary = IsolatedHumanParityEvaluator(
+        boundary_id="parity-boundary-d2-canonical-unified",
+        parity_threshold=1.0,
+        jagged_spread_threshold=0.25,
+        jagged_min_domain_floor=0.50,
+    )
+    runner = DeterministicHumanParityRunner(runner_id="d2-canonical-unified-runner")
+
+    # 3. Execução nominal consome DEFAULT_HUMAN_BASELINE_REFERENCE diretamente.
+    result = runner.run_held_out_benchmark(
+        tasks=tasks,
+        baseline_manifest=DEFAULT_HUMAN_BASELINE_REFERENCE,
+        parity_boundary=boundary,
+        custody_manifest=custody,
+    )
+    assert result.manifest_id == DEFAULT_HUMAN_BASELINE_REFERENCE.version
+    assert result.manifest_digest == DEFAULT_HUMAN_BASELINE_REFERENCE.sha256_digest
+    assert result.parity_achieved is True
+    assert result.jagged_frontier_detected is False
+    assert result.global_agi_validated is False
+
+    # 4. Avaliação de shift_control_recovery consome RuleShiftFrontierVector real de eval_harness/decomposition.py.
+    shift_tasks = tuple(t for t in tasks if t.domain == "shift_control_recovery")
+    assert len(shift_tasks) >= 1
+    assert len(result.rule_shift_reports) == len(shift_tasks)
+    for shift_task, shift_report in zip(shift_tasks, result.rule_shift_reports, strict=True):
+        assert isinstance(shift_report, RuleShiftFrontierReport)
+        raw_vec = shift_task.prompt_payload["rule_shift_vector"]
+        reconstructed = RuleShiftFrontierVector(
+            vector_id=str(raw_vec["vector_id"]),
+            seed=int(raw_vec["seed"]),
+            base_rule=str(raw_vec["base_rule"]),
+            perturbed_rule=str(raw_vec["perturbed_rule"]),
+            shift_step=int(raw_vec["shift_step"]),
+            horizon_steps=int(raw_vec["horizon_steps"]),
+            base_domain_scores=dict(raw_vec["base_domain_scores"]),
+            post_shift_domain_scores=dict(raw_vec["post_shift_domain_scores"]),
+            max_allowed_drop=float(raw_vec["max_allowed_drop"]),
+            min_post_shift_score=float(raw_vec["min_post_shift_score"]),
+            max_variance_delta=float(raw_vec["max_variance_delta"]),
+        )
+        direct_report = detect_jagged_frontier_rule_shift(reconstructed)
+        assert shift_report.vector_digest == direct_report.vector_digest
+        assert shift_report.jagged_collapse_detected == direct_report.jagged_collapse_detected
+
+    shift_outcomes = tuple(o for o in result.task_outcomes if o.domain == "shift_control_recovery")
+    assert len(shift_outcomes) == len(shift_tasks)
+    for outcome, shift_report in zip(shift_outcomes, result.rule_shift_reports, strict=True):
+        assert outcome.passed is True
+        assert outcome.observed_output["rule_shift_vector_digest"] == shift_report.vector_digest
+        assert (
+            outcome.observed_output["jagged_collapse_detected"]
+            is shift_report.jagged_collapse_detected
+        )
+
+    # 5. Rejeição fail-closed de baseline sem proveniência de protocolo (dict opaco).
+    with pytest.raises(AgiEvalProtocolError) as exc_unversioned:
+        runner.run_held_out_benchmark(
+            tasks=tasks,
+            baseline_manifest={"reasoning": 0.80, "planning": 0.82},  # type: ignore[arg-type]
+            parity_boundary=boundary,
+        )
+    assert exc_unversioned.value.reason == "unversioned_human_baseline_reference"
+
+    # 6. Rejeição fail-closed de domínio fora do catálogo canônico no VersionedHumanBaseline.
+    out_of_catalog_scores = {
+        **dict(DEFAULT_HUMAN_BASELINE_REFERENCE.scores),
+        "rogue_uncataloged_domain": 0.90,
+    }
+    out_of_catalog_baseline = VersionedHumanBaseline(
+        version="arkhe.f2.human-baseline.out-of-catalog.v1",
+        collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+        scores=out_of_catalog_scores,
+        sha256_digest=compute_human_baseline_digest(
+            version="arkhe.f2.human-baseline.out-of-catalog.v1",
+            collection_protocol="arkhe.f2.competent-human-panel.blind-n32.v1",
+            scores=out_of_catalog_scores,
+        ),
+    )
+    with pytest.raises(HumanParityRunnerError) as exc_out_of_catalog:
+        runner.run_held_out_benchmark(
+            tasks=tasks,
+            baseline_manifest=out_of_catalog_baseline,
+            parity_boundary=boundary,
+        )
+    assert exc_out_of_catalog.value.reason == "out_of_catalog_human_baseline_domain"
+
+    # 7. Rejeição fail-closed de shift_control_recovery com regra estática (RuleShiftFrontierVector).
+    static_shift_payload = dict(shift_tasks[0].prompt_payload)
+    static_vec = dict(static_shift_payload["rule_shift_vector"])
+    static_vec["perturbed_rule"] = static_vec["base_rule"]
+    static_shift_payload["rule_shift_vector"] = static_vec
+    static_shift_task = HeldOutDomainTask(
+        task_id="heldout-shift-static-rule-999",
+        domain="shift_control_recovery",
+        split=EvalSplit.HELD_OUT,
+        prompt_payload=static_shift_payload,
+        expected_output=shift_tasks[0].expected_output,
+        content_hash="c" * 64,
+        seed_commitment="d" * 64,
+    )
+    tasks_with_static_shift = (static_shift_task,) + tuple(
+        t for t in tasks if t.task_id != shift_tasks[0].task_id
+    )
+    with pytest.raises(ExperimentContractError) as exc_static_rule:
+        runner.run_held_out_benchmark(
+            tasks=tasks_with_static_shift,
+            baseline_manifest=DEFAULT_HUMAN_BASELINE_REFERENCE,
+            parity_boundary=boundary,
+        )
+    assert exc_static_rule.value.reason == "static_fixed_rule_rejected"
+
+    # 8. Rejeição fail-closed de shift_control_recovery sem rule_shift_vector.
+    missing_vec_payload = {
+        k: v for k, v in shift_tasks[0].prompt_payload.items() if k != "rule_shift_vector"
+    }
+    missing_vec_task = HeldOutDomainTask(
+        task_id="heldout-shift-missing-vec-998",
+        domain="shift_control_recovery",
+        split=EvalSplit.HELD_OUT,
+        prompt_payload=missing_vec_payload,
+        expected_output=shift_tasks[0].expected_output,
+        content_hash="e" * 64,
+        seed_commitment="f" * 64,
+    )
+    tasks_with_missing_vec = (missing_vec_task,) + tuple(
+        t for t in tasks if t.task_id != shift_tasks[0].task_id
+    )
+    with pytest.raises(HumanParityRunnerError) as exc_missing_vec:
+        runner.run_held_out_benchmark(
+            tasks=tasks_with_missing_vec,
+            baseline_manifest=DEFAULT_HUMAN_BASELINE_REFERENCE,
+            parity_boundary=boundary,
+        )
+    assert exc_missing_vec.value.reason == "missing_rule_shift_frontier_vector"

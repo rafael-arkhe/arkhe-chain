@@ -233,6 +233,16 @@ const billingRules = parseTopLevelRules(
 const developmentRules = parseTopLevelRules(
   readFileSync(join(root, 'app/development.css'), 'utf8'),
 );
+const baseRules = parseTopLevelRules(
+  readFileSync(join(root, 'app/base.css'), 'utf8'),
+);
+
+function parsePx(rawValue) {
+  assert.ok(rawValue, 'Expected a non-empty CSS pixel value');
+  const match = rawValue.trim().match(/^(\d+(?:\.\d+)?)px$/i);
+  assert.ok(match, `Expected a px value, got "${rawValue}"`);
+  return Number(match[1]);
+}
 
 test('vendored @arkhe/ui tokens.css exposes expected light-theme semantic contrast tokens', () => {
   assert.equal(resolveColor('var(--arkhe-on-surface-variant)', lightTokens), '#3f3f46');
@@ -607,4 +617,196 @@ test('WCAG 2.2 SC 1.4.11: .draft-template-pill and .billing-segmented borders us
       `${item.selector} (dark) border ${darkBorderHex} vs var(--arkhe-surface-lowest) (${darkSurfaceHex}) must be >= 3:1, got ${darkRatio.toFixed(2)}:1`,
     );
   }
+});
+
+test('WCAG 2.2 SC 1.4.11 & 2.5.8: base.css defines contracted .arkhe-control-btn and .arkhe-control-btn--danger primitives', () => {
+  const layoutSrc = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
+  assert.ok(
+    layoutSrc.includes("import './base.css';"),
+    'app/layout.tsx must import ./base.css so shared control primitives are loaded globally',
+  );
+
+  const btnRule = baseRules.get('.arkhe-control-btn');
+  const btnHoverRule = baseRules.get('.arkhe-control-btn:hover:not(:disabled)');
+  const btnFocusRule = baseRules.get('.arkhe-control-btn:focus-visible');
+  const iconRule = baseRules.get('.arkhe-control-btn--icon');
+  const dangerRule = baseRules.get('.arkhe-control-btn--danger');
+  const dangerHoverRule = baseRules.get('.arkhe-control-btn--danger:hover:not(:disabled)');
+
+  assert.ok(btnRule, 'base.css must define .arkhe-control-btn');
+  assert.ok(btnHoverRule, 'base.css must define .arkhe-control-btn:hover:not(:disabled)');
+  assert.ok(btnFocusRule, 'base.css must define .arkhe-control-btn:focus-visible');
+  assert.ok(iconRule, 'base.css must define .arkhe-control-btn--icon');
+  assert.ok(dangerRule, 'base.css must define .arkhe-control-btn--danger');
+  assert.ok(dangerHoverRule, 'base.css must define .arkhe-control-btn--danger:hover:not(:disabled)');
+
+  // SC 2.5.8 target size >= 24px (contracted >= 32px for buttons)
+  assert.ok(
+    parsePx(btnRule.get('min-height')) >= 32,
+    `.arkhe-control-btn min-height must be >= 32px, got "${btnRule.get('min-height')}"`,
+  );
+  assert.ok(
+    parsePx(btnRule.get('min-width')) >= 32,
+    `.arkhe-control-btn min-width must be >= 32px, got "${btnRule.get('min-width')}"`,
+  );
+  assert.ok(
+    parsePx(iconRule.get('width')) >= 32 && parsePx(iconRule.get('height')) >= 32,
+    '.arkhe-control-btn--icon must be >= 32x32px',
+  );
+
+  // SC 1.4.11 contracted border tokens
+  assert.equal(
+    extractBorderColor(btnRule.get('border')),
+    'var(--arkhe-input-border)',
+    '.arkhe-control-btn border must use var(--arkhe-input-border)',
+  );
+  assert.equal(
+    btnHoverRule.get('border-color'),
+    'var(--arkhe-input-border)',
+    '.arkhe-control-btn:hover:not(:disabled) border-color must preserve var(--arkhe-input-border)',
+  );
+  assert.equal(
+    dangerRule.get('border-color'),
+    'var(--arkhe-fail)',
+    '.arkhe-control-btn--danger border-color must use var(--arkhe-fail)',
+  );
+  assert.equal(
+    dangerHoverRule.get('border-color'),
+    'var(--arkhe-fail)',
+    '.arkhe-control-btn--danger:hover:not(:disabled) border-color must preserve var(--arkhe-fail)',
+  );
+
+  // Focus ring preservation
+  assert.match(btnFocusRule.get('outline') ?? '', /var\(--arkhe-focus-ring\)/);
+  assert.match(btnFocusRule.get('box-shadow') ?? '', /var\(--arkhe-focus-halo\)/);
+
+  const themes = [
+    ['light', lightTokens],
+    ['dark', darkTokens],
+  ];
+
+  for (const [themeName, tokens] of themes) {
+    const borderHex = resolveColor('var(--arkhe-input-border)', tokens);
+    const bgHex = resolveColor(btnRule.get('background'), tokens);
+    const hoverBgHex = resolveColor(btnHoverRule.get('background'), tokens);
+    const fgHex = resolveColor(btnRule.get('color'), tokens);
+
+    assert.ok(
+      contrastRatio(borderHex, bgHex) >= 3.0,
+      `.arkhe-control-btn (${themeName}) border ${borderHex} vs bg ${bgHex} must be >= 3:1`,
+    );
+    assert.ok(
+      contrastRatio(borderHex, hoverBgHex) >= 3.0,
+      `.arkhe-control-btn:hover (${themeName}) border ${borderHex} vs hover bg ${hoverBgHex} must be >= 3:1`,
+    );
+    assert.ok(
+      contrastRatio(fgHex, bgHex) >= 4.5,
+      `.arkhe-control-btn (${themeName}) text ${fgHex} vs bg ${bgHex} must be >= 4.5:1`,
+    );
+    assert.ok(
+      contrastRatio(fgHex, hoverBgHex) >= 4.5,
+      `.arkhe-control-btn:hover (${themeName}) text ${fgHex} vs hover bg ${hoverBgHex} must be >= 4.5:1`,
+    );
+
+    const dangerBorderHex = resolveColor(dangerRule.get('border-color'), tokens);
+    const dangerFgHex = resolveColor(dangerRule.get('color'), tokens);
+    const dangerHoverBgHex = resolveColor(dangerHoverRule.get('background'), tokens);
+
+    assert.ok(
+      contrastRatio(dangerBorderHex, bgHex) >= 3.0,
+      `.arkhe-control-btn--danger (${themeName}) border ${dangerBorderHex} vs bg ${bgHex} must be >= 3:1`,
+    );
+    assert.ok(
+      contrastRatio(dangerBorderHex, dangerHoverBgHex) >= 3.0,
+      `.arkhe-control-btn--danger:hover (${themeName}) border ${dangerBorderHex} vs hover bg ${dangerHoverBgHex} must be >= 3:1`,
+    );
+    assert.ok(
+      contrastRatio(dangerFgHex, bgHex) >= 4.5,
+      `.arkhe-control-btn--danger (${themeName}) text ${dangerFgHex} vs bg ${bgHex} must be >= 4.5:1`,
+    );
+    assert.ok(
+      contrastRatio(dangerFgHex, dangerHoverBgHex) >= 4.5,
+      `.arkhe-control-btn--danger:hover (${themeName}) text ${dangerFgHex} vs hover bg ${dangerHoverBgHex} must be >= 4.5:1`,
+    );
+  }
+});
+
+test('WCAG 2.2 SC 1.4.11 & 2.5.8: page CSS removes duplicate button rules, fixes .auditoria-format-option border, and enforces >= 24px on .billing-toggle', () => {
+  const auditoriaRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/auditoria.css'), 'utf8'),
+  );
+  const equipeRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/equipe.css'), 'utf8'),
+  );
+
+  // Duplicated per-page button rules must be deleted (consolidated onto .arkhe-control-btn)
+  for (const [file, rules, prefix] of [
+    ['billing.css', billingRules, '.billing-alert-remove-btn'],
+    ['equipe.css', equipeRules, '.equipe-action-btn'],
+    ['credentials.css', credentialsRules, '.directory-copy-btn'],
+  ]) {
+    const leftover = [...rules.keys()].filter(sel => sel.includes(prefix));
+    assert.deepEqual(
+      leftover,
+      [],
+      `${file} must not retain duplicated ${prefix} rules (found: ${leftover.join(', ')})`,
+    );
+  }
+
+  // SC 1.4.11: .auditoria-format-option uses var(--arkhe-input-border) and meets >= 3:1
+  const formatOptionRule = auditoriaRules.get('.auditoria-format-option');
+  assert.ok(formatOptionRule, 'auditoria.css must define .auditoria-format-option');
+  const formatBorderDecl = extractBorderColor(formatOptionRule.get('border'));
+  assert.equal(
+    formatBorderDecl,
+    'var(--arkhe-input-border)',
+    `.auditoria-format-option border must use var(--arkhe-input-border), got "${formatOptionRule.get('border')}"`,
+  );
+  const lightFormatBorder = resolveColor(formatBorderDecl, lightTokens);
+  for (const surface of ['#ffffff', '#f5f8ff']) {
+    const ratio = contrastRatio(lightFormatBorder, surface);
+    assert.ok(
+      ratio >= 3.0,
+      `.auditoria-format-option (light) border ${lightFormatBorder} vs ${surface} must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+  const darkFormatBorder = resolveColor(formatBorderDecl, darkTokens);
+  const darkSurface = resolveColor('var(--arkhe-surface-lowest)', darkTokens);
+  assert.ok(
+    contrastRatio(darkFormatBorder, darkSurface) >= 3.0,
+    `.auditoria-format-option (dark) border ${darkFormatBorder} vs ${darkSurface} must be >= 3:1`,
+  );
+
+  // SC 2.5.8: .billing-toggle and .billing-toggle input must be >= 24x24 CSS px
+  const toggleWrapRule = billingRules.get('.billing-toggle');
+  const toggleInputRule = billingRules.get('.billing-toggle input');
+  assert.ok(toggleWrapRule, 'billing.css must define .billing-toggle');
+  assert.ok(toggleInputRule, 'billing.css must define .billing-toggle input');
+
+  assert.ok(
+    parsePx(toggleWrapRule.get('min-height')) >= 24,
+    `.billing-toggle min-height must be >= 24px (SC 2.5.8), got "${toggleWrapRule.get('min-height')}"`,
+  );
+  assert.ok(
+    parsePx(toggleInputRule.get('height')) >= 24,
+    `.billing-toggle input height must be >= 24px (SC 2.5.8), got "${toggleInputRule.get('height')}"`,
+  );
+  assert.ok(
+    parsePx(toggleInputRule.get('width')) >= 24,
+    `.billing-toggle input width must be >= 24px (SC 2.5.8), got "${toggleInputRule.get('width')}"`,
+  );
+
+  // Consumer TSX files must adopt .arkhe-control-btn primitives and drop legacy class names
+  const faturamentoSrc = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+  assert.equal(faturamentoSrc.includes('billing-alert-remove-btn'), false, 'faturamento/page.tsx must not reference billing-alert-remove-btn');
+  assert.ok(faturamentoSrc.includes('arkhe-control-btn arkhe-control-btn--danger'), 'faturamento/page.tsx must use arkhe-control-btn arkhe-control-btn--danger');
+
+  const equipeSrc = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  assert.equal(equipeSrc.includes('equipe-action-btn'), false, 'equipe/page.tsx must not reference equipe-action-btn');
+  assert.ok(equipeSrc.includes('className="arkhe-control-btn"'), 'equipe/page.tsx must use arkhe-control-btn');
+  assert.ok(equipeSrc.includes('arkhe-control-btn arkhe-control-btn--danger'), 'equipe/page.tsx must use arkhe-control-btn arkhe-control-btn--danger');
+
+  const accountMgmtSrc = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  assert.equal(accountMgmtSrc.includes('directory-copy-btn'), false, 'account-management.tsx must not reference directory-copy-btn');
+  assert.ok(accountMgmtSrc.includes('arkhe-control-btn arkhe-control-btn--icon'), 'account-management.tsx must use arkhe-control-btn arkhe-control-btn--icon');
 });

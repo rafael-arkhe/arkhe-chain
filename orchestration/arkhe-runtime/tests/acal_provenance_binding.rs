@@ -218,7 +218,7 @@ async fn work_authorization_links_canonical_acal_mmr_leaf_and_rejects_unbound_co
     let wormgraph = WormGraph::new();
     let monitor = AcalMonitorService::new();
 
-    // 1. Executa avaliação cognitiva + monitoramento ACAL no runtime (usando ARKHE_PYTHON_BIN via BridgeConfig::default).
+    // 1. Executa avaliação cognitiva + monitoramento ACAL no runtime (fail-closed via ARKHE_PYTHON_BIN).
     let eval = runtime
         .evaluate_cognitive_proposal_async_with_monitor(
             PythonCognitionBridge::new(BridgeConfig::default()),
@@ -228,7 +228,7 @@ async fn work_authorization_links_canonical_acal_mmr_leaf_and_rejects_unbound_co
             &monitor,
         )
         .await
-        .expect("avaliação cognitiva via ARKHE_PYTHON_BIN deve suceder");
+        .expect("avaliação cognitiva via ponte Python fail-closed deve suceder");
 
     // 2. Persiste KIND_COGNITIVE_PROPOSAL, KIND_ACAL_OBSERVATION e work-authorization no WormGraph MMR.
     let next_state = arkhe_kernel::agi_gate::AgiStateMetrics {

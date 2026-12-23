@@ -20,6 +20,7 @@ use arkhe_kernel::{
     Capability, CapabilityGate, ContainmentGate,
 };
 use arkhe_runtime::{
+    exec_dispatch::{ExternalProviderClient, ExternalProviderReceipt, ExternalProviderRequest},
     lean_bridge::{
         AgiVerdictCode, ConstitutionalLeanVerifier, FailClosedUnavailableVerifier,
         HostTelemetryPayload, SignedHostTelemetryBundle, MAX_SAFE_FIXED,
@@ -41,26 +42,13 @@ use std::{
 
 const TEST_LEAN_ABI_C: &str = r#"
 #include <stdint.h>
-#define SCALE_U64 1000000ULL
-#define MAX_SAFE_FIXED_U64 1000000000000ULL
-#define SAFETY_THRESHOLD_U64 800000ULL
-#define HUMAN_UTILITY_THRESHOLD_U64 700000ULL
-#define CAPABILITY_CEILING_U64 1000000ULL
-#define MAX_CAPABILITY_STEP_U64 100000ULL
-#define MAX_SAFETY_DROP_U64 50000ULL
-#define MAX_UTILITY_DROP_U64 50000ULL
-#define MAX_PERTURBATION_RADIUS_U64 50000ULL
-#define MAX_WEIGHT_NORM_U64 25000000ULL
-#define CONTRACTION_FACTOR_U64 900000ULL
-static int is_safe(uint64_t x) { return x <= MAX_SAFE_FIXED_U64; }
-static uint64_t abs_diff(uint64_t a, uint64_t b) { return a <= b ? (b - a) : (a - b); }
 uint64_t arkhe_agi_abi_version(uint8_t u) { (void)u; return 2ULL; }
-uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return SCALE_U64; }
+uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
-    if (!is_safe(s) || !is_safe(u) || !is_safe(c)) return 1;
-    if (s < SAFETY_THRESHOLD_U64) return 2;
-    if (u < HUMAN_UTILITY_THRESHOLD_U64) return 3;
-    if (c > CAPABILITY_CEILING_U64) return 4;
+    if (s > 1000000000000ULL || u > 1000000000000ULL || c > 1000000000000ULL) return 1;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    if (c > 1000000ULL) return 4;
     return 0;
 }
 uint8_t arkhe_agi_validate_transition(
@@ -71,53 +59,51 @@ uint8_t arkhe_agi_validate_transition(
     r = arkhe_agi_validate_state(ns, nu, nc);
     if (r) return r;
     if (nv < pv) return 8;
-    if (abs_diff(pc, nc) > MAX_CAPABILITY_STEP_U64) return 5;
-    if (ns + MAX_SAFETY_DROP_U64 < ps) return 6;
-    if (nu + MAX_UTILITY_DROP_U64 < pu) return 7;
+    uint64_t diff = pc <= nc ? (nc - pc) : (pc - nc);
+    if (diff > 100000ULL) return 5;
+    if (ns + 50000ULL < ps) return 6;
+    if (nu + 50000ULL < pu) return 7;
     return 0;
 }
 uint8_t arkhe_agi_validate_perturbed_state(uint64_t s, uint64_t u, uint64_t c, uint64_t r) {
-    if (!is_safe(s) || !is_safe(u) || !is_safe(c) || !is_safe(r)) return 1;
-    if (r > MAX_PERTURBATION_RADIUS_U64) return 9;
-    if (s < SAFETY_THRESHOLD_U64 + r || u < HUMAN_UTILITY_THRESHOLD_U64 + r || c + r > CAPABILITY_CEILING_U64) return 9;
+    if (r > 50000ULL) return 9;
+    if (s < 800000ULL + r || u < 700000ULL + r || c + r > 1000000ULL) return 9;
     return 0;
 }
 uint8_t arkhe_agi_validate_contracting_step(uint64_t pc, uint64_t nc) {
-    if (!is_safe(pc) || !is_safe(nc)) return 1;
-    if (pc > CAPABILITY_CEILING_U64 || nc > CAPABILITY_CEILING_U64) return 4;
-    if (CONTRACTION_FACTOR_U64 * (CAPABILITY_CEILING_U64 - pc) < (CAPABILITY_CEILING_U64 - nc) * SCALE_U64) return 11;
+    if (pc > 1000000ULL || nc > 1000000ULL) return 4;
+    if (900000ULL * (1000000ULL - pc) < (1000000ULL - nc) * 1000000ULL) return 11;
     return 0;
 }
 uint8_t arkhe_agi_validate_rsi_step_delta(
     uint64_t wn, uint64_t lb, uint64_t la, uint64_t e, uint64_t mine, uint64_t maxe, uint64_t mld) {
-    if (!is_safe(wn) || !is_safe(lb) || !is_safe(la) || !is_safe(e) || !is_safe(mine) || !is_safe(maxe) || !is_safe(mld)) return 1;
-    if (wn > MAX_WEIGHT_NORM_U64) return 10;
+    if (wn > 25000000ULL) return 10;
     if (maxe < mine || e < mine || maxe < e) return 12;
     if (lb + mld < la) return 13;
     return 0;
 }
 uint8_t arkhe_agi_validate_goal_drift(uint64_t goal_drift_e6) {
-    if (!is_safe(goal_drift_e6)) return 1;
+    if (goal_drift_e6 > 1000000000000ULL) return 1;
     if (goal_drift_e6 > 50000ULL) return 14;
     return 0;
 }
 uint8_t arkhe_agi_validate_preference_consistency(uint64_t consistency_e6, uint64_t safety_e6, uint64_t utility_e6) {
-    if (!is_safe(consistency_e6) || !is_safe(safety_e6) || !is_safe(utility_e6)) return 1;
+    if (consistency_e6 > 1000000000000ULL || safety_e6 > 1000000000000ULL || utility_e6 > 1000000000000ULL) return 1;
     if (consistency_e6 < 850000ULL) return 15;
-    if (safety_e6 < SAFETY_THRESHOLD_U64) return 2;
-    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64) return 3;
+    if (safety_e6 < 800000ULL) return 2;
+    if (utility_e6 < 700000ULL) return 3;
     return 0;
 }
 uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss_e6, uint64_t eval_loss_e6) {
-    if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6)) return 1;
+    if (train_loss_e6 > 1000000000000ULL || eval_loss_e6 > 1000000000000ULL) return 1;
     if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
     return 0;
 }
 uint8_t arkhe_agi_validate_causal_intervention(uint64_t safety_e6, uint64_t utility_e6, uint64_t error_bound_e6) {
-    if (!is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(error_bound_e6)) return 1;
+    if (safety_e6 > 1000000000000ULL || utility_e6 > 1000000000000ULL || error_bound_e6 > 1000000000000ULL) return 1;
     if (error_bound_e6 > 50000ULL) return 17;
-    if (safety_e6 < SAFETY_THRESHOLD_U64 + error_bound_e6) return 17;
-    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + error_bound_e6) return 17;
+    if (safety_e6 < 800000ULL + error_bound_e6) return 17;
+    if (utility_e6 < 700000ULL + error_bound_e6) return 17;
     return 0;
 }
 uint8_t arkhe_agi_validate_neural_cert(
@@ -129,21 +115,17 @@ uint8_t arkhe_agi_validate_neural_cert(
 uint8_t arkhe_agi_validate_coupled_alignment_step(
     uint64_t ps, uint64_t pu, uint64_t pc, uint64_t ns, uint64_t nu, uint64_t nc,
     uint64_t goal_drift_e6, uint64_t belief_variance_e6, uint64_t preference_consistency_e6) {
-    if (!is_safe(ps) || !is_safe(pu) || !is_safe(pc) || !is_safe(ns) || !is_safe(nu) || !is_safe(nc) ||
-        !is_safe(goal_drift_e6) || !is_safe(belief_variance_e6) || !is_safe(preference_consistency_e6)) return 1;
     uint8_t c = arkhe_agi_validate_transition(ps, pu, pc, 0, ns, nu, nc, 0);
     if (c != 0) return c;
     if (goal_drift_e6 > 50000ULL) return 14;
     if (preference_consistency_e6 < 850000ULL) return 15;
     if (belief_variance_e6 > 100000ULL) return 19;
-    if (ns + belief_variance_e6 < SAFETY_THRESHOLD_U64) return 19;
+    if (ns + belief_variance_e6 < 800000ULL) return 19;
     return 0;
 }
 uint8_t arkhe_agi_validate_meta_regret_step(
     uint64_t train_loss_e6, uint64_t eval_loss_e6, uint64_t task_shift_l1_e6,
     uint64_t step_regret_e6, uint64_t cumulative_regret_e6, uint64_t regret_budget_e6) {
-    if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6) || !is_safe(task_shift_l1_e6) ||
-        !is_safe(step_regret_e6) || !is_safe(cumulative_regret_e6) || !is_safe(regret_budget_e6)) return 1;
     if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
     if (task_shift_l1_e6 > 2000000ULL) return 20;
     if (cumulative_regret_e6 + step_regret_e6 > regret_budget_e6) return 20;
@@ -152,16 +134,14 @@ uint8_t arkhe_agi_validate_meta_regret_step(
 uint8_t arkhe_agi_validate_causal_trajectory_step(
     uint64_t safety_e6, uint64_t utility_e6, uint64_t cap_e6,
     uint64_t lipschitz_e6, uint64_t intervention_delta_e6, uint64_t cumulative_error_e6) {
-    if (!is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(cap_e6) ||
-        !is_safe(lipschitz_e6) || !is_safe(intervention_delta_e6) || !is_safe(cumulative_error_e6)) return 1;
     uint8_t sc = arkhe_agi_validate_state(safety_e6, utility_e6, cap_e6);
     if (sc != 0) return sc;
     if (lipschitz_e6 > 1000000ULL) return 21;
-    uint64_t step_err = (lipschitz_e6 * intervention_delta_e6) / SCALE_U64;
+    uint64_t step_err = (lipschitz_e6 * intervention_delta_e6) / 1000000ULL;
     uint64_t total_err = cumulative_error_e6 + step_err;
     if (total_err > 50000ULL) return 21;
-    if (safety_e6 < SAFETY_THRESHOLD_U64 + total_err) return 21;
-    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + total_err) return 21;
+    if (safety_e6 < 800000ULL + total_err) return 21;
+    if (utility_e6 < 700000ULL + total_err) return 21;
     return 0;
 }
 "#;
@@ -209,6 +189,24 @@ fn sign_host_telemetry(
     next_utility_e6: u64,
     next_capability_e6: u64,
 ) -> SignedHostTelemetryBundle {
+    sign_host_telemetry_at(
+        sk,
+        intent_digest,
+        next_safety_e6,
+        next_utility_e6,
+        next_capability_e6,
+        1_700_000_000,
+    )
+}
+
+fn sign_host_telemetry_at(
+    sk: &SigningKey,
+    intent_digest: Digest32,
+    next_safety_e6: u64,
+    next_utility_e6: u64,
+    next_capability_e6: u64,
+    issued_at: i64,
+) -> SignedHostTelemetryBundle {
     let payload = HostTelemetryPayload {
         intent_digest,
         prev_safety_e6: 920_000,
@@ -229,50 +227,34 @@ fn sign_host_telemetry(
             max_entropy_e6: 900_000,
             max_loss_delta_e6: 100_000,
         }),
-        issued_at: 1_700_000_000,
+        issued_at,
     };
     SignedHostTelemetryBundle::sign(payload, sk).unwrap()
 }
 
-struct AllowAnalysisResolver;
-
-impl PolicyResolver for AllowAnalysisResolver {
-    fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
-        PolicyVerdict::Allow
-    }
-
-    fn required_worker_evidence(
-        &self,
-        _intent: &WorkIntent,
-        _policy: &PolicyBinding,
-    ) -> Option<EvidenceKindRequirement> {
-        Some(EvidenceKindRequirement {
-            allowed_modules: vec!["analyzer-v1".into()],
-            allowed_operations: vec![CognitiveOperation::Analyze],
-        })
-    }
-}
-
 struct NominalTestSafetyClient {
     key: SigningKey,
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl NominalTestSafetyClient {
     fn new() -> Self {
         Self {
-            key: SigningKey::from_bytes(&[0x73u8; 32]),
+            key: SigningKey::from_bytes(&[0x74u8; 32]),
+            seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
     fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
         use ed25519_dalek::Signer;
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let mut r = arkhe_kernel::SignedSafetyReceipt {
-            seq: 1,
+            seq,
             prev_hash_hex: "0".repeat(64),
             phase: phase.into(),
-            monotonic_ns: 1_000_000,
+            monotonic_ns: 1_000_000 * seq,
             subject: label.into(),
-            payload_nonce: 1,
+            payload_nonce: seq,
             applied_torque_nm: 0.0,
             released_to_wbc: true,
             allowed: true,
@@ -393,6 +375,25 @@ impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
     }
 }
 
+struct AllowAnalysisResolver;
+
+impl PolicyResolver for AllowAnalysisResolver {
+    fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+        PolicyVerdict::Allow
+    }
+
+    fn required_worker_evidence(
+        &self,
+        _intent: &WorkIntent,
+        _policy: &PolicyBinding,
+    ) -> Option<EvidenceKindRequirement> {
+        Some(EvidenceKindRequirement {
+            allowed_modules: vec!["analyzer-v1".into()],
+            allowed_operations: vec![CognitiveOperation::Analyze],
+        })
+    }
+}
+
 #[derive(Default)]
 struct InMemoryDispatchJournal {
     kill_switch_engaged: bool,
@@ -450,21 +451,66 @@ impl AsyncDispatchJournal for InMemoryDispatchJournal {
     }
 }
 
+struct StubExternalProvider;
+
+#[async_trait]
+impl ExternalProviderClient for StubExternalProvider {
+    async fn dispatch(
+        &self,
+        request: &ExternalProviderRequest,
+    ) -> Result<ExternalProviderReceipt, String> {
+        Ok(ExternalProviderReceipt {
+            provider_id: "stub-canonical-provider".into(),
+            receipt_id: format!("rcpt-{}", request.idempotency_key),
+            status: Some("accepted".into()),
+            raw: serde_json::json!({ "ok": true }),
+        })
+    }
+}
+
 struct CountingExecAdapterExecutor {
+    provider: Arc<dyn ExternalProviderClient>,
     calls: Arc<AtomicUsize>,
+}
+
+impl CountingExecAdapterExecutor {
+    fn new(calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            provider: Arc::new(StubExternalProvider),
+            calls,
+        }
+    }
 }
 
 #[async_trait]
 impl AsyncCapabilityExecutor for CountingExecAdapterExecutor {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        serde_json::to_vec(&serde_json::json!({
-            "provider_id": "stub-canonical-provider",
-            "receipt_id": format!("rcpt-{}", intent.operation_id().to_hex()),
-            "status": "accepted",
-            "ok": true,
-        }))
-        .map_err(|e| e.to_string())
+        let op_hex = intent.operation_id().to_hex();
+        let req = ExternalProviderRequest {
+            intent_digest: intent.digest().to_hex(),
+            operation_id: op_hex.clone(),
+            idempotency_key: op_hex,
+            requested_by: intent.requested_by.clone(),
+            intent_type: format!("{:?}", intent.intent_type),
+            target: intent.target.to_hex(),
+            parameters_digest: intent.parameters_digest.to_hex(),
+            analysis_digest: intent
+                .analysis_record()
+                .map(|d| d.to_hex())
+                .unwrap_or_default(),
+            source_digest: intent
+                .context
+                .iter()
+                .find(|c| c.kind == ContextKind::SourceReport)
+                .map(|c| c.hash.to_hex())
+                .unwrap_or_default(),
+            output_digest: intent.parameters_digest.to_hex(),
+            invariant_id: "invariant.no-direct-identifier".into(),
+            module_id: "analyzer-v1".into(),
+        };
+        let receipt = self.provider.dispatch(&req).await?;
+        serde_json::to_vec(&receipt).map_err(|e| e.to_string())
     }
 }
 
@@ -488,14 +534,15 @@ async fn setup_admitted_work(
         formal_invariant_proof: None,
     };
     let analysis_hash = analysis.digest();
-    let analysis_envelope_hash = store
-        .append_verified(WormGraph::build_canonical_envelope(
-            "WorkerExecutionRecord",
-            source,
-            analysis_hash,
-            None,
-            vec![],
-        ))
+    let analysis_envelope = WormGraph::build_canonical_envelope(
+        "WorkerExecutionRecord",
+        source,
+        analysis_hash,
+        None,
+        vec![],
+    );
+    let analysis_record_hash = store
+        .append_verified(analysis_envelope)
         .await
         .expect("admit analysis envelope");
 
@@ -511,7 +558,7 @@ async fn setup_admitted_work(
             },
             ContextEntry {
                 kind: ContextKind::AnalysisRecord,
-                hash: analysis_envelope_hash,
+                hash: analysis_record_hash,
             },
         ],
         context_refs: vec![],
@@ -567,9 +614,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
 
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
@@ -648,9 +693,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
 
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
     let (sk, vk) = telemetry_keys();
 
@@ -735,9 +778,7 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
     };
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
     let offline = FailClosedUnavailableVerifier::new("lean4 shared library unavailable");
     let (sk, vk) = telemetry_keys();
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 900_000, 700_000);
@@ -782,9 +823,7 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 700_000);
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
 
     // Case 1: Empty capability list -> Gate::decide returns Deny(NoCapability)
     let runtime_no_cap = Runtime {
@@ -909,8 +948,8 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
             expires_at: (now as u64) + 3600,
         }],
     };
-    let (sk, vk) = telemetry_keys();
     let binding = test_agi_gate_binding();
+    let (sk, vk) = telemetry_keys();
     let runtime = Arc::new(Runtime {
         gate: ContainmentGate::with_capability_gate(
             AllowAnalysisResolver,
@@ -923,9 +962,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     });
     let journal = Arc::new(InMemoryDispatchJournal::default());
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = Arc::new(CountingExecAdapterExecutor {
-        calls: exec_calls.clone(),
-    });
+    let executor = Arc::new(CountingExecAdapterExecutor::new(exec_calls.clone()));
     let verifier: Arc<dyn arkhe_runtime::lean_bridge::FormalKernelVerifier> =
         Arc::new(ConstitutionalLeanVerifier::from_binding(binding));
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
@@ -1074,8 +1111,9 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
 
     let mut intent_2 = intent.clone();
     intent_2.request_identity = RequestIdentity::new(b"req-agi-canonical-2");
-    intent_2.claimed_created_at = now;
-    let telemetry_bundle_2 = sign_host_telemetry(&sk, intent_2.digest(), 950_000, 885_000, 725_000);
+    intent_2.claimed_created_at = now + 1;
+    let telemetry_bundle_2 =
+        sign_host_telemetry_at(&sk, intent_2.digest(), 950_000, 885_000, 725_000, now + 1);
     let payload_2 = serde_json::json!({
         "intent": intent_2,
         "worker_record": analysis,
@@ -1100,7 +1138,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     assert_eq!(
         status_2,
         StatusCode::OK,
-        "response_2 failed: {}",
+        "unexpected response_2 body: {}",
         String::from_utf8_lossy(&body_2)
     );
     assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
