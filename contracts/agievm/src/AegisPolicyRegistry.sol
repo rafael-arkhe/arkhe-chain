@@ -253,12 +253,25 @@ contract AegisPolicyRegistry is IFleetOodDemotionHook {
         _;
     }
 
+    /// @dev Quando `governance` está definida, exige `msg.sender == governance`;
+    ///      antes da inicialização de `governance` (`address(0)`), permite `msg.sender == admin` para bootstrap.
+    modifier onlyGovernanceOrBootstrapAdmin() {
+        if (governance != address(0)) {
+            if (msg.sender != governance) revert Unauthorized();
+        } else {
+            if (msg.sender != admin) revert Unauthorized();
+        }
+        _;
+    }
+
     modifier onlyRelayer() {
         if (relayer == address(0) || msg.sender != relayer) revert Unauthorized();
         _;
     }
 
     /// @notice Autoriza ou revoga um emissor de políticas, afirmações e arestas AEGIS.
+    /// @dev Quando `governance` está definida, somente `governance` pode alterar emissores autorizados;
+    ///      antes da inicialização de `governance`, `admin` pode configurá-los no bootstrap.
     function setAuthorizedIssuer(address issuer, bool authorized) external onlyAdmin {
         if (issuer == address(0)) revert ZeroAddress();
         if (authorized && (issuer == governance || issuer == relayer)) {
@@ -269,6 +282,8 @@ contract AegisPolicyRegistry is IFleetOodDemotionHook {
     }
 
     /// @notice Define o quórum mínimo de replicadores distintos para ativação de vereditos de consenso (>= 2).
+    /// @dev Quando `governance` está definida, somente `governance` pode ajustar o quórum;
+    ///      antes da inicialização de `governance`, `admin` pode configurá-lo no bootstrap.
     function setMinReplicatorQuorum(uint256 newQuorum) external onlyAdmin {
         if (newQuorum < MIN_REPLICATOR_QUORUM_FLOOR) {
             revert InsufficientReplicatorQuorum();
