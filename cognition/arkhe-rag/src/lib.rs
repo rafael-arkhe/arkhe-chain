@@ -6,12 +6,17 @@ use std::collections::BTreeSet;
 
 pub mod citation;
 pub mod decoder;
+pub mod lgpd_retention;
 pub mod ncm_harness;
 #[cfg(feature = "cross-encoder-onnx")]
 pub mod onnx_reranker;
 pub mod retrieval;
 pub mod vq_tokenv;
 
+pub use lgpd_retention::{
+    ChunkRetentionMetadata, LgpdTombstoneStore, PiiRedactionPolicy, PiiRedactionReceipt,
+    PiiSanitizer,
+};
 pub use retrieval::{
     rag_chaff_rejections_total, shannon_entropy_bits, ChaffGuardError, ChaffGuardReport,
     ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy,
