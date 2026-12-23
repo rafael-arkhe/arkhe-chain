@@ -440,7 +440,7 @@ def test_phase0_freeze_loads_normative_contract_and_validates_all_25_ods(
     tampered_path = tmp_path / "SOFTSPACE2-TAMPERED.md"
     raw_contract = contract_path.read_text(encoding="utf-8")
     tampered_path.write_text(
-        raw_contract.replace("crypto-shredding", "crypto-shredding-adulterado", 1),
+        raw_contract.replace("crypto-shredding", "crypto-shredding-adulterado"),
         encoding="utf-8",
     )
     with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*evidence_sha256_mismatch"):
