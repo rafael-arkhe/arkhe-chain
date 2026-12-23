@@ -2752,18 +2752,34 @@ def test_serving_gateway_errors_return_rfc9457_and_match_openapi_snapshot() -> N
             )
             _assert_rfc9457_problem(r_429, expected_status=429)
 
-        # 7) 503 Fail-closed sem token configurado -> application/problem+json
-        app_no_auth = create_serving_gateway_app(
-            GatewayConfig(vllm_base_url="http://vllm.local"),
+        # 7) 503 Service Unavailable (Redis indisponível) -> application/problem+json
+        class _DownRedis:
+            async def set(self, *args: Any, **kwargs: Any) -> Any:
+                raise ConnectionError("redis down")
+
+            async def get(self, *args: Any, **kwargs: Any) -> Any:
+                raise ConnectionError("redis down")
+
+            async def rpush(self, *args: Any, **kwargs: Any) -> Any:
+                raise ConnectionError("redis down")
+
+            async def ping(self) -> bool:
+                raise ConnectionError("redis down")
+
+        app_down_queue = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+            ),
             upstream_client=mock_client,
             verifier=ArkheNativeCitationVerifier(),
-            job_queue=InMemoryJobQueue(),
+            job_queue=RedisJobQueue("redis://127.0.0.1:6379/0", redis_client=_DownRedis()),
             run_background_worker=False,
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app_no_auth), base_url="http://gateway.test"
-        ) as client_no_auth:
-            r_503 = await client_no_auth.post(
+            transport=httpx.ASGITransport(app=app_down_queue), base_url="http://gateway.test"
+        ) as client_down:
+            r_503_job = await client_down.post(
                 "/v1/serving/jobs",
                 json={
                     "request": {
@@ -2773,9 +2789,12 @@ def test_serving_gateway_errors_return_rfc9457_and_match_openapi_snapshot() -> N
                     }
                 },
             )
-            _assert_rfc9457_problem(r_503, expected_status=503)
+            _assert_rfc9457_problem(
+                r_503_job, expected_status=503, expected_code="redis_enqueue_failed"
+            )
+            r_503_health = await client_down.get("/healthz")
+            _assert_rfc9457_problem(r_503_health, expected_status=503)
 
         await mock_client.aclose()
 
     asyncio.run(_run())
-
