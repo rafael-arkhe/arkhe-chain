@@ -63,6 +63,53 @@ export function originOf(url) {
   }
 }
 
+export function normalizeAppScope(appScope) {
+  if (typeof appScope !== 'string') return '';
+  return appScope.trim().toLowerCase();
+}
+
+function normalizeOriginFilter(originFilter) {
+  if (typeof originFilter !== 'string' || !originFilter.trim()) return '';
+  return originOf(originFilter) || originFilter.trim();
+}
+
+function buildSummaryFilterClause(options = {}) {
+  const normalizedOrigin = normalizeOriginFilter(options.originFilter ?? options.origin);
+  const normalizedAppScope = normalizeAppScope(options.appScope);
+  const conditions = [];
+  const params = [];
+
+  if (normalizedOrigin) {
+    conditions.push("(origin = ? OR (origin = '' AND (document_uri = ? OR document_uri LIKE ?)))");
+    params.push(normalizedOrigin, normalizedOrigin, `${normalizedOrigin}/%`);
+  }
+  if (normalizedAppScope) {
+    conditions.push('app_scope = ?');
+    params.push(normalizedAppScope);
+  }
+
+  return {
+    whereSql: conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '',
+    params,
+    normalizedOrigin,
+    normalizedAppScope,
+    hasFilter: conditions.length > 0,
+  };
+}
+
+function resolveScopedCollectionStartedKey(normalizedOrigin, normalizedAppScope) {
+  if (normalizedAppScope && normalizedOrigin) {
+    return `collection_started_at:app:${normalizedAppScope}:origin:${normalizedOrigin}`;
+  }
+  if (normalizedOrigin) {
+    return `collection_started_at:origin:${normalizedOrigin}`;
+  }
+  if (normalizedAppScope) {
+    return `collection_started_at:app:${normalizedAppScope}`;
+  }
+  return 'collection_started_at';
+}
+
 export function isExtensionUrl(url) {
   if (typeof url !== 'string' || !url) return false;
   const lower = url.trim().toLowerCase();
@@ -406,6 +453,8 @@ export function openCspDb(dataDir) {
       directive TEXT NOT NULL,
       blocked_target TEXT NOT NULL,
       document_uri TEXT NOT NULL,
+      origin TEXT NOT NULL DEFAULT '',
+      app_scope TEXT NOT NULL DEFAULT '',
       first_seen INTEGER NOT NULL,
       last_seen INTEGER NOT NULL,
       window_repeats INTEGER NOT NULL,
@@ -425,6 +474,22 @@ export function openCspDb(dataDir) {
       last_observed_at INTEGER NOT NULL,
       total_reports INTEGER NOT NULL DEFAULT 0
     );
+  `);
+  const existingColumns = new Set(
+    instance
+      .prepare('PRAGMA table_info(csp_report_summaries)')
+      .all()
+      .map((col) => String(col.name)),
+  );
+  if (!existingColumns.has('origin')) {
+    instance.exec("ALTER TABLE csp_report_summaries ADD COLUMN origin TEXT NOT NULL DEFAULT ''");
+  }
+  if (!existingColumns.has('app_scope')) {
+    instance.exec("ALTER TABLE csp_report_summaries ADD COLUMN app_scope TEXT NOT NULL DEFAULT ''");
+  }
+  instance.exec(`
+    CREATE INDEX IF NOT EXISTS csp_report_summaries_origin_scope
+      ON csp_report_summaries(origin, app_scope, last_seen);
   `);
   dbPool.set(dir, instance);
   return instance;
@@ -459,15 +524,35 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
   const blockedUri = stringField(report, 'blocked-uri', 'blockedURL', 'blockedUri');
   const blockedTarget = originOf(blockedUri) || blockedUri.toLowerCase();
   const documentUri = stringField(report, 'document-uri', 'documentURL', 'documentUri').split('?')[0];
+  const normalizedOrigin = originOf(options.origin) || originOf(documentUri) || originOf(selfOrigin) || '';
+  const normalizedAppScope = normalizeAppScope(options.appScope);
   const userAgent = typeof options.userAgent === 'string' ? options.userAgent : '';
   const initialClassification = classifyReport(report, selfOrigin, 1, userAgent);
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare(
-      `INSERT INTO csp_report_meta(key, value) VALUES ('collection_started_at', ?)
-       ON CONFLICT(key) DO NOTHING`,
-    ).run(String(now));
+    const upsertCollectionStarted = db.prepare(
+      `INSERT INTO csp_report_meta(key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = CASE
+           WHEN CAST(excluded.value AS INTEGER) < CAST(csp_report_meta.value AS INTEGER)
+             THEN excluded.value
+           ELSE csp_report_meta.value
+         END`,
+    );
+    upsertCollectionStarted.run('collection_started_at', String(now));
+    if (normalizedOrigin) {
+      upsertCollectionStarted.run(`collection_started_at:origin:${normalizedOrigin}`, String(now));
+    }
+    if (normalizedAppScope) {
+      upsertCollectionStarted.run(`collection_started_at:app:${normalizedAppScope}`, String(now));
+    }
+    if (normalizedOrigin && normalizedAppScope) {
+      upsertCollectionStarted.run(
+        `collection_started_at:app:${normalizedAppScope}:origin:${normalizedOrigin}`,
+        String(now),
+      );
+    }
 
     db.prepare(
       `INSERT INTO csp_report_days(day, first_observed_at, last_observed_at, total_reports)
@@ -480,7 +565,7 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
 
     const existing = db
       .prepare(
-        `SELECT first_seen, last_seen, window_repeats, total_repeats, classification
+        `SELECT first_seen, last_seen, window_repeats, total_repeats, classification, origin, app_scope
          FROM csp_report_summaries
          WHERE day = ? AND pattern_key = ?`,
       )
@@ -491,6 +576,8 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
       const nextWindowRepeats = withinWindow ? Number(existing.window_repeats) + 1 : 1;
       const nextTotalRepeats = Number(existing.total_repeats) + 1;
       const nextFirstSeen = withinWindow ? Number(existing.first_seen) : now;
+      const nextOrigin = String(existing.origin || normalizedOrigin);
+      const nextAppScope = String(existing.app_scope || normalizedAppScope);
       let nextClassification = String(existing.classification);
       if (
         nextClassification === 'NOISE_LOW_VOLUME' &&
@@ -503,9 +590,11 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
 
       db.prepare(
         `UPDATE csp_report_summaries
-         SET first_seen = ?, last_seen = ?, window_repeats = ?, total_repeats = ?, classification = ?
+         SET origin = ?, app_scope = ?, first_seen = ?, last_seen = ?, window_repeats = ?, total_repeats = ?, classification = ?
          WHERE day = ? AND pattern_key = ?`,
       ).run(
+        nextOrigin,
+        nextAppScope,
         nextFirstSeen,
         now,
         nextWindowRepeats,
@@ -519,6 +608,8 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
       return {
         day,
         key,
+        origin: nextOrigin,
+        appScope: nextAppScope,
         firstSeen: nextFirstSeen,
         lastSeen: now,
         repeats: nextWindowRepeats,
@@ -536,6 +627,8 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
       return {
         day,
         key,
+        origin: normalizedOrigin,
+        appScope: normalizedAppScope,
         firstSeen: now,
         lastSeen: now,
         repeats: 0,
@@ -548,14 +641,27 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
     db.prepare(
       `INSERT INTO csp_report_summaries (
          day, pattern_key, directive, blocked_target, document_uri,
-         first_seen, last_seen, window_repeats, total_repeats, classification
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)`,
-    ).run(day, key, directive, blockedTarget, documentUri, now, now, initialClassification);
+         origin, app_scope, first_seen, last_seen, window_repeats, total_repeats, classification
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)`,
+    ).run(
+      day,
+      key,
+      directive,
+      blockedTarget,
+      documentUri,
+      normalizedOrigin,
+      normalizedAppScope,
+      now,
+      now,
+      initialClassification,
+    );
 
     db.exec('COMMIT');
     return {
       day,
       key,
+      origin: normalizedOrigin,
+      appScope: normalizedAppScope,
       firstSeen: now,
       lastSeen: now,
       repeats: 1,
@@ -651,14 +757,16 @@ export function ingestCspPayload(raw, selfOrigin, options = {}) {
 
 export function readPersistedSummaries(options = {}) {
   const db = openCspDb(options.dataDir);
+  const { whereSql, params } = buildSummaryFilterClause(options);
   const rows = db
     .prepare(
       `SELECT day, pattern_key, directive, blocked_target, document_uri,
-              first_seen, last_seen, window_repeats, total_repeats, classification
+              origin, app_scope, first_seen, last_seen, window_repeats, total_repeats, classification
        FROM csp_report_summaries
+       ${whereSql}
        ORDER BY last_seen ASC`,
     )
-    .all();
+    .all(...params);
 
   return rows.map((row) => ({
     day: String(row.day),
@@ -666,6 +774,8 @@ export function readPersistedSummaries(options = {}) {
     directive: String(row.directive),
     blockedTarget: String(row.blocked_target),
     documentUri: String(row.document_uri),
+    origin: String(row.origin || originOf(String(row.document_uri))),
+    appScope: String(row.app_scope || ''),
     firstSeen: Number(row.first_seen),
     lastSeen: Number(row.last_seen),
     repeats: Number(row.window_repeats),
@@ -676,11 +786,18 @@ export function readPersistedSummaries(options = {}) {
 
 export function evaluatePersistedPromotionWindow(options = {}) {
   const db = openCspDb(options.dataDir);
+  const { normalizedOrigin, normalizedAppScope, hasFilter } = buildSummaryFilterClause(options);
   const entries = readPersistedSummaries(options);
+  const metaKey = resolveScopedCollectionStartedKey(normalizedOrigin, normalizedAppScope);
   const metaRow = db
-    .prepare("SELECT value FROM csp_report_meta WHERE key = 'collection_started_at'")
-    .get();
-  const dayRows = db.prepare('SELECT day FROM csp_report_days').all();
+    .prepare('SELECT value FROM csp_report_meta WHERE key = ?')
+    .get(metaKey);
+  const observedDays = hasFilter
+    ? [...new Set(entries.map((entry) => entry.day))]
+    : db
+        .prepare('SELECT day FROM csp_report_days')
+        .all()
+        .map((row) => String(row.day));
   const collectionStartedAt =
     typeof options.collectionStartedAt === 'number'
       ? options.collectionStartedAt
@@ -688,11 +805,73 @@ export function evaluatePersistedPromotionWindow(options = {}) {
         ? Number(metaRow.value)
         : undefined;
 
-  return evaluatePromotionWindow(entries, {
-    ...options,
-    collectionStartedAt,
-    observedDays: dayRows.map((row) => String(row.day)),
-  });
+  return {
+    ...evaluatePromotionWindow(entries, {
+      ...options,
+      collectionStartedAt,
+      observedDays,
+    }),
+    originFilter: normalizedOrigin || null,
+    appScope: normalizedAppScope || null,
+  };
+}
+
+const ACCEPTED_CSP_MEDIA_TYPES = new Set([
+  'application/csp-report',
+  'application/reports+json',
+]);
+
+function resolveRequestOrigin(request) {
+  try {
+    return new URL(request.url).origin;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Processa uma requisição POST `/api/csp-report` com validação de Content-Type,
+ * leitura limitada em bytes e persistência assíncrona particionada por `appScope`/origem.
+ *
+ * @param {Request} request
+ * @param {{ appScope?: string; dataDir?: string }} [options]
+ * @returns {Promise<Response>}
+ */
+export async function handleCspReportRequest(request, options = {}) {
+  const contentType = (request.headers.get('content-type') || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (!ACCEPTED_CSP_MEDIA_TYPES.has(contentType)) {
+    return new Response('Unsupported Media Type', { status: 415 });
+  }
+
+  const parsed = await readBoundedJsonBody(request, MAX_CSP_REPORT_BYTES);
+  if (!parsed.ok) {
+    if (parsed.reason === 'PAYLOAD_TOO_LARGE') {
+      return new Response('Payload Too Large', { status: 413 });
+    }
+    // Payloads malformados nunca devem bloquear ou falhar o coletor.
+    return new Response(null, { status: 204 });
+  }
+
+  const selfOrigin = resolveRequestOrigin(request);
+  const userAgent = request.headers.get('user-agent') || '';
+  const now = Date.now();
+  const appScope = normalizeAppScope(options.appScope);
+  const dataDir = options.dataDir;
+
+  // Processamento fire-and-forget após leitura limitada; responde 204 imediatamente.
+  const ingestion = Promise.resolve()
+    .then(() => {
+      ingestCspPayload(parsed.data, selfOrigin, { now, userAgent, appScope, dataDir });
+    })
+    .catch(() => {
+      // Payloads malformados nunca devem bloquear ou falhar o coletor.
+    });
+  trackPendingReport(ingestion);
+
+  return new Response(null, { status: 204 });
 }
 
 export function trackPendingReport(promise) {

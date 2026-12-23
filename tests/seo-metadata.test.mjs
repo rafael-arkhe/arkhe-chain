@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 const NEXT_APPS = [
   {
@@ -123,15 +125,16 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   const scripts = pkg?.scripts ?? {};
   const devDeps = pkg?.devDependencies ?? {};
 
+  const lhciVersion = devDeps['@lhci/cli'];
   assert.equal(
-    typeof devDeps['@lhci/cli'],
+    typeof lhciVersion,
     'string',
     'package.json deve declarar "@lhci/cli" em devDependencies',
   );
   assert.match(
-    devDeps['@lhci/cli'].trim(),
-    /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/,
-    'package.json deve pinar "@lhci/cli" com versão exata em devDependencies',
+    lhciVersion.trim(),
+    EXACT_SEMVER_RE,
+    `package.json devDependencies["@lhci/cli"] deve estar pinado em versão exata (atual: ${lhciVersion})`,
   );
 
   assert.equal(
@@ -158,19 +161,36 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
 
   const runnerPath = path.join(ROOT_DIR, 'scripts', 'run_lhci.mjs');
   assert.ok(existsSync(runnerPath), 'scripts/run_lhci.mjs ausente na raiz');
-  const runnerSrc = readFileSync(runnerPath, 'utf8');
-  assert.match(
-    runnerSrc,
-    /--target/,
-    'scripts/run_lhci.mjs deve aceitar filtro --target=<alvo>',
+
+  const listTargets = spawnSync(process.execPath, [runnerPath, '--list-targets'], {
+    cwd: ROOT_DIR,
+    encoding: 'utf8',
+  });
+  assert.equal(
+    listTargets.status,
+    0,
+    `scripts/run_lhci.mjs --list-targets falhou: ${listTargets.stderr || listTargets.stdout}`,
   );
+  const declaredTargets = listTargets.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
   for (const target of requiredTargets) {
     assert.ok(
-      runnerSrc.includes(target.name),
-      `scripts/run_lhci.mjs deve suportar o alvo ${target.name}`,
+      declaredTargets.includes(target.name),
+      `scripts/run_lhci.mjs deve suportar --target=${target.name} (alvos retornados: ${declaredTargets.join(', ')})`,
     );
   }
 
+  const invalidTarget = spawnSync(process.execPath, [runnerPath, '--target=alvo-inexistente'], {
+    cwd: ROOT_DIR,
+    encoding: 'utf8',
+  });
+  assert.notEqual(
+    invalidTarget.status,
+    0,
+    'scripts/run_lhci.mjs deve falhar fechado quando --target é desconhecido',
+  );
   const makefilePath = path.join(ROOT_DIR, 'Makefile');
   assert.ok(existsSync(makefilePath), 'Makefile ausente na raiz');
   const makefile = readFileSync(makefilePath, 'utf8');
@@ -222,7 +242,7 @@ test('apps/melodic-lab declara robots.txt, sitemap.xml, canonical, OpenGraph e T
 
   const robots = readFileSync(robotsPath, 'utf8');
   assert.match(robots, /User-agent:/i, 'apps/melodic-lab/public/robots.txt deve declarar User-agent');
-  assert.match(robots, /Sitemap:\s*https?:\/\/\S+/i, 'apps/melodic-lab/public/robots.txt deve declarar Sitemap');
+  assert.match(robots, /^\s*Sitemap:\s*https?:\/\/\S+/im, 'apps/melodic-lab/public/robots.txt deve declarar Sitemap');
 
   const sitemap = readFileSync(sitemapPath, 'utf8');
   assert.match(sitemap, /<urlset\b/i, 'apps/melodic-lab/public/sitemap.xml deve declarar <urlset>');

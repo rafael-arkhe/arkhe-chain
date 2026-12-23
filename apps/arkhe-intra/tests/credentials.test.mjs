@@ -239,3 +239,118 @@ test('credential registration: invitation, proof of possession and signed activa
     assert.equal(limited, true);
   });
 });
+
+test('purgeExpiredIntraIdentityRecords removes expired invitations, rejected requests and recovery grants while preserving account_lifecycle', async () => {
+  const { INTRA_IDENTITY_RETENTION_POLICIES, purgeExpiredIntraIdentityRecords } = await import('../lib/lgpd-retention.mjs');
+  const connection = db();
+  const now = Date.now();
+
+  assert.ok(Array.isArray(INTRA_IDENTITY_RETENTION_POLICIES), 'INTRA_IDENTITY_RETENTION_POLICIES must be exported');
+  const policyTables = new Set(INTRA_IDENTITY_RETENTION_POLICIES.map(p => p.table));
+  for (const table of [
+    'credential_invitations',
+    'credential_requests',
+    'account_actions',
+    'account_recovery_grants',
+    'account_recovery_requests',
+    'audit_export_jobs',
+  ]) {
+    assert.equal(policyTables.has(table), true, `Missing retention policy for ${table}`);
+  }
+
+  // Seed an expired invitation (still status='pending' with past expires_at) + a valid future invitation
+  const expInvId = 'inv-expired-purge-test';
+  const activeInvId = 'inv-active-purge-test';
+  const rejInvId = 'inv-rejected-purge-test';
+  const pendInvId = 'inv-pending-req-purge-test';
+  const pastMs = now - 60_000;
+  const futureMs = now + 3_600_000;
+  const oldIso = new Date(now - 45 * 24 * 60 * 60 * 1000).toISOString();
+  const nowIso = new Date(now).toISOString();
+
+  connection.prepare(
+    `INSERT INTO credential_invitations(id,token_hash,email,role,challenge,created_by,created_at,expires_at,status)
+     VALUES(?,?,?,?,?,?,?,?,?)`,
+  ).run(expInvId, 'hash-exp-inv-purge', 'exp-inv@example.test', 'author', 'ch-exp', 'owner', oldIso, pastMs, 'expired');
+
+  connection.prepare(
+    `INSERT INTO credential_invitations(id,token_hash,email,role,challenge,created_by,created_at,expires_at,status)
+     VALUES(?,?,?,?,?,?,?,?,?)`,
+  ).run(activeInvId, 'hash-act-inv-purge', 'act-inv@example.test', 'author', 'ch-act', 'owner', nowIso, futureMs, 'pending');
+
+  connection.prepare(
+    `INSERT INTO credential_invitations(id,token_hash,email,role,challenge,created_by,created_at,expires_at,consumed_at,status)
+     VALUES(?,?,?,?,?,?,?,?,?,?)`,
+  ).run(rejInvId, 'hash-rej-inv-purge', 'rej-inv@example.test', 'reviewer', 'ch-rej', 'owner', oldIso, pastMs, oldIso, 'consumed');
+
+  connection.prepare(
+    `INSERT INTO credential_invitations(id,token_hash,email,role,challenge,created_by,created_at,expires_at,consumed_at,status)
+     VALUES(?,?,?,?,?,?,?,?,?,?)`,
+  ).run(pendInvId, 'hash-pend-inv-purge', 'pend-inv@example.test', 'reviewer', 'ch-pend', 'owner', oldIso, pastMs, oldIso, 'consumed');
+
+  // Seed rejected credential request (linked to expired invitation) and pending credential request (must be preserved)
+  const rejReqId = 'req-rejected-purge-test';
+  const pendReqId = 'req-pending-purge-test';
+  connection.prepare(
+    `INSERT INTO credential_requests(id,invitation_id,email,name,role,public_key,salt,password_hash,possession_statement,possession_signature,created_at,status,reviewed_by,reviewed_at)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(rejReqId, rejInvId, 'rej-inv@example.test', 'Rejected User', 'reviewer', publicKey, '', '', '{}', 'sig', oldIso, 'rejected', 'owner', oldIso);
+
+  connection.prepare(
+    `INSERT INTO credential_requests(id,invitation_id,email,name,role,public_key,salt,password_hash,possession_statement,possession_signature,created_at,status)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(pendReqId, pendInvId, 'pend-inv@example.test', 'Pending User', 'reviewer', publicKey, 's', 'h', '{}', 'sig', nowIso, 'pending');
+
+  // Seed expired + active account_actions, account_recovery_grants, account_recovery_requests, and an account_lifecycle row
+  connection.prepare(
+    'INSERT INTO account_actions(id,target_id,revision,action,statement,payload,expires,consumed) VALUES(?,?,?,?,?,?,?,?)',
+  ).run('act-exp-purge', 'author', 1, 'revoke', '{}', '{}', pastMs, 1);
+  connection.prepare(
+    'INSERT INTO account_actions(id,target_id,revision,action,statement,payload,expires,consumed) VALUES(?,?,?,?,?,?,?,?)',
+  ).run('act-active-purge', 'author', 1, 'revoke', '{}', '{}', futureMs, 0);
+
+  connection.prepare(
+    'INSERT INTO account_recovery_grants(id,target_id,revision,token_hash,challenge,expires,consumed) VALUES(?,?,?,?,?,?,?)',
+  ).run('grant-exp-purge', 'author', 1, 'hash-grant-exp-purge', 'ch-g-exp', pastMs, 1);
+  connection.prepare(
+    'INSERT INTO account_recovery_grants(id,target_id,revision,token_hash,challenge,expires,consumed) VALUES(?,?,?,?,?,?,?)',
+  ).run('grant-active-purge', 'author', 1, 'hash-grant-act-purge', 'ch-g-act', futureMs, 0);
+
+  connection.prepare(
+    'INSERT INTO account_recovery_requests(id,grant_id,target_id,revision,public_key,salt,password_hash,proof,status) VALUES(?,?,?,?,?,?,?,?,?)',
+  ).run('rec-req-approved-purge', 'grant-exp-purge', 'author', 1, publicKey, '', '', 'proof', 'approved');
+  connection.prepare(
+    'INSERT INTO account_recovery_requests(id,grant_id,target_id,revision,public_key,salt,password_hash,proof,status) VALUES(?,?,?,?,?,?,?,?,?)',
+  ).run('rec-req-pending-purge', 'grant-active-purge', 'author', 1, publicKey, 's', 'h', 'proof', 'pending');
+
+  connection.prepare(
+    'INSERT INTO account_lifecycle(account_id,revision,payload,statement,signature) VALUES(?,?,?,?,?)',
+  ).run('author', 99, '{"action":"revoke"}', '{}', 'sig-lifecycle');
+
+  const enrolledBefore = connection.prepare('SELECT COUNT(*) AS n FROM enrolled_accounts').get().n;
+  const lifecycleBefore = connection.prepare('SELECT COUNT(*) AS n FROM account_lifecycle').get().n;
+
+  const receipt = purgeExpiredIntraIdentityRecords(connection, now);
+  assert.equal(receipt.scope, 'intra-identity');
+  assert.equal(receipt.policyStatus, 'enforced');
+  assert.match(receipt.digest, /^[0-9a-f]{64}$/);
+  assert.ok(receipt.totalDeleted >= 5, `Expected at least 5 purged records, got ${receipt.totalDeleted}`);
+
+  // Expired/rejected/consumed records are purged
+  assert.equal(connection.prepare('SELECT 1 FROM credential_invitations WHERE id=?').get(expInvId), undefined);
+  assert.equal(connection.prepare('SELECT 1 FROM credential_invitations WHERE id=?').get(rejInvId), undefined);
+  assert.equal(connection.prepare('SELECT 1 FROM credential_requests WHERE id=?').get(rejReqId), undefined);
+  assert.equal(connection.prepare('SELECT 1 FROM account_actions WHERE id=?').get('act-exp-purge'), undefined);
+  assert.equal(connection.prepare('SELECT 1 FROM account_recovery_grants WHERE id=?').get('grant-exp-purge'), undefined);
+  assert.equal(connection.prepare('SELECT 1 FROM account_recovery_requests WHERE id=?').get('rec-req-approved-purge'), undefined);
+
+  // Active/pending records + enrolled_accounts + append-only account_lifecycle are preserved
+  assert.ok(connection.prepare('SELECT 1 FROM credential_invitations WHERE id=?').get(activeInvId));
+  assert.ok(connection.prepare('SELECT 1 FROM credential_invitations WHERE id=?').get(pendInvId));
+  assert.ok(connection.prepare('SELECT 1 FROM credential_requests WHERE id=?').get(pendReqId));
+  assert.ok(connection.prepare('SELECT 1 FROM account_actions WHERE id=?').get('act-active-purge'));
+  assert.ok(connection.prepare('SELECT 1 FROM account_recovery_grants WHERE id=?').get('grant-active-purge'));
+  assert.ok(connection.prepare('SELECT 1 FROM account_recovery_requests WHERE id=?').get('rec-req-pending-purge'));
+  assert.equal(connection.prepare('SELECT COUNT(*) AS n FROM enrolled_accounts').get().n, enrolledBefore);
+  assert.equal(connection.prepare('SELECT COUNT(*) AS n FROM account_lifecycle').get().n, lifecycleBefore);
+});

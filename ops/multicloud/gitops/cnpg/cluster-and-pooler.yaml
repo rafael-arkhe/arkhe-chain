@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: arkhe-data-plane
 spec:
   instances: 3
-  imageName: ghcr.io/tensorchord/cloudnative-pgvector:16.4-0.8.0
+  imageName: ghcr.io/tensorchord/cloudnative-pgvecto.rs:16.4-v0.3.0@sha256:bd3abf7655156c2c3822f640a9c39fd2f3eaccc8e61947ef1bb1b21efb04fdb6
   primaryUpdateStrategy: unsupervised
   enableSuperuserAccess: false
   storage:
@@ -86,6 +86,13 @@ spec:
               cnpg.io/poolerName: arkhe-postgres-pooler-rw
       containers:
         - name: pgbouncer
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           resources:
             requests:
               cpu: 100m

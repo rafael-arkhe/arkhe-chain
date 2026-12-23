@@ -130,3 +130,23 @@
   priority: CRITICAL
   tags: [arkhe, soc, siem, container, mitre_defense_evasion, mitre_atlas_indicator_removal, arkhe_soc]
   enabled: true
+
+- rule: Arkhe Cloud Metadata or K8s Discovery
+  desc: Detecta sondagem de metadados cloud IMDS (169.254.169.254 / fd00:ec2::254) ou enumeração não autorizada da API Kubernetes e endpoints de modelos em container Arkhe.
+  condition: >
+    arkhe_container and
+    ((outbound and (fd.rip = 169.254.169.254 or fd.rip = fd00:ec2::254 or fd.rport = 6443)) or
+     (spawned_process and proc.name in (curl, wget, python, python3, kubectl, nc, ncat, socat) and
+      (proc.cmdline contains 169.254.169.254 or
+       proc.cmdline contains fd00:ec2::254 or
+       proc.cmdline contains /latest/meta-data or
+       proc.cmdline contains /metadata/instance or
+       proc.cmdline contains /api/v1/namespaces or
+       proc.cmdline contains /v1/models)))
+  output: >
+    Sondagem de metadados cloud (IMDS) ou enumeração não autorizada da API Kubernetes/modelos detectada em container Arkhe
+    (user=%user.name pod=%k8s.pod.name ns=%k8s.ns.name container=%container.name
+    connection=%fd.name proc=%proc.name cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [arkhe, soc, siem, container, discovery, mitre_discovery, mitre_atlas_discovery, arkhe_soc]
+  enabled: true

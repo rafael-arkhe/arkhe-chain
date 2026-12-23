@@ -4,7 +4,7 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
-  # Cenário positivo: disparo dos 7 alertas SOC Falco/SIEM com labels e annotations esperadas
+  # Cenário positivo: disparo dos 8 alertas SOC Falco/SIEM com labels e annotations esperadas
   - interval: 1m
     input_series:
       - series: 'falco_events_total{rule="Arkhe Terminal Shell in Container",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-runtime-0"}'
@@ -18,6 +18,8 @@ tests:
       - series: 'falco_events_total{rule="Arkhe Container Privilege Escalation",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-node-0"}'
         values: '0 1x6'
       - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
+        values: '0 1x6'
+      - series: 'falco_events_total{rule="Arkhe Cloud Metadata or K8s Discovery",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-agent-0"}'
         values: '0 1x6'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 0 0 0 0 0'
@@ -139,6 +141,26 @@ tests:
               mttd_target: "5m"
               mttr_target: "30m"
 
+      - eval_time: 2m
+        alertname: ArkheSocFalcoDiscoveryDetected
+        exp_alerts:
+          - exp_labels:
+              rule: "Arkhe Cloud Metadata or K8s Discovery"
+              k8s_ns_name: arkhe-prod
+              k8s_pod_name: arkhe-agent-0
+              severity: warning
+              soc: "true"
+              siem: falco
+              category: discovery
+              mitre_atlas_tactic: discovery
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Sondagem de metadados cloud (IMDS) ou enumeração K8s/modelos detectada em container Arkhe (arkhe-prod/arkhe-agent-0)"
+              description: "Falco detectou sondagem de metadados cloud IMDS (169.254.169.254 / fd00:ec2::254) ou enumeração não autorizada da API Kubernetes/endpoints de modelos (Arkhe Cloud Metadata or K8s Discovery) nos últimos 5 minutos. Auditar isolamento de rede, RBAC e telemetria de descoberta."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoDiscoveryDetected"
+              mttd_target: "15m"
+              mttr_target: "2h"
+
       - eval_time: 4m
         alertname: ArkheSocFalcoExporterDown
         exp_alerts:
@@ -172,6 +194,8 @@ tests:
         values: '2x8'
       - series: 'falco_events_total{rule="Arkhe Audit Log or Evidence Tampering",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-witness-0"}'
         values: '0x8'
+      - series: 'falco_events_total{rule="Arkhe Cloud Metadata or K8s Discovery",k8s_ns_name="arkhe-prod",k8s_pod_name="arkhe-agent-0"}'
+        values: '0x8'
       - series: 'up{job="falco-exporter",instance="falco-exporter:9376"}'
         values: '1 0 1 1 1 1 1 1'
 
@@ -198,6 +222,10 @@ tests:
 
       - eval_time: 6m
         alertname: ArkheSocIndicatorRemovalDetected
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocFalcoDiscoveryDetected
         exp_alerts: []
 
       - eval_time: 6m

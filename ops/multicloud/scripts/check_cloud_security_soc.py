@@ -13,7 +13,7 @@ Audita de forma fail-closed:
      em portas sensíveis/administrativas, permitindo apenas 80/443 em LB público);
    - postura privada de clusters EKS/AKS.
 3. Stack Falco/SIEM, Prometheus, Alertmanager e Playbooks IR em `ops/`:
-   - validade sintática e cobertura das 6 regras de detecção em runtime Falco;
+   - validade sintática e cobertura das 7 regras de detecção em runtime Falco;
    - alertas Prometheus correspondentes em `soc-security-rules.yml`, incluindo `runbook_url`
      apontando para seção existente em `ops/runbooks/ir-playbooks.md` e metas `mttd_target`/`mttr_target`;
    - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`;
@@ -84,11 +84,17 @@ REQUIRED_FALCO_RULES: tuple[str, ...] = (
     "Arkhe Unexpected Egress Connection",
     "Arkhe Container Privilege Escalation",
     "Arkhe Audit Log or Evidence Tampering",
+    "Arkhe Cloud Metadata or K8s Discovery",
 )
 
 REQUIRED_INDICATOR_REMOVAL_ALERT = (
     "ArkheSocIndicatorRemovalDetected",
     "Arkhe Audit Log or Evidence Tampering",
+)
+
+REQUIRED_DISCOVERY_ALERT = (
+    "ArkheSocFalcoDiscoveryDetected",
+    "Arkhe Cloud Metadata or K8s Discovery",
 )
 
 REQUIRED_L10_SIDECAR_ALERTS: tuple[tuple[str, str], ...] = (
@@ -1372,6 +1378,36 @@ def audit_falco_and_prometheus_soc(
                             f"(regra Falco `{ind_falco_rule}`, labels defense_evasion/indicator_removal "
                             f"e runbook `{ind_runbook_expected}`) ausente ou incompleto em "
                             "soc-security-rules.yml."
+                        ),
+                    )
+                )
+            disc_alert, disc_falco_rule = REQUIRED_DISCOVERY_ALERT
+            disc_rule_obj = found_alert_rules_by_name.get(disc_alert)
+            disc_labels = (
+                (disc_rule_obj.get("labels") or {}) if isinstance(disc_rule_obj, dict) else {}
+            )
+            disc_annotations = (
+                (disc_rule_obj.get("annotations") or {}) if isinstance(disc_rule_obj, dict) else {}
+            )
+            disc_runbook_expected = f"{IR_PLAYBOOK_REL_PATH}#{disc_alert}"
+            if (
+                disc_alert not in found_alerts_by_name
+                or disc_falco_rule not in found_alerts_by_name[disc_alert]
+                or disc_labels.get("category") != "discovery"
+                or disc_labels.get("severity") != "warning"
+                or str(disc_labels.get("soc", "")).lower() != "true"
+                or disc_labels.get("pager") != "oncall-soc"
+                or str(disc_annotations.get("runbook_url", "")).strip() != disc_runbook_expected
+            ):
+                findings.append(
+                    Finding(
+                        "PROM_SOC_DISCOVERY_ALERT_MISSING",
+                        _rel(soc_rules_path, base),
+                        (
+                            f"Alerta obrigatório MITRE ATLAS Discovery `{disc_alert}` "
+                            f"(regra Falco `{disc_falco_rule}`, category=discovery, "
+                            f"severity=warning e runbook `{disc_runbook_expected}`) ausente ou "
+                            "incompleto em soc-security-rules.yml."
                         ),
                     )
                 )
