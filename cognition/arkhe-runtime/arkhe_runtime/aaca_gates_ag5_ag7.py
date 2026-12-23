@@ -16,11 +16,16 @@ para as famílias F3, F4 e F5 em `rafael-arkhe/arkhe-chain`:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import hashlib
+import json
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
 
 AACA_GATES_AG5_AG7_SCHEMA_VERSION = "arkhe.aaca-gates-ag5-ag7.v1"
 
@@ -307,3 +312,1464 @@ class GateAG7Protocol(Protocol):
         card: AlgorithmCard,
         evidence: Ag7UnsupervisedEvidence,
     ) -> AacaGateVerdict: ...
+
+
+_GATE_ALLOWED_ALGORITHMS: Mapping[AacaGateId, frozenset[AacaAlgorithmId]] = MappingProxyType(
+    {
+        AacaGateId.AG5: frozenset(
+            {
+                AacaAlgorithmId.A8_DECISION_TREE,
+                AacaAlgorithmId.A9_RANDOM_FOREST,
+                AacaAlgorithmId.A11_ADABOOST,
+                AacaAlgorithmId.A12_XGBOOST,
+            }
+        ),
+        AacaGateId.AG6: frozenset({AacaAlgorithmId.A10_SVM}),
+        AacaGateId.AG7: frozenset(
+            {
+                AacaAlgorithmId.A13_KMEANS,
+                AacaAlgorithmId.A14_GMM,
+                AacaAlgorithmId.A15_PCA,
+                AacaAlgorithmId.A16_HMM,
+            }
+        ),
+    }
+)
+
+_GATE_EXPECTED_FAMILY: Mapping[AacaGateId, AacaFamilyId] = MappingProxyType(
+    {
+        AacaGateId.AG5: AacaFamilyId.F3_TREES_ENSEMBLES,
+        AacaGateId.AG6: AacaFamilyId.F4_MARGIN,
+        AacaGateId.AG7: AacaFamilyId.F5_UNSUPERVISED_LATENT,
+    }
+)
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito (rejeitando bool, NaN e Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _canonical_digest(payload: Mapping[str, Any]) -> str:
+    """Calcula SHA-256 canônico determinístico do veredito e das evidências."""
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _build_verdict(
+    *,
+    gate_id: AacaGateId,
+    algorithm_id: AacaAlgorithmId,
+    approved: bool,
+    status: AacaGateStatus,
+    epistemic_state: EpistemicState,
+    invariants_checked: Sequence[str],
+    metrics: Mapping[str, Any],
+    reasons: Sequence[str],
+) -> AacaGateVerdict:
+    frozen_metrics = MappingProxyType(dict(metrics))
+    frozen_invariants = tuple(invariants_checked)
+    frozen_reasons = tuple(reasons)
+    digest = _canonical_digest(
+        {
+            "schema_version": AACA_GATES_AG5_AG7_SCHEMA_VERSION,
+            "gate_id": gate_id.value,
+            "algorithm_id": algorithm_id.value,
+            "approved": approved,
+            "status": status.value,
+            "epistemic_state": epistemic_state.value,
+            "invariants_checked": list(frozen_invariants),
+            "metrics": dict(frozen_metrics),
+            "reasons": list(frozen_reasons),
+        }
+    )
+    return AacaGateVerdict(
+        gate_id=gate_id,
+        algorithm_id=algorithm_id,
+        approved=approved,
+        status=status,
+        epistemic_state=epistemic_state,
+        invariants_checked=frozen_invariants,
+        metrics=frozen_metrics,
+        reasons=frozen_reasons,
+        evidence_digest=digest,
+    )
+
+
+def validate_algorithm_card(
+    card: AlgorithmCard,
+    expected_gate: AacaGateId,
+) -> tuple[AacaGateStatus | None, tuple[str, ...], EpistemicState]:
+    """Valida invariantes transversais AACA (`I1`, `I2`, `I3`, `I8`, `I9`, `I12`).
+
+    Retorna `(rejection_status, reasons, derived_epistemic_state)`.
+    Se `rejection_status` for `None`, o `AlgorithmCard` passou na triagem estrutural.
+    """
+    # AACA-I12: proibição estrita de aprovação por inferência de outro gate
+    if card.inferred_from_gate is not None and card.inferred_from_gate.strip() != "":
+        return (
+            AacaGateStatus.REJECTED_GATE_INFERENCE,
+            (
+                f"AACA-I12: aprovação por inferência a partir de '{card.inferred_from_gate}' "
+                "é proibida.",
+            ),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    if card.gate_id is not expected_gate:
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            (f"Gate do card '{card.gate_id.value}' diverge do esperado '{expected_gate.value}'.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    expected_family = _GATE_EXPECTED_FAMILY[expected_gate]
+    if card.family_id is not expected_family:
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            (
+                f"Família '{card.family_id.value}' inválida para {expected_gate.value} "
+                f"(esperado '{expected_family.value}').",
+            ),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    if card.algorithm_id not in _GATE_ALLOWED_ALGORITHMS[expected_gate]:
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            (f"Algoritmo '{card.algorithm_id.value}' não pertence ao gate {expected_gate.value}.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    # AACA-I1: invariante declarado e derivado
+    if not card.invariant_statement.strip() or not card.invariant_derivation.strip():
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            ("AACA-I1: invariant_statement e invariant_derivation são obrigatórios.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    if not card.failure_modes or any(not m.strip() for m in card.failure_modes):
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            ("Modos de falha nomeados são obrigatórios no AlgorithmCard.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    # Seam S1 / AACA-I2: teste adversarial com mechanism_removed obrigatório
+    if (
+        card.adversarial_test is None
+        or not card.adversarial_test.name.strip()
+        or not card.adversarial_test.mechanism_removed.strip()
+        or not card.adversarial_test.expected_failure.strip()
+    ):
+        return (
+            AacaGateStatus.REJECTED_UNTESTED_MECHANISM,
+            ("AACA-I2/S1: adversarial_test com mechanism_removed é obrigatório.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    # AACA-I8: declaração explícita de problem_class + inductive_bias (NFL)
+    if not card.problem_class.strip() or not card.inductive_bias.strip():
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            ("AACA-I8: problem_class e inductive_bias (NFL) são obrigatórios.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    # AACA-I3: limite de impossibilidade comparado com n real
+    if card.impossibility_bound is None or not card.impossibility_bound.statement.strip():
+        return (
+            AacaGateStatus.REJECTED_INVALID_CARD,
+            ("AACA-I3: impossibility_bound declarado é obrigatório.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+    if (
+        card.impossibility_bound.required_sample_size <= 0
+        or card.impossibility_bound.observed_sample_size
+        < card.impossibility_bound.required_sample_size
+    ):
+        return (
+            AacaGateStatus.REJECTED_INSUFFICIENT_SAMPLES,
+            (
+                "AACA-I3: tamanho amostral observado "
+                f"({card.impossibility_bound.observed_sample_size}) é inferior ao limite "
+                f"exigido ({card.impossibility_bound.required_sample_size}).",
+            ),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    # AACA-I9 / Seam S4: epistemic_state derivado de artefato, nunca atribuído sem prova formal
+    has_formal_proof = bool(card.formal_proof_ref and card.formal_proof_ref.strip())
+    if card.claimed_epistemic_state is EpistemicState.FORMALLY_VERIFIED and not has_formal_proof:
+        return (
+            AacaGateStatus.REJECTED_UNLABELED_CLAIM,
+            ("AACA-I9/S4: FORMALLY_VERIFIED exige formal_proof_ref verificável.",),
+            EpistemicState.NOT_DEMONSTRATED,
+        )
+
+    derived_state = (
+        EpistemicState.FORMALLY_VERIFIED
+        if has_formal_proof
+        else EpistemicState.EMPIRICALLY_VALIDATED
+    )
+    return None, (), derived_state
+
+
+# ---------------------------------------------------------------------------
+# Verificadores numéricos determinísticos — A-G5 (F3: A8, A9, A11, A12)
+# ---------------------------------------------------------------------------
+
+
+def _best_gini_stump(x: np.ndarray, y: np.ndarray) -> tuple[int, float]:
+    """Encontra o melhor split binário de 1 nível (feature, limiar) por impureza de Gini."""
+    n_samples, n_features = x.shape
+    best_gini = float("inf")
+    best_feature = 0
+    best_threshold = 0.0
+
+    for f_idx in range(n_features):
+        col = x[:, f_idx]
+        order = np.argsort(col)
+        sorted_x = col[order]
+        sorted_y = y[order]
+        # Avalia candidatos únicos de ponto médio
+        diffs = sorted_x[1:] != sorted_x[:-1]
+        candidate_indices = np.flatnonzero(diffs)
+        for idx in candidate_indices:
+            left_n = idx + 1
+            right_n = n_samples - left_n
+            left_pos = float(np.sum(sorted_y[:left_n]))
+            right_pos = float(np.sum(sorted_y[left_n:]))
+            p_left = left_pos / left_n
+            p_right = right_pos / right_n
+            gini_left = 1.0 - p_left * p_left - (1.0 - p_left) ** 2
+            gini_right = 1.0 - p_right * p_right - (1.0 - p_right) ** 2
+            weighted_gini = (left_n * gini_left + right_n * gini_right) / n_samples
+            if weighted_gini < best_gini:
+                best_gini = weighted_gini
+                best_feature = f_idx
+                best_threshold = 0.5 * float(sorted_x[idx] + sorted_x[idx + 1])
+
+    return best_feature, best_threshold
+
+
+def measure_tree_split_stability(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    n_bootstraps: int = 12,
+    seed: int = 0,
+) -> tuple[float, float]:
+    """Mede estabilidade do split raiz (`A8`) sob reamostragens bootstrap.
+
+    Retorna `(feature_agreement_rate, threshold_cv)`.
+    """
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+    if x_arr.ndim != 2 or x_arr.shape[0] < 4 or x_arr.shape[0] != y_arr.shape[0]:
+        raise AacaGateError(
+            "Entrada inválida para measure_tree_split_stability.",
+            reason="invalid_split_stability_input",
+            invariant="A-G5",
+        )
+    if n_bootstraps < 2:
+        raise AacaGateError(
+            "n_bootstraps deve ser >= 2.",
+            reason="invalid_bootstraps",
+            invariant="A-G5",
+        )
+
+    rng = np.random.default_rng(seed)
+    n_samples = x_arr.shape[0]
+    features: list[int] = []
+    thresholds: list[float] = []
+    for _ in range(n_bootstraps):
+        idx = rng.integers(0, n_samples, size=n_samples)
+        f_idx, thresh = _best_gini_stump(x_arr[idx], y_arr[idx])
+        features.append(f_idx)
+        thresholds.append(thresh)
+
+    # Moda da feature escolhida
+    counts: dict[int, int] = {}
+    for f_idx in features:
+        counts[f_idx] = counts.get(f_idx, 0) + 1
+    modal_feature = max(counts, key=lambda k: counts[k])
+    agreement = counts[modal_feature] / float(n_bootstraps)
+
+    modal_thresholds = np.array(
+        [t for f, t in zip(features, thresholds, strict=True) if f == modal_feature],
+        dtype=np.float64,
+    )
+    feature_scale = max(float(np.std(x_arr[:, modal_feature])), 1e-6)
+    threshold_cv = float(np.std(modal_thresholds)) / feature_scale
+    return agreement, threshold_cv
+
+
+def measure_forest_ood_separation(
+    in_domain_scores: Sequence[float] | np.ndarray,
+    ood_scores: Sequence[float] | np.ndarray,
+) -> tuple[float, float, float]:
+    """Mede separação OOD (`A9`) entre escores de incerteza in-domain e OOD.
+
+    Retorna `(separation_gap, in_domain_mean, ood_mean)`.
+    """
+    in_arr = np.asarray(in_domain_scores, dtype=np.float64).reshape(-1)
+    ood_arr = np.asarray(ood_scores, dtype=np.float64).reshape(-1)
+    if in_arr.size == 0 or ood_arr.size == 0:
+        raise AacaGateError(
+            "Vetores de escore in-domain e OOD não podem ser vazios.",
+            reason="empty_ood_scores",
+            invariant="A-G5",
+        )
+    if not (np.all(np.isfinite(in_arr)) and np.all(np.isfinite(ood_arr))):
+        raise AacaGateError(
+            "Escores OOD contêm valores não finitos.",
+            reason="non_finite_ood_scores",
+            invariant="A-G5",
+        )
+    in_mean = float(np.mean(in_arr))
+    ood_mean = float(np.mean(ood_arr))
+    return ood_mean - in_mean, in_mean, ood_mean
+
+
+def _compute_binary_ece(probs: np.ndarray, labels: np.ndarray, *, n_bins: int = 10) -> float:
+    """Calcula Expected Calibration Error (ECE) em bins uniformes em [0, 1]."""
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = float(probs.size)
+    for b in range(n_bins):
+        low = edges[b]
+        high = edges[b + 1]
+        mask = (
+            (probs >= low) & (probs <= high) if b == n_bins - 1 else (probs >= low) & (probs < high)
+        )
+        count = int(np.sum(mask))
+        if count == 0:
+            continue
+        avg_conf = float(np.mean(probs[mask]))
+        avg_acc = float(np.mean(labels[mask]))
+        ece += (count / n) * abs(avg_acc - avg_conf)
+    return float(ece)
+
+
+def compute_ece_and_conformal_shift(
+    probs_cal: Sequence[float] | np.ndarray,
+    y_cal: Sequence[int] | np.ndarray,
+    probs_shift: Sequence[float] | np.ndarray,
+    y_shift: Sequence[int] | np.ndarray,
+    *,
+    alpha: float = 0.10,
+    n_bins: int = 10,
+    shift_magnitude: float = 0.0,
+) -> EceConformalShiftReport:
+    """Calcula ECE e cobertura conformal split sob shift (`A12`, `AACA-I11`).
+
+    Usa escore de não-conformidade binário $s_i = |y_i - p_i|$ calibrado no conjunto
+    `cal` com quantil finito $\\lceil (n+1)(1-\\alpha) \\rceil / n$ e avaliado sob shift.
+    """
+    p_cal = np.asarray(probs_cal, dtype=np.float64).reshape(-1)
+    l_cal = np.asarray(y_cal, dtype=np.float64).reshape(-1)
+    p_sh = np.asarray(probs_shift, dtype=np.float64).reshape(-1)
+    l_sh = np.asarray(y_shift, dtype=np.float64).reshape(-1)
+
+    if p_cal.size < 5 or p_sh.size < 5 or p_cal.size != l_cal.size or p_sh.size != l_sh.size:
+        raise AacaGateError(
+            "Conjuntos de calibração e shift devem ser alinhados e ter ao menos 5 amostras.",
+            reason="invalid_conformal_input",
+            invariant="AACA-I11",
+        )
+    if not (0.0 < alpha < 0.5):
+        raise AacaGateError(
+            "alpha conformal deve estar em (0, 0.5).",
+            reason="invalid_conformal_alpha",
+            invariant="AACA-I11",
+        )
+    if not (
+        np.all(np.isfinite(p_cal))
+        and np.all(np.isfinite(l_cal))
+        and np.all(np.isfinite(p_sh))
+        and np.all(np.isfinite(l_sh))
+    ):
+        raise AacaGateError(
+            "Probabilidades ou rótulos contêm valores não finitos.",
+            reason="non_finite_conformal_input",
+            invariant="AACA-I11",
+        )
+
+    p_cal_c = np.clip(p_cal, 0.0, 1.0)
+    p_sh_c = np.clip(p_sh, 0.0, 1.0)
+
+    ece_in = _compute_binary_ece(p_cal_c, l_cal, n_bins=n_bins)
+    ece_sh = _compute_binary_ece(p_sh_c, l_sh, n_bins=n_bins)
+
+    # Split conformal: escore s_i = 1 - p(y_i | x_i) = |y_i - p_i|
+    cal_scores = np.abs(l_cal - p_cal_c)
+    n_cal = cal_scores.size
+    q_level = min(1.0, math.ceil((n_cal + 1) * (1.0 - alpha)) / float(n_cal))
+    q_hat = float(np.quantile(cal_scores, q_level, method="higher"))
+
+    shift_scores = np.abs(l_sh - p_sh_c)
+    observed_coverage = float(np.mean(shift_scores <= q_hat))
+
+    return EceConformalShiftReport(
+        ece_in_domain=ece_in,
+        ece_under_shift=ece_sh,
+        conformal_target_coverage=1.0 - alpha,
+        conformal_observed_coverage=observed_coverage,
+        shift_magnitude=float(shift_magnitude),
+        n_calibration=int(n_cal),
+        n_shifted=int(p_sh.size),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Verificadores numéricos determinísticos — A-G6 (F4: A10 SVM)
+# ---------------------------------------------------------------------------
+
+
+def verify_svm_kkt_conditions(
+    alphas: Sequence[float] | np.ndarray,
+    y: Sequence[float] | np.ndarray,
+    decision_values: Sequence[float] | np.ndarray,
+    c_reg: float,
+    *,
+    tol: float = DEFAULT_MAX_KKT_VIOLATION,
+) -> tuple[float, bool, float]:
+    """Verifica condições de otimalidade KKT de SVM binária (`A10`).
+
+    Checa:
+    1. Viabilidade dual: $0 \\le \\alpha_i \\le C$;
+    2. Restrição de igualdade: $\\sum_i \\alpha_i y_i = 0$;
+    3. Folga complementar:
+       - $\\alpha_i = 0 \\implies y_i f(x_i) \\ge 1$;
+       - $0 < \\alpha_i < C \\implies y_i f(x_i) = 1$;
+       - $\\alpha_i = C \\implies y_i f(x_i) \\le 1$.
+
+    Retorna `(max_violation, dual_feasibility_ok, sum_alpha_y)`.
+    """
+    a = np.asarray(alphas, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+    f = np.asarray(decision_values, dtype=np.float64).reshape(-1)
+    if a.size == 0 or a.size != y_arr.size or a.size != f.size or c_reg <= 0.0:
+        raise AacaGateError(
+            "Entradas inválidas para verify_svm_kkt_conditions.",
+            reason="invalid_kkt_input",
+            invariant="A-G6",
+        )
+
+    box_violation = float(np.max(np.maximum(0.0, np.maximum(-a, a - c_reg))))
+    sum_ay = float(np.dot(a, y_arr))
+    margins = y_arr * f
+
+    comp_violations = np.zeros_like(a)
+    for i in range(a.size):
+        if a[i] <= tol:
+            comp_violations[i] = max(0.0, 1.0 - margins[i])
+        elif a[i] >= c_reg - tol:
+            comp_violations[i] = max(0.0, margins[i] - 1.0)
+        else:
+            comp_violations[i] = abs(margins[i] - 1.0)
+
+    max_violation = float(max(box_violation, abs(sum_ay), float(np.max(comp_violations))))
+    dual_ok = box_violation <= tol and abs(sum_ay) <= tol
+    return max_violation, dual_ok, sum_ay
+
+
+def _rbf_kernel(x1: np.ndarray, x2: np.ndarray, gamma: float) -> np.ndarray:
+    sq_dists = (
+        np.sum(x1 * x1, axis=1, keepdims=True)
+        + np.sum(x2 * x2, axis=1, keepdims=True).T
+        - 2.0 * (x1 @ x2.T)
+    )
+    return np.exp(-gamma * np.maximum(sq_dists, 0.0))
+
+
+def evaluate_nystrom_decision_preservation(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_test: np.ndarray,
+    *,
+    gamma: float = 0.5,
+    n_landmarks: int = 32,
+    c_reg: float = 1.0,
+    seed: int = 0,
+) -> tuple[float, float]:
+    """Compara decisões de kernel RBF exato vs aproximação de Nyström (`A10`).
+
+    Constrói a matriz de kernel exata $K$ e a aproximação de Nyström
+    $\\tilde{K} = K_{nm} K_{mm}^{+} K_{nm}^\\top$, resolve o sistema dual regularizado
+    $(K + \\lambda I)\\alpha = y$ com $\\lambda = 1/C$ e mede:
+    - `decision_agreement`: fração de predições binárias idênticas em `x_test`;
+    - `spectral_error`: erro relativo de Frobenius $\\|K - \\tilde{K}\\|_F / \\|K\\|_F$.
+    """
+    x_tr = np.asarray(x_train, dtype=np.float64)
+    y_tr = np.asarray(y_train, dtype=np.float64).reshape(-1)
+    x_te = np.asarray(x_test, dtype=np.float64)
+    if x_tr.ndim != 2 or x_te.ndim != 2 or x_tr.shape[0] != y_tr.size or n_landmarks < 1:
+        raise AacaGateError(
+            "Entradas inválidas para evaluate_nystrom_decision_preservation.",
+            reason="invalid_nystrom_input",
+            invariant="A-G6",
+        )
+
+    n_train = x_tr.shape[0]
+    m = min(int(n_landmarks), n_train)
+    rng = np.random.default_rng(seed)
+    landmark_idx = rng.choice(n_train, size=m, replace=False)
+    landmarks = x_tr[landmark_idx]
+
+    k_exact = _rbf_kernel(x_tr, x_tr, gamma)
+    k_test_exact = _rbf_kernel(x_te, x_tr, gamma)
+
+    k_nm = _rbf_kernel(x_tr, landmarks, gamma)
+    k_mm = _rbf_kernel(landmarks, landmarks, gamma)
+    k_te_m = _rbf_kernel(x_te, landmarks, gamma)
+
+    # Pseudo-inversa regularizada de K_mm via decomposição espectral
+    eigvals, eigvecs = np.linalg.eigh(k_mm)
+    inv_sqrt = np.where(eigvals > 1e-10, 1.0 / np.sqrt(np.maximum(eigvals, 1e-10)), 0.0)
+    proj = eigvecs * inv_sqrt[np.newaxis, :]
+    phi_tr = k_nm @ proj
+    phi_te = k_te_m @ proj
+
+    k_nystrom = phi_tr @ phi_tr.T
+    spectral_error = float(
+        np.linalg.norm(k_exact - k_nystrom, ord="fro")
+        / max(float(np.linalg.norm(k_exact, ord="fro")), 1e-12)
+    )
+
+    lam = 1.0 / max(float(c_reg), 1e-6)
+    alpha_exact = np.linalg.solve(k_exact + lam * np.eye(n_train), y_tr)
+    pred_exact = np.where((k_test_exact @ alpha_exact) >= 0.0, 1.0, -1.0)
+
+    # Solução primal equivalente no espaço de Nyström (Woodbury)
+    w_nystrom = np.linalg.solve(phi_tr.T @ phi_tr + lam * np.eye(m), phi_tr.T @ y_tr)
+    pred_nystrom = np.where((phi_te @ w_nystrom) >= 0.0, 1.0, -1.0)
+
+    agreement = float(np.mean(pred_exact == pred_nystrom))
+    return agreement, spectral_error
+
+
+def evaluate_svm_adversarial_robustness(
+    weights: Sequence[float] | np.ndarray,
+    bias: float,
+    x_test: np.ndarray,
+    y_test: Sequence[float] | np.ndarray,
+    *,
+    epsilon: float = 0.1,
+) -> tuple[float, float]:
+    """Avalia robustez adversarial L_inf exata de hiperplano SVM (`A10`).
+
+    Para perturbação adversarial ótima $\\|\\delta\\|_\\infty \\le \\epsilon$,
+    a margem funcional no pior caso é $y_i(w^\\top x_i + b) - \\epsilon \\|w\\|_1$.
+    Retorna `(adversarial_accuracy, min_adversarial_margin)`.
+    """
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    x_te = np.asarray(x_test, dtype=np.float64)
+    y_te = np.asarray(y_test, dtype=np.float64).reshape(-1)
+    if x_te.ndim != 2 or x_te.shape[1] != w.size or x_te.shape[0] != y_te.size or epsilon < 0.0:
+        raise AacaGateError(
+            "Entradas inválidas para evaluate_svm_adversarial_robustness.",
+            reason="invalid_adversarial_input",
+            invariant="A-G6",
+        )
+    raw_margins = y_te * (x_te @ w + float(bias))
+    adv_margins = raw_margins - float(epsilon) * float(np.sum(np.abs(w)))
+    adv_accuracy = float(np.mean(adv_margins > 0.0))
+    return adv_accuracy, float(np.min(adv_margins))
+
+
+# ---------------------------------------------------------------------------
+# Verificadores numéricos determinísticos — A-G7 (F5: A13, A14, A15, A16)
+# ---------------------------------------------------------------------------
+
+
+def filter_identifiable_unsupervised_pipelines(
+    pipelines: Sequence[UnsupervisedPipelineDescriptor],
+) -> tuple[tuple[UnsupervisedPipelineDescriptor, ...], tuple[UnsupervisedPipelineDescriptor, ...]]:
+    """Remove em modo fail-closed pipelines não supervisionados sem `identifiability_test` (`AACA-I10`).
+
+    Retorna `(admitted_pipelines, removed_pipelines)`.
+    """
+    admitted: list[UnsupervisedPipelineDescriptor] = []
+    removed: list[UnsupervisedPipelineDescriptor] = []
+    for pipe in pipelines:
+        if pipe.identifiability_test is None or not pipe.identifiability_test.method.strip():
+            removed.append(pipe)
+        else:
+            admitted.append(pipe)
+    return tuple(admitted), tuple(removed)
+
+
+def _lloyd_kmeans(
+    x: np.ndarray,
+    init_centers: np.ndarray,
+    *,
+    max_iter: int = 30,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    centers = init_centers.copy()
+    k = centers.shape[0]
+    labels = np.zeros(x.shape[0], dtype=np.int64)
+    for _ in range(max_iter):
+        dists = np.sum((x[:, np.newaxis, :] - centers[np.newaxis, :, :]) ** 2, axis=2)
+        new_labels = np.argmin(dists, axis=1)
+        if np.array_equal(new_labels, labels):
+            break
+        labels = new_labels
+        for c in range(k):
+            mask = labels == c
+            if np.any(mask):
+                centers[c] = np.mean(x[mask], axis=0)
+    inertia = float(np.sum((x - centers[labels]) ** 2))
+    return centers, labels, inertia
+
+
+def _kmeans_plus_plus_init(x: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:
+    n_samples = x.shape[0]
+    centers = np.empty((k, x.shape[1]), dtype=np.float64)
+    first = int(rng.integers(0, n_samples))
+    centers[0] = x[first]
+    min_sq_dists = np.sum((x - centers[0]) ** 2, axis=1)
+    for c in range(1, k):
+        total = float(np.sum(min_sq_dists))
+        if total <= 0.0:
+            centers[c] = x[int(rng.integers(0, n_samples))]
+        else:
+            probs = min_sq_dists / total
+            chosen = int(rng.choice(n_samples, p=probs))
+            centers[c] = x[chosen]
+        new_sq = np.sum((x - centers[c]) ** 2, axis=1)
+        min_sq_dists = np.minimum(min_sq_dists, new_sq)
+    return centers
+
+
+def _hartigan_wong_refine(
+    x: np.ndarray,
+    centers: np.ndarray,
+    labels: np.ndarray,
+    *,
+    max_passes: int = 10,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Refinamento de Hartigan-Wong por transferência ponto a ponto de menor SSE."""
+    n_samples = x.shape[0]
+    k = centers.shape[0]
+    cur_centers = centers.copy()
+    cur_labels = labels.copy()
+    counts = np.bincount(cur_labels, minlength=k).astype(np.float64)
+
+    for _ in range(max_passes):
+        moved = False
+        for i in range(n_samples):
+            c_old = int(cur_labels[i])
+            if counts[c_old] <= 1.0:
+                continue
+            xi = x[i]
+            # Redução exata de SSE ao remover xi de c_old (fórmula de Hartigan)
+            remove_cost = (counts[c_old] / (counts[c_old] - 1.0)) * float(
+                np.sum((xi - cur_centers[c_old]) ** 2)
+            )
+            best_c = c_old
+            best_delta = 0.0
+            for c_new in range(k):
+                if c_new == c_old:
+                    continue
+                add_cost = (counts[c_new] / (counts[c_new] + 1.0)) * float(
+                    np.sum((xi - cur_centers[c_new]) ** 2)
+                )
+                delta = add_cost - remove_cost
+                if delta < best_delta - 1e-12:
+                    best_delta = delta
+                    best_c = c_new
+            if best_c != c_old:
+                cur_centers[c_old] = (counts[c_old] * cur_centers[c_old] - xi) / (
+                    counts[c_old] - 1.0
+                )
+                counts[c_old] -= 1.0
+                cur_centers[best_c] = (counts[best_c] * cur_centers[best_c] + xi) / (
+                    counts[best_c] + 1.0
+                )
+                counts[best_c] += 1.0
+                cur_labels[i] = best_c
+                moved = True
+        if not moved:
+            break
+
+    inertia = float(np.sum((x - cur_centers[cur_labels]) ** 2))
+    return cur_centers, cur_labels, inertia
+
+
+def run_kmeans_high_dim_restarts_hartigan(
+    x: np.ndarray,
+    k: int,
+    *,
+    n_restarts: int = 8,
+    max_iter: int = 30,
+    seed: int = 0,
+) -> dict[str, float | int | bool]:
+    """Executa K-Means em alta dimensão comparando 1 restart Lloyd vs múltiplos restarts + Hartigan (`A13`)."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    if x_arr.ndim != 2 or k < 2 or x_arr.shape[0] <= k or n_restarts < 1:
+        raise AacaGateError(
+            "Entradas inválidas para run_kmeans_high_dim_restarts_hartigan.",
+            reason="invalid_kmeans_input",
+            invariant="A-G7",
+        )
+
+    rng = np.random.default_rng(seed)
+    # Baseline: 1 restart com inicialização aleatória simples + Lloyd
+    single_init = x_arr[rng.choice(x_arr.shape[0], size=k, replace=False)]
+    _, _, single_inertia = _lloyd_kmeans(x_arr, single_init, max_iter=max_iter)
+
+    # Mecanismo AACA A13: múltiplos restarts (k-means++) + refinamento Hartigan-Wong
+    best_inertia = float("inf")
+    for r in range(n_restarts):
+        r_rng = np.random.default_rng(seed + 1009 * (r + 1))
+        init_c = _kmeans_plus_plus_init(x_arr, k, r_rng)
+        c_lloyd, l_lloyd, _ = _lloyd_kmeans(x_arr, init_c, max_iter=max_iter)
+        _, _, h_inertia = _hartigan_wong_refine(x_arr, c_lloyd, l_lloyd)
+        if h_inertia < best_inertia:
+            best_inertia = h_inertia
+
+    return {
+        "dimension": int(x_arr.shape[1]),
+        "n_restarts": int(n_restarts),
+        "hartigan_applied": True,
+        "single_restart_inertia": float(single_inertia),
+        "hartigan_inertia": float(best_inertia),
+    }
+
+
+def verify_gmm_covariance_regularization(
+    covariances: Sequence[np.ndarray],
+    *,
+    reg_covar: float = 1e-4,
+    max_condition_number: float = DEFAULT_MAX_GMM_CONDITION_NUMBER,
+) -> tuple[float, float, bool]:
+    """Verifica regularização de covariância em GMM (`A14`): PSD estrito e condicionamento.
+
+    Retorna `(min_eigenvalue, max_condition_number_observed, is_well_conditioned)`.
+    """
+    if not covariances or reg_covar < 0.0:
+        raise AacaGateError(
+            "Lista de matrizes de covariância GMM inválida.",
+            reason="invalid_gmm_covariances",
+            invariant="A-G7",
+        )
+    min_eig = float("inf")
+    max_cond = 0.0
+    for cov in covariances:
+        mat = np.asarray(cov, dtype=np.float64)
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+            raise AacaGateError(
+                "Matriz de covariância GMM deve ser quadrada.",
+                reason="non_square_gmm_covariance",
+                invariant="A-G7",
+            )
+        reg_mat = 0.5 * (mat + mat.T) + reg_covar * np.eye(mat.shape[0])
+        eigvals = np.linalg.eigvalsh(reg_mat)
+        cur_min = float(np.min(eigvals))
+        cur_max = float(np.max(eigvals))
+        min_eig = min(min_eig, cur_min)
+        cond = float("inf") if cur_min <= 0.0 else cur_max / cur_min
+        max_cond = max(max_cond, cond)
+
+    min_allowed_eig = max(reg_covar, DEFAULT_MIN_GMM_REG_COVAR) * (1.0 - 1e-9)
+    well_conditioned = min_eig >= min_allowed_eig and max_cond <= max_condition_number
+    return min_eig, max_cond, well_conditioned
+
+
+def measure_pca_outlier_influence(
+    x_clean: np.ndarray,
+    x_contaminated: np.ndarray,
+    *,
+    n_components: int = 2,
+) -> float:
+    """Mede deriva angular máxima $\\sin\\theta$ entre subespaços PCA limpo e contaminado (`A15`)."""
+    xc = np.asarray(x_clean, dtype=np.float64)
+    xo = np.asarray(x_contaminated, dtype=np.float64)
+    if (
+        xc.ndim != 2
+        or xo.ndim != 2
+        or xc.shape[1] != xo.shape[1]
+        or n_components < 1
+        or n_components > xc.shape[1]
+    ):
+        raise AacaGateError(
+            "Entradas inválidas para measure_pca_outlier_influence.",
+            reason="invalid_pca_input",
+            invariant="A-G7",
+        )
+    xc_centered = xc - np.mean(xc, axis=0, keepdims=True)
+    xo_centered = xo - np.mean(xo, axis=0, keepdims=True)
+    _, _, vt_clean = np.linalg.svd(xc_centered, full_matrices=False)
+    _, _, vt_out = np.linalg.svd(xo_centered, full_matrices=False)
+    v_clean = vt_clean[:n_components].T
+    v_out = vt_out[:n_components].T
+
+    # Cossenos dos ângulos principais via valores singulares de V_clean^T V_out
+    singular_vals = np.linalg.svd(v_clean.T @ v_out, compute_uv=False)
+    min_cos = float(np.clip(np.min(singular_vals), 0.0, 1.0))
+    return float(math.sqrt(max(0.0, 1.0 - min_cos * min_cos)))
+
+
+def evaluate_hmm_identifiability_near_iid(
+    transition_matrix: np.ndarray,
+    emission_means: np.ndarray,
+    *,
+    min_iid_gap: float = DEFAULT_MIN_HMM_IID_GAP,
+    min_emission_sep: float = DEFAULT_MIN_HMM_EMISSION_SEPARATION,
+) -> IdentifiabilityTestSpec:
+    """Teste de identificabilidade de HMM perto da fronteira i.i.d. (`A16`, `AACA-I10`).
+
+    Em um HMM com matriz de transição estocástica $A$ e distribuição estacionária $\\pi$,
+    a fronteira não identificável i.i.d. ocorre quando todas as linhas de $A$ colapsam
+    para $\\pi^\\top$ ($A = \\mathbf{1}\\pi^\\top$, posto 1) ou quando as emissões dos
+    estados latentes são indistinguíveis.
+    """
+    a = np.asarray(transition_matrix, dtype=np.float64)
+    means = np.asarray(emission_means, dtype=np.float64)
+    if a.ndim != 2 or a.shape[0] != a.shape[1] or a.shape[0] < 2:
+        raise AacaGateError(
+            "Matriz de transição HMM deve ser quadrada (>= 2 estados).",
+            reason="invalid_hmm_transition",
+            invariant="AACA-I10",
+        )
+    if means.ndim == 1:
+        means = means[:, np.newaxis]
+    if means.shape[0] != a.shape[0]:
+        raise AacaGateError(
+            "emission_means deve ter uma linha por estado latente do HMM.",
+            reason="invalid_hmm_emissions",
+            invariant="AACA-I10",
+        )
+    if np.any(a < -1e-12) or not np.allclose(np.sum(a, axis=1), 1.0, atol=1e-6):
+        raise AacaGateError(
+            "Matriz de transição HMM deve ser estocástica por linha.",
+            reason="non_stochastic_hmm_transition",
+            invariant="AACA-I10",
+        )
+
+    # Distribuição estacionária aproximada por iteração de potência
+    k = a.shape[0]
+    pi = np.full(k, 1.0 / k, dtype=np.float64)
+    for _ in range(200):
+        pi_next = pi @ a
+        if float(np.linalg.norm(pi_next - pi, ord=1)) < 1e-12:
+            pi = pi_next
+            break
+        pi = pi_next
+    iid_rank1 = np.tile(pi, (k, 1))
+    iid_distance = float(np.linalg.norm(a - iid_rank1, ord="fro"))
+
+    min_sep = float("inf")
+    for i in range(k):
+        for j in range(i + 1, k):
+            dist = float(np.linalg.norm(means[i] - means[j]))
+            min_sep = min(min_sep, dist)
+
+    passed = iid_distance >= min_iid_gap and min_sep >= min_emission_sep
+    return IdentifiabilityTestSpec(
+        method="hmm_frobenius_iid_boundary_and_emission_separation",
+        statistic=min(iid_distance, min_sep),
+        threshold=min(min_iid_gap, min_emission_sep),
+        passed=passed,
+        near_iid_distance=iid_distance,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Implementação fail-closed dos Portões A-G5, A-G6 e A-G7
+# ---------------------------------------------------------------------------
+
+
+class GateAG5TreeEnsembles:
+    """Portão `A-G5` (F3 Árvores/Ensembles: `A8, A9, A11, A12`, `AACA-I11`)."""
+
+    def __init__(
+        self,
+        *,
+        min_split_feature_agreement: float = DEFAULT_MIN_SPLIT_FEATURE_AGREEMENT,
+        max_split_threshold_cv: float = DEFAULT_MAX_SPLIT_THRESHOLD_CV,
+        min_ood_separation_gap: float = DEFAULT_MIN_OOD_SEPARATION_GAP,
+        max_noise_accuracy_drop: float = DEFAULT_MAX_NOISE_ACCURACY_DROP,
+        max_boosting_weight_ratio: float = DEFAULT_MAX_BOOSTING_WEIGHT_RATIO,
+        max_shift_ece: float = DEFAULT_MAX_SHIFT_ECE,
+        max_conformal_coverage_gap: float = DEFAULT_MAX_CONFORMAL_COVERAGE_GAP,
+    ) -> None:
+        self.min_split_feature_agreement = min_split_feature_agreement
+        self.max_split_threshold_cv = max_split_threshold_cv
+        self.min_ood_separation_gap = min_ood_separation_gap
+        self.max_noise_accuracy_drop = max_noise_accuracy_drop
+        self.max_boosting_weight_ratio = max_boosting_weight_ratio
+        self.max_shift_ece = max_shift_ece
+        self.max_conformal_coverage_gap = max_conformal_coverage_gap
+
+    def evaluate(
+        self,
+        card: AlgorithmCard,
+        evidence: Ag5TreeEvidence,
+    ) -> AacaGateVerdict:
+        invariants = ["AACA-I1", "AACA-I2", "AACA-I3", "AACA-I4", "AACA-I8", "AACA-I9", "AACA-I12"]
+        rejection, card_reasons, derived_state = validate_algorithm_card(card, AacaGateId.AG5)
+        if rejection is not None:
+            return _build_verdict(
+                gate_id=AacaGateId.AG5,
+                algorithm_id=card.algorithm_id,
+                approved=False,
+                status=rejection,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics={},
+                reasons=card_reasons,
+            )
+
+        alg = card.algorithm_id
+        metrics: dict[str, Any] = {}
+
+        if alg is AacaAlgorithmId.A8_DECISION_TREE:
+            if not (
+                _is_finite_number(evidence.split_feature_agreement)
+                and _is_finite_number(evidence.split_threshold_cv)
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_SPLIT_INSTABILITY,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A8: evidências de estabilidade de split ausentes ou não finitas.",),
+                )
+            agr = float(evidence.split_feature_agreement)  # type: ignore[arg-type]
+            cv = float(evidence.split_threshold_cv)  # type: ignore[arg-type]
+            metrics.update({"split_feature_agreement": agr, "split_threshold_cv": cv})
+            if agr < self.min_split_feature_agreement or cv > self.max_split_threshold_cv:
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_SPLIT_INSTABILITY,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(f"A8: instabilidade de split (agreement={agr:.3f}, cv={cv:.3f}).",),
+                )
+
+        elif alg is AacaAlgorithmId.A9_RANDOM_FOREST:
+            if not _is_finite_number(evidence.ood_separation_gap):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_OOD_FAILURE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A9: evidência de separação OOD ausente ou não finita.",),
+                )
+            gap = float(evidence.ood_separation_gap)  # type: ignore[arg-type]
+            metrics["ood_separation_gap"] = gap
+            if gap < self.min_ood_separation_gap:
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_OOD_FAILURE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        f"A9: separação OOD insuficiente ({gap:.3f} < {self.min_ood_separation_gap:.3f}).",
+                    ),
+                )
+
+        elif alg is AacaAlgorithmId.A11_ADABOOST:
+            if not (
+                _is_finite_number(evidence.clean_accuracy)
+                and _is_finite_number(evidence.noisy_accuracy)
+                and _is_finite_number(evidence.max_sample_weight_ratio)
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_LABEL_NOISE_COLLAPSE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A11: evidências de robustez a ruído de rótulo ausentes.",),
+                )
+            drop = float(evidence.clean_accuracy) - float(evidence.noisy_accuracy)  # type: ignore[arg-type]
+            w_ratio = float(evidence.max_sample_weight_ratio)  # type: ignore[arg-type]
+            metrics.update({"accuracy_drop_under_noise": drop, "max_sample_weight_ratio": w_ratio})
+            if drop > self.max_noise_accuracy_drop or w_ratio > self.max_boosting_weight_ratio:
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_LABEL_NOISE_COLLAPSE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        f"A11: colapso sob ruído de rótulo (queda={drop:.3f}, razão_peso={w_ratio:.2f}).",
+                    ),
+                )
+
+        elif alg is AacaAlgorithmId.A12_XGBOOST:
+            invariants.append("AACA-I11")
+            report = evidence.ece_conformal_shift
+            if report is None:
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_COVERAGE_EROSION,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A12/AACA-I11: ece_conformal_shift obrigatório ausente.",),
+                )
+            coverage_gap = report.conformal_target_coverage - report.conformal_observed_coverage
+            metrics.update(
+                {
+                    "ece_in_domain": report.ece_in_domain,
+                    "ece_under_shift": report.ece_under_shift,
+                    "conformal_target_coverage": report.conformal_target_coverage,
+                    "conformal_observed_coverage": report.conformal_observed_coverage,
+                    "conformal_coverage_gap": coverage_gap,
+                    "shift_magnitude": report.shift_magnitude,
+                }
+            )
+            if (
+                not _is_finite_number(report.ece_under_shift)
+                or not _is_finite_number(report.conformal_observed_coverage)
+                or report.ece_under_shift > self.max_shift_ece
+                or coverage_gap > self.max_conformal_coverage_gap
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG5,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_COVERAGE_EROSION,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        "A12/AACA-I11: erosão de calibração/cobertura sob shift "
+                        f"(ece_shift={report.ece_under_shift:.3f}, "
+                        f"cobertura={report.conformal_observed_coverage:.3f}, "
+                        f"alvo={report.conformal_target_coverage:.3f}).",
+                    ),
+                )
+
+        return _build_verdict(
+            gate_id=AacaGateId.AG5,
+            algorithm_id=alg,
+            approved=True,
+            status=AacaGateStatus.APPROVED,
+            epistemic_state=derived_state,
+            invariants_checked=invariants,
+            metrics=metrics,
+            reasons=(),
+        )
+
+
+class GateAG6MarginSvm:
+    """Portão `A-G6` (F4 Margem: `A10` SVM — KKT, Nyström e robustez adversarial)."""
+
+    def __init__(
+        self,
+        *,
+        max_kkt_violation: float = DEFAULT_MAX_KKT_VIOLATION,
+        min_nystrom_decision_agreement: float = DEFAULT_MIN_NYSTROM_DECISION_AGREEMENT,
+        max_nystrom_spectral_error: float = DEFAULT_MAX_NYSTROM_SPECTRAL_ERROR,
+        min_adversarial_accuracy: float = DEFAULT_MIN_SVM_ADVERSARIAL_ACCURACY,
+    ) -> None:
+        self.max_kkt_violation = max_kkt_violation
+        self.min_nystrom_decision_agreement = min_nystrom_decision_agreement
+        self.max_nystrom_spectral_error = max_nystrom_spectral_error
+        self.min_adversarial_accuracy = min_adversarial_accuracy
+
+    def evaluate(
+        self,
+        card: AlgorithmCard,
+        evidence: Ag6SvmEvidence,
+    ) -> AacaGateVerdict:
+        invariants = ["AACA-I1", "AACA-I2", "AACA-I3", "AACA-I8", "AACA-I9", "AACA-I12"]
+        rejection, card_reasons, derived_state = validate_algorithm_card(card, AacaGateId.AG6)
+        if rejection is not None:
+            return _build_verdict(
+                gate_id=AacaGateId.AG6,
+                algorithm_id=card.algorithm_id,
+                approved=False,
+                status=rejection,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics={},
+                reasons=card_reasons,
+            )
+
+        metrics: dict[str, Any] = {
+            "kkt_max_violation": evidence.kkt_max_violation,
+            "kkt_dual_feasibility_ok": evidence.kkt_dual_feasibility_ok,
+            "kkt_sum_alpha_y": evidence.kkt_sum_alpha_y,
+            "nystrom_n_landmarks": evidence.nystrom_n_landmarks,
+            "nystrom_decision_agreement": evidence.nystrom_decision_agreement,
+            "nystrom_spectral_error": evidence.nystrom_spectral_error,
+            "adversarial_epsilon": evidence.adversarial_epsilon,
+            "adversarial_accuracy": evidence.adversarial_accuracy,
+            "adversarial_min_margin": evidence.adversarial_min_margin,
+        }
+
+        # 1. Verificação KKT
+        if (
+            not evidence.kkt_dual_feasibility_ok
+            or not _is_finite_number(evidence.kkt_max_violation)
+            or evidence.kkt_max_violation > self.max_kkt_violation
+        ):
+            return _build_verdict(
+                gate_id=AacaGateId.AG6,
+                algorithm_id=card.algorithm_id,
+                approved=False,
+                status=AacaGateStatus.REJECTED_KKT_VIOLATION,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics=metrics,
+                reasons=(
+                    f"A10: violação KKT ({evidence.kkt_max_violation:.6f} > {self.max_kkt_violation:.6f}).",
+                ),
+            )
+
+        # 2. Preservação de decisão sob Nyström
+        if (
+            evidence.nystrom_n_landmarks < 1
+            or not _is_finite_number(evidence.nystrom_decision_agreement)
+            or not _is_finite_number(evidence.nystrom_spectral_error)
+            or evidence.nystrom_decision_agreement < self.min_nystrom_decision_agreement
+            or evidence.nystrom_spectral_error > self.max_nystrom_spectral_error
+        ):
+            return _build_verdict(
+                gate_id=AacaGateId.AG6,
+                algorithm_id=card.algorithm_id,
+                approved=False,
+                status=AacaGateStatus.REJECTED_NYSTROM_DECISION_DRIFT,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics=metrics,
+                reasons=(
+                    "A10: aproximação Nyström degradou a fronteira de decisão "
+                    f"(agreement={evidence.nystrom_decision_agreement:.3f}, "
+                    f"erro_espectral={evidence.nystrom_spectral_error:.3f}).",
+                ),
+            )
+
+        # 3. Robustez adversarial
+        if (
+            not _is_finite_number(evidence.adversarial_accuracy)
+            or not _is_finite_number(evidence.adversarial_min_margin)
+            or evidence.adversarial_accuracy < self.min_adversarial_accuracy
+        ):
+            return _build_verdict(
+                gate_id=AacaGateId.AG6,
+                algorithm_id=card.algorithm_id,
+                approved=False,
+                status=AacaGateStatus.REJECTED_ADVERSARIAL_FRAGILITY,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics=metrics,
+                reasons=(
+                    "A10: robustez adversarial insuficiente "
+                    f"(adv_acc={evidence.adversarial_accuracy:.3f} < {self.min_adversarial_accuracy:.3f}).",
+                ),
+            )
+
+        return _build_verdict(
+            gate_id=AacaGateId.AG6,
+            algorithm_id=card.algorithm_id,
+            approved=True,
+            status=AacaGateStatus.APPROVED,
+            epistemic_state=derived_state,
+            invariants_checked=invariants,
+            metrics=metrics,
+            reasons=(),
+        )
+
+
+class GateAG7UnsupervisedLatent:
+    """Portão `A-G7` (F5 Não Supervisionado/Latente: `A13–A16`, `AACA-I10`)."""
+
+    def __init__(
+        self,
+        *,
+        min_kmeans_high_dim: int = DEFAULT_MIN_KMEANS_HIGH_DIM,
+        min_kmeans_restarts: int = DEFAULT_MIN_KMEANS_RESTARTS,
+        min_gmm_reg_covar: float = DEFAULT_MIN_GMM_REG_COVAR,
+        max_gmm_condition_number: float = DEFAULT_MAX_GMM_CONDITION_NUMBER,
+        max_pca_subspace_drift: float = DEFAULT_MAX_PCA_SUBSPACE_DRIFT,
+        min_hmm_iid_gap: float = DEFAULT_MIN_HMM_IID_GAP,
+        min_hmm_emission_separation: float = DEFAULT_MIN_HMM_EMISSION_SEPARATION,
+    ) -> None:
+        self.min_kmeans_high_dim = min_kmeans_high_dim
+        self.min_kmeans_restarts = min_kmeans_restarts
+        self.min_gmm_reg_covar = min_gmm_reg_covar
+        self.max_gmm_condition_number = max_gmm_condition_number
+        self.max_pca_subspace_drift = max_pca_subspace_drift
+        self.min_hmm_iid_gap = min_hmm_iid_gap
+        self.min_hmm_emission_separation = min_hmm_emission_separation
+
+    def evaluate(
+        self,
+        card: AlgorithmCard,
+        evidence: Ag7UnsupervisedEvidence,
+    ) -> AacaGateVerdict:
+        invariants = [
+            "AACA-I1",
+            "AACA-I2",
+            "AACA-I3",
+            "AACA-I8",
+            "AACA-I9",
+            "AACA-I10",
+            "AACA-I12",
+        ]
+        rejection, card_reasons, derived_state = validate_algorithm_card(card, AacaGateId.AG7)
+        if rejection is not None:
+            return _build_verdict(
+                gate_id=AacaGateId.AG7,
+                algorithm_id=card.algorithm_id,
+                approved=False,
+                status=rejection,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics={},
+                reasons=card_reasons,
+            )
+
+        alg = card.algorithm_id
+        metrics: dict[str, Any] = {}
+
+        # AACA-I10: identifiability_test obrigatório em TODOS os não supervisionados (A13–A16)
+        ident = evidence.identifiability_test
+        if ident is None or not ident.method.strip() or not _is_finite_number(ident.statistic):
+            return _build_verdict(
+                gate_id=AacaGateId.AG7,
+                algorithm_id=alg,
+                approved=False,
+                status=AacaGateStatus.REJECTED_MISSING_IDENTIFIABILITY_TEST,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics=metrics,
+                reasons=("AACA-I10: identifiability_test obrigatório ausente no pipeline.",),
+            )
+        metrics.update(
+            {
+                "identifiability_method": ident.method,
+                "identifiability_statistic": ident.statistic,
+                "identifiability_threshold": ident.threshold,
+                "identifiability_passed": ident.passed,
+            }
+        )
+        if not ident.passed:
+            fail_status = (
+                AacaGateStatus.REJECTED_HMM_NON_IDENTIFIABLE
+                if alg is AacaAlgorithmId.A16_HMM
+                else AacaGateStatus.REJECTED_MISSING_IDENTIFIABILITY_TEST
+            )
+            return _build_verdict(
+                gate_id=AacaGateId.AG7,
+                algorithm_id=alg,
+                approved=False,
+                status=fail_status,
+                epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                invariants_checked=invariants,
+                metrics=metrics,
+                reasons=(
+                    f"AACA-I10: teste de identificabilidade '{ident.method}' reprovado "
+                    f"(stat={ident.statistic:.4f}, limiar={ident.threshold:.4f}).",
+                ),
+            )
+
+        if alg is AacaAlgorithmId.A13_KMEANS:
+            if (
+                evidence.kmeans_dimension is None
+                or evidence.kmeans_n_restarts is None
+                or not _is_finite_number(evidence.kmeans_single_restart_inertia)
+                or not _is_finite_number(evidence.kmeans_hartigan_inertia)
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_KMEANS_LOCAL_MINIMUM,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A13: evidências de restarts e refinamento de Hartigan ausentes.",),
+                )
+            single_sse = float(evidence.kmeans_single_restart_inertia)  # type: ignore[arg-type]
+            hartigan_sse = float(evidence.kmeans_hartigan_inertia)  # type: ignore[arg-type]
+            metrics.update(
+                {
+                    "kmeans_dimension": evidence.kmeans_dimension,
+                    "kmeans_n_restarts": evidence.kmeans_n_restarts,
+                    "kmeans_hartigan_applied": evidence.kmeans_hartigan_applied,
+                    "kmeans_single_restart_inertia": single_sse,
+                    "kmeans_hartigan_inertia": hartigan_sse,
+                }
+            )
+            if (
+                evidence.kmeans_dimension < self.min_kmeans_high_dim
+                or evidence.kmeans_n_restarts < self.min_kmeans_restarts
+                or not evidence.kmeans_hartigan_applied
+                or hartigan_sse > single_sse
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_KMEANS_LOCAL_MINIMUM,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        "A13: K-Means em alta dimensão exige múltiplos restarts e Hartigan "
+                        f"(dim={evidence.kmeans_dimension}, restarts={evidence.kmeans_n_restarts}, "
+                        f"hartigan={evidence.kmeans_hartigan_applied}, "
+                        f"sse_hartigan={hartigan_sse:.3f}, sse_single={single_sse:.3f}).",
+                    ),
+                )
+
+        elif alg is AacaAlgorithmId.A14_GMM:
+            if not (
+                _is_finite_number(evidence.gmm_reg_covar)
+                and _is_finite_number(evidence.gmm_min_eigenvalue)
+                and _is_finite_number(evidence.gmm_max_condition_number)
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_GMM_COVARIANCE_SINGULAR,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A14: evidências de regularização de covariância GMM ausentes.",),
+                )
+            reg_c = float(evidence.gmm_reg_covar)  # type: ignore[arg-type]
+            min_eig = float(evidence.gmm_min_eigenvalue)  # type: ignore[arg-type]
+            cond = float(evidence.gmm_max_condition_number)  # type: ignore[arg-type]
+            metrics.update(
+                {
+                    "gmm_reg_covar": reg_c,
+                    "gmm_min_eigenvalue": min_eig,
+                    "gmm_max_condition_number": cond,
+                }
+            )
+            if (
+                reg_c < self.min_gmm_reg_covar
+                or min_eig < reg_c * (1.0 - 1e-9)
+                or cond > self.max_gmm_condition_number
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_GMM_COVARIANCE_SINGULAR,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        "A14: covariância GMM singular ou mal condicionada "
+                        f"(reg_covar={reg_c:.2e}, min_eig={min_eig:.2e}, cond={cond:.2e}).",
+                    ),
+                )
+
+        elif alg is AacaAlgorithmId.A15_PCA:
+            if not evidence.pca_outlier_diagnostic_applied or not _is_finite_number(
+                evidence.pca_subspace_angle_sin
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_PCA_OUTLIER_INFLUENCE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A15: diagnóstico de influência de outliers no PCA ausente.",),
+                )
+            sin_theta = float(evidence.pca_subspace_angle_sin)  # type: ignore[arg-type]
+            metrics["pca_subspace_angle_sin"] = sin_theta
+            if sin_theta > self.max_pca_subspace_drift:
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_PCA_OUTLIER_INFLUENCE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        "A15: influência excessiva de outliers no subespaço PCA "
+                        f"(sin_theta={sin_theta:.4f} > {self.max_pca_subspace_drift:.4f}).",
+                    ),
+                )
+
+        elif alg is AacaAlgorithmId.A16_HMM:
+            if not (
+                _is_finite_number(evidence.hmm_iid_boundary_distance)
+                and _is_finite_number(evidence.hmm_min_emission_separation)
+            ):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_HMM_NON_IDENTIFIABLE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=("A16: métricas de identificabilidade HMM ausentes.",),
+                )
+            iid_dist = float(evidence.hmm_iid_boundary_distance)  # type: ignore[arg-type]
+            em_sep = float(evidence.hmm_min_emission_separation)  # type: ignore[arg-type]
+            metrics.update(
+                {
+                    "hmm_iid_boundary_distance": iid_dist,
+                    "hmm_min_emission_separation": em_sep,
+                }
+            )
+            if iid_dist < self.min_hmm_iid_gap or em_sep < self.min_hmm_emission_separation:
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_HMM_NON_IDENTIFIABLE,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        "A16: HMM próximo da fronteira i.i.d. ou emissões colapsadas "
+                        f"(iid_dist={iid_dist:.4f}, em_sep={em_sep:.4f}).",
+                    ),
+                )
+
+        return _build_verdict(
+            gate_id=AacaGateId.AG7,
+            algorithm_id=alg,
+            approved=True,
+            status=AacaGateStatus.APPROVED,
+            epistemic_state=derived_state,
+            invariants_checked=invariants,
+            metrics=metrics,
+            reasons=(),
+        )
