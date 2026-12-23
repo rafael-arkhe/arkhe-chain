@@ -83,7 +83,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
           <button
             type="button"
             (click)="viewReport.emit()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-medium transition"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-amber-400 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-medium transition"
           >
             <mat-icon class="text-sm" svgIcon="verified"></mat-icon>
             <span>Relatório e Hashes</span>

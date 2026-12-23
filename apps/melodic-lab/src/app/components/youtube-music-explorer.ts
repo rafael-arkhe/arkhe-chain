@@ -86,7 +86,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
               [href]="fallbackUrl"
               target="_blank"
               rel="noopener noreferrer"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-mono text-xs font-bold border border-amber-500/30 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-mono text-xs font-bold border border-amber-400 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
             >
               <span>Abrir busca no YT Music</span>
               <mat-icon class="text-xs" aria-hidden="true" svgIcon="open_in_new"></mat-icon>
