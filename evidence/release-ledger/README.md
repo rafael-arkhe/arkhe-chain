@@ -13,6 +13,7 @@ Este diretório armazena exclusivamente pacotes de evidências criptograficament
 | `podman/` | `arkhe-evidence-podman-containment/v1` | `podman_runtime_containment` — Suíte completa de 22 vetores com `runtime_verified: true` (`Commercial GA`) |
 | `onprem/` | `arkhe-evidence-onprem-rehearsals/v1` | `onprem_production_profile` — 6 aprovações operacionais no host do cliente (`Commercial GA`) |
 | `acal/` | `arkhe-evidence-acal-epistemic-qualification/v1` | `acal_epistemic_qualification` — Qualificação epistêmica ACAL com disciplina `τ` e ablação multi-seed (`Commercial GA`) |
+| `aaca/` | `arkhe-evidence-aaca-algorithmic-competence/v1` | `aaca_algorithmic_competence` — Competência algorítmica AACA (`AlgorithmCard v1`, gates `A-G0..A-G8` e `epistemic_state` derivado; `Commercial GA`) |
 | `onprem-staging/` | `arkhe-evidence-onprem-rehearsals/v1` (`environment_tier: "ephemeral_staging"`) | Ensaios efêmeros de pré-onboarding (não fecham o portão de produção) |
 
 ## Regras de Ingestão (Fail-Closed)
