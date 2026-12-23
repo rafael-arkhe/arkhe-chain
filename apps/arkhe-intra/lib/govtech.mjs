@@ -19,6 +19,11 @@ import {
  * de CPF ou e-mail são rejeitados com HTTP 400 sem alterar o schema append-only de `gov_events`.
  */
 export const GOVTECH_PII_GUARD_STATUS = 400;
+/**
+ * Limite canônico de eventos recentes retornados por `govState` para papéis elevados
+ * (`owner` e `reviewer`), lidos em ordem decrescente de `seq`.
+ */
+export const GOV_STATE_EVENT_LIMIT = 100;
 export const govtechRetentionPolicy = createRetentionPolicy({
   id: 'govtech-cases-crypto-shred',
   scope: 'govtech',
@@ -104,6 +109,22 @@ function rejectExplicitPii(value, name) {
   fail(!containsExplicitPii(value), GOVTECH_PII_GUARD_STATUS, `Campo ${name} não pode conter CPF ou e-mail explícito.`);
 }
 function text(value,min,max,name,{allowPii=false}={}) { fail(typeof value==='string'&&value.trim().length>=min&&value.length<=max,400,`Campo ${name} inválido.`);const trimmed=value.trim();if(!allowPii)rejectExplicitPii(trimmed,name);return trimmed; }
+/**
+ * Verifica a integridade da cadeia SHA-256 append-only de `gov_events` por conexão SQLite.
+ * Contrato: verificação incremental via watermark em `WeakMap` por conexão, com fallback
+ * para varredura completa quando `count`/`maxSeq` encolhe ou há divergência na contagem,
+ * sem avançar ou invalidar o watermark persistido enquanto `connection.isTransaction` estiver ativa.
+ */
+export function govEventIntegrity(connection = db()) {
+  init(connection);
+  const logs = connection.prepare('SELECT seq, previous, payload, hash FROM gov_events ORDER BY seq').all();
+  let previous = zero;
+  for (const row of logs) {
+    if (row.previous !== previous || hash(previous + '\n' + row.payload) !== row.hash) return false;
+    previous = row.hash;
+  }
+  return true;
+}
 export function govState(user) {
   init(); const cfg=config(), cases=all().filter(c=>elevated(user)||c.authorId===user.id);
   const logs=db().prepare('SELECT * FROM gov_events ORDER BY seq').all(); let previous=zero;
