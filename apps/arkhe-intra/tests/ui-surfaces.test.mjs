@@ -2431,3 +2431,374 @@ test('unauthenticated Shell preserves pathname and search in /login?next= redire
     'gate não autenticado em components/shell.tsx deve montar href via buildLoginRedirectHref(pathname, window.location.search)',
   );
 });
+
+function loadCanonicalTokenThemes() {
+  const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
+  const parseBlockVars = (source, selectorPattern) => {
+    const map = {};
+    for (const match of source.matchAll(selectorPattern)) {
+      for (const [, name, value] of match[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+        map[name.trim()] = value.trim();
+      }
+    }
+    return map;
+  };
+  const dark = parseBlockVars(tokensCss, /(?:^|\n):root\s*\{([^}]+)\}/g);
+  const light = {
+    ...dark,
+    ...parseBlockVars(tokensCss, /\[data-theme="light"\]\s*\{([^}]+)\}/g),
+  };
+  return { dark, light };
+}
+
+function stripCssAtMediaBlocks(css) {
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  let out = '';
+  let i = 0;
+  while (i < withoutComments.length) {
+    if (withoutComments.startsWith('@media', i) || withoutComments.startsWith('@page', i)) {
+      const openBrace = withoutComments.indexOf('{', i);
+      if (openBrace === -1) break;
+      let depth = 1;
+      let j = openBrace + 1;
+      while (j < withoutComments.length && depth > 0) {
+        if (withoutComments[j] === '{') depth += 1;
+        else if (withoutComments[j] === '}') depth -= 1;
+        j += 1;
+      }
+      i = j;
+    } else {
+      out += withoutComments[i];
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function parseTopLevelCssRules(css) {
+  const cleaned = stripCssAtMediaBlocks(css);
+  const rules = new Map();
+  for (const match of cleaned.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    const selector = match[1].replace(/\s+/g, ' ').trim();
+    const body = match[2].trim();
+    rules.set(selector, rules.has(selector) ? `${rules.get(selector)};${body}` : body);
+  }
+  return rules;
+}
+
+function parseCssColorToRgb(rawValue, tokens, bgRgb = null, depth = 0) {
+  assert.ok(depth < 12, `referência circular de token CSS ao resolver ${rawValue}`);
+  const value = rawValue.replace(/!important/gi, '').trim();
+  const varMatch = value.match(/^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)$/i);
+  if (varMatch) {
+    const tokenValue = tokens[varMatch[1]] ?? varMatch[2];
+    assert.ok(tokenValue, `token CSS ausente em packages/tokens/dist/tokens.css: ${varMatch[1]}`);
+    return parseCssColorToRgb(tokenValue, tokens, bgRgb, depth + 1);
+  }
+
+  const lower = value.toLowerCase();
+  if (lower === 'white') return [255, 255, 255];
+  if (lower === 'black') return [0, 0, 0];
+
+  const hex3 = lower.match(/^#([0-9a-f]{3})$/);
+  if (hex3) {
+    const [r, g, b] = hex3[1];
+    return [parseInt(r + r, 16), parseInt(g + g, 16), parseInt(b + b, 16)];
+  }
+  const hex6 = lower.match(/^#([0-9a-f]{6})$/);
+  if (hex6) {
+    return [
+      parseInt(hex6[1].slice(0, 2), 16),
+      parseInt(hex6[1].slice(2, 4), 16),
+      parseInt(hex6[1].slice(4, 6), 16),
+    ];
+  }
+
+  const rgbaMatch = lower.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+  if (rgbaMatch) {
+    const r = Number.parseFloat(rgbaMatch[1]);
+    const g = Number.parseFloat(rgbaMatch[2]);
+    const b = Number.parseFloat(rgbaMatch[3]);
+    const a = rgbaMatch[4] === undefined ? 1 : Number.parseFloat(rgbaMatch[4]);
+    if (a >= 1 || !bgRgb) return [r, g, b];
+    return [
+      r * a + bgRgb[0] * (1 - a),
+      g * a + bgRgb[1] * (1 - a),
+      b * a + bgRgb[2] * (1 - a),
+    ];
+  }
+
+  assert.fail(`cor CSS não suportada para validação de contraste: ${rawValue}`);
+}
+
+function rgbContrastRatio(rgbA, rgbB) {
+  const lum = (rgb) => {
+    const channels = rgb.map((channel) => {
+      const s = channel / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const la = lum(rgbA);
+  const lb = lum(rgbB);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+function extractBorderColorExpr(ruleBody) {
+  const declarations = ruleBody
+    .split(';')
+    .map((decl) => decl.trim())
+    .filter(Boolean);
+  let borderExpr = null;
+  for (const decl of declarations) {
+    const colon = decl.indexOf(':');
+    if (colon === -1) continue;
+    const prop = decl.slice(0, colon).trim().toLowerCase();
+    const val = decl.slice(colon + 1).replace(/!important/gi, '').trim();
+    if (prop === 'border-color' || prop === 'border-bottom-color') {
+      borderExpr = val;
+    } else if (prop === 'border' || prop === 'border-bottom') {
+      const colorToken = val.match(/(var\(--[a-z0-9-]+(?:\s*,\s*[^)]+)?\)|#[0-9a-f]{3,6}|rgba?\([^)]+\)|white|black)\s*$/i);
+      if (colorToken) borderExpr = colorToken[1];
+    }
+  }
+  return borderExpr;
+}
+
+function assertControlBorderContrast(cssPath, selectors) {
+  const themes = loadCanonicalTokenThemes();
+  const css = readFileSync(cssPath, 'utf8');
+  const rules = parseTopLevelCssRules(css);
+
+  for (const spec of selectors) {
+    const normalizedSelector = spec.selector.replace(/\s+/g, ' ').trim();
+    const body = rules.get(normalizedSelector);
+    assert.ok(body, `seletor de controle ausente em ${cssPath}: ${normalizedSelector}`);
+
+    const borderExpr = extractBorderColorExpr(body);
+    assert.ok(borderExpr, `declaração de cor de borda ausente em ${cssPath} para ${normalizedSelector}`);
+
+    const targetThemes = spec.themes ?? ['light'];
+    for (const themeName of targetThemes) {
+      const tokens = themes[themeName];
+      assert.ok(tokens, `tema desconhecido: ${themeName}`);
+      for (const bgExpr of spec.backgrounds) {
+        const bgRgb = parseCssColorToRgb(bgExpr, tokens);
+        const borderRgb = parseCssColorToRgb(borderExpr, tokens, bgRgb);
+        const ratio = rgbContrastRatio(borderRgb, bgRgb);
+        assert.ok(
+          ratio >= 3.0,
+          `WCAG 2.2 SC 1.4.11 violado em ${cssPath} (${themeName}): ${normalizedSelector} usa borda ${borderExpr} sobre ${bgExpr} com contraste ${ratio.toFixed(2)}:1 (< 3.00:1)`,
+        );
+      }
+    }
+  }
+}
+
+function extractJsxButtonOpeningTags(source) {
+  const tags = [];
+  let idx = 0;
+  while (idx < source.length) {
+    const start = source.indexOf('<button', idx);
+    if (start === -1) break;
+    const nextChar = source[start + 7];
+    if (nextChar && !/[\s/>]/.test(nextChar)) {
+      idx = start + 7;
+      continue;
+    }
+    let i = start + 7;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        tags.push({
+          tag: source.slice(start, i + 1),
+          line: source.slice(0, start).split('\n').length,
+        });
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    idx = i;
+  }
+  return tags;
+}
+
+test('WCAG 2.2 SC 1.4.11: bordas de controles interativos atingem contraste >= 3.0:1 em credentials.css, equipe.css e public/offline/style.css', () => {
+  assertControlBorderContrast(join(root, 'app/credentials.css'), [
+    {
+      selector: '.registration-form input,.registration-form select,.registration-form textarea',
+      backgrounds: ['var(--arkhe-surface-lowest)', 'var(--arkhe-bg)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.key-choice button',
+      backgrounds: ['var(--arkhe-surface-lowest)', 'var(--arkhe-bg)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.key-choice button[aria-pressed=true]',
+      backgrounds: ['var(--arkhe-primary-fixed)', 'var(--arkhe-bg)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.credential-request-item',
+      backgrounds: ['var(--arkhe-surface-lowest)', 'var(--arkhe-bg)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.credential-request-item.selected',
+      backgrounds: ['var(--arkhe-bg)', 'var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.api-key-secret-box input',
+      backgrounds: ['var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.api-keys-filter-field select',
+      backgrounds: ['var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.directory-action-btn.danger-soft',
+      backgrounds: ['#fff0ee', '#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: '.directory-action-btn.secondary',
+      backgrounds: ['#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: '.directory-action-btn.primary',
+      backgrounds: ['#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: '.directory-close-btn',
+      backgrounds: ['#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: '.onboarding-checklist li a',
+      backgrounds: ['#ffffff', 'var(--arkhe-surface-lowest)'],
+      themes: ['light'],
+    },
+    {
+      selector: '.onboarding-checklist li a:hover',
+      backgrounds: ['#f8fbff', '#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: '.onboarding-checklist li.is-done a',
+      backgrounds: ['#f5fcf8', '#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: '.api-tokens-scope-option',
+      backgrounds: ['var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.ttl-option',
+      backgrounds: ['var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.ttl-option[aria-pressed="true"],.ttl-option.active',
+      backgrounds: ['var(--arkhe-primary-fixed)', 'var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.token-input-wrap input',
+      backgrounds: ['var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+    {
+      selector: '.revoke-action',
+      backgrounds: ['var(--arkhe-surface-lowest)'],
+      themes: ['light', 'dark'],
+    },
+  ]);
+
+  const equipeCssPath = join(root, 'app/equipe.css');
+  const equipeCss = readFileSync(equipeCssPath, 'utf8');
+  assert.equal(
+    /\.owner-onboarding-step\b/.test(equipeCss),
+    false,
+    'regra morta .owner-onboarding-step deve ser removida de apps/arkhe-intra/app/equipe.css',
+  );
+  assertControlBorderContrast(equipeCssPath, [
+    {
+      selector: '.equipe-tab.active',
+      backgrounds: ['#ffffff', 'var(--arkhe-bg)'],
+      themes: ['light'],
+    },
+  ]);
+
+  assertControlBorderContrast(join(root, 'public/offline/style.css'), [
+    {
+      selector: 'input',
+      backgrounds: ['#fbfcff', '#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: 'input::file-selector-button',
+      backgrounds: ['#edf2fc', '#fbfcff'],
+      themes: ['light'],
+    },
+    {
+      selector: 'button.secondary',
+      backgrounds: ['#ffffff'],
+      themes: ['light'],
+    },
+    {
+      selector: 'details',
+      backgrounds: ['#f9fbfe', '#ffffff'],
+      themes: ['light'],
+    },
+  ]);
+});
+
+test('WCAG 2.2 SC 4.1.2: botões selecionáveis em apps/arkhe-intra declaram aria-pressed', () => {
+  const pageFiles = collectTsx(join(root, 'app')).filter((file) => file.endsWith('/page.tsx'));
+  let verifiedSelectableButtons = 0;
+
+  for (const file of pageFiles) {
+    const src = readFileSync(file, 'utf8');
+    for (const { tag, line } of extractJsxButtonOpeningTags(src)) {
+      const classNameAttr = tag.match(/\bclassName\s*=\s*(?:"([^"]*)"|'([^']*)'|\{([\s\S]*?)\})/);
+      if (!classNameAttr) continue;
+      const classExpr = classNameAttr[1] ?? classNameAttr[2] ?? classNameAttr[3] ?? '';
+      if (!/(?:^|['"`\s])selected(?:['"`\s]|$)/.test(classExpr)) continue;
+
+      verifiedSelectableButtons += 1;
+      assert.ok(
+        /\baria-pressed\s*=|\baria-selected\s*=/.test(tag),
+        `WCAG 2.2 SC 4.1.2 violado em ${file}:${line}: <button> com classe 'selected' deve declarar aria-pressed ou aria-selected`,
+      );
+    }
+  }
+
+  assert.ok(
+    verifiedSelectableButtons >= 2,
+    `esperava validar ao menos 2 botões selecionáveis em apps/arkhe-intra/app/**/page.tsx (/credenciais e /equipe), encontrou ${verifiedSelectableButtons}`,
+  );
+});
+
