@@ -1570,7 +1570,24 @@ class AgenticCognitiveCycle:
         # Softspace² M1/M1b/M2: zeragem KV na troca de tenant e filtragem row-level da recuperação.
         tenant_switch_receipt: TenantSwitchReceipt | None = None
         kv_retrieval_report: RetrievalAuthorizationReport | None = None
-        if self.kv_controller is not None:
+        if self.kv_controller is None and (
+            security_context is not None or retrieval_candidates is not None
+        ):
+            if security_context is not None and retrieval_candidates is not None:
+                invariant = "SS-I5/SS-I6/SS-I7"
+                mitigation = "TM-02/TM-06"
+            elif security_context is not None:
+                invariant = "SS-I5/SS-I6"
+                mitigation = "TM-02"
+            else:
+                invariant = "SS-I7"
+                mitigation = "TM-06"
+            raise KvLifecycleError(
+                "kv_controller não configurado para entradas KV Softspace² em decide().",
+                invariant=invariant,
+                mitigation=mitigation,
+            )
+        elif self.kv_controller is not None:
             active_ctx = self.kv_controller.state().active_epoch.security_context
             effective_ctx = active_ctx
             if security_context is not None:
