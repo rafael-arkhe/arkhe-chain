@@ -548,8 +548,48 @@ class InfraManifestTests(unittest.TestCase):
         pgb = services["pgbouncer"]
         image = str(pgb.get("image", ""))
         self.assertIn("edoburu/pgbouncer", image)
+        digest_match = re.search(r"@sha256:([a-f0-9]{64})$", image)
+        self.assertIsNotNone(
+            digest_match,
+            f"Imagem edoburu/pgbouncer deve ser pinada por digest @sha256:<64-hex> válido (obtido: {image!r})",
+        )
+        assert digest_match is not None
+        digest_hex = digest_match.group(1)
+        synthetic_markers = (
+            "a0b1c2d3",
+            "12345678",
+            "01234567",
+            "deadbeef",
+            "cafebabe",
+            "feedface",
+            "baadf00d",
+            "abcdef01",
+            "f2a1c3d5",
+            "00000000",
+            "ffffffff",
+            "aaaaaaaa",
+        )
+        for marker in synthetic_markers:
+            self.assertNotIn(
+                marker,
+                digest_hex,
+                f"Digest SHA-256 de edoburu/pgbouncer não pode conter sequência sintética/placeholder ({marker!r}): {image!r}",
+            )
+        self.assertGreaterEqual(
+            len(set(digest_hex)),
+            8,
+            f"Digest SHA-256 de edoburu/pgbouncer possui diversidade hexadecimal insuficiente: {image!r}",
+        )
+        security_opt = pgb.get("security_opt")
+        self.assertIsInstance(
+            security_opt,
+            list,
+            'Serviço pgbouncer deve declarar `security_opt: ["no-new-privileges:true"]`.',
+        )
         self.assertIn(
-            "@sha256:", image, "Imagem edoburu/pgbouncer deve ser pinada por digest sha256"
+            "no-new-privileges:true",
+            security_opt,
+            'Serviço pgbouncer deve declarar `security_opt: ["no-new-privileges:true"]`.',
         )
         pgb_env = pgb.get("environment", {})
         self.assertEqual(pgb_env.get("POOL_MODE"), "transaction")
