@@ -859,7 +859,7 @@
         },
         "imageName": {
           "type": "string",
-          "pattern": "^(?:.+pgvector.*:16(?:\\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
+          "pattern": "^(?:.+pgvector.*:16(?:\\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?|ghcr\\.io/cloudnative-pg/postgresql:16\\.[0-9]+)@sha256:[a-f0-9]{64}$"
         },
         "postgresql": {
           "type": "object",
@@ -994,7 +994,7 @@
               "imageName": {
                 "type": "string",
                 "minLength": 1,
-                "pattern": "^(?:.+pgvector.*:16(?:\\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
+                "pattern": "^(?:.+pgvector.*:16(?:\\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?|ghcr\\.io/cloudnative-pg/postgresql:16\\.[0-9]+)@sha256:[a-f0-9]{64}$"
               },
               "postgresql": {
                 "type": "object",
