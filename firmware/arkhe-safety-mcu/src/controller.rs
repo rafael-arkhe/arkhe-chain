@@ -31,6 +31,43 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Versão do protocolo de autenticação de sessão rápida da MCU (`CG-1`, `AAE-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum McuSessionProtocolVersion {
+    /// Protocolo legado v2 (HMAC-SHA256 direcional).
+    V2HmacSha256 = 2,
+    /// Protocolo canônico v3 (`BLAKE3` keyed MAC de passagem única + XOF 64B para recibos).
+    V3Blake3KeyedMac = 3,
+}
+
+impl McuSessionProtocolVersion {
+    /// Versão canônica adotada pela MCU e pelo `arkhe-kernel`.
+    pub const CANONICAL: Self = Self::V3Blake3KeyedMac;
+
+    /// Representação numérica estável da versão do protocolo de sessão.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Versão canônica do protocolo de sessão rápida da MCU (`v3` = `BLAKE3` keyed MAC).
+pub const MCU_SESSION_PROTOCOL_VERSION: McuSessionProtocolVersion =
+    McuSessionProtocolVersion::CANONICAL;
+
+/// Domínio criptográfico de derivação da chave direcional de requisições da sessão MCU v3 (`CG-1`, `AAE-6`).
+pub const MCU_SESSION_REQ_KEY_DOMAIN_V3: &[u8] = b"AKG:MCU:SESSION:REQ:v3\0";
+
+/// Domínio criptográfico de derivação da chave direcional de recibos da sessão MCU v3 (`CG-1`, `AAE-6`).
+pub const MCU_SESSION_RCPT_KEY_DOMAIN_V3: &[u8] = b"AKG:MCU:SESSION:RCPT:v3\0";
+
+/// Domínio criptográfico de vinculação da chave efêmera do cliente no `ProceedToken` Ed25519 (v3).
+pub const MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN_V3: &[u8] = b"AKG:MCU:SESSION:CLIENT:v3\0";
+
+/// Domínio criptográfico de vinculação do recibo Ed25519 da MCU no handshake X25519 (v3).
+pub const MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN_V3: &[u8] = b"AKG:MCU:SESSION:ESTABLISH:v3\0";
+
 /// Domínio criptográfico de derivação da chave direcional de requisições da sessão MCU v2 (`CG-1`, `AAE-6`).
 pub const MCU_SESSION_REQ_KEY_DOMAIN: &[u8] = b"AKG:MCU:SESSION:REQ:v2\0";
 

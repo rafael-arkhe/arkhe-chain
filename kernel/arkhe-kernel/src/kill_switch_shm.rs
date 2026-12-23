@@ -44,11 +44,48 @@ const KS_SHM_MAGIC: &[u8; 8] = b"ARKHKS01";
 const KS_SHM_VERSION: u32 = 1;
 /// Tamanho fixo da página compartilhada (1 cache line = 64 bytes).
 pub const KS_SHM_PAGE_BYTES: usize = 64;
+/// Número de palavras atômicas de 64 bits que compõem a página de 64 bytes.
+pub const KS_SHM_PAGE_WORDS: usize = KS_SHM_PAGE_BYTES / 8;
+/// Deslocamento (em bytes) da palavra atômica de 64 bits `epoch || state` na página SHM.
+pub const KS_SHM_PACKED_OFFSET: usize = 32;
+/// Valor máximo de `epoch` representável na palavra atômica empacotada de 64 bits (62 bits).
+pub const KS_SHM_MAX_EPOCH: u64 = (1u64 << 62) - 1;
 
 /// Códigos normativos de estado na página compartilhada.
 pub const KS_SHM_DISENGAGED: u8 = 0;
 pub const KS_SHM_ENGAGED: u8 = 1;
 pub const KS_SHM_UNAVAILABLE: u8 = 2;
+
+/// Empacota `(state, epoch)` em uma palavra atômica de 64 bits (`(epoch << 2) | state`).
+#[inline]
+pub const fn pack_epoch_state(state: u8, epoch: u64) -> Option<u64> {
+    if state > KS_SHM_UNAVAILABLE || epoch > KS_SHM_MAX_EPOCH {
+        return None;
+    }
+    Some((epoch << 2) | (state as u64))
+}
+
+/// Desempacota `(state, epoch)` a partir de uma palavra atômica de 64 bits (`(epoch << 2) | state`).
+#[inline]
+pub const fn unpack_epoch_state(packed: u64) -> Option<(u8, u64)> {
+    let state = (packed & 0b11) as u8;
+    if state > KS_SHM_UNAVAILABLE {
+        return None;
+    }
+    Some((state, packed >> 2))
+}
+
+/// Contrato de leitura zero-syscall sobre a página compartilhada de 64 bytes do kill switch.
+///
+/// Implementações devem garantir leituras atômicas com ordenação `Acquire`, sem invocar
+/// syscalls (`pread`/`read`) no caminho quente do `Gate0`.
+pub trait KillSwitchPageReader: Send + Sync {
+    /// Lê atomicamente a palavra de 64 bits `epoch || state` (offset 32) com `Acquire`.
+    fn read_packed_epoch_state(&self) -> u64;
+
+    /// Lê atomicamente as 8 palavras de 64 bits da cache line mapeada (64 bytes) com `Acquire`.
+    fn read_page_words(&self) -> [u64; KS_SHM_PAGE_WORDS];
+}
 
 /// Deriva o caminho canônico da página compartilhada de 64 bytes a partir de `nonce_db_path`.
 pub fn kill_switch_shm_path_for_db(db_path: &Path) -> PathBuf {
