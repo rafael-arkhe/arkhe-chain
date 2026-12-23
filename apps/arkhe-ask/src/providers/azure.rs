@@ -165,14 +165,19 @@ impl AzureOpenAiProvider {
         url: &str,
         body: &impl Serialize,
     ) -> Result<T, String> {
-        let resp = self
+        let req = self
             .client
             .post(url)
             .header("api-key", &self.api_key)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| format!("transport: {e}"))?;
+            .json(body);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("transport: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(format!("upstream status {status}"));

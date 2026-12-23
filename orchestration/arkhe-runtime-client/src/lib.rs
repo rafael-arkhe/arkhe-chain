@@ -379,14 +379,13 @@ impl RuntimeCredentialProvider {
                         "ator/tenant vazio para troca de token".into(),
                     ));
                 }
-                let resp = http
-                    .post(exchange_url)
-                    .json(&serde_json::json!({
-                        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
-                        "tenant_id": tenant_id,
-                        "audience": RUNTIME_TOKEN_AUDIENCE,
-                        "scope": scope,
-                    }))
+                let req = http.post(exchange_url).json(&serde_json::json!({
+                    "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                    "tenant_id": tenant_id,
+                    "audience": RUNTIME_TOKEN_AUDIENCE,
+                    "scope": scope,
+                }));
+                let resp = apply_w3c_trace_headers(req)
                     .send()
                     .await
                     .map_err(|source| RuntimeClientError::Transport {
@@ -1237,14 +1236,15 @@ impl ArkheRuntimeClient {
         } else {
             actor
         };
-        match self
+        let req = match self
             .credentials
             .credential_for_actor(effective_actor)
             .await?
         {
-            Some(token) => Ok(req.bearer_auth(token)),
-            None => Ok(req),
-        }
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        };
+        Ok(apply_w3c_trace_headers(req))
     }
 
     /// Submete um `ProposedWork` ao endpoint canônico `POST /v1/work`.
@@ -1474,15 +1474,13 @@ impl ArkheRuntimeClient {
     /// Verifica a sonda de liveness `GET /healthz` do `arkhe-runtime`.
     pub async fn healthz(&self) -> Result<Value, RuntimeClientError> {
         let url = format!("{}/healthz", self.base_url);
-        let resp =
-            self.http
-                .get(&url)
-                .send()
-                .await
-                .map_err(|source| RuntimeClientError::Transport {
-                    url: url.clone(),
-                    source,
-                })?;
+        let resp = apply_w3c_trace_headers(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
         parse_json_response(resp).await
     }
 

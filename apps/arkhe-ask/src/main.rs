@@ -41,15 +41,20 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         let client =
             arkhe_ask::build_blocking_egress_client(Duration::from_secs(10), allow_loopback, None)
                 .map_err(|_| ChainError::RpcUnavailable)?;
-        let resp = client
+        let req = client
             .post(&self.endpoint)
             .bearer_auth(&self.bearer_token)
             .json(&serde_json::json!({
                 "key_id": self.key_id,
                 "digest_b64": STANDARD.encode(artifact_sha256),
-            }))
-            .send()
-            .map_err(|_| ChainError::RpcUnavailable)?;
+            }));
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .map_err(|_| ChainError::RpcUnavailable)?;
         if !resp.status().is_success() {
             return Err(ChainError::RpcAuth);
         }
@@ -79,7 +84,9 @@ impl RekorSubmitter for KmsRekorSubmitter {
         let store = self.store.clone();
         let digest = *digest;
         Box::pin(async move {
+            let span = tracing::Span::current();
             tokio::task::spawn_blocking(move || {
+                let _entered = span.enter();
                 let witness = submitter.submit_hashedrekord(&digest, signer.as_ref())?;
                 if let Some(store) = store {
                     store.persist(&digest, &witness)?;

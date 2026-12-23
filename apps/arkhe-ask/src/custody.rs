@@ -248,7 +248,7 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
         let mut last_err = String::from("no OpenTimestamps calendars configured");
         for calendar in &self.calendars {
             let url = format!("{calendar}/digest");
-            let resp = match self
+            let req = self
                 .client
                 .post(&url)
                 .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
@@ -257,9 +257,14 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
                     "application/x-www-form-urlencoded",
                 )
                 .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
-                .body(digest.to_vec())
-                .send()
-                .await
+                .body(digest.to_vec());
+            let resp = match arkhe_telemetry::apply_w3c_trace_headers(
+                req,
+                |_, _| false,
+                |req, name, value| req.header(name, value),
+            )
+            .send()
+            .await
             {
                 Ok(r) => r,
                 Err(err) => {
@@ -314,14 +319,19 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
         crate::validate_outbound_url(base, self.allow_loopback)
             .map_err(|e| format!("URL de calendário OpenTimestamps rejeitada ({base}): {e}"))?;
         let url = format!("{base}/timestamp/{}", hex::encode(commitment));
-        let resp = self
+        let req = self
             .client
             .get(&url)
             .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
-            .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
-            .send()
-            .await
-            .map_err(|e| format!("OTS upgrade request to {base} failed: {e}"))?;
+            .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1");
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("OTS upgrade request to {base} failed: {e}"))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
