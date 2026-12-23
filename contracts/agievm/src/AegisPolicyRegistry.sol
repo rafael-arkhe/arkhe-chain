@@ -238,11 +238,6 @@ contract AegisPolicyRegistry is IFleetOodDemotionHook {
         emit MinReplicatorQuorumUpdated(0, MIN_REPLICATOR_QUORUM_FLOOR);
     }
 
-    modifier onlyAdmin() {
-        if (msg.sender != admin) revert Unauthorized();
-        _;
-    }
-
     modifier onlyAuthorizedIssuer() {
         if (!authorizedIssuers[msg.sender]) revert Unauthorized();
         _;
@@ -272,7 +267,7 @@ contract AegisPolicyRegistry is IFleetOodDemotionHook {
     /// @notice Autoriza ou revoga um emissor de políticas, afirmações e arestas AEGIS.
     /// @dev Quando `governance` está definida, somente `governance` pode alterar emissores autorizados;
     ///      antes da inicialização de `governance`, `admin` pode configurá-los no bootstrap.
-    function setAuthorizedIssuer(address issuer, bool authorized) external onlyAdmin {
+    function setAuthorizedIssuer(address issuer, bool authorized) external onlyGovernanceOrBootstrapAdmin {
         if (issuer == address(0)) revert ZeroAddress();
         if (authorized && (issuer == governance || issuer == relayer)) {
             revert RoleConflict();
@@ -284,7 +279,7 @@ contract AegisPolicyRegistry is IFleetOodDemotionHook {
     /// @notice Define o quórum mínimo de replicadores distintos para ativação de vereditos de consenso (>= 2).
     /// @dev Quando `governance` está definida, somente `governance` pode ajustar o quórum;
     ///      antes da inicialização de `governance`, `admin` pode configurá-lo no bootstrap.
-    function setMinReplicatorQuorum(uint256 newQuorum) external onlyAdmin {
+    function setMinReplicatorQuorum(uint256 newQuorum) external onlyGovernanceOrBootstrapAdmin {
         if (newQuorum < MIN_REPLICATOR_QUORUM_FLOOR) {
             revert InsufficientReplicatorQuorum();
         }
@@ -631,12 +626,7 @@ contract AegisPolicyRegistry is IFleetOodDemotionHook {
     /// @notice Atualiza o quórum mínimo de instâncias distintas da frota L10 para rebaixamento OOD.
     /// @dev Quando `governance` está definida, somente `governance` pode ajustar o quórum;
     ///      antes da inicialização de `governance`, `admin` pode configurá-lo.
-    function setOodDemotionQuorum(uint256 newQuorum) external {
-        if (governance != address(0)) {
-            if (msg.sender != governance) revert Unauthorized();
-        } else {
-            if (msg.sender != admin) revert Unauthorized();
-        }
+    function setOodDemotionQuorum(uint256 newQuorum) external onlyGovernanceOrBootstrapAdmin {
         if (newQuorum < MIN_OOD_DEMOTION_QUORUM) {
             revert InvalidOodQuorum();
         }
@@ -684,12 +674,7 @@ contract AegisPolicyRegistry is IFleetOodDemotionHook {
 
     /// @notice Promove (recupera) o estágio gradual de uma política em exatamente 1 nível (sem pular estágios).
     /// @dev Restrito a `governance` (ou `admin` antes da inicialização de `governance`).
-    function promotePolicyStage(bytes32 policyId, uint8 targetStage) external {
-        if (governance != address(0)) {
-            if (msg.sender != governance) revert Unauthorized();
-        } else {
-            if (msg.sender != admin) revert Unauthorized();
-        }
+    function promotePolicyStage(bytes32 policyId, uint8 targetStage) external onlyGovernanceOrBootstrapAdmin {
         if (policyId == bytes32(0) || latestVersion[policyId] == 0) {
             revert PolicyVersionNotFound();
         }
