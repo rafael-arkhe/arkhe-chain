@@ -169,16 +169,33 @@ export class ReportExportStore implements ReportExportStoreContract {
   }
 
   async downloadSaved(id: string): Promise<void> {
+    if (this.downloadingId() === id) return;
+    this.downloadingId.set(id);
+    this.statusState.set({
+      tone: 'loading',
+      message: 'Baixando análise salva…',
+    });
     try {
       const response = await fetch('/api/reports/' + encodeURIComponent(id));
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      this.historyError.set(false);
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.toLowerCase().includes('application/json')) {
+        throw new Error(`Unexpected content-type: ${contentType || 'missing'}`);
+      }
       this.triggerDownload(await response.json());
+      this.historyError.set(false);
+      const message = 'Análise salva baixada.';
+      this.status.set(message);
+      this.statusState.set({ tone: 'success', message });
     } catch {
       this.historyError.set(true);
       const message = 'Não foi possível recuperar a análise salva.';
       this.status.set(message);
       this.statusState.set({ tone: 'error', message });
+    } finally {
+      if (this.downloadingId() === id) {
+        this.downloadingId.set(null);
+      }
     }
   }
 }

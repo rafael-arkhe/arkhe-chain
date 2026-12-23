@@ -228,4 +228,64 @@ describe('ReportExportStore', () => {
     expect(store.status()).toBe('Não foi possível recuperar a análise salva.');
     expect(store.statusState()?.tone).toBe('error');
   });
+
+  it('prevents concurrent downloads and validates JSON Content-Type in downloadSaved', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:saved-report');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    let resolveFetch!: (value: Response) => void;
+    const pendingResponse = new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockReturnValueOnce(pendingResponse)
+      .mockResolvedValueOnce(
+        new Response('<html>not json</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        }),
+      );
+
+    const first = store.downloadSaved('rep-1');
+    const second = store.downloadSaved('rep-1');
+
+    expect(store.downloadingId()).toBe('rep-1');
+    expect(store.statusState()).toEqual({
+      tone: 'loading',
+      message: 'Baixando análise salva…',
+    });
+
+    await second;
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    resolveFetch(
+      new Response(JSON.stringify({ id: 'rep-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      }),
+    );
+    await first;
+
+    expect(store.downloadingId()).toBeNull();
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(store.historyError()).toBe(false);
+    expect(store.status()).toBe('Análise salva baixada.');
+    expect(store.statusState()).toEqual({
+      tone: 'success',
+      message: 'Análise salva baixada.',
+    });
+
+    await store.downloadSaved('rep-html');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(store.downloadingId()).toBeNull();
+    expect(store.historyError()).toBe(true);
+    expect(store.status()).toBe('Não foi possível recuperar a análise salva.');
+    expect(store.statusState()).toEqual({
+      tone: 'error',
+      message: 'Não foi possível recuperar a análise salva.',
+    });
+  });
 });
