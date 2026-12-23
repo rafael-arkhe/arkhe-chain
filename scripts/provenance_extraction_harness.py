@@ -22,6 +22,15 @@ from provenance_broker_host import FrozenHost, HostVerificationError
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / "tests/provenance-broker/v3.1"
 EXPERIMENT = ROOT / "tests/provenance-broker/extraction-harness"
+MODEL_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def validate_model_revision(rev: str) -> str:
+    if not isinstance(rev, str) or not MODEL_REVISION_RE.fullmatch(rev):
+        raise ValueError(
+            f"FAIL_CLOSED: model_revision deve ser um SHA hex de 40 caracteres; recebido: {rev!r}"
+        )
+    return rev
 
 
 def read(path):
@@ -315,6 +324,7 @@ def main():
     )
     args = parser.parse_args()
     config = read(EXPERIMENT / "config.json")
+    model_revision = validate_model_revision(config["model_revision"])
     for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"):
         os.environ[name] = "1"
     model_paths = [p for p in args.model_dir.rglob("*") if p.is_file() and ".cache" not in p.parts]
@@ -326,7 +336,7 @@ def main():
         )
         if (
             not metadata_file.is_file()
-            or metadata_file.read_text().splitlines()[0] != config["model_revision"]
+            or metadata_file.read_text().splitlines()[0] != model_revision
         ):
             raise ValueError("local model revision provenance missing or mismatched: " + str(path))
     if not model_paths:
@@ -337,7 +347,9 @@ def main():
     torch.manual_seed(config["seed"])
     torch.set_num_threads(config["threads"])
     print("Loading pinned local checkpoint...", flush=True)
-    model = AutoExtractor.from_pretrained(str(args.model_dir), map_location=config["device"])
+    model = AutoExtractor.from_pretrained(
+        str(args.model_dir), revision=model_revision, map_location=config["device"]
+    )
     model.eval()
     schema = (
         model.create_schema()
@@ -352,7 +364,7 @@ def main():
     }
     metadata = {
         "id": config["model_id"],
-        "revision": config["model_revision"],
+        "revision": model_revision,
         "library_version": version("gliner2"),
         "torch": version("torch"),
         "transformers": version("transformers"),

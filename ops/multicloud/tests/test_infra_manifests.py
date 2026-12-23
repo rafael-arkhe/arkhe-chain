@@ -899,6 +899,10 @@ class InfraManifestTests(unittest.TestCase):
             "DoNotSchedule",
             "Pooler CNPG em cluster-and-pooler.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
         )
+        self.assertEqual(
+            pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
+            {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
+        )
 
         # 12. Chart arkhe-service: DoNotSchedule em AWS/Azure e ScheduleAnyway no default/dev
         self.assertIn(
@@ -932,6 +936,18 @@ class InfraManifestTests(unittest.TestCase):
             workload_tpl,
             "workload.yaml deve parametrizar topologySpreadConstraints via .Values.topologySpread",
         )
+        self.assertLess(
+            workload_tpl.index("topology.kubernetes.io/zone"),
+            workload_tpl.index("kubernetes.io/hostname"),
+            "Spread por topology.kubernetes.io/zone deve preceder kubernetes.io/hostname em workload.yaml",
+        )
+
+        # Validação negativa fail-closed para política inválida em topologySpread.zone.whenUnsatisfiable
+        zone_when_schema = schema["properties"]["topologySpread"]["properties"]["zone"][
+            "properties"
+        ]["whenUnsatisfiable"]
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(instance="InvalidPolicy", schema=zone_when_schema)
 
         def _deep_merge(base: dict, override: dict) -> dict:
             merged = dict(base)
