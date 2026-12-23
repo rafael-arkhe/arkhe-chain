@@ -39,7 +39,7 @@ impl DatabaseDestination {
             succeeded: true,
         };
         let signed = Envelope::sign(&evidence, EVIDENCE, &self.key)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = crate::store::begin_worker_tx(&self.pool).await?;
         sqlx::query("INSERT INTO ritual_destination_receipts(destination,effect,payload_digest,evidence,executions,deliveries) VALUES($1,$2,$3,$4,1,0) ON CONFLICT(destination,effect) DO NOTHING")
             .bind(&self.name).bind(effect.as_slice()).bind(request.payload_digest.as_slice()).bind(serde_json::to_value(&signed)?).execute(&mut *tx).await?;
         let row=sqlx::query("SELECT payload_digest,evidence FROM ritual_destination_receipts WHERE destination=$1 AND effect=$2 FOR UPDATE")
@@ -55,13 +55,15 @@ impl DatabaseDestination {
         Ok(stored)
     }
     pub async fn lookup(&self, effect: Hash) -> Result<Option<Envelope>> {
+        let mut tx = crate::store::begin_worker_tx(&self.pool).await?;
         let row: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT evidence FROM ritual_destination_receipts WHERE destination=$1 AND effect=$2",
         )
         .bind(&self.name)
         .bind(effect.as_slice())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         row.map(serde_json::from_value)
             .transpose()
             .map_err(Into::into)

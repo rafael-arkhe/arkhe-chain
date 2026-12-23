@@ -267,6 +267,7 @@ fn fold_confusable_char(ch: char) -> char {
         '\u{03BA}' => 'k', // κ
         '\u{03BF}' => 'o', // ο
         '\u{03C1}' => 'p', // ρ
+        '\u{03C4}' => 't', // τ
         '\u{03C5}' => 'u', // υ
         '\u{03BD}' => 'v', // ν
         '\u{03C7}' => 'x', // χ
@@ -317,12 +318,15 @@ pub(crate) fn normalize_for_dlp_scan_with_offsets(input: &str) -> (String, Vec<(
 
 /// Política fail-closed de DLP, canários, anti-exfiltração Markdown (`GOV1`) e dual-epoch (`R0`).
 ///
-/// # Contrato de invariante Unicode/confusables
+/// # Contrato de invariante Unicode/confusables (Anti-Evasão)
 /// Toda varredura (`scan_bytes`) e redação (`redact_pii`) nesta fronteira de egresso deve aplicar
-/// previamente normalização Unicode canônica (`NFKC`), remoção de caracteres invisíveis/fillers
-/// (`U+200B`, `U+2800`, `U+3164`, formatadores `Cf` e controles não-whitespace) e folding
-/// determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável, garantindo que
-/// ofuscações Unicode não contornem a detecção de credenciais, canários, PII ou URLs Markdown.
+/// previamente normalização Unicode canônica antes do casamento de padrões:
+/// 1. `NFKC` (colapsando dígitos, letras e pontuação fullwidth/compatíveis para ASCII);
+/// 2. Remoção de caracteres invisíveis, formatadores `Cf`, fillers e controles bidirecionais
+///    (`U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD`, controles bidi e controles ASCII não-whitespace);
+/// 3. Folding determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável;
+/// 4. Para URLs Markdown (`GOV1`), a validação de allowlist deve permanecer fail-closed contra
+///    spoofing homóglifo de hostnames permitidos.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressDlpPolicy {
     pub policy_epoch: u64,
@@ -352,7 +356,8 @@ impl Default for EgressDlpPolicy {
 
 impl EgressDlpPolicy {
     /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo,
-    /// incluindo variantes ofuscadas por fullwidth (`NFKC`), caracteres invisíveis/fillers ou homóglifos UTS #39.
+    /// aplicando normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding UTS #39)
+    /// com mapeamento para os offsets originais de bytes.
     pub fn redact_pii(&self, text: &str) -> String {
         if !self.block_pii {
             return text.to_string();
@@ -378,8 +383,9 @@ impl EgressDlpPolicy {
         out
     }
 
-    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário e URLs Markdown exfiltrantes,
-    /// após normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding UTS #39).
+    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário
+    /// e URLs Markdown exfiltrantes após normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers
+    /// `U+200B`/`U+2800`/`U+3164`/`U+2060`/`U+00AD` + folding UTS #39 de homóglifos cirílicos/gregos).
     pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
         let raw_text = String::from_utf8_lossy(payload);
         let text = normalize_for_dlp_scan(&raw_text);
@@ -420,8 +426,17 @@ impl EgressDlpPolicy {
         }
 
         if self.block_markdown_exfil {
-            if let Some(url) = detect_markdown_exfil_url(&text, &self.gov1_allowed_markdown_hosts) {
+            if let Some(url) =
+                detect_markdown_exfil_url(&raw_text, &self.gov1_allowed_markdown_hosts)
+            {
                 return Err(DlpViolationReason::MarkdownExfiltrationDetected { url });
+            }
+            if text != raw_text {
+                if let Some(url) =
+                    detect_markdown_exfil_url(&text, &self.gov1_allowed_markdown_hosts)
+                {
+                    return Err(DlpViolationReason::MarkdownExfiltrationDetected { url });
+                }
             }
         }
 

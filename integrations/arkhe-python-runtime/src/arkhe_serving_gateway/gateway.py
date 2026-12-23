@@ -388,6 +388,7 @@ _UTS39_CONFUSABLE_MAP: dict[int, str] = str.maketrans(
         "\u03ba": "k",
         "\u03bf": "o",
         "\u03c1": "p",
+        "\u03c4": "t",
         "\u03c5": "u",
         "\u03bd": "v",
         "\u03c7": "x",
@@ -445,12 +446,13 @@ def _extract_markdown_host(url: str) -> str | None:
 class EgressDlpScanner:
     """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`.
 
-    Contrato de invariante Unicode/confusables:
+    Contrato de invariante Unicode/confusables (anti-evasão):
         Antes de qualquer varredura de canários, credenciais ou URLs Markdown em `scan_egress`,
         o texto de entrada deve passar por normalização Unicode canônica (`NFKC`), remoção de
-        caracteres invisíveis/fillers (`U+200B`, `U+2800`, `U+3164`, categoria `Cf` e controles
-        não-whitespace) e folding determinístico UTS #39 de homóglifos cirílicos/gregos e
-        pontuação confusável.
+        caracteres invisíveis/fillers (`U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD`, bidi,
+        categoria `Cf` e controles não-whitespace) e folding determinístico UTS #39 de homóglifos
+        cirílicos/gregos e pontuação confusável, mantendo validação fail-closed contra spoofing
+        homóglifo da allowlist `GOV1`.
     """
 
     def __init__(self, policy: EgressDlpPolicy | None = None) -> None:
@@ -675,50 +677,52 @@ class EgressDlpScanner:
                     )
 
         if self._policy.block_markdown_exfil:
-            for match in _DLP_MARKDOWN_IMAGE_RE.finditer(normalized_text):
-                url = match.group(1)
-                host = _extract_markdown_host(url)
-                if host is None or host not in self._allowed_hosts:
-                    detail = (
-                        "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
-                        "(anti-exfiltração fail-closed)."
-                    )
-                    evidence = self._record_v1_violation(
-                        tenant_id=tenant_id,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        tripwire_channel=TripwireChannel.TW4,
-                    )
-                    return DlpScanDecision(
-                        allowed=False,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        evidence=evidence,
-                    )
+            markdown_candidates = (text,) if normalized_text == text else (text, normalized_text)
+            for candidate_text in markdown_candidates:
+                for match in _DLP_MARKDOWN_IMAGE_RE.finditer(candidate_text):
+                    url = match.group(1)
+                    host = _extract_markdown_host(url)
+                    if host is None or host not in self._allowed_hosts:
+                        detail = (
+                            "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
+                            "(anti-exfiltração fail-closed)."
+                        )
+                        evidence = self._record_v1_violation(
+                            tenant_id=tenant_id,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            tripwire_channel=TripwireChannel.TW4,
+                        )
+                        return DlpScanDecision(
+                            allowed=False,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            evidence=evidence,
+                        )
 
-            for match in _DLP_MARKDOWN_LINK_RE.finditer(normalized_text):
-                url = match.group(1)
-                host = _extract_markdown_host(url)
-                parsed = urlsplit(url)
-                if (host is None or host not in self._allowed_hosts) and (
-                    parsed.query or parsed.fragment
-                ):
-                    detail = (
-                        "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
-                        "bloqueado (anti-exfiltração fail-closed)."
-                    )
-                    evidence = self._record_v1_violation(
-                        tenant_id=tenant_id,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        tripwire_channel=TripwireChannel.TW4,
-                    )
-                    return DlpScanDecision(
-                        allowed=False,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        evidence=evidence,
-                    )
+                for match in _DLP_MARKDOWN_LINK_RE.finditer(candidate_text):
+                    url = match.group(1)
+                    host = _extract_markdown_host(url)
+                    parsed = urlsplit(url)
+                    if (host is None or host not in self._allowed_hosts) and (
+                        parsed.query or parsed.fragment
+                    ):
+                        detail = (
+                            "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
+                            "bloqueado (anti-exfiltração fail-closed)."
+                        )
+                        evidence = self._record_v1_violation(
+                            tenant_id=tenant_id,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            tripwire_channel=TripwireChannel.TW4,
+                        )
+                        return DlpScanDecision(
+                            allowed=False,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            evidence=evidence,
+                        )
 
         return DlpScanDecision(allowed=True)
 

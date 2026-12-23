@@ -1,6 +1,7 @@
-import { Injectable, Signal, WritableSignal, computed, inject, signal } from '@angular/core';
+import { DestroyRef, Injectable, Signal, WritableSignal, computed, inject, signal } from '@angular/core';
 import { PipelineReport } from '../models/pipeline.model';
 import { AsyncStatusState } from '../shared/async-state-primitives';
+import { createClipboardFeedbackController } from '../utils/clipboard-feedback';
 import { PipelineService } from './pipeline.service';
 import { reportPreimage } from './report-integrity';
 
@@ -12,6 +13,7 @@ export interface SavedReportEntry {
 
 export interface ReportExportStoreContract {
   readonly busy: Signal<boolean>;
+  readonly downloadingId: Signal<string | null>;
   readonly loadingHistory: Signal<boolean>;
   readonly history: Signal<SavedReportEntry[]>;
   readonly historyError: Signal<boolean>;
@@ -29,8 +31,10 @@ export interface ReportExportStoreContract {
 @Injectable()
 export class ReportExportStore implements ReportExportStoreContract {
   protected readonly pipeline = inject(PipelineService);
+  private readonly clipboardFeedback = createClipboardFeedbackController(inject(DestroyRef));
 
   readonly busy: WritableSignal<boolean> = signal(false);
+  readonly downloadingId: WritableSignal<string | null> = signal(null);
   readonly loadingHistory: WritableSignal<boolean> = signal(false);
   readonly history: WritableSignal<SavedReportEntry[]> = signal([]);
   readonly historyError: WritableSignal<boolean> = signal(false);
@@ -71,16 +75,22 @@ export class ReportExportStore implements ReportExportStoreContract {
   }
 
   async copyJson(): Promise<void> {
+    this.clipboardFeedback.cancel();
     try {
       const payload = await this.exportReport();
-      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      if (this.clipboardFeedback.isDestroyed()) return;
+      await this.clipboardFeedback.writeText(JSON.stringify(payload, null, 2));
+      if (this.clipboardFeedback.isDestroyed()) return;
       this.historyError.set(false);
       this.copied.set(true);
       const message = 'JSON do relatório copiado para a área de transferência.';
       this.status.set(message);
       this.statusState.set({ tone: 'success', message });
-      setTimeout(() => this.copied.set(false), 2000);
+      this.clipboardFeedback.schedule(() => this.copied.set(false));
     } catch {
+      this.clipboardFeedback.cancel();
+      if (this.clipboardFeedback.isDestroyed()) return;
+      this.copied.set(false);
       this.historyError.set(true);
       const message = 'Não foi possível copiar. Use o download.';
       this.status.set(message);
@@ -167,16 +177,33 @@ export class ReportExportStore implements ReportExportStoreContract {
   }
 
   async downloadSaved(id: string): Promise<void> {
+    if (this.downloadingId() === id) return;
+    this.downloadingId.set(id);
+    this.statusState.set({
+      tone: 'loading',
+      message: 'Baixando análise salva…',
+    });
     try {
       const response = await fetch('/api/reports/' + encodeURIComponent(id));
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      this.historyError.set(false);
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.toLowerCase().includes('application/json')) {
+        throw new Error(`Unexpected content-type: ${contentType || 'missing'}`);
+      }
       this.triggerDownload(await response.json());
+      this.historyError.set(false);
+      const message = 'Análise salva baixada.';
+      this.status.set(message);
+      this.statusState.set({ tone: 'success', message });
     } catch {
       this.historyError.set(true);
       const message = 'Não foi possível recuperar a análise salva.';
       this.status.set(message);
       this.statusState.set({ tone: 'error', message });
+    } finally {
+      if (this.downloadingId() === id) {
+        this.downloadingId.set(null);
+      }
     }
   }
 }

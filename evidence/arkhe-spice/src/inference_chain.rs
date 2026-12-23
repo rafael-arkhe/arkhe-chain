@@ -387,7 +387,9 @@ impl InferenceChain {
         Ok(())
     }
 
-    fn verify_steps_integrity(&self) -> Result<(), InferenceChainError> {
+    /// Valida que todos os índices de passo são sequenciais a partir de `0` e que cada `step_hash`
+    /// corresponde ao hash recomputado da folha.
+    pub fn verify_steps_integrity(&self) -> Result<(), InferenceChainError> {
         for (i, step) in self.steps.iter().enumerate() {
             let expected_index = i as u64;
             if step.step_index != expected_index {

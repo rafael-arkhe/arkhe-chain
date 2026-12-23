@@ -269,3 +269,169 @@ async fn mounted_billing_api_routes_enforce_auth_and_compute_entitlements() {
         "https://billing.stripe.com/p/session/cus_org-acme-br"
     );
 }
+
+#[tokio::test]
+async fn billing_put_alerts_rejects_unconfigured_email_and_private_webhook_urls() {
+    let (oidc, auth_header) = build_oidc_and_jwt("org-alerts-ssrf");
+    let state_no_relay = AppState {
+        pool: None,
+        platform: None,
+        caller_auth: None,
+        tenant_rosters: None,
+        wormgraph: Arc::new(arkhe_wormgraph::WormGraph::new()),
+        cloud: CloudState {
+            oidc: Some(oidc.clone()),
+            alert_email_relay_url: None,
+            metrics: Arc::new(MetricsRegistry::default()),
+            ..CloudState::default()
+        },
+    };
+
+    let app_no_relay = router_with(state_no_relay.clone()).merge(
+        axum::Router::new()
+            .route(
+                "/v1/billing/alerts",
+                axum::routing::get(arkhe_provenance_mcp::billing_api::billing_get_alerts_http)
+                    .put(arkhe_provenance_mcp::billing_api::billing_put_alerts_http),
+            )
+            .with_state(state_no_relay),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_no_relay).await.unwrap();
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Fail-closed: email channel MUST be rejected with HTTP 400 when ARKHE_ALERT_EMAIL_RELAY_URL is not configured.
+    let email_resp = client
+        .put(format!("{base}/v1/billing/alerts"))
+        .header("Authorization", &auth_header)
+        .json(&json!({
+            "thresholds": [
+                {
+                    "threshold_percent": 80,
+                    "enabled": true,
+                    "channel": "email",
+                    "destination": "financeiro@arkhe.example"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        email_resp.status(),
+        400,
+        "expected HTTP 400 when email relay is unconfigured"
+    );
+    let email_err: Value = email_resp.json().await.unwrap();
+    assert!(
+        email_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ARKHE_ALERT_EMAIL_RELAY_URL"),
+        "unexpected error body: {email_err}"
+    );
+
+    // 2. SSRF guard: loopback, private, link-local, and cloud metadata webhook URLs MUST be rejected with HTTP 400.
+    for blocked_url in [
+        "http://127.0.0.1:8080/webhook",
+        "http://localhost:9000/webhook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/hook",
+        "http://172.16.0.1/hook",
+        "http://192.168.1.10/hook",
+        "http://[::1]:8080/hook",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ] {
+        let resp = client
+            .put(format!("{base}/v1/billing/alerts"))
+            .header("Authorization", &auth_header)
+            .json(&json!({
+                "thresholds": [
+                    {
+                        "threshold_percent": 80,
+                        "enabled": true,
+                        "channel": "webhook",
+                        "destination": blocked_url
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            400,
+            "expected HTTP 400 for private/metadata webhook URL '{blocked_url}'"
+        );
+    }
+
+    // 3. Valid public HTTPS webhook URL is accepted with HTTP 200.
+    let ok_webhook = client
+        .put(format!("{base}/v1/billing/alerts"))
+        .header("Authorization", &auth_header)
+        .json(&json!({
+            "thresholds": [
+                {
+                    "threshold_percent": 80,
+                    "enabled": true,
+                    "channel": "webhook",
+                    "destination": "https://hooks.example.com/arkhe-quota"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_webhook.status(), 200);
+
+    // 4. When email relay IS configured, email alert rules are accepted with HTTP 200.
+    let state_with_relay = AppState {
+        pool: None,
+        platform: None,
+        caller_auth: None,
+        tenant_rosters: None,
+        wormgraph: Arc::new(arkhe_wormgraph::WormGraph::new()),
+        cloud: CloudState {
+            oidc: Some(oidc),
+            alert_email_relay_url: Some("https://relay.example.com/send".into()),
+            metrics: Arc::new(MetricsRegistry::default()),
+            ..CloudState::default()
+        },
+    };
+    let app_with_relay = router_with(state_with_relay.clone()).merge(
+        axum::Router::new()
+            .route(
+                "/v1/billing/alerts",
+                axum::routing::get(arkhe_provenance_mcp::billing_api::billing_get_alerts_http)
+                    .put(arkhe_provenance_mcp::billing_api::billing_put_alerts_http),
+            )
+            .with_state(state_with_relay),
+    );
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(relay_listener, app_with_relay).await.unwrap();
+    });
+    let ok_email = client
+        .put(format!("http://{relay_addr}/v1/billing/alerts"))
+        .header("Authorization", &auth_header)
+        .json(&json!({
+            "thresholds": [
+                {
+                    "threshold_percent": 80,
+                    "enabled": true,
+                    "channel": "email",
+                    "destination": "financeiro@arkhe.example"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_email.status(), 200);
+}
