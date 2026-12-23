@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arkhe_core::{CanonicalEncode, Digest32};
 use arkhe_governance::{
     constitution_graph::Modality,
-    er_backend::{ComparisonVector, ErBackend, InMemoryBackend, Invariant},
+    er_backend::{ComparisonVector, ErBackend, ErBackendError, InMemoryBackend, Invariant},
     fellegi_sunter::FellegiSunter,
     invariant_resolver::{
         InvariantResolver, MockResolutionLog, ResolutionLog, ResolutionRecord, ResolverError,
@@ -129,7 +129,7 @@ impl ErBackend for NoWork {
     fn comparison_version(&self) -> Option<ComparisonVersion> {
         Some(ComparisonVersion::AsciiExactV1)
     }
-    fn candidate_pairs(&self, _: &[Invariant]) -> Vec<(usize, usize)> {
+    fn candidate_pairs(&self, _: &[Invariant]) -> Result<Vec<(usize, usize)>, ErBackendError> {
         panic!("preflight must not block")
     }
     fn comparison_vector(&self, _: &Invariant, _: &Invariant) -> ComparisonVector {
@@ -408,7 +408,7 @@ fn algorithm_descriptor_matches_current_model_initialization() {
 fn unknown_backend_versions_fail_closed_without_fabricating_metadata() {
     struct Unknown;
     impl ErBackend for Unknown {
-        fn candidate_pairs(&self, _: &[Invariant]) -> Vec<(usize, usize)> {
+        fn candidate_pairs(&self, _: &[Invariant]) -> Result<Vec<(usize, usize)>, ErBackendError> {
             panic!("unversioned backend must not run")
         }
         fn comparison_vector(&self, _: &Invariant, _: &Invariant) -> ComparisonVector {
@@ -433,7 +433,7 @@ fn duckdb_and_memory_produce_identical_six_bindings_and_record_bytes() {
     let (_, memory, candidate, snapshot) = recorded();
     let log = Arc::new(MockResolutionLog::new());
     let duck = InvariantResolver::new(
-        Box::new(arkhe_governance::er_backend::DuckDbBackend::new()),
+        Box::new(arkhe_governance::er_backend::DuckDbBackend::new().expect("init DuckDB backend")),
         Box::new(SharedLog(log.clone())),
     );
     duck.resolve_snapshot(&candidate, &snapshot).unwrap();

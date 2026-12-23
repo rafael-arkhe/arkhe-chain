@@ -43,13 +43,15 @@ QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class AlertTargetScope(str, Enum):
-    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes vs instância de runtime)."""
+    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, instância ou tenant)."""
 
     KUBERNETES_POD = "kubernetes_pod"
     RUNTIME_INSTANCE = "runtime_instance"
+    TENANT = "tenant"
 
 
 REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
@@ -184,6 +186,7 @@ class AlertContext:
     target_scope: AlertTargetScope = AlertTargetScope.KUBERNETES_POD
     instance: str = ""
     decision: str = ""
+    tenant_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -193,6 +196,7 @@ class AlertContext:
             "category": self.category,
             "target_scope": self.target_scope.value,
             "instance": self.instance,
+            "tenant_id": self.tenant_id,
             "k8s_ns_name": self.k8s_ns_name,
             "k8s_pod_name": self.k8s_pod_name,
             "startsAt": self.starts_at,
@@ -417,6 +421,7 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
     if target_scope not in {
         AlertTargetScope.KUBERNETES_POD.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
+        AlertTargetScope.TENANT.value,
     }:
         findings.append(
             VerificationFinding(
@@ -425,6 +430,69 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
                 message=f"target_scope inválido em quarantine-plan.json: {target_scope!r}.",
             )
         )
+
+    if target_scope == AlertTargetScope.TENANT.value:
+        if mode == "kubernetes":
+            findings.append(
+                VerificationFinding(
+                    code="TENANT_KUBERNETES_MODE_UNSUPPORTED",
+                    path=rel,
+                    message=(
+                        "Modo kubernetes não é suportado para alertas em escopo 'tenant' "
+                        "(ausência de k8s_ns_name/k8s_pod_name)."
+                    ),
+                )
+            )
+        target_obj = plan.get("target")
+        raw_tenant = target_obj.get("tenant_id") if isinstance(target_obj, dict) else ""
+        try:
+            validated_tenant = _validate_tenant_id(str(raw_tenant or ""))
+        except ValueError:
+            validated_tenant = ""
+            findings.append(
+                VerificationFinding(
+                    code="TENANT_TARGET_MISSING",
+                    path=rel,
+                    message="Plano em escopo 'tenant' deve registrar target.tenant_id válido.",
+                )
+            )
+        tenant_containment = plan.get("tenant_containment")
+        if (
+            not isinstance(tenant_containment, dict)
+            or tenant_containment.get("fail_closed") is not True
+            or tenant_containment.get("trace_level") not in {"L2", "L3"}
+            or (validated_tenant and tenant_containment.get("tenant_id") != validated_tenant)
+        ):
+            findings.append(
+                VerificationFinding(
+                    code="TENANT_CONTAINMENT_MISSING",
+                    path=rel,
+                    message=(
+                        "Plano em escopo 'tenant' deve registrar tenant_containment fail-closed "
+                        "com tenant_id e trace_level TRACE L2/L3."
+                    ),
+                )
+            )
+        containment_actions = plan.get("containment_actions")
+        action_names = {
+            item.get("action") for item in (containment_actions or []) if isinstance(item, dict)
+        }
+        if not {
+            "enforce_tenant_trace_throttle_l2",
+            "revoke_tenant_credentials_l3",
+        }.issubset(action_names):
+            findings.append(
+                VerificationFinding(
+                    code="TENANT_CONTAINMENT_ACTIONS_MISSING",
+                    path=rel,
+                    message=(
+                        "Plano em escopo 'tenant' deve registrar ações TRACE L2/L3 "
+                        "(enforce_tenant_trace_throttle_l2 e revoke_tenant_credentials_l3) "
+                        "em containment_actions."
+                    ),
+                )
+            )
+        return
 
     if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
         if mode == "kubernetes":
@@ -909,6 +977,21 @@ def _validate_instance_target(value: str) -> str:
     return cleaned
 
 
+def _validate_tenant_id(value: str) -> str:
+    """Valida fail-closed um identificador ``tenant_id`` contra injeção de caracteres."""
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or not _TENANT_ID_RE.match(cleaned)
+    ):
+        raise ValueError(
+            f"Campo 'tenant_id' inválido ou rejeitado contra injeção de caracteres: {value!r}."
+        )
+    return cleaned
+
+
 def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> AlertContext:
     """Normaliza payload Alertmanager (webhook ou plano) com validação fail-closed."""
     if not isinstance(payload, dict):
@@ -947,30 +1030,41 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
     raw_instance = str(labels.get("instance", "")).strip()
+    raw_tenant_id = str(labels.get("tenant_id", "")).strip()
 
     if raw_ns or raw_pod:
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
         k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
         instance = _validate_instance_target(raw_instance) if raw_instance else ""
+        tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
         target_scope = AlertTargetScope.KUBERNETES_POD
     elif mode == "kubernetes":
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
         k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
         instance = ""
+        tenant_id = ""
         target_scope = AlertTargetScope.KUBERNETES_POD
     elif raw_instance:
         instance = _validate_instance_target(raw_instance)
+        tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
         k8s_ns = "local-runtime"
         k8s_pod = "arkhe-runtime-local"
         target_scope = AlertTargetScope.RUNTIME_INSTANCE
+    elif raw_tenant_id:
+        tenant_id = _validate_tenant_id(raw_tenant_id)
+        instance = ""
+        k8s_ns = "tenant-scope"
+        k8s_pod = "arkhe-tenant-scope"
+        target_scope = AlertTargetScope.TENANT
     elif mode == "runtime":
         instance = ""
+        tenant_id = ""
         k8s_ns = "local-runtime"
         k8s_pod = "arkhe-runtime-local"
         target_scope = AlertTargetScope.RUNTIME_INSTANCE
     else:
         raise ValueError(
-            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name') ou 'instance' válido."
+            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name'), 'instance' ou 'tenant_id' válido."
         )
 
     summary = redact_secrets(str(annotations.get("summary", payload.get("summary", ""))).strip())
@@ -992,6 +1086,7 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
         target_scope=target_scope,
         instance=instance,
         decision=decision,
+        tenant_id=tenant_id,
     )
 
 
@@ -1112,6 +1207,73 @@ def _execute_runtime_containment(
     }
 
 
+def _tenant_trace_level(alert: AlertContext) -> str:
+    """Determina nível TRACE (L2 ou L3) para contenção fail-closed orientada a tenant."""
+    return "L3" if alert.severity_level == "SEV-1" else "L2"
+
+
+def _execute_tenant_containment(
+    alert: AlertContext,
+    runtime_state_dir: Path,
+    contained_at_iso: str,
+) -> dict[str, Any]:
+    """Aplica contenção fail-closed TRACE L2/L3 para tenant (throttling + revogação de sessões)."""
+    runtime_state_dir.mkdir(parents=True, exist_ok=True)
+    trace_level = _tenant_trace_level(alert)
+    containment_file = runtime_state_dir / "tenant-containment.json"
+    containment_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "fail_closed": True,
+        "tenant_id": alert.tenant_id,
+        "trace_level": trace_level,
+        "alertname": alert.alertname,
+        "severity": alert.severity,
+        "category": alert.category,
+        "target_scope": alert.target_scope.value,
+        "actions": [
+            "enforce_tenant_trace_throttle_l2",
+            "revoke_tenant_credentials_l3",
+        ],
+        "audit_anchor": "FS -> H5 + V1",
+        "contained_at": contained_at_iso,
+    }
+    containment_file.write_text(
+        json.dumps(containment_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    revocation_file = runtime_state_dir / "session-revocations.json"
+    revocation_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "fail_closed": True,
+        "action": "revoke_tenant_active_sessions",
+        "trace_level": trace_level,
+        "alertname": alert.alertname,
+        "severity": alert.severity,
+        "category": alert.category,
+        "target_scope": alert.target_scope.value,
+        "tenant_id": alert.tenant_id,
+        "revoked_at": contained_at_iso,
+        "containment_file": str(containment_file),
+    }
+    revocation_file.write_text(
+        json.dumps(revocation_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "fail_closed": True,
+        "planned_only": False,
+        "tenant_id": alert.tenant_id,
+        "trace_level": trace_level,
+        "containment_file": str(containment_file),
+        "session_revocation_file": str(revocation_file),
+        "actions": [
+            "enforce_tenant_trace_throttle_l2",
+            "revoke_tenant_credentials_l3",
+        ],
+    }
+
+
 def run_security_recovery_drill(
     drill_script: Path = DEFAULT_RECOVERY_DRILL_SCRIPT,
 ) -> dict[str, Any]:
@@ -1166,11 +1328,12 @@ def _capture_redacted_logs(
             if proc.returncode == 0:
                 return redact_secrets(proc.stdout)
 
-    target_ref = (
-        f"instance={alert.instance}"
-        if alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE and alert.instance
-        else f"{alert.k8s_ns_name}/{alert.k8s_pod_name}"
-    )
+    if alert.target_scope == AlertTargetScope.TENANT and alert.tenant_id:
+        target_ref = f"tenant_id={alert.tenant_id}"
+    elif alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE and alert.instance:
+        target_ref = f"instance={alert.instance}"
+    else:
+        target_ref = f"{alert.k8s_ns_name}/{alert.k8s_pod_name}"
     fixture_lines = [
         f"{alert.starts_at} INFO ir-forensics target={target_ref} scope={alert.target_scope.value}",
         f"{alert.starts_at} ALERT soc alertname={alert.alertname} severity={alert.severity} category={alert.category}",
@@ -1188,8 +1351,43 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
     }
     if alert.instance:
         target_doc["instance"] = alert.instance
+    if alert.tenant_id:
+        target_doc["tenant_id"] = alert.tenant_id
 
     if mode == "dry-run":
+        if alert.target_scope == AlertTargetScope.TENANT:
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "source": "dry-run-fixture",
+                "captured_at": alert.starts_at,
+                "target": target_doc,
+                "processes": [
+                    {
+                        "pid": 1,
+                        "user": "arkhe",
+                        "cmdline": "/usr/local/bin/arkhe-serving-gateway (simulated-tabletop)",
+                    },
+                    {
+                        "pid": 2,
+                        "user": "arkhe",
+                        "cmdline": "/usr/local/bin/arkhe-ask (simulated-tabletop)",
+                    },
+                ],
+                "sockets": [
+                    {
+                        "proto": "tcp",
+                        "local": "arkhe-serving-gateway:8000",
+                        "remote": "0.0.0.0:*",
+                        "state": "LISTEN",
+                    },
+                    {
+                        "proto": "tcp",
+                        "local": "arkhe-ask:3000",
+                        "remote": "0.0.0.0:*",
+                        "state": "LISTEN",
+                    },
+                ],
+            }
         if alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -1271,12 +1469,36 @@ def execute_incident_response(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
+    is_tenant_scope = alert.target_scope == AlertTargetScope.TENANT
     network_policy: dict[str, Any] | None = None
     label_patch: dict[str, Any] | None = None
     commands: list[list[str]] = []
     containment_actions: list[dict[str, Any]] = []
 
-    if is_runtime_instance:
+    if is_tenant_scope:
+        trace_level = _tenant_trace_level(alert)
+        containment_actions = [
+            {
+                "action": "enforce_tenant_trace_throttle_l2",
+                "tenant_id": alert.tenant_id,
+                "trace_level": "L2",
+                "effective_trace_level": trace_level,
+                "fail_closed": True,
+            },
+            {
+                "action": "revoke_tenant_credentials_l3",
+                "tenant_id": alert.tenant_id,
+                "trace_level": "L3",
+                "effective_trace_level": trace_level,
+                "fail_closed": True,
+            },
+            {
+                "action": "preserve_tenant_audit_trail_v1",
+                "tenant_id": alert.tenant_id,
+                "audit_anchor": "FS -> H5 + V1",
+            },
+        ]
+    elif is_runtime_instance:
         containment_actions = [
             {
                 "action": "enforce_runtime_emergency_halt",
@@ -1361,6 +1583,7 @@ def execute_incident_response(
 
     applied = False
     runtime_halt: dict[str, Any] | None = None
+    tenant_containment: dict[str, Any] | None = None
 
     if contained_at is not None:
         contained_dt = parse_utc_timestamp(contained_at)
@@ -1375,11 +1598,25 @@ def execute_incident_response(
         applied = True
     elif mode == "runtime":
         state_dir = runtime_state_dir or (output_dir / "runtime-state")
-        runtime_halt = _execute_runtime_containment(alert, state_dir, contained_iso)
+        if is_tenant_scope:
+            tenant_containment = _execute_tenant_containment(alert, state_dir, contained_iso)
+        else:
+            runtime_halt = _execute_runtime_containment(alert, state_dir, contained_iso)
         applied = True
     elif mode == "dry-run":
         applied = False
-        if is_runtime_instance:
+        if is_tenant_scope:
+            tenant_containment = {
+                "fail_closed": True,
+                "planned_only": True,
+                "tenant_id": alert.tenant_id,
+                "trace_level": _tenant_trace_level(alert),
+                "actions": [
+                    "enforce_tenant_trace_throttle_l2",
+                    "revoke_tenant_credentials_l3",
+                ],
+            }
+        elif is_runtime_instance:
             runtime_halt = {
                 "emergency_halt": True,
                 "planned_only": True,
@@ -1410,11 +1647,18 @@ def execute_incident_response(
         within_mttr_sla=mttr_seconds <= playbook_ceiling,
     )
 
-    incident_key = (
-        f"{alert.alertname}|{alert.target_scope.value}|{alert.instance}|{alert.starts_at}"
-        if is_runtime_instance
-        else f"{alert.alertname}|{alert.k8s_ns_name}|{alert.k8s_pod_name}|{alert.starts_at}"
-    )
+    if is_tenant_scope:
+        incident_key = (
+            f"{alert.alertname}|{alert.target_scope.value}|{alert.tenant_id}|{alert.starts_at}"
+        )
+    elif is_runtime_instance:
+        incident_key = (
+            f"{alert.alertname}|{alert.target_scope.value}|{alert.instance}|{alert.starts_at}"
+        )
+    else:
+        incident_key = (
+            f"{alert.alertname}|{alert.k8s_ns_name}|{alert.k8s_pod_name}|{alert.starts_at}"
+        )
     incident_id = hashlib.sha256(incident_key.encode()).hexdigest()[:16]
 
     incident_metadata = sanitize_structure(
@@ -1437,6 +1681,8 @@ def execute_incident_response(
     }
     if alert.instance:
         plan_target["instance"] = alert.instance
+    if alert.tenant_id:
+        plan_target["tenant_id"] = alert.tenant_id
 
     quarantine_plan = sanitize_structure(
         {
@@ -1449,14 +1695,19 @@ def execute_incident_response(
             "label_patch": label_patch,
             "network_policy": network_policy,
             "commands": commands
-            if (not is_runtime_instance and mode in {"dry-run", "kubernetes"})
+            if (
+                not is_runtime_instance
+                and not is_tenant_scope
+                and mode in {"dry-run", "kubernetes"}
+            )
             else [],
             "containment_actions": (
                 containment_actions
-                if (is_runtime_instance or mode in {"dry-run", "kubernetes"})
+                if (is_tenant_scope or is_runtime_instance or mode in {"dry-run", "kubernetes"})
                 else []
             ),
             "runtime_halt": runtime_halt,
+            "tenant_containment": tenant_containment,
         }
     )
 

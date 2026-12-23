@@ -80,6 +80,17 @@
           "method": "GET",
           "path": "/v1/health",
           "expected_status": 200
+        },
+        {
+          "name": "work_simple",
+          "method": "POST",
+          "path": "/v1/work/simple",
+          "requires_auth": true,
+          "body": {
+            "prompt": "Validar orçamento SLO do pipeline governado.",
+            "capability": "inference"
+          },
+          "expected_status": 200
         }
       ]
     },
@@ -130,6 +141,77 @@
           "method": "GET",
           "path": "/api/ready",
           "expected_status": 200
+        },
+        {
+          "name": "assistant",
+          "method": "POST",
+          "path": "/api/assistant",
+          "requires_auth": true,
+          "body": {
+            "prompt": "Qual é o estado atual dos portões de governança?"
+          },
+          "expected_status": 200
+        }
+      ]
+    },
+    "arkhe-custody": {
+      "blueprint_ref": "mcp",
+      "default_base_url": "http://127.0.0.1:8090",
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "healthz",
+          "method": "GET",
+          "path": "/healthz",
+          "expected_status": 200
+        },
+        {
+          "name": "readyz",
+          "method": "GET",
+          "path": "/readyz",
+          "expected_status": 200
+        },
+        {
+          "name": "commit",
+          "method": "POST",
+          "path": "/v1/custody/commit",
+          "requires_auth": true,
+          "body": {
+            "receipt_id": "slo-probe-receipt",
+            "tenant_id": "slo-probe"
+          },
+          "expected_status": 200
+        }
+      ]
+    },
+    "arkhe_serving_gateway": {
+      "blueprint_ref": "mcp",
+      "default_base_url": "http://127.0.0.1:8082",
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "healthz",
+          "method": "GET",
+          "path": "/healthz",
+          "expected_status": 200
+        },
+        {
+          "name": "serving_stream",
+          "method": "POST",
+          "path": "/v1/serving/stream",
+          "requires_auth": true,
+          "body": {
+            "query": "Qual é o orçamento de latência p99 do ActionGate?",
+            "tenant_id": "slo-probe",
+            "max_tokens": 64
+          },
+          "expected_status": 200
         }
       ]
     }
@@ -138,7 +220,8 @@
     "smoke": {
       "vus": 1,
       "duration": "10s",
-      "sleep_s": 0.2
+      "sleep_s": 0.2,
+      "fail_on_missing_auth": false
     },
     "load": {
       "stages": [
@@ -146,7 +229,8 @@
         { "duration": "1m", "target": 10 },
         { "duration": "15s", "target": 0 }
       ],
-      "sleep_s": 0.2
+      "sleep_s": 0.2,
+      "fail_on_missing_auth": true
     },
     "stress": {
       "stages": [
@@ -154,7 +238,8 @@
         { "duration": "1m", "target": 50 },
         { "duration": "30s", "target": 0 }
       ],
-      "sleep_s": 0.1
+      "sleep_s": 0.1,
+      "fail_on_missing_auth": true
     }
   }
 }

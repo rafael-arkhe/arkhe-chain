@@ -179,8 +179,8 @@ class CiHermeticReplicationPolicyTests(unittest.TestCase):
     def test_rejects_missing_cache_isolation_env_and_ephemeral_xdg_cache(self) -> None:
         reusable_text = REUSABLE_GUARD_WORKFLOW.read_text(encoding="utf-8")
         mutated = reusable_text.replace('      SCCACHE_DISABLE: "1"\n', "").replace(
-            "      XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache\n",
-            "      XDG_CACHE_HOME: /tmp/shared-cache\n",
+            "          XDG_CACHE_HOME: ${{ runner.temp }}/hermetic-cache\n",
+            "          XDG_CACHE_HOME: /tmp/shared-cache\n",
         )
         violations = _audit_mutated_yaml(mutated)
         self.assertTrue(any("SCCACHE_DISABLE" in v.message for v in violations))

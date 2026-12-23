@@ -244,4 +244,65 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   2. Valide normalização observando o `p95` de `arkhe_ask_stream_ttft_ms_bucket` retornar abaixo de `2000ms` por pelo menos `10m`.
 - **Escalonamento:** Equipe `oncall-sre` e engenharia de serving/`arkhe-ask` em horário comercial ou próximo turno se persistir.
 
+---
+
+## ArkheAskKafkaQuarantineBacklog
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`> 0` por `15m`) / `critical` (`> 50` por `5m`) (`pager: oncall-sre`)
+- **Condição:** `max(arkhe_kafka_quarantine_rows) > 0` sustentado por `15m` (`warning`) ou `> 50` sustentado por `5m` (`critical`), indicando acúmulo de mensagens isoladas na tabela de quarentena Kafka do `arkhe-ask`.
+- **Diagnóstico:**
+  1. Consulte `arkhe_kafka_poison_pills_total` por `reason`, `arkhe_kafka_dlq_published_total` e `arkhe_kafka_consumer_halted` para distinguir *poison pills* isolados de quebra sistemática de contrato/schema.
+  2. Inspecione as linhas recentes na tabela de quarentena do PostgreSQL e os logs estruturados do consumidor Kafka de `arkhe-ask` para identificar produtor, tópico, partição e motivo de rejeição.
+- **Mitigação:**
+  1. Preserve o isolamento *fail-closed* das mensagens corrompidas/inválidas sem desabilitar a validação de entrada; corrija ou pause o produtor responsável pelo formato inválido.
+  2. Após corrigir a causa raiz, reprocessar ou descartar formalmente as linhas em quarentena conforme política de auditoria e confirme `arkhe_kafka_quarantine_rows` retornar a `0`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de dados/`arkhe-ask`; imediato em severidade `critical`.
+
+---
+
+## ArkheServingGatewayAvailabilityFastBurn
+
+- **Grupo:** `arkhe_serving_gateway_slo_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** Taxa de erros HTTP `5xx`/`503` em `arkhe_serving_requests_total{status_code=~"5.."}` queimando o orçamento de disponibilidade `99.9%` acima de `14.4x` simultaneamente nas janelas de `5m` (`arkhe:serving_gateway_error_ratio:rate5m`) e `1h` (`arkhe:serving_gateway_error_ratio:rate1h`) por `2m`.
+- **Diagnóstico:**
+  1. Quebre `arkhe_serving_requests_total{status_code=~"5.."}` por `method`, `route` e `status_code` (especialmente `502`/`503`/`504`) e correlacione com `arkhe_serving_upstream_errors_total`.
+  2. Verifique logs JSON estruturados de `arkhe_serving_gateway` (correlacionados por `trace_id`/`traceparent`), saúde dos backends upstream (vLLM, Ollama, `arkhe-ask`, Redis) e status das sondas `/readyz`.
+- **Mitigação:**
+  1. Se correlacionado a deploy ou alteração de roteamento recente, acione rollback imediato para a última revisão validada.
+  2. Caso a causa seja saturação ou indisponibilidade de um backend upstream, isole o backend degradado, escale réplicas saudáveis ou ative degradação controlada preservando resposta `503` honesta (*fail-closed*).
+- **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de serving; abrir incidente P1 se não estabilizar em 10 minutos.
+
+---
+
+## ArkheServingGatewayLatencyHigh
+
+- **Grupo:** `arkhe_serving_gateway_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `histogram_quantile(0.95, sum by (le, route) (rate(arkhe_serving_request_duration_seconds_bucket[5m]))) > 2.5` sustentado por `5m`, indicando que a latência `p95` do `arkhe-serving-gateway` excedeu `2.5s` na rota reportada.
+- **Diagnóstico:**
+  1. Identifique a `route` afetada no alerta e compare `arkhe_serving_request_duration_seconds_bucket` com traces W3C (`traceparent`) encaminhados aos backends upstream (`vLLM`, `Ollama`, `arkhe-ask`).
+  2. Verifique enfileiramento em `arkhe_serving_queue_enqueued_total`, pressão de GPU/CPU nos modelos servidos e eventuais retries em cascata.
+- **Mitigação:**
+  1. Ajuste limites de concorrência, *backpressure* ou escale horizontalmente os workers de inferência para aliviar filas sem comprometer a integridade das respostas.
+  2. Confirme recuperação observando o `p95` de `arkhe_serving_request_duration_seconds_bucket` retornar abaixo de `2.5s` por pelo menos `5m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de serving em horário comercial ou próximo turno se persistir.
+
+---
+
+## ArkheServingGatewayUpstreamErrorsSpike
+
+- **Grupo:** `arkhe_serving_gateway_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `sum by (backend, error_code) (increase(arkhe_serving_upstream_errors_total[5m])) >= 5` sustentado por `1m`, indicando pico de falhas ao acionar backends upstream ou enfileirar jobs no `arkhe-serving-gateway`.
+- **Diagnóstico:**
+  1. Inspecione os rótulos `backend` (`vllm`, `ollama`, `arkhe-ask`, `redis`, etc.) e `error_code` no alerta e correlacione com logs estruturados por `trace_id`.
+  2. Verifique conectividade de rede, timeouts, certificados TLS/mTLS, limites de taxa e disponibilidade do backend ou fila Redis indicada.
+- **Mitigação:**
+  1. Restaure a saúde do backend/fila afetada ou redirecione tráfego para réplicas saudáveis mantendo política *fail-closed* (sem omitir erros upstream).
+  2. Monitore `arkhe_serving_upstream_errors_total` e `ArkheServingGatewayAvailabilityFastBurn` para garantir que o pico não evolua para queima de orçamento de disponibilidade.
+- **Escalonamento:** Equipe `oncall-sre` e proprietário do backend upstream afetado.
+
+
 
