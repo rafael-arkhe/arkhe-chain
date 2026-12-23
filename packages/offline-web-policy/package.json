@@ -36,6 +36,10 @@
       "types": "./dist/fonts.d.ts",
       "import": "./dist/fonts.js"
     },
+    "./blob-download": {
+      "types": "./dist/blob-download.d.ts",
+      "import": "./dist/blob-download.js"
+    },
     "./fonts/tokens.css": "./dist/fonts/tokens.css",
     "./fonts/core.css": "./dist/fonts/core.css",
     "./fonts/site.css": "./dist/fonts/site.css",
@@ -63,6 +67,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
+    "prepare": "node scripts/build.mjs",
     "build": "node scripts/build.mjs",
     "test": "node scripts/build.mjs && node --test tests/*.test.mjs",
     "check": "pnpm run build && pnpm run test"

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
@@ -958,6 +959,89 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
     /<input[^>]*value=\{checkpoint\}[^>]*disabled=\{busy\}[^>]*onChange=/,
     'Aba verify deve aplicar disabled={busy} no <input value={checkpoint}>',
   );
+});
+
+test('GovTech usa triggerBlobDownload compartilhado com revogação assíncrona e sem vazamento de <a> órfãos', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'components/govtech-app.tsx deve importar triggerBlobDownload do pacote compartilhado',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /URL\.createObjectURL\(/,
+    'components/govtech-app.tsx não deve manter blocos inline de URL.createObjectURL',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /URL\.revokeObjectURL\(/,
+    'components/govtech-app.tsx não deve revogar Object URL inline de forma síncrona',
+  );
+
+  const attachedAnchors = new Set();
+  const revoked = [];
+  const timers = [];
+  let seq = 0;
+
+  const mockEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.opts = opts;
+      }
+    },
+    URL: {
+      createObjectURL() {
+        seq += 1;
+        return `blob:govtech-${seq}`;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild(node) {
+          attachedAnchors.add(node);
+          return node;
+        },
+        removeChild(node) {
+          attachedAnchors.delete(node);
+          return node;
+        },
+      },
+      createElement() {
+        const anchor = {
+          href: '',
+          download: '',
+          style: {},
+          click() {},
+          remove() {
+            attachedAnchors.delete(anchor);
+          },
+        };
+        return anchor;
+      },
+    },
+    setTimeout(callback, delayMs) {
+      timers.push({ callback, delayMs });
+      return { unref() {} };
+    },
+  };
+
+  assert.equal(triggerBlobDownload('{"id":"c1"}', 'application/json', 'arkhe-govtech-c1.json', mockEnv), true);
+  assert.equal(triggerBlobDownload('id,action\n1,create', 'text/csv;charset=utf-8', 'arkhe-govtech-evidencias.csv', mockEnv), true);
+  assert.equal(triggerBlobDownload('ssr', 'text/plain', 'ssr.txt', {}), false);
+
+  assert.equal(attachedAnchors.size, 0, 'chamadas repetidas não devem deixar elementos <a> órfãos');
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL só deve ocorrer após o timer de download');
+  assert.equal(timers.length, 2);
+  for (const timer of timers) {
+    assert.ok(timer.delayMs > 0);
+    timer.callback();
+  }
+  assert.deepEqual(revoked, ['blob:govtech-1', 'blob:govtech-2']);
 });
 
 

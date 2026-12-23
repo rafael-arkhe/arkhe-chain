@@ -27,3 +27,15 @@ export type {
   OfflineViolationSeverity,
   VerifyOfflinePolicyOptions,
 } from "./verify.js";
+
+export {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload,
+} from "./blob-download.js";
+export type {
+  BlobConstructorLike,
+  BlobDownloadAnchor,
+  BlobDownloadContent,
+  BlobDownloadEnv,
+  TriggerBlobDownloadOptions,
+} from "./blob-download.js";

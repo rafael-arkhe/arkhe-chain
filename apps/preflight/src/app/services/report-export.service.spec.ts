@@ -91,16 +91,33 @@ describe('ReportExportService', () => {
     expect(service.buildFileName('csv', '!!!', '23')).toBe('arkhe_preflight_report_ledger_v23.csv');
   });
 
-  it('triggers anchor download and revokes object URL on downloadReport', () => {
-    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-report');
-    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  it('triggers anchor download, revokes object URL only after timer, and leaves no orphan <a> elements across repeated calls', () => {
+    vi.useFakeTimers();
+    try {
+      let urlSeq = 0;
+      const createUrlSpy = vi
+        .spyOn(URL, 'createObjectURL')
+        .mockImplementation(() => `blob:mock-report-${++urlSeq}`);
+      const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      const initialAnchors = document.body.querySelectorAll('a').length;
 
-    service.downloadReport(sampleReport, 'csv', 'report.csv');
+      service.downloadReport(sampleReport, 'csv', 'report-1.csv');
+      service.downloadReport(sampleReport, 'json', 'report-2.json');
 
-    expect(createUrlSpy).toHaveBeenCalledTimes(1);
-    expect(clickSpy).toHaveBeenCalledTimes(1);
-    expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-report');
+      expect(createUrlSpy).toHaveBeenCalledTimes(2);
+      expect(clickSpy).toHaveBeenCalledTimes(2);
+      expect(document.body.querySelectorAll('a').length).toBe(initialAnchors);
+      expect(revokeUrlSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1000);
+
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
+      expect(revokeUrlSpy).toHaveBeenNthCalledWith(1, 'blob:mock-report-1');
+      expect(revokeUrlSpy).toHaveBeenNthCalledWith(2, 'blob:mock-report-2');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('builds and clears the printable report DOM without assigning innerHTML', () => {

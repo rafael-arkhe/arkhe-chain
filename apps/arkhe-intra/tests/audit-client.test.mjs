@@ -173,11 +173,12 @@ test('buildAuditCsv and buildAuditJson include localized request_changes label a
   assert.equal(parsed.events[0].documentId, null);
 });
 
-test('triggerBlobDownload immediately revokes created object URL', () => {
+test('triggerBlobDownload revokes object URL asynchronously after timer and leaves no orphan <a> elements across repeated calls', () => {
   const created = [];
   const revoked = [];
-  let clicked = false;
-  let removed = false;
+  const attachedAnchors = new Set();
+  const scheduledTimers = [];
+  let clicks = 0;
 
   const mockEnv = {
     Blob: class MockBlob {
@@ -189,7 +190,7 @@ test('triggerBlobDownload immediately revokes created object URL', () => {
     URL: {
       createObjectURL(blob) {
         created.push(blob);
-        return 'blob:mock-1';
+        return `blob:mock-${created.length}`;
       },
       revokeObjectURL(url) {
         revoked.push(url);
@@ -197,28 +198,52 @@ test('triggerBlobDownload immediately revokes created object URL', () => {
     },
     document: {
       body: {
-        appendChild() {},
+        appendChild(node) {
+          attachedAnchors.add(node);
+          return node;
+        },
+        removeChild(node) {
+          attachedAnchors.delete(node);
+          return node;
+        },
       },
-      createElement() {
-        return {
+      createElement(tag) {
+        assert.equal(tag, 'a');
+        const link = {
+          href: '',
+          download: '',
           style: {},
           click() {
-            clicked = true;
+            clicks += 1;
           },
           remove() {
-            removed = true;
+            attachedAnchors.delete(link);
           },
         };
+        return link;
       },
+    },
+    setTimeout(callback, delayMs) {
+      scheduledTimers.push({ callback, delayMs });
+      return { unref() {} };
     },
   };
 
-  const ok = triggerBlobDownload('a,b', 'text/csv', 'test.csv', mockEnv);
-  assert.equal(ok, true);
-  assert.equal(clicked, true);
-  assert.equal(removed, true);
-  assert.equal(created.length, 1);
-  assert.deepEqual(revoked, ['blob:mock-1']);
+  assert.equal(triggerBlobDownload('a,b', 'text/csv', 'first.csv', mockEnv), true);
+  assert.equal(triggerBlobDownload('c,d', 'text/csv', 'second.csv', mockEnv), true);
+  assert.equal(triggerBlobDownload('ssr', 'text/csv', 'ssr.csv', {}), false);
+
+  assert.equal(clicks, 2);
+  assert.equal(created.length, 2);
+  assert.equal(attachedAnchors.size, 0, 'repeated downloads must not leak orphan <a> elements');
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL must not run synchronously before the download timer');
+  assert.equal(scheduledTimers.length, 2);
+  assert.ok(scheduledTimers.every((entry) => entry.delayMs > 0));
+
+  for (const entry of scheduledTimers) {
+    entry.callback();
+  }
+  assert.deepEqual(revoked, ['blob:mock-1', 'blob:mock-2']);
 });
 
 test('parseAuditQueryParams and buildAuditQueryParams round-trip all supported query filters faithfully', () => {

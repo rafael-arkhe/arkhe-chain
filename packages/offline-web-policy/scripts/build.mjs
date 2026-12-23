@@ -137,6 +137,48 @@ export declare function validateCspHeader(csp: string, sourceLabel: string, viol
 export declare function verifyOfflinePolicy(options: VerifyOfflinePolicyOptions): OfflinePolicyReport;
 `;
   }
+  if (file === "blob-download.ts") {
+    return `export declare const DEFAULT_BLOB_REVOKE_DELAY_MS = 1000;
+export type BlobDownloadContent = Blob | string | ArrayBuffer | ArrayBufferView;
+export interface BlobConstructorLike {
+  new (blobParts?: readonly unknown[], options?: { type?: string }): Blob;
+}
+export interface BlobDownloadAnchor {
+  href: string;
+  download: string;
+  style?: { display?: string };
+  setAttribute?(name: string, value: string): void;
+  click(): void;
+  remove?(): void;
+  parentNode?: { removeChild(node: unknown): unknown } | null;
+}
+export interface BlobDownloadEnv {
+  readonly URL?: {
+    createObjectURL(obj: Blob): string;
+    revokeObjectURL(url: string): void;
+  };
+  readonly Blob?: BlobConstructorLike;
+  readonly document?: {
+    readonly body?: {
+      appendChild(node: unknown): unknown;
+      removeChild?(node: unknown): unknown;
+    } | null;
+    createElement(tagName: string): BlobDownloadAnchor;
+  };
+  readonly setTimeout?: (callback: () => void, delayMs?: number) => unknown;
+}
+export interface TriggerBlobDownloadOptions {
+  readonly env?: BlobDownloadEnv;
+  readonly revokeDelayMs?: number;
+}
+export declare function triggerBlobDownload(
+  content: BlobDownloadContent,
+  mimeType: string,
+  filename: string,
+  envOrOptions?: BlobDownloadEnv | TriggerBlobDownloadOptions,
+): boolean;
+`;
+  }
   if (file === "cli.ts") {
     return `export {};\n`;
   }
@@ -146,5 +188,7 @@ export { FONT_STACKS } from "./fonts.js";
 export type { SurfaceFontStacks } from "./fonts.js";
 export { BLOCKED_ANALYTICS_PACKAGES, validateCspHeader, verifyOfflinePolicy } from "./verify.js";
 export type { OfflinePolicyReport, OfflinePolicyViolation, OfflineViolationSeverity, VerifyOfflinePolicyOptions } from "./verify.js";
+export { DEFAULT_BLOB_REVOKE_DELAY_MS, triggerBlobDownload } from "./blob-download.js";
+export type { BlobConstructorLike, BlobDownloadAnchor, BlobDownloadContent, BlobDownloadEnv, TriggerBlobDownloadOptions } from "./blob-download.js";
 `;
 }

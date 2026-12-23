@@ -15,6 +15,10 @@ import {
   parseCsp,
   verifyOfflinePolicy,
 } from "../dist/index.js";
+import {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload,
+} from "../dist/blob-download.js";
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -205,4 +209,79 @@ test("CLI arkhe-offline-policy-check gera saída válida e código de saída esp
   ).trim();
   assert.match(metaOut, /^<meta http-equiv="Content-Security-Policy"/);
   assert.match(metaOut, /font-src 'self'/);
+});
+
+test("triggerBlobDownload revoga URL apenas após timer, remove <a> órfãos em chamadas repetidas e aplica guarda SSR", () => {
+  assert.equal(triggerBlobDownload("a,b", "text/csv", "ssr.csv", {}), false);
+
+  const attachedAnchors = new Set();
+  const revoked = [];
+  const scheduled = [];
+  let seq = 0;
+
+  const mockEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.type = opts?.type ?? "";
+      }
+    },
+    URL: {
+      createObjectURL(blob) {
+        seq += 1;
+        return `blob:shared-${seq}:${blob.type}`;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild(node) {
+          attachedAnchors.add(node);
+          return node;
+        },
+        removeChild(node) {
+          attachedAnchors.delete(node);
+          return node;
+        },
+      },
+      createElement(tag) {
+        assert.equal(tag, "a");
+        const node = {
+          href: "",
+          download: "",
+          style: {},
+          clicked: false,
+          click() {
+            this.clicked = true;
+          },
+          remove() {
+            attachedAnchors.delete(node);
+          },
+        };
+        return node;
+      },
+    },
+    setTimeout(cb, delayMs) {
+      scheduled.push({ cb, delayMs });
+      return { unref() {} };
+    },
+  };
+
+  assert.equal(triggerBlobDownload("c1", "text/csv", "a.csv", mockEnv), true);
+  assert.equal(triggerBlobDownload("c2", "application/json", "b.json", mockEnv), true);
+
+  assert.equal(attachedAnchors.size, 0, "chamadas repetidas não devem vazar <a> órfãos");
+  assert.deepEqual(revoked, [], "URL.revokeObjectURL não deve ser chamado de forma síncrona");
+  assert.equal(scheduled.length, 2);
+  assert.equal(scheduled[0].delayMs, DEFAULT_BLOB_REVOKE_DELAY_MS);
+
+  for (const job of scheduled) {
+    job.cb();
+  }
+  assert.deepEqual(revoked, [
+    "blob:shared-1:text/csv",
+    "blob:shared-2:application/json",
+  ]);
 });

@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "workspace:*",
+    "@arkhe/offline-web-policy": "workspace:*",
     "@arkhe/ui": "file:../../vendor/arkhe-ui-0.1.0.tgz",
     "@tanstack/react-query": "5.90.5",
     "lucide-react": "1.46.0",
