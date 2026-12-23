@@ -177,10 +177,9 @@ def verify_http(base_url, receipt, trust, expect_purpose, accept_language=None, 
         },
     )
     try:
-        with urllib.request.urlopen(request) as response:
-            return json.loads(response.read().decode())
+        return _safe_urlopen_json(request)
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace").strip()
+        raw = _read_bounded_bytes(exc).decode("utf-8", errors="replace").strip()
         code = None
         detail = raw or str(exc.reason)
         if raw:
@@ -205,8 +204,7 @@ def list_billing_plans(base_url):
         base_url.rstrip("/") + "/v1/billing/plans",
         method="GET",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def get_billing_account(base_url, bearer_token):
@@ -215,8 +213,7 @@ def get_billing_account(base_url, bearer_token):
         headers={"authorization": f"Bearer {bearer_token}"},
         method="GET",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def create_checkout_session(
@@ -243,8 +240,7 @@ def create_checkout_session(
         },
         method="POST",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def create_portal_session(base_url, bearer_token, return_url):
@@ -258,8 +254,7 @@ def create_portal_session(base_url, bearer_token, return_url):
         },
         method="POST",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def verify_mcp(binary, receipt, trust, expect_purpose, **bindings):
