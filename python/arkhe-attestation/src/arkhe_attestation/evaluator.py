@@ -3,6 +3,8 @@ from collections.abc import Sequence
 
 from . import contract as _contract
 from .contract import (
+    AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+    AACA_EPISTEMIC_STATES,
     ACAL_PROVENANCE_HARDWARE_ATTESTED,
     ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
     ACAL_PROVENANCE_VALUES,
@@ -22,17 +24,17 @@ def _is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _validate_acal_digest(raw: object) -> tuple[bool, str]:
+def _validate_hex_digest(raw: object, field_name: str) -> tuple[bool, str]:
     """
-    Valida `acal_digest` em modo fail-closed.
+    Valida um digest hexadecimal de 32 bytes (64 caracteres) em modo fail-closed.
 
-    Aceita 64 caracteres hexadecimais (32 bytes) com prefixo opcional
-    `blake3:` ou `sha256:`, rejeitando digests vazios, malformados ou nulos.
+    Aceita prefixo opcional `blake3:` ou `sha256:`, rejeitando digests vazios,
+    com espaços nas bordas, malformados ou nulos (32 bytes zero).
     """
     if not isinstance(raw, str):
-        return False, "acal_digest deve ser string hexadecimal de 32 bytes"
+        return False, f"{field_name} deve ser string hexadecimal de 32 bytes"
     if not raw or raw != raw.strip():
-        return False, "acal_digest vazio ou com espaços em branco"
+        return False, f"{field_name} vazio ou com espaços em branco"
 
     hex_part = raw
     if hex_part.startswith("blake3:"):
@@ -41,13 +43,23 @@ def _validate_acal_digest(raw: object) -> tuple[bool, str]:
         hex_part = hex_part.removeprefix("sha256:")
 
     if len(hex_part) != 64 or any(ch not in _HEX_CHARS for ch in hex_part):
-        return False, "acal_digest inválido: esperado hexadecimal de 64 caracteres (32 bytes)"
+        return (
+            False,
+            f"{field_name} inválido: esperado hexadecimal de 64 caracteres (32 bytes)",
+        )
 
     digest_bytes = bytes.fromhex(hex_part)
     if all(b == 0 for b in digest_bytes):
-        return False, "acal_digest nulo (32 bytes zero) rejeitado"
+        return False, f"{field_name} nulo (32 bytes zero) rejeitado"
 
     return True, ""
+
+
+def _validate_acal_digest(raw: object) -> tuple[bool, str]:
+    """
+    Valida `acal_digest` em modo fail-closed.
+    """
+    return _validate_hex_digest(raw, "acal_digest")
 
 
 def _evaluate_acal_fields(att: Attestation) -> GateDecision:
@@ -108,6 +120,93 @@ def _evaluate_acal_fields(att: Attestation) -> GateDecision:
             False,
             "FAIL_CLOSED: acal_provenance=hardware_attested exige acal_digest válido",
         )
+
+    return GateDecision(True, "ok")
+
+
+def _evaluate_aaca_fields(att: Attestation) -> GateDecision:
+    """
+    Valida campos AACA opcionais em modo fail-closed preservando retrocompatibilidade v1/v2.
+
+    Bloqueia `aaca_epistemic_state="FORMALLY_VERIFIED"` sem `aaca_formal_proof_digest`
+    hexadecimal de 64 caracteres não-zero, sem `aaca_formal_proof_property_id` não vazio
+    ou com `aaca_formal_proof_artifact_hash != att.artifact_hash`.
+    """
+    if (
+        att.aaca_epistemic_state is None
+        and att.aaca_formal_proof_digest is None
+        and att.aaca_formal_proof_property_id is None
+        and att.aaca_formal_proof_artifact_hash is None
+    ):
+        return GateDecision(True, "ok")
+
+    if att.aaca_epistemic_state is not None:
+        if (
+            not isinstance(att.aaca_epistemic_state, str)
+            or att.aaca_epistemic_state not in AACA_EPISTEMIC_STATES
+        ):
+            return GateDecision(
+                False,
+                f"FAIL_CLOSED: aaca_epistemic_state inválido: {att.aaca_epistemic_state!r}",
+            )
+
+    if att.aaca_formal_proof_digest is not None:
+        digest_ok, digest_err = _validate_hex_digest(
+            att.aaca_formal_proof_digest,
+            "aaca_formal_proof_digest",
+        )
+        if not digest_ok:
+            return GateDecision(False, f"FAIL_CLOSED: {digest_err}")
+
+    if att.aaca_formal_proof_property_id is not None:
+        if (
+            not isinstance(att.aaca_formal_proof_property_id, str)
+            or not att.aaca_formal_proof_property_id
+            or att.aaca_formal_proof_property_id != att.aaca_formal_proof_property_id.strip()
+        ):
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: aaca_formal_proof_property_id vazio ou inválido",
+            )
+
+    if att.aaca_formal_proof_artifact_hash is not None:
+        if (
+            not isinstance(att.aaca_formal_proof_artifact_hash, str)
+            or not att.aaca_formal_proof_artifact_hash
+            or att.aaca_formal_proof_artifact_hash != att.aaca_formal_proof_artifact_hash.strip()
+        ):
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: aaca_formal_proof_artifact_hash vazio ou inválido",
+            )
+        if not hmac.compare_digest(att.aaca_formal_proof_artifact_hash, att.artifact_hash):
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: REJECTED_UNSCOPED_PROOF — "
+                "aaca_formal_proof_artifact_hash diverge de artifact_hash",
+            )
+
+    if att.aaca_epistemic_state == AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED:
+        if att.aaca_formal_proof_digest is None:
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: REJECTED_UNLABELED_CLAIM — "
+                "aaca_epistemic_state=FORMALLY_VERIFIED exige aaca_formal_proof_digest válido",
+            )
+        if att.aaca_formal_proof_property_id is None:
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: REJECTED_UNSCOPED_PROOF — "
+                "aaca_epistemic_state=FORMALLY_VERIFIED exige "
+                "aaca_formal_proof_property_id não vazio",
+            )
+        if att.aaca_formal_proof_artifact_hash is None:
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: REJECTED_UNSCOPED_PROOF — "
+                "aaca_epistemic_state=FORMALLY_VERIFIED exige "
+                "aaca_formal_proof_artifact_hash igual a artifact_hash",
+            )
 
     return GateDecision(True, "ok")
 
@@ -186,6 +285,10 @@ def _evaluate_structural(att: Attestation) -> GateDecision:
     acal_decision = _evaluate_acal_fields(att)
     if not acal_decision.allowed:
         return acal_decision
+
+    aaca_decision = _evaluate_aaca_fields(att)
+    if not aaca_decision.allowed:
+        return aaca_decision
 
     try:
         att.canonicalize_rfc0002()

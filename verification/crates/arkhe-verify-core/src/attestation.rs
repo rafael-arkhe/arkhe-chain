@@ -415,12 +415,22 @@ pub struct AttestationRecord {
     pub acal_tau_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acal_provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aaca_epistemic_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aaca_formal_proof_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aaca_formal_proof_property_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aaca_formal_proof_artifact_hash: Option<String>,
 }
 
 impl AttestationRecord {
     /// Converte apenas o payload base sem assinatura (excluindo `record_hash` e campos de assinatura)
     /// em um [`Cbor::Map`] canônico. Campos opcionais ACAL (`acal_digest`, `acal_tau_status`,
-    /// `acal_provenance`) são incluídos apenas quando presentes, preservando paridade byte a byte com v1.
+    /// `acal_provenance`) e AACA (`aaca_epistemic_state`, `aaca_formal_proof_digest`,
+    /// `aaca_formal_proof_property_id`, `aaca_formal_proof_artifact_hash`) são incluídos apenas
+    /// quando presentes, preservando paridade byte a byte com v1 e v2.
     pub fn to_unsigned_cbor(&self) -> Cbor {
         let mut pairs = vec![
             ("name".into(), Cbor::Text(self.name.clone())),
@@ -453,6 +463,24 @@ impl AttestationRecord {
         }
         if let Some(ref p) = self.acal_provenance {
             pairs.push(("acal_provenance".into(), Cbor::Text(p.clone())));
+        }
+        if let Some(ref s) = self.aaca_epistemic_state {
+            pairs.push(("aaca_epistemic_state".into(), Cbor::Text(s.clone())));
+        }
+        if let Some(ref d) = self.aaca_formal_proof_digest {
+            pairs.push(("aaca_formal_proof_digest".into(), Cbor::Text(d.clone())));
+        }
+        if let Some(ref id) = self.aaca_formal_proof_property_id {
+            pairs.push((
+                "aaca_formal_proof_property_id".into(),
+                Cbor::Text(id.clone()),
+            ));
+        }
+        if let Some(ref h) = self.aaca_formal_proof_artifact_hash {
+            pairs.push((
+                "aaca_formal_proof_artifact_hash".into(),
+                Cbor::Text(h.clone()),
+            ));
         }
         Cbor::Map(pairs)
     }
@@ -534,6 +562,10 @@ impl AttestationRecord {
             "acal_digest",
             "acal_tau_status",
             "acal_provenance",
+            "aaca_epistemic_state",
+            "aaca_formal_proof_digest",
+            "aaca_formal_proof_property_id",
+            "aaca_formal_proof_artifact_hash",
         ];
 
         let mut map = BTreeMap::new();
@@ -594,6 +626,10 @@ impl AttestationRecord {
             acal_digest: get_opt_text("acal_digest")?,
             acal_tau_status: get_opt_text("acal_tau_status")?,
             acal_provenance: get_opt_text("acal_provenance")?,
+            aaca_epistemic_state: get_opt_text("aaca_epistemic_state")?,
+            aaca_formal_proof_digest: get_opt_text("aaca_formal_proof_digest")?,
+            aaca_formal_proof_property_id: get_opt_text("aaca_formal_proof_property_id")?,
+            aaca_formal_proof_artifact_hash: get_opt_text("aaca_formal_proof_artifact_hash")?,
         };
 
         if let Some(ref rh) = rec.record_hash {
@@ -1133,7 +1169,74 @@ mod tests {
             acal_digest: None,
             acal_tau_status: None,
             acal_provenance: None,
+            aaca_epistemic_state: None,
+            aaca_formal_proof_digest: None,
+            aaca_formal_proof_property_id: None,
+            aaca_formal_proof_artifact_hash: None,
         }
+    }
+
+    #[test]
+    fn aaca_fields_are_canonical_in_cbor_and_preserve_v1_v2_compatibility() {
+        let v1 = sample_record();
+        let v1_cbor = v1.to_unsigned_canonical_cbor();
+        let v1_digest = v1.compute_digest();
+
+        // Registro v1 sem campos ACAL/AACA mantém exatamente as 9 chaves canônicas.
+        let Cbor::Map(v1_pairs) = decode_canonical(&v1_cbor).unwrap() else {
+            panic!("esperado Cbor::Map para v1");
+        };
+        assert_eq!(v1_pairs.len(), 9);
+        assert!(!v1_pairs
+            .iter()
+            .any(|(k, _)| k.starts_with("aaca_") || k.starts_with("acal_")));
+
+        // Registro v2 com apenas campos ACAL omite campos AACA quando None.
+        let mut v2 = sample_record();
+        v2.acal_digest = Some(format!("blake3:{}", "a".repeat(64)));
+        v2.acal_tau_status = Some("CONFIRMADO".into());
+        v2.acal_provenance = Some("hardware_attested".into());
+        let v2_cbor = v2.to_unsigned_canonical_cbor();
+        let v2_digest = v2.compute_digest();
+        let Cbor::Map(v2_pairs) = decode_canonical(&v2_cbor).unwrap() else {
+            panic!("esperado Cbor::Map para v2");
+        };
+        assert_eq!(v2_pairs.len(), 12);
+        assert!(!v2_pairs.iter().any(|(k, _)| k.starts_with("aaca_")));
+
+        // Registro com os 4 campos AACA altera o digest canônico e realiza round-trip CBOR.
+        let mut aaca = v2.clone();
+        aaca.aaca_epistemic_state = Some("FORMALLY_VERIFIED".into());
+        aaca.aaca_formal_proof_digest = Some("c".repeat(64));
+        aaca.aaca_formal_proof_property_id = Some("AACA-A3-CONVEXITY".into());
+        aaca.aaca_formal_proof_artifact_hash = Some(aaca.artifact_hash.clone());
+        let aaca_digest = aaca.compute_digest();
+        assert_ne!(aaca_digest, v1_digest);
+        assert_ne!(aaca_digest, v2_digest);
+
+        aaca.record_hash = Some(aaca_digest.to_hex());
+        let aaca_cbor = aaca.to_canonical_cbor();
+        let decoded = AttestationRecord::from_canonical_cbor(&aaca_cbor).unwrap();
+        assert_eq!(decoded, aaca);
+
+        // Adulterar qualquer campo AACA mantendo o record_hash original falha em from_canonical_cbor.
+        let mut tampered_proof = aaca.clone();
+        tampered_proof.aaca_formal_proof_digest = Some("d".repeat(64));
+        assert_ne!(tampered_proof.compute_digest(), aaca_digest);
+        let bad_proof_cbor = tampered_proof.to_canonical_cbor();
+        assert!(matches!(
+            AttestationRecord::from_canonical_cbor(&bad_proof_cbor),
+            Err(AttestationError::InvalidRecordHash { .. })
+        ));
+
+        let mut tampered_artifact = aaca.clone();
+        tampered_artifact.aaca_formal_proof_artifact_hash = Some("0".repeat(64));
+        assert_ne!(tampered_artifact.compute_digest(), aaca_digest);
+        let bad_artifact_cbor = tampered_artifact.to_canonical_cbor();
+        assert!(matches!(
+            AttestationRecord::from_canonical_cbor(&bad_artifact_cbor),
+            Err(AttestationError::InvalidRecordHash { .. })
+        ));
     }
 
     #[test]
