@@ -221,6 +221,9 @@ importers:
       '@arkhe/i18n-pt-br':
         specifier: workspace:*
         version: link:../../packages/i18n-pt-br
+      '@arkhe/offline-web-policy':
+        specifier: workspace:*
+        version: link:../../packages/offline-web-policy
       '@arkhe/preflight-a11y':
         specifier: workspace:*
         version: link:../../packages/preflight-a11y/dist

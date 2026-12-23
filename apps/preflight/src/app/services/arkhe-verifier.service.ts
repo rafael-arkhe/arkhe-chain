@@ -1,4 +1,5 @@
 import {DestroyRef, Injectable, InjectionToken, inject} from '@angular/core';
+import {createTrustedWorkerScriptUrl} from '@arkhe/offline-web-policy/trusted-types';
 import {
   ArkheLedger,
   C2PAManifestDetail,
@@ -445,9 +446,14 @@ export class ArkheVerifierService {
 
     const instance: PreflightWorkerLike = this.customWorkerFactory
       ? this.customWorkerFactory()
-      : (new Worker(new URL('./preflight-verifier.worker', import.meta.url), {
-          type: 'module'
-        }) as unknown as PreflightWorkerLike);
+      : (new Worker(
+          createTrustedWorkerScriptUrl(
+            new URL('./preflight-verifier.worker', import.meta.url),
+          ) as unknown as URL,
+          {
+            type: 'module'
+          },
+        ) as unknown as PreflightWorkerLike);
 
     instance.onmessage = (event: MessageEvent<PreflightWorkerResponse>) => {
       this.handleWorkerMessage(event.data);

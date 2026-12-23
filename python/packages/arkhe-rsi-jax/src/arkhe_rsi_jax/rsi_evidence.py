@@ -67,6 +67,14 @@ ACAL_CALIBRATION_KEYS_ORDERED = (
     "seed_count",
     "tau_status",
 )
+ACAL_CALIBRATION_OPTIONAL_KEYS = frozenset({"conformal_shift"})
+CONFORMAL_SHIFT_METRICS_KEYS_ORDERED = (
+    "calibration_size",
+    "empirical_coverage_bps",
+    "max_coverage_erosion_bps",
+    "nominal_coverage_bps",
+    "shift_coverage_bps",
+)
 ACAL_ALLOWED_PROVENANCES = frozenset(
     {
         "hardware_attested",
@@ -86,6 +94,10 @@ ACAL_IN_MEMORY_ALLOWED_TAU_LABELS = frozenset({"DERIVADO", "HIPÓTESE"})
 ACAL_PROMOTION_MIN_SEEDS = 20
 DEFAULT_MAX_ECE_REGRESSION_BPS = 500
 DEFAULT_MAX_ECE_BPS = 5_000
+DEFAULT_NOMINAL_COVERAGE_BPS = 9_000
+DEFAULT_MAX_COVERAGE_EROSION_BPS = 200
+DEFAULT_MIN_CONFORMAL_CALIBRATION_SIZE = 5
+REJECTED_COVERAGE_EROSION_REASON = "REJECTED_COVERAGE_EROSION"
 EVAL_RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 EVAL_RECEIPT_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 PROVENANCE_SCHEMA_VERSION = "arkhe.rsi.provenance.v1"
@@ -518,11 +530,113 @@ def compute_ece_brier_fixed_point(
 
 
 @dataclass(frozen=True)
+class ConformalShiftMetrics:
+    """Contrato determinístico em ponto fixo para cobertura conformal sob shift (AACA-I4/I11, Seam S3)."""
+
+    nominal_coverage_bps: int
+    empirical_coverage_bps: int
+    shift_coverage_bps: int
+    calibration_size: int
+    max_coverage_erosion_bps: int = DEFAULT_MAX_COVERAGE_EROSION_BPS
+
+    @property
+    def min_required_coverage_bps(self) -> int:
+        return max(0, int(self.nominal_coverage_bps) - int(self.max_coverage_erosion_bps))
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> ConformalShiftMetrics:
+        if not isinstance(raw, Mapping):
+            raise SchemaValidationError(
+                "conformal_shift deve ser um objeto JSON",
+                reason="invalid_conformal_shift",
+            )
+        if tuple(sorted(raw.keys())) != CONFORMAL_SHIFT_METRICS_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"Chaves de conformal_shift incompatíveis: esperado "
+                f"{CONFORMAL_SHIFT_METRICS_KEYS_ORDERED}, obtido {tuple(sorted(raw.keys()))}",
+                reason="invalid_conformal_shift_keys",
+            )
+        metrics = cls(
+            nominal_coverage_bps=raw["nominal_coverage_bps"],
+            empirical_coverage_bps=raw["empirical_coverage_bps"],
+            shift_coverage_bps=raw["shift_coverage_bps"],
+            calibration_size=raw["calibration_size"],
+            max_coverage_erosion_bps=raw["max_coverage_erosion_bps"],
+        )
+        metrics.validate()
+        return metrics
+
+    @classmethod
+    def coerce(
+        cls,
+        value: ConformalShiftMetrics | Mapping[str, Any],
+    ) -> ConformalShiftMetrics:
+        if isinstance(value, cls):
+            value.validate()
+            return value
+        if isinstance(value, Mapping):
+            return cls.from_mapping(value)
+        raise SchemaValidationError(
+            f"Tipo não suportado para conformal_shift: {type(value)!r}",
+            reason="invalid_conformal_shift",
+        )
+
+    def validate(self) -> None:
+        if not _is_strict_int(self.nominal_coverage_bps) or not (
+            1 <= self.nominal_coverage_bps <= 10_000
+        ):
+            raise SchemaValidationError(
+                f"nominal_coverage_bps inválido (esperado inteiro em [1, 10000]): "
+                f"{self.nominal_coverage_bps!r}",
+                reason="invalid_conformal_nominal_coverage_bps",
+            )
+        if not _is_strict_int(self.empirical_coverage_bps) or not (
+            0 <= self.empirical_coverage_bps <= 10_000
+        ):
+            raise SchemaValidationError(
+                f"empirical_coverage_bps inválido (esperado inteiro em [0, 10000]): "
+                f"{self.empirical_coverage_bps!r}",
+                reason="invalid_conformal_empirical_coverage_bps",
+            )
+        if not _is_strict_int(self.shift_coverage_bps) or not (
+            0 <= self.shift_coverage_bps <= 10_000
+        ):
+            raise SchemaValidationError(
+                f"shift_coverage_bps inválido (esperado inteiro em [0, 10000]): "
+                f"{self.shift_coverage_bps!r}",
+                reason="invalid_conformal_shift_coverage_bps",
+            )
+        if not _is_strict_int(self.calibration_size) or not (1 <= self.calibration_size <= U64_MAX):
+            raise SchemaValidationError(
+                f"calibration_size inválido (esperado inteiro >= 1): {self.calibration_size!r}",
+                reason="invalid_conformal_calibration_size",
+            )
+        if not _is_strict_int(self.max_coverage_erosion_bps) or not (
+            0 <= self.max_coverage_erosion_bps <= self.nominal_coverage_bps
+        ):
+            raise SchemaValidationError(
+                f"max_coverage_erosion_bps inválido (esperado inteiro em "
+                f"[0, {self.nominal_coverage_bps}]): {self.max_coverage_erosion_bps!r}",
+                reason="invalid_conformal_max_coverage_erosion_bps",
+            )
+
+    def to_dict(self) -> dict[str, int]:
+        self.validate()
+        return {
+            "calibration_size": int(self.calibration_size),
+            "empirical_coverage_bps": int(self.empirical_coverage_bps),
+            "max_coverage_erosion_bps": int(self.max_coverage_erosion_bps),
+            "nominal_coverage_bps": int(self.nominal_coverage_bps),
+            "shift_coverage_bps": int(self.shift_coverage_bps),
+        }
+
+
+@dataclass(frozen=True)
 class AcalCalibrationMetrics:
-    """Contrato determinístico em ponto fixo para calibração metacognitiva e ablação ACAL.
+    """Contrato determinístico em ponto fixo para calibração metacognitiva, conformal e ablação ACAL.
 
     Alinhado à disciplina epistemológica ``τ`` de
-    ``cognition/arkhe-cognition-bridge/src/acal.rs``:
+    ``cognition/arkhe-cognition-bridge/src/acal.rs`` e aos invariantes ``AACA-I4``/``AACA-I11``:
     ``provenance == "in_memory_simulation"`` permite somente ``DERIVADO`` ou ``HIPÓTESE``.
     """
 
@@ -532,6 +646,7 @@ class AcalCalibrationMetrics:
     seed_count: int
     provenance: str = "in_memory_simulation"
     tau_status: str = "DERIVADO"
+    conformal_shift: ConformalShiftMetrics | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> AcalCalibrationMetrics:
@@ -540,12 +655,19 @@ class AcalCalibrationMetrics:
                 "acal_calibration deve ser um objeto JSON",
                 reason="invalid_acal_calibration",
             )
-        if tuple(sorted(raw.keys())) != ACAL_CALIBRATION_KEYS_ORDERED:
+        raw_keys = set(raw.keys())
+        required_keys = set(ACAL_CALIBRATION_KEYS_ORDERED)
+        allowed_keys = required_keys | ACAL_CALIBRATION_OPTIONAL_KEYS
+        if not required_keys.issubset(raw_keys) or not raw_keys.issubset(allowed_keys):
             raise SchemaValidationError(
                 f"Chaves de acal_calibration incompatíveis: esperado "
-                f"{ACAL_CALIBRATION_KEYS_ORDERED}, obtido {tuple(sorted(raw.keys()))}",
+                f"{ACAL_CALIBRATION_KEYS_ORDERED} (opcional: {sorted(ACAL_CALIBRATION_OPTIONAL_KEYS)}), "
+                f"obtido {tuple(sorted(raw.keys()))}",
                 reason="invalid_acal_calibration_keys",
             )
+        conformal_shift: ConformalShiftMetrics | None = None
+        if "conformal_shift" in raw:
+            conformal_shift = ConformalShiftMetrics.coerce(raw["conformal_shift"])
         metrics = cls(
             ece_bps=raw["ece_bps"],
             brier_ppm=raw["brier_ppm"],
@@ -553,6 +675,7 @@ class AcalCalibrationMetrics:
             seed_count=raw["seed_count"],
             provenance=raw["provenance"],
             tau_status=raw["tau_status"],
+            conformal_shift=conformal_shift,
         )
         metrics.validate()
         return metrics
@@ -614,10 +737,18 @@ class AcalCalibrationMetrics:
                 f"(permitido apenas DERIVADO ou HIPÓTESE)",
                 reason="invalid_provenance_tau",
             )
+        if self.conformal_shift is not None:
+            if not isinstance(self.conformal_shift, ConformalShiftMetrics):
+                raise SchemaValidationError(
+                    f"conformal_shift deve ser ConformalShiftMetrics, recebido: "
+                    f"{type(self.conformal_shift)!r}",
+                    reason="invalid_conformal_shift",
+                )
+            self.conformal_shift.validate()
 
-    def to_dict(self) -> dict[str, int | str]:
+    def to_dict(self) -> dict[str, Any]:
         self.validate()
-        return {
+        payload: dict[str, Any] = {
             "ablation_delta_e6": int(self.ablation_delta_e6),
             "brier_ppm": int(self.brier_ppm),
             "ece_bps": int(self.ece_bps),
@@ -625,16 +756,23 @@ class AcalCalibrationMetrics:
             "seed_count": int(self.seed_count),
             "tau_status": str(self.tau_status),
         }
+        if self.conformal_shift is not None:
+            payload["conformal_shift"] = self.conformal_shift.to_dict()
+        return dict(sorted(payload.items()))
 
 
 @dataclass(frozen=True)
 class AcalCalibrationGatePolicy:
-    """Política fail-closed do gate de calibração e ablação ACAL."""
+    """Política fail-closed do gate de calibração ECE, cobertura conformal sob shift e ablação ACAL."""
 
     max_ece_regression_bps: int = DEFAULT_MAX_ECE_REGRESSION_BPS
     max_ece_bps: int = DEFAULT_MAX_ECE_BPS
     min_seed_count: int = 1
     min_ablation_delta_e6: int | None = None
+    target_coverage_bps: int | None = None
+    max_coverage_erosion_bps: int | None = None
+    min_conformal_calibration_size: int = DEFAULT_MIN_CONFORMAL_CALIBRATION_SIZE
+    require_conformal_shift: bool = False
 
     def validate(self) -> None:
         if not _is_strict_int(self.max_ece_regression_bps) or not (
@@ -662,11 +800,50 @@ class AcalCalibrationGatePolicy:
                 f"min_ablation_delta_e6 inválido: {self.min_ablation_delta_e6!r}",
                 reason="invalid_acal_gate_policy",
             )
+        if self.target_coverage_bps is not None and (
+            not _is_strict_int(self.target_coverage_bps)
+            or not (1 <= self.target_coverage_bps <= 10_000)
+        ):
+            raise SchemaValidationError(
+                f"target_coverage_bps inválido: {self.target_coverage_bps!r}",
+                reason="invalid_acal_gate_policy",
+            )
+        if self.max_coverage_erosion_bps is not None and (
+            not _is_strict_int(self.max_coverage_erosion_bps)
+            or not (0 <= self.max_coverage_erosion_bps <= 10_000)
+        ):
+            raise SchemaValidationError(
+                f"max_coverage_erosion_bps inválido: {self.max_coverage_erosion_bps!r}",
+                reason="invalid_acal_gate_policy",
+            )
+        if (
+            self.target_coverage_bps is not None
+            and self.max_coverage_erosion_bps is not None
+            and self.max_coverage_erosion_bps > self.target_coverage_bps
+        ):
+            raise SchemaValidationError(
+                f"max_coverage_erosion_bps ({self.max_coverage_erosion_bps}) excede "
+                f"target_coverage_bps ({self.target_coverage_bps})",
+                reason="invalid_acal_gate_policy",
+            )
+        if (
+            not _is_strict_int(self.min_conformal_calibration_size)
+            or self.min_conformal_calibration_size < 1
+        ):
+            raise SchemaValidationError(
+                f"min_conformal_calibration_size inválido: {self.min_conformal_calibration_size!r}",
+                reason="invalid_acal_gate_policy",
+            )
+        if not isinstance(self.require_conformal_shift, bool):
+            raise SchemaValidationError(
+                f"require_conformal_shift inválido: {self.require_conformal_shift!r}",
+                reason="invalid_acal_gate_policy",
+            )
 
 
 @dataclass(frozen=True)
 class AcalCalibrationGateVerdict:
-    """Veredito estruturado e fail-closed da avaliação do gate ACAL."""
+    """Veredito estruturado e fail-closed da avaliação do gate ACAL (ECE + conformal sob shift)."""
 
     accepted: bool
     aborted: bool
@@ -676,9 +853,14 @@ class AcalCalibrationGateVerdict:
     baseline_ece_bps: int
     candidate_ece_bps: int
     max_ece_regression_bps: int
+    target_coverage_bps: int | None = None
+    max_coverage_erosion_bps: int | None = None
+    empirical_coverage_bps: int | None = None
+    shift_coverage_bps: int | None = None
+    conformal_calibration_size: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "aborted": bool(self.aborted),
             "accepted": bool(self.accepted),
             "baseline_ece_bps": int(self.baseline_ece_bps),
@@ -688,6 +870,17 @@ class AcalCalibrationGateVerdict:
             "max_ece_regression_bps": int(self.max_ece_regression_bps),
             "reason": self.reason,
         }
+        if self.target_coverage_bps is not None:
+            payload["target_coverage_bps"] = int(self.target_coverage_bps)
+        if self.max_coverage_erosion_bps is not None:
+            payload["max_coverage_erosion_bps"] = int(self.max_coverage_erosion_bps)
+        if self.empirical_coverage_bps is not None:
+            payload["empirical_coverage_bps"] = int(self.empirical_coverage_bps)
+        if self.shift_coverage_bps is not None:
+            payload["shift_coverage_bps"] = int(self.shift_coverage_bps)
+        if self.conformal_calibration_size is not None:
+            payload["conformal_calibration_size"] = int(self.conformal_calibration_size)
+        return dict(sorted(payload.items()))
 
 
 def evaluate_acal_calibration_gate(
@@ -699,14 +892,20 @@ def evaluate_acal_calibration_gate(
     max_ece_bps: int | None = None,
     min_seed_count: int | None = None,
     min_ablation_delta_e6: int | None = None,
+    target_coverage_bps: int | None = None,
+    max_coverage_erosion_bps: int | None = None,
+    min_conformal_calibration_size: int | None = None,
+    require_conformal_shift: bool | None = None,
 ) -> AcalCalibrationGateVerdict:
-    """Avalia o gate fail-closed de calibração metacognitiva e ablação ACAL.
+    """Avalia o gate fail-closed de calibração metacognitiva, conformal sob shift e ablação ACAL.
 
     Rejeita (``accepted=False``, ``aborted=True``) sempre que:
     - ``candidate.seed_count < min_seed_count``;
     - ``candidate.ece_bps > baseline.ece_bps + max_ece_regression_bps``;
     - ``candidate.ece_bps > max_ece_bps``;
-    - ``min_ablation_delta_e6`` for definido e ``candidate.ablation_delta_e6 < min_ablation_delta_e6``.
+    - ``min_ablation_delta_e6`` for definido e ``candidate.ablation_delta_e6 < min_ablation_delta_e6``;
+    - a cobertura conformal sob shift (``AACA-I4``/``AACA-I11``, Seam ``S3``) violar
+      ``target_coverage_bps - max_coverage_erosion_bps`` (``REJECTED_COVERAGE_EROSION``).
 
     Também falha fechado com ``SchemaValidationError`` se ``baseline`` ou ``candidate``
     violarem o esquema ou a disciplina epistemológica ``τ``.
@@ -728,11 +927,82 @@ def evaluate_acal_calibration_gate(
             if min_ablation_delta_e6 is None
             else min_ablation_delta_e6
         ),
+        target_coverage_bps=(
+            base_policy.target_coverage_bps
+            if target_coverage_bps is None
+            else target_coverage_bps
+        ),
+        max_coverage_erosion_bps=(
+            base_policy.max_coverage_erosion_bps
+            if max_coverage_erosion_bps is None
+            else max_coverage_erosion_bps
+        ),
+        min_conformal_calibration_size=(
+            base_policy.min_conformal_calibration_size
+            if min_conformal_calibration_size is None
+            else min_conformal_calibration_size
+        ),
+        require_conformal_shift=(
+            base_policy.require_conformal_shift
+            if require_conformal_shift is None
+            else require_conformal_shift
+        ),
     )
     eff_policy.validate()
 
     ece_delta = cand_metrics.ece_bps - base_metrics.ece_bps
     brier_delta = cand_metrics.brier_ppm - base_metrics.brier_ppm
+
+    conformal = cand_metrics.conformal_shift
+    conformal_active = (
+        conformal is not None
+        or eff_policy.require_conformal_shift
+        or eff_policy.target_coverage_bps is not None
+        or eff_policy.max_coverage_erosion_bps is not None
+    )
+    eff_target_coverage_bps: int | None = None
+    eff_max_coverage_erosion_bps: int | None = None
+    empirical_coverage_bps: int | None = None
+    shift_coverage_bps: int | None = None
+    conformal_calibration_size: int | None = None
+    conformal_eroded = False
+
+    if conformal_active:
+        if conformal is None:
+            eff_target_coverage_bps = (
+                eff_policy.target_coverage_bps
+                if eff_policy.target_coverage_bps is not None
+                else DEFAULT_NOMINAL_COVERAGE_BPS
+            )
+            eff_max_coverage_erosion_bps = (
+                eff_policy.max_coverage_erosion_bps
+                if eff_policy.max_coverage_erosion_bps is not None
+                else DEFAULT_MAX_COVERAGE_EROSION_BPS
+            )
+            conformal_eroded = True
+        else:
+            eff_target_coverage_bps = (
+                eff_policy.target_coverage_bps
+                if eff_policy.target_coverage_bps is not None
+                else conformal.nominal_coverage_bps
+            )
+            eff_max_coverage_erosion_bps = (
+                eff_policy.max_coverage_erosion_bps
+                if eff_policy.max_coverage_erosion_bps is not None
+                else conformal.max_coverage_erosion_bps
+            )
+            empirical_coverage_bps = conformal.empirical_coverage_bps
+            shift_coverage_bps = conformal.shift_coverage_bps
+            conformal_calibration_size = conformal.calibration_size
+            min_required_coverage_bps = max(
+                0, eff_target_coverage_bps - eff_max_coverage_erosion_bps
+            )
+            if (
+                conformal.calibration_size < eff_policy.min_conformal_calibration_size
+                or conformal.shift_coverage_bps < min_required_coverage_bps
+                or conformal.empirical_coverage_bps < min_required_coverage_bps
+            ):
+                conformal_eroded = True
 
     reason: str | None = None
     if cand_metrics.seed_count < eff_policy.min_seed_count:
@@ -746,6 +1016,8 @@ def evaluate_acal_calibration_gate(
         and cand_metrics.ablation_delta_e6 < eff_policy.min_ablation_delta_e6
     ):
         reason = "acal_ablation_sensitivity_insufficient"
+    elif conformal_eroded:
+        reason = REJECTED_COVERAGE_EROSION_REASON
 
     rejected = reason is not None
     return AcalCalibrationGateVerdict(
@@ -757,6 +1029,11 @@ def evaluate_acal_calibration_gate(
         baseline_ece_bps=base_metrics.ece_bps,
         candidate_ece_bps=cand_metrics.ece_bps,
         max_ece_regression_bps=eff_policy.max_ece_regression_bps,
+        target_coverage_bps=eff_target_coverage_bps,
+        max_coverage_erosion_bps=eff_max_coverage_erosion_bps,
+        empirical_coverage_bps=empirical_coverage_bps,
+        shift_coverage_bps=shift_coverage_bps,
+        conformal_calibration_size=conformal_calibration_size,
     )
 
 

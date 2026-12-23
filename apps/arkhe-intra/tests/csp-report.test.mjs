@@ -546,7 +546,7 @@ test('xss-gate --export-telemetry exporta determinísticamente trusted-types-tel
         'document-uri': `${SELF_ORIGIN}/assistente`,
       },
       SELF_ORIGIN,
-      { dataDir, now: t0 },
+      { dataDir, now: t0, appScope: 'arkhe-intra' },
     );
     closeCspReportStore(dataDir);
 
@@ -584,6 +584,7 @@ test('xss-gate --export-telemetry exporta determinísticamente trusted-types-tel
     assert.equal(secondRaw, firstRaw, 'exportação de telemetria 7d deve ser determinística byte a byte');
 
     const exported = JSON.parse(firstRaw);
+    assert.equal(exported.app_scope, 'arkhe-intra');
     assert.equal(exported.window_days, 7);
     assert.equal(exported.violations_legitimate, 0);
     assert.ok(
@@ -621,7 +622,7 @@ test('xss-gate --export-telemetry exporta determinísticamente trusted-types-tel
         'document-uri': `${SELF_ORIGIN}/documentos`,
       },
       SELF_ORIGIN,
-      { dataDir, now: t0 + 3 * DAY_MS },
+      { dataDir, now: t0 + 3 * DAY_MS, appScope: 'arkhe-intra' },
     );
     closeCspReportStore(dataDir);
 

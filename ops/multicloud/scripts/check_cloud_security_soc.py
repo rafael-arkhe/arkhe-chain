@@ -144,6 +144,29 @@ REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
     ("ArkheSocArkheAskScrapeDown", 'up{job="arkhe-ask"} == 0'),
 )
 
+SOC_MITRE_ATLAS_TACTIC_MISSING = "SOC_MITRE_ATLAS_TACTIC_MISSING"
+
+REQUIRED_MITRE_ATLAS_TACTICS: tuple[str, ...] = (
+    "collection",
+    "discovery",
+    "defense_evasion",
+    "exfiltration",
+    "impact",
+)
+
+REQUIRED_MITRE_ATLAS_TACTIC_ALERTS: dict[str, tuple[str, ...]] = {
+    "collection": ("ArkheSocRagSecurityCollectionSpike",),
+    "discovery": ("ArkheSocFalcoDiscoveryDetected",),
+    "defense_evasion": ("ArkheSocIndicatorRemovalDetected",),
+    "exfiltration": ("ArkheSocAiEgressDlpExfiltrationDetected",),
+    "impact": (
+        "ArkheSocAiCostHarvestingSpike",
+        "ArkheSocAiDenialOfServiceSaturation",
+        "ArkheSocRagChaffPoisoningSpike",
+        "ArkheSocL10QuarantineActive",
+    ),
+}
+
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
@@ -1362,7 +1385,6 @@ def audit_falco_and_prometheus_soc(
                 ind_alert not in found_alerts_by_name
                 or ind_falco_rule not in found_alerts_by_name[ind_alert]
                 or ind_labels.get("category") != "defense_evasion"
-                or ind_labels.get("mitre_atlas_tactic") != "defense_evasion"
                 or ind_labels.get("mitre_atlas_technique") != "indicator_removal"
                 or ind_labels.get("severity") != "critical"
                 or str(ind_labels.get("soc", "")).lower() != "true"
@@ -1411,6 +1433,51 @@ def audit_falco_and_prometheus_soc(
                         ),
                     )
                 )
+
+            declared_tactics: set[str] = set()
+            for rule_obj in found_alert_rules_by_name.values():
+                rule_labels = (
+                    rule_obj.get("labels")
+                    if isinstance(rule_obj, dict) and isinstance(rule_obj.get("labels"), dict)
+                    else {}
+                )
+                tactic_val = str(rule_labels.get("mitre_atlas_tactic", "")).strip()
+                if tactic_val:
+                    declared_tactics.add(tactic_val)
+
+            for req_tactic in REQUIRED_MITRE_ATLAS_TACTICS:
+                if req_tactic not in declared_tactics:
+                    findings.append(
+                        Finding(
+                            SOC_MITRE_ATLAS_TACTIC_MISSING,
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Tática MITRE ATLAS obrigatória `{req_tactic}` "
+                                "(labels.mitre_atlas_tactic) não está coberta em "
+                                "soc-security-rules.yml."
+                            ),
+                        )
+                    )
+                for req_alert in REQUIRED_MITRE_ATLAS_TACTIC_ALERTS.get(req_tactic, ()):
+                    rule_obj = found_alert_rules_by_name.get(req_alert)
+                    if not isinstance(rule_obj, dict):
+                        continue
+                    rule_labels = (
+                        rule_obj.get("labels") if isinstance(rule_obj.get("labels"), dict) else {}
+                    )
+                    actual_tactic = str(rule_labels.get("mitre_atlas_tactic", "")).strip()
+                    if actual_tactic != req_tactic:
+                        findings.append(
+                            Finding(
+                                SOC_MITRE_ATLAS_TACTIC_MISSING,
+                                _rel(soc_rules_path, base),
+                                (
+                                    f"Alerta SOC `{req_alert}` deve declarar "
+                                    f"`labels.mitre_atlas_tactic: {req_tactic}` "
+                                    f"(obtido: `{actual_tactic or '<ausente>'}`)."
+                                ),
+                            )
+                        )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():

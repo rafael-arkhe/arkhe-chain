@@ -52,6 +52,7 @@ AACA_LEAN_VERDICT_CODES: dict[int, str] = {
     36: "ERR_AACA_RL_KERNEL",
     37: "ERR_AACA_RL_SAFETY_FLOOR",
     38: "ERR_AACA_VANILLA_GAP_MISSING",
+    39: "ERR_AACA_UNSCOPED_PROOF",
 }
 
 
@@ -66,6 +67,7 @@ class AacaLeanVerdictCode(IntEnum):
     ERR_AACA_RL_KERNEL = 36
     ERR_AACA_RL_SAFETY_FLOOR = 37
     ERR_AACA_VANILLA_GAP_MISSING = 38
+    ERR_AACA_UNSCOPED_PROOF = 39
 
 
 class AacaEpistemicState(str, Enum):
@@ -87,6 +89,7 @@ class AacaPromotionStatus(str, Enum):
     REJECTED_INVALID_FORMAL_CERT = "REJECTED_INVALID_FORMAL_CERT"
     REJECTED_CERT_DIGEST_MISMATCH = "REJECTED_CERT_DIGEST_MISMATCH"
     REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
+    REJECTED_UNSCOPED_PROOF = "REJECTED_UNSCOPED_PROOF"
 
 
 class AacaFormalBridgeError(ValueError):
@@ -251,6 +254,10 @@ def _is_valid_hex64(value: Any) -> bool:
     return isinstance(value, str) and bool(HEX64_RE.match(value))
 
 
+def _is_valid_artifact_hash(value: Any) -> bool:
+    return _is_valid_hex64(value) and value != AACA_ZERO_ARTIFACT_HASH
+
+
 def compute_formal_cert_digest(cert: AacaFormalCertificate) -> str:
     """Calcula o digest SHA-256 canônico (domínio separado) de `AacaFormalCertificate`."""
     payload = {
@@ -369,6 +376,30 @@ def validate_rl_policy_safety(spec: RlPolicySafetyCertSpec) -> AacaLeanVerdictCo
     return AacaLeanVerdictCode.OK
 
 
+def validate_proof_scope(cert: AacaFormalCertificate) -> AacaLeanVerdictCode:
+    """Valida o escopo formal da prova (Seam S2) em modo fail-closed.
+
+    Espelha `AacaFormalVerification.validateProofScopeC` exigindo:
+    - `property_id` string não vazia (após strip);
+    - `assumptions` não vazia e sem entradas em branco;
+    - `artifact_hash` SHA-256 hexadecimal de 64 caracteres minúsculos não-zero;
+    - `lean_module == AACA_LEAN_MODULE_CANONICAL`.
+    """
+    if not isinstance(cert.property_id, str) or not cert.property_id.strip():
+        return AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+    if (
+        not isinstance(cert.assumptions, (tuple, list))
+        or len(cert.assumptions) < AACA_MIN_FORMAL_ASSUMPTIONS
+        or any(not isinstance(a, str) or not a.strip() for a in cert.assumptions)
+    ):
+        return AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+    if not _is_valid_artifact_hash(cert.artifact_hash):
+        return AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+    if cert.lean_module != AACA_LEAN_MODULE_CANONICAL:
+        return AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+    return AacaLeanVerdictCode.OK
+
+
 def validate_aaca_formal_certificate(
     cert: AacaFormalCertificate,
     *,
@@ -377,17 +408,9 @@ def validate_aaca_formal_certificate(
     """Valida certificado formal AACA completo (Seam S2 + VJP + Atenção + RL)."""
     if not has_vanilla_gap:
         return AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING
-    if (
-        not isinstance(cert.property_id, str)
-        or not cert.property_id.strip()
-        or not _is_valid_hex64(cert.artifact_hash)
-        or cert.artifact_hash == AACA_ZERO_ARTIFACT_HASH
-        or cert.lean_module != AACA_LEAN_MODULE_CANONICAL
-        or not isinstance(cert.assumptions, (tuple, list))
-        or len(cert.assumptions) < AACA_MIN_FORMAL_ASSUMPTIONS
-        or any(not isinstance(item, str) or not item.strip() for item in cert.assumptions)
-    ):
-        return AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+    scope_code = validate_proof_scope(cert)
+    if scope_code is not AacaLeanVerdictCode.OK:
+        return scope_code
     vjp_code = validate_vjp_cert(cert.vjp_spec)
     if vjp_code is not AacaLeanVerdictCode.OK:
         return vjp_code
@@ -468,8 +491,13 @@ class AacaFormalBridge:
                     has_vanilla_gap=True,
                 )
                 if code is not AacaLeanVerdictCode.OK:
+                    rejection_status = (
+                        AacaPromotionStatus.REJECTED_UNSCOPED_PROOF
+                        if code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+                        else AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+                    )
                     return _reject(
-                        AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT,
+                        rejection_status,
                         code,
                         AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
                         (f"certificado formal Lean rejeitado: {code.name}",),
@@ -553,8 +581,13 @@ class AacaFormalBridge:
             has_vanilla_gap=True,
         )
         if lean_code is not AacaLeanVerdictCode.OK:
+            rejection_status = (
+                AacaPromotionStatus.REJECTED_UNSCOPED_PROOF
+                if lean_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+                else AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+            )
             return _reject(
-                AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT,
+                rejection_status,
                 lean_code,
                 AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
                 (f"certificado formal Lean falhou na validação: {lean_code.name}",),
