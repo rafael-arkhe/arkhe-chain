@@ -40,6 +40,8 @@ AACA_RECEIPT_REF_DOMAIN = b"ARKHE:AACA:COMPETENCE_RECEIPT_REF:v1\x00"
 REASON_REJECTED_NO_ADMISSION = "REJECTED_NO_ADMISSION"
 REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE = "REJECTED_INSUFFICIENT_EPISTEMIC_STATE"
 REASON_REJECTED_ALGORITHM_MISMATCH = "REJECTED_ALGORITHM_MISMATCH"
+REASON_REJECTED_CONTAINMENT_L5_ABSORBING = "REJECTED_CONTAINMENT_L5_ABSORBING"
+REASON_REJECTED_MISSING_FINALITY_RECEIPT = "REJECTED_MISSING_FINALITY_RECEIPT"
 REASON_REJECTED_UNRECONCILED_FAILURE = "REJECTED_UNRECONCILED_FAILURE"
 
 ContainmentLevel = Literal["L0", "L1", "L2", "L3", "L4", "L5"]
@@ -402,6 +404,7 @@ class SeamS6ReconciliationStatus(str, Enum):
     DIGEST_DIVERGENCE = "DIGEST_DIVERGENCE"
     CARD_INVALIDATED = "CARD_INVALIDATED"
     MISSING_RECEIPT = "MISSING_RECEIPT"
+    MISSING_OBSERVED_DIGESTS = "MISSING_OBSERVED_DIGESTS"
 
 
 @dataclass(frozen=True)
@@ -454,6 +457,7 @@ class SeamS5ActionGateBinder(Protocol):
         *,
         requested_containment_level: ContainmentLevel,
         algorithm_id: str | None = None,
+        require_signed_finality_receipt: bool = False,
     ) -> SeamS5BindingVerdict:
         """Valida em modo fail-closed se o recibo AACA autoriza execução sob o nível `L0–L5`."""
         ...
@@ -585,8 +589,10 @@ class DefaultSeamS5ActionGateBinder:
         *,
         requested_containment_level: ContainmentLevel,
         algorithm_id: str | None = None,
+        require_signed_finality_receipt: bool = False,
     ) -> SeamS5BindingVerdict:
         """Valida recibo AACA e suficiência de `derived_epistemic_state` para `L0–L5`."""
+        del require_signed_finality_receipt
         req_level = validate_containment_level(
             requested_containment_level,
             field_name="requested_containment_level",

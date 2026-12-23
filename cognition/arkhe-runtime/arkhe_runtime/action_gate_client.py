@@ -77,6 +77,13 @@ REASON_REJECTED_NO_ADMISSION_HEX = keccak256_hex(b"REJECTED_NO_ADMISSION")
 REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
     b"REJECTED_INSUFFICIENT_EPISTEMIC_STATE"
 )
+REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
+REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(
+    b"REJECTED_CONTAINMENT_L5_ABSORBING"
+)
+REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(
+    b"REJECTED_MISSING_FINALITY_RECEIPT"
+)
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
@@ -1814,6 +1821,8 @@ class ActionGateClient:
         model_registry: ModelWeightsRegistryProtocol | None = None,
         precomputed_envelope: InferenceEnvelope | None = None,
         proposal_hash: str | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
@@ -1824,6 +1833,7 @@ class ActionGateClient:
         - Assinatura/quote/envelope inválido retorna `REJECTED_INVALID_INFERENCE_RECEIPT`;
         - Nonce monotônico só avança quando o recibo é aprovado e ancorado.
         """
+        del aaca_competence_receipt, containment_level
         candidate_nonce = self._nonce + 1
         resolved_step_index = int(step_index)
         resolved_parents = tuple(str(parent) for parent in causal_parents)

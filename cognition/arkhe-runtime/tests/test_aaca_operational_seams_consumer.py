@@ -32,7 +32,10 @@ from arkhe_runtime.aaca_gates import (
 )
 from arkhe_runtime.aaca_operational_seams import (
     GATE_TO_OPERATIONAL_EPISTEMIC_STATE,
+    REASON_REJECTED_ALGORITHM_MISMATCH,
+    REASON_REJECTED_CONTAINMENT_L5_ABSORBING,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+    REASON_REJECTED_MISSING_FINALITY_RECEIPT,
     REASON_REJECTED_NO_ADMISSION,
     REASON_REJECTED_UNRECONCILED_FAILURE,
     AacaCompetenceReceiptRef,
@@ -49,7 +52,9 @@ from arkhe_runtime.aaca_operational_seams import (
 )
 from arkhe_runtime.action_gate_client import (
     REASON_APPROVED_HEX,
+    REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX,
+    REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX,
     REASON_REJECTED_NO_ADMISSION_HEX,
     TERMINAL_STATE_E_EXEC,
     TERMINAL_STATE_G_FAIL,
@@ -935,3 +940,249 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         fixture_l0["controller"].prepare_action(req_l0_rejected, now=NOW)
     assert exc_l0.value.reason == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
     assert exc_l0.value.invariant == "AACA-S5"
+
+
+def test_seam_s5_s6_fail_closed_l5_absorbing_algo_binding_bitllm_and_missing_observed_digests() -> (
+    None
+):
+    """Guardrail 1: falha imediatamente se qualquer uma das 4 guardas S5/S6 for removida."""
+    # 1. L5 absorvente: nunca admite execução autônoma mesmo com FORMALLY_VERIFIED e recibo assinado.
+    fixture_l5 = _make_governance_fixture(containment_level="L5", aaca_algorithm_id="A23")
+    controller_l5: OperationalGovernanceController = fixture_l5["controller"]
+    receipt_l5 = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("a"),
+        gate_verdicts_digest=_hex64("b"),
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        required_containment_level="L5",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("c"),
+    )
+    req_l5 = _make_request(
+        fixture_l5,
+        op_char="1",
+        prepare_id="prep-l5-absorbing",
+        idempotency_key="idem-l5-absorbing",
+        aaca_receipt=receipt_l5,
+        containment_level="L5",
+        aaca_algorithm_id="A23",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_l5:
+        controller_l5.prepare_action(req_l5, now=NOW)
+    assert exc_l5.value.reason == REASON_REJECTED_CONTAINMENT_L5_ABSORBING
+    assert exc_l5.value.invariant == "AACA-S5"
+
+    # 2a. Vinculação estrita de algorithm_id: recibo com algorithm_id=None sob envelope A3 deve falhar.
+    fixture_l2 = _make_governance_fixture(containment_level="L2", aaca_algorithm_id="A3")
+    controller_l2: OperationalGovernanceController = fixture_l2["controller"]
+    receipt_missing_algo = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("2"),
+        gate_verdicts_digest=_hex64("3"),
+        derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+        required_containment_level="L2",
+        algorithm_id=None,
+        gate_id="A-G2",
+        signed_finality_receipt_digest=_hex64("4"),
+    )
+    req_missing_algo = _make_request(
+        fixture_l2,
+        op_char="2",
+        prepare_id="prep-algo-none",
+        idempotency_key="idem-algo-none",
+        aaca_receipt=receipt_missing_algo,
+        containment_level="L2",
+        aaca_algorithm_id="A3",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_algo:
+        controller_l2.prepare_action(req_missing_algo, now=NOW)
+    assert exc_algo.value.reason == REASON_REJECTED_ALGORITHM_MISMATCH
+    assert exc_algo.value.invariant == "AACA-S5"
+
+    # 2b. Exigência de signed_finality_receipt_digest para nível >= L2 (ou require_signed_finality_receipt=True).
+    receipt_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("5"),
+        gate_verdicts_digest=_hex64("6"),
+        derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+        required_containment_level="L2",
+        algorithm_id="A3",
+        gate_id="A-G2",
+        signed_finality_receipt_digest=None,
+    )
+    req_no_finality = _make_request(
+        fixture_l2,
+        op_char="3",
+        prepare_id="prep-no-finality",
+        idempotency_key="idem-no-finality",
+        aaca_receipt=receipt_no_finality,
+        containment_level="L2",
+        aaca_algorithm_id="A3",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_finality:
+        controller_l2.prepare_action(req_no_finality, now=NOW)
+    assert exc_finality.value.reason == REASON_REJECTED_MISSING_FINALITY_RECEIPT
+    assert exc_finality.value.invariant == "AACA-S5"
+
+    binder = DefaultSeamS5ActionGateBinder()
+    l1_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("5"),
+        gate_verdicts_digest=_hex64("6"),
+        derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_TESTED,
+        required_containment_level="L1",
+        algorithm_id="A3",
+        gate_id="A-G2",
+        signed_finality_receipt_digest=None,
+    )
+    verdict_explicit_finality = binder.bind_action_gate(
+        l1_no_finality,
+        requested_containment_level="L1",
+        algorithm_id="A3",
+        require_signed_finality_receipt=True,
+    )
+    assert verdict_explicit_finality.admitted is False
+    assert verdict_explicit_finality.reason_code == REASON_REJECTED_MISSING_FINALITY_RECEIPT
+
+    # 3. Paridade Seam S5 em ActionGateClient.execute_action_with_bitllm:
+    #    bloqueia antes de invocar gateway.infer_and_sign ou _bitllm_executor e propaga campos aaca_*.
+    sim = LocalActionGateSimulator()
+    gateway_calls: list[str] = []
+    bitllm_exec_calls: list[str] = []
+
+    class _TrackingGateway:
+        def infer_and_sign(self, **kwargs: Any) -> Any:
+            gateway_calls.append(str(kwargs.get("proposal_hash", "")))
+            raise AssertionError("Gateway BitLLM não deve ser chamado quando Seam S5 rejeita")
+
+        def replay(self, **kwargs: Any) -> Any:
+            raise AssertionError("replay não esperado")
+
+    def _tracking_bitllm_exec(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes, envelope: Any
+    ) -> Any:
+        bitllm_exec_calls.append(action)
+        return sim.execute_with_bitllm(proposal_hash, action, nonce, prompt, envelope)
+
+    bitllm_client = ActionGateClient(
+        model_id=sim.model_id,
+        bitllm_gateway=_TrackingGateway(),  # type: ignore[arg-type]
+        bitllm_executor=_tracking_bitllm_exec,
+        require_aaca_receipt=True,
+        default_containment_level="L4",
+    )
+
+    # Sem recibo AACA -> bloqueado antes de chamar gateway/executor.
+    bitllm_missing = bitllm_client.execute_action_with_bitllm(
+        action="apply_aaca_bitllm_policy",
+        goal="stabilize_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.2, "network_latency": 5.0},
+        step_index=0,
+        seed="seed-s5-001",
+    )
+    assert bitllm_missing.approved is False
+    assert bitllm_missing.reason_code == REASON_REJECTED_NO_ADMISSION_HEX
+    assert bitllm_missing.terminal_state == TERMINAL_STATE_G_FAIL
+    assert gateway_calls == []
+    assert bitllm_exec_calls == []
+
+    # Com L5 absorvente -> bloqueado com REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX sem chamar gateway.
+    bitllm_l5 = bitllm_client.execute_action_with_bitllm(
+        action="apply_aaca_bitllm_policy",
+        goal="stabilize_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.2, "network_latency": 5.0},
+        step_index=1,
+        seed="seed-s5-002",
+        aaca_competence_receipt=receipt_l5,
+        containment_level="L5",
+    )
+    assert bitllm_l5.approved is False
+    assert bitllm_l5.reason_code == REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX
+    assert bitllm_l5.terminal_state == TERMINAL_STATE_G_FAIL
+    assert gateway_calls == []
+    assert bitllm_exec_calls == []
+
+    # Com recibo L4 sem signed_finality_receipt_digest -> bloqueado com REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX.
+    l4_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("7"),
+        gate_verdicts_digest=_hex64("8"),
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=None,
+    )
+    bitllm_no_finality = bitllm_client.execute_action_with_bitllm(
+        action="apply_aaca_bitllm_policy",
+        goal="stabilize_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.2, "network_latency": 5.0},
+        step_index=2,
+        seed="seed-s5-003",
+        aaca_competence_receipt=l4_no_finality,
+        containment_level="L4",
+    )
+    assert bitllm_no_finality.approved is False
+    assert bitllm_no_finality.reason_code == REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX
+    assert gateway_calls == []
+    assert bitllm_exec_calls == []
+
+    # 4. Seam S6 fail-closed: confirm_external_effect sem observed_algorithm_card_digest /
+    #    observed_gate_verdicts_digest nunca fabrica observed==expected e bloqueia Commit com HOLD.
+    valid_l2_receipt = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("5"),
+        gate_verdicts_digest=_hex64("6"),
+        derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+        required_containment_level="L2",
+        algorithm_id="A3",
+        gate_id="A-G2",
+        signed_finality_receipt_digest=_hex64("7"),
+    )
+    req_s6 = _make_request(
+        fixture_l2,
+        op_char="4",
+        prepare_id="prep-s6-missing-obs",
+        idempotency_key="idem-s6-missing-obs",
+        aaca_receipt=valid_l2_receipt,
+        containment_level="L2",
+        aaca_algorithm_id="A3",
+    )
+    decision_s6 = controller_l2.prepare_action(req_s6, now=NOW)
+    assert decision_s6.approved is True
+    controller_l2.begin_execute(req_s6.operation_id, now=NOW + 1)
+
+    ext_receipt_s6 = sign_external_effect_receipt(
+        receipt_id="ext-rcpt-s6-missing-obs",
+        operation_id=req_s6.operation_id,
+        prepare_id=req_s6.prepare_id,
+        idempotency_key=req_s6.idempotency_key,
+        envelope_digest=decision_s6.envelope_digest,
+        result_digest=_hex64("8"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 2,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fixture_l2["verifier_priv"],
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError) as exc_s6:
+        controller_l2.confirm_external_effect(
+            req_s6.operation_id,
+            ext_receipt_s6,
+            now=NOW + 3,
+            observed_algorithm_card_digest=None,
+            observed_gate_verdicts_digest=None,
+        )
+    assert REASON_REJECTED_UNRECONCILED_FAILURE in exc_s6.value.reason
+    assert controller_l2.operation_state(req_s6.operation_id) == (
+        EffectLedgerState.RECONCILIATION_REQUIRED
+    )
+    assert controller_l2.authority_status == AuthorityStatus.HOLD
+    last_rec = controller_l2.aaca_reconciliation_records[-1]
+    assert last_rec.status == SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    assert last_rec.reconciled is False
+    assert last_rec.requires_hold is True
+    assert last_rec.observed_algorithm_card_digest is None
+    assert last_rec.observed_gate_verdicts_digest is None
+    assert (
+        set(json.loads(controller_l2.transitions[-1].to_canonical_json()).keys())
+        == _RUST_EFFECT_LEDGER_V1_WIRE_KEYS
+    )
