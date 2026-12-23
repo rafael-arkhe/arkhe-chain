@@ -1,0 +1,285 @@
+"""Teste consumidor/integração fail-closed da ponte formal AACA (`VanillaGapReport` + Lean 4).
+
+Valida ponta a ponta:
+1. Promoção de modelo robusto falha em modo fail-closed se `VanillaGapReport` ou
+   `vanilla_gap` for omitido, ou se o certificado formal Lean 4 não validar
+   (`test_robust_model_promotion_fails_closed_without_vanilla_gap_and_lean_cert`);
+2. Aprovação legítima de modelo robusto quando `VanillaGapReport` e o certificado
+   formal Lean 4 (`VjpPreservationSpec`, `AttentionAbstractEnvelope`,
+   `RlPolicySafetyBound`) validam com `CODE_OK` e digest SHA-256 íntegro;
+3. Rejeição determinística para violações individuais de VJP, simplex/envelope de
+   atenção, kernel/piso de segurança RL, `vanilla_gap` inconsistente, digest
+   adulterado e violação da Seam S4 (`FORMALLY_VERIFIED` sem prova válida);
+4. Paridade dos códigos `CODE_ERR_AACA_*` com `AacaFormalVerification.lean`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from arkhe_runtime.aaca_formal_bridge import (
+    AACA_LEAN_MODULE_CANONICAL,
+    AACA_LEAN_VERDICT_CODES,
+    AacaEpistemicState,
+    AacaFormalBridge,
+    AacaFormalBridgeError,
+    AacaFormalBridgeProtocol,
+    AacaFormalCertificate,
+    AacaLeanVerdictCode,
+    AacaPromotionStatus,
+    AttentionEnvelopeCertSpec,
+    RlPolicySafetyCertSpec,
+    RobustModelPromotionRequest,
+    VanillaGapReport,
+    VjpCertSpec,
+    compute_formal_cert_digest,
+    evaluate_robust_model_promotion,
+    validate_aaca_formal_certificate,
+)
+
+
+def _valid_formal_certificate() -> AacaFormalCertificate:
+    return AacaFormalCertificate(
+        property_id="aaca.a_g8.neural_attn_rl.v1",
+        artifact_hash="a" * 64,
+        lean_module=AACA_LEAN_MODULE_CANONICAL,
+        vjp_spec=VjpCertSpec(
+            cotangent_norm=1.0,
+            affine_spectral_norm=1.2,
+            activation_lipschitz=1.0,
+            vjp_norm_bound=1.25,
+        ),
+        attention_envelope=AttentionEnvelopeCertSpec(
+            value_lower=0.1,
+            value_upper=0.9,
+            value_max_abs=0.9,
+            simplex_sum=1.0,
+            simplex_l1_perturbation=0.1,
+            output_lower=0.05,
+            output_upper=0.95,
+            output_lipschitz_radius=0.1,
+        ),
+        rl_policy_bound=RlPolicySafetyCertSpec(
+            kernel_sum=1.0,
+            safety_floor=0.80,
+            discount_factor=0.95,
+            expected_step_safety=0.85,
+            horizon_steps=10,
+            discounted_safety_bound=6.0,
+        ),
+        assumptions=("bounded_spectral_norm", "simplex_softmax", "stochastic_kernel"),
+    )
+
+
+def _valid_vanilla_gap_report(cert: AacaFormalCertificate) -> VanillaGapReport:
+    clean_metric = 0.92
+    robust_metric = 0.78
+    return VanillaGapReport(
+        clean_metric=clean_metric,
+        robust_metric=robust_metric,
+        vanilla_gap=round(robust_metric - clean_metric, 6),
+        verified_formal_cert_digest=compute_formal_cert_digest(cert),
+    )
+
+
+def test_robust_model_promotion_fails_closed_without_vanilla_gap_and_lean_cert() -> None:
+    """Guardrail 1: modelo robusto sem `vanilla_gap` ou sem certificado Lean válido falha fechado."""
+    bridge = AacaFormalBridge()
+    assert isinstance(bridge, AacaFormalBridgeProtocol)
+
+    cert = _valid_formal_certificate()
+    digest = compute_formal_cert_digest(cert)
+
+    # Caso 1: modelo robusto omitindo completamente VanillaGapReport.
+    req_no_report = RobustModelPromotionRequest(
+        model_id="robust-transformer-v1",
+        is_robust_model=True,
+        vanilla_gap_report=None,
+        formal_certificate=cert,
+    )
+    verdict_no_report = bridge.evaluate_robust_model_promotion(req_no_report)
+    assert verdict_no_report.approved is False
+    assert verdict_no_report.status is AacaPromotionStatus.REJECTED_MISSING_VANILLA_GAP
+    assert verdict_no_report.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING
+    assert verdict_no_report.epistemic_state is AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP
+
+    with pytest.raises(AacaFormalBridgeError) as exc_info:
+        bridge.evaluate_robust_model_promotion(req_no_report, raise_on_reject=True)
+    assert exc_info.value.verdict_code is AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING
+
+    # Caso 2: modelo robusto com VanillaGapReport omitindo o campo `vanilla_gap` (None).
+    req_none_gap = RobustModelPromotionRequest(
+        model_id="robust-transformer-v1",
+        is_robust_model=True,
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=0.92,
+            robust_metric=0.78,
+            vanilla_gap=None,
+            verified_formal_cert_digest=digest,
+        ),
+        formal_certificate=cert,
+    )
+    verdict_none_gap = evaluate_robust_model_promotion(req_none_gap)
+    assert verdict_none_gap.approved is False
+    assert verdict_none_gap.status is AacaPromotionStatus.REJECTED_MISSING_VANILLA_GAP
+    assert verdict_none_gap.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING
+
+    # Caso 3: modelo robusto omitindo certificado formal Lean.
+    req_no_cert = RobustModelPromotionRequest(
+        model_id="robust-transformer-v1",
+        is_robust_model=True,
+        vanilla_gap_report=_valid_vanilla_gap_report(cert),
+        formal_certificate=None,
+    )
+    verdict_no_cert = evaluate_robust_model_promotion(req_no_cert)
+    assert verdict_no_cert.approved is False
+    assert verdict_no_cert.status is AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+    assert verdict_no_cert.epistemic_state is AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT
+
+    # Caso 4: modelo robusto com certificado Lean inválido (violação VJP).
+    bad_vjp_cert = replace(
+        cert,
+        vjp_spec=VjpCertSpec(
+            cotangent_norm=1.5,
+            affine_spectral_norm=1.2,
+            activation_lipschitz=1.0,
+            vjp_norm_bound=1.0,
+        ),
+    )
+    req_bad_cert = RobustModelPromotionRequest(
+        model_id="robust-transformer-v1",
+        is_robust_model=True,
+        vanilla_gap_report=_valid_vanilla_gap_report(bad_vjp_cert),
+        formal_certificate=bad_vjp_cert,
+    )
+    verdict_bad_cert = evaluate_robust_model_promotion(req_bad_cert)
+    assert verdict_bad_cert.approved is False
+    assert verdict_bad_cert.status is AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+    assert verdict_bad_cert.lean_verdict_code is AacaLeanVerdictCode.ERR_AACA_VJP_LIP
+
+
+def test_robust_model_promotion_approves_with_valid_vanilla_gap_and_lean_cert() -> None:
+    """Modelo robusto com `VanillaGapReport` íntegro e certificado Lean válido é aprovado."""
+    cert = _valid_formal_certificate()
+    report = _valid_vanilla_gap_report(cert)
+    request = RobustModelPromotionRequest(
+        model_id="robust-transformer-v1",
+        is_robust_model=True,
+        vanilla_gap_report=report,
+        formal_certificate=cert,
+        claimed_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+    )
+    verdict = evaluate_robust_model_promotion(request, raise_on_reject=True)
+    assert verdict.approved is True
+    assert verdict.status is AacaPromotionStatus.APPROVED
+    assert verdict.lean_verdict_code is AacaLeanVerdictCode.OK
+    assert verdict.epistemic_state is AacaEpistemicState.FORMALLY_VERIFIED
+    assert verdict.verified_formal_cert_digest == report.verified_formal_cert_digest
+    assert verdict.vanilla_gap == pytest.approx(-0.14)
+    assert verdict.failure_reasons == ()
+
+
+def test_tampered_vanilla_gap_or_digest_fails_closed() -> None:
+    """Rejeita `vanilla_gap` inconsistente com `robust_metric - clean_metric` e digest adulterado."""
+    cert = _valid_formal_certificate()
+    digest = compute_formal_cert_digest(cert)
+
+    # Gap mentiroso (declara -0.01 quando o gap real é -0.14).
+    tampered_gap_req = RobustModelPromotionRequest(
+        model_id="robust-transformer-v1",
+        is_robust_model=True,
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=0.92,
+            robust_metric=0.78,
+            vanilla_gap=-0.01,
+            verified_formal_cert_digest=digest,
+        ),
+        formal_certificate=cert,
+    )
+    verdict_gap = evaluate_robust_model_promotion(tampered_gap_req)
+    assert verdict_gap.approved is False
+    assert verdict_gap.status is AacaPromotionStatus.REJECTED_INVALID_VANILLA_GAP
+
+    # Digest adulterado em relação ao certificado formal.
+    tampered_digest_req = RobustModelPromotionRequest(
+        model_id="robust-transformer-v1",
+        is_robust_model=True,
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=0.92,
+            robust_metric=0.78,
+            vanilla_gap=-0.14,
+            verified_formal_cert_digest="f" * 64,
+        ),
+        formal_certificate=cert,
+    )
+    verdict_digest = evaluate_robust_model_promotion(tampered_digest_req)
+    assert verdict_digest.approved is False
+    assert verdict_digest.status is AacaPromotionStatus.REJECTED_CERT_DIGEST_MISMATCH
+
+
+def test_attention_and_rl_formal_violations_map_to_lean_codes() -> None:
+    """Valida mapeamento exato de falhas de atenção e RL para os códigos Lean 4."""
+    base = _valid_formal_certificate()
+
+    # Atenção fora do simplex (soma 0.99 != 1.0).
+    bad_simplex = replace(
+        base,
+        attention_envelope=replace(base.attention_envelope, simplex_sum=0.99),
+    )
+    assert (
+        validate_aaca_formal_certificate(bad_simplex) is AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX
+    )
+
+    # Envelope de atenção violando cota Lipschitz (0.2 * 0.9 = 0.18 > 0.10).
+    bad_envelope = replace(
+        base,
+        attention_envelope=replace(base.attention_envelope, simplex_l1_perturbation=0.2),
+    )
+    assert (
+        validate_aaca_formal_certificate(bad_envelope) is AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    )
+
+    # Kernel RL fora do simplex.
+    bad_kernel = replace(
+        base,
+        rl_policy_bound=replace(base.rl_policy_bound, kernel_sum=0.95),
+    )
+    assert validate_aaca_formal_certificate(bad_kernel) is AacaLeanVerdictCode.ERR_AACA_RL_KERNEL
+
+    # Segurança esperada RL abaixo do piso.
+    bad_safety = replace(
+        base,
+        rl_policy_bound=replace(base.rl_policy_bound, expected_step_safety=0.75),
+    )
+    assert (
+        validate_aaca_formal_certificate(bad_safety) is AacaLeanVerdictCode.ERR_AACA_RL_SAFETY_FLOOR
+    )
+
+
+def test_seam_s4_rejects_unlabeled_formal_claim_without_certificate() -> None:
+    """Seam S4 / AACA-I9: modelo não robusto que reivindica FORMALLY_VERIFIED sem prova falha."""
+    req = RobustModelPromotionRequest(
+        model_id="baseline-vanilla-v1",
+        is_robust_model=False,
+        vanilla_gap_report=None,
+        formal_certificate=None,
+        claimed_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+    )
+    verdict = evaluate_robust_model_promotion(req)
+    assert verdict.approved is False
+    assert verdict.status is AacaPromotionStatus.REJECTED_UNLABELED_CLAIM
+    assert verdict.epistemic_state is AacaEpistemicState.REJECTED_UNLABELED_CLAIM
+
+
+def test_aaca_verdict_codes_match_lean_file_when_sibling_present() -> None:
+    """Confirma sincronia entre `AACA_LEAN_VERDICT_CODES` e `AacaFormalVerification.lean`."""
+    assert {int(code): code.name for code in AacaLeanVerdictCode} == AACA_LEAN_VERDICT_CODES
+    sibling_lean = (
+        Path(__file__).resolve().parents[4] / "arkhe/lean-llm-agi/AacaFormalVerification.lean"
+    )
+    if sibling_lean.is_file():
+        src = sibling_lean.read_text(encoding="utf-8")
+        for code_num, label in AACA_LEAN_VERDICT_CODES.items():
+            assert f"def CODE_{label} : UInt8 := {code_num}" in src
